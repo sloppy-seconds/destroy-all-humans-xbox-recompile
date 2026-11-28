@@ -12,6 +12,19 @@ project(dah_recomp C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+# Debug info for a POSIX build.
+#
+# Not a nicety. With no CMAKE_BUILD_TYPE set the generated code compiles at gcc's
+# default -O0, so gdb had no line info and no locals at all -- every question about
+# a guest register became disassembly archaeology through __thread TLS slots
+# (guest esi is `mov %fs:(-0x601D8),%eax`, and getting that offset wrong produced
+# a wrong conclusion that took a detour to undo). At -O0, -g is exact: no inlining,
+# no spills misattributed to callees, every local present.
+#
+# Placed before add_subdirectory so the toolkit's own sources get it too -- the
+# kernel bridges are where the interesting arguments are.
+add_compile_options(-g)
+
 # Common definitions
 add_compile_definitions(
     WIN32_LEAN_AND_MEAN
@@ -25,6 +38,16 @@ add_compile_definitions(
     # tools.disasm via --seed-functions.
     RECOMP_ICALL_FEEDBACK
     RECOMP_ICALL_FEEDBACK_PATH="analysis/icall_targets.dump"
+
+    # Verify the callee-saved/esp ABI invariant on every lifted call and name the
+    # first offenders ([ABI] sub_XXXXXXXX:...). The invariant that matters here is
+    # the one that holds under every calling convention: a callee always pops at
+    # least its own return address, so esp must come back >= entry+4. Coming back
+    # lower means the epilogue never ran. Boot is reporting a guest esp that ends
+    # up ~15 MB outside the stack region, and this names the callee that did it
+    # without needing a codegen change or a regenerate.
+    # Costs three compares per call; drop it once the offender is identified.
+    RECOMP_ABI_CHECK
 )
 
 # ── xboxrecomp toolkit ──────────────────────────────────────────
