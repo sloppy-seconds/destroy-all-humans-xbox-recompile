@@ -16,10 +16,49 @@ XBE="$GAME_DIR/game_files/default.xbe"
 SEEDS="${1:?usage: rerun_with_seeds.sh <seed-file.json>}"
 FUNCS="$TOOL_DIR/tools/disasm/output/functions.json"
 
+# Executable sections the XBE does not mark as code, so the sweep skips them
+# unless named. Without these the disassembler warns on every run and the
+# consequences cascade: unswept section -> nothing inside is `reachable` ->
+# tail-jump closure skips it -> functions truncate at their own tail jmp ->
+# shared epilogues never run -> callers return with esp/ebx/esi/edi wrecked.
+# That is what caused the boot hang. Do not remove sections from this list.
+EXTRA_SECTIONS="D3D,XGRPH,DSOUND,XPP,XMV,BINK"
+
 cd "$TOOL_DIR"
 
-echo "== 1/6 disasm (seeds: $SEEDS)"
-"$PY" -m tools.disasm "$XBE" --text-only -v --seed-functions "$SEEDS"
+echo "== 1/6 disasm (seeds: $SEEDS; extra sections: $EXTRA_SECTIONS)"
+DISASM_LOG="${TMPDIR:-/var/tmp}/dah-disasm.log"
+
+# The disassembler names, in its own warning, every code section it skipped.
+# Absorb those and re-run until it stops complaining rather than hand-maintaining
+# a list: the XBE carries a dozen BINK* codec sections that no one is going to
+# remember by name. Failing closed if it cannot converge -- an unswept section
+# silently produces truncated functions whose symptoms appear far away.
+for attempt in 1 2 3; do
+    # --force: the result cache does not key on --extra-sections, so a cached run
+    # from before the sections were added would silently be reused and the sweep
+    # would look applied while it was not.
+    "$PY" -m tools.disasm "$XBE" --text-only -v --force \
+        --extra-sections "$EXTRA_SECTIONS" --seed-functions "$SEEDS" > "$DISASM_LOG" 2>&1
+
+    # `|| true` is load-bearing: grep exits 1 when nothing matches, and under
+    # `set -euo pipefail` that kills the script on the success path.
+    new=$(grep -oE 'unswept code section [A-Za-z0-9_]+' "$DISASM_LOG" \
+          | awk '{print $4}' | sort -u | paste -sd, - || true)
+    if [ -z "$new" ]; then
+        break
+    fi
+    echo "   pass $attempt: adding sections the sweep skipped: $new"
+    EXTRA_SECTIONS="$EXTRA_SECTIONS,$new"
+done
+
+if [ -n "$new" ]; then
+    echo "ERROR: disassembler still reports unswept code sections after 3 passes:" >&2
+    grep -E "Warning:.*unswept code section" "$DISASM_LOG" | sort -u >&2
+    exit 1
+fi
+echo "   swept sections: $EXTRA_SECTIONS"
+grep -E "Warning|Realigned|functions" "$DISASM_LOG" | tail -8 || true
 
 echo "== 2/6 func_id"
 "$PY" -m tools.func_id "$XBE" -v

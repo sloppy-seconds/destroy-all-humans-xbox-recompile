@@ -60,6 +60,30 @@ my_xbox_game/
    must not be overridden. Configure with
    `-DCMAKE_PREFIX_PATH="$(brew --prefix)"` — brew's `sdl2-compat` is SDL3-backed.
    Full reasoning in `DECOMP_LOG.md` § Build environment.
+9. **Treat every `Warning:` line from a pipeline step as blocking.** Read it, then
+   either act on it or write down why not, before debugging anything downstream.
+   A machine-generated actionable diagnostic outranks any inference you have
+   formed, including one you are confident in.
+
+   This rule exists because the boot hang cost a full day for this reason. The
+   disassembler printed, eight times per run, on every run:
+   ```
+   Warning: 124 call target(s) into unswept code section D3D (e.g. 0x001D7E40);
+            their callees will be stubs. Add it with --extra-sections D3D.
+   ```
+   That was the answer, with the flag named. Instead: gdb `record full`, hardware
+   watchpoints, TLS-offset archaeology, a 95-address seed fanout, a plan to patch
+   the toolkit's disassembler, and a confident-but-wrong theory about an upstream
+   v0.6.0 -> v0.18.0 regression. Every one of those was downstream of the warning.
+
+   The unswept sections were `D3D XGRPH DSOUND XPP XMV BINK`. Leaving a code
+   section unswept does not merely lose functions in it: `recursive_descent`
+   excludes it, so nothing inside is `reachable`, so the tail-jump closure pass
+   skips every jump there, so `_find_function_end` cannot extend past a cut, so
+   functions get truncated at their own tail jumps and the lifter emits a
+   cross-function call where a `goto` belonged. Shared epilogues then never run
+   and callers come back with `esp`/`ebx`/`esi`/`edi` wrecked -- which surfaces
+   much later as a garbage pointer in a completely unrelated function.
 
 ## Running long commands (tmux / live terminal)
 
@@ -117,7 +141,7 @@ Run from `third_party/xboxrecomp/` with `PY=../../.venv/bin/python`:
 | step | command |
 |---|---|
 | 2 parse | `"$PY" -m tools.xbe_parser ../../game_files/default.xbe --json ../../game_files/dah_analysis.json` |
-| 3 disasm | `"$PY" -m tools.disasm ../../game_files/default.xbe --text-only -v` |
+| 3 disasm | `"$PY" -m tools.disasm ../../game_files/default.xbe --text-only -v --extra-sections D3D,XGRPH,DSOUND,XPP,XMV,BINK` |
 | 4 func_id | `"$PY" -m tools.func_id ../../game_files/default.xbe -v` |
 | 4.5 abi | `"$PY" -m tools.abi_analysis ../../game_files/default.xbe -v` |
 | 4.6 ghidra | `../../scripts/run_ghidra_xbe.sh` then `merge_names.py --apply` |
