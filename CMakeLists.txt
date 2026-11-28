@@ -128,6 +128,12 @@ if(WIN32)
         # function's symbol, i.e. to the guest function that faulted.
         dbghelp
     )
+else()
+    # dladdr() resolves through the dynamic symbol table, and the generated
+    # functions are only in .symtab by default -- so without this the crash
+    # handler and RECOMP_SELF_PROFILE both report every guest block as
+    # "(unsymbolicated)" instead of naming sub_XXXXXXXX.
+    target_link_options(${PROJECT_NAME} PRIVATE -Wl,--export-dynamic)
 endif()
 
 # MSVC-specific: large address aware, increase section limit for big generated files

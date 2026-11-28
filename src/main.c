@@ -45,6 +45,13 @@
 #include <signal.h>
 #include <ucontext.h>
 #include <dlfcn.h>
+#include <sys/time.h>
+#include <sys/ucontext.h>
+#include <elf.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -375,12 +382,15 @@ static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
     raise(sig);
 }
 
+static void self_prof_report(void);
+
 static void posix_terminate_handler(int sig)
 {
     /* `timeout` sends SIGTERM, and the toolkit's watchdog leaves the process
      * running after it prints -- so without this the feedback dump never gets
      * written, because atexit does not run for a signal-killed process. A hang
      * is exactly the case where the recorded indirect-branch targets matter. */
+    self_prof_report();
     RECOMP_ICALL_FEEDBACK_DUMP();
     signal(sig, SIG_DFL);
     raise(sig);
@@ -625,11 +635,262 @@ static BOOL load_xbe(const char *path, void **out_data, size_t *out_size)
     return TRUE;
 }
 
+#ifndef _WIN32
+/* ── RECOMP_SELF_PROFILE: name the guest function a spin loop is stuck in ──
+ *
+ * A guest thread burning a core tells you nothing on its own. The native
+ * profile is a wall of translated blocks, and the guest has no program counter
+ * to sample. The generated functions are named after the guest address they
+ * were translated from (sub_001F05CF, Direct3D_CreateDevice), so sampling the
+ * host PC and resolving it with dladdr names the guest function that owns the
+ * time.
+ *
+ * This counts CPU time, not calls, which is the case RECOMP_TRACE_PROFILE
+ * cannot see: it tallies entries, so a function entered once that then loops
+ * for a minute never appears there. Here it appears at 100%.
+ *
+ * The handler only stores raw PCs. dladdr takes a loader lock and is not
+ * async-signal-safe, so every resolution happens at report time. ITIMER_PROF
+ * counts process CPU time and lands on whichever thread is burning it, so a
+ * run with two spinning guest threads gets samples from both.
+ *
+ * RECOMP_SELF_PROFILE = milliseconds between samples (unset or 0 = off).
+ * Reports on SIGTERM/SIGINT -- what a `timeout` run delivers -- and at exit.
+ */
+#define SELF_PROF_MAX 65536
+
+static struct {
+    const char *name;
+    unsigned long long count;
+} s_prof_top[2048];
+
+static unsigned long long s_prof_pc[SELF_PROF_MAX];
+static unsigned long long s_prof_n;
+static int s_prof_reported;
+
+/* Symbol table for turning a sampled host PC back into a guest function name.
+ *
+ * dladdr() is the obvious call and it is the wrong one: it takes the dynamic
+ * loader's lock, and a sampling signal lands on a thread that may already be
+ * inside the loader, so resolving from the handler -- or from a SIGTERM
+ * handler, which is the same context -- deadlocks. Two threads reaching the
+ * report at once deadlocked twice in testing.
+ *
+ * So the table is built once, at startup, by reading this executable's own
+ * ELF symbol table: the generated functions are named after the guest address
+ * they were translated from, which is exactly the name wanted, and a binary
+ * search over a sorted array is async-signal-safe. */
+struct self_prof_sym {
+    unsigned long long addr, size;
+    const char *name;
+};
+static struct self_prof_sym *s_syms;
+static int s_nsyms;
+
+static int self_prof_sym_cmp(const void *k, const void *e)
+{
+    unsigned long long pc = *(const unsigned long long *)k;
+    const struct self_prof_sym *s = e;
+
+    if (pc < s->addr)
+        return -1;
+    if (pc >= s->addr + (s->size ? s->size : 1))
+        return 1;
+    return 0;
+}
+
+static const char *self_prof_symname(unsigned long long pc)
+{
+    struct self_prof_sym *s;
+
+    if (!s_syms)
+        return "(no symbols)";
+    s = bsearch(&pc, s_syms, (size_t)s_nsyms, sizeof s_syms[0],
+                self_prof_sym_cmp);
+    return s ? s->name : "(outside any function)";
+}
+
+static int self_prof_sym_sort(const void *a, const void *b)
+{
+    const struct self_prof_sym *x = a, *y = b;
+
+    return (x->addr > y->addr) - (x->addr < y->addr);
+}
+
+static void self_prof_load_syms(void)
+{
+    int fd = open("/proc/self/exe", O_RDONLY);
+    struct stat st;
+    void *m;
+    Elf64_Ehdr *eh;
+    Elf64_Shdr *sh;
+    int i, n = 0;
+
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof *eh)
+        return;
+    m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED)
+        return;
+    eh = (Elf64_Ehdr *)m;
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0
+            || eh->e_ident[EI_CLASS] != ELFCLASS64
+            || eh->e_shoff == 0)
+        return;
+
+    /* Two passes: count, then fill. .symtab is stripped in some builds and
+     * only .dynsym survives, so take whichever function symbols exist. */
+    for (i = 0; i < eh->e_shnum; i++) {
+        sh = (Elf64_Shdr *)((char *)m + eh->e_shoff + (size_t)i * eh->e_shentsize);
+        if ((sh->sh_type == SHT_SYMTAB || sh->sh_type == SHT_DYNSYM)
+                && sh->sh_link < eh->e_shnum)
+            n += (int)(sh->sh_size / sh->sh_entsize);
+    }
+    if (n == 0)
+        return;
+    s_syms = calloc((size_t)n, sizeof s_syms[0]);
+    if (!s_syms)
+        return;
+    for (i = 0; i < eh->e_shnum; i++) {
+        Elf64_Shdr *st_sh;
+        Elf64_Sym *sym;
+        const char *str;
+        unsigned j;
+
+        sh = (Elf64_Shdr *)((char *)m + eh->e_shoff + (size_t)i * eh->e_shentsize);
+        if (sh->sh_type != SHT_SYMTAB && sh->sh_type != SHT_DYNSYM)
+            continue;
+        if (sh->sh_link >= eh->e_shnum)
+            continue;
+        st_sh = (Elf64_Shdr *)((char *)m + eh->e_shoff
+                               + (size_t)sh->sh_link * eh->e_shentsize);
+        str = (const char *)m + st_sh->sh_offset;
+        sym = (Elf64_Sym *)((char *)m + sh->sh_offset);
+        for (j = 0; j < sh->sh_size / sh->sh_entsize; j++) {
+            if (ELF64_ST_TYPE(sym[j].st_info) != STT_FUNC || !sym[j].st_value)
+                continue;
+            s_syms[s_nsyms].addr = sym[j].st_value;
+            s_syms[s_nsyms].size = sym[j].st_size;
+            s_syms[s_nsyms].name = str + sym[j].st_name;
+            s_nsyms++;
+        }
+    }
+    qsort(s_syms, (size_t)s_nsyms, sizeof s_syms[0], self_prof_sym_sort);
+}
+
+static void self_prof_sample(int sig, siginfo_t *info, void *uc)
+{
+    unsigned long long i = s_prof_n;
+
+    (void)sig;
+    (void)info;
+    if (i < SELF_PROF_MAX) {
+        s_prof_pc[i] = (unsigned long long)
+            ((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+        s_prof_n = i + 1;
+    }
+}
+
+static int self_prof_cmp(const void *a, const void *b)
+{
+    const typeof(s_prof_top[0]) *x = a, *y = b;
+
+    return (x->count < y->count) - (x->count > y->count);
+}
+
+static void self_prof_report(void)
+{
+    unsigned long long i, shown = 0;
+    int used = 0, k;
+
+    if (s_prof_n == 0) {
+        fprintf(stderr, "[SELFPROF] no samples taken\n");
+        fflush(stderr);
+        return;
+    }
+    if (s_prof_reported)   /* the SIGTERM handler and atexit both reach this */
+        return;
+    s_prof_reported = 1;
+    for (i = 0; i < s_prof_n; i++) {
+        const char *nm = self_prof_symname(s_prof_pc[i]);
+        int hit = -1;
+
+        for (k = 0; k < used; k++)
+            if (s_prof_top[k].name == nm) {
+                hit = k;
+                break;
+            }
+        if (hit < 0 && used < (int)(sizeof s_prof_top / sizeof s_prof_top[0])) {
+            s_prof_top[used].name = nm;
+            s_prof_top[used].count = 0;
+            hit = used++;
+        }
+        if (hit >= 0)
+            s_prof_top[hit].count++;
+    }
+    qsort(s_prof_top, (size_t)used, sizeof s_prof_top[0], self_prof_cmp);
+    fprintf(stderr,
+        "\n[SELFPROF] %llu samples, %d functions (guest names; +offset is the "
+        "sampled block's host address, not a guest offset)\n",
+        s_prof_n, used);
+    for (k = 0; k < used && shown < 20; k++, shown++)
+        fprintf(stderr, "  %6.2f%%  %s\n",
+                100.0 * (double)s_prof_top[k].count / (double)s_prof_n,
+                s_prof_top[k].name);
+    fflush(stderr);
+}
+
+static void self_prof_signal(int sig)
+{
+    (void)sig;
+    self_prof_report();
+    _exit(0);
+}
+
+static void self_prof_init(void)
+{
+    const char *env = getenv("RECOMP_SELF_PROFILE");
+    struct sigaction sa;
+    struct itimerval it;
+    long ms;
+
+    if (!env || !*env)
+        return;
+    ms = strtol(env, NULL, 0);
+    if (ms <= 0)
+        ms = 10;
+    self_prof_load_syms();
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = self_prof_sample;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGPROF, &sa, NULL);
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = self_prof_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    atexit(self_prof_report);
+    it.it_interval.tv_sec = ms / 1000;
+    it.it_interval.tv_usec = (ms % 1000) * 1000;
+    it.it_value = it.it_interval;
+    if (setitimer(ITIMER_PROF, &it, NULL) != 0) {
+        perror("[SELFPROF] setitimer");
+        return;
+    }
+    fprintf(stderr, "[SELFPROF] sampling every %ld ms\n", ms);
+    fflush(stderr);
+}
+#endif /* !_WIN32 */
+
 /* Console entry point (for debugging -- lets you see printf output) */
 int main(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
+#ifndef _WIN32
+    self_prof_init();
+#endif
 #ifdef _WIN32
     return WinMain(GetModuleHandle(NULL), NULL, GetCommandLineA(), SW_SHOW);
 #else
