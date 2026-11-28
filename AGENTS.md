@@ -31,8 +31,13 @@ my_xbox_game/
 2. **Never commit `game_files/` contents.** It is 2.2 GB of ripped disc data
    (`movies/` 1.5 GB, `blocks/` 734 MB). Only `dah_analysis.json` is tracked.
    Check `git status` before any `git add -A`.
-3. **Do not modify the submodule.** `third_party/xboxrecomp` stays clean at its
-   pinned commit. All adaptations live in `scripts/`.
+3. **Submodule edits go on a branch, and stay isolated.** `third_party/xboxrecomp`
+   is normally clean at its pinned commit. When a fix genuinely belongs upstream
+   (e.g. the POSIX `XInputGetState` rename), commit it on its own branch with a
+   real message so it can be pushed to a fork and PR'd -- not squashed into
+   project work. Everything that is DAH-specific stays in `scripts/`. Note the
+   parent repo's gitlink then points at a commit that exists only locally until
+   the fork is pushed.
 4. **Re-running `tools.disasm` wipes all 409 applied names** — it rewrites
    `functions.json` from scratch. Restore with:
    ```bash
@@ -56,9 +61,58 @@ my_xbox_game/
    `-DCMAKE_PREFIX_PATH="$(brew --prefix)"` — brew's `sdl2-compat` is SDL3-backed.
    Full reasoning in `DECOMP_LOG.md` § Build environment.
 
-## Pipeline quick reference
+## Running long commands (tmux / live terminal)
+
+The live terminal pane is a **rendering**, not a source of truth. Scraping it has
+already cost real information here: scrollback is limited, lines are re-wrapped,
+and the Bazzite MOTD pushes actual output off the top.
+
+The pattern, every time:
+
+1. **Redirect to a file, then read the file.**
+   `cmd > /var/tmp/dah-<what>.log 2>&1` and read it with `read`/`ctx_execute`.
+   Never `capture-pane` to recover results, and never `cat` a log into the pane
+   just to look at it.
+2. **Wait on a sentinel, not on `exit`.** `wait_for.event="exit"` fires when the
+   wrapper script exits, which is often within milliseconds of the launch and
+   says nothing about the real work. End the command with a marker and match it:
+   ```bash
+   { cmake --build build -j"$(nproc)"; echo "DONE rc=$?"; } > /var/tmp/dah-build.log 2>&1
+   ```
+   then `wait_for.regex = "DONE rc="`.
+3. **Never pipe live output through `head`/`tail`.** `tee f | head -60` kills the
+   producer with SIGPIPE and the log looks mysteriously truncated. Write the whole
+   thing, then read the slice you want from the file.
+4. **Do not wrap in `timeout` and then poll.** If a run may exceed the budget,
+   start it detached (`cmd > log 2>&1 &`), then poll the log from a *separate*
+   call. A `timeout` wrapper whose watcher got aborted leaves the process running
+   with nobody attached -- that is how a 280 s gdb run was reported on while still
+   alive.
+5. **Check the process is alive before describing it.** `pgrep -f <name>` first.
+   "It finished" and "I gave up watching it" are different statements.
+6. **No arbitrary `sleep` guesses.** If there is no sentinel to wait on, there is
+   no reason the run should be in a live terminal at all -- run it in `bash` with
+   a timeout and read the log.
+
+### gdb specifics on this runtime
+
+- **Always `set disable-randomization off`.** gdb turns ASLR off by default, which
+  changes where the toolkit maps guest memory and produces crashes that do not
+  happen in a normal run. Attaching with `gdb -p` is safe; `gdb --args run` is not.
+- `record full` is far too slow to be useful here -- recording from the entry of a
+  frequently-called function never reached the point of interest inside any
+  sensible budget. Trace the emitted assembly statically instead; the recompiler's
+  guest registers are `__thread` variables (`&g_eax - $fs_base == -0x601C4`), so a
+  `mov %fs:(-0x601C8),%eax` in the disassembly is a read of guest `ecx`.
+- Hardware watchpoints on guest memory work well: attach, then
+  `watch *(unsigned int *)((char *)g_xbox_mem_offset + 0xADDR)`. Put a condition on
+  it (`if *addr == 1`) rather than stopping on every write, and never on a
+  hot register slot -- that one stalled a run to five kernel calls in 280 s.
+
 
 Run from `third_party/xboxrecomp/` with `PY=../../.venv/bin/python`:
+
+## Pipeline quick reference
 
 | step | command |
 |---|---|
