@@ -198,3 +198,97 @@ void recomp_unimpl(const char *text, uint32_t va)
     }
     if (stop) abort();
 }
+
+/* ── NV2A fence write-back emulation ──────────────────────────────────────
+ *
+ * D3D_BlockOnTime spins waiting for the GPU write-back slot to catch up with
+ * the device's submitted-work counter. Measured on this title: the slot at
+ * 0x8080C000 sat at 3 while device+0x2C wanted 7, and nothing ever moved it,
+ * because there is no GPU here to move it. Boot stalls in
+ * D3D_KickOffAndWaitForIdle forever.
+ *
+ * The toolkit's nv2a_ack_thread already commits to the position that all
+ * submitted pushbuffer work completes instantly -- it copies DMA_PUT into
+ * DMA_GET every tick. This extends that same policy one field further: mirror
+ * the device progress counter into the write-back slot the title polls.
+ *
+ * This is a deliberate emulation shortcut, NOT GPU emulation. It unblocks
+ * guest logic and renders nothing; expect a black screen past this point.
+ * Real rendering needs a pushbuffer executor (RECOMP_PB_EXEC, or something
+ * like the reference project's D3D11 pgraph).
+ *
+ * Title-specific: D3D_g_pDevice is at 0x1E8968 in this XBE, named by
+ * XbSymbolDatabase. That is why this lives in the project and not the toolkit.
+ * Disable with RECOMP_FENCE_EMU=0.
+ */
+
+#include <pthread.h>
+#include <unistd.h>
+
+/* Declared by the runtime; recomp_types.h cannot be included here because it
+ * re-declares the register globals this file already provides. */
+extern ptrdiff_t g_xbox_mem_offset;
+#define FENCE_MEM32(addr) (*(volatile uint32_t *)((uintptr_t)(uint32_t)(addr) + g_xbox_mem_offset))
+
+#define DAH_D3D_G_PDEVICE  0x1E8968u   /* D3D_g_pDevice: pointer to device obj */
+#define DAH_DEV_PROGRESS   0x2Cu       /* submitted-work counter               */
+#define DAH_DEV_WBPTR      0x30u       /* pointer to the write-back slot       */
+
+static volatile int g_fence_run;
+
+/* MEM32 adds g_xbox_mem_offset to whatever it is handed, so an unmapped
+ * address segfaults instead of failing politely. The write-back slot lives in
+ * the contiguous aperture (0x8080C000), so the window has to cover it while
+ * still refusing the MMIO apertures at 0xFDxxxxxx. */
+static int fence_addr_mapped(uint32_t a)
+{
+    return a >= 0x00010000u && a < 0xC0000000u;
+}
+
+static void *dah_fence_thread(void *arg)
+{
+    (void)arg;
+    int logged = 0;
+
+    while (g_fence_run) {
+        uint32_t dev = FENCE_MEM32(DAH_D3D_G_PDEVICE);
+        if (fence_addr_mapped(dev)) {
+            uint32_t want = FENCE_MEM32(dev + DAH_DEV_PROGRESS);
+            uint32_t slot = FENCE_MEM32(dev + DAH_DEV_WBPTR);
+            if (fence_addr_mapped(slot) && FENCE_MEM32(slot) != want) {
+                if (logged < 5) {
+                    fprintf(stderr, "  [FENCE] write-back @0x%08X: 0x%X -> 0x%X\n",
+                            slot, FENCE_MEM32(slot), want);
+                    fflush(stderr);
+                    logged++;
+                }
+                FENCE_MEM32(slot) = want;
+            }
+        }
+        usleep(200);
+    }
+    return NULL;
+}
+
+void dah_fence_emu_start(void)
+{
+    pthread_t t;
+    const char *off = getenv("RECOMP_FENCE_EMU");
+
+    if (off && *off && *off == '0') {
+        fprintf(stderr, "  [FENCE] write-back emulation disabled (RECOMP_FENCE_EMU=0)\n");
+        return;
+    }
+    if (g_fence_run) return;
+
+    g_fence_run = 1;
+    if (pthread_create(&t, NULL, dah_fence_thread, NULL) != 0) {
+        g_fence_run = 0;
+        fprintf(stderr, "  [FENCE] could not start write-back thread\n");
+        return;
+    }
+    pthread_detach(t);
+    fprintf(stderr, "  [FENCE] write-back emulation active (D3D_g_pDevice @0x%08X)\n",
+            DAH_D3D_G_PDEVICE);
+    fflush(stderr);
+}

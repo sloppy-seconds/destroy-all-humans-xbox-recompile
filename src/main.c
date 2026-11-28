@@ -530,6 +530,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      * RECOMP_ICALL_FEEDBACK is not defined, so it is called unconditionally. */
     RECOMP_ICALL_FEEDBACK_INIT();
 
+    /* Route A for the D3D fence: advance the GPU write-back slot so
+     * D3D_BlockOnTime stops waiting on hardware that is not here. Renders
+     * nothing; see the comment at dah_fence_emu_start() in recomp_manual.c. */
+    extern void dah_fence_emu_start(void);
+    dah_fence_emu_start();
+
     printf("\nStarting game...\n");
     fflush(stdout);
 
