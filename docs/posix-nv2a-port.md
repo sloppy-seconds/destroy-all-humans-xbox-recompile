@@ -121,6 +121,39 @@ delete it once that has held.
    `X1`, `X1001` exist), and `src/video/` (`fb_present_sdl.c`, `gpu_present.c`,
    `video_pump.c`) is unbuilt today and is a separate milestone.
 
+## STATUS — title screen reached
+
+The game renders its title screen (saucer, Earth, logo, `PRESS START`) in full 3D
+with textures. Default configuration in `src/main.c`:
+
+```c
+RECOMP_PB_EXEC=1        RECOMP_HEAP_RECLAIM=1
+RECOMP_AC97_READY=1     RECOMP_PB_WALK=dma
+```
+
+Each is an escape-hatch-on setting for a specific bug; `DECOMP_LOG.md` Steps 10–14
+have the history. The four that mattered most:
+
+- **AC'97 write trap was never armed on x86-64 Linux** — `g_ac97_hsize` stayed 0
+  because the `mprotect` branch was gated on `__aarch64__`, so every trapped
+  write fell outside the range check. Without it `DirectSoundCreate` returns
+  `DSERR_NODRIVER` and the title spins in `DownloadEffectsImage`.
+- **AC'97 stores now go through `/proc/self/mem`** — the trap no longer makes the
+  page writable, so no store can land unseen and leave a channel's RR bit raised.
+  The titles that raise it read it back exactly once.
+- **`veh_chain` no longer kills the process after a chained handler returns** — a
+  handler that returns has handled the fault.
+- **`RECOMP_PB_WALK=dma`** — the kick marker (method `0x0310`, subchannel 5) now
+  latches PGRAPH `0x400B10`, so D3D's fence wait ends. It was arriving 1018 times
+  and falling through unmodelled.
+
+Profile at this point is rasterizer work spread across `sample_tex`, `xf_rows`,
+`nv2a_rc_eval`, `rc_tent` — no guest spin dominates. Rate is ~1.5 fps.
+
+**Next:** input, so `PRESS START` does something.
+
+---
+
 ## STATUS — POSIX trap landed, device creation fixed
 
 Items 1–5 are done and committed. Submodule `fix/posix-xinput-symbol-collision`:
