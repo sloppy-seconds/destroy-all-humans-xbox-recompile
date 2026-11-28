@@ -1,16 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
 
 # ============================================================================
-# YOUR_GAME_NAME - Static Recompilation
+# Destroy All Humans! - Static Recompilation
 #
-# Copy this template to your game project root and customize:
-#   1. Change the project name below
-#   2. Set XBOXRECOMP_DIR to where you cloned xboxrecomp
-#   3. Adjust source file lists as you add game-specific code
-#   4. Add any game-specific compile definitions or link libraries
+# Generated code lives in src/recomp/gen/ (see DECOMP_LOG.md Step 5).
+# The xboxrecomp toolkit is a git submodule under third_party/.
 # ============================================================================
 
-project(your_game_recomp C)
+project(dah_recomp C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -19,6 +16,15 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 add_compile_definitions(
     WIN32_LEAN_AND_MEAN
     NOMINMAX
+    # Indirect-branch target feedback: every ICALL records the target it actually
+    # branched to, which is the only way to find vtable and function-pointer
+    # targets static analysis cannot see. Must be defined for the toolkit AND the
+    # generated code -- the observe lives in the ICALL macros in recomp_types.h.
+    # Dump is written by atexit and by the crash handler; merge it with
+    # `python -m tools.recomp.icall_feedback merge <dump>` and feed it back to
+    # tools.disasm via --seed-functions.
+    RECOMP_ICALL_FEEDBACK
+    RECOMP_ICALL_FEEDBACK_PATH="analysis/icall_targets.dump"
 )
 
 # ── xboxrecomp toolkit ──────────────────────────────────────────
@@ -30,7 +36,7 @@ add_compile_definitions(
 #   find_package(xboxrecomp REQUIRED)
 #
 # Adjust this path to point to your xboxrecomp clone:
-set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xboxrecomp" CACHE PATH
+set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xboxrecomp" CACHE PATH
     "Path to the xboxrecomp toolkit root directory")
 
 # Add xboxrecomp as a subdirectory -- this builds all 6 runtime libraries
@@ -75,20 +81,27 @@ target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp
+    # The generated code includes "recomp_funcs.h" / "recomp_types.h" by bare
+    # name, and main.c needs recomp_types.h for recomp_dispatch_init.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/gen
     ${XBOXRECOMP_DIR}/include
 )
 
-# Windows SDK libraries needed at link time
-target_link_libraries(${PROJECT_NAME} PRIVATE
-    d3d11
-    dxgi
-    dxguid
-    $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>   # see src/input/CMakeLists.txt
-    winmm
-    # Lets the fault handler resolve the host RIP back to the generated
-    # function's symbol, i.e. to the guest function that faulted.
-    dbghelp
-)
+# Windows SDK libraries needed at link time. On POSIX hosts the toolkit's own
+# targets already carry the GL/SDL2/epoxy deps (src/d3d, src/video), so there is
+# nothing extra to add here.
+if(WIN32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+        d3d11
+        dxgi
+        dxguid
+        $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>   # see src/input/CMakeLists.txt
+        winmm
+        # Lets the fault handler resolve the host RIP back to the generated
+        # function's symbol, i.e. to the guest function that faulted.
+        dbghelp
+    )
+endif()
 
 # MSVC-specific: large address aware, increase section limit for big generated files
 if(MSVC)

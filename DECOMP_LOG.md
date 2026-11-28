@@ -422,6 +422,54 @@ cd third_party/xboxrecomp
 Flat first, xbe second, so the richer pass wins on overlap. The second call
 reports **409 / 814** matching function starts — that is the expected state.
 
+## Build environment (Bazzite / Fedora 45)
+
+Immutable base, so packages are layered with `rpm-ostree` and each batch costs a
+reboot. Current layered set relevant to this project:
+
+```
+libepoxy-devel openssl-devel libglvnd-devel libX*-devel alsa-lib-devel
+binutils-devel cmake clang ninja-build ccache lld          (pre-existing)
+mold strace ltrace valgrind                                (added for this)
+```
+
+**SDL2 does not exist on Fedora 45.** `SDL2-devel` was dropped from the repos, so
+upstream's `tools/linux/install_deps.sh` package list cannot be satisfied as
+written. The replacement is `sdl2-compat-devel` (SDL2 API on SDL3), but that and
+`SDL3-devel` both require `pkgconfig(glu)` → `mesa-libGLU-devel`, which Bazzite
+filters out to protect the NVIDIA stack:
+
+```
+package sdl2-compat-devel-2.32.74-1.fc45.x86_64 requires pkgconfig(glu),
+  but none of the providers can be installed
+package mesa-libGLU-devel-9.0.3-9.fc45.x86_64 is filtered out by exclude filtering
+```
+
+The exclusion is baked into the image — it is not in `dnf.conf`, the repo files,
+or `rpm-ostreed.conf`. Do not try to override it.
+
+**Resolution: use the linuxbrew sdl2-compat.** It is already installed
+(`sdl2-compat 2.32.74` + `sdl3 3.4.20`) and ships a CMake package config, so the
+toolkit's `find_package(SDL2 REQUIRED)` resolves with one extra flag:
+
+```bash
+export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:$PKG_CONFIG_PATH"
+cmake -S . -B build -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+```
+
+`PKG_CONFIG_PATH` is only needed for `pkg_check_modules(EPOXY epoxy)` if you
+also want brew's epoxy; the **system** `libepoxy-devel` already satisfies it, so
+in practice only `CMAKE_PREFIX_PATH` is required.
+
+sdl2-compat `dlopen`s `libSDL3.so.0` at runtime, so `ldd` on `libSDL2-2.0.so`
+shows no SDL3 dependency. That is normal, not a broken link.
+
+Everything else the toolkit requires is system-side and already present:
+`find_package(OpenSSL)` → openssl-devel 4.0.3, `pkg_check_modules(EPOXY)` →
+libepoxy-devel 1.5.10, `find_package(Threads)` → always, GL headers →
+libglvnd-devel. **ffmpeg is not required** despite being in upstream's list — no
+`find_package`/`pkg_check_modules` in the build looks for it.
+
 ## Things that will bite you
 
 1. **Re-running Step 3 wipes all names.** `tools.disasm` rewrites
@@ -464,3 +512,100 @@ reports **409 / 814** matching function starts — that is the expected state.
 - **No static symbol source for game code.** RTTI is absent, XbSD only names
   library code. The 7,252 unknowns will have to come from strings, the
   `game_render`/`game_audio`/`game_ui` buckets, and runtime traces in Step 8.
+
+## Step 7/8 — build, first boot, and the current hang
+
+### What it took to build on Linux
+
+The template `main.c` is Windows-only. To compile on a POSIX host it needed:
+`#define _GNU_SOURCE` (C11 mode hides `dladdr` and `REG_RIP`); guarded
+`windows.h`/`dbghelp.h`; `dladdr()` in place of `SymFromAddr`; a `sigaction`
+handler calling the toolkit's `xbox_PosixMmioFault` (the documented POSIX twin
+of `xbox_VehMmioFault`); a `main()` that does not call
+`WinMain(GetModuleHandle(...))`; the missing `recomp_types.h` include; and
+`src/recomp/gen` on the include path.
+
+### Symbol shadowing: the class of bug that cost the most time
+
+A `/MT` title links the CRT statically, so the recompiler lifts CRT internals
+under their bare names. On Windows they are `_close`, `_read`, ... and nothing
+collides. On a POSIX host they are bare, and **a strong definition in the
+executable silently wins over the shared libc** -- no linker diagnostic, because
+shared-library symbols never conflict with executable definitions. `close`,
+`read`, `write`, `lseek`, `fsopen`, `tzset`, `isatty` were all shadowed. The
+first symptom was a backtrace that looked like a memory-layout bug:
+
+    #4 sub_00142DA3  #5 close  #6 xbox_path_init  #7 WinMain
+
+Fixed by `scripts/rename_libc_collisions.py`, which derives the reserved set
+from the host's own libc (`nm -D`, version suffix stripped) and renames the
+guest side to the `name_<ADDR>` convention `merge_names.py` already uses. The
+guest does not own the host's C namespace; renaming the *host* stub would be the
+wrong direction, and making it `weak` is worse -- the lifted function takes no
+host arguments and reads guest registers.
+
+Same class, in the toolkit: its POSIX `XInputGetState` stub collided with the
+title's lifted XDK `XInputGetState` at `0x002216B5`. Renamed to
+`host_XInputGetState` in `src/platform/win32_compat.{c,h}`.
+
+### ICALL feedback loop
+
+Wired: `RECOMP_ICALL_FEEDBACK` + `RECOMP_ICALL_FEEDBACK_PATH` in
+`add_compile_definitions` (before `add_subdirectory`, so it reaches both the
+toolkit and the generated code -- the observe lives in the ICALL macros in
+`recomp_types.h`), `RECOMP_ICALL_FEEDBACK_INIT()` before the entry point, and
+`RECOMP_ICALL_FEEDBACK_DUMP()` in both crash handlers **and** a `SIGTERM`/`SIGINT`
+handler. The signal handler is not optional: the watchdog prints and then leaves
+the process running, and `atexit` does not run for a signal-killed process --
+which is exactly the hang case. First merge: 134 targets, all already known
+function starts, so seeding buys nothing yet.
+
+### gdb disables ASLR, and this toolkit notices
+
+**Always `set disable-randomization off` before debugging this runtime.** gdb
+turns off randomization by default, which changes where the toolkit maps guest
+memory; under a plain gdb the offset came out as `0x800002410000` -- a
+*guest-shaped* address, not a real mmap address -- and the title died with a null
+derivative deref inside XAPI's `INIT`-section scan that does not happen when run
+normally. Two different failure modes from the same binary, and the debugger was
+the difference. Attaching (`gdb -p`) is safe; `gdb --args run` is not.
+
+### The current hang, localized
+
+Not a crash: the main thread spins in `Direct3D_CreateDevice`:
+
+```nCDevice_KickOff();
+while ((*(esi+0x1C20))[0x44] ^ *(esi+0x24)) & 0xFFFFFFF)
+    sub_001DEFC0();   /* 400-iteration delay loop */
+```
+
+`+0x44` is `NV_USER_DMA_GET`, `+0x40` is `DMA_PUT`: the title submits a pushbuffer
+and waits for the GPU's GET to catch up. The toolkit already implements exactly
+this acknowledgement for Halo (`NV2A_USER_DMA_PUT/GET` at aperture offset
+`0x800040`/`0x800044`, applied from `nv2a_ack_thread`), but `RECOMP_PB_EXEC=1`
+changes nothing because **`DMA_PUT` never moves** -- the title is not writing the
+Halo location.
+
+Because of that, the reason is upstream: `[dev+0x1C20]` holds **`1`** instead of
+the channel USER-area base (Halo's equivalent, `[dev+0x2304]`, is `0xFD800000`).
+With the base at `1`, the title's `DMA_PUT` writes land at guest `0x41`, so the
+acked aperture never sees them. One bad value explains both symptoms.
+
+Caught red-handed with a hardware watchpoint on the guest address (with
+randomization left alone):
+
+    watch *(unsigned int *)((char *)g_xbox_mem_offset + 0x001EA590) if ... == 1
+
+The writer is `D3D_EnumAdapterModes`, and the value it stores is **guest `ecx`**
+(the disassembly reads `mov %fs:(-0x601C8),%eax` -- and `&g_eax - $fs_base`
+== `-0x601C4`, so `-0x601C8` is the `__thread` variable `g_ecx`). So this is the
+guest's own `mov [esi+1C20h], ecx`, and `ecx` was `1`. Not a TLS or memory-model
+defect.
+
+**Open:** where in `D3D_EnumAdapterModes` does `ecx` become `1`? A stub returning
+`TRUE` where a pointer is expected is the usual cause, and the toolkit's own
+comment on the Halo ack is a warning about exactly this shape -- it records that
+the ack was once removed because the field read garbage, which turned out to be
+a downstream symptom of an ordinal with no `stdcall_args_for_ordinal()` entry
+walking `esp` wrong.
+
