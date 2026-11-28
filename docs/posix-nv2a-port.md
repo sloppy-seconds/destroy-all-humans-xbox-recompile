@@ -222,20 +222,52 @@ this = 0x001EA598   struct = 0x0027D8B8
 ```
 
 So the blocker is no longer the GPU model at all: **the display mode reaching
-`Direct3D_CreateDevice` has width 0 and height 0.** Find who should have filled
-that struct in — the title's own mode selection, or a video API the toolkit
-returns zeroed for — and the lookup will match.
+`Direct3D_CreateDevice` has width 0 and height 0.**
 
-Leads, cheapest first:
+**The chain, end to end.** The game builds its own present parameters:
 
-1. Check the *read* side of the Xbox video APIs. `AvSetDisplayMode` is bridged
-   in `kernel_bridge.c`, but a title also asks what mode is current; a zeroed
-   answer there explains this exactly.
-2. Probe the arguments of `Direct3D_CreateDevice` (0x001D8070) to see whether
-   the game itself passed 0x0 in its present parameters, which would mean D3D
-   was supposed to substitute the current mode.
-3. xemu / cxbx-reconstructor naming for `0x001DDD39` and the table at
-   `0x001E6A7C` would confirm the reading without more probing.
+```
+sub_000E06F0 (only caller: 0x000E0D4B)
+  0x000E0742   lea edi, [esi + 0x298]        ; present params
+  0x000E0847   mov ecx, [esi + 0x228]        ; <- Width
+  0x000E0853   mov edx, [esi + 0x22c]        ; <- Height
+  0x000E0859   mov [edi], ecx
+  0x000E0874   mov [esi + 0x29c], edx
+  0x000E08B6   call Direct3D_CreateDevice
+```
+
+Probed at the call, the engine object is real but its video fields are not set:
+
+```
+engine object = 0x0027D620   (vtable 0x00234118, so it is constructed)
+[eng+0x228] = 0   Width
+[eng+0x22c] = 0   Height
+[eng+0x200..0x240] = all zero except +0x204 = FFFFFFFF
+present params +0x08 = 30, +0x24 = 42, +0x2c = 50   (so the struct is partly
+                                                       filled — only the mode is
+                                                       missing)
+```
+
+And `AvSetDisplayMode` (kernel ordinal 3) is **never called** — 0 occurrences in
+200 kernel calls, and the bridge logs it when it fires. Only 19 distinct
+ordinals run before device creation, none of them video setup.
+
+So: a constructed engine object with an unset resolution, and no video-mode call
+at all. The game's video setup step is being skipped, and D3D faithfully
+forwarding 0x0 is the *symptom*.
+
+Next step, in order:
+
+1. `sub_000E0D40` is the function that calls the D3D init wrapper. Before it, it
+   calls `sub_0006B6F0`, `sub_000E8600`, `sub_000E8230`, `sub_0006B710`. Two of
+   those (`0x000E8600`, `0x000E8230`) are the likely video/display setup — check
+   whether they run and what they skip.
+2. Find the writer of `[engine+0x228]`. Static grep on `+ 0x228` is useless — 19
+   sites, most on unrelated objects that happen to share the offset. Needs a
+   runtime write watch; gdb attach hangs, so either fix that or add a one-shot
+   probe in candidate functions.
+3. xemu naming for `0x001DDD39` / the table at `0x001E6A7C` would still confirm
+   the display-mode reading without more probing.
 
 Method note, since it cost time: the probes that answered this were `fprintf`s
 added to the generated code at branch targets in `src/recomp/gen/recomp_0046.c`.
