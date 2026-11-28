@@ -775,8 +775,60 @@ blocker.
 
 **Open:** the DirectSound object is null at `DownloadEffectsImage`, so the title
 posts its APU command to a mailbox at `0x810` and waits for an APU that was
-never created. This is the same wall the reference port documents as "audio
-output and synchronization remain incomplete". The next question is who was
-supposed to create that object, and whether the APU side needs to answer the
-mailbox at all.
+never created. Step 11 finds why.
+
+## Step 11 — why the DirectSound object is null: `DSERR_NODRIVER`
+
+Walking the null `this` upward, one level at a time with a probe per level:
+
+| level | value |
+|---|---|
+| `sub_001F05CF` `this` | `0x00000000` |
+| `sub_001EC953` `this` | `0x00000004` |
+| `sub_001ECAD4` arg0 | `0x00000000` |
+| `DirectSoundCreate(NULL, &obj, NULL)` | returns `0x88780078`, leaves `*ppDS = 0` |
+
+`0x88780078` is `DSERR_NODRIVER`. The game calls `DirectSoundCreate` once, it
+fails, the out-pointer is never written, and every later dereference of the
+object walks off address zero — which is how the APU mailbox ended up at `0x810`.
+
+`DirectSoundCreate` only writes `*ppDS` when its worker returns `>= 0`, and the
+worker fails in `sub_001F6C4E`, which is the AC'97 codec handshake:
+
+```
+0x001F6C4E  mov  eax, [0xFEC0012C]      ; AC97 command register
+            or   eax, 2 ; write back   ; request codec access
+            ...
+0x001F6C8C  test dword [0xFEC00130], 0x100   ; codec ready?
+0x001F6C92  je   poll                        ; up to 1000 tries,
+                                             ; KeStallExecutionProcessor(20)
+0x001F6C96  xor  ebx, ebx                    ; timed out -> 0 -> DSERR_NODRIVER
+```
+
+The MCPX aperture reads as zeroes, so bit 8 of `0xFEC00130` never appears, the
+poll runs its thousand iterations and reports no driver.
+
+**The toolkit already knows this.** `xbox_memory_layout.c` sets that bit under
+`RECOMP_AC97_READY` and explains the trade-off at length: reporting the codec is
+the correct answer, but DirectSound then "hands the audio DSP a command block in
+RAM and spins until the DSP clears it, and there is no DSP here". That is
+precisely the `0x810` mailbox spin found in Step 10, arrived at independently.
+The default stays the failing path because it gets further.
+
+So the missing piece has a name: **the APU command-block handshake**. Until
+something answers it, enabling the codec trades a hang for the next problem.
+
+**With `RECOMP_AC97_READY=1`** the title now segfaults in the XAPI worker
+(`sub_000B3CA1`) a little after heap block 8, instead of spinning in audio init.
+That is further along, not a regression, and it is the next thing to look at.
+
+Two tooling notes:
+
+- **Do not debug this binary under `gdb`.** The contiguous window is requested at
+  a fixed native address; under gdb that mmap fails with `ENOMEM` and the run
+  dies on an unmapped arena, which looks like a real bug and is not. Use a core
+  dump or add probes.
+- The `SIGSEGV` handler in `src/main.c` produced no output for this crash, so the
+  fault address and guest block are not recorded. Worth fixing before the next
+  crash hunt.
 
