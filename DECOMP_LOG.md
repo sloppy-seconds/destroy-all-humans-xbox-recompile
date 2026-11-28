@@ -869,6 +869,40 @@ same missing component from two directions.
 `DownloadEffectsImage` spin for this fault, and the default path (codec absent)
 still gets further.
 
+## Step 13b — the title screen, from two fixes found after Step 13 was written
+
+Step 13 stopped with the legal screen and two open spins. Both are closed, and
+the game now reaches its **title screen** — saucer, Earth, logo, `PRESS START` —
+rendering in full 3D with textures at a real frame rate.
+
+**The audio spin was a trap race, and it is gone.** The write trap opened the
+AC'97 page, emulated the store, and closed it. A store from another thread in
+that window landed raw and nothing cleared the RR bit it raised, and the title's
+loop reads the register exactly once — so one missed clear loses the thread for
+the rest of the run. Applying the store with `pwrite()` against
+`/proc/self/mem` means the page is never writable, so every store traps and none
+can be missed. `sub_001F6F0C` left the profile completely, and the reported rate
+went from `0.00 fps` to a real number.
+
+**The graphics spin was the pushbuffer walk.** `sub_001DF2D0` compares the
+semaphore against PGRAPH `0x400B10` and spins until the fence bits agree. The
+toolkit latches that register from the kick marker — method `0x0310` on
+subchannel 5, `((pb_addr * 8 | fence & 0x1F) << 2) | (wrap & 3)` — but only in
+the DMA-engine walk, which `RECOMP_PB_WALK=dma` selects and the default does not
+use. A probe on the unhandled-method report showed the marker arriving **1018
+times** and falling through unmodelled, so `0x400B10` stayed 0 and the wait could
+only end if the semaphore were a multiple of 32.
+
+With the walk on, the latch fires, the wait disappears from the profile, and what
+is left is actual rendering: `sample_tex`, `xf_rows`, `nv2a_rc_eval`, `rc_tent`.
+
+Both are now defaulted on in `main.c`, with `RECOMP_PB_WALK=segment` and
+`RECOMP_AC97_READY=0` to compare against.
+
+**Open:** `PRESS START` needs input. The remaining rate is about 1.5 fps, which
+is emulation speed rather than a stall — the profile is spread across the
+rasterizer with nothing dominating.
+
 ## Step 13 — the AC'97 write trap was never armed on x86-64 Linux
 
 Step 12 made the crash talk. It faulted on a plain store, `mov %eax,(%rdx)`, to

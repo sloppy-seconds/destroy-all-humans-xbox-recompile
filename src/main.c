@@ -509,6 +509,22 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         else if (!strcmp(ac, "0")) unsetenv("RECOMP_AC97_READY");
     }
 
+    /* Walk the pushbuffer the way the DMA engine does, so the kick marker the
+     * title's D3D ends every submission with reaches PGRAPH 0x400B10. Without
+     * it that latch never fires, and D3D's fence wait -- compare the latch's
+     * fence bits against the submitted semaphore, spin until they agree -- only
+     * ends when the semaphore happens to be a multiple of 32, which it is not.
+     * The toolkit keeps this opt-in because the walk relies on the GPU's
+     * software-method interrupt, and a runtime that never delivers it leaves the
+     * title asleep. This one does reach it: the fence wait disappears from the
+     * profile entirely and the game gets from a static legal screen to its
+     * title screen. RECOMP_PB_WALK=segment falls back to the old behaviour. */
+    {
+        const char *w = getenv("RECOMP_PB_WALK");
+        if (!w) setenv("RECOMP_PB_WALK", "dma", 1);
+        else if (!strcmp(w, "segment")) unsetenv("RECOMP_PB_WALK");
+    }
+
     /* Unbuffered output for immediate visibility during debugging */
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
