@@ -100,6 +100,10 @@ add_executable(${PROJECT_NAME} WIN32
 # Link against the xboxrecomp umbrella target (all 6 runtime libraries)
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
 
+# The NV2A GPU model built fine on Linux all along -- libxbox_nv2a.a was being
+# produced and simply never linked, so nothing could answer a GPU register write.
+target_link_libraries(${PROJECT_NAME} PRIVATE xbox_nv2a)
+
 # Include paths for generated recomp headers
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src

@@ -114,6 +114,11 @@ static BOOL load_xbe(const char *path, void **out_data, size_t *out_size);
  * tools.disasm names the XBE entry function `entry` (detection_method
  * "entry_point"), so alias it to the name the boot sequence below calls. */
 extern void entry(void);
+
+/* NV2A GPU model (xemu-derived) in the toolkit's src/nv2a. Its header is not on
+ * the public include path, so declare it here rather than widen the toolkit's
+ * public surface for one call. */
+void nv2a_hook_init(ptrdiff_t xbox_mem_offset);
 static void xbe_entry_point(void) { entry(); }
 
 /* ── VEH crash handler ─────────────────────────────────────── */
@@ -514,6 +519,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     if (!recomp_dispatch_init())
         fprintf(stderr, "[BOOT] flat dispatch unavailable; "
                         "indirect calls will use the binary search\n");
+
+    /* GPU: route the title's NV2A register writes into the model.
+     *
+     * Without this the aperture is inert RAM: the title writes a doorbell bit,
+     * polls for the GPU to clear it, and spins forever. Direct3D_CreateDevice
+     * fails for exactly this reason and leaves D3D_g_pDevice NULL, which is
+     * where every downstream symptom came from.
+     *
+     * Must run after xbox_MemoryLayoutInit (it protects mapped guest memory)
+     * and before the entry point (the trap is registered once, here). */
+    nv2a_hook_init(g_xbox_mem_offset);
 
     /* Arm the hang watchdog. Does nothing unless RECOMP_WATCHDOG_SECS is set,
      * and must be called from this thread -- the guest registers it samples are
