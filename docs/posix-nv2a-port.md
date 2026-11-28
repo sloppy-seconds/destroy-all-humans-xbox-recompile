@@ -186,39 +186,62 @@ CDevice_InitializeFrameBuffers      -> ok      (0x001DE3A0)
 sub_001DDD39                        -> 0x80004005  E_FAIL
 ```
 
-`sub_001DDD39` walks a table of 12-byte records in the title's `.data`, starting
-at `0x001E6B78`, and looks for a record whose key's low byte equals a requested
-type. Each record is `{flags, key, target}`:
+**`sub_001DDD39` is a display-mode lookup, and it is being asked for 0x0.**
+
+It walks a table of 12-byte records in the title's `.data` (`{flags, key,
+target}`, stride 12, first record key dword at `0x001E6A7C`), looking for a
+record whose `key` low byte is the requested type and whose `target` matches a
+requested width and height. `target` is `(height << 16) | width`:
 
 ```
-[001E6A70] 88070701 00480104 01E00280
-[001E6A7C] 88070701 00490104 01E00280
-    ... 21 records, key low byte 0x04 ...
-[001E6B60] 880E0C03 01450104 021C0780
-[001E6B6C] 880E0C03 00600103 01E00280     <- key low byte 0x03: end of the run
+key=00600104 target=01E00280   ->  640 x 480
+key=00600104 target=01E002D0   ->  720 x 480
+key=01400104 target=00F00280   ->  640 x 240
+key=01450104 target=021C0780   -> 1920 x 540
+key=00650104 target=04380780   -> 1920 x 1080
 ```
 
-It wants type `4`, walks 21 records whose key *is* `4`, rejects each on a
-secondary check, reaches the `0x03` boundary and returns `E_FAIL`. The call
-parameters at that moment were `p8 = 0`, `pC = 0`, `p10 = 0x00600103`,
-`p14 = 0`.
+21 records have type `4`; the run ends at `0x001E6B6C` (`key=00600103`, type
+`3`). The secondary check is
 
-So the question is now narrow: **what is this table, and why does every
-matching record fail the secondary test?** Two concrete next steps:
+```
+0x001DDEBA   movzx edx, word [rec+4]   ; width
+0x001DDEBE   cmp   edx, [ebp+8]        ; requested width
+0x001DDEC7   movzx edx, word [rec+6]   ; height
+0x001DDECB   cmp   edx, [ebp+0xc]      ; requested height
+```
 
-1. Identify the table. The `target` column (`01E00280`, `01E002D0`, `00F00280`,
-   `04380780`, `021C0780`) and the flag bytes (`88 07 07 01`, `08 01 01 0D`,
-   `18 02 02 0E`) look like state-block descriptors with a GPU offset. Check
-   whether the XDK's D3D source or the xemu/cxbx-reconstructor naming covers
-   `0x001DDD39` and this table before reverse-engineering it from scratch.
-2. Instrument the secondary check at `0x001DDEBE` (`cmp edx, [ebp+8]`, with
-   `[ebp+8] = 0`) to see what value each record is being compared against.
+and the probed arguments were `want_lo = 0`, `want_hi = 0` against records whose
+widths are `0x0280/0x02D0/0x0780` and heights `0x01E0/0x00F0/0x0438`. Nothing
+can match. The caller at `0x001DED18` builds those from a heap struct:
 
-Method note, since it cost time: the probes that answered this were three
-`fprintf`s added to the generated code at the `jl` targets in
-`src/recomp/gen/recomp_0046.c`. Generated code is not tracked by git, so revert
-by hand, not with `git checkout`. That took three build/run cycles; gdb
-attaching to this process hangs and is not worth fighting.
+```
+this = 0x001EA598   struct = 0x0027D8B8
+[struct+0x00] = 00000000  [struct+0x04] = 00000000   <- width, height: both 0
+[struct+0x08] = 0000001E  [struct+0x0c] = 00000001
+```
+
+So the blocker is no longer the GPU model at all: **the display mode reaching
+`Direct3D_CreateDevice` has width 0 and height 0.** Find who should have filled
+that struct in — the title's own mode selection, or a video API the toolkit
+returns zeroed for — and the lookup will match.
+
+Leads, cheapest first:
+
+1. Check the *read* side of the Xbox video APIs. `AvSetDisplayMode` is bridged
+   in `kernel_bridge.c`, but a title also asks what mode is current; a zeroed
+   answer there explains this exactly.
+2. Probe the arguments of `Direct3D_CreateDevice` (0x001D8070) to see whether
+   the game itself passed 0x0 in its present parameters, which would mean D3D
+   was supposed to substitute the current mode.
+3. xemu / cxbx-reconstructor naming for `0x001DDD39` and the table at
+   `0x001E6A7C` would confirm the reading without more probing.
+
+Method note, since it cost time: the probes that answered this were `fprintf`s
+added to the generated code at branch targets in `src/recomp/gen/recomp_0046.c`.
+Generated code is **not** tracked by git, so revert by hand, not with
+`git checkout`. A handful of build/run cycles; gdb attaching to this process
+hangs and is not worth fighting.
 
 ### Solved since the last status: the back-end write semaphore
 
