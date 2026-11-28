@@ -927,3 +927,72 @@ byte-identical across 205 flips, so the loop runs and presents but the game
 state is not progressing, and the reported rate is under 2 fps. Next question is
 what the screen is waiting on — a timer, an APU audio callback, or input.
 
+## Step 14 — what the legal screen is waiting on: two spins, one of them a race
+
+`RECOMP_SELF_PROFILE` named the cost directly instead of leaving it to be
+inferred. Two guest busy-waits dominate, and which one you see depends on the
+configuration, because each one hides the other.
+
+**The audio one, `sub_001F6F0C`.** Its shape is a codec transaction:
+
+```
+mov  byte ptr [eax - 0x13ffef5], 2   ; raise RR on a bus-master channel
+mov  cl, byte ptr [eax - 0x13ffef5]
+and  cl, 2
+test cl, cl
+jne  <itself>                         ; wait for the controller to drop it
+```
+
+The loop body is `test`/`jne` on a register that nothing reloads. It is not a
+poll — it reads once. If that one read returns RR set, the thread is gone
+forever, and nothing downstream can notice because the other threads carry on.
+
+The emulator clears RR when it services a trapped write, and a probe on the
+store showed it working: `wr guest=0xFEC0011B now=0`, the byte already back to
+zero immediately after the title wrote 2. Across ~1700 calls, exactly **one**
+came back `now=2` — and that one is where a worker never returned from.
+
+The window is inherent to the design. To apply an emulated store the handler must
+make the page writable, and while it is writable a store from another thread is
+not trapped, so RR is left set in memory with nothing left to clear it. The
+toolkit comments call this residual out and assume it cannot happen because
+DirectSound's init is single-threaded; here it happens on every run, at the same
+place, and `RECOMP_GUEST_LOCK=1` does not prevent it.
+
+So this is not a tuning problem. The trap needs the guest-visible page to be
+read-only *permanently*, with the handler applying stores through a second,
+writable mapping of the same pages (memfd, mapped twice, one alias `PROT_READ`
+for the title and one `PROT_READ|PROT_WRITE` for the emulator). Then no store is
+ever invisible and there is no window to lose one in.
+
+Also landed here, though it did not by itself move this: `ac97_clear_reset_bits`
+now clears RR at the offset that was actually written, not only at the fixed
+sweep of channel control bytes at `+0x0B..+0x7B`. The sweep is a guess at how
+many channels exist, and every title that walks a wider table re-creates the
+spin the toolkit had already hit once for a channel at `+0x60`.
+
+**The graphics one, `sub_001DF2D0`.** Visible when the audio thread has not hung
+and `RECOMP_FENCE_EMU` is off:
+
+```
+mov  edx, [esi + 0x934]        ; NV2A registers
+mov  edi, [esi + 0x30]         ; the semaphore we publish at 0x8080C000
+L:mov  eax, [edx + 0x400b10]   ; pushbuffer pointer register
+   mov  ecx, [edi]
+   shl  ecx, 2
+   xor  ecx, eax
+   test cl, 0x7c
+   jne  L                       ; wait for the GPU to catch up
+```
+
+This is the pushbuffer fence: the title waits for the emulated GPU's pointer to
+reach what it submitted. It is the same wait `D3D_BlockOnTime` had, reached from
+the other side, and `RECOMP_FENCE_EMU=1` does silence it — but it brings the
+audio spin back, so it is trading one for the other rather than solving either.
+The real question is why `[PB] 0 pushbuffer calls followed` while 3900 draws
+still arrive: the methods are getting to the rasterizer by a path that does not
+advance the pointer this wait inspects.
+
+**Open:** the writable-alias AC'97 page. It is the smaller of the two and it is
+the one that hangs a thread outright.
+
