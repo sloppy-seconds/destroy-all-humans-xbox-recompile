@@ -828,7 +828,44 @@ Two tooling notes:
   a fixed native address; under gdb that mmap fails with `ENOMEM` and the run
   dies on an unmapped arena, which looks like a real bug and is not. Use a core
   dump or add probes.
-- The `SIGSEGV` handler in `src/main.c` produced no output for this crash, so the
-  fault address and guest block are not recorded. Worth fixing before the next
-  crash hunt.
+- The `SIGSEGV` handler in `src/main.c` produced no output for this crash. Step 12
+  fixes that, and the first thing it reported was the answer to this step.
+
+## Step 12 — the crash handler was silent, and what it said once fixed
+
+The handler was correct but fragile in three independent ways, each of which was
+sufficient on its own to lose a report:
+
+1. It called the indirect-branch dump before printing. That dump takes locks,
+   and `print_guest_context` walks guest memory; with `SA_NODEFER` either one
+   dying in the handler kills the report. The report now comes first.
+2. `sigaltstack` is per-thread, so the alternate stack installed from `main`
+   covered only `main`. A worker faulting on its own stack had nowhere to run.
+   Fixed in the compat layer's thread trampoline (`alt-stack-per-thread`).
+3. The MMIO dispatcher attributes a fault by address and can claim one that is
+   not an MMIO access, reporting "handled" and resuming. Printing after that
+   decision meant a misattributed fault produced nothing at all.
+
+A normal run takes **zero** MMIO faults, so printing before the decision costs
+nothing and the report is now unconditional.
+
+The first thing it printed answered Step 11's next blocker:
+
+```
+[CRASH] signal 11 at RIP=0x2fbd589, fault addr=0x7F421FE01100 (access)
+  Xbox regs: eax=0x00000000 ecx=0x00F7FC02 edx=0x01111214 esp=0x00F7FC2C
+  Xbox regs: ebx=0x0000029B esi=0x00000000 edi=0x7FF8FFF2
+  Xbox VA of fault: 0xFE801100
+[CRASH] attributed to MMIO, resuming
+```
+
+`0xFE801100` is the **APU / XMA window** — the DSP. With the codec reported
+ready, DirectSound proceeds to hand the DSP a command block through its
+registers, which is the handshake the toolkit said does not exist. The
+independent probe from Step 10 and the toolkit's own comment now agree on the
+same missing component from two directions.
+
+**Open:** answer the APU handshake. Until then `RECOMP_AC97_READY` trades the
+`DownloadEffectsImage` spin for this fault, and the default path (codec absent)
+still gets further.
 

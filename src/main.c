@@ -49,6 +49,7 @@
 #include <sys/ucontext.h>
 #include <elf.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -356,13 +357,20 @@ static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
     rip = (void *)uc->uc_mcontext.pc;
 #endif
 
-    if (xbox_PosixMmioFault(ucv, fault))
-        return;     /* decoded and stepped over: resume */
-
-    /* A title that dies mid-boot is exactly the one whose indirect-branch
-     * targets you want, so the observations go out before the report. */
-    RECOMP_ICALL_FEEDBACK_DUMP();
-
+    /* The report is the first thing, before anything that can block, fault or
+     * decide the fault was not a crash at all. Three separate ways this used to
+     * lose a real segfault:
+     *
+     *   - the indirect-branch dump takes locks, and print_guest_context walks
+     *     guest memory; with SA_NODEFER either dying here kills the report.
+     *   - the MMIO dispatcher attributes a fault by address, and a worker that
+     *     overran its host stack faulted somewhere it accepted as an aperture.
+     *     It reported "handled", the handler resumed, and the title died with
+     *     no record of the fault that started it. A normal run takes no MMIO
+     *     faults at all, so saying the report first costs nothing.
+     *   - a worker overflowing its stack has no stack left to run a handler on;
+     *     that is what the alternate stack in install_crash_handler and in the
+     *     compat layer's thread trampoline is for. */
     fprintf(stderr, "[CRASH] signal %d at RIP=%p, fault addr=0x%lX (%s)\n",
             sig, rip, (unsigned long)fault,
             si->si_code == SEGV_ACCERR ? "access" :
@@ -373,6 +381,17 @@ static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
             g_ebx, g_esi, g_edi);
     fprintf(stderr, "  Xbox VA of fault: 0x%08X\n",
             (uint32_t)(fault - (uintptr_t)g_xbox_mem_offset));
+    fflush(stderr);
+
+    if (xbox_PosixMmioFault(ucv, fault)) {
+        fprintf(stderr, "[CRASH] attributed to MMIO, resuming\n");
+        fflush(stderr);
+        return;     /* decoded and stepped over: resume */
+    }
+
+    /* A title that dies mid-boot is exactly the one whose indirect-branch
+     * targets you want, so the observations still go out. */
+    RECOMP_ICALL_FEEDBACK_DUMP();
     print_guest_context(rip);
     fflush(stderr);
 
@@ -399,9 +418,23 @@ static void posix_terminate_handler(int sig)
 static void install_crash_handler(void)
 {
     struct sigaction sa;
+    /* A guest thread that overruns its own stack faults on the very stack the
+     * handler would need to run on, and the report is lost with it. An
+     * alternate stack is the only way to hear about that class of crash, and
+     * guest threads run on stacks the title sized, not the host. */
+    static char alt_stack[128 * 1024];
+    stack_t ss;
+
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = alt_stack;
+    ss.ss_size = sizeof(alt_stack);
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) != 0)
+        fprintf(stderr, "[CRASH] sigaltstack failed: %s\n", strerror(errno));
+
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = posix_fault_handler;
-    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS,  &sa, NULL);
