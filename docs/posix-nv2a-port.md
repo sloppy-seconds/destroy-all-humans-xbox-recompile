@@ -146,32 +146,105 @@ the fence hack had been papering over it.
 
 ### Current blocker
 
-Guest waits in `sub_001DEFC0` (called from `sub_001DE940`, inside
-`Direct3D_CreateDevice`) while the model reports:
+`Direct3D_CreateDevice` still returns an error, but it now fails **later**, and
+the reason has changed. The wait that used to stop it is gone.
 
-    [NV2A] DMA_PUT = 0x00000000  DMA_GET = 0x00000000
+What the guest does now (gdb backtrace, stable across samples):
 
-The title's pushbuffer pointer never reaches the model's PFIFO channel, so
-nothing is consumed and the wait never completes.
+```
+D3DDevice_SetRenderState_CullMode -> D3DDevice_MakeSpace -> D3D_MakeRequestedSpace_8
+    -> CDevice_KickOff            ; spins on [dev+0x1C28 + 0x100410] bit 0x10000
+```
+
+That spin is a *consequence*, not the cause: `D3D_g_pDevice` is `NULL` by then,
+so `[[0x1E8968]+0x1C28]` reads garbage and the doorbell test can never settle.
+The publisher thread logs the real sequence:
+
+```
+[NV2A] D3D_g_pDevice = 0x001E8970
+[NV2A] back-end write semaphore -> 0x8080C000 (device+0x30)
+[NV2A] D3D_g_pDevice = 0x00000000      <- CreateDevice failed and cleaned up
+```
+
+`Direct3D_CreateDevice` (0x001D8070) is thin: it sets `D3D_g_pDevice = 0x1E8970`,
+calls `sub_001DE940`, and on a negative return calls `sub_001DEE10`, zeroes the
+0x928-byte device and puts `D3D_g_pDevice` back to 0. So the question is now
+*which step of `sub_001DE940` returns the error*.
 
 ### Where to look next
 
-`DMA_PUT` is **not** an MMIO aperture register. It lives in the PFIFO channel
-USER page in guest RAM — see `src/kernel/xbox_memory_layout.c:478` ("Software
-writes DMA_PUT and spins until the GPU..."). Two things to reconcile:
+The log lines between the device appearing and disappearing:
 
-1. The watchdog previously printed `NV2A USER PUT=0080D280 GET=0080D280`, so the
-   channel USER page in guest memory *does* hold a real PUT. Something is
-   reading a different location, or reading before the title writes it.
-2. `src/kernel/nv2a_pb_exec.c` and `nv2a_pb_scan.c` already implement a
-   pushbuffer scanner that reads `DMA_PUT` from the channel and consumes up to
-   it. That is very likely the intended mechanism and it is not enabled here.
-   **Read these two files before modelling anything new** — the answer is
-   probably already in the toolkit, which is how the last two dead ends got
-   solved.
+```
+[CONTIG] refused: caller 0x000B43B2 size=33554432   (32 MB)
+[CONTIG] refused: caller 0x000B43B2 size=16777220   (16 MB + 4)  x2
+[CONTIG] refused: caller 0x000B43B2 size=4292870144 (0xFFD00000 -- nonsense, a
+                                                     size derived from a failure)
+[CONTIG] t=0.0s alloc 0x8080D000 2048 KB: in use 51252 KB of the 64 MB window
+```
+
+Four contiguous allocations are refused immediately before the device is torn
+down, and the window is already ~50 MB committed when the title asks for 32 MB.
+`xbox_ContiguousAllocEx` returning 0 is a real out-of-space answer, not a
+policy refusal. So the lead is the **contiguous memory budget**, not the GPU:
+
+1. Find what committed ~50 MB of the 64 MB window before D3D asked (22
+   allocations; the big ones are 16 MB, 16 MB, 8 MB, 4 MB, 2 MB).
+2. Check whether the title's own 32 MB request is even satisfiable on a 64 MB
+   Xbox, i.e. whether the toolkit is over-reserving.
+3. Only then re-check `sub_001DE940`: its three `jl` failure exits follow
+   `sub_001DF080` (allocates the ring; returns `0x8007000E` = `E_OUTOFMEMORY`
+   on failure), `sub_001DE3A0` and `sub_001DDD39`.
+
+Note on method: `sub_001DF080` is where `dev+0x2C = 5` and `[dev+0x30] = 3`
+come from, so the two numbers the fence wait compares are both set there. The
+ring allocation it does *succeeded* (0x8080D000), which is why the semaphore
+path works at all.
+
+### Solved since the last status: the back-end write semaphore
+
+`DMA_PUT` reaching RAM (previous section) made the pushbuffer scanner work:
+the init segment (physical `0x80D000..0x80D280`) decodes cleanly -- 160 words,
+123 distinct (subchannel, method) pairs, **0 unrecognised**, so the walk stayed
+in step with the stream.
+
+What was still missing: `D3D_BlockOnTime` (0x001DF560) spins on a word only the
+GPU writes:
+
+```
+edx = [dev+0x30]; esi = [dev+0x2C]; eax = esi - want
+do { ecx = [edx]; } while (eax < esi - ecx);      // until [edx] >= want
+```
+
+Measured: the word at `0x8080C000` sat at 3 and the title wanted 5. The title
+had already said what it should be -- the segment ends with
+`sub0 m=0x1D70 param=0x00000005`, `NV097_BACK_END_WRITE_SEMAPHORE_RELEASE`,
+preceded by `NV097_SET_SEMAPHORE_OFFSET (0x1D6C) = 0`. The toolkit's executor
+implements that method but `nv2a_pb_set_semaphore_target()` -- the hook
+`nv2a_backend.h` provides for exactly this -- had never been called, so the
+release went nowhere.
+
+Fix, in the project (the device layout is title-specific):
+
+- `dah_nv2a_sem_start()` publishes `*(D3D_g_pDevice + 0x30)` as the semaphore
+  target; the executor then writes the title's own release, in pushbuffer
+  order.
+- `main.c` defaults `RECOMP_PB_EXEC` on (the toolkit tests presence, so `=0`
+  is unset rather than set).
+- The Route A mirror (`dah_fence_emu_start`) is now opt-in via
+  `RECOMP_FENCE_EMU=1`. Mirroring the submitted counter is what the toolkit's
+  own comment at `nv2a_pb_exec_method` warns about: it makes the semaphore and
+  the kick marker's fence bits disagree.
+
+Verified: `0x8080C000` now reads 5, `D3D_BlockOnTime` no longer hangs, and
+`Direct3D_CreateDevice` gets past the wait that used to be the end of the road
+and on to the failure described above. Poking 5 into the word by hand produced
+the same advance, which is what confirmed the two ends of the handshake matched.
 
 Useful knobs: `RECOMP_NV2A_TRACE=1` logs trapped register writes with previous
-value; `RECOMP_FENCE_EMU=0` disables the now-superseded fence hack.
+value; `RECOMP_PB_SCAN=1` decodes the init segment; `RECOMP_FENCE_EMU=1` is the
+only way back to the superseded fence hack. Run it with no environment at all —
+`RECOMP_PB_EXEC` and the NV2A trap are on by default now.
 
 ### Housekeeping still owed
 

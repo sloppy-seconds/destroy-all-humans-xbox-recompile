@@ -416,6 +416,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     (void)lpCmdLine;
     (void)nCmdShow;
 
+    /* The pushbuffer executor is what makes the GPU side of this title work:
+     * it is how the back-end write semaphore gets released and how methods
+     * reach the model at all (see dah_nv2a_sem_start in recomp_manual.c). The
+     * toolkit leaves it opt-in because executing a pushbuffer writes guest
+     * memory; this project needs it, so default it on. RECOMP_PB_EXEC=0 turns
+     * it back off -- the toolkit tests presence, not value, so "0" has to be
+     * removed rather than set. Must happen before the NV2A ack thread first
+     * polls, which is why it is here and not next to the call below. */
+    {
+        const char *pb = getenv("RECOMP_PB_EXEC");
+        if (!pb) setenv("RECOMP_PB_EXEC", "1", 1);
+        else if (!strcmp(pb, "0")) unsetenv("RECOMP_PB_EXEC");
+    }
+
     /* Unbuffered output for immediate visibility during debugging */
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -548,9 +562,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     /* Route A for the D3D fence: advance the GPU write-back slot so
      * D3D_BlockOnTime stops waiting on hardware that is not here. Renders
-     * nothing; see the comment at dah_fence_emu_start() in recomp_manual.c. */
+     * nothing; see the comment at dah_fence_emu_start() in recomp_manual.c.
+     * Off by default now -- superseded by the semaphore publisher below. */
     extern void dah_fence_emu_start(void);
     dah_fence_emu_start();
+
+    /* Tell the pushbuffer executor where the title's GPU semaphore word is, so
+     * its BACK_END_WRITE_SEMAPHORE_RELEASE lands where D3D_BlockOnTime is
+     * looking. This is the honest version of the mirror above. */
+    extern void dah_nv2a_sem_start(void);
+    dah_nv2a_sem_start();
 
     printf("\nStarting game...\n");
     fflush(stdout);

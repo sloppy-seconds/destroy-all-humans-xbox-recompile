@@ -199,27 +199,15 @@ void recomp_unimpl(const char *text, uint32_t va)
     if (stop) abort();
 }
 
-/* ── NV2A fence write-back emulation ──────────────────────────────────────
+/* ── NV2A fence write-back mirroring (superseded, opt-in) ─────────────
  *
- * D3D_BlockOnTime spins waiting for the GPU write-back slot to catch up with
- * the device's submitted-work counter. Measured on this title: the slot at
- * 0x8080C000 sat at 3 while device+0x2C wanted 7, and nothing ever moved it,
- * because there is no GPU here to move it. Boot stalls in
- * D3D_KickOffAndWaitForIdle forever.
- *
- * The toolkit's nv2a_ack_thread already commits to the position that all
- * submitted pushbuffer work completes instantly -- it copies DMA_PUT into
- * DMA_GET every tick. This extends that same policy one field further: mirror
- * the device progress counter into the write-back slot the title polls.
- *
- * This is a deliberate emulation shortcut, NOT GPU emulation. It unblocks
- * guest logic and renders nothing; expect a black screen past this point.
- * Real rendering needs a pushbuffer executor (RECOMP_PB_EXEC, or something
- * like the reference project's D3D11 pgraph).
+ * Crude predecessor of the back-end write semaphore below: it copies the
+ * device's submitted-work counter into the word D3D_BlockOnTime polls, with no
+ * reference to what the pushbuffer actually asked for. Kept only as a fallback
+ * and for comparison runs; RECOMP_FENCE_EMU=1 turns it on.
  *
  * Title-specific: D3D_g_pDevice is at 0x1E8968 in this XBE, named by
  * XbSymbolDatabase. That is why this lives in the project and not the toolkit.
- * Disable with RECOMP_FENCE_EMU=0.
  */
 
 #include <pthread.h>
@@ -275,8 +263,12 @@ void dah_fence_emu_start(void)
     pthread_t t;
     const char *off = getenv("RECOMP_FENCE_EMU");
 
-    if (off && *off && *off == '0') {
-        fprintf(stderr, "  [FENCE] write-back emulation disabled (RECOMP_FENCE_EMU=0)\n");
+    /* Superseded by the back-end write semaphore below, which writes what the
+     * title asked for instead of what its counter says. Opt-in now, kept only
+     * as a fallback and for comparison runs. */
+    if (!off || *off != '1') {
+        fprintf(stderr, "  [FENCE] write-back mirroring off (superseded by the"
+                " back-end semaphore; RECOMP_FENCE_EMU=1 to force)\n");
         return;
     }
     if (g_fence_run) return;
@@ -291,4 +283,93 @@ void dah_fence_emu_start(void)
     fprintf(stderr, "  [FENCE] write-back emulation active (D3D_g_pDevice @0x%08X)\n",
             DAH_D3D_G_PDEVICE);
     fflush(stderr);
+}
+
+/* ── NV2A back-end write semaphore ────────────────────────────────────
+ *
+ * D3D_BlockOnTime spins on a word in guest RAM that only the GPU writes:
+ *
+ *     edx = [dev+0x30];  esi = [dev+0x2C];  eax = esi - want
+ *     do { ecx = [edx]; } while (eax < esi - ecx);     // until [edx] >= want
+ *
+ * Measured here (gdb, guest memory): dev = 0x1E8970, the word it polls is
+ * 0x8080C000, it sat at 3, and the title wanted 5. Nothing moved it, so boot
+ * stopped in D3D_KickOffAndWaitForIdle inside Direct3D_CreateDevice.
+ *
+ * The title already says what the value should be. Each kick ends with
+ * NV097_BACK_END_WRITE_SEMAPHORE_RELEASE (subchannel 0, method 0x1D70)
+ * carrying the value, preceded by NV097_SET_SEMAPHORE_OFFSET (0x1D6C) which
+ * this title sets to 0 -- the first init pushbuffer (physical 0x80D000..
+ * 0x80D280) ends `sub0 m=0x1D70 param=0x00000005`, which is exactly the 5 the
+ * wait needed. Poking 5 into the word with gdb walked the guest straight on to
+ * D3DDevice_SetRenderState_CullMode, so the wait and the release are the same
+ * handshake seen from the two ends.
+ *
+ * The toolkit's pushbuffer executor already implements the release; it only
+ * needs to be told where the semaphore lives, because on real hardware the
+ * address comes from a DMA object the executor does not resolve through RAMIN
+ * (see nv2a_backend.h). The device struct holds that pointer, and reading it
+ * is title-specific, so it belongs here and not in the toolkit.
+ *
+ * This is deliberately not the mirror above: the value written is the title's
+ * own release, in pushbuffer order, so the semaphore and the kick marker's
+ * fence bits tell the same story. Mirroring the submitted counter instead is
+ * what the toolkit's comment at nv2a_pb_exec_method warns about.
+ *
+ * Requires the executor, i.e. RECOMP_PB_EXEC; main.c turns it on.
+ */
+
+/* Where the title's BACK_END_WRITE_SEMAPHORE_RELEASE values have to land.
+ * Declared rather than included: nv2a_backend.h is not on this target's
+ * include path, same reason as g_xbox_mem_offset above. */
+extern void nv2a_pb_set_semaphore_target(uint32_t guest_va);
+
+#define DAH_DEV_SEM_PTR 0x30u   /* device field: pointer to the GPU's semaphore word */
+
+static volatile int g_sem_run;
+
+static void *dah_sem_thread(void *arg)
+{
+    uint32_t published = 0;
+    uint32_t last_dev = 0;          /* 0 before the title creates the device */
+
+    (void)arg;
+    while (g_sem_run) {
+        uint32_t dev = FENCE_MEM32(DAH_D3D_G_PDEVICE);
+        if (dev != last_dev) {
+            /* Worth a line: a device that appears and then disappears is
+             * Direct3D_CreateDevice failing and cleaning up after itself,
+             * which is a different bug from the one this thread fixes. */
+            fprintf(stderr, "  [NV2A] D3D_g_pDevice = 0x%08X\n", dev);
+            fflush(stderr);
+            last_dev = dev;
+        }
+        if (fence_addr_mapped(dev)) {
+            uint32_t sem = FENCE_MEM32(dev + DAH_DEV_SEM_PTR);
+            if (sem != published && fence_addr_mapped(sem)) {
+                published = sem;
+                nv2a_pb_set_semaphore_target(sem);
+                fprintf(stderr, "  [NV2A] back-end write semaphore -> 0x%08X"
+                        " (device+0x%X)\n", sem, DAH_DEV_SEM_PTR);
+                fflush(stderr);
+            }
+        }
+        usleep(1000);
+    }
+    return NULL;
+}
+
+void dah_nv2a_sem_start(void)
+{
+    pthread_t t;
+
+    if (g_sem_run) return;
+    g_sem_run = 1;
+    if (pthread_create(&t, NULL, dah_sem_thread, NULL) != 0) {
+        g_sem_run = 0;
+        fprintf(stderr, "  [NV2A] could not start the semaphore publisher;"
+                " D3D fence waits will hang\n");
+        return;
+    }
+    pthread_detach(t);
 }
