@@ -609,3 +609,79 @@ the ack was once removed because the field read garbage, which turned out to be
 a downstream symptom of an ordinal with no `stdcall_args_for_ordinal()` entry
 walking `esp` wrong.
 
+## Step 9 — `Direct3D_CreateDevice` fails with `E_FAIL`: the console EEPROM
+
+The hang moved. `D3D_BlockOnTime` now returns (the back-end write semaphore at
+`0x8080C000` reads the released value), and execution reaches
+`Direct3D_CreateDevice` at `0x001D8070`. That call returned `0x80004005`
+(`E_FAIL`) and the game stopped there.
+
+Working inwards from the failure, `sub_001DE940` has three `jl` exits. The first
+two succeed; `sub_001DDD39` is the one that fails. It is a display-mode lookup
+over the 12-byte record table at `0x001E6A7C`, where each record's target field
+encodes `(height << 16) | width` — 640x480, 720x480, 640x240, 1920x540,
+1920x1080. The caller asked for **0 x 0**, which nothing in that table can match.
+
+The zeros came from the game's own engine object at `0x0027D620`: `[eng+0x228]`
+(Width) and `[eng+0x22c]` (Height) were never written. `sub_000E06F0` builds the
+present parameters from those two fields at `0x000E0847` and calls
+`Direct3D_CreateDevice` at `0x000E08B6`, so a zero width is not a cosmetic
+problem — it is what kills device creation.
+
+Nothing in the recompiled guest wrote those fields, and finding the writer needed
+a watchpoint on a guest address, which the recompiler cannot do: `gdb` attaching
+to `dah_recomp` hangs, and the generated code is not git-tracked, so probe sweeps
+have to be hand-reverted.
+
+### Driving xemu instead
+
+xemu (flatpak `app.xemu.xemu`, QEMU 10.2) runs the same disc and accepts QEMU
+arguments, which turns it into a debugger for the real game:
+
+    flatpak run app.xemu.xemu -S -gdb tcp::1234 -monitor tcp::4444,server,nowait
+
+- `-S` starts the machine frozen, so `gdb` can set breakpoints before the title
+  runs. Without it the stub does not halt on attach and `continue` fails with
+  "Cannot execute this command while the target is running".
+- xemu already creates an empty `ide0-cd1`, so a second `-drive index=1` on the
+  command line is rejected. Mount the disc through the monitor instead:
+  `change ide0-cd1 "<path>.iso"` (works while `paused (prelaunch)`).
+- `WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000` is enough to get a
+  GL context in a headless agent shell.
+
+The disc build and the recompiled XBE share addresses — `0x001D8070` reads
+`a1 1c b1 1e 00 85 c0 75`, byte for byte the disassembly of
+`Direct3D_CreateDevice` — so guest addresses are portable between the two.
+
+A hardware watchpoint on `0x0027D848` (`eng+0x228`) caught the writer:
+
+    0xe07e5: movl $0x280,0x228(%esi)     ; 640
+    0xe07f5: mov    %eax,0x22c(%esi)      ; 480
+
+Reached from `0x000E076B`, gated on the return value of `sub_00142EB9`:
+`1`, `2` or `3` takes the 640x480 path, anything else jumps to `0xE0847` and
+leaves both fields at zero. On xemu the game got **1**.
+
+`sub_00142EB9` is a wrapper for `ExQueryNonVolatileSetting(0x103, ...)` returning
+byte 1 of the buffer. `0x103` is the config-block-1 id for the **AvRegion**,
+which the toolkit did not implement — the index fell through to the default arm
+and returned four zero bytes.
+
+    xemu, at 0x142ED8:  Type = 4, Value = 00 01 40 00   -> byte 1 = 1
+    ours, default arm:  Value = 00 00 00 00             -> byte 1 = 0
+
+Fixed in the toolkit (`fix/xc1-av-region`, `c5487fb`): answer `XC1_AV_REGION`
+with `0x00400100`, the value a retail NTSC console reports.
+
+**Result:** `Direct3D_CreateDevice` succeeds. `D3D_g_pDevice = 0x001E8970`, the
+back-end semaphore is published, `KeConnectInterrupt` connects the NV2A handler
+at `0x001E0CC0`, and the 640x480 double buffer is allocated at `0x80A10000`
+(2400 KB, pitch 2560). The title now runs past device creation and stays alive
+for the whole observation window instead of failing.
+
+**Open:** nothing is drawn yet — `[PB] 0 pushbuffer calls followed`, `draws 0`,
+and 229 unhandled methods across 140 distinct ids. Separately, caller `0x000B43B2`
+asks the contiguous arena for 32 MB, then 16 MB, then an implausible
+4292870144 bytes; the arena is at 56 MB of 64 MB, so those are refused. The game
+survives all of it, so they are still not the blocker.
+
