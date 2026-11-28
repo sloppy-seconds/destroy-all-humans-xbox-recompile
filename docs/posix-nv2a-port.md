@@ -121,6 +121,68 @@ delete it once that has held.
    `X1`, `X1001` exist), and `src/video/` (`fb_present_sdl.c`, `gpu_present.c`,
    `video_pump.c`) is unbuilt today and is a separate milestone.
 
+## STATUS — POSIX trap landed, device creation fixed
+
+Items 1–5 are done and committed. Submodule `fix/posix-xinput-symbol-collision`:
+
+- `a8999a3` POSIX VEH over sigaction (also un-inerts the AC97 and watchpoint traps)
+- `6f514f0` NV2A POSIX register trap
+
+Project: `be2a8d8` links `xbox_nv2a` and calls `nv2a_hook_init`.
+
+Measured effect, with `RECOMP_FENCE_EMU=0` so the Route A hack is not propping
+anything up:
+
+| | before | after |
+|---|---|---|
+| `Direct3D_CreateDevice` | `0xFFF9FE30` (fail) | proceeds |
+| `D3D_g_pDevice` | `0` | `0x1e8970` |
+| device NV2A base | `0` | `0xFD000000` |
+| boot log | static at 548 lines | growing |
+| GPU register traffic | none reached a model | PFB, PVIDEO, PRAMDAC, PCRTC, PMC/PBUS |
+
+So the hypothesis was right: the CreateDevice failure was unemulated MMIO, and
+the fence hack had been papering over it.
+
+### Current blocker
+
+Guest waits in `sub_001DEFC0` (called from `sub_001DE940`, inside
+`Direct3D_CreateDevice`) while the model reports:
+
+    [NV2A] DMA_PUT = 0x00000000  DMA_GET = 0x00000000
+
+The title's pushbuffer pointer never reaches the model's PFIFO channel, so
+nothing is consumed and the wait never completes.
+
+### Where to look next
+
+`DMA_PUT` is **not** an MMIO aperture register. It lives in the PFIFO channel
+USER page in guest RAM — see `src/kernel/xbox_memory_layout.c:478` ("Software
+writes DMA_PUT and spins until the GPU..."). Two things to reconcile:
+
+1. The watchdog previously printed `NV2A USER PUT=0080D280 GET=0080D280`, so the
+   channel USER page in guest memory *does* hold a real PUT. Something is
+   reading a different location, or reading before the title writes it.
+2. `src/kernel/nv2a_pb_exec.c` and `nv2a_pb_scan.c` already implement a
+   pushbuffer scanner that reads `DMA_PUT` from the channel and consumes up to
+   it. That is very likely the intended mechanism and it is not enabled here.
+   **Read these two files before modelling anything new** — the answer is
+   probably already in the toolkit, which is how the last two dead ends got
+   solved.
+
+Useful knobs: `RECOMP_NV2A_TRACE=1` logs trapped register writes with previous
+value; `RECOMP_FENCE_EMU=0` disables the now-superseded fence hack.
+
+### Housekeeping still owed
+
+- Route A fence hack (`dah_fence_emu_start` in `src/recomp_manual.c`) should be
+  deleted once a full boot holds without it.
+- `RECOMP_ABI_CHECK` is still on in `CMakeLists.txt`; costs 3 compares per call.
+- `analysis/seeds_all.json`, `seeds_d3d.json`, `seeds_tailjmp.json` are obsolete
+  workarounds, still on disk.
+- DECOMP_LOG.md still carries the disproved DMA-channel theory.
+
+
 ## Risks
 
 - **Decoder portability.** `decode_and_handle` may lean on Windows `CONTEXT` field
