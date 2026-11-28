@@ -440,6 +440,25 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         else if (!strcmp(pb, "0")) unsetenv("RECOMP_PB_EXEC");
     }
 
+    /* Destroy All Humans sizes its memory pools by probing the contiguous
+     * arena: it allocates 2, 4, 8 ... doubling, frees each probe, and halves on
+     * the first refusal to find the largest block it can have. The toolkit
+     * leaves real reclaim opt-in (RECOMP_HEAP_RECLAIM) because freeing for real
+     * shifts every later allocation address in every title that frees, and a
+     * kept-but-owned free is harmless for a title that never gives memory back.
+     * Here it is not harmless: without real frees the probe hoards the arena it
+     * is measuring, concludes 16 MB is the largest block, and every allocation
+     * after it fails. The title then hands a null destination and a garbage
+     * count to a rep movsd in DirectSound's DownloadEffectsImage and burns a
+     * core for a minute on a 4-billion-dword copy. With reclaim the probe
+     * settles on 49 MB, the pool lands, and the spin is gone.
+     * RECOMP_HEAP_RECLAIM=0 turns it off to compare. */
+    {
+        const char *hr = getenv("RECOMP_HEAP_RECLAIM");
+        if (!hr) setenv("RECOMP_HEAP_RECLAIM", "1", 1);
+        else if (!strcmp(hr, "0")) unsetenv("RECOMP_HEAP_RECLAIM");
+    }
+
     /* Unbuffered output for immediate visibility during debugging */
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);

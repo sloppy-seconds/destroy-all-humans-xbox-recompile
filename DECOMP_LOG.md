@@ -685,3 +685,62 @@ asks the contiguous arena for 32 MB, then 16 MB, then an implausible
 4292870144 bytes; the arena is at 56 MB of 64 MB, so those are refused. The game
 survives all of it, so they are still not the blocker.
 
+*(This last sentence was wrong — see Step 10. The refusals were the blocker, and
+the implausible size was a symptom rather than a curiosity.)*
+
+## Step 10 — the DirectSound spin: contiguous frees were not reclaiming
+
+After device creation the title stopped making progress with a guest thread at
+99.9% CPU. `RECOMP_TRACE_PROFILE` could not localise it: it counts calls, and a
+function entered once that then loops for a minute is invisible to a call
+counter. So `src/main.c` gained `RECOMP_SELF_PROFILE=<ms>`, an `ITIMER_PROF`
+sampler that names the guest function owning the host PC — the generated
+functions are named after the guest address they were translated from.
+
+Two traps on the way, both worth knowing about:
+
+- `dladdr()` from a signal handler deadlocks on the dynamic loader's lock. The
+  symbol table is now built once at startup from this executable's own ELF
+  symtab, so the report is async-signal-safe.
+- `dladdr()` resolves through `.dynsym`, and the generated functions are only in
+  `.symtab`, so every guest block came back unsymbolicated. `-Wl,--export-dynamic`
+  fixes this for the sampler and for the crash handler, which had the same blind
+  spot.
+
+The sampler named `sub_001F05CF` at 61.8% — inside `IDirectSound_DownloadEffectsImage`.
+A probe at its `rep movsd` gave the answer directly:
+
+```
+[REP] ecx=4269988440  esi=00004740  edi=00000000
+```
+
+A copy of 0xFEDE12B8 dwords, about 16 GB, into a null destination. Not a hang —
+a loop that will not finish, because the size and the destination both came from
+buffers that were never allocated.
+
+**Why they were null.** `0x000B4383` is a thin wrapper over
+`MmAllocateContiguousMemoryEx`, and its caller `sub_000D80B0` is a binary search
+for the largest contiguous block: allocate `base + probe`, **free it**, double;
+on refusal halve and add. Logging the frees as well as the allocations
+(`RECOMP_CONTIG_CALLERS`) showed the frees being *accepted* and nothing coming
+back — `xbox_ContiguousFree` returns "I own this" without releasing pages unless
+`RECOMP_HEAP_RECLAIM` is set, which the toolkit leaves opt-in because real
+reclaim moves every later allocation address in every title that frees.
+
+So the probe measured an arena it was filling, concluded 16 MB was the largest
+block available, and every allocation after it failed — including DirectSound's.
+The `4292870144` request was the title's own arithmetic going negative after
+those refusals (`0xFFE00000`), not a separate mystery.
+
+**Fix:** `src/main.c` defaults `RECOMP_HEAP_RECLAIM` on for this title, with
+`RECOMP_HEAP_RECLAIM=0` to compare. The probe now settles on 49 MB, the title
+claims a 30 MB pool plus its frame buffers, and the spin is gone — the process
+blocks instead of burning a core.
+
+**Result:** the DirectSound park is fixed. The title is back to the earlier
+blocker, `NtWaitForSingleObjectEx` on handle `0x5a00001c` with an infinite
+timeout, now reached without the competing spin.
+
+**Open:** who is supposed to signal `0x5a00001c`. Still `0` pushbuffer calls and
+`0` draws.
+
