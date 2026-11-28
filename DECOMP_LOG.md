@@ -707,16 +707,47 @@ Two traps on the way, both worth knowing about:
   fixes this for the sampler and for the crash handler, which had the same blind
   spot.
 
-The sampler named `sub_001F05CF` at 61.8% — inside `IDirectSound_DownloadEffectsImage`.
-A probe at its `rep movsd` gave the answer directly:
+The sampler named `sub_001F05CF` at 62% — inside `IDirectSound_DownloadEffectsImage`.
+
+**A warning about how not to probe.** The first probe placed on that function sat
+at a label *before* the instruction that loaded the register of interest, so it
+printed a stale value and produced a confident, wrong diagnosis: a `rep movsd`
+copying 0xFEDE12B8 dwords into a null destination, about 16 GB, apparently
+spinning forever. Placed correctly, the same site reads
 
 ```
-[REP] ecx=4269988440  esi=00004740  edi=00000000
+bytes=296 dwords=74 esi=00004740 edi=807980B4
 ```
 
-A copy of 0xFEDE12B8 dwords, about 16 GB, into a null destination. Not a hang —
-a loop that will not finish, because the size and the destination both came from
-buffers that were never allocated.
+a 296-byte copy into a valid buffer. The copy was never the problem. A probe
+prints what the register holds where it is placed, which is not necessarily what
+the instruction about to run will use.
+
+The actual spin is a guest busy-wait, and it is the intended behaviour of the
+code:
+
+```
+0x001F0729  pop eax              ; eax = 3
+0x001F072C  add ebx, 0x810
+0x001F0734  mov [ebx], eax       ; write 3 to the APU mailbox
+0x001F0736  cmp [ebx], 0         ; spin until the APU clears it
+0x001F0739  jne 0x1f0736
+```
+
+The title posts a command and waits for the APU to consume it. Nothing on our
+side ever writes that location, so it spins at full core speed indefinitely.
+
+**Why the mailbox is where it is.** `ebx` is loaded once, from
+`ebx = [[[this+8]+0x10]`, and the probe at the function entry reads
+
+```
+[CHAIN] this=00000000 [this+8]=00000003 [[this+8]+10]=00000000 desc=00000000
+```
+
+`this` is null. The DirectSound object was never created, so every dereference
+walks off address zero, the mailbox lands at `0x810`, and the title posts a
+command to a mailbox that belongs to nothing and waits for an APU that was never
+asked.
 
 **Why they were null.** `0x000B4383` is a thin wrapper over
 `MmAllocateContiguousMemoryEx`, and its caller `sub_000D80B0` is a binary search
@@ -734,13 +765,18 @@ those refusals (`0xFFE00000`), not a separate mystery.
 
 **Fix:** `src/main.c` defaults `RECOMP_HEAP_RECLAIM` on for this title, with
 `RECOMP_HEAP_RECLAIM=0` to compare. The probe now settles on 49 MB, the title
-claims a 30 MB pool plus its frame buffers, and the spin is gone — the process
-blocks instead of burning a core.
+claims a 30 MB pool plus its frame buffers, and the arena is no longer the
+blocker.
 
-**Result:** the DirectSound park is fixed. The title is back to the earlier
-blocker, `NtWaitForSingleObjectEx` on handle `0x5a00001c` with an infinite
-timeout, now reached without the competing spin.
+**Result:** a real fix, but not the one it was mistaken for. It removes a
+ genuine wall — without it the arena probe under-reports and later allocations
+ fail. It does **not** remove the spin, because the spin was never caused by
+ failed allocations; see the correction above.
 
-**Open:** who is supposed to signal `0x5a00001c`. Still `0` pushbuffer calls and
-`0` draws.
+**Open:** the DirectSound object is null at `DownloadEffectsImage`, so the title
+posts its APU command to a mailbox at `0x810` and waits for an APU that was
+never created. This is the same wall the reference port documents as "audio
+output and synchronization remain incomplete". The next question is who was
+supposed to create that object, and whether the APU side needs to answer the
+mailbox at all.
 
