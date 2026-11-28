@@ -869,3 +869,61 @@ same missing component from two directions.
 `DownloadEffectsImage` spin for this fault, and the default path (codec absent)
 still gets further.
 
+## Step 13 — the AC'97 write trap was never armed on x86-64 Linux
+
+Step 12 made the crash talk. It faulted on a plain store, `mov %eax,(%rdx)`, to
+guest `0xFEC0012C` — the AC'97 command register, inside the codec poll of Step
+11. The store is a form the MMIO decoder handles (`case 0x89`), the APU had just
+serviced 145 faults through the same decoder, and yet this one came back
+unclaimed.
+
+Two separate toolkit bugs, found by printing the range check's inputs:
+
+```
+[AC97DBG] out of range: fault=0x7f0f6140012c page=0x7f0f61400000 hsize=0x0 delta=300
+```
+
+The page was exactly right — `delta=0x12C`. **`g_ac97_hsize` was zero.**
+
+`ac97_arm_write_trap` bounds the trap with that size, and `xbox_Ac97PosixFault`
+rejects anything at or past `g_ac97_page + g_ac97_hsize`. With the size still
+zero, every trapped write fell outside the range, the handler answered "not
+mine", and the store was reported as a crash.
+
+The size is only set in the `mprotect` branch of the arm function, and that
+branch was gated on `__aarch64__`. x86-64 Linux fell through to the Windows path
+(`AddVectoredExceptionHandler` + `VirtualProtect`, both provided by the compat
+layer), which succeeded and printed its own success line — so the trap looked
+armed and healthy while its POSIX half was dead. The guard a few lines earlier
+already exempts x86-64 Linux from "no decoder on this host", precisely because
+`mmio_emulate_x86_64` is that decoder; the arm simply never followed.
+
+Fix: gate the `mprotect` branch on `!defined(_WIN32)` rather than `__aarch64__`.
+
+Two more were in the way behind it, both in the compat layer:
+
+- `veh_chain` called the chained handler and then unconditionally did
+  `SIG_DFL` + `raise`. A handler that returns has handled the fault — that is
+  POSIX's convention for resuming — so a handler that legitimately serviced an
+  MMIO access was executed and then killed anyway. This was what turned one
+  unclaimed fault into a dead process instead of a recoverable one.
+- `sigaltstack` is per-thread, so the alternate stack installed from `main`
+  covered only `main`.
+
+With all three fixed and `RECOMP_AC97_READY` defaulted on in `main.c`, the game
+**renders**. `RECOMP_FB_DUMP` frames show the real legal/copyright screen:
+
+```
+[GPU] draws 3902 (3887 with coordinates), 1538714 indices; x 54.5..591.6  y 149.9..316.5
+[GPU] 0.00 fps (367 flips)
+```
+
+where the default path managed zero draws and zero flips. Indirect-branch
+feedback went from 152 resolved targets and 62 guarded-arm hits to 367 and 1988,
+which is the measure of how much more of the title actually executed.
+
+**Open:** it does not advance past the legal screen. Frames 0 and 18 are
+byte-identical across 205 flips, so the loop runs and presents but the game
+state is not progressing, and the reported rate is under 2 fps. Next question is
+what the screen is waiting on — a timer, an APU audio callback, or input.
+

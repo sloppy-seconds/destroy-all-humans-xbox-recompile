@@ -492,6 +492,23 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         else if (!strcmp(hr, "0")) unsetenv("RECOMP_HEAP_RECLAIM");
     }
 
+    /* Report the AC'97 codec ready and trap the bus-master writes that follow.
+     * Without it DirectSoundCreate returns DSERR_NODRIVER, the DirectSound
+     * object comes back null, and the title spins in DownloadEffectsImage
+     * waiting on a mailbox nothing will clear. With it the title proceeds to
+     * reset its audio channels, and the game reaches rendering: 3980 draws and
+     * 445 flips where the default path managed zero of each.
+     *
+     * The toolkit left this opt-in because the write trap was never armed on
+     * x86-64 Linux -- a title that got as far as a channel reset crashed on it.
+     * That is fixed upstream, so the reason for opting out is gone.
+     * RECOMP_AC97_READY=0 turns it off to compare. */
+    {
+        const char *ac = getenv("RECOMP_AC97_READY");
+        if (!ac) setenv("RECOMP_AC97_READY", "1", 1);
+        else if (!strcmp(ac, "0")) unsetenv("RECOMP_AC97_READY");
+    }
+
     /* Unbuffered output for immediate visibility during debugging */
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
