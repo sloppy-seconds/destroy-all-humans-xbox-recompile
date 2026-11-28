@@ -173,33 +173,52 @@ calls `sub_001DE940`, and on a negative return calls `sub_001DEE10`, zeroes the
 
 ### Where to look next
 
-The log lines between the device appearing and disappearing:
+**The contiguous refusals are a red herring.** Four `MmAllocateContiguousMemory`
+calls fail just before the teardown (32 MB, then 16 MB + 4 twice, then a
+nonsense 0xFFD00000 derived from a failure), and the 64 MB window is already
+~50 MB committed. Tempting. But the failing call returns `E_FAIL`, not
+`E_OUTOFMEMORY`, and it happens *after* those refusals were already absorbed.
+Probing the three `jl` exits of `sub_001DE940` settled it:
 
 ```
-[CONTIG] refused: caller 0x000B43B2 size=33554432   (32 MB)
-[CONTIG] refused: caller 0x000B43B2 size=16777220   (16 MB + 4)  x2
-[CONTIG] refused: caller 0x000B43B2 size=4292870144 (0xFFD00000 -- nonsense, a
-                                                     size derived from a failure)
-[CONTIG] t=0.0s alloc 0x8080D000 2048 KB: in use 51252 KB of the 64 MB window
+sub_001DF080                        -> ok
+CDevice_InitializeFrameBuffers      -> ok      (0x001DE3A0)
+sub_001DDD39                        -> 0x80004005  E_FAIL
 ```
 
-Four contiguous allocations are refused immediately before the device is torn
-down, and the window is already ~50 MB committed when the title asks for 32 MB.
-`xbox_ContiguousAllocEx` returning 0 is a real out-of-space answer, not a
-policy refusal. So the lead is the **contiguous memory budget**, not the GPU:
+`sub_001DDD39` walks a table of 12-byte records in the title's `.data`, starting
+at `0x001E6B78`, and looks for a record whose key's low byte equals a requested
+type. Each record is `{flags, key, target}`:
 
-1. Find what committed ~50 MB of the 64 MB window before D3D asked (22
-   allocations; the big ones are 16 MB, 16 MB, 8 MB, 4 MB, 2 MB).
-2. Check whether the title's own 32 MB request is even satisfiable on a 64 MB
-   Xbox, i.e. whether the toolkit is over-reserving.
-3. Only then re-check `sub_001DE940`: its three `jl` failure exits follow
-   `sub_001DF080` (allocates the ring; returns `0x8007000E` = `E_OUTOFMEMORY`
-   on failure), `sub_001DE3A0` and `sub_001DDD39`.
+```
+[001E6A70] 88070701 00480104 01E00280
+[001E6A7C] 88070701 00490104 01E00280
+    ... 21 records, key low byte 0x04 ...
+[001E6B60] 880E0C03 01450104 021C0780
+[001E6B6C] 880E0C03 00600103 01E00280     <- key low byte 0x03: end of the run
+```
 
-Note on method: `sub_001DF080` is where `dev+0x2C = 5` and `[dev+0x30] = 3`
-come from, so the two numbers the fence wait compares are both set there. The
-ring allocation it does *succeeded* (0x8080D000), which is why the semaphore
-path works at all.
+It wants type `4`, walks 21 records whose key *is* `4`, rejects each on a
+secondary check, reaches the `0x03` boundary and returns `E_FAIL`. The call
+parameters at that moment were `p8 = 0`, `pC = 0`, `p10 = 0x00600103`,
+`p14 = 0`.
+
+So the question is now narrow: **what is this table, and why does every
+matching record fail the secondary test?** Two concrete next steps:
+
+1. Identify the table. The `target` column (`01E00280`, `01E002D0`, `00F00280`,
+   `04380780`, `021C0780`) and the flag bytes (`88 07 07 01`, `08 01 01 0D`,
+   `18 02 02 0E`) look like state-block descriptors with a GPU offset. Check
+   whether the XDK's D3D source or the xemu/cxbx-reconstructor naming covers
+   `0x001DDD39` and this table before reverse-engineering it from scratch.
+2. Instrument the secondary check at `0x001DDEBE` (`cmp edx, [ebp+8]`, with
+   `[ebp+8] = 0`) to see what value each record is being compared against.
+
+Method note, since it cost time: the probes that answered this were three
+`fprintf`s added to the generated code at the `jl` targets in
+`src/recomp/gen/recomp_0046.c`. Generated code is not tracked by git, so revert
+by hand, not with `git checkout`. That took three build/run cycles; gdb
+attaching to this process hangs and is not worth fighting.
 
 ### Solved since the last status: the back-end write semaphore
 
