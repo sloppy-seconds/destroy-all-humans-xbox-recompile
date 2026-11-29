@@ -172,7 +172,42 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Probe: the import is patched and `SetEvent` really is called — the dropped-call theory is dead
+###### Correction: only one worker is created, so "more workers than signals" is wrong
+
+The kernel-watch log gives the thread census directly:
+
+```
+12  PsCreateSystemThreadEx calls total
+ 4  ctx1=0x0020E510
+ 1  ctx1=0x000DD5B0     <-- the parked worker
+ 1  ctx1=0x000B2747
+```
+
+**`sub_000DD5B0` is created exactly once.** So the repeated constructor does not spawn a
+worker each time, and the previous section's "more workers than signals" framing is
+refuted. One worker, one object, one gate.
+
+That leaves the handle-identity possibility, and the evidence for it is already in hand —
+two different numbers have been observed for what should be one event:
+
+| observed at | value |
+|---|---|
+| object member `+8`, and the `SetEvent` argument | `0x48000002` |
+| the argument to `NtWaitForSingleObjectEx` | `0x5a000020` |
+
+The waiter's handle is not the raw token stored in the object; something resolves the token
+`0x48000002` to `0x5a000020` on the wait path. `SetEvent` passes the token to
+`bridge_resolve_handle`. **If those two resolution paths do not agree on which host object
+the token names, the signal and the wait are on different events** — which would produce
+exactly the observed behaviour: signal issued successfully, waiter never woken, nothing in
+the log.
+
+Next step, and it is a code comparison rather than a probe: read `bridge_resolve_handle`
+(the `SetEvent` path) and `bridge_read_handle` (the wait path, `kernel_bridge.c:4109`) and
+check whether a tagged token resolves to the same host handle through both. This is the
+first hypothesis in this chain that is supported by two direct measurements rather than
+inference.
+
 
 Probe inside the thunk, printing the import slot and the handle argument:
 
