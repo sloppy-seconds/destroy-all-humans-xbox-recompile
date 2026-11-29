@@ -172,7 +172,44 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### `sub_000DD540` read: it creates the worker, then arms the gate the worker waits on
+###### Probe result: the same object is constructed repeatedly, from two sites
+
+A probe on the constructor's success path printed the object pointer and the caller's
+return address:
+
+```
+[CTOR] this=0x0025B1F4 ret=0x000DC022
+[CTOR] this=0x0025B1F4 ret=0x000DC8AA
+[CTOR] this=0x0025B1F4 ret=0x000DC8AA
+[CTOR] this=0x0025B1F4 ret=0x000DC8AA
+[CTOR] this=0x0025B1F4 ret=0x000DC022
+[CTOR] this=0x0025B1F4 ret=0x000DC8AA
+```
+
+Two things stand out, and the second is a candidate bug in its own right:
+
+1. **`this` is always the same object**, `0x0025B1F4` — the one the parked worker waits on.
+   So the three candidate producers have narrowed to two live sites, `0x000DC022` and
+   `0x000DC8AA`, and the third site never runs.
+2. **The object is constructed six or more times.** Since the constructor calls
+   `sub_000DF010` — which creates a worker — and then re-initialises the gate at `+8`, each
+   construction creates another worker and re-arms the same gate. That is a re-initialise
+   over a live object, and it has a specific hazard: a worker already blocked on the
+   previous event handle is left waiting on a handle the object no longer stores, while the
+   new worker waits on the fresh one. A signal aimed at the current gate would then never
+   wake whoever is parked on an older one.
+
+That fits the observed symptom precisely: the gate is well-formed, nothing ever signals it,
+and the wait is INFINITE. It also matches the earlier thread inventory, which found more
+threads than the game's own logic would obviously account for.
+
+Next step: count how many workers `sub_000DF010` actually created against how many are
+parked, and check whether `sub_000DA910` reuses or replaces the event. If it replaces, the
+repeated construction is the bug and the fix is to make construction idempotent — which
+would be a title-behaviour question, not an emulation gap.
+
+Probe reverted; generated code clean.
+
 
 ```c
 esi = ecx;                       /* this */
