@@ -344,6 +344,27 @@ Order of work:
    APU model's advance logic, not the transport — and it will now be cheap
    enough to instrument.
 
+### The concrete shape of step 1
+
+`MemoryLayoutInit` **unmaps** the APU window on purpose (`MMIO_APU_BASE`,
+"what MemoryLayoutInit unmaps for the APU") so every access faults into
+`apu_mmio_hook.c`. That is the design, not an oversight — but it means every
+read costs a signal too.
+
+The cheap version of the fix is to map the window `PROT_READ` instead of
+leaving it a hole:
+
+- reads stop faulting entirely and get whatever the APU model last published
+  into the page — free, and correct as long as the model keeps the page fresh;
+- writes still fault, so the model still sees every state change;
+- the APU model gains one job: mirror its register state into the page after
+  anything changes it.
+
+That is the same trick the PFIFO `DMA_PUT`/`GET` page already uses, and it
+removes the read side of ~930 faults/s rather than making each one cheaper.
+Do this before touching the APU's advance logic; the stall may disappear with
+the timing change, and either way the instrumentation afterwards is affordable.
+
 ## Phase AC97 — the AC97 channel poll (second priority)
 `sub_001E1E86` is the guest loop generating the faults (11.94% of samples; the
 profiler maps host RIP back to guest functions, which is the only way to get a
