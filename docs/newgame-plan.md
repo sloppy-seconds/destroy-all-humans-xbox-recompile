@@ -295,7 +295,30 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-## The new-game crash has a name and an address
+## NV2A writes have no path through `xbox_PosixMmioFault` — the actual crash
+
+Traced to the mechanism, not guessed:
+
+- The boot log says `[NV2A] register aperture write-trapped: 0x7f61c6000000 (16
+  MB)` — the whole NV2A aperture is a **read-only** page, so reads succeed and
+  every guest write faults by design. Set up in
+  `src/nv2a/nv2a_mmio_hook.c` around line 514.
+- `xbox_PosixMmioFault()` (`src/kernel/xbox_memory_layout.c:932`) dispatches
+  **APU, AC97 and OHCI only — there is no NV2A branch**. So an NV2A write that
+  reaches the generic handler is not attributed, `main.c` prints the report and
+  the process dies.
+- Therefore `sub_001E1831+0x2B` writing `NV2A + 0x1804` (NV_PBUS, the
+  framebuffer aperture registers) is fatal for want of a dispatch branch, not
+  because the register is unemulated.
+
+**Next step:** find the function in `nv2a_mmio_hook.c` that already services
+these traps — the tile writes to `0x400900` demonstrably work, so a handler
+exists and is reached by some other route — and add an NV2A branch to
+`xbox_PosixMmioFault` that routes `XBOX_NV2A_BASE..+XBOX_NV2A_SIZE` to it. Start
+by reading `nv2a_mmio_hook.c` near line 514 and grepping that file for the
+handler it installs; the earlier `^(int|void) ... (ucv|fault|sig)` grep found
+nothing, so the signature is different from what was assumed.
+
 
 `/var/tmp/newgame.sh` ends in a segfault by design, and the crash report names
 the site precisely:
