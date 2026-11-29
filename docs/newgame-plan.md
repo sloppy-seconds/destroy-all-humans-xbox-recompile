@@ -172,7 +172,40 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Correction: `edi` at the call site is a flag, not the handle
+###### The D3D retry loop never runs either
+
+Probe at the wait site in `sub_001E3DC0` printed nothing, while the same run reached the
+healthy title-screen baseline:
+
+```
+[GPU] 2.87 fps (823 flips)
+```
+
+823 flips is the known-good no-key baseline, so the run was normal — the probe simply never
+fired. **`sub_001E3DC0`'s one-second retry loop does not execute at all in this run.** That
+branch is dead here, exactly as the constructor path was dead, and the last two sections
+analysed code that does not run.
+
+Tallying what the four callers of `sub_000B42F1` turned out to be:
+
+```
+0x000DA934   worker loop        live, but a healthy poll loop
+0x000DD952   constructor path   never runs
+0x001E3E53   D3D retry loop     never runs
+0x000B28C1   sub_000B24E4       never examined
+```
+
+One caller is unexamined, and it is the one that was in the original backtrace: the parked
+thread's frame `sub_000B41DB` is reached from `sub_000B42F1`, and the only live caller left
+is the site at `recomp_0016.c:24655`, inside `sub_000B24E4`. Every wrong turn in this chain
+has been a case of examining a caller that looked plausible instead of the one the backtrace
+actually named.
+
+Next step: read `sub_000B24E4` around `recomp_0016.c:24655` — the live path, named by the
+backtrace, not inferred from adjacency.
+
+Probe reverted; generated code clean; run verified at baseline.
+
 
 Scanning `sub_001DC5E0` for assignments to `edi` finds only:
 
