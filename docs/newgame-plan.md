@@ -172,7 +172,41 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Fresh backtrace of the state that actually stalls
+###### The tile-writer loop condition, read directly
+
+`sub_001E1E86` loops back to `loc_001E1F10` unless three conditions hold. Two of them poll
+NV2A registers:
+
+```c
+/* 1 */  if (eax != MEM32(ecx))                       goto loc_001E1F10;
+
+/* 2 */  if (MEM32(dev + 0x100248) != MEM32(dev + 0x400908))  goto loc_001E1F10;
+
+/* 3 */  if (((MEM32(dev + 0x400904) ^ MEM32(dev + 0x100244))
+              & 0xFFFFC000) != 0)                    goto loc_001E1F10;
+```
+
+where `dev` is the NV2A register base — `esi`/`ecx` at `0xFD000000`, so `+0x400908` and
+`+0x400904` are PGRAPH registers in the pushbuffer block, and `+0x100244` / `+0x100248` are
+the driver's own shadow copies of them.
+
+**This is the actual blocker, and it is not an event and not a missing signal.** The loop
+spins until the hardware's read-back matches what the driver believes it wrote. On real
+Xbox the PGRAPH put/get and tile-status registers advance as the GPU consumes work; here
+those reads return whatever the register file echoes, so the comparison never becomes true
+and `D3D_SetTileNoWait` never returns.
+
+It also explains why the earlier "tile status reads idle" change had no effect: it handled
+`0x400910`, and this loop polls `0x400908` and `0x400904` — different registers, measured in
+the wrong boot state on top of that.
+
+Next step, concrete and squarely inside the emulation layer's responsibility: make reads of
+`0x400908` and `0x400904` return the driver's expected values — that is, mirror the shadow
+fields at `+0x100248` / `+0x100244`, or the pushbuffer executor's submitted counter, so the
+read-back matches. That is the same honesty basis as `NV2A_ACK[]`: the emulation has
+consumed the work, so reporting it consumed is true. Re-test in the **new-game** state, not
+a plain boot.
+
 
 New-game run with `DAH_RAM_ACK`, `RECOMP_VBLANK=paced`, `RECOMP_KEY_PRESS="0x0D:2:14"`,
 gdb attached after the stall, main thread:
