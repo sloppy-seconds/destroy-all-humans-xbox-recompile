@@ -172,7 +172,34 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The two-mapping theory is dead, and the real reason trapping changed nothing
+###### The relaxer is not the NV2A fallback either — it lives outside the GPU hook
+
+With the PGRAPH page trapped at init and genuinely faulting, the relax log at
+`nv2a_mmio_hook.c:487` was re-added and run. **It printed nothing** — while `/proc/self/maps`
+in the same configuration still showed the page `rw-p` at 40 s. The probe was reverted.
+
+So the sequence is now pinned between two solid observations:
+
+- the page really is read-only after `nv2a_hook_init` and really faults — two tile faults were
+  observed with `prev=0`;
+- the page is writable later in the same run;
+- **the NV2A hook's own fallback is not what makes it writable**, in either configuration.
+
+That means some other component calls `mprotect` on this page. The toolkit has several
+facilities that manipulate page protection for their own purposes — the AC97 page, the
+watchpoint pages, and the generic path in `xbox_memory_layout.c` — and one of them is
+computing a host address that lands on the PGRAPH page when it should not, or is deliberately
+relaxing a range that overlaps the aperture.
+
+This is now a question with a definitive, cheap answer: attach with gdb partway through the run,
+set a breakpoint on `mprotect`, and read the backtrace when the target address is the PGRAPH
+page. gdb attach works on this process — established earlier in the session — and the relaxation
+happens well after startup, so there is no race with process creation.
+
+Next step: run to ~20 s, attach, `break mprotect`, `continue`, and condition the break on the
+address falling inside the aperture. The caller named there is the bug, and the fix is to stop
+that component touching NV2A register pages.
+
 
 The comparison came back **identical**:
 
