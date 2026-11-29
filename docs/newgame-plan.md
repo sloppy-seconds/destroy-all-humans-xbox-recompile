@@ -172,7 +172,38 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Correction: the toolkit does have a file layer — it is the `Io*` API
+###### The toolkit already logs paths, and one open is failing
+
+No code change was needed — `bridge_create_file_impl` already prints a `[PATH]`/`[FILE]`
+line, the third time this session a facility I was about to add already existed. The log
+contains five of them:
+
+```
+[PATH] \Device\Harddisk0\partition1\ -> partition image
+[PATH] \Device\Harddisk0\partition0  -> partition image
+[PATH] \Device\Harddisk0\Partition5  -> partition image
+[PATH] \Device\Harddisk0\Partition5\ -> partition image
+[FILE] t:\$u\contentmeta.xbx (disp 1) -> 0xC000003A FAILED
+       (win32 err=3 ERROR_PATH_NOT_FOUND)
+```
+
+Two facts:
+
+1. **Disc partition resolution works.** Four opens resolve to a partition image.
+2. **One open fails**: `t:\$u\contentmeta.xbx` returns
+   `STATUS_OBJECT_PATH_NOT_FOUND`. `t:` is not mapped to anything, and the path looks like
+   a content-metadata file rather than a `blocks\startup` file.
+
+Only five file opens happen in the whole run, and **none of them is a `blocks\startup\*`
+file** — so the block loader never issued its read. It is blocked *before* file access,
+not failing inside it. That makes the missing `contentmeta.xbx` a candidate cause rather
+than a side effect: if the content system cannot read its metadata, a worker waiting on a
+content completion would wait forever.
+
+Next step: check whether `t:` is supposed to be mapped — the toolkit likely has a drive-map
+or title-data directory concept — and whether `contentmeta.xbx` exists on the disc image or
+needs to be supplied. That is a concrete, small question with a checkable answer.
+
 
 The previous section's grep tested four names I guessed and concluded the toolkit had no
 file API. It has one. `kernel_bridge.c` implements a Windows-style I/O layer:
