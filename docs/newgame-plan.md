@@ -172,7 +172,37 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The poll still reads the kick with the page trapped — so the store arrives via the fallback
+###### Third no-op: the write handler is not the writer either
+
+With the PGRAPH page trapped, the zeroing fix in `nv2a_mmio_write` was re-applied — the
+version that had been inert when the page was writable, retested now that writes fault. **Still
+no effect:** 365 flips, same stall. Reverted.
+
+Combined with the log evidence from the same run, the picture is now a set of negatives that
+all point one way:
+
+- no `[NV2A] unhandled write` lines — the fallback at line 487 is not reached;
+- no relax lines — nothing is opening the page during the run;
+- zeroing inside `nv2a_mmio_write` does not change what the guest reads.
+
+**So the value the driver polls is not produced by the write handler, and not produced by the
+fallback.** Whatever puts `0x00204001` into that address is a third path this investigation has
+not identified, and the assumption that the register file `nv2a_mmio_write` updates is the same
+memory the guest polls is now the assumption most likely to be false — the toolkit keeps its
+model state in its own structures, and the aperture may be a separate mapping that only the
+hardware-style store touches.
+
+This is the point to stop theorising about paths and observe one directly. Next step: a single
+log line inside the NV2A VEH, printed only for writes whose offset is `0x400900`, reporting the
+value and whether the handler accepted it. If the handler never sees those writes, the store
+bypasses the trap entirely — which would mean the guest's view of `0xFD400000` is not the
+aperture mapping at all, and the address arithmetic that connects them is the thing to audit.
+If it does see them, then the register file and the polled memory are distinct and the fix is to
+make the handler store into the polled memory.
+
+Either way the answer is one log line away, and guessing has now failed four times in a row
+against this register.
+
 
 With the PGRAPH page now write-trapped, the probe was re-run. **The compared pair is
 unchanged:** `want=0x00000000`, `ptr=0xFD400900`, `got=0x00204001`, forever.
