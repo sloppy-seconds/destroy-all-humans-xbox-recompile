@@ -172,7 +172,18 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-#### The black screen is *after* a real in-game screen — the ack is doing honest work
+### Held at the legal splash: Enter does not dismiss it
+
+A 90 s run with Enter every 6 s produced 363 frames, and **every frame from 60 onward
+has identical mean 0.051761** — the legal splash, unchanged. The white tile in the
+montage was a montage artifact, not a game state.
+
+So the ack gets the game to the legal splash and holds there. `VK 0x0D` does not
+advance past it, even though the same key walked title → menu in the pre-ack baseline.
+Next thing to try is a different button: the toolkit maps keyboard to Xbox buttons, so
+try `X` and `Z` — VK `0x58` and `0x5A`, the usual A and Start bindings — rather than
+Enter.
+
 
 Montage of frames 11 / 90 / 180 / 270 / 367 from the NEW GAME run: frames 11 and 367
 are black, but **90–270 show the legal/copyright splash**, rendered correctly and
