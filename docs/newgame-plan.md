@@ -172,7 +172,35 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Why the register-read fix cannot work: guest reads never reach the handler
+###### Second failed fix: zeroing in the write handler also changed nothing
+
+Storing idle into the register file when `0x400900` is written — the write-side version of
+the previous attempt, on the theory that guest reads see the backing store — was implemented,
+built and measured. **Still no effect:** 363 flips, same stall. Reverted.
+
+Two failed fixes now point at one conclusion, and it is about the write path rather than the
+read path:
+
+**the store that put `0x00204001` into aperture memory probably never went through
+`nv2a_mmio_write` at all.** This session already established that the MMIO decoder's fallback
+mprotects the faulting page read-write and lets the real instruction re-execute — which both
+lands the value in memory directly *and* permanently disables the write trap for that page.
+The group-1 immediate fix from earlier in the session made several read-modify-write forms go
+through the handler, but any instruction the decoder still cannot classify falls through to
+that fallback.
+
+If that is what happens here, then: the first write to the page containing `0x400900`
+disables trapping for the whole page, every later write — including the tile kick — lands in
+memory unseen, and no handler-side change can observe or correct it. That would also explain
+why the histogram showed enormous write traffic to offsets no guest code was found writing
+to: those counts may be memory traffic the trap never actually mediated.
+
+Next step, and it is a check rather than a fix: at the moment of the poll, read
+`/proc/self/maps` for the aperture page containing `0xFD400900` and report its protection.
+If it reads `rw-p` instead of `r--p`, the trap is gone, the write path is unobservable, and
+the fix has to be restoring or maintaining read-only protection on the register page — not
+emulating individual writes.
+
 
 The `0x400900` idle read was implemented in `nv2a_mmio_read` exactly as planned, built, and
 measured in the new-game state. **It changed nothing:** 365 flips, two threads still pinned
