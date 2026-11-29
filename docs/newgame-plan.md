@@ -172,7 +172,35 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Exact sites, and a correction to the previous section
+###### Correction: the workers do not bail early — they exit the normal XDK way
+
+Reading the shim (`recomp_0016.c:29932-29952`) shows an ordinary XAPI worker wrapper:
+
+```c
+loc_000B3FDE:  XapiCallThreadNotifyRoutines(1);      /* THREAD_NOTIFY_REGISTER */
+loc_000B3FE5:  eax = (*MEM32(ebp+8))(MEM32(ebp+0xC)); /* the game's routine */
+loc_000B3FEB:  XapiCallThreadNotifyRoutines(0);      /* THREAD_NOTIFY_UNREGISTER */
+```
+
+So the two notify calls are **register and unregister around the indirect call to the
+game routine** — not a gate, and nothing indicates a notify routine failed. The game
+routine is invoked normally.
+
+That also undercuts the "workers bail deliberately" reading. A worker that ends by
+calling `PsTerminateSystemThread` is doing the **normal XDK thing** — that is how XDK
+worker routines exit. Four `PsTerminateSystemThread` calls with `STATUS_SUCCESS` and no
+`worker thread returned` is consistent with four workers that ran to completion.
+
+Which returns the problem to the simplest reading of the evidence, which earlier
+speculation skipped past: **the completion event was never the worker's job.** The
+worker finishes successfully; some other party was supposed to signal `0x5a000020`. The
+productive question is who calls `NtOpenEvent`/`NtCreateEvent` and holds the write end,
+not why the worker "bails".
+
+Concretely next: with `RECOMP_KERNEL_WATCH_ALL=1`, list every call that references the
+event handle `0x5A000020` — create, duplicate, close, wait — to see whether anything ever
+holds it other than the two waiters.
+
 
 The previous section implied `XapiSetLastNTError` was in the worker shim. It is not.
 Filtering to the shim's own line range:
