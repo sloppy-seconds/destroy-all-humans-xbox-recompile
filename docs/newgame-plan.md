@@ -172,7 +172,34 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Waiter call chain, as far as it is mapped
+###### The waiter is in the `D3DDevice_Reset` path after all
+
+A 30-frame backtrace on the waiting thread, function names only:
+
+```
+sub_000E0510  sub_000E3BE0  sub_00139250  sub_001925C0  sub_00192850
+sub_001928A0  sub_00192A10  sub_00192B10  sub_00196760  sub_001E1E86
+sub_000DD5B0  sub_000DC160  sub_000B42F1  sub_000B41DB  sub_000B40B4
+```
+
+Two names here were already known from earlier in this project:
+
+- **`sub_000E0510`** — the function that calls `D3DDevice_Reset`, flagged several turns
+  ago as worth probing and never probed.
+- **`sub_001E1E86`** — the tile-register writer that writes NV2A `0x400900` /
+  `0x400910`, which was the earlier stall site.
+
+So the wait is inside the **device reset path**: reset → tile setup → wait on a GPU
+completion event that no interrupt will ever signal. That is consistent with everything
+measured, and it names the bridge target the toolkit docs ask for — the D3D8 entry point
+owning this wait is the reset path reached through `sub_000E0510`.
+
+Next step, and it is the one deferred several turns ago: **probe the `RECOMP_ABI_CALL`
+site in `sub_000E0510`** (`recomp_0021.c:22252`) to see what `D3DDevice_Reset` returns and
+whether the caller treats it as failure. If reset returns success while the completion it
+promises never arrives, the override belongs on the reset entry point itself, in
+`recomp_manual.c`, alongside the existing device overrides.
+
 
 ```
 sub_000DA920  (recomp_0021.c:5858)   ┐
