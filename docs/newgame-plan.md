@@ -172,7 +172,38 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-#### Why Enter cannot dismiss it: the keyboard map has no face buttons
+#### Correction: face buttons DO exist, and A does not dismiss the splash either
+
+The previous section was wrong. `keyboard.c` does map the face buttons — they use the
+`XBOX_BUTTON_*` prefix, not `XBOX_GAMEPAD_*`, so a grep for `XBOX_GAMEPAD_A` missed
+them:
+
+```c
+{ "Z", { 'Z' }, XBOX_KEY_ANALOG, XBOX_BUTTON_A, 0, "A" },
+{ "X", { 'X' }, XBOX_KEY_ANALOG, XBOX_BUTTON_B, 0, "B" },
+{ "C", { 'C' }, XBOX_KEY_ANALOG, XBOX_BUTTON_X, 0, "X" },
+{ "V", { 'V' }, XBOX_KEY_ANALOG, XBOX_BUTTON_Y, 0, "Y" },
+```
+
+Re-tested with A injected every 6 s (`RECOMP_KEY_PRESS=0x5A:2:6`): 363 frames, and the
+mean is **still pinned at 0.051761 from frame 60 onward** — the same static legal
+splash. So neither Start nor A advances it.
+
+That points away from "wrong button" and toward:
+
+- the splash is **timed**, advancing on a clock or frame count rather than input;
+- or input is not being delivered in this state at all — the earlier input chain was
+  gated on `XGetDeviceChanges` at `0x00221584`, and a splash screen may not poll
+  XInput the way the menu does.
+
+Cheapest discriminator: inject a key that is known to work in the *menu* and confirm
+it still works while the splash is up, which separates "splash ignores input by design" from "injection stopped working".
+
+Fourth time this session an empty grep was treated as a fact about the code rather
+than about the query. The pattern is consistent enough to be worth guarding against
+explicitly: before concluding something is absent, search by a second, independent
+attribute — the value it produces, the string beside it, or the file it lives in.
+
 
 `third_party/xboxrecomp/src/input/keyboard.c` maps only these gamepad buttons:
 
