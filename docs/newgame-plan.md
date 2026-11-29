@@ -295,7 +295,44 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-#### The docs already describe this loop — and the spin is in the D3D runtime
+##### It is a post-and-wait mailbox, not the documented space check
+
+Reading the lifted code just above the loop (`recomp_0047.c:24350-24376`) settles the
+shape. The code computes the mailbox address, **writes a request into it**, then
+spins for the consumer to clear it:
+
+```c
+    ebx = ebx + 0x810;
+    ...  /* rep movsb: copies ecx bytes from esi to edi */
+    MEM32(ebx) = eax;            /* post the request */
+
+loc_001F0736: ;
+    if (CMP_NE(MEM32(ebx), 0)) goto loc_001F0736;   /* wait for the consumer */
+```
+
+So this is **not** the `requested > available` space check from the docs — it is a
+mailbox: write a code (observed `3`), optionally copy a payload, then wait for the
+consumer to zero it. The documented `device+0x30 = device+0x2C` self-referencing fix
+would not help here, and applying it blindly would have been wrong.
+
+Timing, from a gdb hardware watchpoint attached 0.4 s after start:
+
+```
+AT-ATTACH val=3
+Hardware watchpoint 1: -location *$a      (never fires in 50 s)
+```
+
+The word is already 3 at 0.4 s and is never written again, so the post happens in
+very early init and **no consumer ever clears it**. A watchpoint cannot catch the
+posting because it cannot attach early enough, and the process cannot be started
+under gdb (fixed-address guest mmap fails).
+
+**Next step:** probe the write site at `recomp_0047.c:24373` (`MEM32(ebx) = eax`)
+printing `ebx`, `eax`, `esi`, `edi` and `ecx` (the payload length and address). That
+names what is being requested and where the payload is, which is what identifies the
+consumer that should be running. The consumer is a guest thread, not the host
+`nv2a_ack_thread`.
+
 
 Walking the caller chain statically:
 
