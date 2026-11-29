@@ -295,7 +295,30 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-####### Full thread inventory — no candidate consumer exists
+######## Static search for the consumer — first query was the wrong one
+
+The disassembly lives at `third_party/xboxrecomp/tools/disasm/output/asm/` (Intel
+syntax, `mov eax, dword ptr [edi + 0x810]`). Searching every `.asm` for a `+ 0x810]`
+**displacement** finds only two instructions in the whole image:
+
+```
+0x001E5C4B  c7871008000040000000   mov dword ptr [edi + 0x810], 0x40
+0x001E5CBB  8b8710080000           mov eax, dword ptr [edi + 0x810]
+```
+
+Both belong to a different structure (they write `0x40`, not our request code `3`),
+and neither is our mailbox. **No instruction anywhere stores 0 through a `+0x810`
+displacement.**
+
+That is not evidence the consumer is absent — it means the query was wrong. The
+posting site reaches the mailbox with a runtime `add ebx, 0x810`, not a memory
+displacement, so a consumer written the same way would also use `add`. The correct
+search is for `add reg, 0x810` (encoding `05 10 08 00 00` / `81 C? 10 08 00 00`),
+then check which of those sites stores 0 through the result.
+
+Worth keeping: when a static search comes up empty, check that the search matches how
+the compiler actually emitted the address before concluding the code does not exist.
+
 
 `gdb` `thread apply all bt` on a stalled run, seven threads:
 
