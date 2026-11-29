@@ -172,7 +172,38 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Half-correction: the deliberate writable page is a *different* page
+###### Third attribution also dead: the fallback never fires
+
+A log line was added at `nv2a_mmio_hook.c:487`, printing the page before it is relaxed, built
+and run for 50 s in the stalled new-game state. **It printed nothing.** The only NV2A mapping
+line present was the expected
+
+```
+[NV2A] register aperture write-trapped: 0x7f40b6e00000 (16 MB)
+```
+
+so the decoder fallback is not what makes the tile page writable. The probe was reverted.
+
+That leaves the writable page at aperture offset `0x400000` with **no identified writer of its
+protection**, and three candidate explanations eliminated:
+
+- the PFIFO exception at line 569 — that page is at `0x800000`, not `0x400000`;
+- the decoder fallback at line 487 — never executes;
+- some other `mprotect` in the toolkit — the grep found only AC97 pages, watchpoint pages,
+  and `xbox_memory_layout.c:955`, none of which is described as touching the NV2A tile page.
+
+The obvious remaining possibility, and the one to check first because it requires no new
+instrumentation: **the page may never have been read-only.** The aperture is mapped and then
+mprotected read-only as one 16 MB range, but if something maps or re-maps a sub-range
+writable during initialisation — or if the read-only mprotect is applied before that
+sub-range is established — the hole would exist from the start rather than being opened later.
+
+Next step, cheap and decisive: capture `/proc/self/maps` for the aperture **immediately after
+startup** and compare with the stalled-state capture. If the `0x400000` hole is already there
+before any guest code runs, it is a mapping-order issue in initialisation and the fix is to
+re-assert read-only after setup. If it is absent early and appears later, set a breakpoint on
+`mprotect` and catch the caller red-handed.
+
 
 The code at `nv2a_mmio_hook.c:558-575` explains one of the two writable pages, and it is not
 the one the poll lives on:
