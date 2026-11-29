@@ -172,7 +172,35 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Settled without a code change: the workers bail deliberately
+###### The bail is in the XAPI thread-startup shim, and an NTSTATUS error is set
+
+Calls made from the lifted region around the worker entry (`recomp_0016.c:29857-30174`):
+
+```
+2  XapiCallThreadNotifyRoutines
+1  SEH_prolog
+1  sub_000DD5B0                 /* the worker ctx passed to PsCreateSystemThreadEx */
+1  UnhandledExceptionFilter_000B3F3D
+1  XapiSetLastNTError
+1  mainXapiStartup
+```
+
+This is not game logic — it is the **XAPI thread-startup shim** that wraps every
+`PsCreateSystemThreadEx` worker: `mainXapiStartup`, thread-notify routines, SEH prolog,
+then the real routine.
+
+The notable line is **`XapiSetLastNTError`**: an NTSTATUS error is recorded on this path.
+Combined with the earlier finding that every worker exits via `PsTerminateSystemThread`
+with `STATUS_SUCCESS` and never reaches its `NtSetEvent`, the likely shape is a guard in
+the shim or just after it: a notify routine or an early check fails, the shim records the
+error, and the worker terminates before calling the game's routine — which is exactly why
+the completion event is never signalled and why the waiter stays parked.
+
+Next step: read the branch around `XapiSetLastNTError` in this shim and find which call's
+return value it tests. If it is a thread-notify routine, the bridge needs to register or
+satisfy that notification; if it is a feature or capability query, it needs a correct
+answer. Either is smaller than the async-I/O theory this replaced.
+
 
 The toolkit already logged the two paths separately — `bridge_thread_main` prints
 `worker thread returned (eax=...)` when a routine falls off the end. Grepping the
