@@ -172,7 +172,26 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-### Held at the legal splash: Enter does not dismiss it
+#### Why Enter cannot dismiss it: the keyboard map has no face buttons
+
+`third_party/xboxrecomp/src/input/keyboard.c` maps only these gamepad buttons:
+
+```
+XBOX_GAMEPAD_BACK  XBOX_GAMEPAD_DPAD_*  XBOX_GAMEPAD_LEFT  XBOX_GAMEPAD_RIGHT  XBOX_GAMEPAD_START
+```
+
+There is **no A, B, X or Y mapping anywhere in the file.** `Enter` is already mapped to
+`XBOX_GAMEPAD_START` (line 97), which is exactly why it works for `PRESS START` and
+menu navigation — and why it cannot dismiss the legal splash, which wants **A**.
+
+So this is not a timing problem and not a game bug. It is a missing input binding in
+the toolkit's injector. The fix is to add face-button entries to the key table — a
+conventional mapping would be `Z`→X, `X`→A, `C`→B, `V`→Y — after which the splash and
+most in-game prompts become reachable.
+
+Worth noting the shape of the mistake this closes: every run so far has been pressing
+the only button that exists and concluding the game was unresponsive.
+
 
 A 90 s run with Enter every 6 s produced 363 frames, and **every frame from 60 onward
 has identical mean 0.051761** — the legal splash, unchanged. The white tile in the
