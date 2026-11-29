@@ -295,7 +295,37 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-## What `sub_001E1831` actually does — an `or [reg], imm` the decoder cannot see
+## Why routing NV2A faults is not a one-line fix — `PCONTEXT` is not a `ucontext`
+
+Proven by probes, not inferred (`ae4f038`, now reverted by `git revert`):
+
+1. `mmio_fault_va` translates the fault correctly: `[MMIOVA] fault=0x7F...1804
+   va=0xFD001804`.
+2. Execution gets past APU and AC97: `[MMIOVA] va=0xFD001804 past APU+AC97`.
+3. **OHCI does not own it** — the `OHCI owns` probe never fired, so the earlier
+   OHCI-superset theory was wrong.
+4. The NV2A branch is reached and calls the handler (`[NV2ABR] ... calling`), but
+   it never returns (`handled=` never printed).
+5. The second `[CRASH]` at `0xFFFFFFFFFFF9FE3C` is **inside** the handler — a
+   garbage RIP resume, not `print_guest_context` as first assumed. With the branch
+   reverted the run shows one clean crash again.
+
+Root cause: `nv2a_hook_handle_mmio(PCONTEXT ctx, ...)` takes a **Windows-layout
+`CONTEXT`** (`ctx_reg64` reads `ctx->Rax`, `ctx->Rcx`, …; `xbox_winnt.h:177`),
+not a POSIX `ucontext_t`. Casting `(PCONTEXT)ucv` makes it read `ucontext` bytes
+as registers, decode against a bogus RIP, and resume at garbage.
+
+**The actual fix:** the compat layer already has the bridge — `veh_fill(CONTEXT*,
+const mcontext_t*)` and `veh_store(mcontext_t*, const CONTEXT*)` at
+`win32_compat.c:2482`/`2495` — but both are `static`. Either export them, or add a
+POSIX entry point in `nv2a_mmio_hook.c` that takes the `ucontext`, fills a local
+`CONTEXT` via that bridge, calls `decode_and_handle`, and stores the result back.
+The second route is cleaner: it keeps the register-layout knowledge in the file
+that owns it, and matches how `veh_sighandler` already does it.
+
+Until then NV2A writes to `0x1804` stay fatal, which is the honest state: a clean
+report beats a resume at garbage.
+
 
 Lifted body (`src/recomp/gen/recomp_0046.c:27227`):
 
