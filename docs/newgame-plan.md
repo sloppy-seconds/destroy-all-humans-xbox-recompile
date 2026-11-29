@@ -172,7 +172,44 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The import really is `NtSetEvent`, so the signal is genuinely issued
+###### `bridge_NtSetEvent` exists and was fixed for exactly this problem before
+
+The bridge is present, and its comment describes the identical failure mode in another title:
+
+```c
+/* Signals an event and optionally returns its previous state. Unbridged it
+ * no-op'd, so a producer's "work ready" signal never landed -- Halo's map-copy
+ * worker thread then slept forever in WaitForSingleObject on the decompress
+ * context's go-event and only the first 14 KB of the map ever loaded. */
+static void bridge_NtSetEvent(void)
+{
+    HANDLE   handle = bridge_resolve_handle(STACK_ARG(0));
+    uint32_t prev   = STACK_ARG(1);
+    g_eax = (uint32_t)xbox_NtSetEvent(handle, XBOX_TO_NATIVE(prev));
+}
+```
+
+"a producer's work-ready signal never landed, so a worker slept forever on the go-event" is
+word-for-word the situation here, and it is already bridged — so the generic no-op theory is
+out.
+
+One detail in the guest thunk is worth attention. Expanding `SetEvent_000B4143`:
+
+```
+entry:            [esp] = retaddr, [esp+4] = handle
+PUSH32(esp, 0)                    ; second argument = 0
+PUSH32(esp, handle)               ; first argument  = handle
+```
+
+so the call is `NtSetEvent(handle, NULL)` — the ordinal table agrees it takes two arguments,
+and `prev` is a **null pointer** here, meaning "I don't want the previous state". That is
+legal on Xbox, but it means `xbox_NtSetEvent` must tolerate a null `prev`. If it writes
+through that pointer unconditionally, the call faults or bails before signalling — which
+would produce a signal that is issued, silently never lands, and leaves nothing in the log.
+
+Next step, one function: read `xbox_NtSetEvent` and check whether the `prev` write is guarded
+by a null test. This is the last unexamined link between the producer and the waiter.
+
 
 `SetEvent_000B4143` is a thunk that calls through guest memory `0x00225AE8`. The disassembly
 labels that address:
