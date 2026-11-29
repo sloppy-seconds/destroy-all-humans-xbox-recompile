@@ -254,7 +254,35 @@ Phase B (fence replacement) is **deprioritised**, not abandoned: the fence may
 still matter once audio stops eating the machine, but it is not what stops
 new game today.
 
-## Phase AC97 — the actual blocker (next)
+## Phase MCPX — where the AC97 lead actually went
+
+`sub_001E1E86` is not AC97. Reading the lift (`recomp_0046.c:28503`, 494 bytes,
+7 params): it computes `0xEA0000 | ((ch*4 + 0x10) & 0x1FFC)` and friends, and
+writes `MEM32(base + 0x100244)`, `+0x100248`, `+0x400904`, `+0x400908`. That is
+the **MCPX audio DMA channel** register block — physical `0xEA0000`, which the
+Xbox maps at virtual `0xFE802000`. So the faulting `0xFE802000`/`0xFE801000`
+accesses are the title programming audio DMA channels, and this function is
+called over and over because the DMA never makes progress.
+
+Who owns what:
+
+- our POSIX trap in `src/main.c` only claims `0xFD000000..0xFE000000` (NV2A).
+- `0xFE800000..0xFE87FFFF` (MCPX APU) is the toolkit's `apu_mmio_hook.c`, backed
+  by `mcpx_apu_init_standalone()` — which does initialise here (the log shows
+  `Using SDL2 audio backend`).
+- `0xFEC00000` (AC97) is the AC97 write trap.
+
+So the writes are serviced, not lost. The likely failure is that the APU model
+never advances the channel's current-address register, so the title's "has the
+DMA moved?" check fails and it reprograms the channel forever.
+
+Next measurement, and it needs to be exact: log the first ~50 accesses in the
+`0xFE802000` page with offset, read/write and value. Page-aligned addresses in
+the log are real offsets, not truncation — `0xFE801100` appears elsewhere, so
+the handler prints exact addresses. If one offset is read repeatedly and never
+changes, that is the register the APU model has to advance.
+
+## Phase AC97 — the AC97 channel poll (second priority)
 
 `sub_001E1E86` is the guest loop generating the faults (11.94% of samples; the
 profiler maps host RIP back to guest functions, which is the only way to get a
