@@ -172,7 +172,40 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### `bridge_NtSetEvent` exists and was fixed for exactly this problem before
+###### `xbox_NtSetEvent` is correct, which sharpens the question rather than answering it
+
+```c
+NTSTATUS __stdcall xbox_NtSetEvent(HANDLE EventHandle, PLONG PreviousState)
+{
+    if (PreviousState)
+        *PreviousState = 0;         /* null prev is handled */
+    if (!SetEvent(EventHandle)) {
+        xbox_log(ERROR, SYNC, "NtSetEvent: SetEvent failed for handle %p (error %u)", ...);
+        return STATUS_INVALID_HANDLE;
+    }
+    return STATUS_SUCCESS;
+}
+```
+
+The null-`prev` theory is dead: the pointer is guarded. And a failing `SetEvent` would be
+logged — the log contains no such line.
+
+That leaves two possibilities, and they are distinguishable:
+
+1. **`SetEvent` succeeded**, in which case the waiter should have woken and something else is
+   wrong — most likely the wait and the signal resolved to different host objects.
+2. **`xbox_NtSetEvent` was never reached.** The guest thunk reaches it via
+   `RECOMP_ICALL_SAFE_AT(MEM32(0x00225AE8), ...)`. A *safe* indirect call is precisely the
+   construct that can decline rather than fault: if that import slot does not hold a valid
+   bridge target, the call can be dropped without any log line at all. Silence would then
+   mean "never dispatched", not "succeeded".
+
+Given how many times log silence has already meant "not instrumented" this session,
+possibility 2 deserves the first check. It is cheap and definite: **read what guest memory
+`0x00225AE8` actually contains at runtime.** If it is not the bridge thunk address, the
+import was never patched and every `NtSetEvent` in the title is being dropped on the floor —
+which would explain a producer that signals repeatedly and a worker that never wakes.
+
 
 The bridge is present, and its comment describes the identical failure mode in another title:
 
