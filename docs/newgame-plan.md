@@ -172,7 +172,38 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The setter has one caller, also inside the D3D8 runtime
+###### Correction: `edi` at the call site is a flag, not the handle
+
+Scanning `sub_001DC5E0` for assignments to `edi` finds only:
+
+```
+12814:  edi = ebx;
+12816:  edi = edi & 4;
+12824:  edi = ebx;
+12826:  edi = edi & 4;
+```
+
+So the value in `edi` at the call on line 12898 is **`ebx & 4` — a boolean flag, 0 or 4**. It
+is not a handle. The previous section's claim that the caller "supplies the handle in `edi`"
+is unsupported, and the chain it described is wrong at that link.
+
+That also exposes an unmeasured assumption further up. The value `0x5a000020` was observed on
+a `NtWaitForSingleObjectEx` log line; it was **never directly read out of `0x1EB14C`**. The
+claim that the D3D retry loop waits on `0x5a000020` is an inference from two facts that have
+not actually been joined — that the retry loop waits on `MEM32(0x1EB14C)`, and that some
+thread somewhere waited on `0x5a000020`. If those are different handles, this whole branch is
+aimed at the wrong event, which is the same mistake the worker-loop detour made.
+
+What is solid, unchanged: `sub_001E3DC0` waits on `MEM32(0x1EB14C)` with a 1000 ms timeout and
+has an explicit `STATUS_TIMEOUT` branch; `sub_001E4140` writes that global behind an
+`NtClose`; the setter has one caller.
+
+Next step, and it is the direct measurement that should have been taken before any of the
+inference: **print `MEM32(0x1EB14C)` at the wait site in `sub_001E3DC0`.** One probe, one
+number. If it is `0x5a000020` the two threads are the same story and the handle really is
+untagged; if it is something else, the parked thread and this retry loop are unrelated and
+the search goes back to the parked thread's own frames.
+
 
 `sub_001E4140` is called from exactly one place:
 
