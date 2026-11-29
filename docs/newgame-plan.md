@@ -172,7 +172,46 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The waiting object is a small, self-contained module
+###### `sub_000DD920` read in full: it is a worker entry that waits for work
+
+```c
+esi = ecx;                       /* this */
+MEM32(esi) = 0x233EE8;           /* vtable */
+MEM8(esi + 0x10) = 1;            /* ready flag */
+sub_000DA910(esi + 8);           /* initialise the sync member at +8 */
+
+loc_000DD93B:
+sub_000DA920(esi + 0xC, INFINITE);   /* WAIT #1 on member +0xC */
+
+loc_000DD947:
+eax = MEM32(esi + 4);
+sub_000B42F1(eax, INFINITE);         /* WAIT #2 on handle stored at +4 */
+
+loc_000DD952:
+sub_0019F200(esi + 0x19EC);
+sub_000DD95D: ...
+```
+
+Cross-referenced with the object dump — `+4 = 48000004`, `+8 = 48000002`, `+C = 48000003` —
+this is unambiguous:
+
+1. The thread sets itself up, marks itself ready at `+0x10`, initialises a sync member, and
+   then **blocks waiting for work** on member `+0xC`.
+2. Only after that first wait returns does it reach the second wait on the handle at `+4`.
+
+So the blocked state is **a worker idle at its "wait for work" gate**, and the producer that
+would hand it work never does. That is a completely different situation from a worker that
+did work and is stuck waiting for a completion: nothing was ever queued.
+
+This also means the earlier framing was backwards. The fix is not to satisfy a completion —
+it is to find who is supposed to *enqueue* onto `+0xC`, and why they never did. The ready
+flag at `+0x10` is the natural handshake for that producer, and it is set to 1 here, so the
+producer has a way to see the worker is ready.
+
+Next: find who writes to `+0xC` or reads `+0x10` — the producer side of this queue. That is
+a static search for the counterpart of `sub_000DA920`, i.e. the signal/publish wrapper
+`sub_000DA9xx`, and its callers.
+
 
 The vtable `0x00233EE8` is installed at two sites, both in the same region as the worker:
 
