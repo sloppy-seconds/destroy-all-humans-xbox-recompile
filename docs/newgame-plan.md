@@ -172,7 +172,37 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Refuted: the two accessors resolve identically, so there is no divergence
+###### The worker is not hung — it is looping, and this whole line was the wrong target
+
+Probe at the wait wrapper's handle read:
+
+```
+[WAIT] obj=0x0025B1FC handle=0x48000002 to=0xFFFFFFFF   (x8+)
+```
+
+Three things settle the question that opened this chain:
+
+1. **The worker waits on `0x48000002`** — the same token `SetEvent` is called with. So the
+   signal and the wait are on the same object after all, and the handle-identity worry was
+   chasing a difference that does not exist.
+2. **The wrapper is entered eight or more times on that one handle.** A wait that blocked
+   forever would be entered once. Repeated entry means the waits are **returning** — this is
+   a poll loop, not a deadlock.
+3. Therefore **this worker is not the blocker.** The `sub_000DD5B0` / `this + 8` / event
+   `0x48000002` chain that occupied roughly fifteen sections is a healthy loop.
+
+The actual parked thread, from the direct backtrace much earlier, is the one waiting on
+`0x5a000020` — a different object, reached through `sub_000B41DB`, which was the only guest
+frame on the waiting thread's stack. That is where the attention belongs, and the reason it
+was missed is that the object dump and the wait-site probes were reachable from a *different*
+thread's code path and looked like the same story.
+
+Next step: go back to `sub_000B41DB` — the sole guest frame on the genuinely parked thread —
+and find its caller statically. That is the wait that never returns; everything since has
+been analysing a thread that is running fine.
+
+Probe reverted; generated code clean.
+
 
 ```c
 static HANDLE bridge_read_handle(uint32_t va)
