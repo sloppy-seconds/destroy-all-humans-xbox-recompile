@@ -172,7 +172,33 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Self-profile of the stalled state: the cost is fault servicing, not the loop body
+###### Entry count settles it: few entries, each one enormous
+
+A counter at the entry of `sub_001E1E86` printed **nothing at all**, first at a threshold of
+20,000 and then at 200, over a 55-second stalled run. So the function is entered **fewer than
+200 times in its whole life** — while the profiler simultaneously attributes 13.7% of samples
+to its body and 79% to fault servicing.
+
+Those two facts only fit together one way:
+
+- the thread is **not** re-entering the tile writer in a retry loop;
+- a **single entry** runs for a very long time, issuing an enormous number of trapped MMIO
+  writes.
+
+That rules out the "`D3DDevice_Reset` called repeatedly, each call doing bounded work" reading
+from the previous section, and it also means the earlier TILE probe — two hits at a
+comparison site — was measuring a corner of a function whose real work happens elsewhere
+inside the same entry.
+
+The spin is therefore an inner loop within one long invocation, and it is dominated by MMIO
+writes rather than by a register comparison. The next measurement has to be at the write
+level, not the function level: count trapped writes by address for a few seconds and see
+which offset dominates. The toolkit already has `RECOMP_NV2A_TRACE`, and the session has an
+earlier observation that hot fault addresses cluster around a small set of offsets — that
+should be re-measured in the new-game state and read as a histogram rather than a tail.
+
+Probe reverted; generated code clean.
+
 
 `RECOMP_SELF_PROFILE=200` in the new-game state, 568 samples:
 
