@@ -172,7 +172,41 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Correction: the writable page is deliberate, not a fallback accident
+###### Half-correction: the deliberate writable page is a *different* page
+
+The code at `nv2a_mmio_hook.c:558-575` explains one of the two writable pages, and it is not
+the one the poll lives on:
+
+```c
+void *pfifo_user = (void *)((uintptr_t)NV2A_MMIO_BASE + 0x800000u + g_mem_offset);
+mprotect(pfifo_user, 0x1000, PROT_READ | PROT_WRITE);
+```
+
+with a comment that is unusually explicit about why — trapping the PFIFO `DMA_PUT`/`GET` pair
+"leaves the value out of RAM, so the ack thread reads 0, never scans a pushbuffer, and the
+title spins waiting for a GPU that was never told the work existed," and trapping it took a
+boot log from `PUT=0x80D280` to `PUT=0`, "strictly worse."
+
+**That page is at offset `0x800000`. The polled register `0xFD400900` is in the page at
+offset `0x400000`.** So the deliberate exception does not cover the page in question, and the
+previous section's conclusion — that the writable tile page is by design — is wrong again.
+
+The remaining candidate is the one named first: `nv2a_mmio_hook.c:487`, the per-page fallback
+that relaxes protection when the decoder cannot classify an instruction. That is consistent
+with everything else: some write to the tile page could not be decoded, the fallback made the
+page writable, and from then on the tile kick lands in RAM unseen by any handler.
+
+The honest summary of the last three sections: the observation — the tile page is writable and
+therefore unobservable — is solid and measured. The cause has been attributed twice and got
+wrong twice, and the third attribution is the one the code actually supports but has not yet
+been confirmed.
+
+Next step, and it is a one-line confirmation rather than another fix: add a log line at
+`nv2a_mmio_hook.c:487` printing the page being relaxed, then check whether the reported page
+is the one at aperture offset `0x400000`. If it is, the fix is to teach the decoder that
+instruction instead of relaxing the page — which this session already did once for group-1
+immediates and can repeat.
+
 
 The previous section attributed the `rw-p` page to the decoder fallback relaxing protection.
 Grepping every `mprotect` in the toolkit shows that is wrong. The relevant one is explicit:
