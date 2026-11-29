@@ -172,6 +172,57 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
+###### The watchdog named it in one run, and the table row it predicted does not work
+
+Following the new rule, `RECOMP_WATCHDOG_SECS=20` produced in a single run what ~50 retractions
+had not:
+
+```
+[WATCHDOG] no exit after 20s; guest esp=0x00F7F94C
+  regs: eax=00204001 ecx=00000A00 edx=FD100240 ebx=00EA0000 esi=FD000000
+  NV2A USER  PUT=001F69D8 GET=001F69D8
+```
+
+`edx` is the polled address, `eax` the value in play, and `PUT == GET` says the pushbuffer is
+already fully consumed — so the executor is not behind, which was the assumption behind several
+earlier wrong turns.
+
+The lifted code at `loc_001E1F18`–`loc_001E1F4D` gives the exact exit condition: the driver
+writes shadow copies to `PFB+0x100244`/`+0x100248` and `PGRAPH+0x400904`/`+0x400908`, kicks
+through `sub_001E4B8C`, then does `cmp eax, MEM32(ecx)` with `eax = 0` and `ecx` pointing at
+`0xFD400900`, which holds `0x00204001`. Not equal → `goto loc_001E1F10` → **which kicks again
+before comparing.**
+
+That last detail is why the table fix fails. An `NV2A_ACK[]` row was added for `0x400900` with
+mask `0xFFFFFFFF` — the sanctioned mechanism, active and reported (`busy-bit ack: 7 register(s)
+acknowledged`) — and the stall was unchanged at 367 flips. **An asynchronous clearer cannot win a
+race against a writer that rewrites the value microseconds before it reads it.** The interrupt
+rows above it work because those bits are written once and then polled; this one is rewritten
+every iteration. The row was reverted rather than committed with a comment claiming it was the
+fix.
+
+So the write must not land at all. Trapping the page is not available: the PFIFO semaphore
+`0x400B10` lives in the same page, and both `xbox_Nv2aRegWrite` and `xbox_Nv2aRegCommitWrite`
+materialise that page by mapping it read-write — which is also why the init-time trap never
+survived the first fence release. Two ways out:
+
+1. **Executor writes `0x400B10` through the model only** (`nv2a_reg_model_write`), never touching
+   the aperture, so the page can stay `PROT_READ`. Risk: the guest's fence wait reads `0x400B10`
+   from the aperture, so a model-only write may leave that read stale.
+2. **Executor writes `0x400B10` through `/proc/self/mem`** — the pattern already used for the
+   AC97 store race earlier in this session. The page stays read-only, the model still gets the
+   value, and the tile kick faults into the handler, which advances `Rip` without storing, so the
+   polled word keeps its zero and the loop exits.
+
+Option 2 is recommended: a proven mechanism in this codebase rather than a new assumption about
+what the guest reads.
+
+**Separately, a documentation bug of my own making:** every section heading written this session
+was overwritten by the next insertion, because each edit replaced the previous heading line
+instead of inserting above it. The bodies survived; the headings did not. All sixteen were
+restored in this commit. The lesson is mechanical, not intellectual: to insert above a heading,
+anchor on the heading and re-emit it, or anchor on the first line of the body below it.
+
 ###### Retracting the timing window: the sampling compared against the wrong page
 
 The claim that the relaxation happens "between 16 s and 40 s" was built on half-second samples of
@@ -205,6 +256,8 @@ the PGRAPH page at 40 s in the current build. If it is `r--p`, the fix worked an
 persistence is a separate question to re-approach from the backtrace; if it is `rw-p`, attach
 before one second and catch the caller while it is still early.
 
+
+###### Caught: the pushbuffer executor's fence write maps a writable page over the tile page
 
 A conditional breakpoint on `mmap` inside the aperture fired, and the backtrace named the culprit
 outright:
@@ -246,6 +299,8 @@ through a stalled-state run, and only then re-test the new-game state — the tr
 precondition for anything register-level mattering at all.
 
 
+###### Timing brackets the relaxation, and it is not an `mprotect`
+
 Three measurements, all clean:
 
 - sampling the PGRAPH page's protection every half-second from 0.5 s to 5.5 s: **`r--p`
@@ -271,6 +326,8 @@ bug and the fix is to stop that component mapping over NV2A registers. If neithe
 mapping aliasing the same guest range, which would need to be found by comparing the hole's
 `/proc/self/maps` inode and offset against the aperture's.
 
+
+###### The relaxer is not the NV2A fallback either — it lives outside the GPU hook
 
 With the PGRAPH page trapped at init and genuinely faulting, the relax log at
 `nv2a_mmio_hook.c:487` was re-added and run. **It printed nothing** — while `/proc/self/maps`
@@ -298,6 +355,8 @@ Next step: run to ~20 s, attach, `break mprotect`, `continue`, and condition the
 address falling inside the aperture. The caller named there is the bug, and the fix is to stop
 that component touching NV2A register pages.
 
+
+###### The two-mapping theory is dead, and the real reason trapping changed nothing
 
 The comparison came back **identical**:
 
@@ -333,6 +392,8 @@ never relax an NV2A register page, and must decode instead. If it is not the fal
 the caller outright.
 
 
+###### The coordinate space is right, the poll is still binding, and that leaves one live hypothesis
+
 Two checks, both negative for the theories still standing:
 
 **Backtrace after trapping PGRAPH** — main thread unchanged: `sub_001E1E86` ←
@@ -366,6 +427,8 @@ this line of investigation with the actual root cause in hand, and the fix becom
 two views agree.
 
 
+###### The handler does see the tile write — twice, and then the poll runs forever
+
 A log line inside the NV2A VEH, filtered to `va == 0xFD400900`, printed exactly twice in a
 50 s run:
 
@@ -398,6 +461,8 @@ the address is block-relative — `0x900` rather than `0x400900` — then every 
 fix attempted in this chain was written in the wrong space, and the correct comparison is
 against the block-relative offset.
 
+
+###### Third no-op: the write handler is not the writer either
 
 With the PGRAPH page trapped, the zeroing fix in `nv2a_mmio_write` was re-applied — the
 version that had been inert when the page was writable, retested now that writes fault. **Still
@@ -455,6 +520,8 @@ relaxing a register page it should never touch. As a guard, the fallback should 
 relax NV2A register pages at all and report instead.
 
 
+###### The PGRAPH page can be trapped — and trapping it does not fix the stall either
+
 Re-asserting read-only on the PGRAPH page at the end of `nv2a_hook_init` works: the log now
 reports `[NV2A] PGRAPH page write-trapped`, and the protection does hold through the run.
 
@@ -484,6 +551,8 @@ continuing to push on this register. If it still reads `got=0x00204001`, then th
 must land the cleared value, which the toolkit comment explicitly identifies as the required
 shape.
 
+
+###### Fourth correction: the writable page is the PGRAPH page, and the toolkit's PFIFO page is the other one
 
 The constants settle it:
 
@@ -520,6 +589,8 @@ search for `0x400000` and for any second `mmap` over the aperture — and check 
 exemption has a comment justifying it, the way the PFIFO page does.
 
 
+###### Decisive: both writable holes are present from initialization
+
 Captured the aperture's non-read-only pages twice in one run — at t=3 s and again at t=40 s
 in the stalled state. **Identical:**
 
@@ -552,6 +623,8 @@ re-derive what the driver expects to read back from that slot, instead of guessi
 identity from the address again.
 
 
+###### Third attribution also dead: the fallback never fires
+
 A log line was added at `nv2a_mmio_hook.c:487`, printing the page before it is relaxed, built
 and run for 50 s in the stalled new-game state. **It printed nothing.** The only NV2A mapping
 line present was the expected
@@ -582,6 +655,8 @@ before any guest code runs, it is a mapping-order issue in initialisation and th
 re-assert read-only after setup. If it is absent early and appears later, set a breakpoint on
 `mprotect` and catch the caller red-handed.
 
+
+###### Correction: the writable page is deliberate, not a fallback accident
 
 The code at `nv2a_mmio_hook.c:558-575` explains one of the two writable pages, and it is not
 the one the poll lives on:
@@ -648,6 +723,8 @@ write it. This is now a well-scoped question about one page with an intentional 
 rather than a missing trap.
 
 
+###### Confirmed: the trap on the tile-register page has been removed
+
 `/proc/self/maps` while the game was stalled, around the 16 MB aperture at
 `0x7f47c1e00000`:
 
@@ -681,6 +758,8 @@ Next step: find the code path that relaxed this page — instrument `mprotect` c
 aperture range, or grep the toolkit for `mprotect` on the NV2A region — and make the register
 page exempt from the relax-the-fallback behaviour.
 
+
+###### Second failed fix: zeroing in the write handler also changed nothing
 
 Storing idle into the register file when `0x400900` is written — the write-side version of
 the previous attempt, on the theory that guest reads see the backing store — was implemented,
@@ -737,6 +816,8 @@ Next step: in the write handler for `0x400900`, after accepting the tile request
 back into the aperture at that offset, then re-measure in the new-game state.
 
 
+###### The failing comparison, measured: it wants zero and reads back the kick
+
 Probe at the first loop condition, printing the expected value, the polled pointer and the
 value read:
 
@@ -771,6 +852,8 @@ checked rather than assumed away.
 Next step: add `0x400900` to the idle-returning reads in `nv2a_core.c`, then re-test in the
 new-game state — the state that matters, not a plain boot.
 
+
+###### Which of the three is the blocker: `0x100240`, the one nothing writes
 
 Searching the generated code for the three offsets finds exactly four sites, all inside
 `sub_001E1E86` itself:
