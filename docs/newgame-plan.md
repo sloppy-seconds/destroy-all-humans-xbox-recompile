@@ -172,7 +172,40 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Correction: only one worker is created, so "more workers than signals" is wrong
+###### `bridge_resolve_handle` is a table lookup — and the two paths use different numbering
+
+```c
+static HANDLE bridge_resolve_handle(uint32_t token)
+{
+    if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
+        uint32_t i = token & BRIDGE_HANDLE_MASK;
+        return (i > 0 && i < BRIDGE_HANDLE_MAX) ? s_handle_table[i] : NULL;
+    }
+    if (token >= 0xFFFFFFF0u)                 /* pseudo-handles, sign-extended */
+        return (HANDLE)(intptr_t)(int32_t)token;
+    return (HANDLE)(uintptr_t)token;          /* untagged: pass through */
+}
+```
+
+So the `SetEvent` path turns `0x48000002` into `s_handle_table[2]`.
+
+The wait path, from the direct measurement two sections back, was handed **`0x5a000020`** —
+which carries no bridge tag at all. Under this function an untagged value is passed through
+unchanged, so the wait would block on a host handle made from the literal integer
+`0x5a000020`, while the signal sets `s_handle_table[2]`. **Two different objects.** That is
+precisely the divergence the symptom requires, and it is now supported by two measurements
+rather than inference.
+
+The remaining question is which side is wrong, and it is answerable from the bridge: the
+guest was handed `0x5a000020` by `NtCreateEvent`, so that is the value the title considers
+the event's identity. If the object member at `+8` instead holds a bridge token, then
+something stored the bridge's internal token where the guest expected its own handle — or
+conversely the wait is being given a raw guest handle that the bridge never maps back.
+
+Next: read `bridge_read_handle` at `kernel_bridge.c:4109` and `NtCreateEvent`'s return path
+to see which representation the bridge publishes to guest memory, then check whether the
+two are ever reconciled. Whichever side is inconsistent is the bug.
+
 
 The kernel-watch log gives the thread census directly:
 
