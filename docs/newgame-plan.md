@@ -172,7 +172,42 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Probe result: the same object is constructed repeatedly, from two sites
+###### Major correction: `sub_000DA910` is `SetEvent`, not an initialiser
+
+The function I had been calling "the sync initialiser" is, in full:
+
+```c
+void sub_000DA910(void)
+{
+    eax = MEM32(ecx);                 /* the handle stored at the member */
+    SetEvent_000B4143(eax);
+}
+```
+
+It is a two-instruction wrapper around **`SetEvent`**. Nothing is initialised.
+
+That refutes the conclusion I built the last three sections on. The claim was "the producer
+never signals the gate", supported by zero `NtSetEvent` lines in the kernel-watch log. But
+the constructor `sub_000DD540` calls `sub_000DA910(esi + 8)` on success — so it **does**
+signal the gate, and the probe showed it doing so six or more times, on the same object the
+worker is parked on, at the same offset, reading the same handle token `48000002`.
+
+So the signal happens. The question is now completely different, and much more tractable:
+
+1. **Ordering.** If the constructor signals before the worker reaches its wait, and the event
+   is auto-reset, the signal can be consumed by nobody and the later wait blocks forever.
+   Six signals before one wait is exactly the pattern that produces this.
+2. **Handle identity through the bridge.** `SetEvent` receives the token read from guest
+   memory. If the bridge resolves that token to a different host object than the wait does,
+   the signal lands somewhere else. The kernel-watch log showing no `NtSetEvent` is
+   consistent with `SetEvent_000B4143` routing through a path the watch does not instrument
+   — which is the third time this session that log silence meant "not instrumented", not
+   "did not happen".
+
+Next step, decisive and small: check what `SetEvent_000B4143` resolves to and whether the
+bridge logs it, and check whether the event is created auto-reset or manual-reset. Ordering
+is then settled by comparing the constructor timestamp against the first wait.
+
 
 A probe on the constructor's success path printed the object pointer and the caller's
 return address:
