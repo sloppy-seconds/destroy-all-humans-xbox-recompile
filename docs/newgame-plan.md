@@ -295,7 +295,51 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-#### Measured: the polled word is `0x80774810`, and nothing ever writes it
+#### The docs already describe this loop — and the spin is in the D3D runtime
+
+Walking the caller chain statically:
+
+```
+sub_001EC953 -> sub_001F083C -> sub_001F05CF   (the spin loop)
+```
+
+All three are in `0x001EC–0x001F0`, which is the **D3D8LTCG runtime region**, not
+game code — the game's worker was `0x000B3F79`, a different region entirely. So the
+thing spinning is the stock XDK D3D library waiting on the GPU, and the toolkit docs
+name that pattern:
+
+> `docs/technical/d3d8ltcg-device-context.md:81` — "The D3D8LTCG code contains a
+> **spin-wait loop** at the push buffer management level":
+>
+> ```c
+> do {
+>     gpu_read = MEM32(MEM32(device + 0x30));
+>     available = pb_write_seq - gpu_read;
+> } while (requested > available);
+> ```
+>
+> "On real Xbox hardware, the GPU consumes push buffer data and advances the read
+> pointer. In a recompilation without a real GPU, this loop spins forever."
+>
+> **Documented fix:** `MEM32(device + 0x30) = device + 0x2C;` — point the read
+> pointer at the write-sequence counter itself, so `gpu_read == write_seq`,
+> `available == 0`, and the space check always passes.
+
+The doc also says this is stock XDK, seen in other titles, and to *replace the fence
+wait rather than wrap it*.
+
+**Discrepancy to check first:** this project's `dah_nv2a_sem_start()` publishes
+`dev+0x30` as a pointer to a **semaphore** (`0x8080C000` in the earlier session,
+`0x80002000` in the current log), not as `device + 0x2C`. That was the right fix for
+`D3D_BlockOnTime`, but this loop dereferences `device+0x30` **twice**
+(`MEM32(MEM32(...))`) and compares against a write sequence — a different contract.
+Our own spin shape is `while (*(*(this+8)+0x10) != 0)`, i.e. waiting for a word to
+reach 0, which is not literally the space-check loop above, so confirm which of the
+documented loops this is before applying the documented fix.
+
+This is the third time this line of work has ended with the answer already in the
+toolkit docs. Searching them first is not a formality.
+
 
 Probe at the loop (`sub_001F05CF`, `recomp_0047.c:24375`):
 
