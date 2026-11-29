@@ -172,7 +172,27 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-##### Correction: the device mask is fine — the first call does announce port 0
+#### B does not advance it either — three buttons tried, none work
+
+`RECOMP_KEY_PRESS=0x58:2:6` (B every 6 s): 363 frames, mean pinned at `0.051761` from
+frame 60 onward. Identical to Start and to A.
+
+So Start, A and B all reach the game — `GetState` is polled once per frame and the same
+injection path walked the menu earlier — and none of them dismiss the splash. That makes
+"wrong button" unlikely and leaves two live hypotheses:
+
+1. **A clock the splash is waiting on.** It may advance on a timer or a vblank count
+   that is not reaching this state. `RECOMP_VBLANK=paced` is set, and
+   `kernel_timer_thread` is running, so the interesting question is whether the title
+   is using a timer object the bridge does not service.
+2. **`XInputGetState` first argument is `0x2A000000`, not a slot index in 0..3.** If
+   the title passes a device handle and our override ignores it, the state we fill may
+   not be the state it reads — which would make every injection invisible here while the
+   menu, which may read a different path, still responds.
+
+Hypothesis 2 is the cheaper and stranger one, and the fact that the argument is not a
+valid slot index is unexplained either way. Worth resolving before touching timers.
+
 
 The previous section's hypothesis was wrong, and checking the *first* call rather than
 the tail of the log shows it:
