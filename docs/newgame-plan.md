@@ -172,7 +172,42 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Which of the three is the blocker: `0x100240`, the one nothing writes
+###### The failing comparison, measured: it wants zero and reads back the kick
+
+Probe at the first loop condition, printing the expected value, the polled pointer and the
+value read:
+
+```
+[POLL] want=0x00000000 ptr=0xFD400900 got=0x00000000
+[POLL] want=0x00000000 ptr=0xFD400910 got=0x00000000
+[POLL] want=0x00000000 ptr=0xFD400900 got=0x00204001
+[POLL] want=0x00000000 ptr=0xFD400900 got=0x00204001
+[POLL] want=0x00000000 ptr=0xFD400900 got=0x00204001
+```
+
+**The comparison demands zero and the register answers `0x00204001` — the driver's own kick
+value, echoed back by the generic register file and never cleared.** That is precisely the
+bug the existing `0x400910` case documents, one register over: the title programs a tile
+operation, then polls the register to see it return to idle, and the emulator hands back the
+programming instead of the completion.
+
+It also explains why the earlier "tile status reads idle" change did nothing: it covered
+`0x400910`, and this poll is on `0x400900`.
+
+The fix is therefore the same one-line shape already in `nv2a_core.c`, on the same honesty
+basis already written down there — there is no tile engine to be busy, a tile request is
+satisfied when accepted, so idle is the truthful read, not a shortcut. Unlike the speculative
+version of this idea from several sections ago, it is now backed by the actual compared pair.
+
+One loose end to keep honest: the aperture is mapped read-only, so **reads do not trap** —
+which means the earlier histogram of `0xFD100240`/`244`/`248` was counting writes, yet no
+guest store to `0x100240` was ever found. Either the trace includes reads after all, or those
+writes come from a path not yet identified. That contradiction is unresolved and should be
+checked rather than assumed away.
+
+Next step: add `0x400900` to the idle-returning reads in `nv2a_core.c`, then re-test in the
+new-game state — the state that matters, not a plain boot.
+
 
 Searching the generated code for the three offsets finds exactly four sites, all inside
 `sub_001E1E86` itself:
