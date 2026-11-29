@@ -172,7 +172,38 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Correction: `sub_000DD9E0` is unreferenced, so the thunk theory was wrong
+###### The live constructor is `sub_000DD540`, and it is genuinely called
+
+`sub_000DA910`, the sync initialiser, has six call sites. The one at `recomp_0021.c:14531`
+sits inside `sub_000DD540` (defined at line 14479) — the function immediately preceding the
+worker routine `sub_000DD5B0` at line 14569. Adjacent definition plus the same object shape
+makes `sub_000DD540` the constructor for the object the parked thread waits on.
+
+Unlike the dead `sub_000DD9E0` path, this one has real callers:
+
+```
+recomp_0020.c:3320     return site 0x000D30F9
+recomp_0021.c:10588    return site 0x000DC02x
+recomp_0021.c:12123    return site 0x000DC8Ax
+```
+
+So the live shape is:
+
+```
+sub_000DD540   constructor: initialises the sync member at this + 8
+sub_000DD5B0   thread body (ctx1 from the kernel log): waits on this + 8, INFINITE
+```
+
+and the constructor is invoked from at least three places, one of them in a different
+module. That is consistent with a shared worker type instantiated by several subsystems —
+which also explains why six initialiser sites exist.
+
+Next step, and it is now well-scoped: read `sub_000DD540` to see what it stores in the
+object, then check the three call sites for **who is expected to signal `this + 8`**. The
+producer is whoever holds the same object. Because the constructor takes the object from
+its caller, the caller owns it — so the three call sites are the candidate producers, and
+there are only three.
+
 
 The previous section proposed that `sub_000DD9E0` was a thread-start thunk. It is not.
 Grepping the generated code for `DD9E0` finds only its own definition and its own label —
