@@ -295,7 +295,36 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-## Next gap: the shared decoder lacks the `0xF6/0xF7` group (MCPX `test`)
+## Why nothing renders: an INFINITE wait that no vblank ever satisfies
+
+The watchdog said the main thread is parked, not spinning — 1568 icalls total, and
+`recent ICALL targets: FE000168` repeated (kernel slot `0x168/4` = 90). The kernel
+trace says what it is parked on:
+
+```
+[KERNEL] NtWaitForSingleObjectEx: token=0x48000002 handle=0x5a000020 timeout=INFINITE
+[KERNEL] KeConnectInterrupt: vector 3 -> routine 0x001E0CC0 context 0x001EA598
+[KERNEL] KeConnectInterrupt: vector 5 -> routine 0x001F1632 context 0x01111214
+[KERNEL] KeConnectInterrupt: vector 6 -> routine 0x001F729A context 0x01111230
+```
+
+Vector 5 is AC97 audio and its context `0x01111214` is the same value the watchdog
+printed in `edx`, so this is the same stall seen from two sides. The game connects
+its interrupt handlers and then blocks forever on an event.
+
+**The toolkit has a vblank mechanism and it is not firing.** `kernel.h` defines
+`XBOX_IRQ_VBLANK`, `xbox_VblankCount()`, and an `[IRQ]` summary line printed once
+per 600 vblanks — and the log contains no `[IRQ]` or vblank line at all.
+
+**Hypothesis, stated as a hypothesis:** vblank is raised per flip, but the title
+waits for a vblank before it issues its first flip. That is a deadlock, and it
+would explain 0 flips with no crash. Test it by finding what calls the vblank
+raise and whether it is gated on a flip having happened; if so, start a timer
+thread that raises `XBOX_IRQ_VBLANK` at ~60 Hz independent of flips.
+
+Note the earlier "title screen renders, 823 flips" baseline predates this state,
+so it is not evidence the vblank path ever worked here.
+
 
 After the group-1 fix the game reaches `sub_001F6A38+0x193` and dies there. The
 APU's own diagnostic names it exactly:
