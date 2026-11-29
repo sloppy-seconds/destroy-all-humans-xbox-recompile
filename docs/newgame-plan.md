@@ -172,7 +172,31 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The bail is in the XAPI thread-startup shim, and an NTSTATUS error is set
+###### Exact sites, and a correction to the previous section
+
+The previous section implied `XapiSetLastNTError` was in the worker shim. It is not.
+Filtering to the shim's own line range:
+
+```
+29936  XapiCallThreadNotifyRoutines   /* guest 0x000B3FE5 */
+29949  XapiCallThreadNotifyRoutines   /* guest 0x000B3FF5 */
+```
+
+`XapiSetLastNTError` sits at line 30101, guest `0x000B4074` — **a different function**,
+outside the shim. So the error-recording call is not evidence about the worker bail, and
+the guard-clause story from last commit is unsupported.
+
+What is solid: the shim calls `XapiCallThreadNotifyRoutines` twice, at guest
+`0x000B3FE5` and `0x000B3FF5` — plausibly once on thread start and once on thread exit.
+Those are the two sites worth reading next, because a notify routine that finds nothing
+registered is a normal reason for the XAPI shim to finish a worker without ever invoking
+the game routine.
+
+So the next step is narrower than last commit claimed: read `recomp_0016.c` around 29930
+and 29945, see what gates the two notify calls and what happens if a notify routine
+returns failure, and check whether the bridge registers any thread-notify routines at
+all.
+
 
 Calls made from the lifted region around the worker entry (`recomp_0016.c:29857-30174`):
 
