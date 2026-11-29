@@ -172,7 +172,39 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-##### The remaining blocker is the original handle: `0x5a000020`
+###### Why an untagged handle blocks forever
+
+`kernel_bridge.c:4109` resolves handle tokens like this:
+
+```c
+static HANDLE bridge_read_handle(uint32_t va)
+{
+    uint32_t token = BRIDGE_MEM32(va);
+    if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) { ... }
+    /* Untagged value: synthetic/dummy handle -- pass through unchanged. */
+    return (HANDLE)(uintptr_t)token;
+}
+```
+
+`0x5a000020` is untagged — the only tag the toolkit defines is `0x48000000` — so it is
+passed straight through as a native `HANDLE`. Waiting on it means calling
+`WaitForSingleObject` on a value that is not a real kernel object, which never becomes
+signalled. That is a plausible mechanism for the INFINITE block, independent of what the
+title intended.
+
+Two things to establish next, in order:
+
+1. **Where `0x5a000020` came from.** Nothing in the toolkit produces that value, so
+   either a bridge API returned a raw handle it should have registered, or the title
+   fabricated it. A trace on the create APIs — `NtCreateEvent`, `NtCreateMutant`,
+   `NtCreateSemaphore`, `ExCreateEvent` and friends — printing the returned handle will
+   show which call handed it out.
+2. **What the wait should do with an unresolvable synthetic handle.** Blocking forever
+   on a non-object is never right. Returning immediately, or returning
+   `STATUS_INVALID_HANDLE`, is more honest than an unkillable wait — but that is a
+   toolkit-wide behaviour change and should not be guessed at; it needs the answer to
+   question 1 first.
+
 
 Two things settled at once.
 
