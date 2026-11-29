@@ -172,7 +172,42 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Decisive: both writable holes are present from initialization
+###### Fourth correction: the writable page is the PGRAPH page, and the toolkit's PFIFO page is the other one
+
+The constants settle it:
+
+```
+src/nv2a/nv2a_mmio_hook.c:13    #define NV2A_MMIO_BASE      0xFD000000u
+src/kernel/xbox_memory_layout.c:501  #define NV2A_USER_DMA_PUT  0x800040u
+```
+
+`DMA_PUT` at `0x800040` means the toolkit's PFIFO user map really is at aperture offset
+`0x800000` — guest `0xFD800000`. So the `+0x800000` in `nv2a_hook_init` is correct, and the
+previous section's guess that `0xFD400000` was the PFIFO user page is wrong.
+
+**What `0xFD400000` actually is: the PGRAPH page.** `NV_PGRAPH` sits at offset `0x400000` in
+the NV2A MMIO space, so `0xFD400900` and `0xFD400910` — tile begin and tile status — are
+inside it, and the earlier reading of those addresses as PGRAPH registers was right after all.
+
+Put the two facts together and the whole picture closes:
+
+- the PGRAPH page is writable **from initialization**, not opened later;
+- so writes to tile registers land directly in memory and **never trap**;
+- reads see whatever the driver wrote, because nothing clears it;
+- therefore every handler-side fix attempted in the last several turns was inert for a reason
+  that has nothing to do with read-versus-write paths — the handler is simply never invoked for
+  this page.
+
+That is a coherent account of every measurement in this chain, and it makes the fix concrete:
+**stop the PGRAPH page from being writable at init**, so tile-register writes trap and reach
+the handler, which can then accept the request and store the idle value the driver polls for.
+The toolkit already knows how to do exactly this for the rest of the aperture; the question is
+only why PGRAPH is exempt and whether that exemption is deliberate or an oversight.
+
+Next step: find what maps or protects the PGRAPH page writable during `nv2a_hook_init` —
+search for `0x400000` and for any second `mmap` over the aperture — and check whether the
+exemption has a comment justifying it, the way the PFIFO page does.
+
 
 Captured the aperture's non-read-only pages twice in one run — at t=3 s and again at t=40 s
 in the stalled state. **Identical:**
