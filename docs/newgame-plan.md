@@ -172,7 +172,35 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-#### Injection works for Start and not for the face buttons — the digital mask never moves
+##### Confirmed in the toolkit: analog rows feed `bAnalogButtons[]`, never `wButtons`
+
+`keyboard.c:121` states it outright — "wButtons bits in order and the analog ones the
+`bAnalogButtons[]` slots" — and the dispatch agrees:
+
+```c
+switch (r->kind) {
+case XBOX_KEY_BUTTON:
+    for (bit = 0; bit < 8; bit++)
+        if (r->target == 1u << bit) return INPUT_DPAD_UP + bit;
+    break;
+case XBOX_KEY_ANALOG:
+    if (r->target < 8) return INPUT_A + r->target;   /* -> bAnalogButtons[] */
+    break;
+}
+```
+
+So A/B/X/Y/White/Black/L/R from the keyboard land only in the analog byte array. A title
+that diffs `wButtons` — the standard XInput idiom, and the one this project's packet
+counter exists to support — cannot see them. That is the whole reason Start works and
+the face buttons appear dead.
+
+**Proposed fix, not yet made:** when an analog face button is down, also set the matching
+`wButtons` bit. The Xbox hardware already models this — `aButtons[]` and `wButtons`
+overlap for exactly these buttons, which is why titles are allowed to read either.
+Setting both is therefore faithful rather than a shim. The change belongs in the poll
+routine that applies `INPUT_A..` to the state, and it gates essentially all gameplay in
+this title.
+
 
 With `RECOMP_INPUT_TRACE=1` and Enter, the pad state changes 205 times:
 
