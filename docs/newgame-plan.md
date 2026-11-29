@@ -172,7 +172,37 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Fourth correction: the writable page is the PGRAPH page, and the toolkit's PFIFO page is the other one
+###### The PGRAPH page can be trapped — and trapping it does not fix the stall either
+
+Re-asserting read-only on the PGRAPH page at the end of `nv2a_hook_init` works: the log now
+reports `[NV2A] PGRAPH page write-trapped`, and the protection does hold through the run.
+
+**The stall is unchanged: 363 flips, then nothing.**
+
+So the writable PGRAPH page was real — it is writable from init, it is now trapped, and that
+was verifiable progress on the mechanism — but it was not what blocks the game. Two readings
+of that, and they are not distinguishable from this measurement alone:
+
+1. With the page trapped, tile writes no longer land in the backing store at all, so the poll
+   may now be reading a different stale value than before. The toolkit comment spells out
+   exactly this requirement: "a register READ returns whatever the backing store holds, not a
+   value the model computed. A title that sets a bit and polls until the GPU clears it only
+   completes if the write handler also lands the cleared value in that store." Trapping
+   without clearing is a different wrong, not the right answer.
+2. Or the poll on `0xFD400900` was never the binding constraint, and the four turns spent on
+   it were aimed at a symptom — which would not be the first time this session a measured
+   looking blocker turned out to be downstream.
+
+The change is kept: a trapped PGRAPH page is correct on its own terms and matches how every
+other NV2A register is handled, even though it did not move the game forward.
+
+Next step is the measurement that distinguishes the two, and it is the same probe as before:
+re-print the compared pair at the poll. If it now reads `want=0 got=0` and the game is still
+stuck, the poll is satisfied and the blocker is elsewhere — go find it fresh rather than
+continuing to push on this register. If it still reads `got=0x00204001`, then the write handler
+must land the cleared value, which the toolkit comment explicitly identifies as the required
+shape.
+
 
 The constants settle it:
 
