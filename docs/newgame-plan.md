@@ -172,7 +172,37 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The live constructor is `sub_000DD540`, and it is genuinely called
+###### `sub_000DD540` read: it creates the worker, then arms the gate the worker waits on
+
+```c
+esi = ecx;                       /* this */
+eax = esi + 0x19EC;
+sub_0019F210(esp + 8, eax);      /* prepare a parameter block */
+
+/* seven values read back from the caller's frame and pushed as arguments */
+ecx = esi;
+if (sub_000DF010(...) != 0)      /* create the worker; returns success */
+    sub_000DA910(esi + 8);       /* arm the sync member the worker waits on */
+```
+
+Three things follow:
+
+1. **`sub_000DF010` is the real worker-creation call** — it takes seven arguments pulled
+   from the caller's frame, which matches the shape of a thread-create with start address,
+   argument, stack size and priority.
+2. **The sync member at `+8` is initialised only on success**, and the object dump showed
+   `+8 = 48000002`, a valid bridge token — so creation **did** succeed. The gate exists and
+   is properly formed; it is simply never raised.
+3. **`+8` is the creator-to-worker "go" gate.** The worker body `sub_000DD5B0` waits on it,
+   and the constructor initialises it. So the party that must signal it is the code that
+   called `sub_000DD540` — the three call sites, and nothing else.
+
+That makes the remaining work mechanical rather than investigative: for each of the three
+`sub_000DD540` call sites, look at what happens after the constructor returns and find the
+path that signals `this + 8`. Whichever site constructed the live object is the one whose
+signal path is missing — and a probe on the constructor would identify which site it is by
+return address.
+
 
 `sub_000DA910`, the sync initialiser, has six call sites. The one at `recomp_0021.c:14531`
 sits inside `sub_000DD540` (defined at line 14479) — the function immediately preceding the
