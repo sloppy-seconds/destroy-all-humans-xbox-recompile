@@ -295,7 +295,44 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-#### The worker is spinning on a memory flag — this is the blocker
+#### Measured: the polled word is `0x80774810`, and nothing ever writes it
+
+Probe at the loop (`sub_001F05CF`, `recomp_0047.c:24375`):
+
+```
+[SPIN] ebx=0x80774810 val=0x00000003
+```
+
+The loop waits for the word to become 0; it sits at 3. The address matches the
+watchdog's `ebx=80774810`, so this is the same stall. It is a runtime-computed heap
+pointer into the contiguous window, not an immediate — grepping the lifted code for
+`0x80774810` finds nothing, so the writer cannot be located statically.
+
+**A gdb hardware watchpoint settles the question.** Attach to the running process,
+compute the host address from the global `g_xbox_mem_offset` (observed
+`0x7f2888800000`, varies with ASLR), and watch:
+
+```
+set $a = (unsigned int*)((unsigned long)g_xbox_mem_offset + 0x80774810)
+watch -l *$a
+continue
+```
+
+Attached 3 s after start, the watchpoint **never fired in 60 s**. So the word is not
+merely uncleared late — nothing writes it at all during the run. The producer that
+should set or clear it never executes.
+
+So the question is no longer "who writes this" but "what was supposed to run and
+did not". Value 3 looks like a state, not a counter. Productive next moves:
+
+- find what writes 3 (it is already 3 by the time we attach, so attach earlier or
+  watch from process creation via `RECOMP_WATCHDOG_SECS` plus a store trace once the
+  generator half is ported);
+- identify the structure: `ebx` is loaded from a pointer chain, so walking it in
+  gdb from a thread in the loop will name the owning object;
+- check whether the third worker that would do the work was ever spawned — the trace
+  shows only two `PsCreateSystemThreadEx` calls.
+
 
 `gdb` attach with `thread apply all bt 12` put two threads in the same lifted
 loop, `src/recomp/gen/recomp_0047.c:24375`, inside `sub_001F05CF`:
