@@ -172,7 +172,29 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The likely missing facility: async file I/O is not implemented at all
+###### Async I/O is probably the wrong track — the reference project lacks it too
+
+The reference project's status table says it "boots through the original title screen
+and menus" and has exercised Farm, Rockwell and Santa Modesta gameplay. So it gets past
+the legal splash.
+
+Grepping **their** vendored `third_party/xboxrecomp/src` for `XReadFile*`,
+`GetOverlappedResult` and `XapiFromFileIoCompletion` finds nothing either — the same
+absence as ours.
+
+So a title that boots past this point, on the same toolkit family, does so **without
+async file I/O**. Either the wait is not an async read completion after all, or the
+reference sidesteps it somewhere other than the bridge — its project notes mention a
+captured menu pushbuffer, which is a sidestep of exactly this kind.
+
+That retracts the previous section's leading theory. Cheaper next steps, in order:
+
+1. **Look at what the reference project patches in its own `src/`**, not its toolkit —
+   that is where a sidestep would live.
+2. **`RECOMP_KERNEL_WATCH_ALL=1`** on our run, to see every bridge call in the seconds
+   before the stall. This names the wait's neighbours directly instead of guessing at
+   them, and it has been right every time it has been used so far.
+
 
 `sub_000B40B4` turned out to be a thin wait-on-handle wrapper — it reads the handle from
 `ebp + 0x14` and waits on it — so the operation is started by its caller and this
