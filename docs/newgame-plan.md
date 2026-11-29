@@ -172,7 +172,36 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-### The splash does poll input, but `XGetDeviceChanges` reports no device
+##### Correction: the device mask is fine — the first call does announce port 0
+
+The previous section's hypothesis was wrong, and checking the *first* call rather than
+the tail of the log shows it:
+
+```
+[INPUT] XGetDeviceChanges slots p2=0x00F7FD0C p3=0x00F7FD08 mask=1   <-- first call
+[INPUT] XGetDeviceChanges slots p2=0x00F7FD0C p3=0x00F7FD08 mask=0
+[INPUT] XGetDeviceChanges slots p2=0x00F7FD0C p3=0x00F7FD08 mask=0
+```
+
+`dah_XGetDeviceChanges` announces port 0 once and then settles to "nothing changed",
+which is exactly what a real console does after enumeration — the code comment says so.
+Reading only the last six log lines showed the settled zeros and led to a wrong
+conclusion.
+
+What survives from that measurement: **`GetState=363`, one poll per frame.** Input
+reaches the game during the splash. So the splash is not input-starved and not
+un-polled; it simply does not advance on Start or A.
+
+Remaining hypotheses, in the order worth testing:
+
+1. **A different button.** Only Start and A have been tried. B is the usual
+   "skip/continue" on splash screens — `X` key, VK `0x58`.
+2. **Timed on a clock we do not provide.** The splash may advance on a timer or a
+   vblank count that is not reaching this state.
+3. **`a0=0x2A000000` on `XInputGetState`.** The first argument is not a slot index in
+   0..3. Worth one look: if the title is passing a handle our override ignores, the
+   state it reads back may not be the one we filled.
+
 
 `RECOMP_INPUT_TRACE=1` already existed in this project — inventorying the switches
 before writing a probe paid for itself again. During the static legal-splash run:
