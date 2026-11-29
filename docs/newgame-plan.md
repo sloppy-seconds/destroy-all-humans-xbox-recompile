@@ -295,6 +295,28 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
+## Toolkit facilities to stop reinventing
+
+Found via the burnout3-recomp reference, not our own docs — which is the point.
+
+- **`RECOMP_WATCHDOG_SECS=<n>`** — already in our toolkit, works, and is the best
+  hang tool here: guest regs, guest stack dump, ICALL ring and NV2A PUT/GET, all
+  at the hang. Use it before any probe or gdb attach.
+- **`--trace-stores`** — **not** in our toolkit; fork-only
+  (`references/blinx2-xboxrecomp`, `apexJCL/xboxrecomp` @ `blinx2/portability`,
+  based on v0.16.0). Next tooling work: port `src/kernel/recomp_store_trace.c`
+  (17 KB), `templates/runtime/recomp_store_trace.h` (4 KB),
+  `tools/recomp/store_trace.py` (5.6 KB) plus generator changes in
+  `tools/recomp/{__main__,lifter,translator}.py`. The runtime half should drop in
+  nearly unchanged; the generator half is the risk — their lifter/translator are
+  v0.16.0, ours are v0.18.0. Runtime keys: `RECOMP_TRACE=stores=LO+LEN`,
+  `stores_out=PATH`, `stores_max=N`.
+- Other fork commits worth a look: `kick_nap` (ack-loop yield/spindelay),
+  `pb_exec: trim the walker's per-word decode overhead`, `recomp: assign flags at
+  unknown joins`, and `d3d11: dxvk-native build of the D3D11 backend on Linux` —
+  a real GPU path on our architecture, which beats the SDL3 port in the deferred
+  list.
+
 ## Next step — the retry is above the tile write, not at it
 
 Making `NV_PGRAPH_TILE_STATUS` read idle was correct on its own terms but **did
