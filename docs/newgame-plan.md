@@ -172,7 +172,46 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Entry count settles it: few entries, each one enormous
+###### The spin target, measured: three consecutive dwords at `0xFD100240`
+
+Histogram of trapped aperture accesses in the stalled new-game state:
+
+```
+3135725  0xFD100244
+3135725  0xFD100240
+3135724  0xFD100248
+     870  0xFD100410
+     768  0xFD6813C9
+      42  0xFD400754
+      42  0xFD400750
+      11  0xFD003220
+```
+
+Three addresses dominate by a factor of nearly four thousand, and they are **three
+consecutive dwords**: `0xFD100240`, `0xFD100244`, `0xFD100248`. Each is touched about 3.13
+million times in 45 seconds — roughly 70,000 polls per second, which matches the profile
+showing 79% of time in fault servicing and the entry counter showing fewer than 200 entries.
+
+This is the spin, and it is the same block the earlier TILE probe looked at — but that probe
+sat at a site reached twice, while the real volume is a tight poll over this triple. The
+values read there were all zero, and nothing ever writes them, so the loop condition can
+never change.
+
+Two things follow that the previous sections could not see:
+
+1. **The poll target is a triple of dwords in the aperture, not a PGRAPH register.** The
+   offsets sit at `0x100240`–`0x100248` from the aperture base, which is the region the
+   driver uses for its own progress bookkeeping — the same fields the tile-writer comparisons
+   referenced as `+0x100244` and `+0x100248`.
+2. **The emulation never writes them.** That is the missing producer, at last, and it is
+   squarely the emulation layer's job: whatever consumes pushbuffer work should advance these
+   three dwords, exactly as `NV2A_ACK[]` and `DAH_RAM_ACK` advance other handshake words.
+
+Next step: identify what the triple means — read the code that writes it on the producer
+side, or at minimum determine which of the three the failing comparison actually tests — then
+advance it from the pushbuffer executor when work is consumed. Unlike every prior candidate
+in this chain, this one is supported by a count, not a backtrace or a transcription.
+
 
 A counter at the entry of `sub_001E1E86` printed **nothing at all**, first at a threshold of
 20,000 and then at 200, over a 55-second stalled run. So the function is entered **fewer than
