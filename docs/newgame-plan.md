@@ -172,7 +172,32 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Major correction: `sub_000DA910` is `SetEvent`, not an initialiser
+###### The import really is `NtSetEvent`, so the signal is genuinely issued
+
+`SetEvent_000B4143` is a thunk that calls through guest memory `0x00225AE8`. The disassembly
+labels that address:
+
+```
+{ "address": "0x00225AE8", "name": "xbox_NtSetEvent", "type": "kernel_import" }
+```
+
+So the lifter's name was right and the earlier suspicion of a mislabelled import is wrong:
+the constructor does call `NtSetEvent`, six or more times, on the handle stored at
+`this + 8` — the same handle the worker waits on.
+
+That leaves one place for the signal to go missing, and it is in the bridge rather than the
+game:
+
+- the wait resolves the token to a host event and blocks on it;
+- `NtSetEvent` resolves the same token and should set that host event;
+- the kernel-watch log shows no `NtSetEvent` at all, which — for the third time — most
+  likely means the watch does not instrument it, not that it was skipped.
+
+So the decisive check is now a short one: **read the bridge's `NtSetEvent` and see whether it
+can fail quietly.** A handle-table miss, a tagged-token mismatch, or a `SetEvent` return that
+is ignored would all produce exactly what is observed — signal issued, waiter never woken,
+nothing in the log. That is a small function and a definite answer either way.
+
 
 The function I had been calling "the sync initialiser" is, in full:
 
