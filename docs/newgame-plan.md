@@ -172,7 +172,35 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The waiter is the worker itself, and the chain is now complete
+###### What the worker waits on: a sync object at `this + 8`, timeout INFINITE
+
+`recomp_0021.c:14608-14612`:
+
+```c
+loc_000DD5D8: ;
+    PUSH32(esp, 0xFFFFFFFF);      /* INFINITE */
+    ecx = edi + 8;                /* the object's sync member */
+    RECOMP_ABI_CALL(0x000DA920u, sub_000DA920);
+```
+
+So the event is not a local — it is a **member at `this + 8`** of the worker's object,
+which also has fields at `+0x19D8` and `+0x19EC`, so it is a large object, roughly 6.6 KB.
+The timeout is pushed explicitly as `0xFFFFFFFF`, so this is an unbounded wait by design,
+not a fallback after a timed wait failed.
+
+That is the shape of a request queue: the worker posts work into its own object and blocks
+on a member event until something else completes it and signals that member. Which means
+the producer is whoever the game hands work to — and the honest next question is what
+work, not how to unblock the wait.
+
+Two concrete leads for the next session:
+
+- the object is reachable as `edi` in `sub_000DD5B0`; dumping it would show the request
+  state and probably name the subsystem by its field layout;
+- `0x000DD5B0` is the worker ctx, so whatever created this object is the caller that
+  passed it — tracing `PsCreateSystemThreadEx` ctx values against object creation should
+  identify the owner.
+
 
 Static caller walk:
 
