@@ -172,7 +172,42 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### `bridge_resolve_handle` is a table lookup — and the two paths use different numbering
+###### Refuted: the two accessors resolve identically, so there is no divergence
+
+```c
+static HANDLE bridge_read_handle(uint32_t va)
+{
+    uint32_t token = BRIDGE_MEM32(va);
+    if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
+        uint32_t i = token & BRIDGE_HANDLE_MASK;
+        return (i > 0 && i < BRIDGE_HANDLE_MAX) ? s_handle_table[i] : NULL;
+    }
+    return (HANDLE)(uintptr_t)token;
+}
+```
+
+This is the same body as `bridge_resolve_handle`, differing only in that it reads the token
+from guest memory first. Tagged tokens go to `s_handle_table`; untagged values pass through.
+**Both paths agree**, so the handle-identity hypothesis from the last section is wrong.
+
+That forces a look at the assumption underneath it. The value `0x5a000020` came from the
+kernel-watch log of `NtWaitForSingleObjectEx` — and that log recorded **twenty** INFINITE
+waits. The worker's own wait site reads the token at `this + 8`, which the object dump
+showed as `0x48000002`. Those are different values, which most likely means **the parked
+wait I have been analysing and the handle I have been quoting are not the same wait.**
+
+That would make the last several sections internally consistent but pointed at the wrong
+wait: `SetEvent(0x48000002)` and a wait on `0x5a000020` are unrelated events, and the
+"signal issued but waiter never woken" puzzle dissolves because they were never the same
+object to begin with.
+
+Next step, and it is the one measurement this chain has never taken: at the worker's wait
+site, print the token actually read from `this + 8` and the handle passed to
+`NtWaitForSingleObjectEx`, in the same probe, on the same thread. That either ties the
+worker to `0x48000002` — in which case it should be waking and something subtler is wrong —
+or shows it waiting on something else entirely, which would send the investigation to a
+different object.
+
 
 ```c
 static HANDLE bridge_resolve_handle(uint32_t token)
