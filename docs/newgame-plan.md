@@ -295,7 +295,31 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-###### Measured: request code 3, no payload, and the consumer is missing
+####### Full thread inventory — no candidate consumer exists
+
+`gdb` `thread apply all bt` on a stalled run, seven threads:
+
+| Thread | Doing |
+|---|---|
+| 1 | main (guest) |
+| 2 | guest thread in `xbox_NtWaitForSingleObjectEx(0x5a000020, INFINITE)` |
+| 3 | `kernel_timer_thread` — `xbox_HostTimerSleepNs` |
+| 4 | `dah_sem_thread` — publishes the write semaphore once, then `usleep(1000)` polls |
+| 5 | `mcpx_apu_frame_thread` — `SleepConditionVariableCS(..., INFINITE)` |
+| 6 | `SDLAudioP15` — `DUMMYAUDIO_WaitDevice` |
+| 7 | `nv2a_ack_thread` — `Sleep(ms)` loop |
+
+Every host helper is accounted for and doing its own job; `dah_sem_thread` idling is
+correct behaviour (it publishes the semaphore target once and then only watches for
+the device pointer changing). So **there is no thread that could service the
+mailbox** — the consumer has to be guest code that never gets scheduled, which fits
+the earlier observation that only two guest workers were ever created and both are
+the ones spinning.
+
+This also means the two spinning threads and thread 2 are the entire guest-side
+activity: main waits on the workers, workers wait on a mailbox, and nothing is left
+who could answer it.
+
 
 Probe at the post site (`recomp_0047.c:24373`), printed once:
 
