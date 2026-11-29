@@ -172,7 +172,33 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### `T:` is TitleData, and the missing `contentmeta.xbx` is probably benign
+###### The waiting object is a small, self-contained module
+
+The vtable `0x00233EE8` is installed at two sites, both in the same region as the worker:
+
+```
+sub_000DD860   recomp_0021.c:15046   MEM32(esi) = 0x233EE8
+sub_000DD920   recomp_0021.c:15148   MEM32(esi) = 0x233EE8
+```
+
+`sub_000DD920` is also one of the callers of `sub_000B42F1`, the function that reaches the
+wait — so the same function that constructs the object also drives the wait.
+
+Put together, the whole thing lives in a narrow band of addresses:
+
+```
+0x000DD5B0   worker routine (the thread ctx)
+0x000DD860   constructor A
+0x000DD920   constructor B, and a caller into the wait path
+0x000DA920   the wait wrapper
+0x000B40B4   the actual NtWaitForSingleObjectEx
+```
+
+That is a small module, not a sprawling subsystem — roughly five functions that own the
+worker, the object, and the wait. Which makes the next step tractable rather than open
+ended: **read `sub_000DD920` in full.** It constructs the object and then reaches the wait,
+so whatever it does in between is exactly the step that is not completing.
+
 
 `kernel_path.c:112` maps the drive:
 
