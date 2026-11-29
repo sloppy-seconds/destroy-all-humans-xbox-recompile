@@ -172,7 +172,34 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The failing comparison, measured: it wants zero and reads back the kick
+###### Why the register-read fix cannot work: guest reads never reach the handler
+
+The `0x400900` idle read was implemented in `nv2a_mmio_read` exactly as planned, built, and
+measured in the new-game state. **It changed nothing:** 365 flips, two threads still pinned
+at ~100 ticks per 8 s, and the main thread's backtrace unchanged — `sub_001E1E86` ←
+`D3D_SetTileNoWait` ← `D3DDevice_Reset`. The change was reverted.
+
+The reason is structural and it unifies two otherwise puzzling results from this session:
+
+**the register aperture is a memory mapping, and guest reads of it are ordinary loads.**
+The page is `PROT_READ`, so writes trap and reach the handler — but reads succeed directly
+against host memory and **never call `nv2a_mmio_read` at all**. Any value the handler
+"returns" is invisible to a guest poll. The value the guest sees is whatever sits in the
+aperture memory, which is the echoed kick the write path stored there.
+
+That is why the earlier `0x400910` change also appeared to do nothing. It was not a wrong
+answer; it was an answer on a path the guest never takes. Two measurements in this session
+now have the same explanation instead of two separate ones.
+
+The correct fix is therefore on the **write** side, which is the only side that traps: when a
+write to a self-clearing register such as `0x400900` is serviced — the tile request accepted
+— the aperture memory at that offset must be written back to zero, so a subsequent guest poll
+reads idle. Same truth basis as before; different mechanism. The toolkit already writes into
+aperture memory from the write path, so this is a store after acceptance, not new machinery.
+
+Next step: in the write handler for `0x400900`, after accepting the tile request, store zero
+back into the aperture at that offset, then re-measure in the new-game state.
+
 
 Probe at the first loop condition, printing the expected value, the polled pointer and the
 value read:
