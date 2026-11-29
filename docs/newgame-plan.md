@@ -172,7 +172,40 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Third no-op: the write handler is not the writer either
+###### The handler does see the tile write — twice, and then the poll runs forever
+
+A log line inside the NV2A VEH, filtered to `va == 0xFD400900`, printed exactly twice in a
+50 s run:
+
+```
+[NV2A] TILE FAULT va=0xFD400900 host=0x7f8ea1c00900 prev=0x00000000
+[NV2A] TILE FAULT va=0xFD400900 host=0x7f8ea1c00900 prev=0x00000000
+```
+
+Three things follow, and together they end several of the hypotheses still standing:
+
+- **the write does trap and does reach `nv2a_hook_handle_mmio`** — so the guest's view of
+  `0xFD400000` *is* the aperture mapping, and the address arithmetic is fine;
+- **`prev` is zero at fault time**, confirming the page is genuinely read-only now and the
+  value is not already sitting there;
+- **only two faults in 50 s.** The driver posts the tile kick twice and then polls forever.
+  This is not a write storm and never was; the enormous traffic seen earlier belongs to other
+  addresses.
+
+So the value the poll observes is written by whatever `nv2a_hook_handle_mmio` does after
+accepting the store — and yet zeroing the value inside `nv2a_mmio_write` did not change what
+the guest reads. Those two facts can only both be true if **the accepted store does not go
+through `nv2a_mmio_write`**, or goes through it with an address that is not the aperture offset
+`0x400900` (for example block-relative, since `nv2a_mmio_write` dispatches through a block
+table that subtracts each block's base). That second possibility would mean the earlier
+zeroing checks were comparing against the wrong coordinate space entirely.
+
+Next step, and it is the same one-line shape: log inside `nv2a_hook_handle_mmio` for this
+offset, printing the address it passes onward and the value, plus which branch takes it. If
+the address is block-relative — `0x900` rather than `0x400900` — then every register-addressed
+fix attempted in this chain was written in the wrong space, and the correct comparison is
+against the block-relative offset.
+
 
 With the PGRAPH page trapped, the zeroing fix in `nv2a_mmio_write` was re-applied — the
 version that had been inert when the page was writable, retested now that writes fault. **Still
