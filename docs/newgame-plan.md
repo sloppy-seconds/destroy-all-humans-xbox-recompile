@@ -295,13 +295,41 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-## Next step
+## Next step — the NV2A tile engine is not modelled
 
-`D3DDevice_Reset` on new game — a resolution or surface change forces a device
-reset, which reinitialises frame buffers and writes tile/overlay registers. Those
-writes fault and are being swallowed or mis-serviced. Find which register the
-store targets (probe at `recomp_0046.c:28639` printing `edx` and `eax`, since
-gdb cannot), then check whether the toolkit models it.
+A probe at `recomp_0046.c:28639` (gdb could not read the guest registers, so this
+had to be a probe) gave the values the store uses:
+
+```
+[TILEPROBE] #1 edx=0xFD400900 eax=0x00204001 esi=0xFD000000
+[TILEPROBE] #2 edx=0xFD400910 eax=0x0045C003 esi=0xFD000000
+[TILEPROBE] #3 edx=0xFD400900 eax=0x00204001 esi=0xFD000000
+...
+```
+
+`esi = 0xFD000000` is the NV2A register base, so the stores go to PGRAPH
+`0x400900` and `0x400910` — the **tile engine** registers (`TILE_BEGIN` and
+`TILE`/`TILE_STATUS`). `D3D_SetTileNoWait` programs a block-linear↔linear tile
+operation and needs the engine to report completion.
+
+`grep -rn "0x400900|0x400910|TILE_BEGIN|TILE_STATUS" third_party/xboxrecomp/src/`
+returns **nothing**. The toolkit does not model the tile engine at all, so every
+access to that window faults into the generic MMIO path and the title never gets
+a completion it recognises. The repeated identical values are the title retrying.
+
+What to implement, in the toolkit's NV2A register read/write path:
+
+- accept writes to `0x400900`–`0x400910` (begin, end, block-linear, kick) and
+  record them;
+- make the status read report **not busy and not dirty**, since a tile operation
+  that is accepted and immediately complete is exactly what a CPU rasteriser
+  needs — there is no real tile engine to wait for;
+- re-measure: the expectation is `D3DDevice_Reset` finishes and new game gets
+  past framebuffer init.
+
+Note the two distinct fault sets that were conflated earlier: the main thread
+faults in the NV2A range (`0xFD4009xx`), while `0xFE801000`/`0xFE802000` come
+from elsewhere. The audio numbers were real but downstream.
 
 
 ## Superseded — the MCPX/AC97 line (kept so the reasoning is not lost)
