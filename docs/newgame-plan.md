@@ -172,7 +172,34 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### `sub_000DD920` read in full: it is a worker entry that waits for work
+###### The wait wrapper has exactly two call sites, both worker-side
+
+`sub_000DA920` — the wait wrapper — is called from only two places:
+
+```
+recomp_0021.c:14612   inside sub_000DD5B0   (worker routine)
+recomp_0021.c:15160   inside sub_000DD920   (worker entry / constructor)
+```
+
+`sub_000DA910`, the initialiser, is likewise referenced only from `recomp_0021.c`. So this
+queue is private to that module: one producer interface, one consumer, both in the same
+handful of functions.
+
+Combined with the earlier kernel-watch result — **zero `NtSetEvent` attempts in the entire
+run** — the conclusion is narrow and firm: the producer never executed. It is not that the
+producer ran and signalled the wrong object, nor that the signal was lost. Nothing ever
+called set-event on the token at `this + 0xC`.
+
+So the question is no longer about the queue at all. It is: **what was supposed to run the
+producer, and why did it not?** The likely answer is that the producer is invoked by the
+same init sequence that spawned the worker, and that sequence is itself stuck — which would
+fit the earlier observation that the main thread is parked rather than progressing.
+
+Concrete next step: find the caller of `sub_000DD920` — the code that creates this worker —
+and see what it does after starting the thread. If it waits for a first result from the
+worker before doing anything else, the two are deadlocked against each other, and that is
+the bug.
+
 
 ```c
 esi = ecx;                       /* this */
