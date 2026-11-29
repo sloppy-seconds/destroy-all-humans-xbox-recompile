@@ -172,7 +172,32 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Workers now terminate — but exit without ever signalling the event
+###### Which exit path did the four workers take?
+
+`kernel_bridge.c` already distinguishes the two ways a worker can finish:
+
+- `:759` — "The routine returned instead of calling `PsTerminateSystemThread`"
+- `:533` — "`PsTerminateSystemThread` or by returning, `ExitStatus` is written and then…"
+- `:450` — a flag set on bridge-spawned threads
+
+The log line printed four times says only `PsTerminateSystemThread: status=0 (worker)`,
+which does not say **which** path ran, and the two have different meanings:
+
+- if the routine **returned**, it ran to the end of its body — so the `NtSetEvent` that
+  should have fired is genuinely absent from the executed path, and something branched
+  around it;
+- if it called **`PsTerminateSystemThread` early**, it bailed deliberately, and the
+  question is what error it saw.
+
+Cheapest way to settle it: extend that existing log line to name the path — the toolkit
+already knows which branch it is in, so this is a few words in an existing `fprintf`, not
+new machinery. Then re-run with `RECOMP_KERNEL_WATCH_ALL=1`.
+
+One more possibility worth holding: on real Xbox, waiting on a **thread handle** is
+signalled when the thread exits. The waiter here waits on a handle from `NtCreateEvent`,
+so that does not apply directly — but if a later trace shows a second wait on a thread
+handle, the bridge would need to signal it on termination.
+
 
 `RECOMP_KERNEL_WATCH_ALL=1` over 30 s, call histogram:
 
