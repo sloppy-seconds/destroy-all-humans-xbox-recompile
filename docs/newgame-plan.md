@@ -150,6 +150,24 @@ move on.
 SDL3 GPU renderer port (`references/sdl3-xboxrecomp`, ~5180 lines). Performance
 only. Needs its own plan, a branch, and a benchmark scene.
 
+## Baseline correction — read this before trusting any flip count
+
+The 932-flip "menu renders" figure that has been circulating in notes is
+**stale**. Measured on the current build, same script, same keys:
+
+| run | flips at stall |
+| --- | --- |
+| baseline, no latch switch | **358** |
+| `RECOMP_FENCE_LATCH=progress` | 358 |
+| `RECOMP_FENCE_LATCH=stuck` | 375 |
+| baseline, no keys at all | 823 |
+
+So the latch variants are neither a fix nor a regression, and the gap between
+358 (with keys) and 823 (without) is simply that pressing Enter walks into the
+hang sooner. **Re-measure the baseline in the same session as any experiment**;
+comparing against a remembered number produced a false "made it worse" call
+here.
+
 ## Needs Paul
 
 (empty — add one-line questions here rather than blocking)
@@ -186,7 +204,17 @@ waiting for a release that has not been submitted — the exact condition
 submitted". Mirroring the fence word into the latch cannot fix that; the release
 has to actually arrive, or the wait has to be bounded.
 
-## Phase B attempt 2 — the bounded wait (next)
+## Phase B attempt 2 — timeout-armed latch (also failed)
+
+`RECOMP_FENCE_LATCH=stuck`: leave the latch alone while the fence word is
+moving, and only force agreement after 50 ms of no movement. 375 flips against
+a 358-flip baseline — noise. Toolkit commit `6671619`, default off.
+
+**Two failures, so per the ground rules this line of attack is parked.** The
+latch is not the blocker. What is left is the documented one: replace the wait
+so it terminates, reproducing the function's non-spin tail.
+
+## Phase B attempt 3 — replace the wait (next)
 
 Attempt 1 tried to make the wait *succeed*. Attempt 2 should make it *terminate*:
 a manual override at `sub_001DF2D0` (0x001DF2D0) that reproduces the function
