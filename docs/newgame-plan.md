@@ -254,7 +254,57 @@ Phase B (fence replacement) is **deprioritised**, not abandoned: the fence may
 still matter once audio stops eating the machine, but it is not what stops
 new game today.
 
-## Phase MCPX — where the AC97 lead actually went
+## gdb attach works on the running process — and it overturns the audio theory
+
+The standing note said gdb is unusable with `dah_recomp`. That is true only for
+*starting* it under gdb, where the fixed-address window `mmap` fails with
+ENOMEM. **Attaching to an already-running process is fine**, and it is far better
+than fprintf probes:
+
+```bash
+RECOMP_HEADLESS=1 RECOMP_KEY_PRESS="0x0D:2:14" timeout 150 ./build/dah_recomp &
+sleep 55
+gdb -batch -p $(pgrep -x dah_recomp) -ex 'set pagination off' \
+    -ex 'handle SIGSEGV nostop noprint pass' -ex 'continue' -ex 'bt 8'
+```
+
+`handle SIGSEGV nostop noprint pass` is required, or gdb stops on every emulated
+MMIO fault.
+
+The main thread's real stack:
+
+```
+#0 veh_sighandler                       ← servicing an MMIO fault
+#2 sub_001E1E86            recomp_0046.c:28639   MEM32(edx) = eax
+#3 D3D_SetTileNoWait       recomp_0046.c:9735
+#4 CDevice_InitializeFrameBuffers  recomp_0046.c:18637
+#5 D3DDevice_Reset         recomp_0046.c:7886
+#6 sub_000E0510            recomp_0021.c:22252
+#7 sub_000E3BE0            recomp_0022.c:10284
+```
+
+So the main thread is inside **`D3DDevice_Reset` re-initialising frame buffers**,
+storing to register addresses that fault. The stuck audio voices are downstream
+of that, not the cause — the whole MCPX/AC97 line of investigation was chasing a
+symptom. `sub_001E1E86` is reached from `D3D_SetTileNoWait`, i.e. it is D3D
+video-memory tiling code, not an audio path.
+
+Caveat on what gdb can tell you: the guest registers are C locals in the lifted
+code and the build is `-O2`, so `print eax` says "No symbol in current context"
+and `info registers` shows *host* registers that mean nothing. gdb gives you
+stacks and faulting instructions, not guest register values. For values, go back
+to probes.
+
+## Next step
+
+`D3DDevice_Reset` on new game — a resolution or surface change forces a device
+reset, which reinitialises frame buffers and writes tile/overlay registers. Those
+writes fault and are being swallowed or mis-serviced. Find which register the
+store targets (probe at `recomp_0046.c:28639` printing `edx` and `eax`, since
+gdb cannot), then check whether the toolkit models it.
+
+
+## Superseded — the MCPX/AC97 line (kept so the reasoning is not lost)
 
 `sub_001E1E86` is not AC97. Reading the lift (`recomp_0046.c:28503`, 494 bytes,
 7 params): it computes `0xEA0000 | ((ch*4 + 0x10) & 0x1FFC)` and friends, and
