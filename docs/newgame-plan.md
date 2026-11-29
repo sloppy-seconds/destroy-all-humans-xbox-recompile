@@ -172,7 +172,29 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Which exit path did the four workers take?
+###### Settled without a code change: the workers bail deliberately
+
+The toolkit already logged the two paths separately — `bridge_thread_main` prints
+`worker thread returned (eax=...)` when a routine falls off the end. Grepping the
+`RECOMP_KERNEL_WATCH_ALL` log for it returns **zero** hits, against four
+`PsTerminateSystemThread: status=0`.
+
+So no worker returned. **All four called `PsTerminateSystemThread` explicitly**, which
+means they took a deliberate early exit rather than running to completion, and the
+missing `NtSetEvent` is on the path they skipped.
+
+The question is now concrete and small: **what did they see that made them bail?** They
+report `STATUS_SUCCESS`, so it is not a hard failure — more likely a guard clause, a
+feature check, or a call that returned an empty or not-appropriate answer. The four
+workers all run routine `0x000B3F79`, so there is one branch to find, not four.
+
+Note this needed no instrumentation at all — the toolkit already distinguished the paths
+and I had proposed adding it. Third time this session that inventorying saved writing
+something.
+
+Next: find the `PsTerminateSystemThread` call inside the lifted body of `0x000B3F79`
+(`recomp_0016.c:29857` onward) and read the branch that reaches it.
+
 
 `kernel_bridge.c` already distinguishes the two ways a worker can finish:
 
