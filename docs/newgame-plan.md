@@ -172,7 +172,39 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Third attribution also dead: the fallback never fires
+###### Decisive: both writable holes are present from initialization
+
+Captured the aperture's non-read-only pages twice in one run — at t=3 s and again at t=40 s
+in the stalled state. **Identical:**
+
+```
+aperture = 0x7f2efd800000
+EARLY t=3s:     ...c00000-...c01000 rw-p  off=0x400000   (guest 0xFD400000)
+                ...000000-...001000 rw-p  off=0x800000   (guest 0xFD800000)
+STALLED t=40s:  same two pages, same offsets, same protection
+```
+
+**So nothing opens the hole later — it is there from setup.** The mapping-order hypothesis is
+the surviving one, and the "break on `mprotect` and catch the caller" branch is unnecessary.
+
+That also makes the toolkit's own PFIFO exception suspect, because the offsets do not line up.
+`nv2a_hook_init` computes the exception page as `NV2A_MMIO_BASE + 0x800000`, and the comment
+says that page is the PFIFO `DMA_PUT`/`GET` pair. But on Xbox the PFIFO user map is at
+`0xFD400000` — which is aperture offset `0x400000`, the *other* hole, the one that contains
+the polled `0xFD400900`. Either the `+0x800000` constant is wrong for this memory layout, or
+the two holes are two different exceptions and the `0x400000` one is created somewhere not yet
+found.
+
+This matters directly: if `0xFD400000` is the PFIFO user page, then the register being polled
+is not a PGRAPH tile register at all but a PFIFO user-map slot, and the poll is a pushbuffer
+handshake — which would tie this blocker back to the same pushbuffer acknowledgement family as
+the `DAH_RAM_ACK` fix that unblocked the boot stall.
+
+Next step: read `nv2a_hook_init` end to end to find what leaves `0xFD400000` writable, and
+check the toolkit's `NV2A_MMIO_BASE` / `NV2A_USER_BASE` constants against `0xFD400000`. Then
+re-derive what the driver expects to read back from that slot, instead of guessing a register
+identity from the address again.
+
 
 A log line was added at `nv2a_mmio_hook.c:487`, printing the page before it is relaxed, built
 and run for 50 s in the stalled new-game state. **It printed nothing.** The only NV2A mapping
