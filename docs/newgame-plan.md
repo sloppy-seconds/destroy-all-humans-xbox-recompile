@@ -172,7 +172,30 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The subsystem is named: `blocks\startup\%c` — content block loading
+###### No file APIs in the toolkit, and none in the log — but that is not yet proof
+
+Two measurements:
+
+- the `RECOMP_KERNEL_WATCH_ALL` log contains **no** `XOpenFile`, `XReadFile`, `OpenFile`,
+  `NtCreateFile`, `XCacheFile` or similar — not one call;
+- grepping the toolkit for `xbox_XOpenFile`, `xbox_XReadFile`, `xbox_XCacheFile`,
+  `xbox_CreateFile` returns **nothing**, and `kernel_bridge.c` has zero references to
+  `XOpenFile` or `XReadFile`.
+
+So the toolkit appears to implement no Xbox file API, and the title issues no file call
+that the watch can see.
+
+**Do not conclude from this yet.** Absence in the log is ambiguous in exactly the way that
+has misled this session repeatedly: it can mean "never called", or "called through a path
+the watch does not instrument", or "dispatched to a stub that is not logged". The title
+screen, menu and legal splash all rendered, which means *some* asset path works — so
+"the game cannot read files" is already known to be false in some sense.
+
+Next step, cheap and decisive: **enumerate what file-related APIs the toolkit does
+implement**, rather than testing for the four names I guessed. A single grep for the
+export table or dispatch table in `kernel_bridge.c` will list them, and then the question
+becomes which one the block loader uses and what it returns.
+
 
 Searching the lifted strings for the path fragment turned up the real strings, which my
 hand-decode of three dwords had truncated:
