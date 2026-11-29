@@ -172,7 +172,33 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### No file APIs in the toolkit, and none in the log — but that is not yet proof
+###### Correction: the toolkit does have a file layer — it is the `Io*` API
+
+The previous section's grep tested four names I guessed and concluded the toolkit had no
+file API. It has one. `kernel_bridge.c` implements a Windows-style I/O layer:
+
+```
+bridge_IoCreateFile               bridge_IoAllocateIrp
+bridge_IoCreateDirectory          bridge_IoBuildSynchronousFsdRequest
+bridge_IoCreateSymbolicLink       bridge_IoBuildAsynchronousFsdRequest
+bridge_IoCreateDevice             bridge_IoBuildDeviceIoControlRequest
+bridge_IoDeleteDevice             bridge_IoCheckShareAccess
+```
+
+So Xbox file access is modelled through `IoCreateFile` and IRP-style requests, not through
+`XOpenFile` — which is why grepping for the XAPI names found nothing.
+
+The `RECOMP_KERNEL_WATCH_ALL` log shows **no `Io*` calls either**, and that is the point to
+be careful about: the watch clearly instruments only a subset of the bridge, so silence
+here says nothing about whether the loader issued a read. Two turns ago I wrote that
+absence was ambiguous; it is ambiguous again, for the same reason.
+
+Decisive next step, and it is a code read rather than a log grep: **make `bridge_IoCreateFile`
+log the path it is asked for** — it is an existing function, so this is one line in an
+existing handler, not new machinery. If the block loader reaches it, the path and the
+return status name the blocker exactly. If it never reaches it, the blocker is upstream of
+file access and the wait is being preceded by some other failed step.
+
 
 Two measurements:
 
