@@ -295,7 +295,63 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-### Vblank hypothesis tested and disproven — but `RECOMP_VBLANK` is off by default
+#### The worker is spinning on a memory flag — this is the blocker
+
+`gdb` attach with `thread apply all bt 12` put two threads in the same lifted
+loop, `src/recomp/gen/recomp_0047.c:24375`, inside `sub_001F05CF`:
+
+```c
+loc_001F0736: ;
+    _fa = (uint32_t)(MEM32(ebx)) & 0xFFFFFFFFu;
+    _fb = 0;
+    if (CMP_NE(_fa, _fb)) goto loc_001F0736;   /* jne */
+```
+
+That is a guest **busy-wait**: `while (*(uint32_t *)ebx != 0) ;`. Two threads sit
+in it. So the game is not blocked on a kernel object at all in the interesting
+sense — the worker spins on a dword that nothing ever writes, and the main thread
+waits INFINITE for that worker to exit. The `NtWaitForSingleObjectEx` on
+`0x5a000020` is downstream of this, not the cause.
+
+This is the first blocker in this whole line of work that is a plain "who was
+supposed to write this word" question, which makes it the right first target:
+
+1. Print `ebx` at the loop to get the guest address being polled.
+2. Find the writer. This is exactly what the ported store tracer is for — it is
+   guest RAM, not MMIO, so it is in scope; it just needs the generator half, or a
+   hand-placed `recomp_store_log()` at candidate sites.
+3. Likely candidates: a completion flag written by an ISR/DPC, a pushbuffer ack, or
+   a worker-to-worker handshake where the peer worker is the other thread seen in
+   the same loop.
+
+Note both threads being in the same loop suggests a handshake where each waits for
+the other, or two workers waiting on a third that never ran.
+
+
+The kernel trace puts the wait in context — it is the very next call after a
+thread spawn:
+
+```
+[KERNEL] PsCreateSystemThreadEx #2: routine=0x000B3F79 ctx1=0x000DD5B0 ctx2=0x0025B1F4
+[KERNEL] PsCreateSystemThreadEx: spawned worker 0x000B3F79 (ctx=0x000DD5B0, stack top 0x01110FF0)
+[KERNEL] NtWaitForSingleObjectEx: token=0x48000002 handle=0x5a000020 timeout=INFINITE
+```
+
+`0x5a000020` is not a bridge handle (those are tagged `0x48000000`,
+`kernel_bridge.c:4047`), and the ordering says what it is: the main thread spawns
+worker routine `0x000B3F79` and then blocks until that worker exits. **The worker
+never completes**, so the join never returns. That is why the game is parked at
+1568 icalls with no rendering — an init worker is stuck.
+
+This also explains why vblank changes nothing: the worker is stuck long before
+anything would enable PCRTC interrupts.
+
+**Next step:** the watchdog only dumps the main thread, so the worker's stack is
+the missing piece. Get a per-thread dump (gdb attach works on a running process:
+`gdb -batch -p $(pgrep -x dah_recomp) -ex 'handle SIGSEGV nostop noprint pass'
+-ex 'thread apply all bt 6'`) and find where worker `0x000B3F79` is blocked. Its
+stack top is `0x01110FF0`, which identifies the thread among the host threads.
+
 
 `RECOMP_VBLANK` unset, empty or `0` means **no vblanks at all** (`kernel_bridge.c:3055`).
 We had never set it. Setting it does produce a correct frame clock:
