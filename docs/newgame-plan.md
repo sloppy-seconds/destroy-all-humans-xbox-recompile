@@ -172,7 +172,47 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Timing brackets the relaxation, and it is not an `mprotect`
+###### Caught: the pushbuffer executor's fence write maps a writable page over the tile page
+
+A conditional breakpoint on `mmap` inside the aperture fired, and the backtrace named the culprit
+outright:
+
+```
+dst=0x7f69e1000000 len=0x1000 prot=3        <- PROT_READ|PROT_WRITE, MAP_FIXED over the aperture
+  xbox_Nv2aRegCommitWrite (offset=4197136, ...)   <- 0x400B10
+  nv2a_pb_exec_method (subch=5, method=784, ...)
+  exec_word (subch=5, method=0x310, param=66047837)
+  pb_consume → nv2a_pb_scan → nv2a_ack_thread
+```
+
+**The pushbuffer executor writes the semaphore/fence register `NV_PGRAPH_OFFSET` `0x400B10`
+through `xbox_Nv2aRegCommitWrite`, and that function `mmap`s a writable page over the range to
+materialise it.** `0x400B10` and the polled `0x400900` are in the same 4 KB page, so every fence
+release replaces that page's mapping with a read-write anonymous one — which is exactly the
+one-page `rw-p` hole, appearing 16–40 s in when the first release happens, and exactly why:
+
+- trapping the page at init did not survive contact with the first fence release;
+- the guest's tile writes stopped faulting and started landing unobserved;
+- the write handler's value stopped mattering, because the handler was no longer in the path;
+- and, per the hazard documented for this function, the same `mmap` **zeroes every other
+  register on that page** — so the tile registers are not merely untrapped, they are wiped.
+
+This is the fourth distinct mechanism proposed for this stall and the first one observed rather
+than inferred, and it is a genuine toolkit bug rather than a missing emulation: a helper that
+materialises a register page by mapping over it is fine for a page it owns and destructive for a
+page shared with registers the title polls.
+
+The fix is the one already established earlier in this session: **hot paths must use
+`xbox_Nv2aRegWrite`, which commits once and then stores directly, instead of
+`xbox_Nv2aRegCommitWrite`, which re-maps on every call.** The two call sites are
+`nv2a_pb_exec.c:4218` and `:4329`, both writing `0x400B10`. The second is wrapped in a
+`if (!CommitWrite(...))` fallback, so the replacement has to preserve that boolean contract or
+be paired with the existing `nv2a_reg_model_write` fallback.
+
+Next step: switch both sites to the non-mapping write, confirm the PGRAPH page stays `r--p`
+through a stalled-state run, and only then re-test the new-game state — the trap holding is the
+precondition for anything register-level mattering at all.
+
 
 Three measurements, all clean:
 
