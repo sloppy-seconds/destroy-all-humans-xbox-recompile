@@ -306,8 +306,45 @@ is a symptom and the real blocker is still unidentified. Split the profile by
 thread (the sampler already runs per-process; it needs a `tid` per sample and a
 per-thread rollup) before writing another fix.
 
-## Phase AC97 — the AC97 channel poll (second priority)
+## Signal overhead is the bottleneck, and it is the main thread
 
+Per-thread CPU from `/proc/PID/task/*/stat` after 55 s of the hang:
+
+```
+tid 845581 (main)   utime=1939 stime=3548
+tid 845582          utime=1323 stime=4137
+tid 845583 SDLAudioP15  utime=2 stime=0
+(others: ~40 ticks each)
+```
+
+Two things follow.
+
+1. **`stime` dwarfs `utime`** — 35 s and 41 s of kernel time against 19 s and
+   13 s of user time. That is signal delivery, not emulated work. Every trapped
+   MMIO access costs a fault/return round-trip through the kernel, and at ~930
+   a second it dominates everything else.
+2. **The main thread is one of the two hot threads**, so it is genuinely inside
+   the fault-generating loop. The "maybe it is only an audio worker" worry from
+   the previous section is answered: no.
+
+So the fix with the largest expected effect is not modelling one more register —
+it is **stopping the MCPX audio register page from being signal-trapped at all**.
+The toolkit already has precedent for exactly this: the PFIFO `DMA_PUT`/`GET`
+page is deliberately left writable ("ack thread reads it from RAM") so the
+executor polls it in ordinary memory instead of taking a fault per access.
+Doing the same for `0xFE800000..0xFE87FFFF` — real mapped memory the guest
+reads and writes directly, with the APU model scanning it from its own thread —
+removes the cost instead of reducing it.
+
+Order of work:
+
+1. Make the MCPX APU register window plain mapped memory; have the APU model
+   read the channel registers it needs instead of being notified per write.
+2. Re-measure. If the voices still sit at `pos=1/31`, the stall is inside the
+   APU model's advance logic, not the transport — and it will now be cheap
+   enough to instrument.
+
+## Phase AC97 — the AC97 channel poll (second priority)
 `sub_001E1E86` is the guest loop generating the faults (11.94% of samples; the
 profiler maps host RIP back to guest functions, which is the only way to get a
 "guest PC" out of a static recompiler — there is no `g_eip`, and a comment in
