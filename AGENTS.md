@@ -104,6 +104,17 @@ chunks. `ctx_search({queries:["..."], source:"xboxrecomp-docs"})` finds the
 passage where the doc words the symptom differently than you do, which is the
 case keyword grep misses.
 
+**Then list what the toolkit already provides, before writing anything.** A
+facility can exist without being easy to find in the docs — `RECOMP_WATCHDOG_SECS`
+dumps guest registers, the guest stack, the ICALL ring and NV2A `PUT`/`GET` at a
+hang, and was reinvented twice by hand before anyone looked:
+
+```bash
+grep -rhoE '"RECOMP_[A-Z0-9_]+"' third_party/xboxrecomp/src/ | sort -u
+```
+
+One command, the whole inventory of switches. Read the ones you have never used.
+
 The ones that have already cost us time:
 
 | doc | would have answered |

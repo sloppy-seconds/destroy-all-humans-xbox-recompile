@@ -304,13 +304,23 @@ Found via the burnout3-recomp reference, not our own docs — which is the point
   at the hang. Use it before any probe or gdb attach.
 - **`--trace-stores`** — **not** in our toolkit; fork-only
   (`references/blinx2-xboxrecomp`, `apexJCL/xboxrecomp` @ `blinx2/portability`,
-  based on v0.16.0). Next tooling work: port `src/kernel/recomp_store_trace.c`
-  (17 KB), `templates/runtime/recomp_store_trace.h` (4 KB),
-  `tools/recomp/store_trace.py` (5.6 KB) plus generator changes in
-  `tools/recomp/{__main__,lifter,translator}.py`. The runtime half should drop in
-  nearly unchanged; the generator half is the risk — their lifter/translator are
-  v0.16.0, ours are v0.18.0. Runtime keys: `RECOMP_TRACE=stores=LO+LEN`,
-  `stores_out=PATH`, `stores_max=N`.
+  based on v0.16.0). Port cost, measured rather than guessed:
+
+  | piece | ours | fork | note |
+  | --- | --- | --- | --- |
+  | `recomp_store_trace.c` | — | 540 lines | the tracer |
+  | `templates/runtime/recomp_store_trace.h` | — | 4 KB | the lifted-code half |
+  | `tools/recomp/store_trace.py` | — | 5.6 KB | reader |
+  | `recomp_exit_hook.h` | **have it** | — | no work |
+  | `recomp_env.h/.c` | — | 912 lines | shim it: only `recomp_env()` and `recomp_env_ulong()` are used, both parse `RECOMP_TRACE=k=v` |
+  | `recomp_fatal.h/.c` | — | 463 lines | **additive reporting only** — it defers to handlers the game installed, so it does not fight the crash handler fixed in `bcd66c2`; can be skipped initially and the on-death flush added later |
+  | generator `--trace-stores` | — | `__main__/lifter/translator.py` | the real risk: their lifter is v0.16.0, ours v0.18.0 |
+
+  Cheapest useful order: runtime + shims first (no generator needed —
+  `recomp_store_log()` can be called by hand from lifted code, which already
+  beats an `fprintf` probe: ring-buffered, thread-safe, flushed by the watchdog),
+  then the generator only if a case appears that needs whole-program coverage.
+  Runtime keys: `RECOMP_TRACE=stores=LO+LEN`, `stores_out=PATH`, `stores_max=N`.
 - Other fork commits worth a look: `kick_nap` (ack-loop yield/spindelay),
   `pb_exec: trim the walker's per-word decode overhead`, `recomp: assign flags at
   unknown joins`, and `d3d11: dxvk-native build of the D3D11 backend on Linux` —
