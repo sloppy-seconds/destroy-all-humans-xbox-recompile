@@ -172,7 +172,33 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The PGRAPH page can be trapped — and trapping it does not fix the stall either
+###### The poll still reads the kick with the page trapped — so the store arrives via the fallback
+
+With the PGRAPH page now write-trapped, the probe was re-run. **The compared pair is
+unchanged:** `want=0x00000000`, `ptr=0xFD400900`, `got=0x00204001`, forever.
+
+That is informative rather than merely frustrating. If the page is read-only and the write
+still ends up in memory, the write is not being serviced by the decoder's handled cases — it
+is going through the fallback at `nv2a_mmio_hook.c:487`, which relaxes the page and lets the
+real instruction execute. The value then lands, and the poll is doomed exactly as before.
+
+It also explains the earlier "the fallback never fires" result. That measurement was taken
+while the PGRAPH page was already writable, so writes there never faulted and the fallback had
+nothing to do. The fallback was not ruled out; it was unreachable at that moment. Another
+instance of the standing lesson that an empty result is a fact about the conditions of the
+query.
+
+So the two candidate readings from the previous section collapse into the first one: trapping
+without clearing is a different wrong. The concrete gap is now narrow and identifiable —
+**there is a store instruction writing the tile kick that the decoder cannot classify**, and
+the fallback is papering over it, as it did for the group-1 immediates earlier in the session.
+
+Next step, and it is one log line: at `nv2a_mmio_hook.c:487`, print the faulting instruction
+bytes alongside the page. That names the opcode, and the fix is to teach the decoder that
+opcode — the same fix that worked once already — rather than letting the fallback keep
+relaxing a register page it should never touch. As a guard, the fallback should refuse to
+relax NV2A register pages at all and report instead.
+
 
 Re-asserting read-only on the PGRAPH page at the end of `nv2a_hook_init` works: the log now
 reports `[NV2A] PGRAPH page write-trapped`, and the protection does hold through the run.
