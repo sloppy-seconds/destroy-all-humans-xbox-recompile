@@ -172,7 +172,37 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The handle is passed in, not created here — the creator is upstream
+###### The setter has one caller, also inside the D3D8 runtime
+
+`sub_001E4140` is called from exactly one place:
+
+```
+recomp_0046.c:12898   return site 0x001DC6F9
+  inside sub_001DC5E0   (recomp_0046.c:12657)
+```
+
+`0x001DC5E0` is in the same D3D8LTCG region as `sub_001E3DC0`, the function that runs the
+one-second retry loop — so the installer and the waiter live in the same part of the D3D
+runtime, which is what one would expect if the runtime creates the event it then waits on.
+
+`edi` is not assigned anywhere in the forty lines before the call, so the handle is either
+set earlier in `sub_001DC5E0` or is itself inherited from that function's caller. That is
+the next thing to resolve, and it is a wider scan of one function rather than a new
+investigation.
+
+At this point the chain, all of it reached from the thread that is actually parked, is:
+
+```
+sub_001DC5E0   supplies the handle in edi
+  -> sub_001E4140   closes the old handle, stores the new one at 0x1EB14C
+sub_001E3DC0   waits on MEM32(0x1EB14C) with a 1 s timeout, retrying on STATUS_TIMEOUT
+```
+
+and the stored handle is `0x5a000020`, untagged, so the bridge never saw it created. The
+fix the toolkit prescribes lands somewhere on this path — either intercepting creation so the
+stored handle is a bridge token, or bridging the wait so the retry loop's condition is
+satisfied by work the emulation actually performs.
+
 
 Scanning `sub_001E4140` for assignments to `edi` finds exactly one, `edi = 0` on a branch at
 line 34306, and `edi` is also *used* before that on the main path. Since `edi` is
