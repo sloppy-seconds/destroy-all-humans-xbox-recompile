@@ -172,7 +172,39 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The parked thread's owner is `sub_001E3DC0`, in the D3D8LTCG region
+###### `sub_001E3DC0` does not block forever — it waits one second at a time
+
+```c
+loc_001E3E42:
+    edx = MEM32(0x1EB14C);                 /* the event handle */
+    PUSH32(esp, 0x3E8);                    /* 1000 ms — not INFINITE */
+    PUSH32(esp, edx);
+    sub_000B42F1();                        /* wait */
+
+loc_001E3E53:
+    if (eax != 0x102) goto loc_001E3E6F;   /* 0x102 = STATUS_TIMEOUT */
+    sub_001E46B0(0x1E769C);                /* timeout branch, with a message pointer */
+```
+
+Three things follow, and they change the shape of the problem again:
+
+1. **This is a one-second timed wait**, so the thread is not parked forever here — it wakes
+   every second and loops. That is consistent with the game sitting on the legal splash while
+   still burning CPU, rather than being deadlocked.
+2. **There is an explicit `STATUS_TIMEOUT` branch** that calls `sub_001E46B0` with a pointer
+   at `0x1E769C`. A timeout path that reaches for a message is an error-report or assert
+   path, so the D3D runtime is *expecting* this wait to time out and handling it — which
+   means the wait itself is behaving as designed and the retry is the design.
+3. **The handle comes from a global**, `MEM32(0x1EB14C)`, not from an object member. So the
+   producer for this event is whatever owns that global — a much smaller search space than
+   the object-based hunt that consumed the previous sections.
+
+Next step, and it is narrow: find what writes `0x1EB14C` — the site that stores this event
+handle is the site that owns signalling it. A single grep for `0x1EB14C` across the generated
+code should show both the writer and any reader that signals. Secondarily, the message at
+`0x1E769C` would name the failure the runtime reports on timeout, which is worth extracting
+from the image if it is printable.
+
 
 Static caller walk from the one guest frame on the genuinely parked thread:
 
