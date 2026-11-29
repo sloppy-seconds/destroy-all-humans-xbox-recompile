@@ -295,7 +295,45 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-######## Static search for the consumer — first query was the wrong one
+######## The consumer is not in the game image at all
+
+Two corrected searches over the full disassembly:
+
+1. `add reg, 0x810` — **exactly one site in the whole image: `0x001F072C`, the
+   posting site itself.** (The first attempt returned nothing because the disassembly
+   pads columns with trailing spaces, so an anchored `$` never matched.)
+2. `+ 0x810]` displacement — two sites, both on an unrelated structure, neither
+   storing 0.
+
+So **no code in the lifted image ever clears this mailbox.** The consumer is not
+missing because it is unscheduled; it is missing because it is not in the game
+executable. On real hardware it would be serviced by something outside the lifted
+image — the Xbox kernel or the NV2A driver's interrupt/DPC path — which is exactly
+the layer this project emulates.
+
+That reframes the fix: it belongs in the bridge/toolkit, not in game code, and it is
+the same class of work as the AC97 and MCPX audio handlers already implemented here.
+
+Also worth correcting: `3` is not a request code. The disassembly at the post site is
+a memcpy tail with a cheap immediate load:
+
+```asm
+0x001F0720  shr ecx, 2
+0x001F0723  rep movsd dword ptr es:[edi], [esi]   ; copy dwords
+0x001F0725  mov ecx, eax
+0x001F0727  push 3
+0x001F0729  pop eax                               ; eax = 3 (immediate load)
+0x001F072A  and ecx, eax                          ; low 2 bits = byte remainder
+0x001F072C  add ebx, 0x810
+0x001F0732  rep movsb                             ; copy remainder bytes
+0x001F0734  mov dword ptr [ebx], eax              ; store 3
+```
+
+So the routine copies a payload and then stores the constant 3 as a **state marker**,
+and waits for it to return to 0 — a submitted/complete handshake word, not a command
+opcode. `len=0` in the probe just meant the payload was already consumed by the dword
+pass.
+
 
 The disassembly lives at `third_party/xboxrecomp/tools/disasm/output/asm/` (Intel
 syntax, `mov eax, dword ptr [edi + 0x810]`). Searching every `.asm` for a `+ 0x810]`
