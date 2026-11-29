@@ -115,6 +115,40 @@ grep -rhoE '"RECOMP_[A-Z0-9_]+"' third_party/xboxrecomp/src/ | sort -u
 
 One command, the whole inventory of switches. Read the ones you have never used.
 
+**Then find the toolkit's data-driven extension points.** Many handshakes are
+table-driven, and a table is invisible to both greps above — it is not a doc and
+not a switch:
+
+```bash
+grep -rn "^static const struct\|^static struct" \
+  third_party/xboxrecomp/src/kernel/xbox_memory_layout.c
+```
+
+`NV2A_ACK[]` (bits that must **clear**), `NV2A_IDLE[]` (bits that must read
+**SET**), and the PFIFO `DMA_PUT → DMA_GET` pair are the sanctioned way to answer
+a GPU handshake. **If you are about to emulate a register read or write, first
+grep the offset against these tables.** A spin on an unlisted bit is a signal to
+*add a row*, not to write a handler. The tables' own comments say so: "extend as
+more handshakes turn up. A spin on a bit that is not listed still hangs."
+
+**On any hang, run the watchdog before writing a probe.**
+
+```bash
+RECOMP_WATCHDOG_SECS=20 ./build/dah_recomp
+```
+
+It names the register being spun on, the guest stack, the ICALL ring and NV2A
+`PUT`/`GET`. One run. A whole session spent ~50 retractions histogramming an
+aperture offset this would have named immediately, and then built three fixes at
+the wrong layer for it.
+
+**Name the mechanism class before choosing where to fix.** "Register read returns
+the wrong value" and "handshake never acknowledged" are different bugs with
+different homes. If the guest polls a bit until the GPU clears it, that is a
+handshake and it belongs in a table, not in `nv2a_mmio_read` or in a write
+handler. Choosing the layer by instinct instead of by class produced three
+consecutive no-op fixes: each was correct at its layer and inert for that reason.
+
 The ones that have already cost us time:
 
 | doc | would have answered |
@@ -125,6 +159,8 @@ The ones that have already cost us time:
 | `technical/register-model.md` | where NV2A register state actually lives |
 | `technical/memory-layout.md` | apertures, mirrors, the contiguous window |
 | `technical/xemu-debugging.md` | hardware watchpoints against real hardware |
+| `xbox_memory_layout.c` tables | `NV2A_ACK` / `NV2A_IDLE` / PFIFO `DMA_PUT→GET`: the sanctioned fix for a GPU handshake spin |
+| `references/.../work/dah-recomp/INTERNAL_BRINGUP.md` | what the reference project actually achieved — "interactive main menu at 30 FPS: **not yet achieved**", "never menu evidence". Read it before treating their README as a solved problem |
 
 Disassembly and probes are for what the docs do not cover, not for what has not
 been looked up yet. Two tells that the answer is written down: a probe returns
