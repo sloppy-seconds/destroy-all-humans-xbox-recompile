@@ -172,7 +172,39 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Measured: the stalled state is a genuine spin, not slow progress
+###### Self-profile of the stalled state: the cost is fault servicing, not the loop body
+
+`RECOMP_SELF_PROFILE=200` in the new-game state, 568 samples:
+
+```
+57.22%  (outside any function)     <- trap/kernel time, not guest code
+22.18%  veh_sighandler             <- the MMIO fault handler itself
+13.73%  sub_001E1E86               <- the tile writer
+ 1.41%  nv2a_rc_eval
+ ...remainder under 1% each
+```
+
+About **79% of samples are the cost of taking MMIO faults**, and only 13.7% is the guest
+function the backtrace blamed. That reframes the spin for the third time, and this time the
+number is hard:
+
+- `sub_001E1E86` is executing, so the thread is not blocked on anything;
+- but most of its time is spent in the signal path, meaning it issues a very large number of
+  trapped writes rather than sitting in one tight loop;
+- the earlier TILE probe showed the comparison site reached only twice, so the volume is not
+  that comparison spinning.
+
+The consistent reading is that `sub_001E1E86` is **entered repeatedly** — from
+`D3D_SetTileNoWait`, from `D3DDevice_Reset`, which the session already knew is called more
+than once — and each entry issues many trapped MMIO writes. Whether that is a bounded amount
+of work done slowly or an unbounded retry is the one fact still not measured, and it decides
+whether this is performance or correctness.
+
+Next step, small and decisive: count entries to `sub_001E1E86` over two ten-second windows in
+the stalled state. A count that plateaus means bounded work and a slow emulator; a count that
+keeps climbing at a steady rate means an unbounded retry loop, and the retry condition is the
+bug to fix.
+
 
 Per-thread CPU sampled ten seconds apart in the stalled new-game state, joined by thread id
 so the rows cannot be mismatched:
