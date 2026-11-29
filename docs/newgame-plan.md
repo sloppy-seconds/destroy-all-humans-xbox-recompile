@@ -172,7 +172,27 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The waiter is in the `D3DDevice_Reset` path after all
+###### `D3DDevice_Reset` is the entry point that owns the wait
+
+The deferred probe at the return site of `D3DDevice_Reset` (`recomp_0021.c:22252`, guest
+`0x001DAB20`, return label `0x000E0563`) printed **nothing**.
+
+That is not a miss. A return-site probe cannot fire while the call is still on the stack,
+and the backtrace shows `sub_000E0510` sitting under the waiting frames. So the thread is
+blocked **inside** `D3DDevice_Reset` — it is called and never returns.
+
+That names the bridge target the toolkit docs asked for: **`D3DDevice_Reset` at guest
+`0x001DAB20`** is the D3D8 entry point that owns the INFINITE wait. Per the docs, the fix
+is to bridge that entry point — satisfy the wait the way the fence work satisfied the
+pushbuffer wait — rather than synthesise interrupts.
+
+Probe reverted; generated code is clean again.
+
+Next: override `0x001DAB20` in `recomp_manual.c` the way the existing device and XInput
+overrides are done. Before writing it, read what the reset path actually needs to consider
+"done" — the same honesty test applied to `DAH_RAM_ACK`: the override must complete work
+the emulation genuinely performs, not merely unblock the thread.
+
 
 A 30-frame backtrace on the waiting thread, function names only:
 
