@@ -295,7 +295,43 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-##### It is a post-and-wait mailbox, not the documented space check
+###### Measured: request code 3, no payload, and the consumer is missing
+
+Probe at the post site (`recomp_0047.c:24373`), printed once:
+
+```
+[POST] code=3 ebx=0x80774810 len=0 esi=0x80778868 edi=0x80798DE4 ebp=0x00F7FCA4
+```
+
+`len=0` — the `rep movsb` copied nothing, so this is a **pure request code with no
+payload**. `esi`/`edi` match the watchdog's registers, and the mailbox is at `+0x810`
+inside a structure at `0x80774000`. Posted exactly once.
+
+The consumer is not findable statically (it computes the address through the same
+pointer chain), and only two threads were created, both running the same worker
+routine:
+
+```
+[KERNEL] PsCreateSystemThreadEx #1: routine=0x000B3F79 ctx1=0x000B2747
+[KERNEL] PsCreateSystemThreadEx #2: routine=0x000B3F79 ctx1=0x000DD5B0
+```
+
+So the picture is: **main thread waits INFINITE on those workers; the workers are
+the two threads spinning on the mailbox; nobody services the mailbox.** That is a
+three-way wait, and it looks like a missing participant rather than a slow one —
+nothing in the run ever writes the word.
+
+Answering the question this was chasing: "do we solve it by using our GPU?" — not
+directly. There is no payload and it is not a pushbuffer submission, so the GPU path
+(`RECOMP_PB_EXEC`, and the deferred SDL3 renderer) does not reach it. The fix has to
+be whatever consumes request code 3. If that turns out to be "the GPU finished",
+completing it honestly is right; if it is a resource or asset request, clearing the
+word would be a lie.
+
+Next step: identify the consumer by finding every guest function that reaches the
+`*(*(x+8)+0x10) + 0x810` chain — `xrefs.json` in `tools/disasm/output/` should give
+the callers of the accessor, and the consumer will be a *reader* of that offset.
+
 
 Reading the lifted code just above the loop (`recomp_0047.c:24350-24376`) settles the
 shape. The code computes the mailbox address, **writes a request into it**, then
