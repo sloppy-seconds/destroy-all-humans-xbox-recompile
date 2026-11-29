@@ -214,7 +214,47 @@ a 358-flip baseline — noise. Toolkit commit `6671619`, default off.
 latch is not the blocker. What is left is the documented one: replace the wait
 so it terminates, reproducing the function's non-spin tail.
 
-## Phase B attempt 3 — replace the wait (next)
+## CORRECTED DIAGNOSIS — the new-game hang is not the D3D fence
+
+Everything above this line about `sub_001DF2D0` being the blocker was inherited
+from older notes and is **wrong for the current build**. Measured with a proper
+profile (779 samples, `RECOMP_SELF_PROFILE=200`):
+
+```
+59.44%  (outside any function)     <- MMIO trap fast paths
+19.77%  veh_sighandler             <- the fault handler itself
+11.94%  sub_001E1E86               <- the guest loop generating them
+ 1.28%  nv2a_ack_busy_bits
+```
+
+`sub_001DF2D0` does not appear at all. ~79% of the process is servicing MMIO
+faults, and the faulting addresses are:
+
+| Xbox VA | count | what it is |
+| --- | --- | --- |
+| `0xFE802000`, `0xFE801000` | 13,762 | MCPX south-bridge registers |
+| `0xFEC0011B`, `0xFEC0017B`, `0xFEC00115`, `0xFEC00174`, `0xFEC00175`, `0xFEC00170`, `0xFEC00114`, `0xFEC0017C` | ~25,000 | AC97 channel control/status bytes |
+
+And it is a hang, not slowness: over 150 s the flip count stayed frozen at 367
+while faults climbed to 135,584. The main thread is parked in a guest loop that
+polls an AC97 channel status byte that never reaches the value it wants, and
+every poll costs a signal because the AC97 page is permanently read-only so
+writes can be trapped.
+
+So there are two separate problems, and only one of them is the blocker:
+
+1. **Blocker:** the AC97 channel-ready bit never satisfies the title's poll.
+   Same family as Steps 13/14, different register set — those fixed the AC97
+   *codec* reset at `0xFEC00130`; this is the *channel* status bytes.
+2. **Not the blocker but very expensive:** every AC97 or MCPX read costs a
+   signal. ~930 faults/second, ~79% of CPU. Fixing (1) without fixing this will
+   still crawl.
+
+Phase B (fence replacement) is **deprioritised**, not abandoned: the fence may
+still matter once audio stops eating the machine, but it is not what stops
+new game today.
+
+## Phase B — replace the fence wait (deprioritised, see above)
 
 Attempt 1 tried to make the wait *succeed*. Attempt 2 should make it *terminate*:
 a manual override at `sub_001DF2D0` (0x001DF2D0) that reproduces the function
