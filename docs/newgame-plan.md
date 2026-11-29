@@ -172,7 +172,38 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-#### All three buttons now reach `wButtons`; the splash is blocked, not spinning
+##### The remaining blocker is the original handle: `0x5a000020`
+
+Two things settled at once.
+
+**`XInputGetState a0` is benign.** Every call passes the same `a0=0x2A000000`, and
+`a1=0x00F7FCE0` is a stack local that matches the `ebp=0x00F7FCA4` seen at the post
+site — so `a1` is the real state pointer, `a0` is a handle the override may ignore, and
+the anomaly has no bearing on anything. Several turns of suspicion, closed by one
+`sort -u`.
+
+**The game is blocked on the same handle it was blocked on at the very start.** A gdb
+attach shows a guest thread in:
+
+```
+bridge_NtWaitForSingleObjectEx
+xbox_NtWaitForSingleObjectEx (Handle=0x5a000020, WaitMode=1, Alertable=0, INFINITE)
+WaitForSingleObject (h=..., ms=4294967295)
+```
+
+The RAM ack removed the *spin* — the two threads busy-waiting on `0x80774810` are gone,
+which is why the game now renders the title, menu and legal splash. What it did not
+remove is the INFINITE wait that was always downstream of that spin. So the causal chain
+was right after all: spin → worker never finishes → main waits INFINITE. Clearing the
+mailbox let the workers get further, and they now stop here instead.
+
+**This is the actual remaining blocker, and it is one question:** what object is
+`0x5a000020`, and who is supposed to signal it? Bridge-created handles use the
+`0x48000000` tag, so this one came from the title, not from the bridge — which means
+some guest code created it and some other guest code is expected to signal it. Finding
+the creator is a search for the handle value in guest memory, or a trace on the create
+API that returned it.
+
 
 After the `wButtons` fix, A and B both arrive: `buttons=0x1000` (A, 185 pad changes)
 and `buttons=0x2000` (B, 490 changes). Start already worked. **The splash mean stays
