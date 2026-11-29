@@ -1,0 +1,168 @@
+# New Game → First Mission: autonomous plan
+
+State file for unattended work. **If you are resuming this session, read this
+file first, then `git log --oneline -8`, then start at the first phase not
+marked done.** Update the Status section as you go; it is the only reliable
+handoff.
+
+Goal: get past NEW GAME into the first mission. Not "make it fast", not
+"make it correct everywhere" — get a level on screen.
+
+## Ground rules for working alone
+
+These exist so an unattended run cannot do damage or quietly wander off.
+
+1. **Never stop and wait.** Paul is away. If something needs a decision, write
+   it under `## Needs Paul` with enough context to answer in one line, pick the
+   conservative option, and keep going. Do not use `contact_supervisor`.
+2. **Nothing outside the working directory** gets created, edited, moved or
+   deleted. Scratch goes in `/var/tmp` only. Never `/tmp` (it is RAM here).
+3. **Kill any run that has not produced output in 90 s.** A hung run is a
+   result, not a thing to nurse. Record what hung and move on.
+4. **Two failed attempts on a hypothesis = park it.** Write what was tried and
+   why it failed in `DECOMP_LOG.md`, move to the next phase. Do not find a
+   third way unless the first two were badly built.
+5. **Commit only verified work**, one step per commit, and say in the message
+   how it was verified. Never `git add -A` without checking for `game_files/`.
+6. **Submodule edits stay on `posix-port-fixes`.** Generated code under
+   `src/recomp/gen/` is untracked — probes there are hand-reverted, not
+   `git checkout`'d.
+7. **One `dah_recomp` at a time.** Kill before starting.
+8. **Search the docs before instrumenting.**
+   `grep -ril "<symptom>" third_party/xboxrecomp/docs/` or
+   `ctx_search({queries:["..."], source:"xboxrecomp-docs"})`. This rule exists
+   because the answer to the current bug is already in the docs.
+9. **Do not start the SDL3 GPU port.** It is Phase F and it is a separate
+   project. Performance is not the goal here.
+10. **Stop cleanly.** Every session ends with the plan file and `DECOMP_LOG.md`
+    updated and the tree buildable.
+
+## Where it stands
+
+Menu renders (NEW GAME / LOAD GAME), keyboard works, ~2.3 fps. Selecting NEW
+GAME hangs in the D3D fence wait at `sub_001DF2D0`, which spins on PGRAPH
+`0x400B10`.
+
+Measured, not guessed:
+
+- `DMA_PUT` advances 786 times, `DMA_GET` tracks it exactly — the walk keeps up.
+- Only **3** semaphore releases and **3** `0x0310` latch updates arrive.
+- At the hang `DMA_PUT` freezes at `0x00200854` with GET caught up: the title
+  blocked, it did not stall upstream.
+- `RECOMP_PB_WALK=segment` is worse, not better: 205 flips vs 823 on the same
+  boot. Keep `dma`.
+
+Unverified lead: the method histogram shows `0x0308 x1198` and no subchannel-5
+methods at all. If this title ends a kick with a different method than the
+hard-coded `0x0310`, the latch fires 3 times out of 786.
+
+**Note on the framing:** getting past NEW GAME is probably *not* about save
+games. The hang is a GPU fence wait, well before any file I/O. Saving is
+downstream, and Phase D only matters once a level loads.
+
+## Phase A — what does a kick end with?
+
+Instrument `nv2a_pb_exec.c`'s dispatcher, temporarily:
+
+- count methods by subchannel, and specifically count subchannel-5 methods;
+- for each walked segment, record the last three methods decoded;
+- dump the raw last 16 words of the segment that precedes the freeze.
+
+**Exit:** a definite answer to "what method terminates a kickoff in this title,
+and does `0x0310` appear at all".
+
+If the answer is "a different method", that is a one-line toolkit fix (match it
+too) and Phase B may become unnecessary. Revert the probe either way.
+
+## Phase B — replace the fence wait
+
+The documented fix, from `technical/d3d8ltcg-device-context.md`. Replace, do not
+wrap — a `sub_X_gen` wrapper is bypassed by generated callers.
+
+Mechanism: a manual override at the function address, same as the three XInput
+overrides in `src/recomp_manual.c`.
+
+Find the outer function first. `sub_001DF2D0` is the inner "how far behind"
+wait; `D3D_BlockOnTime` is its caller and is the one to replace. Find it by
+grepping the generated code for the caller of `sub_001DF2D0`.
+
+The replacement must, in order:
+
+1. do what the original does first — if the fence is the newest one
+   (`== device + 0x2C`), kick off the pushbuffer containing its release;
+2. wait on the executor semaphore, **bounded at 250 ms**;
+3. return, with the correct `esp` adjustment (XDK functions are stdcall —
+   check the `ret N` in the disassembly, and remember the lift's `esp += N` is
+   `ret` operand + 4).
+
+Start with the naive version the doc sanctions (`MEM32(dev + 0x30) = dev + 0x2C`,
+"GPU always caught up") to prove the address and the calling convention, then
+upgrade to the bounded semaphore wait. If the naive version gets us into the
+level, that is a legitimate result and the honest version is a follow-up.
+
+**Exit:** NEW GAME stops spinning indefinitely. Either it progresses, or it
+fails with a different, nameable error — which is also progress and feeds
+Phase C.
+
+## Phase C — next blocker, one at a time
+
+`lessons-learned.md`: *"One crash at a time. Boot the game, hit the first crash,
+fix it, repeat."* Expect these, roughly in order of likelihood:
+
+- more fence/semaphore waits in other library functions — same mechanism;
+- **file I/O**: level streaming from `D:` (works — the menu already streams)
+  then writes to `E:` for saves (Phase D);
+- **memory pressure**: the contiguous arena refused 103 MB once. If a level
+  allocation fails, that is the arena, not the level;
+- **audio**: `DSOUND` stubs are empty. If a level waits on a sound callback,
+  that is a real gap, not a cosmetic one;
+- asset format decoding — DAH uses its own formats; the reference project has
+  partial work here worth consulting before writing a decoder.
+
+Log every blocker in `DECOMP_LOG.md` with the guest address and the evidence,
+even the ones fixed the same day.
+
+## Phase D — saves
+
+Only if a level actually loads. Map the guest save path to `saves/` in the
+project (create it, gitignore it). Verify by: start new game → reach a checkpoint
+or pause menu → save → confirm a file appears → quit → LOAD GAME finds it.
+
+The toolkit's XFILE layer is 107/107 on the POSIX path, so this is likely
+mapping, not emulation.
+
+## Phase E — first mission
+
+Definition of done for this plan: **a rendered frame of the level**, captured
+with `RECOMP_FB_DUMP`, showing terrain/geometry rather than a black screen or
+the menu.
+
+Capture every 5 s for 60 s and look at several, not one. A single frame can be
+a fade.
+
+Known gap that will bite here: **analog triggers**. SDL2 exposes the Xbox
+triggers as buttons, not axes, so jetpack and PK may not work. That is a real
+playability issue but it is not a blocker for reaching the level — note it and
+move on.
+
+## Phase F — deferred, do not start unattended
+
+SDL3 GPU renderer port (`references/sdl3-xboxrecomp`, ~5180 lines). Performance
+only. Needs its own plan, a branch, and a benchmark scene.
+
+## Needs Paul
+
+(empty — add one-line questions here rather than blocking)
+
+## Status
+
+- [x] Phase A — not started
+- [ ] Phase B
+- [ ] Phase C
+- [ ] Phase D
+- [ ] Phase E
+
+## Log
+
+(newest first, one line per meaningful step, with the commit hash if there was
+one)

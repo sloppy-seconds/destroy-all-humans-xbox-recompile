@@ -85,6 +85,42 @@ my_xbox_game/
    and callers come back with `esp`/`ebx`/`esi`/`edi` wrecked -- which surfaces
    much later as a garbage pointer in a completely unrelated function.
 
+## Debugging
+
+**Before instrumenting anything, search the toolkit docs for the symptom.**
+
+```bash
+grep -ril "<symptom>" third_party/xboxrecomp/docs/
+```
+
+36 documents, 516 KB, and they describe the toolkit's own failure modes —
+in prose, with the reasoning. One command. The alternative is hours of probes
+that produce confident, wrong answers; one session produced two (a `rep movsd`
+read as "16 GB", and a `esi+0x30` probe placed before the load that fed back a
+stale value and sent the diagnosis somewhere it was never).
+
+Also indexed for semantic search: `ctx_index` source `xboxrecomp-docs`, 596
+chunks. `ctx_search({queries:["..."], source:"xboxrecomp-docs"})` finds the
+passage where the doc words the symptom differently than you do, which is the
+case keyword grep misses.
+
+The ones that have already cost us time:
+
+| doc | would have answered |
+| --- | --- |
+| `technical/d3d8ltcg-device-context.md` | the fence wait (`D3D_BlockOnTime`) is meant to be **replaced**, not wrapped; bounded at 250 ms |
+| `technical/pushbuffer-executor.md` | fence and semaphore, `set_semaphore_target`, the contiguous window |
+| `technical/lessons-learned.md` | read before any GPU or kernel work |
+| `technical/register-model.md` | where NV2A register state actually lives |
+| `technical/memory-layout.md` | apertures, mirrors, the contiguous window |
+| `technical/xemu-debugging.md` | hardware watchpoints against real hardware |
+
+Disassembly and probes are for what the docs do not cover, not for what has not
+been looked up yet. Two tells that the answer is written down: a probe returns
+something physically impossible — a store to a writable page that reads back
+zero — or the symptom is one a title would only hit if the runtime were doing
+something it knows not to do.
+
 ## Running long commands (tmux / live terminal)
 
 The live terminal pane is a **rendering**, not a source of truth. Scraping it has
