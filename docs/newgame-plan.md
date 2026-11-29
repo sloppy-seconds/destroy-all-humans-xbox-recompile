@@ -295,7 +295,38 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-## NV2A writes have no path through `xbox_PosixMmioFault` — the actual crash
+## What `sub_001E1831` actually does — an `or [reg], imm` the decoder cannot see
+
+Lifted body (`src/recomp/gen/recomp_0046.c:27227`):
+
+```c
+loc_001E1831: ;
+    MEM32(ecx) = 0xFD000000u;      /* not the fault: ecx is guest RAM */
+    eax = MEM32(0xFD001804u);      /* read NV2A + 0x1804 -- succeeds, PROT_READ */
+    eax = eax | 4;                 /* set bit 2 */
+    MEM32(0xFD001804u) = eax;      /* write it back -- THIS faults */
+    MEM32(-44039872) = 0;          /* 0xFD400000 */
+    MEM32(-50294464) = 0;          /* 0xFD000000 */
+```
+
+So the guest instruction is `or dword [0xFD001804], 4` — opcode **`0x81 /0`**
+(`or Ev, Iz`). `decode_and_handle` in `nv2a_mmio_hook.c` dispatches on
+`opcode[0]` for `0x88/0x89` (mov), `0x08/0x09` (or) and `0x20/0x21` (and) — it
+has **no `0x81` (or/and/xor with a 32-bit immediate) form**, so it cannot decode
+this and returns false, which is why the fault stays unattributed.
+
+Note the lift splits the read-modify-write into a separate load and store, so the
+host store is a plain `mov [abs], reg` (`0x89`) — which *is* handled. That means
+the decode-failure theory needs confirming before acting on it: the next step is
+one `fprintf` in the NV2A branch added in `ae4f038` to print whether the branch
+is reached and what `nv2a_hook_handle_mmio` returned. Do that before widening the
+decoder.
+
+Also: the second `[CRASH]` line in the new-game log is a **host** fault
+(`0xFFFFFFFFFFF9FE3C`, sign-extended) — our own reporter dying inside
+`print_guest_context` while reporting the real fault. That is a separate bug in
+`main.c`'s reporter and it masks the actual fault site.
+
 
 Traced to the mechanism, not guessed:
 
