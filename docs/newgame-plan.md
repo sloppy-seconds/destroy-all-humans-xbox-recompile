@@ -172,7 +172,41 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The coordinate space is right, the poll is still binding, and that leaves one live hypothesis
+###### The two-mapping theory is dead, and the real reason trapping changed nothing
+
+The comparison came back **identical**:
+
+```
+[NV2A] register aperture write-trapped: 0x7fbdd4e00000 (16 MB)
+[HOST] XBOX_PTR(0xFD400900)=0x7fbdd5200900      <- base + 0x400900, exactly
+```
+
+So the guest and the handler address the same host memory. The dual-mapping hypothesis from the
+previous section is dead, and with it the last excuse for the string of no-ops.
+
+The next check produced the actual answer. **With the init-time trap in place, the PGRAPH page
+is `rw-p` again at t=40 s:**
+
+```
+7fde99e00000-7fde99e01000 rw-p off=0x400000     <- PGRAPH, despite the init trap
+7fde9a200000-7fde9a201000 rw-p off=0x800000     <- PFIFO (intentional)
+```
+
+**The init trap does not hold.** Something relaxes the page later in the run, and from that
+moment the tile kick lands without faulting — which is why trapping at init changed nothing
+observable, why the two faults that did arrive showed `prev=0`, and why zeroing inside the write
+handler was irrelevant: after the relaxation the handler is no longer in the loop at all.
+
+This is the first finding in several turns that explains the no-ops instead of adding another
+one, and it is an observation rather than a theory.
+
+Next step: re-add the relax log at `nv2a_mmio_hook.c:487` — unreachable when the page was
+already writable, now reachable because the page genuinely faults at first — and see whether
+the fallback is the relaxer. If it is, the fix is the guard noted earlier: the fallback must
+never relax an NV2A register page, and must decode instead. If it is not the fallback, then
+`/proc/self/maps` timing shows when the change happens and a breakpoint on `mprotect` will name
+the caller outright.
+
 
 Two checks, both negative for the theories still standing:
 
