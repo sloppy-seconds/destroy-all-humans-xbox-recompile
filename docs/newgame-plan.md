@@ -172,7 +172,42 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### `xbox_NtSetEvent` is correct, which sharpens the question rather than answering it
+###### Probe: the import is patched and `SetEvent` really is called — the dropped-call theory is dead
+
+Probe inside the thunk, printing the import slot and the handle argument:
+
+```
+[IAT] slot=0xFE0000C8 handle=0x48000001
+[IAT] slot=0xFE0000C8 handle=0x48000002
+[IAT] slot=0xFE0000C8 handle=0x48000003
+[IAT] slot=0xFE0000C8 handle=0x48000003
+```
+
+Two conclusions:
+
+1. **The import slot is patched** to `0xFE0000C8`, a bridge address in the Xbox kernel-import
+   range. The safe indirect call has a valid target, so nothing is being dropped. Possibility
+   2 from the last section is refuted.
+2. **`SetEvent` is genuinely invoked on token `0x48000002`** — the exact handle the worker is
+   parked on. The signal is issued, on the right object, through a working bridge.
+
+What is now conspicuous is the **count**. The constructor ran six or more times, creating a
+worker each time, but the observed `SetEvent` calls are one per token — 1, 2, 3 — not six.
+If each construction spawns a worker that waits on the same gate, and the gate is signalled
+once, then one worker proceeds and the rest block forever on an already-consumed auto-reset
+event.
+
+That matches the earlier thread inventory, which found more threads than the game's logic
+seemed to account for, and it matches the parked thread being a worker that never got its
+signal. It also reframes the bug once more: not a missing signal, but **more workers than
+signals**.
+
+Next: count worker creations against `SetEvent` calls per token. If creations exceed
+signals, the repeated construction is the defect, and the question becomes why the
+constructor runs repeatedly — a reset or re-init path running more than the title expects.
+
+Probe reverted; generated code clean.
+
 
 ```c
 NTSTATUS __stdcall xbox_NtSetEvent(HANDLE EventHandle, PLONG PreviousState)
