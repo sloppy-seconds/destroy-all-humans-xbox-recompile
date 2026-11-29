@@ -172,7 +172,33 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The relaxer is not the NV2A fallback either — it lives outside the GPU hook
+###### Timing brackets the relaxation, and it is not an `mprotect`
+
+Three measurements, all clean:
+
+- sampling the PGRAPH page's protection every half-second from 0.5 s to 5.5 s: **`r--p`
+  throughout**;
+- continuing that from 5 s to 16 s: **`r--p` throughout**;
+- the earlier stalled-state sample at 40 s: **`rw-p`**.
+
+So the relaxation happens somewhere between about 16 s and 40 s — not at startup, not during
+initialisation. That also means the gdb run that attached at 18 s and waited 45 s was correctly
+positioned in time, and **its conditional breakpoint on `mprotect` never fired** despite the page
+ending up writable.
+
+Those two facts together rule out `mprotect` as the mechanism. The remaining way to change a
+mapping's protection without calling `mprotect` is **`mmap` with `MAP_FIXED` over the range**,
+which replaces the mapping outright — and a stray fixed mapping of one page would produce
+exactly the one-page hole observed, at exactly the offset where a component with its own idea of
+where a buffer lives might place one.
+
+Next step: same gdb recipe, breakpoint on `mmap` conditioned on `dst` falling inside the
+aperture, attached early enough to cover the 16–40 s window. If that fires, the caller is the
+bug and the fix is to stop that component mapping over NV2A registers. If neither `mprotect` nor
+`mmap` fires, the protection change is coming from outside the process's own calls — a second
+mapping aliasing the same guest range, which would need to be found by comparing the hole's
+`/proc/self/maps` inode and offset against the aperture's.
+
 
 With the PGRAPH page trapped at init and genuinely faulting, the relax log at
 `nv2a_mmio_hook.c:487` was re-added and run. **It printed nothing** — while `/proc/self/maps`
