@@ -172,7 +172,39 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The spin target, measured: three consecutive dwords at `0xFD100240`
+###### Which of the three is the blocker: `0x100240`, the one nothing writes
+
+Searching the generated code for the three offsets finds exactly four sites, all inside
+`sub_001E1E86` itself:
+
+```
+28617:  MEM32(eax + 0x100244) = edx;     <- driver writes its own shadow
+28618:  MEM32(eax + 0x100248) = ecx;     <- driver writes its own shadow
+28660:  eax = MEM32(ecx + 0x100248);     <- comparison 2
+28668:  ecx = MEM32(eax + 0x100244);     <- comparison 3
+```
+
+That resolves the asymmetry in the histogram. `0x100244` and `0x100248` are written by the
+driver as its own bookkeeping and read back by the comparisons — the driver is the producer
+and consumer for those two, which is why they read zero and compared equal.
+
+**`0x100240` has no writer anywhere in the image.** It is polled at the first loop condition —
+the one that compares a dereferenced pointer value against `MEM32(ecx)` with `ecx` pointing
+into this block — and since no guest code ever stores to it, it holds whatever the aperture
+starts with, which the probe measured as zero. A poll on a word nothing can change is an
+unbounded wait by construction.
+
+So the missing producer is specifically the dword at aperture offset `0x100240`, and the
+emulation is the only party that can write it: on hardware this is the GPU's progress marker
+for the work the driver just submitted, and the pushbuffer executor is what actually consumes
+that work. Advancing it when work is consumed is true for the same reason `0x400910` returning
+idle is true and for the same reason `NV2A_ACK[]` and `DAH_RAM_ACK` are honest.
+
+Next step: confirm the semantics before writing — determine what value the comparison expects
+by printing the compared pair at the first loop condition once. If the expectation is "equals
+the value the driver just submitted", the executor can publish exactly that on completion.
+Then implement it in the executor, not as a constant.
+
 
 Histogram of trapped aperture accesses in the stalled new-game state:
 
