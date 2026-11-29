@@ -295,7 +295,44 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-######## The consumer is not in the game image at all
+######## The toolkit already has this exact mechanism — `NV2A_ACK[]`
+
+`third_party/xboxrecomp/src/kernel/xbox_memory_layout.c:424` documents a table-driven
+GPU-acknowledgement facility, and its comment answers the honesty question this note
+kept circling:
+
+```c
+/*  mov  [eax+0x100410], edx     ; set 0x10000
+ *  L: test [eax+0x100410], 0x10000
+ *      jne  L                   ; wait for the GPU
+ *
+ *  Clearing those bits from a thread is not a hack around the handshake, it is
+ *  the handshake: on hardware the GPU clears them asynchronously, which is
+ *  exactly what this does. Work that would have been submitted is being done by
+ *  the D3D11 layer instead, so acknowledging immediately is honest.
+ *
+ *  ponytail: table-driven, extend as more handshakes turn up. A spin on a bit
+ *  that is not listed still hangs -- run the title and the watchdog sample will
+ *  name the register. */
+static const struct { uint32_t offset; uint32_t busy_mask; } NV2A_ACK[] = { ... };
+```
+
+So "is clearing the word a lie?" has a documented answer: **no, provided the work it
+stands for is actually being done.** The toolkit's rule is that immediate
+acknowledgement is honest when the submission is serviced by the emulation layer.
+
+**The gap:** `NV2A_ACK[]` is keyed by an offset into the **NV2A aperture**
+(`0xFD000000 + offset`). Our mailbox is at `0x80774810` — contiguous guest RAM, not
+an aperture register. So the mechanism exists but does not cover this case, and the
+work is to extend it from "aperture register busy bits" to "RAM-resident handshake
+word", or to establish that this particular word is serviced by the NV2A driver path
+the bridge already models.
+
+Before extending it, confirm the honesty condition holds for request state 3: is the
+work it represents pushbuffer/GPU work that `RECOMP_PB_EXEC` genuinely completes? If
+it is, immediate clear is correct by the toolkit's own standard. If it is not, the
+clear must be gated on the thing that actually finishes the work.
+
 
 Two corrected searches over the full disassembly:
 
