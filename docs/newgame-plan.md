@@ -295,7 +295,36 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-## Why nothing renders: an INFINITE wait that no vblank ever satisfies
+### Vblank hypothesis tested and disproven — but `RECOMP_VBLANK` is off by default
+
+`RECOMP_VBLANK` unset, empty or `0` means **no vblanks at all** (`kernel_bridge.c:3055`).
+We had never set it. Setting it does produce a correct frame clock:
+
+```
+RECOMP_VBLANK=paced
+  [NV2A] vblank 600:  last 600 in  9983 ms, gap 16.6-16.7 ms, ack give-ups 0
+  [NV2A] vblank 1200: last 600 in 10000 ms, gap 16.7-16.7 ms
+```
+
+60.0 Hz exactly. **It does not unblock the game.** The watchdog after
+`RECOMP_VBLANK=paced` is byte-for-byte the same stall: 1568 icalls, same
+registers, same `FE000168`. So the INFINITE wait is not waiting for a retrace.
+
+Two secondary observations worth keeping:
+
+- `RECOMP_VBLANK=1` logs `[NV2A] vblank -> ISR declined it` — the title's ISR is
+  installed and actively refusing the interrupt.
+- `RECOMP_VBLANK=paced` logs `vblank held: PCRTC_INTR_EN_0 off` — the title has
+  not enabled the PCRTC interrupt, so it is deliberately not taking retraces yet.
+
+That reframes the stall: the game is not waiting for a vblank it never gets; it
+has not turned vblanks on, which suggests it is blocked on something *earlier*
+than the frame loop — some init step that would have enabled them.
+
+Still worth doing regardless of this blocker: decide whether `RECOMP_VBLANK=paced`
+should be a default in `main.c` alongside the other `RECOMP_*` defaults, since a
+title that does enable PCRTC interrupts currently gets no frame clock at all.
+
 
 The watchdog said the main thread is parked, not spinning — 1568 icalls total, and
 `recent ICALL targets: FE000168` repeated (kernel slot `0x168/4` = 90). The kernel
