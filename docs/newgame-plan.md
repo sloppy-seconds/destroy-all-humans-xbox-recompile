@@ -172,7 +172,39 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The toolkit already logs paths, and one open is failing
+###### `T:` is TitleData, and the missing `contentmeta.xbx` is probably benign
+
+`kernel_path.c:112` maps the drive:
+
+```c
+{ "T:\\", 1, "\\TitleData", "/TitleData", ... }
+```
+
+So `t:\$u\contentmeta.xbx` resolves to a host `TitleData/$u/contentmeta.xbx`, and
+`game_files/` contains **no `TitleData` directory at all**. On a real console, TitleData is
+created when a user saves content, so a fresh title with no saved content would fail this
+open the same way. **That makes the failed open expected, not the blocker** — the game has
+to tolerate it, and it does: the run continues for 360+ frames afterwards.
+
+The more useful observation from the same listing:
+
+```
+game_files/
+  blocks/          <-- the startup blocks the loader wants
+  movies/
+  default.xbe
+  dah_analysis.json
+```
+
+**The blocks are present on disk.** So the content the worker is waiting for exists locally
+and is reachable through the path layer — yet no `blocks\startup\*` open ever appears in the
+log. The loader has the data available and still never asks for it.
+
+That points back upstream of I/O entirely: something before the read is not happening. The
+next question is what the loader does between starting and issuing its first open, which
+means reading the code that owns the waiting object — the vtable at `0x00233EE8` is the
+handle on that, since it names the class of the object the worker is parked on.
+
 
 No code change was needed — `bridge_create_file_impl` already prints a `[PATH]`/`[FILE]`
 line, the third time this session a facility I was about to add already existed. The log
