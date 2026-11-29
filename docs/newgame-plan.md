@@ -172,7 +172,37 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Nothing else ever touches the event — and four interrupts were connected
+###### The toolkit documents this exact limitation, and says what the fix is *not*
+
+`kernel_bridge.c:3457`:
+
+> The D3D8 library linked into a title installs an ISR for the GPU's vblank /
+> command-completion interrupt. There is no NV2A here and nothing ever raises that
+> interrupt, so these exist to let initialisation complete rather than to deliver
+> anything.
+>
+> `KeConnectInterrupt` reports success: reporting failure sends Halo's rasterizer down an
+> error path during preinitialize, and the goal is to get past setup, not to pretend the
+> hardware is broken.
+>
+> **ponytail: no interrupt is ever delivered. Code that *waits* on the ISR rather than
+> polling will hang here, and the fix for that is to bridge the D3D8 entry point that
+> owns the wait, not to synthesise NV2A interrupts.**
+
+So the hypothesis was right and the maintainers already knew it: interrupts are connected
+and never delivered, and a title that *waits* on one hangs — which is precisely the
+INFINITE wait on `0x5a000020`.
+
+Crucially, the doc rules out the obvious move. **Do not synthesise NV2A interrupts.** The
+prescribed fix is to **bridge the D3D8 entry point that owns the wait** — the same pattern
+as the fence work earlier in this project, where the answer was to replace the wait
+rather than emulate the hardware that would satisfy it.
+
+Next step: identify which D3D8 entry point the waiter is inside. The stack already showed
+`sub_000B41DB` → `sub_000B40B4` waiting on the event; walking up from there into the D3D8
+region should name the entry point, and that is the function to override in
+`recomp_manual.c` the way `dah_XInputGetState` and the device overrides are done.
+
 
 Every log line referencing the handle:
 
