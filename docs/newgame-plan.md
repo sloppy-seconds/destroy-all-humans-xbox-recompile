@@ -172,7 +172,34 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Correction: the workers do not bail early — they exit the normal XDK way
+###### Nothing else ever touches the event — and four interrupts were connected
+
+Every log line referencing the handle:
+
+```
+20  [KERNEL] NtWaitForSingleObjectEx: handle=0x5a000020 timeout=INFINITE
+ 1  [BRIDGE] NtCreateEvent: handle_ptr=0x00F7FD10 type=1 init=0 -> handle=0x5A000020
+```
+
+One create, twenty waits, **nothing else** — no duplicate, no close, and no setter. The
+creator waits on it; no other party ever references it. The handle also lives on the
+waiter's own stack (`handle_ptr=0x00F7FD10`), so the worker never receives it through its
+context.
+
+Put that next to the histogram, which showed **four `KeConnectInterrupt` calls**, and a
+different explanation becomes the leading one: on real hardware an interrupt fires, the
+connected handler runs, and its DPC signals the event. Here the handlers are *connected*
+but nothing dispatches them — so the signalling DPC never runs, and a wait that would be
+brief on hardware is INFINITE forever.
+
+That fits the shape of every measurement so far: no missing API, no early exit, no
+missing file — a **source of interrupts that never fires**. It also matches the earlier
+observation that `PCRTC_INTR_EN_0` was never enabled, which I dismissed too quickly.
+
+Next step: check whether the bridge ever dispatches a connected interrupt at all, and if
+it does not, whether vblanks or a timer can be routed through the dispatch path so the
+handlers the title registered actually run.
+
 
 Reading the shim (`recomp_0016.c:29932-29952`) shows an ordinary XAPI worker wrapper:
 
