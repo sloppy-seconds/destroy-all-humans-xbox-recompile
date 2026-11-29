@@ -172,7 +172,35 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-##### Confirmed in the toolkit: analog rows feed `bAnalogButtons[]`, never `wButtons`
+#### All three buttons now reach `wButtons`; the splash is blocked, not spinning
+
+After the `wButtons` fix, A and B both arrive: `buttons=0x1000` (A, 185 pad changes)
+and `buttons=0x2000` (B, 490 changes). Start already worked. **The splash mean stays
+pinned at `0.051761` in every case.** So it is not waiting on a face-button press.
+
+`RECOMP_WATCHDOG_SECS=25` then reported:
+
+```
+[WATCHDOG] no exit after 25s; guest esp=0x00F7F94C
+```
+
+No spin target named — unlike the earlier stall, where the watchdog and a probe both
+pointed at a busy loop on `0x80774810`. **The game is not busy-polling any more; it is
+blocked.** That is a meaningfully different state and it retires the "another handshake
+word" idea: a blocked wait wants a signal, not a cleared flag.
+
+So the remaining hypotheses are:
+
+1. **A timer or event the bridge does not service.** The splash likely waits on a
+   timer object or an event that nothing sets. This is now the leading theory, since a
+   blocked wait is exactly what that produces.
+2. **The `XInputGetState` first argument anomaly**, `a0=0x2A000000`, still unexplained
+   after several turns. It is not a slot index in 0..3. Cheap to settle: log the
+   distinct `a0` values and check whether the title is passing a handle our override
+   ignores.
+
+Order: settle 2 first — it is one log line and has survived every other explanation.
+
 
 `keyboard.c:121` states it outright — "wButtons bits in order and the analog ones the
 `bAnalogButtons[]` slots" — and the dispatch agrees:
