@@ -172,7 +172,37 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Refuted by measurement: the tile comparisons pass, and the base was misread
+###### Measured: the stalled state is a genuine spin, not slow progress
+
+Per-thread CPU sampled ten seconds apart in the stalled new-game state, joined by thread id
+so the rows cannot be mismatched:
+
+```
+tid=1134825  delta_ticks_10s=1002      <- ~100% of one core
+tid=1134827  delta_ticks_10s=1001      <- ~100% of another core
+```
+
+One hundred ticks per second is a fully saturated thread, and two of them are saturated
+while the framebuffer is unchanged — the earlier frame-mean check showed every frame from 60
+onward identical. So the previous section's open alternative is settled: **the game is not
+progressing slowly, it is burning two cores going nowhere.** That is a correctness bug, not
+the performance problem the SDL3 renderer would solve.
+
+It also fits the fresh backtrace cleanly: the main thread's innermost guest frame is
+`sub_001E1E86` with no wait call anywhere on the stack. A thread parked on an event would
+show near-zero CPU. This one is spinning inside the tile writer.
+
+The tile-comparison site measured zero-equal and was hit twice, so the spin is not the
+comparison transcribed earlier — but that transcription was taken from a misidentified base,
+so the loop that actually spins has still not been read correctly. The honest next step is to
+stop reading the lifted listing by eye and let the sampler name the hot basic blocks:
+`RECOMP_SELF_PROFILE` in the new-game state, which reports guest functions by host PC and
+will show which loop inside `sub_001E1E86` is eating the samples.
+
+Next step: run the self-profiler in the new-game state and read the top blocks inside
+`sub_001E1E86`. That identifies the spin target from samples rather than from another
+hand-transcription of the listing.
+
 
 Probe at the comparison site, in the new-game state:
 
