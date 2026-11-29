@@ -156,11 +156,62 @@ only. Needs its own plan, a branch, and a benchmark scene.
 
 ## Status
 
-- [x] Phase A — not started
-- [ ] Phase B
+- [x] **Phase A — done, hypothesis dead.** Kickoff markers and semaphore
+  releases arrive on the subchannels the dispatcher requires: 18 × `0x0310`
+  subch 5, 17 × `0x1D70` subch 0, release values climbing 5, 7, 9, …, 0x13.
+  The subchannel gating is not dropping anything. `0x0308` subch 0 is the noisy
+  unrelated method (4000+), not the kickoff.
+- [~] **Phase B — attempt 1 failed.** See below.
 - [ ] Phase C
 - [ ] Phase D
 - [ ] Phase E
+
+## Phase B attempt 1 — fence latch from progress (failed)
+
+Added `RECOMP_FENCE_LATCH=progress`: on every ack tick, derive PGRAPH `0x400B10`
+from the fence word (`latch = sem << 2`) so D3D's
+`((sem << 2) ^ latch) & 0x7C` test agrees whatever the fence word holds. Also
+added `xbox_Nv2aRegWrite()`, because `xbox_Nv2aRegCommitWrite()` `mmap`s
+`MAP_ANONYMOUS` on *every* call — it zeroes every other register on the page,
+so it is unusable in a hot path. That helper is worth keeping regardless.
+
+Result: new-game reaches **358 flips** then stalls, versus 932 before. Not
+better. Left in, default off, because the helper and the switch are useful and
+the default path is unchanged (823 flips with the switch off, same as baseline).
+
+Why it probably failed: the wait is not merely a stale latch. The title's fence
+word climbs far past the 17 releases the executor ever writes, which means it is
+waiting for a release that has not been submitted — the exact condition
+`d3d8ltcg-device-context.md` describes as "waits for a release nothing has
+submitted". Mirroring the fence word into the latch cannot fix that; the release
+has to actually arrive, or the wait has to be bounded.
+
+## Phase B attempt 2 — the bounded wait (next)
+
+Attempt 1 tried to make the wait *succeed*. Attempt 2 should make it *terminate*:
+a manual override at `sub_001DF2D0` (0x001DF2D0) that reproduces the function
+with the spin capped at 250 ms.
+
+What is known about it, from the lift at `src/recomp/gen/recomp_0046.c:20700`:
+
+- cdecl, 2 stack params, `fpo_leaf`. At entry `arg0 = [esp+4]` = device, and
+  `arg1 = [esp+8]`; if `arg1 == 0` it skips the wait entirely.
+- `edx = [dev+0x934]` register base, `edi = [dev+0x30]` semaphore pointer.
+- spin: `while (((*[edi] << 2) ^ *(edx+0x400B10)) & 0x7C) ;`
+- then, at `loc_001DF303`, it does real work: reads `DMA_GET` via
+  `[dev+0x1C20]+0x44 | 0x80000000`, compares against `[dev+0x24]` and
+  `[dev+0x28]`, then compares `[dev+0x30]`'s pointee against `[dev+0x2C]`.
+  **The override must reproduce all of that** — it is a "how far behind" query,
+  not just a spin, and its return value is used by `sub_001DF430`.
+
+Caller is `sub_001DF430` (0x001DF430), cdecl leaf, reads `ecx`, called at three
+sites (`0x001DF5A9`, `0x001DF5F9`, `0x001DF63F`).
+
+Safer alternative if reproducing the tail proves fiddly: keep the generated
+function and bound only the spin, by having the toolkit write a latch that
+satisfies the test *after a timeout* — i.e. the same mechanism as attempt 1 but
+armed only once the wait has run long enough to be a hang (>50 ms), instead of
+ever tick.
 
 ## Log
 
