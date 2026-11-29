@@ -254,11 +254,31 @@ Phase B (fence replacement) is **deprioritised**, not abandoned: the fence may
 still matter once audio stops eating the machine, but it is not what stops
 new game today.
 
-## Phase B — replace the fence wait (deprioritised, see above)
+## Phase AC97 — the actual blocker (next)
 
-Attempt 1 tried to make the wait *succeed*. Attempt 2 should make it *terminate*:
-a manual override at `sub_001DF2D0` (0x001DF2D0) that reproduces the function
-with the spin capped at 250 ms.
+`sub_001E1E86` is the guest loop generating the faults (11.94% of samples; the
+profiler maps host RIP back to guest functions, which is the only way to get a
+"guest PC" out of a static recompiler — there is no `g_eip`, and a comment in
+`src/main.c` now says so where someone would otherwise reach for one).
+
+Start by reading `sub_001E1E86` in `src/recomp/gen/` and finding which AC97
+offset it polls and what bit pattern it wants. Then compare against
+`ac97_clear_reset_bits()` in the toolkit, which currently clears the ready bit
+at the written offset plus a fixed `0x10B..0x17B` sweep — the offsets actually
+faulting here are `0x114/0x115/0x11B/0x170/0x174/0x175/0x17B/0x17C`, which may
+or may not be covered.
+
+Second, separate, problem: every AC97 and MCPX access costs a signal because the
+AC97 page is permanently read-only so writes can be trapped. ~930 faults/s at
+~79% of CPU. Worth its own fix (a readable backing page with the write trap
+narrowed to the writable window), but only after the poll is satisfied.
+
+## Phase B (deprioritised) — replacing the fence wait, if it ever matters again
+
+Kept because the analysis is done and the fence may resurface once audio stops
+eating the machine. Attempt 1 tried to make the wait *succeed*; attempt 2 made it
+*terminate*: a manual override at `sub_001DF2D0` (0x001DF2D0) that reproduces the
+function with the spin capped at 250 ms.
 
 What is known about it, from the lift at `src/recomp/gen/recomp_0046.c:20700`:
 

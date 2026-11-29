@@ -375,6 +375,9 @@ static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
             sig, rip, (unsigned long)fault,
             si->si_code == SEGV_ACCERR ? "access" :
             si->si_code == SEGV_MAPERR ? "unmapped" : "other");
+    /* No guest EIP to print: the static recompiler keeps the guest PC implicit
+     * in the host code position, so there is nothing to read here. Mapping a
+     * fault back to a guest function is what RECOMP_SELF_PROFILE is for. */
     fprintf(stderr, "  Xbox regs: eax=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X\n",
             g_eax, g_ecx, g_edx, g_esp);
     fprintf(stderr, "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n",
