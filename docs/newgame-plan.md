@@ -172,7 +172,39 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The wait wrapper has exactly two call sites, both worker-side
+###### The producer question narrows to one more link
+
+`sub_000DD920` has exactly one caller, and it is a thin thunk:
+
+```c
+void sub_000DD9E0(void)          /* recomp_0021.c:15277 */
+{
+    esi = ecx;
+    sub_000DD920();              /* the worker entry */
+    /* then tests MEM8(esp + 8) & 1 and branches */
+}
+```
+
+A one-call wrapper that forwards `ecx` and inspects a byte afterwards is the shape of a
+thread-start thunk rather than ordinary application code — which would make `sub_000DD9E0`
+the entry point handed to the thread that ends up parked on the empty queue.
+
+So the chain of ownership is now:
+
+```
+sub_000DD9E0   thread-start thunk
+  -> sub_000DD920   worker entry: vtable, ready flag, init, WAIT for work
+      -> sub_000DA920   wait wrapper (only two callers, both worker-side)
+```
+
+The remaining unknown is a single link: **who creates the thread running `sub_000DD9E0`,
+and what does that creator do afterwards.** If the creator waits for the worker to produce
+something before it enqueues anything, that is a two-party deadlock and the whole stall is
+explained. One more `xrefs`-style lookup for `0x000DD9E0` answers it.
+
+This is where the session ends — context exhausted mid-investigation, at a point where the
+open question is one grep deep.
+
 
 `sub_000DA920` — the wait wrapper — is called from only two places:
 
