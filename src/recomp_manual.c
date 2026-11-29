@@ -21,6 +21,17 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stddef.h>   /* ptrdiff_t */
+#include <string.h>
+#include <stdlib.h>
+#include <signal.h>
+#include <unistd.h>   /* _exit */
+#include <pthread.h>
+
+#include "input/xinput_xbox.h"
+#include "input/keyboard.h"
+
+/* Guest memory access, for code that runs in place of a lifted function. */
+#define DAH_MEM32(addr) (*(volatile uint32_t *)((uintptr_t)(uint32_t)(addr) + (uintptr_t)g_xbox_mem_offset))
 
 /* ── ICALL trace ring buffer ───────────────────────────────── */
 
@@ -46,8 +57,223 @@ typedef void (*recomp_func_t)(void);
 
 /* ── Register state (defined in xbox_memory_layout.c) ──────── */
 
-extern uint32_t g_eax;
+extern __thread uint32_t g_eax;  /* RECOMP_TLS in recomp_types.h */
+extern __thread uint32_t g_esp;   /* a plain extern here is a TLS/non-TLS
+                                   * link mismatch once the symbol is used */
 extern ptrdiff_t g_xbox_mem_offset;
+
+/* ── Input: the title's own XInput ─────────────────────────── */
+
+/*
+ * Destroy All Humans! links the XDK's XInput statically. Its XInputGetState
+ * lives at 0x002216B5 (XPP section) and reads a device object the console's USB
+ * stack would have enumerated. Nothing enumerates here, so every poll reports
+ * ERROR_DEVICE_NOT_CONNECTED -- 0x48F, which the lifted body sets into ebx on
+ * its failure path -- and the title sits on PRESS START forever.
+ *
+ * Replace it with the toolkit's keyboard-as-pad, which is the pad a player on
+ * this host actually has. RECOMP_KEYBOARD=1 turns the pad on; Enter is START.
+ *
+ * RECOMP_INPUT_TRACE=1 logs the first calls so the argument shapes can be
+ * checked against a real run rather than inferred from the lift.
+ */
+#define DAH_XINPUT_GETSTATE_VA 0x002216B5u
+
+int recomp_manual_override_count = 1;   /* read by RECOMP_ABI_CALL */
+unsigned long recomp_manual_dispatch_calls;
+
+static uint32_t g_dah_input_trace;
+static uint32_t g_dah_input_calls;
+static uint32_t g_dah_input_packet;
+static uint32_t g_dah_input_prev;
+
+static uint32_t g_dah_xio_open, g_dah_xio_close, g_dah_xio_set;
+
+/* The chain that reaches XInputGetState is
+ *   0x0005A468 -> 0x000F85D0 -> (tail) 0x000FFB50 -> 0x000FF520 -> XInputGetState
+ * and only the first link is a RECOMP_ABI_CALL, so that is where the counter
+ * goes: a zero here means the title's input poll is never entered at all.
+ */
+extern void sub_000F85D0(void);
+extern void sub_000FF520(void);
+extern void sub_000FF430(void);
+extern void sub_000FF4F0(void);
+extern void sub_000FFAF0(void);
+static uint32_t g_dah_input_chain;
+static uint32_t g_dah_c_ff520, g_dah_c_ff430, g_dah_c_ff4f0, g_dah_c_ffaf0;
+#define DAH_WRAP(fn, ext, ctr) static void fn(void) { ctr++; ext(); }
+DAH_WRAP(dah_wrap_ff520, sub_000FF520, g_dah_c_ff520)
+/* sub_000FF430 walks the four ports and only opens the ones whose bit is set in
+ * its first parameter, so the mask says whether the title ever asked for a pad.
+ */
+static void dah_wrap_ff430(void)
+{
+    g_dah_c_ff430++;
+    fprintf(stderr, "[INPUT] input-init called once with port mask 0x%08X, second arg 0x%08X\n",
+            DAH_MEM32(g_esp + 4), DAH_MEM32(g_esp + 8));
+    fflush(stderr);
+    sub_000FF430();
+}
+DAH_WRAP(dah_wrap_ff4f0, sub_000FF4F0, g_dah_c_ff4f0)
+DAH_WRAP(dah_wrap_ffaf0, sub_000FFAF0, g_dah_c_ffaf0)
+static void dah_count_input_chain(void)
+{
+    g_dah_input_chain++;
+    sub_000F85D0();
+}
+
+/* Wrappers, not stubs: these are XPP entry points that clean their own
+ * arguments, so a counter that merely returns corrupts the caller's stack.
+ */
+extern void XInputClose(void);
+extern void XInputSetState(void);
+static void dah_count_xinputclose(void)   { g_dah_xio_close++; XInputClose(); }
+static void dah_count_xinputsetstate(void){ g_dah_xio_set++;   XInputSetState(); }
+
+static void dah_input_report(void)
+{
+    if (getenv("RECOMP_INPUT_TRACE"))
+        fprintf(stderr, "[INPUT] direct calls consulted the override table %lu times, "
+                        "GetState=%u Open=%u Close=%u Set=%u chain=%u "
+                        "ff520=%u ff430=%u ff4f0=%u ffaf0=%u\n",
+                recomp_manual_dispatch_calls, g_dah_input_calls,
+                g_dah_xio_open, g_dah_xio_close, g_dah_xio_set, g_dah_input_chain,
+                g_dah_c_ff520, g_dah_c_ff430, g_dah_c_ff4f0, g_dah_c_ffaf0);
+}
+
+/* A run under `timeout` dies by signal, and atexit handlers do not run for a
+ * signal death, so the counts would never print. Catch the two the harness
+ * actually sends. */
+static void dah_input_on_term(int sig)
+{
+    (void)sig;
+    dah_input_report();
+    _exit(0);
+}
+
+__attribute__((constructor)) static void dah_input_init(void)
+{
+    struct sigaction sa;
+    g_dah_input_trace = getenv("RECOMP_INPUT_TRACE") ? 1u : 2u;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = dah_input_on_term;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+}
+
+/* Diagnostic: SDL and the toolkit install their own signal handlers over the
+ * one above, so a timed run needs another way to report. Remove with the trace.
+ */
+static void *dah_input_watch(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        sleep(15);
+        dah_input_report();
+    }
+    return NULL;
+}
+
+__attribute__((constructor)) static void dah_input_watch_init(void)
+{
+    pthread_t th;
+    if (!getenv("RECOMP_INPUT_TRACE")) return;
+    if (pthread_create(&th, NULL, dah_input_watch, NULL) == 0)
+        pthread_detach(th);
+}
+
+static void dah_XInputGetState(void)
+{
+    uint32_t a0 = DAH_MEM32(g_esp + 4);
+    uint32_t a1 = DAH_MEM32(g_esp + 8);
+
+    if (!g_dah_input_trace) {
+        g_dah_input_trace = getenv("RECOMP_INPUT_TRACE") ? 1u : 2u;
+        atexit(dah_input_report);
+    }
+
+    /* Log before anything can return early, or a title that polls with the pad
+     * off looks identical to one that never polls at all. */
+    if (g_dah_input_trace == 1 && g_dah_input_calls < 8) {
+        fprintf(stderr, "[INPUT] XInputGetState a0=0x%08X a1=0x%08X\n", a0, a1);
+        fflush(stderr);
+    }
+    g_dah_input_calls++;
+
+    XBOX_INPUT_STATE st;
+    memset(&st, 0, sizeof st);
+    if (!xbox_InputKeyboardPoll(&st)) {
+        g_eax = 0x48F;                    /* ERROR_DEVICE_NOT_CONNECTED */
+        return;
+    }
+
+    /* A packet number that never changes reads as "no new input" to a title
+     * that diffs it, which is the usual XInput idiom. Bump it whenever the
+     * digital mask moves.
+     */
+    if (st.Gamepad.wButtons != g_dah_input_prev) {
+        g_dah_input_prev = st.Gamepad.wButtons;
+        g_dah_input_packet++;
+        if (g_dah_input_trace == 1)
+            fprintf(stderr, "[INPUT] pad -> buttons=0x%04X packet=%u size=%u\n",
+                    st.Gamepad.wButtons, g_dah_input_packet,
+                    (unsigned)sizeof st.Gamepad);
+    }
+    st.dwPacketNumber = g_dah_input_packet;
+
+    if (!a1) { g_eax = 0x48F; return; }
+    DAH_MEM32(a1 + 0) = st.dwPacketNumber;
+    memcpy((void *)((uintptr_t)(uint32_t)(a1 + 4) + (uintptr_t)g_xbox_mem_offset),
+           &st.Gamepad, sizeof st.Gamepad);
+    g_eax = 0;                            /* ERROR_SUCCESS */
+    g_esp += 12;   /* lift: `ret 8` -- 4 + 8 */
+}
+
+/* XGetDeviceChanges(ctx, pA, pB) -- the title only opens a port this reports as
+ * newly connected. With no USB stack there is never a change to report, so it
+ * always returns zero, no port is opened, and no poll ever follows: that is the
+ * whole reason PRESS START never reacts. Report port 0 appearing once, then
+ * settle to "nothing changed" the way a real console does after enumeration.
+ */
+static uint32_t g_dah_dev_announced;
+static void dah_XGetDeviceChanges(void)
+{
+    uint32_t p2 = DAH_MEM32(g_esp + 8);
+    uint32_t p3 = DAH_MEM32(g_esp + 12);
+    uint32_t mask = g_dah_dev_announced ? 0u : 1u;
+    /* Which of the two out slots the caller actually reads is worth knowing once;
+     * the lift says both, so both are written and the trace says which was which.
+     */
+    if (g_dah_input_trace == 1)
+        fprintf(stderr, "[INPUT] XGetDeviceChanges slots p2=0x%08X p3=0x%08X mask=%u\n",
+                p2, p3, mask);
+    if (p2) DAH_MEM32(p2) = mask;
+    if (p3) DAH_MEM32(p3) = mask;
+    g_dah_dev_announced = 1;
+    g_eax = mask;
+    /* The XPP entry points clean their own arguments. Without this the caller
+     * finds the argument slots still under its return address and reads the
+     * pointers it pushed as if they were the mask it asked for.
+     */
+    g_esp += 16;   /* lift: `ret 12` -- 4 for the guest return address + 12 args */
+}
+
+/* XInputOpen(ctx, port, 0, 0) -> a handle, not a status. The caller stores the
+ * result in the port slot and reads zero as absent: the open path skips a port
+ * whose slot is already non-zero, and the poll path only calls XInputGetState
+ * when the slot is non-zero. Returning S_OK in the usual sense therefore reads
+ * as failure, which is exactly why no poll ever followed. Hand back a distinct
+ * non-zero handle per port.
+ */
+static void dah_XInputOpen(void)
+{
+    uint32_t port = DAH_MEM32(g_esp + 8);
+    if (g_dah_input_trace == 1)
+        fprintf(stderr, "[INPUT] XInputOpen port %u -> handle 0x%08X\n",
+                port, 0x2A000000u + port);
+    g_eax = 0x2A000000u + port;
+    g_esp += 20;   /* lift: `ret 16` -- 4 + 16 */
+}
 
 /* ── Manual function overrides ─────────────────────────────── */
 
@@ -87,6 +313,20 @@ extern ptrdiff_t g_xbox_mem_offset;
  */
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
+    /* Diagnostic: is any link of the title's input chain reached at all? */
+    switch (xbox_va) {
+    case 0x000F85D0u: return dah_count_input_chain;
+    case 0x000FF520u: return dah_wrap_ff520;
+    case 0x000FF430u: return dah_wrap_ff430;
+    case 0x000FF4F0u: return dah_wrap_ff4f0;
+    case 0x000FFAF0u: return dah_wrap_ffaf0;
+    case 0x00221584u: return dah_XGetDeviceChanges;
+    case 0x00221653u: return dah_XInputOpen;
+    case 0x002216A9u: return dah_count_xinputclose;
+    case 0x00221728u: return dah_count_xinputsetstate;
+    default: break;
+    }
+    if (xbox_va == DAH_XINPUT_GETSTATE_VA) return dah_XInputGetState;
     /*
      * TODO: Add your overrides here. Examples:
      *

@@ -525,6 +525,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         else if (!strcmp(w, "segment")) unsetenv("RECOMP_PB_WALK");
     }
 
+    /* Keyboard as controller port 0. The title's own XInput is replaced in
+     * recomp_manual.c and reads this, so without it there is no way to get past
+     * PRESS START. Enter is START, arrows are the d-pad, WASD the left stick,
+     * Z/X/C/V are A/B/X/Y. RECOMP_KEYBOARD=0 turns it off. */
+    {
+        const char *kb = getenv("RECOMP_KEYBOARD");
+        if (!kb) setenv("RECOMP_KEYBOARD", "1", 1);
+        else if (!strcmp(kb, "0")) unsetenv("RECOMP_KEYBOARD");
+    }
+
     /* Unbuffered output for immediate visibility during debugging */
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
