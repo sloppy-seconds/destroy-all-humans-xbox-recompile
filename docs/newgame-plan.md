@@ -172,7 +172,47 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### What the worker waits on: a sync object at `this + 8`, timeout INFINITE
+###### The waiting object, dumped
+
+Probe at the wait site, `this = 0x0025B1F4`:
+
+```
++0x00  00233EE8            vtable / class pointer
++0x04  48000004            bridge handle token 4
++0x08  48000002            bridge handle token 2  <-- resolves to 0x5a000020
++0x0C  48000003            bridge handle token 3
++0x10  00000000
++0x14  00000000 / 00000001 changes between samples
++0x18  00000010
++0x1C  00000138            312
++0x20  0025B220            sub-object
++0x28  0025B220 / 0025B358
++0x2C  0025B358 / 0023402C
++0x30  00000003
++0x34  636F6C62            "bloc"
++0x38  735C736B            "ks\\s"
++0x3C  74726174            "tart"
+```
+
+Three things worth keeping:
+
+1. **`this + 8` holds bridge token `0x48000002`**, which is exactly the handle that
+   resolves to `0x5a000020`. The wait target is confirmed as an object member, and the
+   object owns **three** bridge handles — so two other sync objects exist that this
+   subsystem uses and that nothing has been seen signalling either.
+2. **A path-like string is embedded in the object** — the bytes decode to
+   `block\start...`, i.e. a filesystem path fragment. That is the first concrete evidence
+   about what this subsystem does, and it points at file or asset access rather than GPU
+   work.
+3. **`+0x14` changes between samples** (0 then 1), so the object is live and something is
+   updating it — it is not a stale or half-initialised structure.
+
+The string is the lead to pull: search the disc or the lifted strings for
+`block\start` — `tools/disasm/output/strings.json` in the vendored toolkit should contain
+it, and whatever references it names the code that owns this queue.
+
+Probe reverted; generated code is clean.
+
 
 `recomp_0021.c:14608-14612`:
 
