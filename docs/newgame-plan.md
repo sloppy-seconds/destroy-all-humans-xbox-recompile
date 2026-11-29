@@ -172,7 +172,45 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Implementation constraint for the tile-register fix
+###### Refuted by measurement: the tile comparisons pass, and the base was misread
+
+Probe at the comparison site, in the new-game state:
+
+```
+[TILE] dev=0xFD400900 sh248=0x00000000 reg908=0x00000000 sh244=0x00000000 reg904=0x00000000
+[TILE] dev=0xFD400910 sh248=0x00000000 reg908=0x00000000 sh244=0x00000000 reg904=0x00000000
+```
+
+Three findings, the first of which corrects my own arithmetic:
+
+1. **`ecx` is `0xFD400900` / `0xFD400910`, not the aperture base.** The tile offset is already
+   folded into the register, so the earlier reading of "`dev + 0x400908`" was wrong — the
+   real addresses are `0xFD801208` and friends. The loop condition was transcribed from a
+   misidentified base.
+2. **All four compared values are zero, so the comparisons pass.** `sh248 == reg908` and the
+   masked xor is zero. There is no spin here.
+3. **The site is reached only twice**, not repeatedly — consistent with a tile operation that
+   completes rather than a loop that never exits.
+
+So the tile-register read-back hypothesis is dead, and with it the two-option fix plan from
+the previous section. That plan was written before the measurement; had it been implemented,
+it would have "fixed" a comparison that was already passing.
+
+What remains consistent with the evidence is the older measurement that this session already
+has and repeatedly ignored: on the hot threads **kernel time exceeds user time**, and roughly
+four fifths of sampled time is MMIO fault servicing. A thread whose innermost guest frame is
+a heavy MMIO writer will look "stuck" in a backtrace while actually progressing slowly —
+which matches the fresh backtrace showing `sub_001E1E86` with no wait call on the stack at
+all.
+
+Next step: measure whether the main thread is progressing rather than spinning — count
+executed guest instructions or MMIO faults for that thread over two intervals. Progressing
+slowly is a performance problem with a known answer (SDL3 GPU renderer, batching MMIO);
+spinning is a correctness bug. This session has assumed the second without checking the
+first.
+
+Probe reverted; generated code clean.
+
 
 The existing precedent sits at `nv2a_core.c:740`:
 
