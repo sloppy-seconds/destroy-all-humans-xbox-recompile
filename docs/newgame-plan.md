@@ -172,7 +172,36 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-## Status
+### NEW GAME after the RAM ack: renders, but to a black screen
+
+With `DAH_RAM_ACK=0x80774810:3` and the two-Enter keypress that clears `PRESS START`
+and selects NEW GAME, the run reaches **367 flips in 60 s** (~6 fps, healthy) with no
+fatal, and the final framebuffer is **completely black**.
+
+That is a different failure from the one this whole line of work was chasing. The
+thread stall is gone — the game is running, flipping frames, and not crashing. It is
+rendering nothing.
+
+Two readings, and the current evidence does not separate them:
+
+1. **A legitimate loading or fade state.** NEW GAME plausibly fades to black while
+   assets stream, and the game is waiting on something that never arrives.
+2. **The honesty gap in the ack itself.** Clearing the handshake word tells the D3D
+   runtime its submission completed. If request state 3 stands for work the pushbuffer
+   executor does not actually perform, the game proceeds on a false assumption and
+   ends up with nothing in the render target. Black-with-healthy-flips is exactly what
+   that looks like.
+
+Discriminators for the next session, cheapest first:
+
+- dump an early frame from the same run (`g00011`) to confirm the dump path shows the
+  title screen, so black is a real state and not a dump artefact;
+- dump a mid-run frame to see whether black is immediate on NEW GAME or arrives after
+  a transition;
+- run NEW GAME **without** `DAH_RAM_ACK` and compare: before the ack the game hung at
+  0 flips, so if some other path now reaches the same black screen it favours reading
+  1.
+
 
 - [x] **Phase A — done, hypothesis dead.** Kickoff markers and semaphore
   releases arrive on the subchannels the dispatcher requires: 18 × `0x0310`
