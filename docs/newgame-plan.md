@@ -295,7 +295,44 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-## Why routing NV2A faults is not a one-line fix — `PCONTEXT` is not a `ucontext`
+## Next gap: the shared decoder lacks the `0xF6/0xF7` group (MCPX `test`)
+
+After the group-1 fix the game reaches `sub_001F6A38+0x193` and dies there. The
+APU's own diagnostic names it exactly:
+
+```
+[APU] MMIO decode fail at PC=0x1ce5473 insn=180204F7 offset=0x2000
+```
+
+Bytes `F7 04 02 18 ...` = `testl $imm32, (%rdx,%rax,1)` — a **read** of MCPX
+audio DMA register `0xFE802000`. `veh_instr_is_write` classifies `0xF7` as `-1`
+and `mmio_emulate_x86_64` (`src/platform/mmio_decode_x86_64.h:241`) has no case
+for the `0xF6/0xF7` group, so `apu_decode_and_handle` returns false.
+
+**Why that is fatal rather than merely unmodelled:** in `xbox_PosixMmioFault` the
+APU branch is
+
+```c
+if (va >= MMIO_APU_BASE && va < MMIO_APU_END)
+    return g_apu_state && apu_hook_handle_mmio_posix(ucv, fault, va, 0);
+```
+
+It `return`s the verdict, so an address *inside* the range that the APU cannot
+handle is never offered to anyone else — unlike the OHCI path, which was made
+fall-through in this line of work. A range owner that cannot handle a fault should
+not convert "not modelled" into "fatal".
+
+Two independent fixes, in order of value:
+
+1. Add `0xF6/0xF7` to `mmio_emulate_x86_64`: `/0` is `test` (read-only, imm8 for
+   `0xF6`, imm32 for `0xF7`), `/6,7` are `div/idiv` (also reads). Mirror an
+   existing read case for the RIP advance and register writeback.
+2. Make the APU branch fall through when it cannot handle, as OHCI now does, so a
+   decode gap degrades to the generic fallback instead of killing the title.
+
+Also: the plan's "title screen renders, 823 flips" baseline is **stale** — plain
+boot at HEAD crashed at `0x1804`. Re-measure before trusting any flip count.
+
 
 Proven by probes, not inferred (`ae4f038`, now reverted by `git revert`):
 
