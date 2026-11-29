@@ -172,7 +172,35 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The producer question narrows to one more link
+###### Correction: `sub_000DD9E0` is unreferenced, so the thunk theory was wrong
+
+The previous section proposed that `sub_000DD9E0` was a thread-start thunk. It is not.
+Grepping the generated code for `DD9E0` finds only its own definition and its own label —
+**no caller, no immediate, no table entry anywhere**.
+
+That has a second consequence, because `sub_000DD920` had exactly one caller and it was
+`sub_000DD9E0`:
+
+```
+sub_000DD9E0   unreferenced
+  -> sub_000DD920   therefore also never runs
+```
+
+So constructor B and the two-stage wait inside it are **dead code in this run**. The
+`sub_000DD920` walkthrough from two sections ago was a careful, correct reading of a
+function that never executes — which is exactly the kind of confident-but-irrelevant
+analysis this session has had to retract repeatedly.
+
+What is actually live, from direct evidence rather than inference, is the other branch:
+the kernel log reported `ctx1 = 0x000DD5B0` for `PsCreateSystemThreadEx #2`, and
+`sub_000DD5B0` calls the wait wrapper with `this + 8`. That is the thread that is parked,
+and it waits on `+8` — not the `+0xC` that the dead path waits on.
+
+Corrected next step: work from `sub_000DD5B0` alone, since it is the only worker body with
+runtime evidence behind it. Specifically, find what initialises the object it waits on —
+`sub_000DA910` is the initialiser, and its call sites tell us which constructor path is the
+live one.
+
 
 `sub_000DD920` has exactly one caller, and it is a thin thunk:
 
