@@ -172,7 +172,36 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Correction: the `D3DDevice_Reset` attribution was cross-thread contamination
+###### The waiter is the worker itself, and the chain is now complete
+
+Static caller walk:
+
+```
+sub_000DD5B0  (recomp_0021.c:14569)   <- the worker ctx
+  -> sub_000DA920
+  -> sub_000B42F1
+  -> sub_000B41DB
+  -> sub_000B40B4     waits INFINITE on event 0x5a000020
+```
+
+`0x000DD5B0` is **the same value the kernel log reported as `ctx1` for
+`PsCreateSystemThreadEx #2`** — so the thread parked on this event is the worker the game
+spawned, and its own routine reaches the wait.
+
+That reconciles two things that looked contradictory earlier: the worker *is* the waiter
+(the earlier "both creator and worker wait" reading was really one thread seen twice), and
+the worker never signals the event because it is the one blocked on it. The signalling
+party is a third component that never runs — consistent with the toolkit's note that
+connected interrupts are never delivered.
+
+So the entry point to bridge is whatever `sub_000DD5B0` is doing at this level — game code,
+not a D3D8 export. That changes the shape of the fix from "override a D3D8 entry point" to
+"satisfy the completion this worker is waiting for", which is closer to the `DAH_RAM_ACK`
+pattern than to the device overrides.
+
+Next: read `sub_000DD5B0` around the call at `recomp_0021.c:14612` to see what it expects
+to have completed when the wait returns. That names the missing producer.
+
 
 The previous section was built on a `uniq -c` over a `thread apply all bt`, which merges
 every thread's frames into one unordered list. Reading the **waiting thread alone**, its
