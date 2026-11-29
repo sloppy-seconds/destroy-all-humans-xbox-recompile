@@ -172,6 +172,33 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
+### The splash does poll input, but `XGetDeviceChanges` reports no device
+
+`RECOMP_INPUT_TRACE=1` already existed in this project — inventorying the switches
+before writing a probe paid for itself again. During the static legal-splash run:
+
+```
+[INPUT] XGetDeviceChanges slots p2=0x00F7FD0C p3=0x00F7FD08 mask=0
+[INPUT] direct calls consulted the override table 65029261 times,
+        GetState=363 Open=0 Close=0 Set=36...
+```
+
+Two facts:
+
+1. **`GetState=363`** — exactly one poll per frame, matching the 363 flips. The game
+   *is* reading the pad during the splash, so "the splash ignores input" is out.
+2. **`mask=0`** from `XGetDeviceChanges` — the title is told no controller is present
+   or changed. `Open=0` is consistent with that.
+
+So the live hypothesis is that the splash requires a controller the title considers
+*connected*, and our override reports an empty device mask. That would also explain
+why injected keys change nothing here while the same key walked the menu earlier: the
+menu path may consult `GetState` directly while this screen gates on the device mask.
+
+Next step: make `XGetDeviceChanges` report slot 0 as connected — `p2`/`p3` are the
+out-pointers for the before/after masks — and re-run. Same gate noted earlier at
+`0x00221584`, now with a measured value attached.
+
 #### Correction: face buttons DO exist, and A does not dismiss the splash either
 
 The previous section was wrong. `keyboard.c` does map the face buttons — they use the
