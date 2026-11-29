@@ -172,7 +172,38 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The D3D retry loop never runs either
+###### The live wait: handle from `[esi + 0x10]`, timeout INFINITE
+
+`sub_000B24E4` at `loc_000B28B9`:
+
+```c
+loc_000B28AE:
+    eax = MEM32(esi + 0x10);
+    if (eax != 0) goto loc_000B28B9;
+    eax = MEM32(esp + 8);          /* fallback when the field is null */
+
+loc_000B28B9:
+    PUSH32(esp, 0xFFFFFFFF);       /* INFINITE */
+    PUSH32(esp, eax);
+    sub_000B42F1();                /* -> sub_000B41DB -> the parked wait */
+```
+
+This is the path the original backtrace named, and it differs from every branch eliminated
+along the way: the handle is an **object field at `esi + 0x10`**, with a stack argument as
+fallback, and the timeout is genuinely INFINITE rather than the 1000 ms the dead D3D loop
+used.
+
+So the parked thread waits forever on whatever handle lives at `esi + 0x10` of the object
+`esi` points at. That is the same shape as the worker that turned out to be healthy, which is
+why the two were easy to confuse — but this one has no timeout and no retry, and it is the one
+the backtrace showed.
+
+Next step: identify the object. A probe at `loc_000B28AE` printing `esi` and `MEM32(esi +
+0x10)` gives the object pointer and the handle in one shot; the object's first word will be
+its vtable, which names the class the way `0x00233EE8` did earlier. From there the producer is
+whoever holds the same object — and unlike the previous detour, this one starts from the
+thread that is actually parked.
+
 
 Probe at the wait site in `sub_001E3DC0` printed nothing, while the same run reached the
 healthy title-screen baseline:
