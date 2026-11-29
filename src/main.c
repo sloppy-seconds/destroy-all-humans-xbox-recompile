@@ -979,6 +979,17 @@ static void self_prof_init(void)
 #endif /* !_WIN32 */
 
 /* Console entry point (for debugging -- lets you see printf output) */
+int xbox_HostWindowMain(int (*guest_main)(void));  /* src/video/fb_present_sdl.c */
+
+/* The toolkit's SDL presenter owns the host window and runs the boot sequence
+ * on a guest thread beside it. Hand it this wrapper rather than calling WinMain
+ * directly when a window is wanted.
+ */
+static int dah_guest_main(void)
+{
+    return WinMain(NULL, NULL, NULL, 0);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -989,6 +1000,24 @@ int main(int argc, char **argv)
 #ifdef _WIN32
     return WinMain(GetModuleHandle(NULL), NULL, GetCommandLineA(), SW_SHOW);
 #else
+    /* Opt-in: a headless run -- dumps, profiling, CI -- wants no window and no
+     * second thread, and the toolkit returns guest_main() directly when the
+     * variable is unset anyway.
+     */
+    if (getenv("RECOMP_FB_WINDOW") && !getenv("RECOMP_HEADLESS")) {
+        /* The presenter creates a GL context before the guest runs, and the
+         * NVIDIA driver takes ground the fixed-address contiguous window needs:
+         * layout init then reports "contiguous window at 0x80000000 failed
+         * (error 8)" and the first touch of 0x8001003C kills the process.
+         * RECOMP_EXT_VMA makes the span reservation claim the whole 4 GB guest
+         * window first, so every view is carved out of ground already held and
+         * there is nothing left to collide with. Scoped to the window path so
+         * the headless configuration that everything else was measured on is
+         * untouched.
+         */
+        if (!getenv("RECOMP_EXT_VMA")) setenv("RECOMP_EXT_VMA", "1", 1);
+        return xbox_HostWindowMain(dah_guest_main);
+    }
     return WinMain(NULL, NULL, NULL, 0);
 #endif
 }
