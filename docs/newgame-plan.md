@@ -172,7 +172,33 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Why an untagged handle blocks forever
+###### Correction: the handle is legitimate — it is a real event that is never signalled
+
+`RECOMP_KERNEL_WATCH=1` — the toolkit's own switch, again — answered this in one run:
+
+```
+[BRIDGE] NtCreateEvent: handle_ptr=0x00F7FD10 type=1 init=0 -> status=0 handle=0x5A000020
+[KERNEL] NtWaitForSingleObjectEx: token=0x48000002 handle=0x5a000020 timeout=INFINITE
+```
+
+The previous section was wrong. The wait's **token is `0x48000002`, properly tagged**, so
+`bridge_read_handle` took the tagged branch and resolved it to `0x5a000020`, which is a
+real host event handle handed out by `NtCreateEvent`. Nothing is unresolvable and no
+synthetic-handle path is involved. Reading the wait line without its `token=` field led
+to the wrong conclusion a second time.
+
+So the situation is ordinary and specific: **the title created an event and waits on it
+forever, and nothing signals it.** The event is created just before
+`PsCreateSystemThreadEx #2` with routine `0x000B3F79`, and the same routine is what both
+worker threads run — so the expected signaller is that worker, on completion.
+
+Which returns the question to where it started, now with the right object named: what
+does `0x000B3F79` do, and where in it is `NtSetEvent` supposed to be reached? The RAM ack
+moved the workers past their first stall, so the useful next step is to find the
+`NtSetEvent` call sites in the lifted code and see which one guards this event — the
+kernel watch already names every `NtSetEvent` the title attempts, so a run showing
+whether *any* set is attempted will separate "never reached" from "reached and failing".
+
 
 `kernel_bridge.c:4109` resolves handle tokens like this:
 
