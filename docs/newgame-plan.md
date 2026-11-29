@@ -172,7 +172,39 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Caught: the pushbuffer executor's fence write maps a writable page over the tile page
+###### Retracting the timing window: the sampling compared against the wrong page
+
+The claim that the relaxation happens "between 16 s and 40 s" was built on half-second samples of
+the PGRAPH page's protection. Those samples were wrong. The filter was:
+
+```awk
+if (lo == A + 4194304) print $2        # A is the string "0x7f..."
+```
+
+`lo` is converted with `strtonum`, but `A + 4194304` is arithmetic on a string that begins `0x`,
+which awk converts with `strtod` — yielding **0**, not the aperture base. So the comparison was
+`lo == 4194304`, matching an unrelated low-address file mapping in the binary itself, which is
+indeed `r--p`. The samples were consistent and meaningless: they reported the protection of a
+page that had nothing to do with NV2A.
+
+Two independent results now point the other way. With breakpoints attached at 2 s on `mprotect`,
+`__mprotect`, `mmap` and `mmap64`, all conditioned on the aperture range, **nothing fired in a
+70-second window** — and the earlier direct `mmap` hit that named `xbox_Nv2aRegCommitWrite` came
+from a run attached at 5 s. The straightforward reading is that the page is relaxed **within the
+first two seconds**, during early boot, and every later sample was simply observing an already
+relaxed page. That is consistent with the executor's first fence release happening early, and it
+means the timing bracket in the previous section should not be trusted at all.
+
+It also means the switch to `xbox_Nv2aRegWrite` may well have removed the relaxation source —
+the run that still showed `rw-p` at 40 s used a filter with the same class of hex-conversion
+bug in the offset arithmetic, so it needs to be re-measured before concluding anything.
+
+Next step, with the arithmetic fixed: compare `strtonum("0x" hex)` on both sides, or use the
+already-working `hi > a && lo < a + size` form that produced the correct hole listing. Re-measure
+the PGRAPH page at 40 s in the current build. If it is `r--p`, the fix worked and the stall's
+persistence is a separate question to re-approach from the backtrace; if it is `rw-p`, attach
+before one second and catch the caller while it is still early.
+
 
 A conditional breakpoint on `mmap` inside the aperture fired, and the backtrace named the culprit
 outright:
