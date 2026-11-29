@@ -172,7 +172,36 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Async I/O is probably the wrong track — the reference project lacks it too
+###### Workers now terminate — but exit without ever signalling the event
+
+`RECOMP_KERNEL_WATCH_ALL=1` over 30 s, call histogram:
+
+```
+20 NtWaitForSingleObjectEx      20 NtWaitForMultipleObjectsEx
+12 PsCreateSystemThreadEx        7 NtCreateEvent
+ 5 NtClose                       4 PsTerminateSystemThread
+ 4 KeConnectInterrupt            2 NtAllocateVirtualMemory
+```
+
+Two facts that change the picture:
+
+1. **Workers do terminate now** — four `PsTerminateSystemThread: status=0x00000000
+   (worker)`. The RAM ack let them get that far.
+2. **Still 20 INFINITE waits on `0x5a000020`, and still zero `NtSetEvent`.**
+
+So workers run, finish, and exit with success **without ever signalling the event the
+waiter is parked on.** That points at an early exit rather than a missing facility: if
+the worker returns via `PsTerminateSystemThread` instead of falling off the end of its
+routine, any `NtSetEvent` on the normal completion path is skipped.
+
+This is a much narrower question than "the bridge lacks async I/O": **why does the
+worker take an early-exit path?** Likely an error return from something it calls — a
+stub that returns not-implemented, causing the worker to bail with success-but-did-nothing.
+
+Next step: find the `PsTerminateSystemThread` call sites in the lifted code and see which
+one the worker reaches, and what branch leads there. Whatever that branch is skipping is
+the real blocker.
+
 
 The reference project's status table says it "boots through the original title screen
 and menus" and has exercised Farm, Rockwell and Santa Modesta gameplay. So it gets past
