@@ -172,7 +172,29 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The global is written by `sub_001E4140`, and the stored value is not a bridge token
+###### The handle is passed in, not created here — the creator is upstream
+
+Scanning `sub_001E4140` for assignments to `edi` finds exactly one, `edi = 0` on a branch at
+line 34306, and `edi` is also *used* before that on the main path. Since `edi` is
+callee-saved, the value stored into `0x1EB14C` at line 34359 is **a value the caller handed
+in**, not something this function creates.
+
+So `sub_001E4140` is a setter, not a creator: it closes whatever handle was there and
+installs one supplied by its caller. Combined with the runtime observation that the installed
+value is `0x5a000020` — untagged, unlike bridge handles — the conclusion is that the bridge
+never saw this handle at all. It was produced upstream, in whatever code the D3D runtime uses
+to make an event, and handed down as an already-formed Xbox handle.
+
+Two other globals sit in the same neighbourhood and are read by the same function —
+`0x1EB150` and the device-relative fields at `ebp + 0x8D4` and `ebp + 0x8D8` — which suggests
+this is part of a per-device structure rather than a lone static.
+
+Next step: find the callers of `sub_001E4140` and look at what they pass in `edi`. That is
+the site that actually creates the event, and it is the site where the bridge would need to
+intercept creation so the stored handle is a bridge token like every other working event.
+This is the same conclusion the toolkit's note pointed at — bridge the D3D8 entry that owns
+the wait — now with a specific function and a specific argument.
+
 
 `0x1EB14C` is read in six places and written in two:
 
