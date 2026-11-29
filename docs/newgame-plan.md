@@ -172,7 +172,34 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### `sub_001E3DC0` does not block forever — it waits one second at a time
+###### The global is written by `sub_001E4140`, and the stored value is not a bridge token
+
+`0x1EB14C` is read in six places and written in two:
+
+```
+recomp_0046.c:34359   MEM32(0x1EB14C) = edi        inside sub_001E4140
+recomp_0046.c:34744   MEM32(0x1EB14C) = 0xFFFFFFFF
+```
+
+Inside `sub_001E4140` the store is preceded by an indirect call through import slot
+`0x225A64`, which the disassembly labels **`xbox_NtClose`**. So the pattern is: close the
+previous handle, store the new one — a replace-or-recreate path.
+
+The important part is what gets stored. The value observed at runtime on the wait path was
+**`0x5a000020`**, and that is **not bridge-tagged** — bridge handles carry the `0x48xxxxxx`
+form, as the worker's event `0x48000002` does. Under `bridge_resolve_handle`, an untagged
+value is passed straight through as a host handle made from the literal integer.
+
+So the event this D3D retry loop waits on was **not created by the bridge's handle
+allocator**. It came from somewhere that publishes raw Xbox-style handles, and every wait on
+it goes through the pass-through branch rather than the handle table. That is a concrete,
+checkable difference from the event that works.
+
+Next step: read `sub_001E4140` from its start to where `edi` is assigned and identify which
+API produced the handle — `NtCreateEvent`, `NtOpenEvent`, a duplicated handle, or something
+the title made itself. Whichever it is, that is the call whose return value the bridge is
+not intercepting, and it is the last link between the retry loop and the missing signal.
+
 
 ```c
 loc_001E3E42:
