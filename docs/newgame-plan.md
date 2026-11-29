@@ -295,7 +295,47 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-## Toolkit facilities to stop reinventing
+## The new-game crash has a name and an address
+
+`/var/tmp/newgame.sh` ends in a segfault by design, and the crash report names
+the site precisely:
+
+```
+[CRASH] signal 11 at RIP=..., fault addr=0x7F61C6001804 (access)
+  in sub_001E1831+0x2B
+```
+
+Xbox fault VA **`0xFD001804`** — NV2A + `0x1804`, which sits in the **NV_PBUS**
+block (the framebuffer aperture registers live around `0x1000`–`0x1C00`: FB
+config, offset, limit). The toolkit has no handler for it, so the access is not
+attributable to MMIO and the run dies instead of resuming.
+
+This is the first concrete, actionable blocker found for new-game, and it is a
+missing-register gap rather than a logic bug. **Search the toolkit docs for
+`0x1804` / PBUS / FB aperture before writing anything** — a register the title
+reads during a device reset is exactly the sort of thing `d3d8ltcg-device-context.md`
+may already describe.
+
+Note the earlier `sub_001E1E86` tile-write finding is the same code region
+(`0x001E1xxx` is the D3D device-reset area), so the two are the same subsystem.
+
+## Store tracer port — landed, disabled
+
+`recomp_store_trace.c` + `templates/runtime/recomp_store_trace.h` are ported and
+compile clean against v0.18.0 with three shims (the `RECOMP_TRACE` keys parsed
+locally, `recomp_exit_hook_add` no-op since `atexit` covers POSIX, and
+`recomp_fatal_on_death` no-op). `nv2a_pb_flips()` was added to `nv2a_pb_exec.c`
+for its periodic flush. It is **commented out of `src/kernel/CMakeLists.txt`**
+until there is a caller, because:
+
+- the generator half (`--trace-stores`) is not ported, so nothing emits rows;
+- **it cannot trace MMIO.** `recomp_store_log()` reads the value back from guest
+  memory, and an MMIO address has no host mapping — pointing it at `0xFD400900`
+  segfaulted. It is a guest-RAM tool: device struct, semaphore, pushbuffer.
+- `templates/runtime` must **not** go on the kernel target's PUBLIC include path;
+  it shadows the generated `recomp_types.h`. It is scoped to the one file via
+  `set_source_files_properties`.
+
 
 Found via the burnout3-recomp reference, not our own docs — which is the point.
 
