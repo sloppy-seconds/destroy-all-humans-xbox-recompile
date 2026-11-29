@@ -172,7 +172,30 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The toolkit documents this exact limitation, and says what the fix is *not*
+###### Waiter call chain, as far as it is mapped
+
+```
+sub_000DA920  (recomp_0021.c:5858)   ┐
+sub_000DD920  (recomp_0021.c:15128)  ┴─> sub_000B42F1 → sub_000B41DB → sub_000B40B4
+                                                        (waits on 0x5a000020)
+```
+
+`sub_000DA920` and `sub_000DD920` are both 0x20-byte wrappers that tail into
+`sub_000B42F1`, so they look like thunks rather than the D3D8 entry point itself. The
+chain has not yet reached a recognisable D3D8 export, which is the thing the toolkit docs
+say to bridge.
+
+Two ways to finish the walk, cheapest first:
+
+1. **`tools/disasm/output/xrefs.json`** in the vendored toolkit — resolve callers of
+   `0x000DA920` and `0x000DD920` upward until a name appears in the D3D8 range. Static,
+   no run needed.
+2. **A deeper gdb backtrace** on the waiting thread. The earlier dump was filtered to
+   eight frames and stopped at `#10`; asking for more frames may show the D3D8 caller
+   directly, which is one command.
+
+Option 2 is one command and may end this immediately.
+
 
 `kernel_bridge.c:3457`:
 
