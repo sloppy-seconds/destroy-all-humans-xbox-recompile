@@ -172,7 +172,30 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Both the creator and the worker wait on the same event; neither signals it
+###### The likely missing facility: async file I/O is not implemented at all
+
+`sub_000B40B4` turned out to be a thin wait-on-handle wrapper — it reads the handle from
+`ebp + 0x14` and waits on it — so the operation is started by its caller and this
+function names nothing.
+
+Searching the toolkit instead of spelunking further gave a sharper answer. Grepping
+`src/` for `XReadFileAsync`, `XReadFile`, `XWriteFile`, `GetOverlappedResult` and
+`XapiFromFileIoCompletion` finds **nothing** — the only hit was
+`ExAcquireReadWriteLock`, a different symbol entirely. The docs have no section on
+overlapped or async I/O either.
+
+So if the legal-splash wait is an async read completion, the facility it needs does not
+exist yet. That would make this the largest remaining piece of work rather than another
+one-line handshake, and it is worth confirming before committing to it:
+
+1. Confirm the wait is I/O completion, not a timer — trace which create/wait APIs fire in
+   the seconds before the stall with `RECOMP_KERNEL_WATCH_ALL=1`, and look for
+   `XOpenFile` / `XCacheFile` / read calls nearby.
+2. If it is I/O, check what the reference project does — it boots past this point on
+   Windows, so either it implements async reads or it sidesteps them.
+
+Step 2 is cheaper and may already contain the answer.
+
 
 A gdb attach put the waiting guest thread in:
 
