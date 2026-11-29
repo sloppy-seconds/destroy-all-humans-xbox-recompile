@@ -344,7 +344,43 @@ Order of work:
    APU model's advance logic, not the transport — and it will now be cheap
    enough to instrument.
 
-### The concrete shape of step 1
+### The concrete shape of step 1 — MEASURED, and it is the wrong fix
+
+`RECOMP_APU_TRACE` aside, a temporary opcode classifier in
+`apu_hook_handle_mmio_posix` counted what the trapped accesses actually are, over
+20,000 APU faults:
+
+```
+load=3558  store=13752  other=2690
+```
+
+**Stores are 69%; loads are 18%.** A `PROT_READ` shadow page removes loads, so
+it would have bought about a fifth of the fault traffic — not the fix the
+section above hypothesised. Recorded so nobody implements it expecting the big
+number. It is still a reasonable small perf item later.
+
+Stores cannot be removed by page protection: a store has to trap or the model
+never sees it. The only way to cut them is to stop the title issuing them, and
+it issues them because it is reprogramming audio DMA channels that never make
+progress.
+
+### What `pos=1/31` means, and where the bug actually is
+
+From `apu_vp.c:1718`, the dump prints
+
+- `pos` = `NV_PAVS_VOICE_PAR_OFFSET.CBO` — current buffer offset
+- `/31` = `NV_PAVS_VOICE_PAR_NEXT.EBO` — end buffer offset
+
+so voices 64-67 are on the active list, with a buffer that ends at 31, and a
+current offset that never leaves 1. The voice processor is not consuming their
+samples. That is the bug: not the transport, not the fence, not AC97.
+
+Next step is inside the voice processor: find why an active voice's CBO does not
+advance — either the voice is on the active list but not on the list the VP
+walks, or it is walked and stalls on an empty segment. `RECOMP_APU_SSL_ADVANCE`
+(`apu_vp.c:34`, "a stream voice passes through an empty segment") is the toolkit
+acknowledging exactly that second case, so try it first: it is one environment
+variable and it is the kind of thing this title would trip.
 
 `MemoryLayoutInit` **unmaps** the APU window on purpose (`MMIO_APU_BASE`,
 "what MemoryLayoutInit unmaps for the APU") so every access faults into
