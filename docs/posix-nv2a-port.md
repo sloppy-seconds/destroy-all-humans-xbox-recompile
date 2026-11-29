@@ -363,6 +363,38 @@ only way back to the superseded fence hack. Run it with no environment at all �
 - DECOMP_LOG.md still carries the disproved DMA-channel theory.
 
 
+## Deferred — after the fence
+
+Two things that are known-good leads rather than open questions, parked so they do
+not get mistaken for blockers.
+
+- **Port the SDL3 GPU backend (`sdlgpu`).** `references/sdl3-xboxrecomp` is
+  `scottbessler/xboxrecomp` at v0.11.0 and carries roughly 5,180 lines we do not
+  have: `src/kernel/sdlgpu/`, `src/d3d/d3d8_sdl_gpu.c`,
+  `src/kernel/nv2a_gpu_sdl3.inc.c`. It translates NV2A to SDL3's GPU API, keeps
+  render targets on the GPU instead of downloading them to guest RAM every flip,
+  and compiles and caches vertex programs. Our own tree only has `gpu_present.c`,
+  which presents; rasterisation is software, and the profile says so —
+  `sample_tex`, `xf_rows`, `nv2a_rc_eval`, `rc_tent` are the whole 2.29 fps. This
+  is the only known route to playable speed, and nothing else in either fork is.
+
+  The cost is the gap: that fork is seven minor versions behind our v0.18.0, and
+  it diverges inside `nv2a`, the pushbuffer executor and D3D8 — the exact layer
+  this project also modifies. So the first move is to ask upstream whether
+  `sdlgpu` is landing in `sp00nznet` rather than hand-porting it across seven
+  versions. If it is not, do it on a submodule branch and measure against the
+  main menu, which renders today, not against new-game.
+
+- **ARM / macOS client.** The same fork carries the Apple Silicon work, but the
+  interesting part is already ours: `src/platform/mmio_decode_a64.h` is 251 lines
+  against their 250, so the aarch64 fault decoding is not the gap. What is, is
+  everything around it — we link SDL2 (`libSDL2-2.0.so.0`), and their renderer is
+  SDL3, which is also the only thing that would give Metal. Worth a spike of its
+  own once there is a renderer worth running: `win32_compat` on Darwin, the guest
+  memory span reservation under a different mmap culture, and the toolchain for
+  the lift.
+
+
 ## Risks
 
 - **Decoder portability.** `decode_and_handle` may lean on Windows `CONTEXT` field
