@@ -172,7 +172,36 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The worker is not hung — it is looping, and this whole line was the wrong target
+###### The parked thread's owner is `sub_001E3DC0`, in the D3D8LTCG region
+
+Static caller walk from the one guest frame on the genuinely parked thread:
+
+```
+sub_001E3DC0   recomp_0046.c:33670     D3D8LTCG region
+  -> sub_000B42F1     recomp_0016.c:30859
+      -> sub_000B41DB
+          -> sub_000B40B4   NtWaitForSingleObjectEx on 0x5a000020, INFINITE
+```
+
+`sub_000B42F1` has four callers, and only one of them is in the D3D runtime:
+
+```
+recomp_0016.c:24655   return 0x000B28C1
+recomp_0021.c:5887    return 0x000DA934     the worker loop, already shown healthy
+recomp_0021.c:15168   return 0x000DD952     the dead constructor path
+recomp_0046.c:33748   return 0x001E3E53     <-- D3D8LTCG
+```
+
+That is consistent with everything measured: the worker path is a working poll loop, the
+constructor path never runs, and the only caller left is `sub_001E3DC0` at `0x001E3DC0` —
+squarely in the D3D8 runtime region, which is what the toolkit's note about bridging "the
+D3D8 entry point that owns the wait" has been pointing at all along.
+
+Next step: read `sub_001E3DC0` to see what it is waiting on `0x5a000020` for. Because this
+address is inside the D3D8 runtime rather than game code, the bridge the docs prescribe
+belongs at or above this function — and unlike the previous fifteen sections, this one is
+reached from the thread that is actually parked.
+
 
 Probe at the wait wrapper's handle read:
 
