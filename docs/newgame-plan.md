@@ -172,7 +172,31 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Correction: the handle is legitimate — it is a real event that is never signalled
+###### Both the creator and the worker wait on the same event; neither signals it
+
+A gdb attach put the waiting guest thread in:
+
+```
+#5 xbox_NtWaitForSingleObjectEx (Handle=0x5a000020, INFINITE)
+#9 sub_000B41DB ()   recomp_0016.c:30587
+#10 sub_000B42F1 ()  recomp_0016.c:30871
+```
+
+`0x000B41DB` and `0x000B42F1` are **inside the worker routine's own body** — the worker
+entry is `0x000B3F79` at `recomp_0016.c:29857`, and these addresses are further along
+the same function. The wait itself is in `sub_000B40B4`, called from `0x000B41DB`.
+
+So the worker does not signal the event — **it waits on it too.** Creator and worker are
+both parked on one event that nothing sets, which is why no `NtSetEvent` is ever
+attempted. That is a three-party handshake with the third party missing, not a worker
+that fails to report.
+
+What is likely missing: an event like this is normally a **completion** object — async
+file I/O, a timer, or an interrupt-driven DPC. The title is at a legal splash while
+waiting, which fits an asset or movie load waiting on an async read that the bridge
+never completes. `sub_000B40B4` is the immediate thing to read: whatever it starts just
+before calling the wait names the operation whose completion is missing.
+
 
 `RECOMP_KERNEL_WATCH=1` — the toolkit's own switch, again — answered this in one run:
 
