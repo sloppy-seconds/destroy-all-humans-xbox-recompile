@@ -172,7 +172,40 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The handler does see the tile write — twice, and then the poll runs forever
+###### The coordinate space is right, the poll is still binding, and that leaves one live hypothesis
+
+Two checks, both negative for the theories still standing:
+
+**Backtrace after trapping PGRAPH** — main thread unchanged: `sub_001E1E86` ←
+`D3D_SetTileNoWait` ← `CDevice_InitializeFrameBuffers` ← `D3DDevice_Reset`. So the poll really
+is the binding constraint; it was not a downstream symptom.
+
+**Coordinate space** — `nv2a_hook_handle_mmio` computes
+`mmio_offset = fault_xbox_va - NV2A_MMIO_BASE`, which for this fault is exactly `0x400900`, and
+passes that to `decode_and_handle`. So the block-relative-address theory is dead: the address
+reaching the write path *is* the aperture offset, and the zeroing check was written in the right
+space after all.
+
+Which leaves the facts irreconcilable in one specific way. The handler sees the write, the
+offset it receives is correct, zeroing the value there does not change what the guest reads,
+and the value is nonetheless present in memory when the guest reads it. The only way all four
+can hold is if **the guest's store and the guest's load are not going through the same host
+mapping as the handler.**
+
+That is checkable and would explain everything else in this chain, including why trapping the
+aperture page changed nothing observable: the guest accesses `0xFD400900` through the generic
+Xbox memory window (`XBOX_PTR` / `g_xbox_mem_offset`), while the NV2A hook maps its own
+aperture at `0xFD000000` (`g_nv2a_memory`). If those are two distinct host mappings covering the
+same guest range, then the handler services faults on one while the lifted code reads and writes
+the other — and every register-level fix made from either side is guaranteed inert, which is
+precisely what four consecutive no-ops looked like.
+
+Next step, and it is a comparison rather than a theory: print the host address the guest uses
+for `0xFD400900` — `XBOX_PTR(0xFD400900)` — and compare it against the aperture base reported
+at startup plus `0x400900`. Identical addresses kill the hypothesis; different addresses end
+this line of investigation with the actual root cause in hand, and the fix becomes making the
+two views agree.
+
 
 A log line inside the NV2A VEH, filtered to `va == 0xFD400900`, printed exactly twice in a
 50 s run:
