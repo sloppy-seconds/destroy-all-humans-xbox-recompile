@@ -295,7 +295,41 @@ and `info registers` shows *host* registers that mean nothing. gdb gives you
 stacks and faulting instructions, not guest register values. For values, go back
 to probes.
 
-## Next step — the NV2A tile engine is not modelled
+## Next step — the retry is above the tile write, not at it
+
+Making `NV_PGRAPH_TILE_STATUS` read idle was correct on its own terms but **did
+not move the hang** (376 flips, unchanged; toolkit commit `3dc4a43`, kept
+because it is right and free). No regression: 2.90 fps / 823 flips unchanged.
+
+The reason it cannot have worked is visible in the stack: `D3DDevice_Reset` is
+not stuck *inside* one reset — it is being **called over and over**. The tile
+writes are simply what a reset does, so they dominate the profile while the
+actual failure is that each reset does not satisfy whatever the caller checks.
+
+So the next measurement is the return value and the caller, not the register:
+
+1. What does `D3DDevice_Reset` return, and does the caller at
+   `sub_000E0510` (`recomp_0021.c:22252`) treat it as failure and retry?
+2. If it returns success and the game still re-resets, the retry is the game's
+   own frame loop asking for a reset every frame — which means a surface or
+   format check keeps disagreeing, and the thing to compare is what the reset
+   produces against what `CDevice_InitializeFrameBuffers` asked for.
+
+Probe the return value at the `RECOMP_ABI_CALL` site rather than inside the
+function: guest registers are `-O2` C locals, so gdb cannot read them and every
+value has to come from a probe in the generated code. The pattern that works,
+including the include the generated chunk lacks:
+
+```c
+#define RECOMP_GENERATED_CODE
+#include <stdio.h>   /* TEMPORARY PROBE */
+...
+    { static int np_; if (++np_ <= 24)
+        fprintf(stderr, "[PROBE] #%d edx=0x%08X eax=0x%08X\n", np_, edx, eax); }
+```
+
+Generated code is untracked: hand-revert probes, `git checkout` will not help.
+
 
 A probe at `recomp_0046.c:28639` (gdb could not read the guest registers, so this
 had to be a probe) gave the values the store uses:
