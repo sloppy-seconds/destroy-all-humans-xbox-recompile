@@ -172,7 +172,30 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-### NEW GAME after the RAM ack: renders, but to a black screen
+#### The black screen is *after* a real in-game screen — the ack is doing honest work
+
+Montage of frames 11 / 90 / 180 / 270 / 367 from the NEW GAME run: frames 11 and 367
+are black, but **90–270 show the legal/copyright splash**, rendered correctly and
+legibly:
+
+> "© 2005 THQ Inc. All Rights Reserved. Developed by Pandemic Studios, LLC. Pandemic®,
+> and the Pandemic logo® are trademarks... Havok.com™... Music by Garry Schyman.
+> Plan 9 From Outer Space from the Wade Williams Collection... Bink Video. Copyright
+> 1997-2004 by RAD Game Tools, Inc. THQ, Destroy All Humans and their respective
+> logos are trademarks..."
+
+This settles the honesty question that was left open. The game did not proceed on a
+false assumption into a corrupt state — it navigated **title → legal splash → black**,
+which is the real Destroy All Humans screen order. Text renders correctly, which means
+fonts, textures and the render path are all working.
+
+So the black at frame 367 is best read as the state *after* the legal splash — either
+the fade into the main menu/level load, or a wait on asset streaming. It is not "the
+GPU renders nothing".
+
+Practical consequence: `DAH_RAM_ACK=0x80774810:3` is doing real, correct work and is a
+candidate for defaulting on once the keypress timing is not needed to walk the screens.
+
 
 With `DAH_RAM_ACK=0x80774810:3` and the two-Enter keypress that clears `PRESS START`
 and selects NEW GAME, the run reaches **367 flips in 60 s** (~6 fps, healthy) with no
