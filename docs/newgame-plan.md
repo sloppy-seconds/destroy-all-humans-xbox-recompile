@@ -172,7 +172,40 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### All four callers are dead in a plain boot — the backtrace being chased is stale
+###### Fresh backtrace of the state that actually stalls
+
+New-game run with `DAH_RAM_ACK`, `RECOMP_VBLANK=paced`, `RECOMP_KEY_PRESS="0x0D:2:14"`,
+gdb attached after the stall, main thread:
+
+```
+sub_001E1E86        <- innermost guest frame
+D3D_SetTileNoWait
+D3DDevice_Reset
+sub_000E0510
+sub_000E3BE0
+sub_00192850
+sub_001928A0
+```
+
+Two things this settles:
+
+1. **The original attribution was right after all.** The main thread is inside
+   `D3DDevice_Reset`, via `D3D_SetTileNoWait` into `sub_001E1E86` — the tile-register writer
+   identified long ago as the function writing PGRAPH `0x400900` and `0x400910`. The
+   intervening sections that chased `sub_000B42F1` callers were following a stale trace.
+2. **The stall is a busy loop inside the tile writer, not a wait on an event.** No
+   `NtWaitForSingleObjectEx` appears anywhere on this stack. Everything in this chain that
+   assumed an event was involved was reasoning from the stale backtrace.
+
+That returns the problem to the tile engine: `D3DDevice_Reset` calls `D3D_SetTileNoWait`,
+which calls `sub_001E1E86`, and that function does not return. Earlier in the session,
+making tile-status reads return idle was measured and did not help — but that was measured
+on a plain boot, which this session has now shown is the wrong state.
+
+Next step: re-test the tile-status-idle behaviour **in the new-game state**, since every
+measurement that dismissed it was taken in a plain boot. If it does not help there either,
+read `sub_001E1E86`'s loop condition directly rather than guessing which register it polls.
+
 
 A probe at the `sub_000B24E4` wait site printed nothing, on a run that again reached the
 healthy 823-flip baseline. That completes the tally:
