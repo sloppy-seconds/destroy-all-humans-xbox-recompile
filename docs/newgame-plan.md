@@ -282,6 +282,30 @@ the log are real offsets, not truncation — `0xFE801100` appears elsewhere, so
 the handler prints exact addresses. If one offset is read repeatedly and never
 changes, that is the register the APU model has to advance.
 
+### Measured with the toolkit's own switch
+
+`RECOMP_APU_TRACE=1` (no probe needed) prints a voice position dump, and it is
+not moving:
+
+```
+[APU] voice 64 pos=1/31
+[APU] voice 65 pos=1/31
+[APU] voice 66 pos=1/31
+[APU] voice 67 pos=1/31
+```
+
+5,999 identical lines over 60 s. Four voices, stuck at position 1 of 31, forever.
+So the APU is accepting voices and never advancing them — which is consistent
+with the title reprogramming the DMA channel endlessly.
+
+**Open question that must be answered before fixing anything:** is
+`sub_001E1E86` on the main thread or the audio thread? The profiler aggregates
+all threads, so 11.94% could be a worker spinning while the main thread is
+blocked on something else entirely. If it is the audio thread, the audio stall
+is a symptom and the real blocker is still unidentified. Split the profile by
+thread (the sampler already runs per-process; it needs a `tid` per sample and a
+per-thread rollup) before writing another fix.
+
 ## Phase AC97 — the AC97 channel poll (second priority)
 
 `sub_001E1E86` is the guest loop generating the faults (11.94% of samples; the
