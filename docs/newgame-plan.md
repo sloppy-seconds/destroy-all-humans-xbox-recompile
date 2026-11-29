@@ -172,7 +172,39 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-#### B does not advance it either — three buttons tried, none work
+#### Injection works for Start and not for the face buttons — the digital mask never moves
+
+With `RECOMP_INPUT_TRACE=1` and Enter, the pad state changes 205 times:
+
+```
+[INPUT] pad -> buttons=0x0010 packet=1 size=18   /* XINPUT_GAMEPAD_START */
+[INPUT] pad -> buttons=0x0000 packet=2 size=18
+```
+
+With `RECOMP_KEY_PRESS=0x58` (B) there were **zero** `pad ->` lines — the digital mask
+never moved at all. Same for A.
+
+The likely reason is in the key table itself:
+
+```c
+{ "Enter", { XBOX_VK_RETURN }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_START, 0, "START" },
+{ "Z",     { 'Z' },            XBOX_KEY_ANALOG, XBOX_BUTTON_A,      0, "A" },
+{ "X",     { 'X' },            XBOX_KEY_ANALOG, XBOX_BUTTON_B,      0, "B" },
+```
+
+Start is `XBOX_KEY_BUTTON`; every face button is `XBOX_KEY_ANALOG`. If the analog rows
+feed button *pressure* rather than the `wButtons` digital bits, then a title diffing
+`wButtons` — the normal XInput idiom, and the one the packet counter in
+`dah_XInputGetState` exists to support — never sees A/B/X/Y at all.
+
+That fits every observation: Start works everywhere, face buttons appear to do nothing,
+and the splash is polled once per frame with nothing changing.
+
+**Next step:** check how `xbox_InputKeyboardPoll` fills the state for `XBOX_KEY_ANALOG`
+rows, and whether it sets the corresponding `wButtons` bit as well as the pressure byte.
+If it only sets pressure, setting the bit too is a one-line fix in the toolkit and would
+make A/B/X/Y usable — which gates essentially all real gameplay in this title.
+
 
 `RECOMP_KEY_PRESS=0x58:2:6` (B every 6 s): 363 frames, mean pinned at `0.051761` from
 frame 60 onward. Identical to Start and to A.
