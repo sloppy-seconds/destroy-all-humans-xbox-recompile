@@ -172,7 +172,38 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Confirmed: the trap on the tile-register page has been removed
+###### Correction: the writable page is deliberate, not a fallback accident
+
+The previous section attributed the `rw-p` page to the decoder fallback relaxing protection.
+Grepping every `mprotect` in the toolkit shows that is wrong. The relevant one is explicit:
+
+```
+nv2a/nv2a_mmio_hook.c:547   mprotect(ap, 0x01000000, PROT_READ)          <- whole aperture
+nv2a/nv2a_mmio_hook.c:569   mprotect(pfifo_user, 0x1000, PROT_READ | PROT_WRITE)
+```
+
+The toolkit maps the aperture read-only and then **intentionally** makes one page writable —
+the PFIFO user page. That page is at aperture offset `0x400000`, i.e. guest `0xFD400000`,
+which is exactly the page the `/proc/self/maps` check found writable, and the page that
+contains the polled address `0xFD400900`.
+
+So the observation was right and the cause was misassigned. This is not a lost trap; it is
+the NV2A **PFIFO user map**, which on real hardware is directly accessible by design — the
+driver reads and writes it without trapping, because that is how the Xbox pushbuffer
+interface works. The second writable page at offset `0x800000` is presumably the same kind of
+exception.
+
+That changes what the fix has to be. Making the page read-only again would break the
+pushbuffer interface the driver legitimately uses. Instead, whatever the driver writes into
+this page as a request must be **interpreted and acknowledged in place** — the same shape as
+`NV2A_ACK[]`, but on the PFIFO user page rather than a trapped register. The poll waiting for
+zero is waiting for an acknowledgement that nothing currently writes back.
+
+Next step: read the code around `nv2a_mmio_hook.c:569` to see what the toolkit already models
+for the PFIFO user page, and determine which offset within it the driver polls and what should
+write it. This is now a well-scoped question about one page with an intentional mapping,
+rather than a missing trap.
+
 
 `/proc/self/maps` while the game was stalled, around the 16 MB aperture at
 `0x7f47c1e00000`:
