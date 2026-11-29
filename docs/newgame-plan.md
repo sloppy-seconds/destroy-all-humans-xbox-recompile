@@ -172,7 +172,39 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The tile-writer loop condition, read directly
+###### Implementation constraint for the tile-register fix
+
+The existing precedent sits at `nv2a_core.c:740`:
+
+```c
+if (addr == 0x400910)
+    return 0;   /* tile request is satisfied when accepted, so idle is truthful */
+```
+
+The tempting change is to add `0x400908` and `0x400904` alongside it. **That would be a
+guess, and this session has established that guessing is what produced every wrong turn.**
+The loop does not compare those registers against a constant — it compares them against
+`MEM32(dev + 0x100248)` and `MEM32(dev + 0x100244)`, which are *other offsets in the same
+aperture*, not registers the emulator has a model for.
+
+So returning a fixed value cannot satisfy the comparison in general: it would have to return
+whatever the title happens to have put at those two offsets, which is title- and
+state-dependent. Two honest options, in order of preference:
+
+1. **Read the shadow back from guest memory.** `nv2a_mmio_read` receives only an aperture
+   offset today, so this needs the aperture base or a guest-memory accessor threaded in — a
+   small, explicit interface change rather than a magic constant. Returning the shadow value
+   makes the comparison true for the same reason `0x400910` returning idle is true: the
+   pushbuffer executor has already consumed the work.
+2. **Mirror on write.** Record what the title writes to `0x100244`/`0x100248` and echo those
+   exact values from `0x400904`/`0x400908`. Same truth basis, no new accessor, but it depends
+   on the title writing the shadow before polling — which needs verifying rather than
+   assuming.
+
+Before either, one cheap measurement settles which: probe the two shadow offsets at the loop
+site to see what values are actually being compared. That turns the fix from a guess into a
+match against observed data, and it is the measurement this chain has been short of.
+
 
 `sub_001E1E86` loops back to `loc_001E1F10` unless three conditions hold. Two of them poll
 NV2A registers:
