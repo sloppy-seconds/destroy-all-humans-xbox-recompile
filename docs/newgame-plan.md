@@ -172,7 +172,33 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### `D3DDevice_Reset` is the entry point that owns the wait
+###### Correction: the `D3DDevice_Reset` attribution was cross-thread contamination
+
+The previous section was built on a `uniq -c` over a `thread apply all bt`, which merges
+every thread's frames into one unordered list. Reading the **waiting thread alone**, its
+stack contains exactly one guest frame:
+
+```
+sub_000B41DB        <- the only guest frame on the waiting thread
+```
+
+Everything else on that stack is host frames. `sub_000E0510` and `sub_001E1E86` belong to
+**other threads** — they were never on the waiter's stack.
+
+So `D3DDevice_Reset` is not established as the owner of this wait, and the empty probe is
+explained far more simply: that call site is not on the blocked path at all. This is the
+twelfth wrong conclusion, and it has the same shape as the others — a statistic computed
+over a merged sample, read as if it described one case.
+
+What is still solid, unchanged by this: the waiter waits INFINITE on event `0x5a000020`,
+created once and referenced by nothing else; the toolkit documents that connected
+interrupts are never delivered and that code waiting on one hangs; and the prescribed fix
+is to bridge whatever entry point owns the wait.
+
+Next step, corrected: find what `sub_000B41DB`'s **caller** is — statically, via
+`xrefs.json` for `0x000B41DB`, since the live stack no longer reaches past it. That names
+the owner without another run.
+
 
 The deferred probe at the return site of `D3DDevice_Reset` (`recomp_0021.c:22252`, guest
 `0x001DAB20`, return label `0x000E0563`) printed **nothing**.
