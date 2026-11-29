@@ -1030,3 +1030,82 @@ advance the pointer this wait inspects.
 **Open:** the writable-alias AC'97 page. It is the smaller of the two and it is
 the one that hangs a thread outright.
 
+## Step 15 — keyboard input reaches the game, and the title screen gives way
+
+The game rendered its title screen but sat on `PRESS START` forever. The obvious
+explanation, that nothing was emulating a controller, turned out to be wrong: the
+toolkit already had three input paths, and none of them could reach this title.
+
+**What was already there.** `xbox_InputGetState` opens SDL game controllers, so a
+physical pad would work at that layer with no driver work. `RECOMP_KEYBOARD=1`
+maps the keyboard to port 0 (Enter is START, arrows the d-pad, WASD the left
+stick, Z/X/C/V are A/B/X/Y). `RECOMP_USB=1` emulates an Xbox controller on an
+emulated OHCI bus, with `RECOMP_PAD_PRESS` for scripted presses.
+
+**Why none of it reached the game.** Destroy All Humans! links the XDK's XInput
+statically. Its `XInputGetState` sits at `0x002216B5` in the XPP section and reads
+a device object the console's USB stack would have enumerated. It never calls the
+toolkit's HLE version, so every poll reported `ERROR_DEVICE_NOT_CONNECTED` —
+`0x48F`, which the lifted body sets into `ebx` on its failure path, which is how
+the identification was confirmed.
+
+**A toolkit bug on the way.** `recomp_lookup_manual` is documented as running on
+"every indirect call and every direct call". Direct calls are bound at compile
+time and never consulted it, so the override table was decorative for them. Fixed
+by routing every `RECOMP_ABI_CALL` branch through `recomp_manual_dispatch`,
+guarded by `recomp_manual_override_count` so a project with no overrides pays one
+load and one branch. Verified live: 247 million direct calls then consulted the
+table. Note the project builds with `RECOMP_ABI_CHECK`, so the first branch is the
+live one — a change to the `#else` branch alone does nothing.
+
+**The actual chain.** Tracing each link with a counting wrapper:
+
+```
+0x0005A468 -> 0x000F85D0 -> (tail) 0x000FFB50 -> 0x000FF520 -> XInputGetState
+   chain=932      ff520=3724        (plain C)       gated          never
+```
+
+The chain was entered once per frame, but `XInputGetState` was never reached, and
+neither was `XInputOpen`. The gate is one level earlier: the title calls
+`XGetDeviceChanges` and only opens the ports it reports as newly connected. With
+no USB stack there is never a change to report, so no port is opened, so the poll
+never asks for state. `XGetDeviceChanges` returns zero when `MEM32(ctx+4)` is
+zero, and the caller then hands `sub_000FF430` a port mask of `0x00000000` — the
+title was asking for no controllers at all.
+
+**Three overrides**, in `src/recomp_manual.c`:
+
+| VA | Function | Returns |
+|---|---|---|
+| `0x00221584` | `XGetDeviceChanges` | port 0 newly connected on the first call, then settles |
+| `0x00221653` | `XInputOpen` | a distinct non-zero handle per port |
+| `0x002216B5` | `XInputGetState` | fills the caller's buffer from the keyboard pad |
+
+`XInputOpen` is the subtle one. Its result is stored at `port+8` and **zero reads
+as absent**: the open path skips a port whose slot is non-zero, and the poll path
+only calls `XInputGetState` when the slot is non-zero. Returning `S_OK` in the
+conventional sense therefore reads as failure, and that alone is why no poll ever
+followed a successful open.
+
+**The calling-convention trap.** All three are XPP entry points that clean their
+own arguments, so the overrides must adjust `g_esp`. The lift writes
+`esp += N; return; /* ret M */` where **N is M plus the 4-byte guest return
+address** — `ret 8` appears as `esp += 12`. Being short by four does not crash; it
+shifts the caller's frame and looks like an unrelated guest spin in
+`sub_000D9480`, with `recomp_icall_not_code_log` at 9% of samples as the only
+telltale.
+
+**Result.** `XInputGetState` now runs once per frame (931 in 45 s) and delivers
+`buttons=0x0010` when Enter is held. The title screen gives way and the game shows
+its main menu, `NEW GAME / LOAD GAME`.
+
+**Also added.** `RECOMP_KEY_PRESS=<vk>[:hold:period]` in the toolkit pulses a
+virtual key through the same writer the window uses, so input can be driven and
+verified from a headless run — the reason this was testable at all without a
+focused window. `RECOMP_KEYBOARD=1` now defaults on in `main.c`.
+
+**Open.** A physical Xbox 360 pad should work unchanged, since `xbox_InputGetState`
+opens SDL controllers and port 0 is now polled; untested because there is no pad
+attached here. `RECOMP_USB=1` remains unnecessary for this title — the overrides
+bypass the enumeration the USB path would otherwise have had to satisfy.
+
