@@ -172,7 +172,35 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The waiting object, dumped
+###### The subsystem is named: `blocks\startup\%c` — content block loading
+
+Searching the lifted strings for the path fragment turned up the real strings, which my
+hand-decode of three dwords had truncated:
+
+```
+"blocks\\startup\\%c"
+"blocks\\audio\\%c"
+"BlockDirectory"
+"GetActiveBlocks"
+```
+
+So the object the worker waits on belongs to a **content block loader**: the title opens
+`blocks\startup\<c>` and `blocks\audio\<c>` from disc, and the worker is parked on a sync
+member until that load completes. `GetActiveBlocks` and `BlockDirectory` confirm the
+naming.
+
+This is the first finding in this whole line of work that names a *subsystem* rather than a
+symptom, and it points at disc file access — not GPU work, not an interrupt, not a missing
+handshake word. It also explains why the game sits on the legal splash: startup content has
+not loaded, so nothing after it can proceed.
+
+Next step, and it is now a normal emulation question rather than a mystery: check whether
+the bridge services disc reads for paths like `blocks\startup\...` at all — look for the
+file APIs the title uses, `XOpenFile` / `XReadFile` / `CreateFile` equivalents, in the
+kernel-watch log and in the toolkit. If those calls are absent from the log, the loader
+never issued the read; if they are present and returning an error, that error is the
+blocker.
+
 
 Probe at the wait site, `this = 0x0025B1F4`:
 
