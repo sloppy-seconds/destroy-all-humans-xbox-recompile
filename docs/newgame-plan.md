@@ -172,7 +172,43 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### The live wait: handle from `[esi + 0x10]`, timeout INFINITE
+###### All four callers are dead in a plain boot — the backtrace being chased is stale
+
+A probe at the `sub_000B24E4` wait site printed nothing, on a run that again reached the
+healthy 823-flip baseline. That completes the tally:
+
+```
+0x000DA934   worker loop        live, healthy poll loop
+0x000DD952   constructor path   never runs
+0x001E3E53   D3D retry loop     never runs
+0x000B28C1   sub_000B24E4       never runs
+```
+
+**In a plain boot, none of the four call sites into `sub_000B42F1` is the parked wait** —
+three never execute and the fourth is a healthy loop. Which means the backtrace this whole
+chain has been working from does not describe the current plain-boot run. It was captured
+earlier in the session, before `DAH_RAM_ACK` changed how far the game gets, and the stall it
+showed is not the stall that remains now.
+
+That is the root error behind the last several dead ends: not a bad reading of the backtrace,
+but an unverified assumption that it still applied. The measurement is cheap to redo and has
+to be redone in the state that actually stalls — the new-game run with key presses, which is
+where the game reaches the legal splash and stops.
+
+Next step, and it resets the target rather than adding another inference: take a fresh
+backtrace of the new-game run
+
+```
+DAH_RAM_ACK=0x80774810:3 RECOMP_HEADLESS=1 RECOMP_VBLANK=paced \
+  RECOMP_KEY_PRESS="0x0D:2:14" ./build/dah_recomp
+```
+
+attach with gdb after the stall, `handle SIGSEGV nostop noprint pass`, and read the main
+thread's frames. Whatever the parked wait is *now*, that is the thing to fix — and every
+prior conclusion in this chain should be treated as provisional until it reproduces there.
+
+Probe reverted; generated code clean.
+
 
 `sub_000B24E4` at `loc_000B28B9`:
 
