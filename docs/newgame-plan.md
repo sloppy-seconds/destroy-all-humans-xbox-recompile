@@ -172,7 +172,41 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
-###### Second failed fix: zeroing in the write handler also changed nothing
+###### Confirmed: the trap on the tile-register page has been removed
+
+`/proc/self/maps` while the game was stalled, around the 16 MB aperture at
+`0x7f47c1e00000`:
+
+```
+7f47c1e00000-7f47c2200000 r--p     <- aperture offset 0x000000-0x3fffff
+7f47c2200000-7f47c2201000 rw-p     <- aperture offset 0x400000  ** the tile page **
+7f47c2201000-7f47c2600000 r--p
+7f47c2600000-7f47c2601000 rw-p     <- aperture offset 0x800000
+7f47c2601000-7f47c2e00000 r--p
+```
+
+The aperture is read-only as designed, **except for two one-page holes**. The first sits at
+aperture offset `0x400000`, which is guest address `0xFD400000` — and the polled register
+`0xFD400900` lives inside that page.
+
+**So the hypothesis is confirmed rather than guessed: the write trap on the tile-register
+page is gone.** Something mprotected it writable earlier in the run — the decoder fallback is
+the obvious candidate, and this session already documented that the fallback permanently
+disables trapping for a page. From that moment on, every write to `0x400900` lands in memory
+silently, the handler never sees it, and no handler-side change can influence what the driver
+polls. That is exactly why both attempted fixes were no-ops, and it is the first explanation
+in this chain that accounts for all the measurements at once.
+
+The fix is therefore not about emulating a register at all: **it is to keep the register page
+read-only.** Either the fallback must refuse to relax protection on the NV2A register page —
+decoding the offending instruction instead, as it now can for group-1 immediates — or
+protection must be restored after the instruction is emulated. Until that is true, the write
+path is unobservable and every register-level fix is guaranteed to be inert.
+
+Next step: find the code path that relaxed this page — instrument `mprotect` calls on the
+aperture range, or grep the toolkit for `mprotect` on the NV2A region — and make the register
+page exempt from the relax-the-fallback behaviour.
+
 
 Storing idle into the register file when `0x400900` is written — the write-side version of
 the previous attempt, on the theory that guest reads see the backing store — was implemented,
