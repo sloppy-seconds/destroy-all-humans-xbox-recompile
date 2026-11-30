@@ -1053,6 +1053,20 @@ static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
  * compare_op was hardcoded to LESS_OR_EQUAL, which happens to be what this title
  * uses, so any other function would have been silently wrong. Map it, and fold it
  * into the pipeline key so two different functions cannot share a pipeline. */
+/* NV2A's per-channel write mask, 0 meaning "unset, write everything". */
+static uint32_t ddg_color_mask = 0x01010101u;
+
+/* Four bits, one per channel, 15 = all channels written. Used both to decide
+ * whether a mask is needed at all and as the pipeline-key slot for it. */
+static int ddg_mask_code(void)
+{
+    uint32_t m = ddg_color_mask;
+    if (m == 0 || m == 0x01010101u)
+        return 15;
+    return ((m & 0x00010000u) ? 1 : 0) | ((m & 0x00000100u) ? 2 : 0)
+         | ((m & 0x00000001u) ? 4 : 0) | ((m & 0x01000000u) ? 8 : 0);
+}
+
 static SDL_GPUCompareOp ddg_depth_op(uint32_t f)
 {
     switch (f) {
@@ -1097,7 +1111,8 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     key = (tex < 4 ? tex : 4) | ((blend < 32 ? blend : 0) << 3) | (depth ? 256 : 0)
         | ((tex && ddg_tex_only) ? 512 : 0) | ((tex && ddg_uv_debug) ? 1024 : 0)
         | ((tex && ddg_tex_flat) ? 2048 : 0) | (ddg_col_flat ? 4096 : 0)
-        | (depth ? (uint32_t)((ddg_depth_func & 7u) << 13) : 0);
+        | (depth ? (uint32_t)((ddg_depth_func & 7u) << 13) : 0)
+        | (uint32_t)(ddg_mask_code() << 16);
 
     if (ddg_pipes[key])
         return ddg_pipes[key];
@@ -1145,6 +1160,21 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
         target.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
         target.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
         target.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    }
+
+    /* NV2A packs the write mask as one byte per channel (A 0x01000000, R 0x00010000,
+     * G 0x100, B 0x1). Titles use it to keep a pass out of a channel it would
+     * otherwise clobber -- writing only alpha to build a mask buffer, for instance.
+     * Ignoring it lets such a pass overwrite colour it was never meant to touch. */
+    if (ddg_mask_code() == 15) {
+        target.blend_state.enable_color_write_mask = false;
+    } else {
+        target.blend_state.enable_color_write_mask = true;
+        target.blend_state.color_write_mask = 0;
+        if (ddg_color_mask & 0x00010000u) target.blend_state.color_write_mask |= SDL_GPU_COLORCOMPONENT_R;
+        if (ddg_color_mask & 0x00000100u) target.blend_state.color_write_mask |= SDL_GPU_COLORCOMPONENT_G;
+        if (ddg_color_mask & 0x00000001u) target.blend_state.color_write_mask |= SDL_GPU_COLORCOMPONENT_B;
+        if (ddg_color_mask & 0x01000000u) target.blend_state.color_write_mask |= SDL_GPU_COLORCOMPONENT_A;
     }
 
     memset(&ci, 0, sizeof ci);
@@ -2665,6 +2695,7 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     }
     depth = b->state && b->state->depth_test_enable && !ddg_no_depth;
     ddg_depth_func = (b->state && b->state->depth_func) ? b->state->depth_func : 0x203;
+    ddg_color_mask = (b->state && b->state->color_mask) ? b->state->color_mask : 0x01010101u;
     pipe = ddg_pipeline(ntex, blend, depth, b->rc);
     if (!pipe) {
         static int r2 = 0;
