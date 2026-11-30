@@ -2704,6 +2704,17 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     SDL_BindGPUVertexBuffers(rp, 0,
         &(SDL_GPUBufferBinding){ .buffer = ddg_ring[ddg_ring_i].vb, .offset = 0 }, 1);
     { static int q2 = 0; if (!q2) { q2 = 1; DDG_LOG("vb bound (tex=%p)\n", (void *)tex); } }
+    if (!ntex && b->texture) {
+        /* A batch that had textures but ended up with none: ddg_texture returned
+         * NULL for every stage. These draw untextured and come out bright, which
+         * is an artifact, not a result -- and the bind log below only fires when
+         * ntex is non-zero, so they were invisible in it. */
+        static unsigned long untx;
+        untx++;
+        if (untx <= 3 || (untx % 20000) == 0)
+            DDG_LOG("untextured draw #%lu had t0=%08X count=%u\n",
+                    untx, b->texture->offset, b->count);
+    }
     if (ntex && !ddg_uv_debug && !ddg_tex_flat) {
         SDL_GPUTextureSamplerBinding sb[4];
         int i;
