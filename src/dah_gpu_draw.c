@@ -443,7 +443,7 @@ static int ddg_max_tex = 4;
  * available approximation, not a correct one. */
 static int ddg_skip_multi;
 static uint32_t ddg_only_tex;
-static int ddg_feedback = 1;
+static int ddg_feedback;
 static unsigned long ddg_n_feedback;
 static int ddg_tex_dup;
 /* Per-batch blend state, or the old fixed SRC_ALPHA / ONE_MINUS_SRC_ALPHA for
@@ -1447,7 +1447,15 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
      * itself. Targets are created with SAMPLER usage already for exactly this.
      *
      * Sampling the target we are currently drawing into is a feedback loop and
-     * undefined, so that case falls through to the normal path. */
+     * undefined, so that case falls through to the normal path.
+     *
+     * Off by default. It does fire -- 176,848 binds over a title-screen run, since
+     * 0x80799000:320x240 is both a target we rasterise into and a texture the
+     * composite samples -- but the frame it produces is darker, mean 0.010 against
+     * 0.153 with the path disabled. So the surface content being handed back is
+     * not right yet, and binding it makes the composite multiply against the wrong
+     * thing instead of the stale-but-plausible guest memory. Needs the offscreen
+     * target's contents checked before this can be turned on. */
     if (ddg_feedback) {
         for (i = 0; i < ddg_rt_n; i++) {
             if (!ddg_rts[i].rt)
@@ -2471,6 +2479,20 @@ void dah_gpu_draw_consume(void)
 
 void dah_gpu_draw_stats(void)
 {
+    /* Which surfaces we actually rasterise into. The Earth batches produce no
+     * pixels in the front buffer, and the obvious explanation is that they draw
+     * into an offscreen surface that is then composited -- if so, the surface
+     * address shows up here and the composite is what reads stale guest memory. */
+    {
+        char list[512];
+        size_t used = 0;
+        int i;
+        list[0] = 0;
+        for (i = 0; i < ddg_rt_n && used < sizeof list - 48; i++)
+            used += (size_t)snprintf(list + used, sizeof list - used, " 0x%08X:%ux%u",
+                                     ddg_rts[i].va, ddg_rts[i].w, ddg_rts[i].h);
+        DDG_LOG("render targets:%s\n", list);
+    }
     DDG_LOG("%llu draws, %llu verts, %llu textures uploaded, %llu texture skips, "
             "%llu batches rejected to the CPU rasteriser, %ux%u target\n"
             "      surface feedback: %llu texture binds served from a render target\n"
