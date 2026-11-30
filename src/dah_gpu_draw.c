@@ -484,6 +484,10 @@ static float ddg_probe_x, ddg_probe_y;
 static int ddg_probe_hits;
 static uint32_t ddg_dump_target;
 static int ddg_skip_additive;
+static int ddg_feedback_dump;
+/* Defined further down; the feedback path needs it to dump a target at bind time. */
+static void ddg_download_ppm(SDL_GPUTexture *tex, uint32_t w, uint32_t h,
+                             uint32_t bpp, const char *label);
 static int ddg_rt_persist;
 static uint32_t ddg_drop_tex;
 static uint32_t ddg_batch_of;
@@ -1710,6 +1714,16 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
             if (ddg_rts[i].rt == ddg_rt)
                 break;
             ddg_n_feedback++;
+            /* The paradox to settle: substituting a surface measured as all-zeros
+             * with a render target measured as non-empty makes the frame ten times
+             * darker. Dump the target at the instant it is bound, which separates
+             * "empty at bind time" (ordering) from "bound but reads back empty"
+             * (a read-while-written hazard). */
+            if (ddg_feedback_dump && (ddg_n_feedback % 40000) == 0) {
+                char fl[40];
+                snprintf(fl, sizeof fl, "fb-%08X", ddg_rts[i].va);
+                ddg_download_ppm(ddg_rts[i].rt, ddg_rts[i].w, ddg_rts[i].h, 4, fl);
+            }
             return ddg_rts[i].rt;
         }
     }
@@ -2158,6 +2172,7 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
        * identify the Earth batch started from a texture address, and every
        * texture-address identification so far has been wrong. This starts from the
        * pixel instead. */
+      ddg_feedback_dump = ddg_env("DAH_GPU_FEEDBACK_DUMP");
       ddg_rt_persist = ddg_env("DAH_GPU_RT_PERSIST");
       ddg_skip_additive = ddg_env("DAH_GPU_SKIP_ADDITIVE");
       { const char *bt = getenv("DAH_GPU_BATCH_TARGET");
