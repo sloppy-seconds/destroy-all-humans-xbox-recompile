@@ -488,6 +488,7 @@ static int ddg_feedback_dump;
 static int ddg_surface_nocache;
 static uint32_t ddg_feedback_only;
 static uint32_t ddg_feedback_not;
+static int ddg_stat;
 static int ddg_is_target_surface(uint32_t va);
 
 static int ddg_is_target_surface(uint32_t va)
@@ -726,6 +727,7 @@ static int ddg_blend_index(const Nv2aRenderState *st)
     if (ddg_blend_n + 1 >= DDG_BLEND_MAX)
         return 1;                       /* out of slots: reuse the first state */
     ddg_blend_n++;
+    if (ddg_tex_log)
     DDG_LOG("blend[%d] src=0x%X dst=0x%X eq=0x%X\n", ddg_blend_n,
             st->blend_src, st->blend_dst, st->blend_eq);
     ddg_blend[ddg_blend_n].src = st->blend_src;
@@ -1965,10 +1967,12 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
         slot->frame = ddg_frame_no;
 
         ddg_n_tex++;
-        DDG_LOG("tex #%llu fmt=0x%02X->%u %ux%u pitch=%u bpp=%u stride=%u pprow=%u "
-                "bytes=%zu\n",
-                (unsigned long long)ddg_n_tex, t->color, (unsigned)fmt,
-                t->width, t->height, t->pitch, bpp, stride, pprow, bytes);
+        if (ddg_tex_log) {
+            DDG_LOG("tex #%llu fmt=0x%02X->%u %ux%u pitch=%u bpp=%u stride=%u pprow=%u "
+                    "bytes=%zu\n",
+                    (unsigned long long)ddg_n_tex, t->color, (unsigned)fmt,
+                    t->width, t->height, t->pitch, bpp, stride, pprow, bytes);
+        }
 
         if (!ddg_tex_noupload)
             ddg_tex_upload(cmd, slot, src);
@@ -2205,6 +2209,7 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         if (fn && fn[0]) ddg_feedback_not = (uint32_t)strtoul(fn, NULL, 0); }
       { const char *fo = getenv("DAH_GPU_FEEDBACK_ONLY");
         if (fo && fo[0]) ddg_feedback_only = (uint32_t)strtoul(fo, NULL, 0); }
+      ddg_stat = ddg_env("DAH_GPU_STAT");
       ddg_surface_nocache = ddg_env("DAH_GPU_SURFACE_NOCACHE");
       ddg_feedback_dump = ddg_env("DAH_GPU_FEEDBACK_DUMP");
       ddg_rt_persist = ddg_env("DAH_GPU_RT_PERSIST");
@@ -2485,8 +2490,6 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     SDL_FColor blend_cc = { 0, 0, 0, 0 };
     int blend, depth;
 
-    static int stage = 0;
-    if (!stage) { stage = 1; DDG_LOG("draw entered: %u verts\n", b->count); }
     ddg_n_batch++;
     if (b->texture1) ddg_n_t1++;
     if (b->texture2) ddg_n_t2++;
@@ -2570,7 +2573,6 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                                    s->color_va, s->width, s->height); }
         return;                 /* skip this batch; do NOT latch the path off */
     }
-    if (stage == 1) { stage = 2; DDG_LOG("targets ok\n"); }
 
     /* Take this batch's upload slot before anything is staged into it. Blocks
      * only if the GPU has not finished with the slot DDG_RING batches ago. */
@@ -2648,14 +2650,12 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         SDL_CancelGPUCommandBuffer(cmd);
         ddg_failed = 1; return;
     }
-    if (stage == 2) { stage = 3; DDG_LOG("pipeline ok, cmd=%p\n", (void *)cmd); }
 
     if (!ddg_vertices(cmd, b, s, b->texture)) {
         static int r3 = 0;
         if (!r3) { r3 = 1; DDG_LOG("exit 3: ddg_vertices(%u verts) failed\n", b->count); }
         SDL_CancelGPUCommandBuffer(cmd); return;
     }
-    if (stage == 3) { stage = 4; DDG_LOG("vertices uploaded\n"); }
 
     cc.r = ((ddg_clear_rgba >> 16) & 0xFFu) / 255.0f;
     cc.g = ((ddg_clear_rgba >> 8) & 0xFFu) / 255.0f;
@@ -2710,7 +2710,6 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (blend > 0 && ddg_blend[blend].uses_const)
         SDL_SetGPUBlendConstants(rp, blend_cc);
     SDL_BindGPUGraphicsPipeline(rp, pipe);
-    { static int q1 = 0; if (!q1) { q1 = 1; DDG_LOG("pipeline bound\n"); } }
     SDL_SetGPUViewport(rp, &(SDL_GPUViewport){ .x = 0, .y = 0, .w = (float)s->width,
                                                .h = (float)s->height, .min_depth = 0.0f,
                                                .max_depth = 1.0f });
@@ -2718,7 +2717,6 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                                        .h = (int)s->height });
     SDL_BindGPUVertexBuffers(rp, 0,
         &(SDL_GPUBufferBinding){ .buffer = ddg_ring[ddg_ring_i].vb, .offset = 0 }, 1);
-    { static int q2 = 0; if (!q2) { q2 = 1; DDG_LOG("vb bound (tex=%p)\n", (void *)tex); } }
     if (!ntex && b->texture) {
         /* A batch that had textures but ended up with none: ddg_texture returned
          * NULL for every stage. These draw untextured and come out bright, which
@@ -2774,8 +2772,6 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         }
         SDL_DrawGPUPrimitives(rp, b->count, 1, 0, 0);
     }
-    { static int p2 = 0; if (!p2) { p2 = 1; DDG_LOG("primitives drawn\n"); } }
-    { static int q3 = 0; if (!q3) { q3 = 1; DDG_LOG("sampler bind + draw returned\n"); } }
     SDL_EndGPURenderPass(rp);
     /* Read a chosen target back right after a draw into it, rather than at flip.
      * 0x80606000 takes more draws than either front buffer and reads black at flip;
@@ -2787,13 +2783,11 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         snprintf(tl, sizeof tl, "tgt-%08X", ddg_dump_target);
         ddg_download_ppm(ddg_rt, s->width, s->height, 4, tl);
     }
-    if (stage == 4) { stage = 5; DDG_LOG("render pass ended\n"); }
     /* The fence is what makes the ring honest: the slot's buffers may not be
      * written again until this submit is done reading them. */
     ddg_ring[ddg_ring_i].fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
     if (!ddg_ring[ddg_ring_i].fence)
         ddg_submit_fail("frame");
-    { static int p3 = 0; if (!p3) { p3 = 1; DDG_LOG("submitted\n"); } }
 
     *ddg_open_cur = 1;
     ddg_n_draws++;
@@ -2919,8 +2913,9 @@ void dah_gpu_draw_stats(void)
             used += (size_t)snprintf(list + used, sizeof list - used, " 0x%08X:%ux%u(#%lu)",
                                      ddg_rts[i].va, ddg_rts[i].w, ddg_rts[i].h,
                                      ddg_rts[i].draws);
-        DDG_LOG("render targets:%s\n", list);
+        if (ddg_stat) DDG_LOG("render targets:%s\n", list);
     }
+    if (!ddg_stat) return;
     DDG_LOG("%llu draws, %llu verts, %llu textures uploaded, %llu texture skips, "
             "%llu batches rejected to the CPU rasteriser, %ux%u target\n"
             "      surface feedback: %llu texture binds served from a render target\n"
