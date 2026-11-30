@@ -77,6 +77,7 @@ static uint32_t env_u32(const char *name, uint32_t dflt);
  * it -- visible as flicker that looked like a redraw. The flip is the only
  * moment a frame is complete, so that is where the copy belongs. */
 static uint8_t *s_snap;
+static int s_writeback;   /* DAH_GPU_WRITEBACK: see the flip path */
 static size_t s_snap_sz;
 static uint32_t s_snap_w, s_snap_h;
 static pthread_mutex_t s_snap_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -781,6 +782,34 @@ static void dah_flip(void)
         dah_gpu_draw_consume();
         if (dah_gpu_draw_download(va, &s_snap, &s_snap_sz, &gw, &gh)) {
             s_snap_w = gw; s_snap_h = gh;
+            /* In GPU-draw mode the software rasteriser is idle, so nothing else
+             * writes the framebuffer into guest RAM -- and the title reads its
+             * own framebuffer back through blits that sample the front-buffer
+             * address. Those reads were uploading zeros, which is why the
+             * offscreen surfaces stayed empty and everything modulating against
+             * them (the Earth's ocean layer) came out zero. Writing the presented
+             * frame back gives surface reads the previous completed frame, which
+             * is exactly what the CPU path provides.
+             * Off by default: this writes into guest memory, which the comment
+             * above rightly says the rasteriser may own. */
+            if (s_writeback && gw && gh) {
+                uint8_t *dst = (uint8_t *)GUEST_PTR(va);
+                uint32_t rows = gh < h ? gh : h;
+                uint32_t cols = gw < w ? gw : w;
+                uint32_t yy;
+                for (yy = 0; yy < rows; yy++)
+                    memcpy(dst + (size_t)yy * pitch,
+                           s_snap + (size_t)yy * gw * 4, (size_t)cols * 4);
+                {
+                    static unsigned long wb_n;
+                    wb_n++;
+                    if (wb_n <= 2 || (wb_n % 60) == 0)
+                        fprintf(stderr,
+                            "[GPU] writeback #%lu va=0x%08X %ux%u pitch=%u "
+                            "rows=%u cols=%u snap=%ux%u\n",
+                            wb_n, va, w, h, pitch, rows, cols, gw, gh);
+                }
+            }
             dah_gpu_draw_dump();
             s_new_frame = 1;
         }
@@ -831,6 +860,7 @@ void dah_gpu_sdl3_start(void)
     }
     s_enabled = 1;
     if (env_u32("DAH_GPU_DRAW", 0) && gpu_init() && dah_gpu_draw_init(s_dev)) {
+        s_writeback = env_u32("DAH_GPU_WRITEBACK", 0);
         nv2a_backend_register(&dah_backend_gpu);
         fprintf(stderr, "[GPU] SDL3 back end registered (GPU rasterisation)\n");
     } else {
