@@ -172,6 +172,41 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
+###### Option 2 landed: the tile spin is gone and the main menu renders
+
+The `/proc/self/mem` register write works. A new helper `xbox_Nv2aRegWriteOpaque()` stores a
+register through `/proc/self/mem` so the page never becomes writable, and the two pushbuffer
+executor sites that release the fence at `0x400B10` now use it, with the register model as
+fallback rather than the primary path.
+
+Verified in the stalled-state mapping check: the PGRAPH page at aperture offset `0x400000` is
+**no longer a hole** — only the intentional PFIFO page at `0x800000` remains. The trap holds for
+the whole run, which is what the four earlier register-level fixes needed and never had.
+
+**The game now reaches and renders the main menu** — saucer, Earth, logo, and the highlighted
+`NEW GAME / LOAD GAME` panel — where before it could not get past the legal splash. Flip count
+is coincidentally similar (~366); what changed is where the time goes.
+
+**The blocker moved, and it is one the toolkit already documents.** The watchdog now reports a
+different picture entirely:
+
+```
+[WATCHDOG] no exit after 20s; guest esp=0x00F7FC8C
+  regs: eax=C0000001 ecx=FFFFFFFF edx=001E8A2C ebx=00000010 esi=001EA73C edi=FE000128
+  recent ICALL targets: FE000128 (repeated)
+```
+
+and the main thread's stack is `bridge_KeWaitForSingleObject` ← `kernel_thunk_dispatch` ←
+**`D3D_BlockOnTime`**. That is the fence wait — the one `technical/d3d8ltcg-device-context.md`
+says is meant to be **replaced, not wrapped**, and bounded at 250 ms. It is a different bug from
+the tile poll, in a different layer, with a documented remedy, and it is now the front.
+
+Worth naming the pattern, because it took most of a session to see: the tile poll was never going
+to be fixed by any handler-side change while the page holding it was writable, and the page was
+writable because a *different* register on it had to be written by a helper that opens pages.
+Two unrelated-looking requirements, one 4 KB page, and every fix that respected the second
+requirement silently defeated the first.
+
 ###### The watchdog named it in one run, and the table row it predicted does not work
 
 Following the new rule, `RECOMP_WATCHDOG_SECS=20` produced in a single run what ~50 retractions
