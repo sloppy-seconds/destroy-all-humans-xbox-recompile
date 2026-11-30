@@ -488,6 +488,23 @@ static int ddg_cur_idx = -1;
 static int ddg_vert_log;
 static float ddg_batch_rhw;
 static int ddg_vert_log_n;
+/* True the first time a colour surface VA is seen, so every surface the title
+ * rasterises into gets at least one geometry log line and none can be missed by
+ * sampling. */
+static int ddg_new_surface(uint32_t va)
+{
+    static uint32_t seen[24];
+    static int n;
+    int i;
+    if (!ddg_vert_log || ddg_vert_log < 2)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (seen[i] == va)
+            return 0;
+    if (n < (int)(sizeof seen / sizeof *seen))
+        seen[n++] = va;
+    return 1;
+}
 static unsigned long ddg_n_feedback;
 static int ddg_tex_dup;
 /* Per-batch blend state, or the old fixed SRC_ALPHA / ONE_MINUS_SRC_ALPHA for
@@ -1355,6 +1372,71 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
             if (b->vertices[k].rhw > ddg_batch_rhw)
                 ddg_batch_rhw = b->vertices[k].rhw;
     }
+    if (ddg_vert_log && ddg_vert_log_n < 500 &&
+        (ddg_batch_rhw < 0.999f ||
+         (ddg_vert_log > 1 && (ddg_n_draws % 900u) == 0u) ||
+         ddg_new_surface(s->color_va))) {
+        float xmin = 1e30f, xmax = -1e30f, ymin = 1e30f, ymax = -1e30f;
+        float zmin = 1e30f, zmax = -1e30f;
+        float rmin = 1e30f, rmax = -1e30f;
+        float m1 = 1e30f, M1 = -1e30f, m2 = 1e30f, M2 = -1e30f, p1, p2;
+        uint32_t j, nan = 0, off = 0;
+        for (j = 0; j < n; j++) {
+            const Nv2aVertex *w2 = &b->vertices[j];
+            if (!(w2->x == w2->x) || !(w2->y == w2->y) || !(w2->z == w2->z)) {
+                nan++;
+                continue;
+            }
+            if (w2->x < xmin) xmin = w2->x;
+            if (w2->x > xmax) xmax = w2->x;
+            if (w2->y < ymin) ymin = w2->y;
+            if (w2->y > ymax) ymax = w2->y;
+            if (w2->z < zmin) zmin = w2->z;
+            if (w2->z > zmax) zmax = w2->z;
+            if (w2->rhw < rmin) rmin = w2->rhw;
+            if (w2->rhw > rmax) rmax = w2->rhw;
+            /* Candidate transforms, per vertex, so the pairing is right. If
+             * x is clip-space and rhw is 1/w then x*rhw is NDC and should sit
+             * in -1..1; if rhw is actually w then x/rhw is the one that fits.
+             * Measuring both settles the toolkit's contradiction without
+             * guessing. */
+            if (!(w2->x == w2->x) || !(w2->rhw == w2->rhw))
+                continue;
+            p1 = w2->x * w2->rhw;
+            p2 = w2->rhw != 0.0f ? w2->x / w2->rhw : 0.0f;
+            if (p1 < m1) m1 = p1;
+            if (p1 > M1) M1 = p1;
+            if (p2 < m2) m2 = p2;
+            if (p2 > M2) M2 = p2;
+            if (w2->x < 0.0f || w2->x > (float)s->width ||
+                w2->y < 0.0f || w2->y > (float)s->height)
+                off++;
+        }
+        DDG_LOG("verts n=%u surf=%ux%u x=%.1f..%.1f y=%.1f..%.1f z=%.4f..%.4f "
+                "rhw=%.7g..%.7g nan=%u off-surface=%u\n"
+                "      x*rhw=%.3f..%.3f  x/rhw=%.1f..%.1f\n"
+                "      clip z=%.4f..%.4f  z/clipspan=%.6f..%.6f\n"
+                "      depth_func=0x%03X write=%u test=%u zeta=0x%08X surf_va=0x%08X\n",
+                n, s->width, s->height, xmin, xmax, ymin, ymax, zmin, zmax,
+                rmin, rmax, nan, off, m1, M1, m2, M2,
+                b->state ? b->state->depth_min : -1.0f,
+                b->state ? b->state->depth_max : -1.0f,
+                b->state && b->state->depth_max > b->state->depth_min
+                    ? (zmin - b->state->depth_min) /
+                      (b->state->depth_max - b->state->depth_min)
+                    : -1.0f,
+                b->state && b->state->depth_max > b->state->depth_min
+                    ? (zmax - b->state->depth_min) /
+                      (b->state->depth_max - b->state->depth_min)
+                    : -1.0f,
+                b->state ? b->state->depth_func : 0,
+                b->state ? b->state->depth_write : 0,
+                b->state ? b->state->depth_test_enable : 0,
+                b->state ? b->state->zeta_va : 0u,
+                s->color_va);
+        ddg_vert_log_n++;
+    }
+
     for (i = 0; i < n; i++) {
         const Nv2aVertex *v = &b->vertices[i];
         uint32_t c = v->diffuse;
@@ -1364,66 +1446,6 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
          * batch land on screen" is answerable directly from these -- no GPU
          * readback needed, and unlike the rasteriser's own counters this is
          * observing the data the GPU path actually receives. */
-        if (ddg_vert_log && ddg_vert_log_n < 40 && ddg_batch_rhw < 0.999f) {
-            float xmin = 1e30f, xmax = -1e30f, ymin = 1e30f, ymax = -1e30f;
-            float zmin = 1e30f, zmax = -1e30f;
-            float rmin = 1e30f, rmax = -1e30f;
-            float m1 = 1e30f, M1 = -1e30f, m2 = 1e30f, M2 = -1e30f, p1, p2;
-            uint32_t j, nan = 0, off = 0;
-            for (j = 0; j < n; j++) {
-                const Nv2aVertex *w2 = &b->vertices[j];
-                if (!(w2->x == w2->x) || !(w2->y == w2->y) || !(w2->z == w2->z)) {
-                    nan++;
-                    continue;
-                }
-                if (w2->x < xmin) xmin = w2->x;
-                if (w2->x > xmax) xmax = w2->x;
-                if (w2->y < ymin) ymin = w2->y;
-                if (w2->y > ymax) ymax = w2->y;
-                if (w2->z < zmin) zmin = w2->z;
-                if (w2->z > zmax) zmax = w2->z;
-                if (w2->rhw < rmin) rmin = w2->rhw;
-                if (w2->rhw > rmax) rmax = w2->rhw;
-                /* Candidate transforms, per vertex, so the pairing is right. If
-                 * x is clip-space and rhw is 1/w then x*rhw is NDC and should sit
-                 * in -1..1; if rhw is actually w then x/rhw is the one that fits.
-                 * Measuring both settles the toolkit's contradiction without
-                 * guessing. */
-                if (!(w2->x == w2->x) || !(w2->rhw == w2->rhw))
-                    continue;
-                p1 = w2->x * w2->rhw;
-                p2 = w2->rhw != 0.0f ? w2->x / w2->rhw : 0.0f;
-                if (p1 < m1) m1 = p1;
-                if (p1 > M1) M1 = p1;
-                if (p2 < m2) m2 = p2;
-                if (p2 > M2) M2 = p2;
-                if (w2->x < 0.0f || w2->x > (float)s->width ||
-                    w2->y < 0.0f || w2->y > (float)s->height)
-                    off++;
-            }
-            DDG_LOG("verts n=%u surf=%ux%u x=%.1f..%.1f y=%.1f..%.1f z=%.4f..%.4f "
-                    "rhw=%.7g..%.7g nan=%u off-surface=%u\n"
-                    "      x*rhw=%.3f..%.3f  x/rhw=%.1f..%.1f\n"
-                    "      clip z=%.4f..%.4f  z/clipspan=%.6f..%.6f\n"
-                    "      depth_func=0x%03X write=%u test=%u zeta=0x%08X\n",
-                    n, s->width, s->height, xmin, xmax, ymin, ymax, zmin, zmax,
-                    rmin, rmax, nan, off, m1, M1, m2, M2,
-                    b->state ? b->state->depth_min : -1.0f,
-                    b->state ? b->state->depth_max : -1.0f,
-                    b->state && b->state->depth_max > b->state->depth_min
-                        ? (zmin - b->state->depth_min) /
-                          (b->state->depth_max - b->state->depth_min)
-                        : -1.0f,
-                    b->state && b->state->depth_max > b->state->depth_min
-                        ? (zmax - b->state->depth_min) /
-                          (b->state->depth_max - b->state->depth_min)
-                        : -1.0f,
-                    b->state ? b->state->depth_func : 0,
-                    b->state ? b->state->depth_write : 0,
-                    b->state ? b->state->depth_test_enable : 0,
-                    b->state ? b->state->zeta_va : 0);
-            ddg_vert_log_n++;
-        }
         /* Surface pixels -> Vulkan NDC. NV2A window coordinates have y growing
          * downward from the top row, and so does a Vulkan framebuffer, so this
          * LOOKS like it needs no flip -- but the picture came out upside down,
