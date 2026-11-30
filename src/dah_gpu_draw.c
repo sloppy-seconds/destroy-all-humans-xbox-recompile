@@ -1673,17 +1673,21 @@ void dah_gpu_draw_dump(void)
                 continue;
             if (ddg_tex[i].width < 64 || ddg_tex[i].height < 64)
                 continue;
-            char lab[16];
-            snprintf(lab, sizeof lab, "tex%02X-%ux%u-%d", ddg_tex[i].color,
-                     ddg_tex[i].width, ddg_tex[i].height, i);
+            char lab[32];
+            /* Keyed on the guest address, not the cache slot: the CPU path's
+             * RECOMP_TEX_DUMP names its files by address too, so the same
+             * texture can be compared on both sides. */
+            snprintf(lab, sizeof lab, "tex%02X-%ux%u-%08X", ddg_tex[i].color,
+                     ddg_tex[i].width, ddg_tex[i].height, ddg_tex[i].offset);
             ddg_download_ppm(ddg_tex[i].tex, ddg_tex[i].width, ddg_tex[i].height,
                              4, lab);
             if (ddg_tex[i].saved) {
                 char sp[600];
                 FILE *sf;
                 uint32_t q;
-                snprintf(sp, sizeof sp, "%s.src%02X-%ux%u-%d.ppm", ddg_dump_path,
-                         ddg_tex[i].color, ddg_tex[i].width, ddg_tex[i].height, i);
+                snprintf(sp, sizeof sp, "%s.src%02X-%ux%u-%08X.ppm", ddg_dump_path,
+                         ddg_tex[i].color, ddg_tex[i].width, ddg_tex[i].height,
+                         ddg_tex[i].offset);
                 sf = fopen(sp, "wb");
                 if (sf) {
                     fprintf(sf, "P6\n%u %u\n255\n", ddg_tex[i].width,
