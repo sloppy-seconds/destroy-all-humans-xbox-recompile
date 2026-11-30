@@ -485,6 +485,18 @@ static int ddg_probe_hits;
 static uint32_t ddg_dump_target;
 static int ddg_skip_additive;
 static int ddg_feedback_dump;
+static int ddg_surface_nocache;
+static int ddg_is_target_surface(uint32_t va);
+
+static int ddg_is_target_surface(uint32_t va)
+{
+    int i;
+    for (i = 0; i < ddg_rt_n; i++)
+        if (ddg_rts[i].va == va)
+            return 1;
+    return 0;
+}
+
 /* Defined further down; the feedback path needs it to dump a target at bind time. */
 static void ddg_download_ppm(SDL_GPUTexture *tex, uint32_t w, uint32_t h,
                              uint32_t bpp, const char *label);
@@ -1738,6 +1750,14 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
             slot = &ddg_tex[i];
             break;
         }
+    /* A surface we rasterise into changes every frame, so a cached copy of it is
+     * stale by construction: the first upload saw it empty and the hash check then
+     * kept the empty copy forever. Re-read those from guest memory each time.
+     * Measured: with the writeback in place this took the probe pixel from
+     * (39,36,34) to (100,93,88); the global TEX_NOCACHE was doing it for every
+     * texture, which is far more work than this needs. */
+    if (slot && ddg_surface_nocache && ddg_is_target_surface(t->offset))
+        slot = NULL;
     if (slot) {
         if (!ddg_tex_pattern && !ddg_tex_nocache && slot->frame != ddg_frame_no) {
             const uint8_t *guest = (const uint8_t *)GUEST_PTR(slot->offset);
@@ -2172,6 +2192,7 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
        * identify the Earth batch started from a texture address, and every
        * texture-address identification so far has been wrong. This starts from the
        * pixel instead. */
+      ddg_surface_nocache = ddg_env("DAH_GPU_SURFACE_NOCACHE");
       ddg_feedback_dump = ddg_env("DAH_GPU_FEEDBACK_DUMP");
       ddg_rt_persist = ddg_env("DAH_GPU_RT_PERSIST");
       ddg_skip_additive = ddg_env("DAH_GPU_SKIP_ADDITIVE");

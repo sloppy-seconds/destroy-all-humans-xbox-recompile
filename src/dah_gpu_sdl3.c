@@ -801,6 +801,22 @@ static void dah_flip(void)
                     memcpy(dst + (size_t)yy * pitch,
                            s_snap + (size_t)yy * gw * 4, (size_t)cols * 4);
                 {
+                    /* Read the guest memory back and measure it. If it is non-zero
+                     * here, the write landed and anything later reading zeros means
+                     * the title cleared it before the blit. If it is zero, the write
+                     * never reached the page the sampler's upload reads from. */
+                    unsigned long sum = 0;
+                    uint32_t yy2;
+                    for (yy2 = 0; yy2 < rows; yy2 += 8) {
+                        const uint32_t *row = (const uint32_t *)(dst + (size_t)yy2 * pitch);
+                        uint32_t xx;
+                        for (xx = 0; xx < cols; xx += 8)
+                            sum += row[xx];
+                    }
+                    fprintf(stderr, "[GPU] writeback readback sum=%lu (0 means the write did not land)\n",
+                            sum);
+                }
+                {
                     static unsigned long wb_n;
                     wb_n++;
                     if (wb_n <= 2 || (wb_n % 60) == 0)
