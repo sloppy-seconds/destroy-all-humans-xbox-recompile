@@ -483,6 +483,7 @@ static int ddg_probe_on;
 static float ddg_probe_x, ddg_probe_y;
 static int ddg_probe_hits;
 static uint32_t ddg_dump_target;
+static int ddg_skip_additive;
 static unsigned long ddg_dump_tgt_n;
 static int ddg_cur_idx = -1;
 static int ddg_vert_log;
@@ -703,6 +704,8 @@ static int ddg_blend_index(const Nv2aRenderState *st)
     if (ddg_blend_n + 1 >= DDG_BLEND_MAX)
         return 1;                       /* out of slots: reuse the first state */
     ddg_blend_n++;
+    DDG_LOG("blend[%d] src=0x%X dst=0x%X eq=0x%X\n", ddg_blend_n,
+            st->blend_src, st->blend_dst, st->blend_eq);
     ddg_blend[ddg_blend_n].src = st->blend_src;
     ddg_blend[ddg_blend_n].dst = st->blend_dst;
     ddg_blend[ddg_blend_n].eq  = st->blend_eq;
@@ -2140,6 +2143,7 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
        * identify the Earth batch started from a texture address, and every
        * texture-address identification so far has been wrong. This starts from the
        * pixel instead. */
+      ddg_skip_additive = ddg_env("DAH_GPU_SKIP_ADDITIVE");
       { const char *dt = getenv("DAH_GPU_DUMP_TARGET");
         if (dt && dt[0]) ddg_dump_target = (uint32_t)strtoul(dt, NULL, 0); }
       { const char *pp = getenv("DAH_GPU_PROBE");
@@ -2648,6 +2652,9 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             ddg_bind_log--;
         }
     }
+    if (ddg_skip_additive && b->state && b->state->blend_enable &&
+        b->state->blend_src == 0x1 && b->state->blend_dst == 0x1)
+        ddg_skip_draw = 1;
     if (!ddg_skip_draw)
         SDL_DrawGPUPrimitives(rp, b->count, 1, 0, 0);
     { static int p2 = 0; if (!p2) { p2 = 1; DDG_LOG("primitives drawn\n"); } }
