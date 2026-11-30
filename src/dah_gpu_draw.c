@@ -1313,7 +1313,8 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
             DDG_LOG("verts n=%u surf=%ux%u x=%.1f..%.1f y=%.1f..%.1f z=%.4f..%.4f "
                     "rhw=%.7g..%.7g nan=%u off-surface=%u\n"
                     "      x*rhw=%.3f..%.3f  x/rhw=%.1f..%.1f\n"
-                    "      clip z=%.4f..%.4f  z/clipspan=%.6f..%.6f\n",
+                    "      clip z=%.4f..%.4f  z/clipspan=%.6f..%.6f\n"
+                    "      depth_func=0x%03X write=%u test=%u zeta=0x%08X\n",
                     n, s->width, s->height, xmin, xmax, ymin, ymax, zmin, zmax,
                     rmin, rmax, nan, off, m1, M1, m2, M2,
                     b->state ? b->state->depth_min : -1.0f,
@@ -1325,7 +1326,11 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
                     b->state && b->state->depth_max > b->state->depth_min
                         ? (zmax - b->state->depth_min) /
                           (b->state->depth_max - b->state->depth_min)
-                        : -1.0f);
+                        : -1.0f,
+                    b->state ? b->state->depth_func : 0,
+                    b->state ? b->state->depth_write : 0,
+                    b->state ? b->state->depth_test_enable : 0,
+                    b->state ? b->state->zeta_va : 0);
             ddg_vert_log_n++;
         }
         /* Surface pixels -> Vulkan NDC. NV2A window coordinates have y growing

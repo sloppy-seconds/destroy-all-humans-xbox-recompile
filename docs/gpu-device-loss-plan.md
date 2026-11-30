@@ -483,6 +483,25 @@ measurement rather than argument: texture decode, texture upload, the re-upload 
 (surfaces read back black because nothing draws into them), the `rhw` convention (the
 toolkit already divides by w), and now depth rejection in the Earth region.
 
+## Depth: the compare op we hardcode is already the right one
+
+Measured across the perspective batches: `depth_func=0x203 write=1 test=1
+zeta=0x8045C000`. 0x203 is GL_LESS_OR_EQUAL, which is exactly what the pipeline
+hardcodes, so the compare op is not the problem and does not need to be threaded
+through from state.
+
+The CPU rasteriser is the authority on the rest, and it says something worth noting:
+it interpolates z straight from the raw screen-space vertex values -- the 1,048,400
+ones -- and compares those against a float depth buffer, never normalising. So the
+comparison is scale-invariant there, and the only thing that has to agree is the clear
+value. Our path normalises into Vulkan's [0,1] with a clear of 1.0, which is fine in
+principle, but the game's own depth clear value is not exposed in `Nv2aRenderState`
+and we never read it.
+
+So the depth question is now down to one unknown: what does the title clear depth to,
+and does our per-target clear happen at the same points the title expects. Everything
+else about depth -- range, compare op, write enable -- has been measured and matches.
+
 ## Housekeeping owed
 
 
