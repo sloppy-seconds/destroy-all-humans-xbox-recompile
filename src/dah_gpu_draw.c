@@ -123,15 +123,27 @@ static const char *ddg_frag_col_src =
  * and the Earth appeared but painted over with coloured stripes. Modulating the
  * stages together is the NV2A default and what the combiner reduces to for the
  * common program. */
-/* Combining stages with the MAXIMUM rather than the product.
+/* Combining stages -- neither candidate tried here is right.
  *
- * Multiplying every stage was tried first and the screen went black: on this
- * title the extra stages are masks and detail maps that are mostly zero, so a
- * product annihilates the colour the first stage had. NV2A's register
- * combiners default to ADD with SAT, and the passes that actually paint the
- * scene here are the ones where a stage carries the colour and the others gate
- * or add to it. max() is the stable approximation of that: it keeps whichever
- * stage has the signal instead of erasing it. */
+ * Both were retested after the blend-state fix, which is what had been making
+ * the multi-stage path draw solid black; that part turned out not to be a
+ * mystery, just the same forced-alpha bug. With blending correct:
+ *
+ *   product (the D3D MODULATE default) -- the screen goes black. The extra
+ *                                        stages are mostly zero, so a product
+ *                                        annihilates the colour stage 0 had.
+ *   maximum                            -- the screen lights up, but with dense
+ *                                        static, because max lifts noise out of
+ *                                        stages that were meant to gate the
+ *                                        colour, not merge with it.
+ *   stage 0 alone                      -- the recognisable scene, and still the
+ *                                        default.
+ *
+ * So the extra stages are combiner inputs whose meaning NV2A takes from the
+ * register combiner program, which this back end cannot see -- see
+ * docs/gpu-device-loss-plan.md. Guessing at the arithmetic does not get closer.
+ * max() is kept because it at least renders, which makes it the useful one to
+ * have on hand while the combiner work is done. */
 static const char *ddg_frag_tex2_src =
     "#version 450\n"
     "layout(location = 0) in vec4 vCol;\n"

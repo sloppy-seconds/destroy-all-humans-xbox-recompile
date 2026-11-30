@@ -251,12 +251,20 @@ So there are two things to build, not one, and the first is upstream:
 Until then `DAH_GPU_MAX_TEX` defaults to 1 and the multi-stage shaders sit behind
 it, documented in `dah_gpu_draw.c`.
 
-One anomaly is still unexplained and is worth knowing about before anyone
-retries the obvious thing: with stage 1 known to be black, `max(stage0, stage1)`
-should be a no-op and therefore identical to sampling stage 0, but the
-multi-stage path still draws black while stage 0 alone draws the scene. The
-`DAH_GPU_TEX_DUP=1` result says the pipeline and bindings are sound, so the
-mechanism is somewhere else and has not been pinned down.
+The anomaly that used to sit in this spot is now closed, and it was the blend
+bug below all along: forcing `SRC_ALPHA` on passes the title wanted additive is
+what painted the multi-stage path black. With blending correct it draws
+normally -- what comes out is simply wrong, because neither guessed combine is
+the right one. Retested after the blend fix:
+
+| combine | result |
+|---|---|
+| product (the D3D MODULATE default) | black -- the extra stages are mostly zero, so a product annihilates stage 0 |
+| maximum | lights up, but with dense static |
+| stage 0 alone (the default) | the recognisable scene |
+
+`DAH_GPU_MAX_TEX` picks how many stages are sampled; `DAH_GPU_TEX_DUP=1` binds
+stage 0 into every slot, which is how the pipeline and bindings were cleared.
 
 ## Blend state (fixed)
 
