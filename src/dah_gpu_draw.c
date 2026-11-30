@@ -2487,9 +2487,11 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (b->texture2) ddg_n_t2++;
     if (b->texture3) ddg_n_t3++;
     if (ddg_batch_log > 0 && ((ddg_n_batch % (unsigned long long)ddg_batch_every) == 0
-                              || (ddg_batch_of && b->texture
-                                  && b->texture->offset == ddg_batch_of)
-                              || (ddg_batch_target && s->color_va == ddg_batch_target))) {
+                              || ((ddg_batch_of || !ddg_batch_target)
+                                  && ddg_batch_target
+                                  && s->color_va == ddg_batch_target
+                                  && (!ddg_batch_of || (b->texture
+                                      && b->texture->offset == ddg_batch_of))))) {
         const Nv2aTexture *t = b->texture;
         DDG_LOG("batch %u verts tex=%s off=0x%08X %ux%u fmt=0x%02X lv=%u filt=0x%08X "
                 "t1=%s t2=%s t3=%s blend=%u src=%u dst=%u depth=%u mask=0x%08X\n",
