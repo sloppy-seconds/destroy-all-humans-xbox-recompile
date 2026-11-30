@@ -4105,3 +4105,45 @@ Fix, in order of preference:
   happens to be.
 - `[READ]` logging is capped at 500 lines; the fd position is the only
   trustworthy measure of where reading stopped.
+
+## The APU fix landed: real bug, but it was not the stall (2026-12-01)
+
+The decoder fix is committed in the fork as `a4fcd4d`. It works, and the
+measurement comes from a core dump rather than a guess:
+
+| | before | after |
+|---|---|---|
+| `[MMIO] undecodable` lines | 1 | 0 |
+| `g_state->regs[NV_PAPU_SECTL]` | `0x0` | `0xf` |
+| `g_state->regs[NV_PAPU_SSL]` | `0x0` | `0x800` |
+| threads parked in `KeStallExecutionProcessor` | 1 | 0 |
+
+The guest's sequencer programming now reaches the model and the audio wedge is
+gone. **The level load still stalls at exactly 16,712,197 bytes.** The chain
+above was a genuine defect on the path, not the cause of the stall.
+
+What the stall looks like now, caught by attaching the instant the fd position
+stops moving (`/var/tmp/catch_stall.sh`):
+
+- The game loop is alive: the per-frame manager tick `sub_0005A3C0` runs.
+- The main thread now reaches the loading state machine:
+  `sub_0005A3C0 -> sub_000DAEC0 -> sub_000DE9F0 -> sub_000F0CE0 -> sub_000F09A0 -> sub_000D51D0`.
+  `sub_000DAEC0` is the switch that dispatches the stream consumer, so that path
+  is being entered now; it was not before.
+- Inside it, `sub_000D51D0` executes a `rep stosd` with `edi = 0xFF666742`,
+  unaligned, and faults. Guest regs at the fault: `eax=0 ecx=3 edx=0xC
+  esi=edi=0xFF666742`.
+- Freeze and crash are now one event: the stream stops and the process dies
+  within seconds. Before the fix it froze and stayed frozen.
+
+The crash destinations are not random. `0xFF666742`, `0xF800F804`, `0xE73A0842`
+all sit in `0xE0000000+`, the AGP/MMIO half of the Xbox map, and nothing in the
+memory layout maps an AGP aperture there -- `0xFE000000` is kernel thunks and
+`0xFE800000` is APU MMIO. A fill aimed at the aperture faults instead of landing.
+Current lead: either the title streams level data into an aperture we do not
+provide, or a pointer that should name RAM is getting a high byte set upstream.
+
+Retracting an earlier note: the stall position is **deterministic** at
+16,712,197 across every run. "Varies between runs" compared it against
+11,594,044, which was the menu stream going idle, not a level load. A
+deterministic offset points at data, not a race.
