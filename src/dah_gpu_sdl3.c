@@ -354,6 +354,8 @@ static int s_win_dead;
 static volatile int s_new_frame;   /* set by the executor, drained by the window thread */
 static uint32_t s_win_w, s_win_h;  /* window size, fixed at creation */
 static unsigned long s_presents;
+static uint64_t s_fps_last;
+static unsigned long s_fps_n;
 
 static uint32_t env_u32(const char *name, uint32_t dflt)
 {
@@ -440,11 +442,26 @@ static void *win_thread(void *arg)
         return NULL;
     }
     for (;;) {
+        uint64_t now;
         SDL_PumpEvents();
         pump_keys();
         if (s_new_frame) {
             s_new_frame = 0;
             present_fb();
+        }
+        /* Frame rate in the title bar: watching it is the quickest way to tell
+         * "rendering slowly" from "not rendering at all", which the log's own
+         * fps line does not distinguish. */
+        now = SDL_GetTicks();
+        if (now - s_fps_last >= 500) {
+            unsigned long now_n = s_presents;
+            double fps = (now_n - s_fps_n) * 1000.0 / (double)(now - s_fps_last);
+            char title[128];
+            snprintf(title, sizeof(title),
+                     "Destroy All Humans! (static recomp) - %.1f fps", fps);
+            SDL_SetWindowTitle(s_win, title);
+            s_fps_last = now;
+            s_fps_n = now_n;
         }
         SDL_Delay(8);
     }
@@ -507,6 +524,8 @@ static int window_init(void)
     }
     fprintf(stderr, "[GPU] window open %ux%u from VA 0x%08X pitch %u\n",
             s_fb_w, s_fb_h, s_fb_va, s_fb_pitch);
+    s_fps_last = SDL_GetTicks();
+    s_fps_n = s_presents;
     s_win_w = s_fb_w * scale;
     s_win_h = s_fb_h * scale;
     return 1;
