@@ -482,6 +482,8 @@ static int ddg_depth_clear_each = 1;
 static int ddg_probe_on;
 static float ddg_probe_x, ddg_probe_y;
 static int ddg_probe_hits;
+static uint32_t ddg_dump_target;
+static unsigned long ddg_dump_tgt_n;
 static int ddg_cur_idx = -1;
 static int ddg_vert_log;
 static float ddg_batch_rhw;
@@ -2110,6 +2112,8 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
        * identify the Earth batch started from a texture address, and every
        * texture-address identification so far has been wrong. This starts from the
        * pixel instead. */
+      { const char *dt = getenv("DAH_GPU_DUMP_TARGET");
+        if (dt && dt[0]) ddg_dump_target = (uint32_t)strtoul(dt, NULL, 0); }
       { const char *pp = getenv("DAH_GPU_PROBE");
         if (pp && pp[0]) {
             float ax = 0.0f, ay = 0.0f;
@@ -2621,6 +2625,16 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     { static int p2 = 0; if (!p2) { p2 = 1; DDG_LOG("primitives drawn\n"); } }
     { static int q3 = 0; if (!q3) { q3 = 1; DDG_LOG("sampler bind + draw returned\n"); } }
     SDL_EndGPURenderPass(rp);
+    /* Read a chosen target back right after a draw into it, rather than at flip.
+     * 0x80606000 takes more draws than either front buffer and reads black at flip;
+     * this separates "nothing landed" from "it landed and was cleared or overwritten
+     * later". */
+    if (ddg_dump_target && s->color_va == ddg_dump_target &&
+        (ddg_dump_tgt_n++ % 400) == 0) {
+        char tl[32];
+        snprintf(tl, sizeof tl, "tgt-%08X", ddg_dump_target);
+        ddg_download_ppm(ddg_rt, s->width, s->height, 4, tl);
+    }
     if (stage == 4) { stage = 5; DDG_LOG("render pass ended\n"); }
     /* The fence is what makes the ring honest: the slot's buffers may not be
      * written again until this submit is done reading them. */
