@@ -444,6 +444,9 @@ static int ddg_max_tex = 4;
 static int ddg_skip_multi;
 static uint32_t ddg_only_tex;
 static int ddg_feedback;
+static int ddg_vert_log;
+static float ddg_batch_rhw;
+static int ddg_vert_log_n;
 static unsigned long ddg_n_feedback;
 static int ddg_tex_dup;
 /* Per-batch blend state, or the old fixed SRC_ALPHA / ONE_MINUS_SRC_ALPHA for
@@ -1222,10 +1225,54 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
     }
 
     d = ddg_stage;
+    /* Highest rhw in the batch: 1.0 throughout means pre-transformed (HUD, text),
+     * anything below means the title produced perspective vertices and w has to be
+     * divided back out. Computed once, before the loop, so it cannot drift with i. */
+    {
+        uint32_t k;
+        ddg_batch_rhw = 0.0f;
+        for (k = 0; k < n; k++)
+            if (b->vertices[k].rhw > ddg_batch_rhw)
+                ddg_batch_rhw = b->vertices[k].rhw;
+    }
     for (i = 0; i < n; i++) {
         const Nv2aVertex *v = &b->vertices[i];
         uint32_t c = v->diffuse;
         f = (float *)d;
+        /* Bounds over the raw window-space positions, for the isolated batch set.
+         * Vertices arrive already in surface pixels with z in 0..1, so "did this
+         * batch land on screen" is answerable directly from these -- no GPU
+         * readback needed, and unlike the rasteriser's own counters this is
+         * observing the data the GPU path actually receives. */
+        if (ddg_vert_log && ddg_vert_log_n < 40 && ddg_batch_rhw < 0.999f) {
+            float xmin = 1e30f, xmax = -1e30f, ymin = 1e30f, ymax = -1e30f;
+            float zmin = 1e30f, zmax = -1e30f;
+            float rmin = 1e30f, rmax = -1e30f;
+            uint32_t j, nan = 0, off = 0;
+            for (j = 0; j < n; j++) {
+                const Nv2aVertex *w2 = &b->vertices[j];
+                if (!(w2->x == w2->x) || !(w2->y == w2->y) || !(w2->z == w2->z)) {
+                    nan++;
+                    continue;
+                }
+                if (w2->x < xmin) xmin = w2->x;
+                if (w2->x > xmax) xmax = w2->x;
+                if (w2->y < ymin) ymin = w2->y;
+                if (w2->y > ymax) ymax = w2->y;
+                if (w2->z < zmin) zmin = w2->z;
+                if (w2->z > zmax) zmax = w2->z;
+                if (w2->rhw < rmin) rmin = w2->rhw;
+                if (w2->rhw > rmax) rmax = w2->rhw;
+                if (w2->x < 0.0f || w2->x > (float)s->width ||
+                    w2->y < 0.0f || w2->y > (float)s->height)
+                    off++;
+            }
+            DDG_LOG("verts n=%u surf=%ux%u x=%.1f..%.1f y=%.1f..%.1f z=%.4f..%.4f "
+                    "rhw=%.7g..%.7g nan=%u off-surface=%u\n",
+                    n, s->width, s->height, xmin, xmax, ymin, ymax, zmin, zmax,
+                    rmin, rmax, nan, off);
+            ddg_vert_log_n++;
+        }
         /* Surface pixels -> Vulkan NDC. NV2A window coordinates have y growing
          * downward from the top row, and so does a Vulkan framebuffer, so this
          * LOOKS like it needs no flip -- but the picture came out upside down,
@@ -1891,6 +1938,8 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         if (ot && ot[0]) ddg_only_tex = (uint32_t)strtoul(ot, NULL, 0); }
       { const char *fb = getenv("DAH_GPU_FEEDBACK");
         if (fb && fb[0]) ddg_feedback = (int)strtol(fb, NULL, 0); }
+      { const char *vl = getenv("DAH_GPU_VERT_LOG");
+        if (vl && vl[0]) ddg_vert_log = (int)strtol(vl, NULL, 0); }
       { const char *bl = getenv("DAH_GPU_MAX_TEX");
         if (bl && bl[0]) { ddg_max_tex = (int)strtoul(bl, NULL, 0);
                            if (ddg_max_tex < 1) ddg_max_tex = 1;
