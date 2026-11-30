@@ -571,3 +571,48 @@ persistence and correct ordering rather than deletion.
 
 Narrow next test: with feedback on, dump the target being sampled at bind time — empty
 means ordering, full means the wrong texture is bound.
+
+## Conclusion: the missing ocean is a coherence problem, not a bug to find
+
+Several rounds were spent on "the Earth shows no ocean". It is now closed as fully
+characterised, and the answer is not a bug in the renderer.
+
+**The chain, measured end to end.** The Earth's ocean is drawn by a four-texture batch
+(stage 0 `0x826EDE00`, ~1,526 instances) whose stages 1 and 2 sample the offscreen
+surface `0x80799000`. That surface is filled by a blit from `0x80606000`, which is in
+turn filled from the front buffers and from `0x80799000`. In GPU mode all four surfaces
+are **empty in guest memory** — the CPU rasteriser is idle, so nothing writes the
+framebuffer back — so every blit in that chain copies nothing, and the ocean modulates
+against black and outputs zero.
+
+**Why the obvious fixes are not available.**
+
+- *Writeback at flip* (`DAH_GPU_WRITEBACK`) lands correctly in guest memory, verified by
+  readback, but is structurally too late: the title clears, draws and blits within one
+  frame, all before the flip.
+- *Cache bypass* (`DAH_GPU_TEX_NOCACHE`) does refresh stale empty surface copies — it
+  moved one probe pixel from (33,30,29) to (100,93,88) — but the Earth crop stays
+  red-dominant (`r 0.124 g 0.104 b 0.105`) against the CPU's blue-dominant
+  (`r 0.075 g 0.196 b 0.317`). No ocean.
+- *Live-target binding* (`DAH_GPU_FEEDBACK`) is the only mechanism that can supply
+  in-frame contents. Bisected with `DAH_GPU_FEEDBACK_ONLY`, exactly one surface makes it
+  catastrophic: binding `0x80606000` live drops the frame mean 0.0996 → 0.0096, while
+  binding the other three is harmless. The reason is 1,036 six-vertex full-screen quads
+  that sample `0x80606000` and write the front buffer, some with blending disabled —
+  they paint the near-empty texture opaquely over the whole scene.
+- Excluding that one surface (`DAH_GPU_FEEDBACK_NOT`) keeps the frame whole and changes
+  nothing about the ocean.
+
+**The circularity.** The surface whose live contents would complete the blit chain is the
+same surface whose live contents wipe the frame. Filling the chain and not destroying the
+scene are one problem: the composite passes must produce real contents, and they cannot,
+because their inputs are their own outputs. Fixing it needs a design decision about
+in-frame surface coherence — for example making the composite passes render correctly
+before anything samples them, or keeping guest framebuffers coherent by running the CPU
+rasteriser alongside, which costs the performance the GPU path exists to gain.
+
+**What was fixed on the way, all of it real:** texture wrap modes now honoured (the Earth
+gained its cloud layer), a DXT re-upload that overwrote correct textures with garbage, a
+transfer-buffer and texture-cache use-after-free, depth ordering, per-batch blend state,
+the register-combiner translator, and a combiner pipeline cache that returned a silently
+wrong program on overflow.
