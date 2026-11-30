@@ -25,6 +25,7 @@
  * away from the known-good path.
  */
 
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -423,7 +424,7 @@ static int ddg_tex_log;
 static int ddg_batch_log;
 static int ddg_bind_log;
 static int ddg_pipe_log = 24;
-static int ddg_max_tex = 1;
+static int ddg_max_tex = 4;
 /* Multi-stage sampling is compiled and reachable via DAH_GPU_MAX_TEX, but it is
  * not the default, and it should stay that way until the combiner is modelled.
  * Measured here: 98801 of 103207 title-screen batches carry four stages, and
@@ -643,7 +644,308 @@ static int ddg_blend_index(const Nv2aRenderState *st)
     return ddg_blend_n;
 }
 
-static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
+/* ------------------------------------------------------------------------
+ * Register combiner -> GLSL.
+ *
+ * NV2A does not combine texture stages with a fixed rule. The title writes a
+ * program into the ICW/OCW registers -- up to eight general stages, each
+ * computing A*B + C*D from a 16-entry register file with per-input mapping and
+ * per-output scale/bias, then a final combiner -- and that program is what
+ * produces the pixel. nv2a_combiner.c already interprets it for the CPU
+ * rasteriser; this emits the same arithmetic as GLSL so the GPU agrees.
+ *
+ * It mirrors nv2a_rc_eval statement for statement rather than approximating it:
+ * matching the CPU path is the whole point, and the CPU path is what looks
+ * right. Constants are baked into the source instead of passed as uniforms --
+ * the program is constant for a batch and the pipeline is cached per program
+ * anyway, so a uniform would only add plumbing.
+ *
+ * Two inputs the vertex path does not carry yet: v1 (secondary vertex colour)
+ * is aliased to v0 and fog reads as zero. A program that leans on either will
+ * be wrong, and the log says which one it was.
+ * ---------------------------------------------------------------------- */
+
+#define DDG_RC_SRC_MAX 24576
+#define DDG_RC_PIPE_MAX 96
+
+typedef struct {
+    uint32_t hash;
+    SDL_GPUGraphicsPipeline *pipe;
+    SDL_GPUShader *fs;
+} DdgRcPipe;
+
+static DdgRcPipe ddg_rc_pipes[DDG_RC_PIPE_MAX];
+static int ddg_rc_n;
+/* The register combiner, emitted as GLSL. On by default: it is what the CPU
+ * rasteriser does, and on the title screen it is measurably better than the
+ * guessed combine -- the saucer, console and text come out as objects instead
+ * of static. DAH_GPU_COMBINE_RC=0 falls back to the guessed multi-stage shader
+ * for comparison. */
+static int ddg_rc_enable = 1;
+static int ddg_rc_log;
+
+static uint32_t ddg_rc_hash(const Nv2aCombiner *rc)
+{
+    const uint8_t *p = (const uint8_t *)rc;
+    uint32_t h = 2166136261u;
+    size_t i;
+    for (i = 0; i < sizeof *rc; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+/* snprintf that gives up rather than writing past the end; the caller checks
+ * the pointer came back NULL. */
+static char *ddg_emit(char *p, char *end, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+
+static char *ddg_emit(char *p, char *end, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+    if (!p || p >= end)
+        return NULL;
+    va_start(ap, fmt);
+    n = vsnprintf(p, (size_t)(end - p), fmt, ap);
+    va_end(ap);
+    if (n < 0 || p + n >= end)
+        return NULL;
+    return p + n;
+}
+
+static char *ddg_rc_const(char *p, char *end, const char *lhs, uint32_t c)
+{
+    /* nv2a_rc_unpack: alpha is the top byte, then r, g, b. */
+    return ddg_emit(p, end, "%s = vec4(%u, %u, %u, %u) / 255.0;\n", lhs,
+                    (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, c >> 24);
+}
+
+/* Emitted-expression builders. Each writes one GLSL expression; the indices
+ * match the switch in map_in() / map_out() so the two stay comparable. */
+static void rc_rgb_expr(char *b, size_t cap, uint32_t byte)
+{
+    snprintf(b, cap, "m%u(R[%u].%s)", (byte >> 5) & 7, byte & 0xF,
+             (byte & 0x10) ? "xxx" : "xyz");
+}
+
+static void rc_alpha_expr(char *b, size_t cap, uint32_t byte)
+{
+    snprintf(b, cap, "a%u(R[%u].%s)", (byte >> 5) & 7, byte & 0xF,
+             (byte & 0x10) ? "a" : "b");
+}
+
+static void rc_mapout_expr(char *b, size_t cap, const char *e, uint32_t m)
+{
+    switch (m) {
+    case 0x08: snprintf(b, cap, "((%s) - 0.5)", e); break;
+    case 0x10: snprintf(b, cap, "((%s) * 2.0)", e); break;
+    case 0x18: snprintf(b, cap, "(((%s) - 0.5) * 2.0)", e); break;
+    case 0x20: snprintf(b, cap, "((%s) * 4.0)", e); break;
+    case 0x30: snprintf(b, cap, "((%s) * 0.5)", e); break;
+    default:   snprintf(b, cap, "(%s)", e); break;
+    }
+}
+
+/* The final combiner's v1 + r0 sum, one component at a time. */
+static void rc_sum_expr(char *b, size_t cap, uint32_t ff, const char *c)
+{
+    char a[64], d[64];
+    snprintf(a, sizeof a, (ff & 0x40) ? "(1.0 - R[5].%s)" : "R[5].%s", c);
+    snprintf(d, sizeof d, (ff & 0x20) ? "(1.0 - R[12].%s)" : "R[12].%s", c);
+    if (ff & 0x80)
+        snprintf(b, cap, "clamp(%s + %s, 0.0, 1.0)", a, d);
+    else
+        snprintf(b, cap, "(%s + %s)", a, d);
+}
+
+static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
+{
+    char *p = out, *end = out + cap;
+    uint32_t n = rc->control & 0xFF, flags = rc->control >> 8, s;
+    char rv[4][80], av[4][80], PAB[160], PCD[160], SUM[224], MO[288];
+    int k, i;
+    static const char *const comp[3] = { "x", "y", "z" };
+
+    if (!(p = ddg_emit(p, end,
+            "#version 450\n"
+            "layout(location = 0) in vec4 vCol;\n"
+            "layout(location = 1) in vec2 vUV;\n")))
+        return 0;
+    for (k = 0; k < ntex && k < 4; k++)
+        if (!(p = ddg_emit(p, end,
+                "layout(set = 2, binding = %d) uniform sampler2D s%d;\n", k, k)))
+            return 0;
+    if (!(p = ddg_emit(p, end,
+            "layout(location = 0) out vec4 oCol;\n"
+            "vec3 m0(vec3 x){return max(x,vec3(0.0));}\n"
+            "vec3 m1(vec3 x){return 1.0-clamp(x,vec3(0.0),vec3(1.0));}\n"
+            "vec3 m2(vec3 x){return 2.0*max(x,vec3(0.0))-1.0;}\n"
+            "vec3 m3(vec3 x){return -2.0*max(x,vec3(0.0))+1.0;}\n"
+            "vec3 m4(vec3 x){return max(x,vec3(0.0))-0.5;}\n"
+            "vec3 m5(vec3 x){return -max(x,vec3(0.0))+0.5;}\n"
+            "vec3 m6(vec3 x){return x;}\n"
+            "vec3 m7(vec3 x){return -x;}\n"
+            "float a0(float x){return max(x,0.0);}\n"
+            "float a1(float x){return 1.0-clamp(x,0.0,1.0);}\n"
+            "float a2(float x){return 2.0*max(x,0.0)-1.0;}\n"
+            "float a3(float x){return -2.0*max(x,0.0)+1.0;}\n"
+            "float a4(float x){return max(x,0.0)-0.5;}\n"
+            "float a5(float x){return -max(x,0.0)+0.5;}\n"
+            "float a6(float x){return x;}\n"
+            "float a7(float x){return -x;}\n"
+            "void main(void){\n"
+            "vec4 R[16];\n"
+            "for (int i = 0; i < 16; i++) R[i] = vec4(0.0);\n"
+            "R[4] = vCol;\n"
+            /* No secondary vertex colour reaches the vertex path yet, so v1
+             * aliases v0. A program that means them differently is wrong here
+             * and the batch log names it. */
+            "R[5] = vCol;\n")))
+        return 0;
+    for (k = 0; k < ntex && k < 4; k++)
+        if (!(p = ddg_emit(p, end, "R[%d] = texture(s%d, vUV);\n", 8 + k, k)))
+            return 0;
+    if (!(p = ddg_emit(p, end, "R[12].w = %s;\n",
+            (rc->stage_program & 0x1F) ? "R[8].w" : "1.0")))
+        return 0;
+
+    if (n > 8)
+        n = 8;
+    for (s = 0; s < n; s++) {
+        uint32_t icw = rc->color_icw[s], ocw = rc->color_ocw[s];
+        uint32_t aicw = rc->alpha_icw[s], aocw = rc->alpha_ocw[s];
+        uint32_t fl = ocw >> 12, afl = aocw >> 12;
+
+        if (!(p = ddg_rc_const(p, end, "R[1]",
+                               rc->factor0[(flags & 0x010) ? s : 0])) ||
+            !(p = ddg_rc_const(p, end, "R[2]",
+                               rc->factor1[(flags & 0x100) ? s : 0])) ||
+            !(p = ddg_emit(p, end, "bool mux%u = %s;\n", s,
+                  (flags & 1) ? "(R[12].w >= 0.5)"
+                              : "((int(R[12].w * 255.0) & 1) != 0)")))
+            return 0;
+
+        for (i = 0; i < 4; i++) {
+            rc_rgb_expr(rv[i], sizeof rv[i], icw >> (24 - 8 * i));
+            rc_alpha_expr(av[i], sizeof av[i], aicw >> (24 - 8 * i));
+        }
+        if (!(p = ddg_emit(p, end,
+                "vec3 A%u = %s;\nvec3 B%u = %s;\nvec3 C%u = %s;\nvec3 D%u = %s;\n"
+                "float aA%u = %s;\nfloat aB%u = %s;\nfloat aC%u = %s;\n"
+                "float aD%u = %s;\n",
+                s, rv[0], s, rv[1], s, rv[2], s, rv[3],
+                s, av[0], s, av[1], s, av[2], s, av[3])))
+            return 0;
+
+        if (fl & 2)
+            snprintf(PAB, sizeof PAB, "vec3(dot(A%u,B%u))", s, s);
+        else
+            snprintf(PAB, sizeof PAB, "(A%u*B%u)", s, s);
+        if (fl & 1)
+            snprintf(PCD, sizeof PCD, "vec3(dot(C%u,D%u))", s, s);
+        else
+            snprintf(PCD, sizeof PCD, "(C%u*D%u)", s, s);
+        if (fl & 4)
+            snprintf(SUM, sizeof SUM, "(mux%u ? %s : %s)", s, PCD, PAB);
+        else
+            snprintf(SUM, sizeof SUM, "(%s + %s)", PAB, PCD);
+
+        rc_mapout_expr(MO, sizeof MO, PAB, fl & 0x38);
+        if (!(p = ddg_emit(p, end, "vec3 ab%u = clamp(%s, vec3(-1.0), vec3(1.0));\n", s, MO)))
+            return 0;
+        rc_mapout_expr(MO, sizeof MO, PCD, fl & 0x38);
+        if (!(p = ddg_emit(p, end, "vec3 cd%u = clamp(%s, vec3(-1.0), vec3(1.0));\n", s, MO)))
+            return 0;
+        rc_mapout_expr(MO, sizeof MO, SUM, fl & 0x38);
+        if (!(p = ddg_emit(p, end, "vec3 ms%u = clamp(%s, vec3(-1.0), vec3(1.0));\n", s, MO)))
+            return 0;
+
+        snprintf(PAB, sizeof PAB, "(aA%u*aB%u)", s, s);
+        snprintf(PCD, sizeof PCD, "(aC%u*aD%u)", s, s);
+        if (afl & 4)
+            snprintf(SUM, sizeof SUM, "(mux%u ? %s : %s)", s, PCD, PAB);
+        else
+            snprintf(SUM, sizeof SUM, "(%s + %s)", PAB, PCD);
+
+        rc_mapout_expr(MO, sizeof MO, PAB, afl & 0x38);
+        if (!(p = ddg_emit(p, end, "float aab%u = clamp(%s, -1.0, 1.0);\n", s, MO)))
+            return 0;
+        rc_mapout_expr(MO, sizeof MO, PCD, afl & 0x38);
+        if (!(p = ddg_emit(p, end, "float acd%u = clamp(%s, -1.0, 1.0);\n", s, MO)))
+            return 0;
+        rc_mapout_expr(MO, sizeof MO, SUM, afl & 0x38);
+        if (!(p = ddg_emit(p, end, "float ams%u = clamp(%s, -1.0, 1.0);\n", s, MO)))
+            return 0;
+
+        /* Destinations, in the interpreter's order: ab, cd, ms, then alpha.
+         * Blue-to-alpha also writes the destination's alpha. */
+        if ((ocw >> 4) & 0xF) {
+            uint32_t d = (ocw >> 4) & 0xF;
+            if (!(p = ddg_emit(p, end, "R[%u].xyz = ab%u;\n", d, s)) ||
+                ((fl & 0x80) && !(p = ddg_emit(p, end, "R[%u].w = ab%u.z;\n", d, s))))
+                return 0;
+        }
+        if (ocw & 0xF) {
+            uint32_t d = ocw & 0xF;
+            if (!(p = ddg_emit(p, end, "R[%u].xyz = cd%u;\n", d, s)) ||
+                ((fl & 0x40) && !(p = ddg_emit(p, end, "R[%u].w = cd%u.z;\n", d, s))))
+                return 0;
+        }
+        if ((ocw >> 8) & 0xF) {
+            if (!(p = ddg_emit(p, end, "R[%u].xyz = ms%u;\n",
+                               (ocw >> 8) & 0xF, s)))
+                return 0;
+        }
+        if ((aocw >> 4) & 0xF &&
+            !(p = ddg_emit(p, end, "R[%u].w = aab%u;\n", (aocw >> 4) & 0xF, s)))
+            return 0;
+        if ((aocw & 0xF) &&
+            !(p = ddg_emit(p, end, "R[%u].w = acd%u;\n", aocw & 0xF, s)))
+            return 0;
+        if (((aocw >> 8) & 0xF) &&
+            !(p = ddg_emit(p, end, "R[%u].w = ams%u;\n", (aocw >> 8) & 0xF, s)))
+            return 0;
+        /* Register 0 is zero whatever was written to it. */
+        if (!(p = ddg_emit(p, end, "R[0] = vec4(0.0);\n")))
+            return 0;
+    }
+
+    if (rc->final0 || rc->final1) {
+        uint32_t f0 = rc->final0, f1 = rc->final1, ff = f1 & 0xFF;
+
+        if (!(p = ddg_rc_const(p, end, "R[1]", rc->final_c0)) ||
+            !(p = ddg_rc_const(p, end, "R[2]", rc->final_c1)))
+            return 0;
+        for (i = 0; i < 3; i++) {
+            rc_sum_expr(MO, sizeof MO, ff, comp[i]);
+            if (!(p = ddg_emit(p, end, "R[14].%s = %s;\n", comp[i], MO)))
+                return 0;
+        }
+        rc_rgb_expr(rv[0], sizeof rv[0], f1 >> 24);
+        rc_rgb_expr(rv[1], sizeof rv[1], f1 >> 16);
+        if (!(p = ddg_emit(p, end, "R[15].xyz = (%s) * (%s);\nR[15].w = 0.0;\n",
+                           rv[0], rv[1])))
+            return 0;
+        for (i = 0; i < 4; i++)
+            rc_rgb_expr(rv[i], sizeof rv[i], f0 >> (24 - 8 * i));
+        rc_alpha_expr(av[0], sizeof av[0], f1 >> 8);
+        /* D + mix(C, B, A), alpha from G. */
+        if (!(p = ddg_emit(p, end,
+                "vec4 O = vec4(%s + %s * (vec3(1.0) - %s) + %s * %s, %s);\n"
+                "oCol = clamp(O, vec4(0.0), vec4(1.0));\n",
+                rv[3], rv[2], rv[0], rv[1], rv[0], av[0])))
+            return 0;
+    } else if (!(p = ddg_emit(p, end,
+                   "oCol = clamp(R[12], vec4(0.0), vec4(1.0));\n")))
+        return 0;
+
+    return p && ddg_emit(p, end, "}\n") ? 1 : 0;
+}
+
+static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
+                                            const Nv2aCombiner *rc)
 {
     SDL_GPUVertexBufferDescription vbd = {
         .slot = 0, .pitch = DDG_VB_STRIDE,
@@ -656,7 +958,10 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
     };
     SDL_GPUColorTargetDescription target;
     SDL_GPUGraphicsPipelineCreateInfo ci;
-    int key;
+    SDL_GPUShader *rc_fs = NULL;
+    static char rc_src[DDG_RC_SRC_MAX];
+    uint32_t rc_hash = 0;
+    int key, i;
 
     /* A pass with no depth attachment cannot use a pipeline that declares one,
      * so the switch removes it from the pipeline as well as from the pass. */
@@ -671,6 +976,24 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
 
     if (ddg_pipes[key])
         return ddg_pipes[key];
+
+    /* The combiner path caches on the program itself: two batches with the same
+     * program want the same pipeline however they differ elsewhere, and the
+     * register block is a better key than anything derived from it. */
+    if (ddg_rc_enable && rc) {
+        rc_hash = ddg_rc_hash(rc);
+        for (i = 0; i < ddg_rc_n; i++)
+            if (ddg_rc_pipes[i].hash == rc_hash &&
+                ddg_rc_pipes[i].pipe)
+                return ddg_rc_pipes[i].pipe;
+        if (!ddg_rc_emit(rc, tex < 4 ? tex : 4, rc_src, sizeof rc_src)) {
+            if (ddg_rc_log > 0) {
+                ddg_rc_log--;
+                DDG_LOG("rc: emit failed or too big (control=0x%08X)\n", rc->control);
+            }
+            rc_hash = 0;
+        }
+    }
 
     memset(&target, 0, sizeof target);
     target.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
@@ -701,7 +1024,27 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
 
     memset(&ci, 0, sizeof ci);
     ci.vertex_shader = ddg_vs;
-    ci.fragment_shader = ddg_col_flat ? ddg_fs_col
+    if (rc_hash) {
+        if (!ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, rc_src,
+                         tex < 4 ? tex : 4, &rc_fs) || !rc_fs) {
+            if (ddg_rc_log > 0) {
+                ddg_rc_log--;
+                DDG_LOG("rc: GLSL did not compile (control=0x%08X)\n", rc->control);
+                fputs(rc_src, stderr);
+            }
+            rc_hash = 0;
+        } else {
+            if (ddg_rc_log > 0) {
+                ddg_rc_log--;
+                DDG_LOG("rc: compiled control=0x%08X stages=%u\n",
+                        rc->control, rc->control & 0xFF);
+                fputs(rc_src, stderr);
+            }
+            ci.fragment_shader = rc_fs;
+        }
+    }
+    if (!rc_hash)
+        ci.fragment_shader = ddg_col_flat ? ddg_fs_col
                      : !tex ? ddg_fs_plain
                      : ddg_tex_flat ? ddg_fs_flat
                      : ddg_uv_debug ? ddg_fs_uv
@@ -727,6 +1070,16 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
     ci.target_info.depth_stencil_format = ddg_skip_depth
         ? SDL_GPU_TEXTUREFORMAT_INVALID : SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
     ci.target_info.has_depth_stencil_target = ddg_skip_depth ? false : true;
+
+    if (rc_hash) {
+        if (ddg_rc_n < DDG_RC_PIPE_MAX) {
+            ddg_rc_pipes[ddg_rc_n].hash = rc_hash;
+            ddg_rc_pipes[ddg_rc_n].fs = rc_fs;
+            ddg_rc_pipes[ddg_rc_n].pipe = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
+            ddg_rc_n++;
+        }
+        return ddg_rc_pipes[ddg_rc_n - 1].pipe;
+    }
 
     ddg_pipes[key] = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
     if (ddg_pipes[key] && ddg_pipe_log > 0) {
@@ -1385,6 +1738,9 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         ddg_bind_log = (bl && bl[0]) ? (int)strtoul(bl, NULL, 0) : 0; }
       { const char *bl = getenv("DAH_GPU_BLEND_STATE");
         if (bl && bl[0]) ddg_blend_state = (int)strtol(bl, NULL, 0); }
+      { const char *rc = getenv("DAH_GPU_COMBINE_RC");
+        if (rc && rc[0]) ddg_rc_enable = (int)strtol(rc, NULL, 0);
+        ddg_rc_log = (rc && rc[0]) ? 3 : 0; }
       { const char *bl = getenv("DAH_GPU_TEX_DUP");
         ddg_tex_dup = (bl && bl[0]) ? 1 : 0; }
       { const char *bl = getenv("DAH_GPU_SKIP_MULTI");
@@ -1503,7 +1859,7 @@ if (ddg_env("DAH_GPU_SELFTEST")) do {
     bi.size = sizeof verts;
     vb = SDL_CreateGPUBuffer(ddg_dev, &bi);
 
-    pipe = ddg_pipeline(1, 0, 0);
+    pipe = ddg_pipeline(1, 0, 0, NULL);
     if (!tex || !rt || !vb || !pipe) {
         DDG_LOG("selftest: setup failed tex=%p rt=%p vb=%p pipe=%p: %s\n",
                 (void *)tex, (void *)rt, (void *)vb, (void *)pipe, SDL_GetError());
@@ -1765,7 +2121,7 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                                  ((b->state->blend_color >> 24) & 0xFFu) / 255.0f };
     }
     depth = b->state && b->state->depth_test_enable && !ddg_no_depth;
-    pipe = ddg_pipeline(ntex, blend, depth);
+    pipe = ddg_pipeline(ntex, blend, depth, b->rc);
     if (!pipe) {
         static int r2 = 0;
         if (!r2) { r2 = 1; DDG_LOG("exit 2: pipeline(textured=%d) failed\n", tex != NULL); }
