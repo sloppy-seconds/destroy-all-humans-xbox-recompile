@@ -1349,10 +1349,10 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
                 continue;
             ddg_probe_hits++;
             DDG_LOG("probe hit (%.0f,%.0f) tri#%u v=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) "
-                    "uv=(%.3f,%.3f) t0=%08X %ux%u t1=%s t2=%s t3=%s rc=%d\n",
+                    "uv=(%.3f,%.3f)(%.3f,%.3f)(%.3f,%.3f) t0=%08X %ux%u t1=%s t2=%s t3=%s rc=%d\n",
                     ddg_probe_x, ddg_probe_y, k / 3,
                     p0->x, p0->y, p1->x, p1->y, p2->x, p2->y,
-                    p0->u, p0->v,
+                    p0->u, p0->v, p1->u, p1->v, p2->u, p2->v,
                     b->texture ? b->texture->offset : 0u,
                     b->texture ? b->texture->width : 0u,
                     b->texture ? b->texture->height : 0u,
