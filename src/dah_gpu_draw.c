@@ -447,6 +447,9 @@ static int ddg_feedback;
 static int ddg_depth_map = 1;
 static float ddg_depth_clear = 1.0f;
 static int ddg_depth_clear_each = 1;
+static int ddg_probe_on;
+static float ddg_probe_x, ddg_probe_y;
+static int ddg_probe_hits;
 static int ddg_vert_log;
 static float ddg_batch_rhw;
 static int ddg_vert_log_n;
@@ -1254,6 +1257,55 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
     }
 
     d = ddg_stage;
+    /* Point-coverage probe: which batches actually draw at the chosen pixel? */
+    if (ddg_probe_on && ddg_probe_hits < 60) {
+        uint32_t k;
+        for (k = 0; k + 2 < n; k += 3) {
+            const Nv2aVertex *p0 = &b->vertices[k];
+            const Nv2aVertex *p1 = &b->vertices[k + 1];
+            const Nv2aVertex *p2 = &b->vertices[k + 2];
+            float bx0 = p0->x, bx1 = p0->x, by0 = p0->y, by1 = p0->y;
+            float d1, d2, d3;
+            if (p1->x < bx0) bx0 = p1->x;
+            if (p2->x < bx0) bx0 = p2->x;
+            if (p1->x > bx1) bx1 = p1->x;
+            if (p2->x > bx1) bx1 = p2->x;
+            if (p1->y < by0) by0 = p1->y;
+            if (p2->y < by0) by0 = p2->y;
+            if (p1->y > by1) by1 = p1->y;
+            if (p2->y > by1) by1 = p2->y;
+            if (!(ddg_probe_x >= bx0 && ddg_probe_x <= bx1 &&
+                  ddg_probe_y >= by0 && ddg_probe_y <= by1))
+                continue;
+            /* Full-screen passes (composite, post-effects) cover every pixel and
+             * would fill the log before any real geometry is seen. Skip anything
+             * spanning most of the surface. */
+            if ((bx1 - bx0) > 0.7f * (float)s->width &&
+                (by1 - by0) > 0.7f * (float)s->height)
+                continue;
+            d1 = (p1->x - p0->x) * (ddg_probe_y - p0->y) -
+                 (p1->y - p0->y) * (ddg_probe_x - p0->x);
+            d2 = (p2->x - p1->x) * (ddg_probe_y - p1->y) -
+                 (p2->y - p1->y) * (ddg_probe_x - p1->x);
+            d3 = (p0->x - p2->x) * (ddg_probe_y - p2->y) -
+                 (p0->y - p2->y) * (ddg_probe_x - p2->x);
+            if (!((d1 >= 0 && d2 >= 0 && d3 >= 0) || (d1 <= 0 && d2 <= 0 && d3 <= 0)))
+                continue;
+            ddg_probe_hits++;
+            DDG_LOG("probe hit (%.0f,%.0f) tri#%u v=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) "
+                    "uv=(%.3f,%.3f) t0=%08X %ux%u t1=%s t2=%s t3=%s rc=%d\n",
+                    ddg_probe_x, ddg_probe_y, k / 3,
+                    p0->x, p0->y, p1->x, p1->y, p2->x, p2->y,
+                    p0->u, p0->v,
+                    b->texture ? b->texture->offset : 0u,
+                    b->texture ? b->texture->width : 0u,
+                    b->texture ? b->texture->height : 0u,
+                    b->texture1 ? "yes" : "no", b->texture2 ? "yes" : "no",
+                    b->texture3 ? "yes" : "no",
+                    b->rc ? (int)((b->rc->control >> 16) & 0xF) : -1);
+            break;
+        }
+    }
     /* Highest rhw in the batch: 1.0 throughout means pre-transformed (HUD, text),
      * anything below means the title produced perspective vertices and w has to be
      * divided back out. Computed once, before the loop, so it cannot drift with i. */
@@ -2017,12 +2069,17 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
        * clear value puts the scene back is the one the title expects. */
       { const char *dc = getenv("DAH_GPU_DEPTH_CLEAR");
         if (dc && dc[0]) ddg_depth_clear = (float)strtod(dc, NULL); }
-      /* The depth target is loaded rather than cleared once it has been opened, so
-       * depth persists across frames and keeps the nearest value ever written.
-       * The title clears its zeta surface per frame; this tests whether matching
-       * that is what the depth mapping was missing. */
-      { const char *de = getenv("DAH_GPU_DEPTH_CLEAR_EACH");
-        if (de && de[0]) ddg_depth_clear_each = (int)strtol(de, NULL, 0); }
+      /* Which batches actually cover a chosen pixel, as "x,y". Every attempt to
+       * identify the Earth batch started from a texture address, and every
+       * texture-address identification so far has been wrong. This starts from the
+       * pixel instead. */
+      { const char *pp = getenv("DAH_GPU_PROBE");
+        if (pp && pp[0]) {
+            float ax = 0.0f, ay = 0.0f;
+            if (sscanf(pp, "%f%*[, ]%f", &ax, &ay) == 2) {
+                ddg_probe_x = ax; ddg_probe_y = ay; ddg_probe_on = 1;
+            }
+        } }
       { const char *bl = getenv("DAH_GPU_MAX_TEX");
         if (bl && bl[0]) { ddg_max_tex = (int)strtoul(bl, NULL, 0);
                            if (ddg_max_tex < 1) ddg_max_tex = 1;
