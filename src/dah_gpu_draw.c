@@ -442,6 +442,7 @@ static int ddg_max_tex = 4;
  * combiner program, which this back end does not read yet. Stage 0 is the best
  * available approximation, not a correct one. */
 static int ddg_skip_multi;
+static uint32_t ddg_only_tex;
 static int ddg_tex_dup;
 /* Per-batch blend state, or the old fixed SRC_ALPHA / ONE_MINUS_SRC_ALPHA for
  * every blended batch (DAH_GPU_BLEND_STATE=0).
@@ -1835,6 +1836,12 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         ddg_tex_dup = (bl && bl[0]) ? 1 : 0; }
       { const char *bl = getenv("DAH_GPU_SKIP_MULTI");
         ddg_skip_multi = (bl && bl[0]) ? 1 : 0; }
+      /* Draw only batches whose stage 0 is this guest address. Lets one texture
+       * be isolated on screen, which is the only way to tell "this batch draws
+       * the sphere correctly but a later batch covers it" from "this batch never
+       * draws the sphere at all". */
+      { const char *ot = getenv("DAH_GPU_ONLY_TEX");
+        if (ot && ot[0]) ddg_only_tex = (uint32_t)strtoul(ot, NULL, 0); }
       { const char *bl = getenv("DAH_GPU_MAX_TEX");
         if (bl && bl[0]) { ddg_max_tex = (int)strtoul(bl, NULL, 0);
                            if (ddg_max_tex < 1) ddg_max_tex = 1;
@@ -2177,6 +2184,8 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (!ddg_skip_tex) {
         const Nv2aTexture *stages[4] = { b->texture, b->texture1, b->texture2,
                                          b->texture3 };
+        if (ddg_only_tex && (!b->texture || b->texture->offset != ddg_only_tex))
+            return;
         for (int i = 0; i < 4; i++) {
             SDL_GPUTexture *g;
             if (!stages[i])
