@@ -172,6 +172,52 @@ here.
 
 (empty — add one-line questions here rather than blocking)
 
+###### Menu reached, input verified correct, and the gate is inside the game
+
+After the opaque register write the game boots through the legal splash and renders a fully
+animated main menu. Establishing what that cost required re-measuring almost everything, because
+three long-standing metrics turned out to be lying.
+
+**Three metrics that were wrong.** Flip count is vblank-paced re-presents, not progress: a run
+with 830 flips can be byte-identical for the whole duration. The honest measures are distinct
+framebuffer contents and the game's own `XInputGetState` count, which is once per frame. Second,
+"~5 fps" was an artifact of mashing the A button every 1.5 s; idle the game runs **1362 frames in
+60 s (~23 fps)**. Third, a 40-sample probe cap made the fence semaphore look frozen at ~50 when
+uncapped it tracks the game's awaited values up to 1661 -- the second time this session a capped
+probe produced a wrong global claim, after the `awk` hex bug.
+
+**What is now verified working.** Every content block opens and reads: `startup\E`, `audio\E`,
+`shell\intro`, `shell\main`, including `.dir`, `resident.pkg`, `discard.pkg` and `stream.pkg`,
+with full-length reads (`want=65592 got=65592`). The earlier note that the block loader "never
+issues the read" was simply wrong. Input is correct end to end: `Z` yields `wButtons=0x1000`,
+which is the Xbox A bit (0x1000 A, 0x2000 B, 0x4000 X, 0x8000 Y, 0x0010 Start), with
+`dwPacketNumber` incrementing on every change and `ERROR_SUCCESS` returned. Navigation works --
+the menu region is byte-identical with no input and changes with D-pad Down. With a clean
+`RECOMP_SAVE_DIR` the menu greys out `LOAD GAME` correctly, so it is reading real save state.
+
+**What is left.** A and Start are delivered and not acted on. No `sites\*` block is ever opened,
+so the level load is never requested; 5.5 minutes of A presses changes nothing, so this is a
+stuck gate, not a slow load. The heavy rendering while A is held is the menu's own scene (5.7 M
+triangles, 1.16 billion pixels), not a load -- confirmed by dumping the draw surface directly
+with `RECOMP_FB_VA=0x80204000`, which shows the same menu. Two documented leads remain: the BIK
+movies open (`logo_thq.bik`, `logo_pan.bik`) while `kernel_bridge.c:3457` states no interrupt is
+ever delivered, and the audio path showed voices stuck at `pos=1/31`. Either could park a
+"ready" flag with exactly this shape.
+
+**Also fixed here: the NV2A ack thread was burning a core.** Its loop ended in `Sleep(0)`, which
+is `sched_yield`, pinning a core at 99.4% -- and the thread it was stealing from was the software
+rasteriser the title is waiting on. `Sleep(1)` is invisible to a bit polled millions of times a
+second and freed the core. `RECOMP_WAIT_CAP_MS` was added to bound infinite waits and did **not**
+fix anything (834 vs 830 flips); it is committed with that negative result because it is the
+cheapest way to ask whether a given wait is load-bearing.
+
+**A wrong diagnosis worth recording.** The 28-byte `SaveMeta.xbx` stubs in
+`~/.local/share/xboxrecomp/UDATA/` produced a real short read (`want=280 got=26`) and looked like
+the cause. Pointing `RECOMP_SAVE_DIR` at an empty directory removed the short read and changed
+nothing about the transition. The stubs were a real anomaly and not the blocker. Using an env var
+to sidestep them also avoided touching files outside the working directory, which is the right
+shape for this kind of test regardless of whether the theory holds.
+
 ###### Option 2 landed: the tile spin is gone and the main menu renders
 
 The `/proc/self/mem` register write works. A new helper `xbox_Nv2aRegWriteOpaque()` stores a
