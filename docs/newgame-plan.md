@@ -4045,3 +4045,63 @@ must be decided from projected positions.
 
 (newest first, one line per meaningful step, with the commit hash if there was
 one)
+
+## Level-load stall: root cause (2026-12-01)
+
+The farm level load stalls deterministically: `d:\blocks\sites\farm\stream.pkg`
+stops at 16,712,197 of 18,364,424 bytes and never advances.
+
+Causal chain, each link measured:
+
+1. An undecodable trapped-MMIO instruction appears exactly once:
+   `F7 04 02 18 00 00 00` = `testl $0x18,(%edx,%eax,1)` at `0xFE802000`.
+   `0x18` is `NV_PAPU_SECTL_XCNTMODE`. The shared decoder in
+   `src/platform/mmio_decode.h` accounts for a SIB byte when measuring
+   instruction length but does not service the SIB form of TEST-immediate.
+2. `xbox_PosixMmioFault()` cannot decode it, so it takes the documented gap
+   path (`xbox_memory_layout.c:955`) and makes the whole page
+   `PROT_READ|PROT_WRITE` so the title survives.
+3. That page now holds the APU register block. Every later guest access to it
+   lands in plain RAM and never reaches the APU model. This is why exactly one
+   "undecodable" line appears: after the first, nothing faults any more.
+4. Confirmed at the stall by reading the model directly:
+   `g_state->regs[NV_PAPU_SECTL]=0`, `regs[NV_PAPU_SSL]=0`, `regs[NV_PAPU_ISTS]=0`,
+   `set_irq=true`. The guest does write `0xFE802008` (SSL) and the SECTL block;
+   the writes are simply not observed.
+5. The APU posts `NV_PAPU_ISTS_SSLINTSTS` only when `ssl != 0` and
+   `sample_count >= ssl` and `(sectl & XCNTMODE) != OFF` (`apu_core.c:1385`).
+   With both registers stuck at zero that condition can never fire.
+6. `CMcpxAPU_ServiceDeferredCommandsLow` (guest, `sub_001F0D51`) writes SSL and
+   then loops on `KeStallExecutionProcessor(10000)` waiting for the completion
+   flag. It never arrives, so the game's main thread never returns from
+   `DirectSoundDoWork`.
+7. Because the main thread never returns, it never releases the stream buffer,
+   so the streaming thread blocks in `WaitForSingleObject` and the read pointer
+   freezes.
+
+Evidence for step 6/7, not just inference: during a farm stall the game's
+per-frame manager tick `sub_0005A3C0` is called **zero** times in 22 s, and the
+main thread's stack is identical across samples taken 6 s apart, all inside
+`CMcpxAPU_ServiceDeferredCommandsLow`.
+
+Fix, in order of preference:
+
+- Teach `mmio_decode.h` the SIB form of `F7 /0` (TEST imm32). TEST's flags are
+  fully determined by the value read, so the objection in the gap comment
+  ("emulating the test without setting ZF would misbranch") does not apply to
+  this opcode: compute `value & imm`, set ZF/SF/PF, clear OF/CF, skip the
+  instruction.
+- Failing that, stop the gap path from disarming a page that contains modelled
+  registers. Making one unmodelled offset land should not silence the whole
+  4 KiB block.
+
+### Corrections to earlier notes in this file
+
+- "Stall at 11,594,044" was the **menu** stream (`d:\blocks\shell\main\stream.pkg`)
+  going idle, not a level load. Discard that number.
+- A single backtrace showing the main thread in `KeStallExecutionProcessor` is
+  not evidence of a wedge: `DirectSoundDoWork` stalls 10 ms every frame. The
+  discriminator is whether the manager tick still runs, not where the stack
+  happens to be.
+- `[READ]` logging is capped at 500 lines; the fd position is the only
+  trustworthy measure of where reading stopped.
