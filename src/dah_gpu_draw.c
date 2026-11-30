@@ -1349,7 +1349,8 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
                 continue;
             ddg_probe_hits++;
             DDG_LOG("probe hit (%.0f,%.0f) tri#%u v=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) "
-                    "uv=(%.3f,%.3f)(%.3f,%.3f)(%.3f,%.3f) t0=%08X %ux%u t1=%s t2=%s t3=%s rc=%d\n",
+                    "uv=(%.3f,%.3f)(%.3f,%.3f)(%.3f,%.3f) t0=%08X %ux%u t1=%s t2=%s t3=%s rc=%d\n"
+                    "      seq=%u blend_en=%u src=0x%X dst=0x%X eq=0x%X\n",
                     ddg_probe_x, ddg_probe_y, k / 3,
                     p0->x, p0->y, p1->x, p1->y, p2->x, p2->y,
                     p0->u, p0->v, p1->u, p1->v, p2->u, p2->v,
@@ -1358,7 +1359,12 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
                     b->texture ? b->texture->height : 0u,
                     b->texture1 ? "yes" : "no", b->texture2 ? "yes" : "no",
                     b->texture3 ? "yes" : "no",
-                    b->rc ? (int)((b->rc->control >> 16) & 0xF) : -1);
+                    b->rc ? (int)((b->rc->control >> 16) & 0xF) : -1,
+                    ddg_n_draws,
+                    b->state ? b->state->blend_enable : 0u,
+                    b->state ? b->state->blend_src : 0u,
+                    b->state ? b->state->blend_dst : 0u,
+                    b->state ? b->state->blend_eq : 0u);
             break;
         }
     }
