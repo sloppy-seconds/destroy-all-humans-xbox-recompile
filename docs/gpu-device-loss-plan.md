@@ -347,6 +347,32 @@ document has been a crop, and a crop is only as good as knowing what is inside i
 Render the crop next to the full frame and look at it before trusting its
 numbers -- that costs one command and would have caught this immediately.
 
+## Texel-direct rendering: the samplers read black, not the wrong colour
+
+`DAH_GPU_TEX_ONLY` replaces the fragment shader with `oCol = texture(t0, vUV)` --
+no vertex colour, no combiner, no blend (`DAH_GPU_NO_BLEND`) -- so what appears on
+screen is literally the texel each batch sampled. Rendered that way the frame is
+black apart from PRESS START.
+
+That inverts the question. The scene is not drawn with a wrong colour or a wrong
+combine: the samplers return black for almost every batch, and everything
+recognisable in the normal render comes from the vertex colour and the combiner's
+other inputs, not from the textures.
+
+It sharpens the earlier result rather than contradicting it. The GPU-side readback
+of the uploaded Earth map matched the CPU decode exactly, so the texture objects
+contain the right pixels. Right pixels, wrong object: the descriptor a batch binds
+is not the one holding them.
+
+So the bug is in binding, with a specific suspect. Slots are re-created when source
+bytes change (the hash cache), and a re-created slot parks its old texture for
+destruction on the ring fence. If a descriptor recorded earlier in the same command
+buffer still names the old texture, the sampler reads a destroyed image -- which on
+this driver means black -- and the Earth maps are exactly the kind of texture
+rewritten in place. To check: whether a slot re-created mid-frame can leave a bound
+descriptor pointing at the retired texture, and if so, bind the new object at
+record time instead.
+
 ## Housekeeping owed
 
 - Working tree has uncommitted changes (present-path fix, fence/target/buffer
