@@ -518,3 +518,31 @@ else about depth -- range, compare op, write enable -- has been measured and mat
   the row stride from the width; the GPU path matches it).
 - `Nv2aBackend.accepts` (toolkit `4af286c`) is the sanctioned way to hand a
   batch back to the CPU. Use it rather than latching anything off.
+
+## 2026-06-29 — the ocean, narrowed then partly walked back
+
+**What holds.** The title's texture wrap modes were never read; both samplers were
+`CLAMP_TO_EDGE`. Fixing that gave the Earth its cloud layer (`cf84de1`). The offscreen
+surfaces receive a single 6-vertex blit quad each — the 3D scene goes straight to the
+front buffers, so "rendered offscreen then composited" was never true (`ae82947`).
+Sampling the decoded texture at the probe pixel's interpolated UV, the four covering
+textures are `(0,8,16)`, `(16,16,16)`, `(0,0,0)` and — the ocean — `(229,236,243)`
+(`f3fb664`, `6030a7f`). Draw order and blend per hit: opaque dark, **opaque ocean**,
+then three additive passes. Additive cannot darken, so the ocean should survive; it does
+not, and the pixel lands at `(16,15,14)` — within a unit or two of the grey the last
+additive pass samples. With the register combiner off that pixel is `(148,118,94)`,
+close to the CPU's `(139,163,190)` (`916d400`).
+
+**What does not hold.** "Opaque passes write nothing, additive carries the image"
+(`ecc3505`) is contradicted by its own control: `ONLY_TEX=0x826EDE00` gives mean
+0.0175981 with and without `SKIP_ADDITIVE`, identical to six decimals, so that bright
+pixel comes from an opaque pass. Both measurements are real and cannot both mean what
+was claimed. The probable cause is that `ONLY_TEX` filters by returning a NULL texture,
+which changes `ntex` and therefore the pipeline chosen — so it is not "the same draws
+minus one texture". Two switches in one run producing a result that looks like the
+thing under test is the failure mode written up above, and I hit it anyway.
+
+**Next step.** A discriminator that drops one named texture from the draw without
+altering how the remaining batches compile — not `ONLY_TEX`. Then re-test whether the
+last additive pass overwrites instead of adding. The combiner translator remains the
+other live suspect, since disabling it restores the pixel.
