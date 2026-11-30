@@ -546,3 +546,28 @@ thing under test is the failure mode written up above, and I hit it anyway.
 altering how the remaining batches compile — not `ONLY_TEX`. Then re-test whether the
 last additive pass overwrites instead of adding. The combiner translator remains the
 other live suspect, since disabling it restores the pixel.
+
+## Root of the ocean chain: the surfaces are empty in guest memory
+
+Dumped what each surface contains when a batch samples it and `ddg_texture` uploads it
+from guest RAM. All four are `mean 0.0000` — front buffers and offscreen alike.
+
+In CPU mode the software rasteriser writes the framebuffer into guest RAM, so a blit
+sampling a surface gets real pixels. In GPU mode we render into SDL textures and never
+write back, so the same blit uploads zeros. That one fact explains everything measured
+since: the blits into `0x80606000`/`0x80799000` copy nothing, those surfaces read black
+at flip *and* immediately after a draw (not a clear, not a race — there was never
+anything to write), and the ocean, which modulates against `0x80799000`, outputs zero.
+"Contributes exactly nothing, not darkened" was literal.
+
+It reframes `DAH_GPU_FEEDBACK`. It was disabled for making the frame worse (0.0096 vs
+0.0995), but with guest memory known-empty, binding the render target is the only way
+these surfaces can ever be non-empty — so "worse" means the implementation is wrong,
+not the idea. Likely specific: the game blits the front buffer early in the frame,
+before the scene is drawn into it, so the copy captures a freshly cleared target rather
+than the previous frame's image the CPU path sees in guest RAM. If so this is a
+previous-frame effect (motion blur / afterimage), and feedback needs per-frame
+persistence and correct ordering rather than deletion.
+
+Narrow next test: with feedback on, dump the target being sampled at bind time — empty
+means ordering, full means the wrong texture is bound.
