@@ -347,50 +347,30 @@ document has been a crop, and a crop is only as good as knowing what is inside i
 Render the crop next to the full frame and look at it before trusting its
 numbers -- that costs one command and would have caught this immediately.
 
-## Texel-direct rendering: the samplers read black, not the wrong colour
+## Texel-direct rendering: what it shows, and a confound that invalidated the first reading
 
 `DAH_GPU_TEX_ONLY` replaces the fragment shader with `oCol = texture(t0, vUV)` --
-no vertex colour, no combiner, no blend (`DAH_GPU_NO_BLEND`) -- so what appears on
-screen is literally the texel each batch sampled. Rendered that way the frame is
-black apart from PRESS START.
+no vertex colour, no combiner -- so what appears on screen is literally the texel
+each batch sampled.
 
-That inverts the question. The scene is not drawn with a wrong colour or a wrong
-combine: the samplers return black for almost every batch, and everything
-recognisable in the normal render comes from the vertex colour and the combiner's
-other inputs, not from the textures.
+The first run of this also set `DAH_GPU_NO_BLEND`, and came back black apart from
+PRESS START. That was read as "the samplers return black" and committed as a
+finding. It was wrong. The black was the no-blend switch: with blending disabled a
+late full-screen pass writes opaquely over everything, and the frame goes black
+whatever the samplers do. Re-run with blending left on, the same texel-direct
+shader gives mean 0.79 and a recognisable scene -- saucer, console, PRESS START.
 
-It sharpens the earlier result rather than contradicting it. The GPU-side readback
-of the uploaded Earth map matched the CPU decode exactly, so the texture objects
-contain the right pixels. Right pixels, wrong object: the descriptor a batch binds
-is not the one holding them.
+So the samplers are not returning black. They return content, and that content is
+bright and noisy: the texel-direct frame is washed out and full of the same static
+seen in the decoded-texture dumps. Which is consistent with the rest of the
+measurements: the Earth map at `0x8277BF00` specifically is verified correct (our
+raw bytes decode to the CPU's exact mean), but a lot of *other* textures in the
+frame are arriving as noise.
 
-So the bug is in binding, with a specific suspect. Slots are re-created when source
-bytes change (the hash cache), and a re-created slot parks its old texture for
-destruction on the ring fence. If a descriptor recorded earlier in the same command
-buffer still names the old texture, the sampler reads a destroyed image -- which on
-this driver means black -- and the Earth maps are exactly the kind of texture
-rewritten in place. To check: whether a slot re-created mid-frame can leave a bound
-descriptor pointing at the retired texture, and if so, bind the new object at
-record time instead.
-
-Two follow-ups temper that, and both are worth writing down before anyone acts on
-the paragraph above.
-
-The re-creation suspect is weaker than it looks. The cache-hit path re-uploads into
-the *same* `SDL_GPUTexture` (`ddg_tex_upload` on the existing slot); it does not
-re-create it. Re-creation only happens when offset, colour, size or pitch change,
-which is rarer than the byte-change path.
-
-And the result conflicts with an earlier measurement. With the combiner and `v0`
-forced white, the dome region read ~0.86 -- near white. If `t0` were sampling
-black there, `out = v0 * t0` would be black, not 0.86. So the same texture appears
-to read near-white through the combiner pipeline and black through the texel-direct
-pipeline, with the same sampler count and the same binding call.
-
-That points somewhere narrower than "binding is broken": the descriptor layout or
-binding differs *per pipeline*, not per texture. Reconciling those two
-measurements is the next thing to do, and until it is done the "samplers read
-black" line should be read as "read black in the texel-direct pipeline".
+The lesson is about switching combinations, not about this bug: two diagnostic
+switches in one run can interact, and the interaction can look exactly like the
+thing being tested. Change one switch at a time, and when a result is surprising,
+look for the other switch before believing it.
 
 ## Housekeeping owed
 
