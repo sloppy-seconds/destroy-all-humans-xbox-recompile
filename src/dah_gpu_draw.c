@@ -867,6 +867,8 @@ static void rc_sum_expr(char *b, size_t cap, uint32_t ff, const char *c)
         snprintf(b, cap, "(%s + %s)", a, d);
 }
 
+static int ddg_atest_emit(char **pp, char *end);
+
 static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
 {
     char *p = out, *end = out + cap;
@@ -1040,12 +1042,22 @@ static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
         /* D + mix(C, B, A), alpha from G. */
         if (!(p = ddg_emit(p, end,
                 "vec4 O = vec4(%s + %s * (vec3(1.0) - %s) + %s * %s, %s);\n"
-                "oCol = clamp(O, vec4(0.0), vec4(1.0));\n",
+                "vec4 FC = clamp(O, vec4(0.0), vec4(1.0));\n",
                 rv[3], rv[2], rv[0], rv[1], rv[0], av[0])))
             return 0;
-    } else if (!(p = ddg_emit(p, end,
-                   "oCol = clamp(R[12], vec4(0.0), vec4(1.0));\n")))
-        return 0;
+        if (!ddg_atest_emit(&p, end))
+            return 0;
+        if (!(p = ddg_emit(p, end, "oCol = FC;\n")))
+            return 0;
+    } else {
+        if (!(p = ddg_emit(p, end,
+                       "vec4 FC = clamp(R[12], vec4(0.0), vec4(1.0));\n")))
+            return 0;
+        if (!ddg_atest_emit(&p, end))
+            return 0;
+        if (!(p = ddg_emit(p, end, "oCol = FC;\n")))
+            return 0;
+    }
 
     return p && ddg_emit(p, end, "}\n") ? 1 : 0;
 }
@@ -1054,6 +1066,54 @@ static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
  * compare_op was hardcoded to LESS_OR_EQUAL, which happens to be what this title
  * uses, so any other function would have been silently wrong. Map it, and fold it
  * into the pipeline key so two different functions cannot share a pipeline. */
+/* NV2A alpha test. SDL_GPU has no fixed-function alpha test, so it has to be a
+ * discard in the fragment shader. This title sets it on every batch sampled
+ * (atest=1, afunc=0x204 GL_GREATER, aref 1 or 64), and ignoring it means texels
+ * that should have been thrown away are blended instead -- which is exactly the
+ * shape of "the frame comes out grey where it should show sky through".
+ * Emits the test for the value about to be written. */
+static int ddg_atest_enable = 1, ddg_atest_on = 1;
+static uint32_t ddg_atest_func = 0x207, ddg_atest_ref = 0;
+static uint32_t ddg_force_ref, ddg_force_func;
+
+static int ddg_atest_emit(char **pp, char *end)
+{
+    char *p = *pp;
+    const char *op;
+    if (!ddg_atest_enable || !ddg_atest_on || ddg_atest_func == 0x207)
+        return 1;                       /* ALWAYS: nothing to test */
+    switch (ddg_atest_func) {
+    case 0x200: return ddg_emit(p, end, "discard;\n") ? 1 : 0;
+    case 0x201: op = "<";  break;
+    case 0x202: op = "eq"; break;
+    case 0x203: op = "le"; break;
+    case 0x204: op = ">";  break;
+    case 0x205: op = "ne"; break;
+    case 0x206: op = "ge"; break;
+    default:    return 1;
+    }
+    if (op[0] == 'e')
+        p = ddg_emit(p, end,
+                     "if (!(abs(FC.a * 255.0 - %u.0) < 0.5)) discard;\n",
+                     ddg_atest_ref);
+    else if (op[0] == 'n')
+        p = ddg_emit(p, end,
+                     "if ((abs(FC.a * 255.0 - %u.0) < 0.5)) discard;\n",
+                     ddg_atest_ref);
+    else if (op[0] == 'l')
+        p = ddg_emit(p, end,
+                     "if (!(FC.a * 255.0 <= %u.0)) discard;\n", ddg_atest_ref);
+    else if (op[0] == 'g')
+        p = ddg_emit(p, end,
+                     "if (!(FC.a * 255.0 >= %u.0)) discard;\n", ddg_atest_ref);
+    else
+        p = ddg_emit(p, end,
+                     "if (!(FC.a * 255.0 %s %u.0)) discard;\n",
+                     op, ddg_atest_ref);
+    *pp = p;
+    return p != NULL;
+}
+
 /* NV2A cull_face is GL_FRONT_AND_BACK 0x0408, GL_FRONT 0x0404, GL_BACK 0x0405. */
 /* Measured on the title screen, one switch at a time against the HEAD baseline
  * (mean 0.0998, px(256,240) = (216,198,185)):
@@ -1191,6 +1251,12 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
      * register block is a better key than anything derived from it. */
     if (ddg_rc_enable && rc) {
         rc_hash = ddg_rc_hash(rc);
+        /* The alpha test is baked into the emitted program, so it has to be part
+         * of what identifies that program: the same combiner with a different
+         * reference value is a different shader. */
+        if (ddg_atest_enable && ddg_atest_on && ddg_atest_func != 0x207)
+            rc_hash = rc_hash * 16777619u ^ (ddg_atest_func * 2654435761u)
+                    ^ (ddg_atest_ref * 40503u);
         for (i = 0; i < ddg_rc_n; i++)
             if (ddg_rc_pipes[i].hash == rc_hash &&
                 ddg_rc_pipes[i].pipe)
@@ -2350,7 +2416,13 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         if ((e = getenv("DAH_GPU_CULL"))) ddg_cull_on = (int)strtol(e, NULL, 0);
         if ((e = getenv("DAH_GPU_DW")))   ddg_dw_on   = (int)strtol(e, NULL, 0);
         if ((e = getenv("DAH_GPU_FACE"))) ddg_face_on = (int)strtol(e, NULL, 0);
-        if ((e = getenv("DAH_GPU_PIPE_NOCACHE"))) ddg_pipe_nocache = (int)strtol(e, NULL, 0); }
+        if ((e = getenv("DAH_GPU_PIPE_NOCACHE"))) ddg_pipe_nocache = (int)strtol(e, NULL, 0);
+        if ((e = getenv("DAH_GPU_ATEST"))) ddg_atest_on = (int)strtol(e, NULL, 0);
+        /* Force the test parameters: the way to tell "implemented and inert" from
+         * "silently not wired up" is to set a reference that discards almost
+         * everything and watch the frame go away. */
+        if ((e = getenv("DAH_GPU_ATEST_REF"))) ddg_force_ref = (uint32_t)strtol(e, NULL, 0);
+        if ((e = getenv("DAH_GPU_ATEST_FUNC"))) ddg_force_func = (uint32_t)strtol(e, NULL, 0); }
       ddg_pipe_nocache = ddg_env("DAH_GPU_PIPE_NOCACHE");
       ddg_stat = ddg_env("DAH_GPU_STAT");
       ddg_surface_nocache = ddg_env("DAH_GPU_SURFACE_NOCACHE");
@@ -2804,6 +2876,12 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         ddg_front_ccw   = ddg_face_on
             ? (b->state->front_face ? b->state->front_face == 0x0901u : 1) : 1;
         ddg_depth_write = b->state->depth_write;
+        ddg_atest_enable = b->state->alpha_test_enable;
+        ddg_atest_func   = b->state->alpha_func ? b->state->alpha_func : 0x207;
+        ddg_atest_ref    = b->state->alpha_ref & 0xFFu;
+        if (ddg_force_func) ddg_atest_func = ddg_force_func;
+        if (ddg_force_ref || ddg_force_func) ddg_atest_ref = ddg_force_ref & 0xFFu;
+        ddg_atest_enable = ddg_atest_enable || ddg_force_func;
     }
     pipe = ddg_pipeline(ntex, blend, depth, b->rc);
     if (!pipe) {
