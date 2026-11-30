@@ -433,6 +433,35 @@ looks like a measurement of the thing under test, taken from a source that is no
 observing that thing. The control run -- same measurement, unrelated input -- costs
 one command and is the only reason this got caught rather than built on.
 
+## Closing the rhw lead, and a metric that answered the wrong question
+
+The toolkit answers the `rhw` convention in its own words, in the near-plane
+clipping code: "the D3D epilogue has already divided x, y and z by w and applied the
+viewport, leaving w alone", with "screen = clip / w * scale + offset". The x,y,z a
+back end receives are finished screen coordinates. Not dividing by w is correct, so
+the contradiction between the two producer sites does not affect a back end that
+treats positions as screen space. The rhw lead is closed: there is nothing to divide.
+
+That leaves z, which the same comment says is divided and viewport-offset too -- yet
+arrives around 1,048,400 here. A depth-range question on its own, not a projection one.
+
+The other thing is a misreading of my own number. "40 perspective batches logged, 0
+on-surface" counted batches where `off-surface == 0` -- batches whose vertices are
+ALL inside the surface. A batch partly inside still rasterises; the example batch has
+356 of 1482 vertices on-surface and should draw the visible part. Large geometry
+running off an edge is normal, not a symptom. The statistic measured "how many
+batches fit entirely on screen", which was never the question, and the "the entire 3D
+scene never rasterises" conclusion drawn from it is not supported.
+
+What is still solid, from readbacks rather than statistics: both offscreen surfaces
+read back exactly black; the blue Earth textures are uploaded correctly; and the front
+buffer shows HUD and untextured geometry but no ocean-blue pixel anywhere, against
+7.13% of the CPU frame.
+
+Eighth correction. The failure was a metric answering a different question than the
+one being asked, and reading as a clean binary result -- which made it feel more
+conclusive than a fuzzy one would have.
+
 ## Housekeeping owed
 
 
