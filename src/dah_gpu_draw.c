@@ -288,6 +288,29 @@ static int ddg_ring_i;
 static SDL_GPUTexture *ddg_zombie[DDG_RING][DDG_ZOMBIE_MAX];
 static int ddg_zombie_n[DDG_RING];
 
+/* The same argument for the staging buffers. ddg_tex_upload grows the ring
+ * slot's transfer buffer when a texture will not fit, and used to release the
+ * old one right there -- but copy passes recorded earlier in this same command
+ * buffer still name it, and a command buffer is not submitted until the batch
+ * ends. Releasing it hands back memory the pending copies are going to read.
+ * Parked and destroyed on the fence instead, exactly like the textures. */
+static SDL_GPUTransferBuffer *ddg_zombie_tb[DDG_RING][DDG_ZOMBIE_MAX];
+static int ddg_zombie_tb_n[DDG_RING];
+
+static void ddg_retire_transfer_buffer(SDL_GPUTransferBuffer *tb)
+{
+    int n = ddg_zombie_tb_n[ddg_ring_i];
+
+    if (!tb)
+        return;
+    if (n < DDG_ZOMBIE_MAX) {
+        ddg_zombie_tb[ddg_ring_i][n] = tb;
+        ddg_zombie_tb_n[ddg_ring_i] = n + 1;
+        return;
+    }
+    SDL_ReleaseGPUTransferBuffer(ddg_dev, tb);
+}
+
 static void ddg_retire_texture(SDL_GPUTexture *tex)
 {
     int n = ddg_zombie_n[ddg_ring_i];
@@ -326,6 +349,9 @@ static int ddg_ring_slot(void)
     for (int i = 0; i < ddg_zombie_n[ddg_ring_i]; i++)
         SDL_ReleaseGPUTexture(ddg_dev, ddg_zombie[ddg_ring_i][i]);
     ddg_zombie_n[ddg_ring_i] = 0;
+    for (int i = 0; i < ddg_zombie_tb_n[ddg_ring_i]; i++)
+        SDL_ReleaseGPUTransferBuffer(ddg_dev, ddg_zombie_tb[ddg_ring_i][i]);
+    ddg_zombie_tb_n[ddg_ring_i] = 0;
     return 1;
 }
 
@@ -833,7 +859,7 @@ static int ddg_tex_upload(SDL_GPUCommandBuffer *cmd, DdgTex *sl,
          * buffer already recorded. */
         tbi.size = (Uint32)(sl->bytes + (8u << 20));
         if (ddg_ring[ddg_ring_i].ttb)
-            SDL_ReleaseGPUTransferBuffer(ddg_dev, ddg_ring[ddg_ring_i].ttb);
+            ddg_retire_transfer_buffer(ddg_ring[ddg_ring_i].ttb);
         ddg_ring[ddg_ring_i].ttb = SDL_CreateGPUTransferBuffer(ddg_dev, &tbi);
         ddg_ring[ddg_ring_i].ttb_bytes =
             ddg_ring[ddg_ring_i].ttb ? tbi.size : 0;
