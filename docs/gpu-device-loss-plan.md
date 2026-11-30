@@ -258,6 +258,22 @@ multi-stage path still draws black while stage 0 alone draws the scene. The
 `DAH_GPU_TEX_DUP=1` result says the pipeline and bindings are sound, so the
 mechanism is somewhere else and has not been pinned down.
 
+## Blend state (fixed)
+
+Every blended batch used to get `SRC_ALPHA / ONE_MINUS_SRC_ALPHA / ADD`. The
+title also asks for additive (`ONE / ONE`) on some passes, and forcing alpha
+blending on those is not neutral: a pass that *adds* black leaves the frame
+alone, while the same pass alpha-blended *overwrites* it with black. With the
+scene's stage-0 content still wrong, that was painting whole regions out of the
+frame -- 0.7% of the window interior lit with the fixed state, 100% with the
+per-batch one. The mapping follows `blend_factor()` in `nv2a_pb_exec.c`; note
+SDL's factors are the same OpenGL values in a different order, so it is a table
+rather than an offset. `DAH_GPU_BLEND_STATE=0` restores the old behaviour.
+
+`SDL_SetGPUBlendConstants` must only be called for states that name
+`CONSTANT_COLOR` -- setting it on pipelines that do not declare the dynamic state
+blacked the scene out on this driver.
+
 ## Housekeeping owed
 
 - Working tree has uncommitted changes (present-path fix, fence/target/buffer
