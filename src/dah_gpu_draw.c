@@ -484,6 +484,7 @@ static float ddg_probe_x, ddg_probe_y;
 static int ddg_probe_hits;
 static uint32_t ddg_dump_target;
 static int ddg_skip_additive;
+static uint32_t ddg_drop_tex;
 static unsigned long ddg_dump_tgt_n;
 static int ddg_cur_idx = -1;
 static int ddg_vert_log;
@@ -2144,6 +2145,8 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
        * texture-address identification so far has been wrong. This starts from the
        * pixel instead. */
       ddg_skip_additive = ddg_env("DAH_GPU_SKIP_ADDITIVE");
+      { const char *sx = getenv("DAH_GPU_SKIP_TEX");
+        if (sx && sx[0]) ddg_drop_tex = (uint32_t)strtoul(sx, NULL, 0); }
       { const char *dt = getenv("DAH_GPU_DUMP_TARGET");
         if (dt && dt[0]) ddg_dump_target = (uint32_t)strtoul(dt, NULL, 0); }
       { const char *pp = getenv("DAH_GPU_PROBE");
@@ -2652,10 +2655,21 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             ddg_bind_log--;
         }
     }
+    /* Per-batch skip, in a LOCAL: ddg_skip_draw is a global diagnostic latch and
+     * assigning to it here would stay set for every later batch in the run -- which
+     * is exactly what made DAH_GPU_SKIP_ADDITIVE blank the frame and produced a
+     * finding that was really this bug. */
+    int skip_this = 0;
     if (ddg_skip_additive && b->state && b->state->blend_enable &&
         b->state->blend_src == 0x1 && b->state->blend_dst == 0x1)
-        ddg_skip_draw = 1;
-    if (!ddg_skip_draw)
+        skip_this = 1;
+    /* Drop one named texture by skipping the batches that use it as stage 0.
+     * Unlike DAH_GPU_ONLY_TEX this leaves every remaining batch's pipeline
+     * untouched -- ONLY_TEX returns a NULL texture, which changes ntex and
+     * therefore the compiled program, so it is not "the same draws minus one". */
+    if (ddg_drop_tex && b->texture && b->texture->offset == ddg_drop_tex)
+        skip_this = 1;
+    if (!ddg_skip_draw && !skip_this)
         SDL_DrawGPUPrimitives(rp, b->count, 1, 0, 0);
     { static int p2 = 0; if (!p2) { p2 = 1; DDG_LOG("primitives drawn\n"); } }
     { static int q3 = 0; if (!q3) { q3 = 1; DDG_LOG("sampler bind + draw returned\n"); } }
