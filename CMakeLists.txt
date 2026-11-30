@@ -157,6 +157,8 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     # name, and main.c needs recomp_types.h for recomp_dispatch_init.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/gen
     ${XBOXRECOMP_DIR}/include
+    # dah_gpu_draw.c reaches for the toolkit's d3d/d3d8_swizzle.h DXT decoder.
+    ${XBOXRECOMP_DIR}/src
     # recomp_manual.c reaches for the toolkit's input headers (input/xinput_xbox.h,
     # input/keyboard.h) to replace the title's statically-linked XInput, and
     # those resolve their own includes relative to src/.

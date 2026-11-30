@@ -1,0 +1,275 @@
+# GPU device-loss debug plan (autonomous loop)
+
+Goal: make `DAH_GPU_DRAW=1` show a **visible window with real presents** and no
+`VK_ERROR_DEVICE_LOST`. Work this file top to bottom, in a loop, without
+stopping for status reports. Only stop for: a hang you cannot clear, a
+destructive action, a secret, or a decision only Paul can make.
+
+**Do not commit until the window is visibly working.** Paul said so explicitly.
+
+---
+
+## Definition of done
+
+A run is a **win** when all four hold:
+
+1. `[GPU] presented N frames` appears with N > 0 (this is the only honest present
+   counter — see "Traps" below).
+2. No `VK_ERROR_DEVICE_LOST` anywhere in the log.
+3. A game window is visible on the Wayland desktop (verify with a screenshot).
+4. It stays up for 60 s.
+
+A run is a **measurement**, not a win, when it only tells you which switch
+matters. Record it and continue.
+
+---
+
+## Current facts (measured, do not re-derive)
+
+- CPU rasterizer path (`DAH_GPU_DRAW` unset): works, ~1.5 fps, window visible.
+  This is the known-good fallback. Never lose it.
+- GPU draw path: draws fine (3500 batches, 1.38 M verts, ~56 fps of *flips*),
+  then the Vulkan device dies. After that no swapchain image ever comes back:
+  `[GPU] no swapchain image: window 640x480, error=vkDeviceWaitIdle
+  VK_ERROR_DEVICE_LOST`.
+- Validation (`DAH_GPU_DEBUG=1`) prints **nothing** before the loss. It dies at
+  `vkQueueSubmit`. So SDL is not catching the misuse — it is a driver-level
+  violation.
+- Already ruled out by removing each one and re-running (all still lost):
+  1. releasing a fence after a timed-out `SDL_WaitForGPUFences`
+  2. releasing render targets when the surface changes size (640x480 → 320x240)
+  3. releasing `ddg_vb` / `ddg_vtb` when a larger batch arrives
+- The fence is currently **disabled** (`if (0 && ddg_fence)` in
+  `dah_gpu_draw_present`, and `if (ddg_fence || 1)` at the submit). Old targets
+  and old vertex buffers are **leaked on purpose** now.
+- Suspicious and unverified: only **2 textures uploaded for 3500 draws** — the
+  texture cache key `t->offset ^ t->color` is colliding. DXT upload size/padding
+  is the least-verified code in the file.
+- The game separately stalls at the Bink movie (DirectSound play cursor). That
+  is a **different, pre-existing** bug. Do not chase it here; reaching it means
+  the GPU path got that far, which is fine.
+
+## Files
+
+- `src/dah_gpu_draw.c` — the GPU path. Shaders, pipeline cache, targets, vertex
+  upload, texture upload, present blit.
+- `src/dah_gpu_sdl3.c` — window, window thread, `present_fb`, backend struct.
+- `third_party/xboxrecomp/src/kernel/nv2a_backend.h` — the seam, incl. the new
+  `accepts` hook.
+- `third_party/xboxrecomp/src/kernel/nv2a_pb_exec.c` — executor; has temporary
+  `[PB]` one-shot probes to remove later.
+
+---
+
+## Ground rules
+
+- **Never edit a file with a heredoc, `python - <<EOF`, or `sed -i`.** `write`
+  for new files, `edit` for changes. No exceptions for appends. This has burned
+  this project twice.
+- Verify every edit by reading the changed lines back.
+- **One `dah_recomp` at a time.** `pkill -x dah_recomp; sleep 1` before every
+  run. The guest window is fixed-address and cannot map twice.
+- Always `SDL_ASSERT=ignore` in the env. SDL's assertion dialog is modal, blocks
+  the process, and spams Paul's desktop. A blocked process has already been
+  mistaken for a deadlock once.
+- Logs go to `/var/tmp/`, never `/tmp` (tmpfs = RAM).
+- Build: `cmake --build build -j$(nproc)` from the project root.
+- Generated code in `src/recomp/gen/` is not tracked by git; probes there must
+  be hand-reverted.
+- If a command hangs, say what hung and stop. Do not try variants.
+
+## Run command
+
+```sh
+cd /var/home/paul/Projects/agents/dah/my_xbox_game && pkill -x dah_recomp; sleep 1
+nohup env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
+  SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore \
+  DAH_RAM_ACK=0x80774810:3 DAH_GPU_SDL3=1 DAH_GPU_DRAW=1 \
+  RECOMP_HEADLESS=1 RECOMP_VBLANK=paced \
+  ./build/dah_recomp >/var/tmp/dbg_<case>.log 2>&1 &
+sleep 45
+```
+
+Verdict one-liner:
+
+```sh
+grep -cE "DEVICE_LOST" /var/tmp/dbg_<case>.log; grep -E "presented|no swapchain" /var/tmp/dbg_<case>.log | tail -3
+```
+
+Screenshot (proves the window exists — the log cannot):
+
+```sh
+DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_RUNTIME_DIR=/run/user/1000 \
+  WAYLAND_DISPLAY=wayland-1 timeout 20 spectacle -b -n -o /var/tmp/dbg_<case>.png
+```
+
+## Traps that already cost hours
+
+- `[GPU] N fps (M flips)` is the **toolkit's flip rate**, not presents. It read
+  56 fps while zero frames were ever presented. Trust `s_presents` /
+  `[GPU] presented N frames` only.
+- `ddg_targets(...) failed` sets nothing fatal now, but the caller used to latch
+  `ddg_failed = 1` on any failure and silently kill the path. Transient refusal
+  must never be fatal.
+- `SDL_GPU_CheckGraphicsBindings` release-asserts when a pipeline declares more
+  samplers than the pass binds. `num_samplers` must match what each stage
+  actually samples (0 vertex, 0 plain fragment, 1 textured fragment).
+- Cancelling a command buffer after a swapchain texture was acquired is illegal.
+  Submit instead.
+- Aperture reads are plain loads; `nv2a_mmio_read` never sees them.
+- An empty grep is a fact about the query, not the code. Before concluding
+  absence, search by a second independent attribute.
+
+---
+
+## Phase 1 — bisect the device loss
+
+Add these env switches to `dah_gpu_draw()` in `src/dah_gpu_draw.c`. Each skips
+one part of the pass while keeping the submit, so the loop keeps running.
+Default off = current behaviour.
+
+| Switch | Skips |
+|---|---|
+| `DAH_GPU_SKIP_DEPTH` | depth attachment (colour-only render pass) |
+| `DAH_GPU_SKIP_TEX` | the `SDL_BindGPUFragmentSamplers` call (use the untextured pipeline) |
+| `DAH_GPU_SKIP_DRAW` | `SDL_DrawGPUPrimitives` (begin + end an empty pass) |
+| `DAH_GPU_SKIP_VB` | the vertex upload copy (bind the buffer, draw nothing new) |
+
+Run the matrix in this order, one run each, ~45 s, kill between runs. Record
+`DEVICE_LOST` count and whether presents appear.
+
+1. baseline (no switches) — expect loss
+2. `SKIP_DRAW=1` — if **no loss**, the violation is in the draw itself
+   (pipeline/vertex-layout/depth), not the uploads
+3. `SKIP_DEPTH=1` — if **no loss**, `D24_UNORM_S8_UINT` or the depth load ops
+4. `SKIP_TEX=1` — if **no loss**, the texture path (upload size, DXT padding,
+   binding an in-flight texture, or the cache-key collision)
+5. `SKIP_VB=1` — if **no loss**, the vertex upload / transfer buffer
+
+If **every** case still loses, the violation is in something unconditional —
+the render target format/usage, the pipeline creation, or the present blit.
+Then bisect those the same way (`SKIP_BLIT`, colour target without
+`TEXTUREUSAGE_SAMPLER`, pipeline without depth-stencil state).
+
+Report each run as one line: `case | lost=N | presented=N | note`.
+
+## Phase 2 — fix, then re-enable incrementally
+
+Once the culprit is named:
+
+1. Fix it properly (no "skip it forever" — the switch stays as a diagnostic,
+   defaulting off).
+2. Re-run with all switches off. Confirm no loss and `presented > 0`.
+3. Screenshot to confirm the window is visible and shows the game, not black.
+4. Only then consider committing, and only if Paul has seen the window.
+
+## Phase 3 — after the window works
+
+In order:
+
+1. **Texture cache key collision.** 2 textures for 3500 draws is wrong. Key on
+   something that separates distinct textures (`offset ^ (color<<3) ^ (w*h)`, or
+   store the tuple and compare). Verify by counting distinct uploads.
+2. **Re-enable the fence** correctly, or drop it for good. If re-enabled: never
+   release a fence that was not confirmed signalled; never wait/release across
+   threads unless proven safe.
+3. **Remove the temporary probes**: `[PB]` one-shots in `nv2a_pb_exec.c`, the
+   stage one-shots and `exit N` logs in `dah_gpu_draw.c`.
+4. **Speed check**: GPU path vs the 1.5 fps CPU baseline, measured in the same
+   session.
+5. Then, separately, the Bink / DirectSound play-cursor stall.
+
+## Where the GPU picture stands (title screen)
+
+All four original criteria hold: `[GPU] presented 900 frames`, zero
+`VK_ERROR_DEVICE_LOST`, a visible window, and alive past 60 s at 19.6 fps. The
+CPU fallback is unchanged and still renders the full title at 15.9 fps.
+
+What is left is fidelity, not stability. The GPU window shows the saucer, the
+Earth, the console and `PRESS START` in the right places, but the Earth is brown
+instead of blue and the sky is painted with vertical coloured stripes.
+
+The cause is settled and it is not in this file:
+
+Two concrete causes, both measured rather than guessed:
+
+1. **The texture cache was releasing live textures (fixed).** On eviction it
+   called `SDL_ReleaseGPUTexture` immediately. With four stages per batch the
+   cache churns on nearly every batch, so a later stage's creation could evict a
+   texture an earlier batch was about to bind, and the bind then named a
+   destroyed `VkImage`. Vulkan does not raise: the descriptor write comes out
+   invalid and *every* sampler in that set reads black. Retirements are now
+   parked per ring slot and destroyed in `ddg_ring_slot` once that slot's fence
+   has signalled. A real bug on its own, worth keeping either way.
+2. **The extra stages sample surfaces nothing in this process ever fills.**
+   Read back off the GPU, the stage-1/2/3 textures of the scene batches are
+   `640x448 fmt=0x1E` -- framebuffer-sized, surface-backed -- and they are 100%
+   black, while all ten stage-0 DXT1 maps in the same frame read back clean
+   (99.7-100% non-black, correct averages). The uploaded *source* bytes, copied
+   straight out of guest memory before the transfer, are also 100% black, so the
+   upload is not at fault: those addresses are simply empty. Nothing renders
+   into them. The CPU rasterizer does -- it rasterises intermediate surfaces
+   into guest RAM as it goes, which is exactly why the software path composites
+   correctly and this one cannot. `nv2a_pb_exec.c` adds the wrinkle that
+   `SET_SURFACE_COLOR_OFFSET` is a DMA-object offset rather than a guest VA, and
+   `surface_write_refused` deliberately refuses writes that would land on the
+   loaded image.
+
+   So this is architectural, not a bug: a GPU back end has to render the
+   intermediate surfaces itself and offer them back as textures.
+
+Supporting measurements:
+
+- 98801 of 103207 title-screen batches carry four stages, and those batches *are*
+  the scene -- dropping them (`DAH_GPU_SKIP_MULTI=1`) leaves only the HUD.
+- Binding stage 0 into *every* slot (`DAH_GPU_TEX_DUP=1`) makes the four-sampler
+  pipeline draw normally, which is what pointed at the second texture's contents
+  rather than at the pipeline, the descriptor sets or the bindings.
+- A probe that ignores the samples and writes flat magenta covers the whole
+  window, confirming the geometry rasterises.
+
+`nv2a_backend.h` states the other half of the gap: *“register-combiner state and
+texture stages 1-3 are not passed on: a back end sees stage 0 and the diffuse
+colour. Extend `Nv2aBatch` when that matters rather than adding callbacks.”* The
+combiner program -- the thing that says how four stages become one colour --
+never reaches a GPU back end. The CPU rasterizer is correct precisely because it
+implements that program.
+
+So there are two things to build, not one, and the first is upstream:
+
+1. Extend `Nv2aBatch` to carry the combiner. The toolkit already has a complete,
+   portable implementation in `nv2a_combiner.c/h` -- `Nv2aCombiner` is just the
+   raw ICW/OCW/factor/control registers and `nv2a_rc_eval` evaluates one pixel --
+   filled at `s_gpu.rc` from the method writes in `nv2a_pb_exec.c`. Passing a
+   pointer through is a few lines; translating it into shader variants is the
+   real work, and xemu's `pgraph/glsl/psh.c` is the reference the toolkit's own
+   comments cite.
+2. Give the surface-backed stages something to sample: copy the render target
+   into a texture when a batch reads the surface it is drawing to. Without this
+   the combiner work would still show black.
+
+Until then `DAH_GPU_MAX_TEX` defaults to 1 and the multi-stage shaders sit behind
+it, documented in `dah_gpu_draw.c`.
+
+One anomaly is still unexplained and is worth knowing about before anyone
+retries the obvious thing: with stage 1 known to be black, `max(stage0, stage1)`
+should be a no-op and therefore identical to sampling stage 0, but the
+multi-stage path still draws black while stage 0 alone draws the scene. The
+`DAH_GPU_TEX_DUP=1` result says the pipeline and bindings are sound, so the
+mechanism is somewhere else and has not been pinned down.
+
+## Housekeeping owed
+
+- Working tree has uncommitted changes (present-path fix, fence/target/buffer
+  safety changes, probes). Do not commit before the window works.
+- `DAH_GPU_NO_TEX=1` refuses all textured batches (CPU draws them) — useful A/B.
+- `DAH_GPU_TEX_DUP=1` binds stage 0 into every sampler slot; it proved the
+  multi-sampler pipeline is healthy and pointed straight at the texture contents.
+- `DAH_GPU_MAX_TEX=n` caps the stages sampled (1 = current default).
+  `DAH_GPU_SKIP_MULTI=1` drops multi-stage batches; it leaves only the HUD, which
+  is how it was established that they are the scene. `DAH_GPU_BATCH_LOG=n` now
+  also dumps every stage's descriptor, which is where the pitch anomaly for DXT
+  textures showed up (the toolkit ignores `pitch` for block formats and derives
+  the row stride from the width; the GPU path matches it).
+- `Nv2aBackend.accepts` (toolkit `4af286c`) is the sanctioned way to hand a
+  batch back to the CPU. Use it rather than latching anything off.

@@ -44,9 +44,11 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b);
 int  dah_gpu_draw_accepts(const Nv2aSurface *s, const Nv2aRenderState *rs,
                           const Nv2aTexture *tex);
 void dah_gpu_draw_frame_end(void);
+void dah_gpu_draw_dump(void);
 void dah_gpu_draw_set_clear(uint32_t argb);
-int  dah_gpu_draw_present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *sc,
-                          uint32_t w, uint32_t h);
+int  dah_gpu_draw_download(uint32_t va, uint8_t **buf, size_t *cap,
+                           uint32_t *w, uint32_t *h);
+void dah_gpu_draw_consume(void);
 int  dah_gpu_draw_frame_ready(void);
 
 #define GUEST_PTR(va) ((void *)((uintptr_t)(uint32_t)(va) + (uintptr_t)g_xbox_mem_offset))
@@ -645,22 +647,8 @@ static void present_fb(void)
     if (!s_win) {
         return;     /* window thread has not made it yet; skip this frame */
     }
-    if (dah_gpu_draw_enabled() && !dah_gpu_draw_frame_ready()) {
-        /* Nothing finished on the GPU yet. Bailing out *before* the swapchain is
-         * acquired is not cosmetic: SDL asserts if a command buffer is cancelled
-         * after a swapchain texture has been acquired, which is exactly what the
-         * snapshot-failure path below would do. */
-        return;
-    }
-    if (dah_gpu_draw_present(cmd, sc, s_win_w ? s_win_w : w, s_win_h ? s_win_h : h)) {
-        if (SDL_SubmitGPUCommandBuffer(cmd)) {
-            s_presents++;
-            if (s_presents == 1 || (s_presents % 300) == 0) {
-                fprintf(stderr, "[GPU] presented %lu frames\n", s_presents);
-            }
-        }
-        return;
-    }
+    /* One presentation path for both rasterisers: the frame arrives in the
+     * snapshot, so the framebuffer texture and upload buffer are always needed. */
     if (!ensure_fb(w, h)) {
         return;
     }
@@ -674,12 +662,27 @@ static void present_fb(void)
      * happens further down this same function. Measured: the title ran to 56
      * flips and froze. Skipping a frame when none is free costs nothing. */
     if (!SDL_AcquireGPUSwapchainTexture(cmd, s_win, &sc, NULL, NULL) || !sc) {
+        static int once = 0;
+        static unsigned long s_nosc = 0;
+        s_nosc++;
+        /* Rate-limited, not once-and-done: the first refusal is usually benign
+         * (swapchain not ready yet) and the one that matters is the one that
+         * says VK_ERROR_DEVICE_LOST, seconds later. */
+        if (!once++ || (s_nosc % 120) == 0) {
+            int sw = 0, sh = 0;
+            SDL_GetWindowSize(s_win, &sw, &sh);
+            fprintf(stderr, "[GPU] no swapchain image (#%lu): window %dx%d, error=%s\n",
+                    s_nosc, sw, sh, SDL_GetError());
+            fflush(stderr);
+        }
         SDL_CancelGPUCommandBuffer(cmd);
         return;
     }
     {
         /* Copy out of the snapshot, not guest memory: the rasteriser may be
-         * drawing the next frame into that surface right now. */
+         * drawing the next frame into that surface right now. The GPU path
+         * lands here too -- its frame was downloaded into the snapshot at flip,
+         * which is what keeps a single owner of the window. */
         int have = 0;
         pthread_mutex_lock(&s_snap_mu);
         dst = (uint8_t *)SDL_MapGPUTransferBuffer(s_dev, s_up_tb, true);
@@ -768,12 +771,19 @@ static void dah_flip(void)
         }
     }
     if (dah_gpu_draw_enabled()) {
-        /* The frame is on the GPU now; guest memory has nothing to copy. Wait
-         * for the batch submissions (the window thread must not blit a render
-         * target the poll thread is still writing), then wake it. */
+        /* The frame is on the GPU. Download it into the same snapshot the
+         * software rasteriser uses, so the window thread has one presentation
+         * path and one owner of the window. Guest memory is not written: the
+         * rasteriser may own that surface. */
+        uint32_t gw = 0, gh = 0;
         dah_gpu_draw_frame_end();
         pthread_mutex_lock(&s_snap_mu);
-        s_new_frame = 1;
+        dah_gpu_draw_consume();
+        if (dah_gpu_draw_download(va, &s_snap, &s_snap_sz, &gw, &gh)) {
+            s_snap_w = gw; s_snap_h = gh;
+            dah_gpu_draw_dump();
+            s_new_frame = 1;
+        }
         pthread_mutex_unlock(&s_snap_mu);
         return;
     }

@@ -38,6 +38,9 @@
 #include <glslang/Public/resource_limits_c.h>
 
 #include "nv2a_backend.h"
+/* d3d8_dxt_decode_texel: the same DXT1/3/5 decoder the software rasteriser uses,
+ * so both back ends turn compressed texels into the same ARGB. */
+#include "d3d/d3d8_swizzle.h"
 
 #define DDG_LOG(...) fprintf(stderr, "[GPU-DRAW] " __VA_ARGS__)
 
@@ -47,6 +50,7 @@ extern uintptr_t g_xbox_mem_offset;
 
 /* Implemented in dah_gpu_sdl3.c; declared here for the callers below. */
 int  dah_gpu_draw_enabled(void);
+void dah_gpu_draw_dump(void);
 void dah_gpu_draw_stats(void);
 int  dah_gpu_draw_accepts(const Nv2aSurface *s, const Nv2aRenderState *rs,
                           const Nv2aTexture *tex);
@@ -73,13 +77,133 @@ static const char *ddg_frag_plain_src =
     "layout(location = 0) out vec4 oCol;\n"
     "void main(void) { oCol = vCol; }\n";
 
+/* SDL's Vulkan backend builds a graphics pipeline layout out of four
+ * descriptor sets: 0 = vertex samplers, 1 = vertex uniform buffers,
+ * 2 = fragment samplers, 3 = fragment uniform buffers. A fragment sampler
+ * therefore lives in SET 2, not set 0 -- and `layout(binding = 0)` alone
+ * defaults to set 0, which is the vertex set. SDL then writes the descriptor
+ * where it expects it and the shader reads an unbound one, which on NVIDIA
+ * reads back as clean black rather than faulting. Hence set = 2 on every
+ * fragment-stage sampler. */
 static const char *ddg_frag_tex_src =
     "#version 450\n"
     "layout(location = 0) in vec4 vCol;\n"
     "layout(location = 1) in vec2 vUV;\n"
-    "layout(binding = 0) uniform sampler2D t0;\n"
+    "layout(set = 2, binding = 0) uniform sampler2D t0;\n"
     "layout(location = 0) out vec4 oCol;\n"
     "void main(void) { oCol = vCol * texture(t0, vUV); }\n";
+
+/* Diagnostic: the texel with nothing multiplied in, so a black screen says the
+ * sample is black and a lit one says the vertex colour or the blend is. */
+static const char *ddg_frag_texonly_src =
+    "#version 450\n"
+    "layout(location = 0) in vec4 vCol;\n"
+    "layout(location = 1) in vec2 vUV;\n"
+    "layout(set = 2, binding = 0) uniform sampler2D t0;\n"
+    "layout(location = 0) out vec4 oCol;\n"
+    "void main(void) { oCol = texture(t0, vUV); }\n";
+
+/* Diagnostic: a flat colour that ignores both inputs. If geometry that is
+ * invisible in the real shader shows up here, the triangles are rasterising and
+ * only their COLOUR is missing -- which points at the NV2A lighting and
+ * register-combiner stage we do not implement, not at rasterisation. */
+static const char *ddg_frag_col_src =
+    "#version 450\n"
+    "layout(location = 0) in vec4 vCol;\n"
+    "layout(location = 1) in vec2 vUV;\n"
+    "layout(location = 0) out vec4 oCol;\n"
+    "void main(void) { oCol = vec4(1.0, 0.0, 1.0, 1.0); }\n";
+
+/* Multi-stage passes.
+ *
+ * NV2A lets a pass read up to four textures and combine them, and this title
+ * does it on 95% of its batches: measured here, 81133 of 85500 batches carry
+ * texture1, texture2 and texture3. Sampling stage 0 alone shows whatever the
+ * first stage holds -- detail, noise and mask maps -- which is why the saucer
+ * and the Earth appeared but painted over with coloured stripes. Modulating the
+ * stages together is the NV2A default and what the combiner reduces to for the
+ * common program. */
+/* Combining stages with the MAXIMUM rather than the product.
+ *
+ * Multiplying every stage was tried first and the screen went black: on this
+ * title the extra stages are masks and detail maps that are mostly zero, so a
+ * product annihilates the colour the first stage had. NV2A's register
+ * combiners default to ADD with SAT, and the passes that actually paint the
+ * scene here are the ones where a stage carries the colour and the others gate
+ * or add to it. max() is the stable approximation of that: it keeps whichever
+ * stage has the signal instead of erasing it. */
+static const char *ddg_frag_tex2_src =
+    "#version 450\n"
+    "layout(location = 0) in vec4 vCol;\n"
+    "layout(location = 1) in vec2 vUV;\n"
+    "layout(set = 2, binding = 0) uniform sampler2D t0;\n"
+    "layout(set = 2, binding = 1) uniform sampler2D t1;\n"
+    "layout(location = 0) out vec4 oCol;\n"
+    "void main(void)\n"
+    "{\n"
+    "    vec4 a = vCol * texture(t0, vUV);\n"
+    "    vec4 b = texture(t1, vUV);\n"
+    "    oCol = vec4(max(a.rgb, b.rgb), max(a.a, b.a));\n"
+    "}\n";
+
+static const char *ddg_frag_tex3_src =
+    "#version 450\n"
+    "layout(location = 0) in vec4 vCol;\n"
+    "layout(location = 1) in vec2 vUV;\n"
+    "layout(set = 2, binding = 0) uniform sampler2D t0;\n"
+    "layout(set = 2, binding = 1) uniform sampler2D t1;\n"
+    "layout(set = 2, binding = 2) uniform sampler2D t2;\n"
+    "layout(location = 0) out vec4 oCol;\n"
+    "void main(void)\n"
+    "{\n"
+    "    vec4 a = vCol * texture(t0, vUV);\n"
+    "    vec4 b = texture(t1, vUV);\n"
+    "    vec4 c = texture(t2, vUV);\n"
+    "    oCol = vec4(max(max(a.rgb, b.rgb), c.rgb), max(max(a.a, b.a), c.a));\n"
+    "}\n";
+
+static const char *ddg_frag_tex4_src =
+    "#version 450\n"
+    "layout(location = 0) in vec4 vCol;\n"
+    "layout(location = 1) in vec2 vUV;\n"
+    "layout(set = 2, binding = 0) uniform sampler2D t0;\n"
+    "layout(set = 2, binding = 1) uniform sampler2D t1;\n"
+    "layout(set = 2, binding = 2) uniform sampler2D t2;\n"
+    "layout(set = 2, binding = 3) uniform sampler2D t3;\n"
+    "layout(location = 0) out vec4 oCol;\n"
+    "void main(void)\n"
+    "{\n"
+    "    vec4 a = vCol * texture(t0, vUV);\n"
+    "    vec4 b = texture(t1, vUV);\n"
+    "    vec4 c = texture(t2, vUV);\n"
+    "    vec4 d = texture(t3, vUV);\n"
+    "    oCol = vec4(max(max(max(a.rgb, b.rgb), c.rgb), d.rgb),\n"
+    "                max(max(max(a.a, b.a), c.a), d.a));\n"
+    "}\n";
+
+/* Diagnostic: the interpolated UV as colour, so a black triangle means the UVs
+ * are degenerate rather than the texels being black.
+ *
+ * It must NOT mention the sampler: a stage that declares one it never reads is
+ * what makes SDL_CreateGPUShader fail, and a failed shader here silently drops
+ * the whole GPU path back to the CPU rasteriser -- which then draws a perfectly
+ * good picture and makes the diagnostic look like a result. Compiled with
+ * num_samplers 0 and bound with no sampler for the same reason. */
+static const char *ddg_frag_uv_src =
+    "#version 450\n"
+    "layout(location = 0) in vec4 vCol;\n"
+    "layout(location = 1) in vec2 vUV;\n"
+    "layout(location = 0) out vec4 oCol;\n"
+    "void main(void) { oCol = vec4(fract(vUV * 4.0), 0.0, 1.0); }\n";
+
+/* Diagnostic: a constant, with no sampler at all, so a red window proves the
+ * textured batches really are drawn and a black one proves they are not. */
+static const char *ddg_frag_flat_src =
+    "#version 450\n"
+    "layout(location = 0) in vec4 vCol;\n"
+    "layout(location = 1) in vec2 vUV;\n"
+    "layout(location = 0) out vec4 oCol;\n"
+    "void main(void) { oCol = vec4(1.0, 0.0, 0.0, 1.0); }\n";
 
 /* ------------------------------------------------------------------- state */
 
@@ -95,19 +219,115 @@ static SDL_GPUDevice *ddg_dev;
 static int            ddg_active;          /* the draw path is registered */
 static int            ddg_failed;
 
-static SDL_GPUShader *ddg_vs, *ddg_fs_plain, *ddg_fs_tex;
+static SDL_GPUShader *ddg_vs, *ddg_fs_plain, *ddg_fs_tex, *ddg_fs_texonly, *ddg_fs_col;
+static SDL_GPUShader *ddg_fs_tex2, *ddg_fs_tex3, *ddg_fs_tex4;
+static SDL_GPUShader *ddg_fs_uv, *ddg_fs_flat;
 static SDL_GPUSampler *ddg_samp_near, *ddg_samp_lin;
 
-/* Pipeline cache, keyed by: textured | blend<<1 | depth<<2. */
-#define DDG_PIPE_MAX 8
+/* Pipeline cache, keyed by: textured | blend<<1 | depth<<2 | texonly<<3 | uv<<4. */
+#define DDG_PIPE_MAX 512
 static SDL_GPUGraphicsPipeline *ddg_pipes[DDG_PIPE_MAX];
 
 /* The frame's render target and depth buffer, sized to the surface. */
 static SDL_GPUTexture *ddg_rt, *ddg_depth;
+static SDL_GPUFence *ddg_fence;   /* last frame's submit, waited by the window thread */
+#define DDG_RT_MAX 8
+static struct { uint32_t va, w, h; int open; SDL_GPUTexture *rt, *depth; }
+    ddg_rts[DDG_RT_MAX];
+static int ddg_rt_n;
+static uint32_t ddg_rt_va;
+/* The target a batch draws into has to carry its own "already cleared this
+ * frame" flag. With one global flag, every switch between the two back buffers
+ * re-ran the clear and wiped what the other pass had drawn. */
+static int ddg_open_dummy;
+static int *ddg_open_cur = &ddg_open_dummy;
 static uint32_t ddg_rt_w, ddg_rt_h;
 static uint32_t ddg_clear_rgba;           /* last clear colour the title asked for */
 static int      ddg_frame_open;           /* a batch has been drawn this frame */
 static int      ddg_frame_ready;          /* a completed frame is ready to show */
+
+/* Upload ring.
+ *
+ * Every batch is its own submit, and SDL gives no ordering between two submits
+ * on the same queue unless a fence says so. Reusing one vertex buffer and one
+ * staging buffer for every batch therefore lets a batch memcpy over bytes the
+ * previous submit is still reading on the GPU -- undefined in Vulkan, and here
+ * it showed up as a texture whose GPU copy held a DIFFERENT texture's pixels
+ * (read back and compared against the source bytes, which were correct).
+ *
+ * So each batch takes a slot, and a slot may only be reused once the fence from
+ * the submit that last used it has signalled. RING deep enough that the wait is
+ * almost always a non-blocking SDL_QueryGPUFence hit. */
+#define DDG_RING 8
+static struct {
+    SDL_GPUBuffer         *vb;
+    SDL_GPUTransferBuffer *vtb;      /* vertex staging  */
+    SDL_GPUTransferBuffer *ttb;      /* texture staging */
+    uint32_t vb_bytes, vtb_bytes, ttb_bytes, ttb_used;
+    SDL_GPUFence *fence;             /* the submit that last used this slot */
+} ddg_ring[DDG_RING];
+static int ddg_ring_i;
+
+/* Blocks until the slot's previous submit is finished and drops its fence. */
+/* Textures evicted from the cache, kept alive until the submit that could still
+ * be reading them has finished.
+ *
+ * Releasing a texture the moment its slot is reused is wrong in two ways at
+ * once. The obvious one is a submit still in flight. The sharper one is a
+ * command buffer recorded earlier in this same frame and not yet submitted:
+ * with four texture stages per batch the cache churns on nearly every batch, so
+ * a later stage's creation can evict the very texture an earlier stage of this
+ * or a previous batch is about to bind. The bind then names a destroyed VkImage.
+ * Vulkan does not raise; the descriptor write comes out invalid and every
+ * sampler in that set reads black -- which is exactly how the multi-stage path
+ * looked, and why duplicating stage 0 into every slot made it draw again.
+ *
+ * Parked per ring slot and destroyed in ddg_ring_slot, after that slot's fence
+ * has signalled, so nothing can still be reading them. */
+#define DDG_ZOMBIE_MAX 512
+static SDL_GPUTexture *ddg_zombie[DDG_RING][DDG_ZOMBIE_MAX];
+static int ddg_zombie_n[DDG_RING];
+
+static void ddg_retire_texture(SDL_GPUTexture *tex)
+{
+    int n = ddg_zombie_n[ddg_ring_i];
+
+    if (!tex)
+        return;
+    if (n < DDG_ZOMBIE_MAX) {
+        ddg_zombie[ddg_ring_i][n] = tex;
+        ddg_zombie_n[ddg_ring_i] = n + 1;
+        return;
+    }
+    /* Only reachable if one ring slot accumulates more retirements than a whole
+     * frame can churn; releasing is the lesser evil compared to leaking. */
+    SDL_ReleaseGPUTexture(ddg_dev, tex);
+}
+
+static int ddg_ring_slot(void)
+{
+    SDL_GPUFence *f;
+
+    ddg_ring_i = (ddg_ring_i + 1) % DDG_RING;
+    f = ddg_ring[ddg_ring_i].fence;
+    if (f) {
+        if (!SDL_QueryGPUFence(ddg_dev, f) &&
+            !SDL_WaitForGPUFences(ddg_dev, true, &f, 1)) {
+            DDG_LOG("ring fence wait failed: %s\n", SDL_GetError());
+            SDL_ReleaseGPUFence(ddg_dev, f);
+            ddg_ring[ddg_ring_i].fence = NULL;
+            return 0;
+        }
+        SDL_ReleaseGPUFence(ddg_dev, f);
+        ddg_ring[ddg_ring_i].fence = NULL;
+    }
+    /* This slot's submit has finished, so anything retired the last time round
+     * is now safe to destroy. */
+    for (int i = 0; i < ddg_zombie_n[ddg_ring_i]; i++)
+        SDL_ReleaseGPUTexture(ddg_dev, ddg_zombie[ddg_ring_i][i]);
+    ddg_zombie_n[ddg_ring_i] = 0;
+    return 1;
+}
 
 /* Vertex upload. */
 static SDL_GPUBuffer        *ddg_vb;
@@ -117,18 +337,96 @@ static uint32_t              ddg_vtb_bytes;
 static DdgVertex            *ddg_stage;
 static uint32_t              ddg_stage_n;
 
-/* Texture cache: guest VA + format -> GPU texture. */
+/* Texture cache: guest texture -> GPU texture.
+ *
+ * The key is the whole tuple, not a hash of it: offset alone collides across
+ * formats, and offset ^ colour -- the old key -- aliases two distinct textures
+ * onto one another, which is how 3500 draws ended up uploading 2 textures.
+ *
+ * The hash and frame fields exist because titles rewrite texture memory in
+ * place: the intro movies decode into a surface frame by frame and DAH
+ * streams packages into buffers it has already handed out. A cache that never
+ * looks again shows whatever was there first -- and a surface read before the
+ * game filled it is solid black, which is what blacked out the whole window. */
 #define DDG_TEX_SLOTS 128
 typedef struct {
-    uint32_t key;
+    uint32_t offset, color, width, height, pitch;
+    SDL_GPUTextureFormat fmt;
+    uint32_t bpp, stride, pprow;
+    uint8_t opaque;         /* X8R8G8B8 & co: the alpha byte is not real alpha */
+    size_t bytes;
+    uint64_t hash;          /* of the bytes currently on the GPU */
+    uint64_t frame;         /* last frame the source was checked */
     SDL_GPUTexture *tex;
+    uint8_t *saved;       /* diagnostic copy of what was last uploaded */
 } DdgTex;
 static DdgTex ddg_tex[DDG_TEX_SLOTS];
 static int    ddg_tex_next;
+static uint64_t ddg_frame_no;
 static uint32_t ddg_tex_unsupported;      /* logged once per format code */
+static uint64_t ddg_n_tex_reup;
 
 /* Counters, for the periodic line. */
 static uint64_t ddg_n_draws, ddg_n_verts, ddg_n_tex, ddg_n_tex_skip, ddg_n_reject;
+
+/* Phase-1 bisect switches (docs/gpu-device-loss-plan.md). Each one removes one
+ * part of the pass but keeps the submit, so a run says which part takes the
+ * device out. Default off = the real path. These stay as diagnostics. */
+static int ddg_skip_depth, ddg_skip_tex, ddg_skip_draw, ddg_skip_vb, ddg_skip_blit;
+/* Sub-bisect inside the texture path, which is where the device loss lives. */
+static int ddg_tex_noupload, ddg_tex_norel, ddg_tex_nocache;
+/* Second bisect: the device is alive but the picture is black, so these
+ * separate the three things that can make a submitted pass show nothing. */
+static int ddg_no_blend, ddg_no_depth;
+static int ddg_tex_only;
+static int ddg_tex_flat;
+static int ddg_col_flat;
+static int ddg_tex_log;
+static int ddg_batch_log;
+static int ddg_bind_log;
+static int ddg_max_tex = 1;
+/* Multi-stage sampling is compiled and reachable via DAH_GPU_MAX_TEX, but it is
+ * not the default, and it should stay that way until the combiner is modelled.
+ * Measured here: 98801 of 103207 title-screen batches carry four stages, and
+ * those batches are the scene -- dropping them (DAH_GPU_SKIP_MULTI) leaves only
+ * the HUD. Sampling stage 0 alone is what actually paints the saucer, the Earth
+ * and the console; adding the other stages, with either a product or a max,
+ * made the screen go black, and a probe that ignores the samples and writes
+ * flat magenta proved the multi-sampler pipeline itself rasterises fine. So the
+ * extra stages are combiner inputs whose meaning NV2A takes from the register
+ * combiner program, which this back end does not read yet. Stage 0 is the best
+ * available approximation, not a correct one. */
+static int ddg_skip_multi;
+static int ddg_tex_dup;
+static unsigned long long ddg_n_batch, ddg_n_t1, ddg_n_t2, ddg_n_t3;
+static int ddg_bc_raw;
+static const char *ddg_tex_raw;
+static int ddg_tex_raw_n;
+static int ddg_tex_pattern;   /* upload a synthetic gradient instead of guest bytes */
+/* Removed switches, and why:
+ *   DAH_GPU_TEX_SYNC waited for the upload submit before returning, on the
+ *   theory that the copy had to finish before the pass that samples it. It made
+ *   no difference because a host-side wait is not a Vulkan execution
+ *   dependency, and the uploads no longer live in their own submits. */
+static int ddg_uv_debug;
+static unsigned ddg_tex_max;          /* 0 = no limit; larger textures are skipped */
+static unsigned ddg_force_clear;
+static int ddg_force_clear_set;
+
+static int ddg_env(const char *name)
+{
+    const char *v = getenv(name);
+    return v && v[0] && v[0] != '0';
+}
+
+/* A failed submit is how a lost device shows up here, and the draw path submits
+ * thousands of times, so report the first one and then every 200th. */
+static void ddg_submit_fail(const char *where)
+{
+    static unsigned long n;
+    if ((n++ % 200) == 0)
+        DDG_LOG("submit failed at %s (#%lu): %s\n", where, n, SDL_GetError());
+}
 
 /* --------------------------------------------------------------- shader build */
 
@@ -220,7 +518,18 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
     };
     SDL_GPUColorTargetDescription target;
     SDL_GPUGraphicsPipelineCreateInfo ci;
-    int key = (tex ? 1 : 0) | (blend ? 2 : 0) | (depth ? 4 : 0);
+    int key;
+
+    /* A pass with no depth attachment cannot use a pipeline that declares one,
+     * so the switch removes it from the pipeline as well as from the pass. */
+    if (ddg_skip_depth)
+        depth = 0;
+    /* Three bits for the stage count: 4 stages would otherwise land on the same
+     * bit as the blend flag and hand a four-sampler batch a one-sampler
+     * pipeline, which draws nothing at all. */
+    key = (tex < 4 ? tex : 4) | (blend ? 8 : 0) | (depth ? 16 : 0)
+        | ((tex && ddg_tex_only) ? 32 : 0) | ((tex && ddg_uv_debug) ? 64 : 0)
+        | ((tex && ddg_tex_flat) ? 128 : 0) | (ddg_col_flat ? 256 : 0);
 
     if (ddg_pipes[key])
         return ddg_pipes[key];
@@ -240,7 +549,14 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
 
     memset(&ci, 0, sizeof ci);
     ci.vertex_shader = ddg_vs;
-    ci.fragment_shader = tex ? ddg_fs_tex : ddg_fs_plain;
+    ci.fragment_shader = ddg_col_flat ? ddg_fs_col
+                     : !tex ? ddg_fs_plain
+                     : ddg_tex_flat ? ddg_fs_flat
+                     : ddg_uv_debug ? ddg_fs_uv
+                     : ddg_tex_only ? ddg_fs_texonly
+                     : tex >= 4 ? ddg_fs_tex4
+                     : tex == 3 ? ddg_fs_tex3
+                     : tex == 2 ? ddg_fs_tex2 : ddg_fs_tex;
     ci.vertex_input_state.vertex_buffer_descriptions = &vbd;
     ci.vertex_input_state.num_vertex_buffers = 1;
     ci.vertex_input_state.vertex_attributes = attrs;
@@ -256,8 +572,9 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
                                               : SDL_GPU_COMPAREOP_ALWAYS;
     ci.target_info.color_target_descriptions = &target;
     ci.target_info.num_color_targets = 1;
-    ci.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
-    ci.target_info.has_depth_stencil_target = true;
+    ci.target_info.depth_stencil_format = ddg_skip_depth
+        ? SDL_GPU_TEXTUREFORMAT_INVALID : SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
+    ci.target_info.has_depth_stencil_target = ddg_skip_depth ? false : true;
 
     ddg_pipes[key] = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
     if (!ddg_pipes[key])
@@ -268,14 +585,43 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
 
 /* ------------------------------------------------------------------- targets */
 
-static int ddg_targets(uint32_t w, uint32_t h)
+/* One render target per GUEST BACK BUFFER, not one per size.
+ *
+ * The title double buffers: it flips between two front-buffer addresses
+ * (measured here: 0x80204000 and 0x80330000, both 640x480). Keying the target on
+ * size alone merged both into one texture, so a flip stopped marking the end of
+ * a complete frame -- the snapshot taken at flip caught whichever passes had run
+ * since the last flip, which is why only the HUD text survived and the 3D scene
+ * did not. Keying on the surface address lets the flip name the buffer it is
+ * presenting and get exactly that one back.
+ *
+ * Targets are kept, never released: the window thread may still be reading one,
+ * and a cross-thread release of an in-flight texture is what took the device out
+ * last time. Distinct (address, size) pairs are few, so this stays bounded. */
+static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
 {
     SDL_GPUTextureCreateInfo ti;
+    int i;
 
-    if (ddg_rt && ddg_rt_w == w && ddg_rt_h == h)
+    if (ddg_rt && ddg_rt_va == va && ddg_rt_w == w && ddg_rt_h == h
+        && (ddg_skip_depth || ddg_depth))
         return 1;
-    if (ddg_rt) { SDL_ReleaseGPUTexture(ddg_dev, ddg_rt); ddg_rt = NULL; }
-    if (ddg_depth) { SDL_ReleaseGPUTexture(ddg_dev, ddg_depth); ddg_depth = NULL; }
+    /* Old targets are kept, not released. The window thread may still be
+     * blitting one, and a cross-thread release of an in-flight texture is what
+     * took the device out last time. Distinct surface sizes are few (640x480,
+     * 320x240) and cached below, so this is bounded. */
+    for (i = 0; i < ddg_rt_n; i++)
+        if (ddg_rts[i].va == va && ddg_rts[i].w == w && ddg_rts[i].h == h) {
+            ddg_rt = ddg_rts[i].rt; ddg_depth = ddg_rts[i].depth;
+            ddg_rt_va = va; ddg_rt_w = w; ddg_rt_h = h;
+            ddg_open_cur = &ddg_rts[i].open;
+            return 1;
+        }
+    if (ddg_rt_n >= DDG_RT_MAX) {
+        DDG_LOG("out of render target slots (%d)\n", DDG_RT_MAX);
+        return 0;
+    }
+    ddg_rt = NULL; ddg_depth = NULL;
 
     memset(&ti, 0, sizeof ti);
     ti.type = SDL_GPU_TEXTURETYPE_2D;
@@ -288,15 +634,23 @@ static int ddg_targets(uint32_t w, uint32_t h)
         DDG_LOG("render target %ux%u failed: %s\n", w, h, SDL_GetError());
         return 0;
     }
-    ti.format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
-    ti.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
-    ddg_depth = SDL_CreateGPUTexture(ddg_dev, &ti);
-    if (!ddg_depth) {
-        DDG_LOG("depth target %ux%u failed: %s\n", w, h, SDL_GetError());
-        return 0;
+    if (ddg_skip_depth) {
+        ddg_depth = NULL;
+    } else {
+        ti.format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
+        ti.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+        ddg_depth = SDL_CreateGPUTexture(ddg_dev, &ti);
+        if (!ddg_depth) {
+            DDG_LOG("depth target %ux%u failed: %s\n", w, h, SDL_GetError());
+            return 0;
+        }
     }
+    ddg_rts[ddg_rt_n].va = va; ddg_rts[ddg_rt_n].w = w; ddg_rts[ddg_rt_n].h = h;
+    ddg_rts[ddg_rt_n].rt = ddg_rt; ddg_rts[ddg_rt_n].depth = ddg_depth;
+    ddg_open_cur = &ddg_rts[ddg_rt_n].open;
+    ddg_rt_n++;
+    ddg_rt_va = va;
     ddg_rt_w = w; ddg_rt_h = h;
-    ddg_frame_open = 0;
     return 1;
 }
 
@@ -316,18 +670,28 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
         ddg_stage = (DdgVertex *)malloc((size_t)ddg_stage_n * DDG_VB_STRIDE);
         if (!ddg_stage) { ddg_stage_n = 0; return 0; }
     }
-    if (bytes > ddg_vb_bytes) {
-        if (ddg_vb) SDL_ReleaseGPUBuffer(ddg_dev, ddg_vb);
-        if (ddg_vtb) SDL_ReleaseGPUTransferBuffer(ddg_dev, ddg_vtb);
-        ddg_vb_bytes = (uint32_t)bytes + 65536;
-        ddg_vtb_bytes = ddg_vb_bytes;
-        ddg_vb = SDL_CreateGPUBuffer(ddg_dev,
+    if (bytes > ddg_ring[ddg_ring_i].vb_bytes) {
+        /* Safe to release the old ones here: ddg_ring_slot already waited for the
+         * submit that last used this slot, so nothing is reading them. Growing is
+         * monotonic and stops once the biggest batch has been seen. */
+        uint32_t nb = (uint32_t)bytes + 65536;
+        if (ddg_ring[ddg_ring_i].vb)
+            SDL_ReleaseGPUBuffer(ddg_dev, ddg_ring[ddg_ring_i].vb);
+        if (ddg_ring[ddg_ring_i].vtb)
+            SDL_ReleaseGPUTransferBuffer(ddg_dev, ddg_ring[ddg_ring_i].vtb);
+        ddg_ring[ddg_ring_i].vb = SDL_CreateGPUBuffer(ddg_dev,
             &(SDL_GPUBufferCreateInfo){ .usage = SDL_GPU_BUFFERUSAGE_VERTEX,
-                                        .size = ddg_vb_bytes, .props = 0 });
-        ddg_vtb = SDL_CreateGPUTransferBuffer(ddg_dev,
+                                        .size = nb, .props = 0 });
+        ddg_ring[ddg_ring_i].vtb = SDL_CreateGPUTransferBuffer(ddg_dev,
             &(SDL_GPUTransferBufferCreateInfo){ .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-                                               .size = ddg_vtb_bytes, .props = 0 });
-        if (!ddg_vb || !ddg_vtb) { DDG_LOG("vertex buffer alloc failed\n"); return 0; }
+                                               .size = nb, .props = 0 });
+        if (!ddg_ring[ddg_ring_i].vb || !ddg_ring[ddg_ring_i].vtb) {
+            DDG_LOG("vertex buffer alloc failed\n");
+            ddg_ring[ddg_ring_i].vb_bytes = 0;
+            return 0;
+        }
+        ddg_ring[ddg_ring_i].vb_bytes = nb;
+        ddg_ring[ddg_ring_i].vtb_bytes = nb;
     }
 
     d = ddg_stage;
@@ -335,9 +699,14 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
         const Nv2aVertex *v = &b->vertices[i];
         uint32_t c = v->diffuse;
         f = (float *)d;
-        /* Surface pixels -> Vulkan NDC. y points down in both, so no flip. */
+        /* Surface pixels -> Vulkan NDC. NV2A window coordinates have y growing
+         * downward from the top row, and so does a Vulkan framebuffer, so this
+         * LOOKS like it needs no flip -- but the picture came out upside down,
+         * which means the surface rows reach us bottom-up. Flipping here, and
+         * only here, is what makes the GPU path agree with the CPU rasteriser
+         * on the same vertex data. */
         f[0] = (v->x / (float)s->width) * 2.0f - 1.0f;
-        f[1] = (v->y / (float)s->height) * 2.0f - 1.0f;
+        f[1] = 1.0f - (v->y / (float)s->height) * 2.0f;
         f[2] = v->z < 0.0f ? 0.0f : (v->z > 1.0f ? 1.0f : v->z);
         f[3] = 1.0f;
         f[4] = ((c >> 16) & 0xFFu) / 255.0f;
@@ -351,18 +720,22 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
     }
     ddg_n_verts += n;
 
+    if (ddg_skip_vb)
+        return 1;               /* buffers exist and get bound; nothing copied */
     {
-        void *map = SDL_MapGPUTransferBuffer(ddg_dev, ddg_vtb, true);
+        void *map = SDL_MapGPUTransferBuffer(ddg_dev, ddg_ring[ddg_ring_i].vtb, true);
         if (!map) return 0;
         memcpy(map, ddg_stage, bytes);
-        SDL_UnmapGPUTransferBuffer(ddg_dev, ddg_vtb);
+        SDL_UnmapGPUTransferBuffer(ddg_dev, ddg_ring[ddg_ring_i].vtb);
     }
     {
         SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
         SDL_UploadToGPUBuffer(
             cp,
-            &(SDL_GPUTransferBufferLocation){ .transfer_buffer = ddg_vtb, .offset = 0 },
-            &(SDL_GPUBufferRegion){ .buffer = ddg_vb, .offset = 0, .size = (Uint32)bytes },
+            &(SDL_GPUTransferBufferLocation){ .transfer_buffer = ddg_ring[ddg_ring_i].vtb,
+                                             .offset = 0 },
+            &(SDL_GPUBufferRegion){ .buffer = ddg_ring[ddg_ring_i].vb, .offset = 0,
+                                    .size = (Uint32)bytes },
             true);
         SDL_EndGPUCopyPass(cp);
     }
@@ -393,23 +766,149 @@ static int ddg_tex_format(uint32_t color, SDL_GPUTextureFormat *fmt, uint32_t *b
     }
 }
 
-static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t)
+/* FNV-1a over the guest bytes. Exact, not sampled: a texture that changed only
+ * in the middle still has to be noticed. */
+static uint64_t ddg_hash(const uint8_t *p, size_t n)
+{
+    uint64_t h = 1469598103934665603ULL;
+    size_t i;
+    for (i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+/* X8R8G8B8 and its swizzled twin carry no alpha, so the byte sitting in the
+ * alpha slot is whatever the title left there -- usually zero. The CPU sampler
+ * ORs 0xFF into it (see sample_tex's 0x1E case); uploaded raw, every texel
+ * reads as fully transparent and a SRC_ALPHA blend throws the fragment away,
+ * which is what made the whole window black. Same fix, same place. */
+static void ddg_tex_opaque_alpha(uint8_t *p, size_t n)
+{
+    size_t i;
+    for (i = 3; i < n; i += 4)
+        p[i] = 0xFF;
+}
+
+/* Texture staging.
+ *
+ * The copy is recorded in the *frame's* command buffer, not one of its own.
+ * SDL submits a copy-only command buffer on its own queue, and two queues with
+ * no semaphore between them have no ordering whatsoever -- so a texture
+ * uploaded in a separate submit can be sampled before the copy has landed,
+ * which is exactly the all-black geometry this produced. The CPU path never
+ * hit it because its upload and its use share one command buffer. Waiting on a
+ * fence host-side does not fix it either: a host wait is not a Vulkan
+ * execution dependency.
+ *
+ * So several uploads can be staged before one submit, each in its own slice of
+ /* Texture staging.
+ *
+ * The copy is recorded in the *frame's* command buffer, not one of its own, so
+ * several uploads can be staged before one submit, each in its own slice of one
+ * long-lived transfer buffer. */
+/* Defined with the read-back helpers below; the upload path needs them to write
+ * the source-side twin of a GPU readback. */
+static char ddg_dump_path[512];
+static unsigned ddg_dump_n;
+
+/* Texture staging lives in the ring slot (see ddg_ring), so several uploads can
+ * be staged before one submit, each in its own slice of one long-lived buffer,
+ * and the buffer is only recycled once the submit that used it has finished. */
+static int ddg_tex_upload(SDL_GPUCommandBuffer *cmd, DdgTex *sl,
+                          const uint8_t *src)
+{
+    SDL_GPUCopyPass *cp;
+    uint32_t off;
+    uint8_t *map;
+
+    if (!cmd || !sl->bytes)
+        return 0;
+    if (!ddg_ring[ddg_ring_i].ttb ||
+        (uint64_t)ddg_ring[ddg_ring_i].ttb_used + sl->bytes >
+            ddg_ring[ddg_ring_i].ttb_bytes) {
+        SDL_GPUTransferBufferCreateInfo tbi;
+        memset(&tbi, 0, sizeof tbi);
+        tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        /* Headroom so a frame's worth of textures fits in one buffer: growing
+         * mid-frame would drop the slice an earlier copy in this same command
+         * buffer already recorded. */
+        tbi.size = (Uint32)(sl->bytes + (8u << 20));
+        if (ddg_ring[ddg_ring_i].ttb)
+            SDL_ReleaseGPUTransferBuffer(ddg_dev, ddg_ring[ddg_ring_i].ttb);
+        ddg_ring[ddg_ring_i].ttb = SDL_CreateGPUTransferBuffer(ddg_dev, &tbi);
+        ddg_ring[ddg_ring_i].ttb_bytes =
+            ddg_ring[ddg_ring_i].ttb ? tbi.size : 0;
+        ddg_ring[ddg_ring_i].ttb_used = 0;
+        if (!ddg_ring[ddg_ring_i].ttb)
+            return 0;
+    }
+    off = (ddg_ring[ddg_ring_i].ttb_used + 15u) & ~15u;
+    /* Diagnostic twin of the GPU readback: keep the exact bytes handed to the
+     * copy, so a garbled GPU texture can be told apart from a garbled source.
+     * Only while dumping, only 32-bit, and capped by size. */
+    if (ddg_dump_path[0] && sl->bpp == 4 && sl->bytes <= (2u << 20)) {
+        free(sl->saved);
+        sl->saved = (uint8_t *)malloc(sl->bytes);
+        if (sl->saved) memcpy(sl->saved, src, sl->bytes);
+    }
+    /* cycle=false: the base must stay put, or offsets recorded earlier in this
+     * command buffer would point at the wrong bytes. */
+    map = (uint8_t *)SDL_MapGPUTransferBuffer(ddg_dev, ddg_ring[ddg_ring_i].ttb, false);
+    if (!map) return 0;
+    memcpy(map + off, src, sl->bytes);
+    if (sl->opaque)
+        ddg_tex_opaque_alpha(map + off, sl->bytes);
+    SDL_UnmapGPUTransferBuffer(ddg_dev, ddg_ring[ddg_ring_i].ttb);
+    ddg_ring[ddg_ring_i].ttb_used = off + (uint32_t)sl->bytes;
+
+    cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_UploadToGPUTexture(
+        cp,
+        &(SDL_GPUTextureTransferInfo){ .transfer_buffer = ddg_ring[ddg_ring_i].ttb,
+                                       .offset = off,
+                                       .pixels_per_row = sl->pprow,
+                                       .rows_per_layer = 0 },
+        &(SDL_GPUTextureRegion){ .texture = sl->tex, .layer = 0, .mip_level = 0,
+                                 .x = 0, .y = 0, .z = 0,
+                                 .w = sl->width, .h = sl->height, .d = 1 },
+        false);
+    SDL_EndGPUCopyPass(cp);
+    return 1;
+}
+
+static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *cmd)
 {
     SDL_GPUTextureFormat fmt;
-    uint32_t bpp, key;
+    uint32_t bpp, stride, pprow;
     size_t bytes;
     DdgTex *slot = NULL;
     int i;
 
     if (!t || !t->width || !t->height)
         return NULL;
+    if (ddg_tex_max && (t->width > ddg_tex_max || t->height > ddg_tex_max)) {
+        ddg_n_tex_skip++;
+        return NULL;            /* drawn untextured instead */
+    }
     for (i = 0; i < DDG_TEX_SLOTS; i++)
-        if (ddg_tex[i].key == (t->offset ^ t->color) && ddg_tex[i].tex) {
+        if (ddg_tex[i].tex && ddg_tex[i].offset == t->offset &&
+            ddg_tex[i].color == t->color && ddg_tex[i].width == t->width &&
+            ddg_tex[i].height == t->height && ddg_tex[i].pitch == t->pitch) {
             slot = &ddg_tex[i];
             break;
         }
-    if (slot)
+    if (slot) {
+        if (!ddg_tex_pattern && !ddg_tex_nocache && slot->frame != ddg_frame_no) {
+            const uint8_t *src = (const uint8_t *)GUEST_PTR(slot->offset);            uint64_t h = ddg_hash(src, slot->bytes);
+            slot->frame = ddg_frame_no;
+            if (h != slot->hash) {
+                slot->hash = h;
+                ddg_n_tex_reup++;
+                if (!ddg_tex_noupload)
+                    ddg_tex_upload(cmd, slot, src);
+            }
+        }
         return slot->tex;
+    }
 
     if (!ddg_tex_format(t->color, &fmt, &bpp)) {
         if (t->color != ddg_tex_unsupported) {
@@ -421,14 +920,113 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t)
         return NULL;
     }
 
-    bytes = t->pitch ? (size_t)t->pitch * t->height
-                     : (bpp ? (size_t)bpp * t->width * t->height
-                            : ((size_t)(t->width + 3) / 4) * ((size_t)(t->height + 3) / 4)
-                              * (fmt == SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM ? 8 : 16));
+    /* Row stride, in BYTES, and SDL's pixels_per_row, which is in PIXELS.
+     *
+     * SDL passes pixels_per_row straight through to
+     * VkBufferImageCopy::bufferRowLength, and Vulkan requires it to be at least
+     * imageExtent.width. The old code passed pitch/4 -- bytes divided by a
+     * hard-coded 4 -- which for a 128-wide A4R4G4B4 texture (pitch 256) gave 64
+     * for a 128-pixel row: out of spec, and the NVIDIA driver answers that
+     * with Xid 39 and a lost device, with no validation error first. NV2A
+     * pitches are bytes-per-row and linear formats only, so derive both from
+     * the format's own bytes-per-pixel and refuse a pitch that cannot be right.
+     */
+    if (bpp) {
+        uint32_t natural = bpp * t->width;
+        stride = t->pitch;
+        if (stride < natural || stride % bpp)
+            stride = natural;           /* garbage or absent pitch */
+        pprow = stride / bpp;
+        bytes = (size_t)stride * t->height;
+    } else {
+        /* Block-compressed: NV2A does not pitch these, so size them from the
+         * block count. Vulkan wants bufferRowLength a multiple of the 4x4
+         * block width, in texels. */
+        uint32_t bw = fmt == SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM ? 8 : 16;
+        pprow  = ((t->width + 3) / 4) * 4;
+        stride = pprow / 4 * bw;
+        bytes  = (size_t)stride * ((t->height + 3) / 4);
+    }
 
     {
         SDL_GPUTextureCreateInfo ti;
         SDL_GPUTexture *tex;
+        const uint8_t *src = (const uint8_t *)GUEST_PTR(t->offset);
+        uint8_t *pat = NULL;
+
+        /* Diagnostic: is the guest memory we are copying actually populated? A
+         * texture that samples black is either zeros at this address (wrong
+         * pointer) or a format we decode wrong, and this tells them apart. */
+        if (ddg_tex_log > 0 && !ddg_tex_pattern) {
+            size_t nz = 0, k, lim = bytes < (1u << 20) ? bytes : (1u << 20);
+            for (k = 0; k < lim; k++) nz += src[k] != 0;
+            DDG_LOG("tex fmt=0x%02X %ux%u pitch=%u off=0x%08X bytes=%zu "
+                    "nonzero=%zu first=%02X %02X %02X %02X\n", t->color, t->width,
+                    t->height, t->pitch, t->offset, bytes, nz,
+                    bytes ? src[0] : 0, bytes > 1 ? src[1] : 0,
+                    bytes > 2 ? src[2] : 0, bytes > 3 ? src[3] : 0);
+            if (ddg_tex_raw) {
+                char rp[512];
+                FILE *rf;
+                snprintf(rp, sizeof rp, "%s/%03d_%02X_%ux%u.raw", ddg_tex_raw,
+                         ddg_tex_raw_n, t->color, t->width, t->height);
+                rf = fopen(rp, "wb");
+                if (rf) { fwrite(src, 1, bytes, rf); fclose(rf); }
+                ddg_tex_raw_n++;
+            }
+            ddg_tex_log--;
+        }
+
+        if (ddg_tex_pattern) {
+            /* Ignore the guest format entirely: a known gradient in a known
+             * format says whether the copy path works at all. */
+            uint32_t xx, yy;
+            fmt = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+            bpp = 4; stride = t->width * 4; pprow = t->width;
+            bytes = (size_t)stride * t->height;
+            pat = (uint8_t *)malloc(bytes);
+            if (!pat) { ddg_n_tex_skip++; return NULL; }
+            for (yy = 0; yy < t->height; yy++)
+                for (xx = 0; xx < t->width; xx++) {
+                    uint8_t *q = pat + ((size_t)yy * pprow + xx) * 4;
+                    q[0] = (uint8_t)(xx & 0xFF);
+                    q[1] = (uint8_t)(yy & 0xFF);
+                    q[2] = 0x80;
+                    q[3] = 0xFF;
+                }
+            src = pat;
+        }
+        /* DXT1/3/5 are uploaded decoded to RGBA8, not as block-compressed
+         * images.
+         *
+         * The guest bytes are plain linear BC1/BC3/BC5: decoded on the CPU they
+         * give a clean image (the Earth maps and the starfield came out exactly
+         * right), but uploaded as a compressed Vulkan image they sampled as
+         * clean black, while every uncompressed texture in the same frame
+         * sampled fine. Decoding to the format the rest of the pipeline already
+         * samples removes the variable, and it is once per texture change, not
+         * per frame -- the slot is hash-cached. DAH_GPU_BC_RAW=1 keeps the raw
+         * compressed upload for comparison. */
+        if (!pat && !ddg_bc_raw && d3d8_format_dxt_block_bytes(t->color)) {
+            uint32_t xx, yy;
+            size_t rgba = (size_t)t->width * t->height * 4;
+            uint32_t *d = (uint32_t *)malloc(rgba);
+            if (d) {
+                for (yy = 0; yy < t->height; yy++)
+                    for (xx = 0; xx < t->width; xx++) {
+                        uint32_t argb = 0xFF000000u;
+                        if (!d3d8_dxt_decode_texel(src, t->color, xx, yy,
+                                                   t->width, &argb))
+                            argb = 0xFF000000u;
+                        d[(size_t)yy * t->width + xx] = argb;
+                    }
+                pat = (uint8_t *)d;
+                fmt = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+                bpp = 4; stride = t->width * 4; pprow = t->width;
+                bytes = rgba;
+                src = pat;
+            }
+        }
         memset(&ti, 0, sizeof ti);
         ti.type = SDL_GPU_TEXTURETYPE_2D;
         ti.format = fmt;
@@ -437,47 +1035,154 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t)
         ti.layer_count_or_depth = 1; ti.num_levels = 1;
         ti.sample_count = SDL_GPU_SAMPLECOUNT_1;
         tex = SDL_CreateGPUTexture(ddg_dev, &ti);
-        if (!tex) { ddg_n_tex_skip++; return NULL; }
+        if (!tex) { free(pat); ddg_n_tex_skip++; return NULL; }
 
-        {
-            SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(ddg_dev);
-            SDL_GPUCopyPass *cp;
-            void *map;
-            SDL_GPUTransferBuffer *vtb = SDL_CreateGPUTransferBuffer(ddg_dev,
-                &(SDL_GPUTransferBufferCreateInfo){
-                    .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-                    .size = (Uint32)bytes, .props = 0 });
-            if (!vtb) { SDL_ReleaseGPUTexture(ddg_dev, tex); return NULL; }
-            map = SDL_MapGPUTransferBuffer(ddg_dev, vtb, true);
-            if (!map) {
-                SDL_ReleaseGPUTransferBuffer(ddg_dev, vtb);
-                SDL_ReleaseGPUTexture(ddg_dev, tex);
-                return NULL;
-            }
-            memcpy(map, GUEST_PTR(t->offset), bytes);
-            SDL_UnmapGPUTransferBuffer(ddg_dev, vtb);
-            cp = SDL_BeginGPUCopyPass(cmd);
-            SDL_UploadToGPUTexture(
-                cp,
-                &(SDL_GPUTextureTransferInfo){ .transfer_buffer = vtb, .offset = 0,
-                                               .pixels_per_row = t->pitch ? t->pitch / 4 : 0,
-                                               .rows_per_layer = 0 },
-                &(SDL_GPUTextureRegion){ .texture = tex, .layer = 0, .mip_level = 0,
-                                         .x = 0, .y = 0, .z = 0,
-                                         .w = t->width, .h = t->height, .d = 1 },
-                false);
-            SDL_EndGPUCopyPass(cp);
-            SDL_SubmitGPUCommandBuffer(cmd);
-            SDL_ReleaseGPUTransferBuffer(ddg_dev, vtb);
-        }
-        ddg_n_tex++;
         for (i = 0; i < DDG_TEX_SLOTS; i++)
             if (!ddg_tex[i].tex) { slot = &ddg_tex[i]; break; }
         if (!slot) { slot = &ddg_tex[ddg_tex_next]; ddg_tex_next = (ddg_tex_next + 1) % DDG_TEX_SLOTS; }
-        if (slot->tex) SDL_ReleaseGPUTexture(ddg_dev, slot->tex);
-        slot->key = t->offset ^ t->color;
+        if (slot->tex)
+            ddg_retire_texture(slot->tex);
+        memset(slot, 0, sizeof *slot);
+        slot->offset = t->offset; slot->color = t->color;
+        slot->width  = t->width;  slot->height = t->height; slot->pitch = t->pitch;
+        slot->fmt = fmt; slot->bpp = bpp; slot->stride = stride; slot->pprow = pprow;
+        slot->opaque = (t->color == 0x07 || t->color == 0x1E) ? 1 : 0;
+        slot->bytes = bytes;
         slot->tex = tex;
-        return tex;
+        slot->hash = ddg_hash(src, bytes);
+        slot->frame = ddg_frame_no;
+
+        ddg_n_tex++;
+        DDG_LOG("tex #%llu fmt=0x%02X->%u %ux%u pitch=%u bpp=%u stride=%u pprow=%u "
+                "bytes=%zu\n",
+                (unsigned long long)ddg_n_tex, t->color, (unsigned)fmt,
+                t->width, t->height, t->pitch, bpp, stride, pprow, bytes);
+
+        if (!ddg_tex_noupload)
+            ddg_tex_upload(cmd, slot, src);
+        free(pat);
+        return slot->tex;
+    }
+}
+
+/* ---------------------------------------------------------------- read-back */
+
+/* Screenshotting the desktop depends on the window being unoccluded, which is
+ * not something this process controls. Reading the render target back off the
+ * GPU says what the pass actually produced, which is the thing under test --
+ * the blit and present were proven correct separately. */
+static unsigned ddg_dump_every = 1;
+static unsigned ddg_dump_seq;
+static int ddg_dump_tex;
+
+/* Download a texture and write it as a PPM. Same shape as the CPU path's
+ * upload, reversed, so it tests the copy in the direction that matters. */
+static void ddg_download_ppm(SDL_GPUTexture *tex, uint32_t w, uint32_t h,
+                             uint32_t bpp, const char *label)
+{
+    SDL_GPUCommandBuffer *cmd;
+    SDL_GPUCopyPass *cp;
+    SDL_GPUTransferBuffer *tb;
+    SDL_GPUTransferBufferCreateInfo tbi;
+    SDL_GPUTextureRegion reg;
+    SDL_GPUTextureTransferInfo tr;
+    SDL_GPUFence *f;
+    const uint8_t *px;
+    char path[600];
+    FILE *fp;
+    uint32_t x, y;
+
+    memset(&tbi, 0, sizeof tbi);
+    tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    tbi.size = w * h * bpp;
+    tb = SDL_CreateGPUTransferBuffer(ddg_dev, &tbi);
+    if (!tb) return;
+    cmd = SDL_AcquireGPUCommandBuffer(ddg_dev);
+    if (!cmd) { SDL_ReleaseGPUTransferBuffer(ddg_dev, tb); return; }
+
+    memset(&reg, 0, sizeof reg);
+    reg.texture = tex; reg.w = w; reg.h = h; reg.d = 1;
+    memset(&tr, 0, sizeof tr);
+    tr.transfer_buffer = tb; tr.pixels_per_row = w;
+
+    cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_DownloadFromGPUTexture(cp, &reg, &tr);
+    SDL_EndGPUCopyPass(cp);
+    f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    if (!f) { SDL_ReleaseGPUTransferBuffer(ddg_dev, tb); return; }
+    /* Fourth argument is the fence COUNT, not a timeout --
+     * SDL_WaitForGPUFences(device, waitAll, fences, numFences). Passing a
+     * number of seconds here reads past the array; the old fence code got away
+     * with it only because 1.0 converts to 1. */
+    if (!SDL_WaitForGPUFences(ddg_dev, true, &f, 1)) {
+        SDL_ReleaseGPUFence(ddg_dev, f);
+        SDL_ReleaseGPUTransferBuffer(ddg_dev, tb);
+        return;
+    }
+    SDL_ReleaseGPUFence(ddg_dev, f);
+    px = (const uint8_t *)SDL_MapGPUTransferBuffer(ddg_dev, tb, false);
+    if (!px) { SDL_ReleaseGPUTransferBuffer(ddg_dev, tb); return; }
+
+    snprintf(path, sizeof path, "%s.%s.%04u.ppm", ddg_dump_path, label, ddg_dump_seq++);
+    fp = fopen(path, "wb");
+    if (fp) {
+        fprintf(fp, "P6\n%u %u\n255\n", w, h);
+        for (y = 0; y < h; y++) {
+            const uint8_t *row = px + (size_t)y * w * bpp;
+            for (x = 0; x < w; x++)
+                fwrite(row + x * bpp, 1, 3, fp);   /* B,G,R -> R,G,B */
+        }
+        fclose(fp);
+        DDG_LOG("dumped %s %ux%u -> %s\n", label, w, h, path);
+    }
+    SDL_UnmapGPUTransferBuffer(ddg_dev, tb);
+    SDL_ReleaseGPUTransferBuffer(ddg_dev, tb);
+}
+
+void dah_gpu_draw_dump(void)
+{
+    if (!ddg_dump_path[0] || !ddg_rt || !ddg_rt_w || !ddg_rt_h)
+        return;
+    if ((ddg_dump_n++ % ddg_dump_every) != 0)
+        return;
+    ddg_download_ppm(ddg_rt, ddg_rt_w, ddg_rt_h, 4, "rt");
+    /* Read the big scene maps back off the GPU. The guest bytes for these decode
+     * correctly on the CPU (Earth maps and a starfield), so if the GPU copy is
+     * black the fault is in the upload or the binding, and if it is a clean image
+     * the fault is in how the batch samples it. */
+    if (ddg_dump_tex) {
+        int i, shown = 0;
+        for (i = 0; i < DDG_TEX_SLOTS && shown < 12; i++) {
+            if (!ddg_tex[i].tex || ddg_tex[i].bpp != 4)
+                continue;
+            if (ddg_tex[i].fmt != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM)
+                continue;
+            if (ddg_tex[i].width < 64 || ddg_tex[i].height < 64)
+                continue;
+            char lab[16];
+            snprintf(lab, sizeof lab, "tex%02X-%ux%u-%d", ddg_tex[i].color,
+                     ddg_tex[i].width, ddg_tex[i].height, i);
+            ddg_download_ppm(ddg_tex[i].tex, ddg_tex[i].width, ddg_tex[i].height,
+                             4, lab);
+            if (ddg_tex[i].saved) {
+                char sp[600];
+                FILE *sf;
+                uint32_t q;
+                snprintf(sp, sizeof sp, "%s.src%02X-%ux%u-%d.ppm", ddg_dump_path,
+                         ddg_tex[i].color, ddg_tex[i].width, ddg_tex[i].height, i);
+                sf = fopen(sp, "wb");
+                if (sf) {
+                    fprintf(sf, "P6\n%u %u\n255\n", ddg_tex[i].width,
+                            ddg_tex[i].height);
+                    for (q = 0; q < ddg_tex[i].width * ddg_tex[i].height; q++) {
+                        const uint8_t *p = ddg_tex[i].saved + (size_t)q * 4;
+                        fputc(p[2], sf); fputc(p[1], sf); fputc(p[0], sf);
+                    }
+                    fclose(sf);
+                }
+            }
+            shown++;
+        }
     }
 }
 
@@ -486,11 +1191,89 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t)
 int dah_gpu_draw_init(SDL_GPUDevice *dev)
 {
     ddg_dev = dev;
+    ddg_skip_depth = ddg_env("DAH_GPU_SKIP_DEPTH");
+    ddg_skip_tex   = ddg_env("DAH_GPU_SKIP_TEX");
+    ddg_skip_draw  = ddg_env("DAH_GPU_SKIP_DRAW");
+    ddg_skip_vb    = ddg_env("DAH_GPU_SKIP_VB");
+    ddg_skip_blit  = ddg_env("DAH_GPU_SKIP_BLIT");
+    ddg_tex_noupload = ddg_env("DAH_GPU_TEX_NOUPLOAD");
+    ddg_tex_norel    = ddg_env("DAH_GPU_TEX_NOREL");
+    ddg_tex_nocache  = ddg_env("DAH_GPU_TEX_NOCACHE");
+    {
+        const char *dp = getenv("DAH_GPU_DUMP");
+        if (dp && dp[0]) {
+            snprintf(ddg_dump_path, sizeof ddg_dump_path, "%s", dp);
+            {
+                const char *ev = getenv("DAH_GPU_DUMP_EVERY");
+                if (ev && ev[0]) ddg_dump_every = (unsigned)strtoul(ev, NULL, 0) | 1u;
+            }
+        }
+    }
+    ddg_dump_tex = ddg_env("DAH_GPU_DUMPTEX");
+    ddg_no_blend = ddg_env("DAH_GPU_NO_BLEND");
+    ddg_no_depth = ddg_env("DAH_GPU_NO_DEPTH");
+    ddg_tex_only = ddg_env("DAH_GPU_TEX_ONLY");
+    ddg_tex_pattern = ddg_env("DAH_GPU_TEX_PATTERN");
+    ddg_uv_debug = ddg_env("DAH_GPU_UV_DEBUG");
+    ddg_tex_flat = ddg_env("DAH_GPU_TEX_FLAT");
+    ddg_col_flat = ddg_env("DAH_GPU_COL_FLAT");
+    { const char *lg = getenv("DAH_GPU_TEX_LOG");
+      ddg_tex_log = (lg && lg[0]) ? (int)strtoul(lg, NULL, 0) : 0;
+      ddg_tex_raw = getenv("DAH_GPU_TEX_RAW");
+      ddg_bc_raw = ddg_env("DAH_GPU_BC_RAW");
+      { const char *bl = getenv("DAH_GPU_BATCH_LOG");
+        ddg_batch_log = (bl && bl[0]) ? (int)strtoul(bl, NULL, 0) : 0; }
+      { const char *bl = getenv("DAH_GPU_BIND_LOG");
+        ddg_bind_log = (bl && bl[0]) ? (int)strtoul(bl, NULL, 0) : 0; }
+      { const char *bl = getenv("DAH_GPU_TEX_DUP");
+        ddg_tex_dup = (bl && bl[0]) ? 1 : 0; }
+      { const char *bl = getenv("DAH_GPU_SKIP_MULTI");
+        ddg_skip_multi = (bl && bl[0]) ? 1 : 0; }
+      { const char *bl = getenv("DAH_GPU_MAX_TEX");
+        if (bl && bl[0]) { ddg_max_tex = (int)strtoul(bl, NULL, 0);
+                           if (ddg_max_tex < 1) ddg_max_tex = 1;
+                           if (ddg_max_tex > 4) ddg_max_tex = 4; } } }
+    {
+        const char *mx = getenv("DAH_GPU_TEX_MAX");
+        if (mx && mx[0]) ddg_tex_max = (unsigned)strtoul(mx, NULL, 0);
+    }
+    {
+        const char *fc = getenv("DAH_GPU_FORCE_CLEAR");
+        if (fc && fc[0]) {
+            ddg_force_clear = (unsigned)strtoul(fc, NULL, 0);
+            ddg_force_clear_set = 1;
+        }
+    }
+    if (ddg_skip_depth || ddg_skip_tex || ddg_skip_draw || ddg_skip_vb || ddg_skip_blit
+        || ddg_tex_noupload || ddg_tex_norel || ddg_tex_nocache || ddg_no_blend
+        || ddg_no_depth || ddg_tex_only || ddg_uv_debug || ddg_tex_flat
+                || ddg_force_clear_set || ddg_tex_pattern || ddg_tex_max)
+        DDG_LOG("switches: depth=%d tex=%d draw=%d vb=%d blit=%d noup=%d norel=%d "
+                "nocache=%d noblend=%d nodepth=%d texonly=%d uvdbg=%d fclear=0x%X "
+                "texmax=%u pattern=%d flat=%d\n",
+                ddg_skip_depth, ddg_skip_tex, ddg_skip_draw, ddg_skip_vb,
+                ddg_skip_blit, ddg_tex_noupload, ddg_tex_norel, ddg_tex_nocache,
+                ddg_no_blend, ddg_no_depth, ddg_tex_only, ddg_uv_debug,
+                ddg_force_clear, ddg_tex_max, ddg_tex_pattern, ddg_tex_flat);
     if (!ddg_compile(SDL_GPU_SHADERSTAGE_VERTEX, ddg_vert_src, 0, &ddg_vs) ||
         !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_plain_src, 0,
                      &ddg_fs_plain) ||
         !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_tex_src, 1,
-                     &ddg_fs_tex)) {
+                     &ddg_fs_tex) ||
+        !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_texonly_src, 1,
+                     &ddg_fs_texonly) ||
+        !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_uv_src, 0,
+                     &ddg_fs_uv) ||
+        !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_flat_src, 0,
+                     &ddg_fs_flat) ||
+        !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_col_src, 0,
+                     &ddg_fs_col) ||
+        !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_tex2_src, 2,
+                     &ddg_fs_tex2) ||
+        !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_tex3_src, 3,
+                     &ddg_fs_tex3) ||
+        !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_tex4_src, 4,
+                     &ddg_fs_tex4)) {
         ddg_failed = 1;
         return 0;
     }
@@ -506,6 +1289,122 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
     }
     if (!ddg_samp_near || !ddg_samp_lin) { ddg_failed = 1; return 0; }
     ddg_active = 1;
+/* Isolated check of the one thing the black screen points at: a texture that
+ * is uploaded, bound at fragment slot 0 and sampled. Guest memory, the
+ * executor and the swapchain are all out of the way here, so a black readback
+ * is the binding and nothing else. Needs DAH_GPU_DUMP to write the pictures.
+ * Run with DAH_GPU_SELFTEST=1, alongside DAH_GPU_DUMP. */
+if (ddg_env("DAH_GPU_SELFTEST")) do {
+    enum { W = 64, H = 64 };
+    static const float verts[30] = {
+        -1.0f, -1.0f, 0.5f, 1.0f,  1,1,1,1,  0.0f, 0.0f,
+         3.0f, -1.0f, 0.5f, 1.0f,  1,1,1,1,  2.0f, 0.0f,
+        -1.0f,  3.0f, 0.5f, 1.0f,  1,1,1,1,  0.0f, 2.0f,
+    };
+    uint8_t fill[W * H * 4];
+    DdgTex sl;
+    SDL_GPUTextureCreateInfo ti;
+    SDL_GPUBufferCreateInfo bi;
+    SDL_GPUTransferBufferCreateInfo tbi;
+    SDL_GPUTexture *tex, *rt;
+    SDL_GPUBuffer *vb;
+    SDL_GPUTransferBuffer *tb;
+    SDL_GPUCommandBuffer *cmd;
+    SDL_GPUCopyPass *cp;
+    SDL_GPURenderPass *rp;
+    SDL_GPUGraphicsPipeline *pipe;
+
+    memset(fill, 0, sizeof fill);
+    for (size_t i = 0; i < sizeof fill; i += 4) {
+        fill[i] = 0x40; fill[i+1] = 0x80; fill[i+2] = 0xC0; fill[i+3] = 0xFF;
+    }
+
+    memset(&ti, 0, sizeof ti);
+    ti.type = SDL_GPU_TEXTURETYPE_2D;
+    ti.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    ti.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    ti.width = W; ti.height = H;
+    ti.layer_count_or_depth = 1; ti.num_levels = 1;
+    ti.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    tex = SDL_CreateGPUTexture(ddg_dev, &ti);
+
+    memset(&ti, 0, sizeof ti);
+    ti.type = SDL_GPU_TEXTURETYPE_2D;
+    ti.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    ti.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+    ti.width = W; ti.height = H;
+    ti.layer_count_or_depth = 1; ti.num_levels = 1;
+    ti.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    rt = SDL_CreateGPUTexture(ddg_dev, &ti);
+
+    memset(&bi, 0, sizeof bi);
+    bi.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+    bi.size = sizeof verts;
+    vb = SDL_CreateGPUBuffer(ddg_dev, &bi);
+
+    pipe = ddg_pipeline(1, 0, 0);
+    if (!tex || !rt || !vb || !pipe) {
+        DDG_LOG("selftest: setup failed tex=%p rt=%p vb=%p pipe=%p: %s\n",
+                (void *)tex, (void *)rt, (void *)vb, (void *)pipe, SDL_GetError());
+        break;
+    }
+
+    memset(&tbi, 0, sizeof tbi);
+    tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    tbi.size = sizeof verts;
+    tb = SDL_CreateGPUTransferBuffer(ddg_dev, &tbi);
+    if (!tb) break;
+
+    cmd = SDL_AcquireGPUCommandBuffer(ddg_dev);
+    if (!cmd) { SDL_ReleaseGPUTransferBuffer(ddg_dev, tb); break; }
+
+    memset(&sl, 0, sizeof sl);
+    sl.tex = tex; sl.width = W; sl.height = H; sl.pprow = W; sl.bytes = sizeof fill;
+    if (!ddg_tex_upload(cmd, &sl, fill))
+        DDG_LOG("selftest: texture upload failed\n");
+
+    {
+        float *map = (float *)SDL_MapGPUTransferBuffer(ddg_dev, tb, true);
+        if (map) {
+            memcpy(map, verts, sizeof verts);
+            SDL_UnmapGPUTransferBuffer(ddg_dev, tb);
+            cp = SDL_BeginGPUCopyPass(cmd);
+            SDL_UploadToGPUBuffer(cp,
+                &(SDL_GPUTransferBufferLocation){ .transfer_buffer = tb, .offset = 0 },
+                &(SDL_GPUBufferRegion){ .buffer = vb, .offset = 0,
+                                        .size = sizeof verts },
+                false);
+            SDL_EndGPUCopyPass(cp);
+        }
+    }
+
+    rp = SDL_BeginGPURenderPass(cmd,
+        &(SDL_GPUColorTargetInfo){ .texture = rt, .clear_color = { 0, 0, 0, 0 },
+                                   .load_op = SDL_GPU_LOADOP_CLEAR,
+                                   .store_op = SDL_GPU_STOREOP_STORE },
+        1, NULL);
+    SDL_BindGPUGraphicsPipeline(rp, pipe);
+    SDL_SetGPUViewport(rp, &(SDL_GPUViewport){ .w = (float)W, .h = (float)H,
+                                              .min_depth = 0.0f, .max_depth = 1.0f });
+    SDL_SetGPUScissor(rp, &(SDL_Rect){ .w = W, .h = H });
+    SDL_BindGPUVertexBuffers(rp, 0,
+        &(SDL_GPUBufferBinding){ .buffer = vb, .offset = 0 }, 1);
+    SDL_BindGPUFragmentSamplers(rp, 0,
+        &(SDL_GPUTextureSamplerBinding){ .texture = tex, .sampler = ddg_samp_lin }, 1);
+    SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(rp);
+    if (!SDL_SubmitGPUCommandBuffer(cmd))
+        DDG_LOG("selftest: submit failed: %s\n", SDL_GetError());
+
+    ddg_download_ppm(tex, W, H, 4, "st-tex");
+    ddg_download_ppm(rt,  W, H, 4, "st-rt");
+    DDG_LOG("selftest: wrote st-tex / st-rt (expect BGR 40 80 C0)\n");
+    SDL_ReleaseGPUTransferBuffer(ddg_dev, tb);
+    SDL_ReleaseGPUBuffer(ddg_dev, vb);
+    SDL_ReleaseGPUTexture(ddg_dev, rt);
+    SDL_ReleaseGPUTexture(ddg_dev, tex);
+} while (0);
+
     DDG_LOG("GPU draw path enabled\n");
     return 1;
 }
@@ -545,13 +1444,21 @@ void dah_gpu_draw_set_clear(uint32_t argb) { ddg_clear_rgba = argb; }
 
 void dah_gpu_draw_frame_end(void)
 {
-    /* The window thread blits the render target, so the poll thread must not be
-     * writing it at the same time. One wait per frame, not per batch. */
-    if (ddg_frame_open) {
-        SDL_WaitForGPUIdle(ddg_dev);
+    ddg_frame_no++;
+    /* No SDL_WaitForGPUIdle here. It waits for the *whole device*, which
+     * includes swapchain images the window thread has acquired but not yet
+     * presented -- so the poll thread waits for the window thread, which is
+     * waiting for the poll thread, and the title freezes at whatever flip it
+     * reached. Ordering is done with a fence on the last submit instead, and
+     * the window thread waits on that with a timeout.
+     * One wait per frame, not per batch, still holds -- it just moved. */
+    if (*ddg_open_cur) {
         ddg_frame_ready = 1;
-        ddg_frame_open = 0;
+        *ddg_open_cur = 0;
     }
+    /* A flip ends the frame for every back buffer, not only the one just drawn. */
+    for (int i = 0; i < ddg_rt_n; i++)
+        ddg_rts[i].open = 0;
 }
 
 void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
@@ -565,6 +1472,39 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 
     static int stage = 0;
     if (!stage) { stage = 1; DDG_LOG("draw entered: %u verts\n", b->count); }
+    ddg_n_batch++;
+    if (b->texture1) ddg_n_t1++;
+    if (b->texture2) ddg_n_t2++;
+    if (b->texture3) ddg_n_t3++;
+    if (ddg_batch_log > 0 && (ddg_n_batch % (unsigned long long)ddg_batch_log) == 0) {
+        const Nv2aTexture *t = b->texture;
+        DDG_LOG("batch %u verts tex=%s off=0x%08X %ux%u fmt=0x%02X lv=%u filt=0x%08X "
+                "t1=%s t2=%s t3=%s blend=%u src=%u dst=%u depth=%u mask=0x%08X\n",
+                b->count, t ? "yes" : "no", t ? t->offset : 0u,
+                t ? t->width : 0u, t ? t->height : 0u, t ? t->color : 0u,
+                t ? t->levels : 0u, t ? t->filter : 0u,
+                b->texture1 ? "yes" : "no", b->texture2 ? "yes" : "no",
+                b->texture3 ? "yes" : "no",
+                b->state ? b->state->blend_enable : 0u,
+                b->state ? b->state->blend_src : 0u,
+                b->state ? b->state->blend_dst : 0u,
+                b->state ? b->state->depth_test_enable : 0u,
+                b->state ? b->state->color_mask : 0u);
+        ddg_batch_log--;
+        {
+            const Nv2aTexture *st[4] = { b->texture, b->texture1, b->texture2,
+                                         b->texture3 };
+            int i;
+            for (i = 0; i < 4; i++) {
+                if (!st[i])
+                    continue;
+                DDG_LOG("  stage%d off=0x%08X %ux%u pitch=%u fmt=0x%02X "
+                        "addr_u=0x%08X addr_v=0x%08X lv=%u\n", i, st[i]->offset,
+                        st[i]->width, st[i]->height, st[i]->pitch, st[i]->color,
+                        st[i]->addr_u, st[i]->addr_v, st[i]->levels);
+            }
+        }
+    }
     if (!ddg_active || ddg_failed || !b->count || !s->width || !s->height) {
         static int r0 = 0;
         if (!r0) { r0 = 1;
@@ -572,26 +1512,73 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                     ddg_failed, b->count, s->width, s->height); }
         return;
     }
-    if (!ddg_targets(s->width, s->height)) {
+    if (!ddg_targets(s->color_va, s->width, s->height)) {
         static int r1 = 0;
-        if (!r1) { r1 = 1; DDG_LOG("exit 1: ddg_targets(%u,%u) failed\n", s->width, s->height); }
-        ddg_failed = 1; return;
+        if (!r1) { r1 = 1; DDG_LOG("exit 1: ddg_targets(0x%08X,%u,%u) failed\n",
+                                   s->color_va, s->width, s->height); }
+        return;                 /* skip this batch; do NOT latch the path off */
     }
     if (stage == 1) { stage = 2; DDG_LOG("targets ok\n"); }
 
-    tex = b->texture ? ddg_texture(b->texture) : NULL;
-    blend = b->state && b->state->blend_enable;
-    depth = b->state && b->state->depth_test_enable;
-    pipe = ddg_pipeline(tex != NULL, blend, depth);
+    /* Take this batch's upload slot before anything is staged into it. Blocks
+     * only if the GPU has not finished with the slot DDG_RING batches ago. */
+    ddg_ring_slot();
+
+    cmd = SDL_AcquireGPUCommandBuffer(ddg_dev);
+    if (!cmd) return;
+
+    /* Acquired before the texture lookup so the upload is recorded on this same
+     * command buffer, and so on the same queue as the pass that samples it. */
+    /* Every stage the batch carries, not just stage 0. A stage the cache cannot
+     * serve stops the chain: sampling stage 0 with a missing stage 1 is the
+     * single-stage picture this used to draw, which is worse than untextured. */
+    SDL_GPUTexture *texs[4];
+    int ntex = 0;
+    if (!ddg_skip_tex) {
+        const Nv2aTexture *stages[4] = { b->texture, b->texture1, b->texture2,
+                                         b->texture3 };
+        for (int i = 0; i < 4; i++) {
+            SDL_GPUTexture *g;
+            if (!stages[i])
+                break;
+            g = ddg_texture(stages[i], cmd);
+            if (!g)
+                break;
+            texs[ntex++] = g;
+        }
+    }
+    tex = ntex ? texs[0] : NULL;
+    /* Does a second binding poison the whole fragment-sampler set write, or is
+     * it the second texture itself? Duplicating stage 0 into every slot keeps
+     * the binding count and the pipeline identical while making every bound
+     * texture one we know is good. */
+    if (ddg_tex_dup && ntex > 1)
+        for (int i = 1; i < ntex; i++)
+            texs[i] = texs[0];
+    /* Batches that carry more than one stage are combiner passes -- detail,
+     * lightmap and mask passes whose stage maps sample black on their own and
+     * whose colour only appears once the combiner program is applied. Until
+     * the combiner is modelled, drawing them paints a flat black quad over the
+     * scene the single-stage batches got right, which is strictly worse than
+     * leaving them out. */
+    if (ddg_skip_multi && ntex > 1) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        return;
+    }
+    /* Bisect knob: cap the stages actually sampled, to separate "the
+     * multi-sampler pipeline does not draw" from "the combine is wrong". */
+    if (ntex > ddg_max_tex)
+        ntex = ddg_max_tex;
+    blend = b->state && b->state->blend_enable && !ddg_no_blend;
+    depth = b->state && b->state->depth_test_enable && !ddg_no_depth;
+    pipe = ddg_pipeline(ntex, blend, depth);
     if (!pipe) {
         static int r2 = 0;
         if (!r2) { r2 = 1; DDG_LOG("exit 2: pipeline(textured=%d) failed\n", tex != NULL); }
+        SDL_CancelGPUCommandBuffer(cmd);
         ddg_failed = 1; return;
     }
-
-    cmd = SDL_AcquireGPUCommandBuffer(ddg_dev);
     if (stage == 2) { stage = 3; DDG_LOG("pipeline ok, cmd=%p\n", (void *)cmd); }
-    if (!cmd) return;
 
     if (!ddg_vertices(cmd, b, s, b->texture)) {
         static int r3 = 0;
@@ -604,12 +1591,18 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     cc.g = ((ddg_clear_rgba >> 8) & 0xFFu) / 255.0f;
     cc.b = (ddg_clear_rgba & 0xFFu) / 255.0f;
     cc.a = ((ddg_clear_rgba >> 24) & 0xFFu) / 255.0f;
+    if (ddg_force_clear_set) {
+        cc.r = ((ddg_force_clear >> 16) & 0xFFu) / 255.0f;
+        cc.g = ((ddg_force_clear >> 8) & 0xFFu) / 255.0f;
+        cc.b = (ddg_force_clear & 0xFFu) / 255.0f;
+        cc.a = ((ddg_force_clear >> 24) & 0xFFu) / 255.0f;
+    }
 
     rp = SDL_BeginGPURenderPass(
         cmd,
         &(SDL_GPUColorTargetInfo){ .texture = ddg_rt, .mip_level = 0,
                                    .layer_or_depth_plane = 0, .clear_color = cc,
-                                   .load_op = ddg_frame_open ? SDL_GPU_LOADOP_LOAD
+                                   .load_op = *ddg_open_cur ? SDL_GPU_LOADOP_LOAD
                                                              : SDL_GPU_LOADOP_CLEAR,
                                    .store_op = SDL_GPU_STOREOP_STORE,
                                    .resolve_texture = NULL, .resolve_mip_level = 0,
@@ -617,11 +1610,19 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                                    .cycle_resolve_texture = false, .padding1 = 0,
                                    .padding2 = 0 },
         1,
-        &(SDL_GPUDepthStencilTargetInfo){ .texture = ddg_depth, .clear_depth = 1.0f,
-                                          .load_op = ddg_frame_open ? SDL_GPU_LOADOP_LOAD
+        ddg_skip_depth
+        ? &(SDL_GPUDepthStencilTargetInfo){ .texture = NULL, .clear_depth = 1.0f,
+                                            .load_op = SDL_GPU_LOADOP_DONT_CARE,
+                                            .store_op = SDL_GPU_STOREOP_STORE,
+                                            .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE,
+                                            .stencil_store_op = SDL_GPU_STOREOP_STORE,
+                                            .cycle = false, .clear_stencil = 0,
+                                            .mip_level = 0, .layer = 0 }
+        : &(SDL_GPUDepthStencilTargetInfo){ .texture = ddg_depth, .clear_depth = 1.0f,
+                                          .load_op = *ddg_open_cur ? SDL_GPU_LOADOP_LOAD
                                                                     : SDL_GPU_LOADOP_CLEAR,
                                           .store_op = SDL_GPU_STOREOP_STORE,
-                                          .stencil_load_op = ddg_frame_open ? SDL_GPU_LOADOP_LOAD
+                                          .stencil_load_op = *ddg_open_cur ? SDL_GPU_LOADOP_LOAD
                                                                             : SDL_GPU_LOADOP_CLEAR,
                                           .stencil_store_op = SDL_GPU_STOREOP_STORE,
                                           .cycle = false, .clear_stencil = 0,
@@ -635,21 +1636,39 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     SDL_SetGPUScissor(rp, &(SDL_Rect){ .x = 0, .y = 0, .w = (int)s->width,
                                        .h = (int)s->height });
     SDL_BindGPUVertexBuffers(rp, 0,
-        &(SDL_GPUBufferBinding){ .buffer = ddg_vb, .offset = 0 }, 1);
+        &(SDL_GPUBufferBinding){ .buffer = ddg_ring[ddg_ring_i].vb, .offset = 0 }, 1);
     { static int q2 = 0; if (!q2) { q2 = 1; DDG_LOG("vb bound (tex=%p)\n", (void *)tex); } }
-    if (tex) {
-        SDL_BindGPUFragmentSamplers(rp, 0,
-            &(SDL_GPUTextureSamplerBinding){ .texture = tex, .sampler = ddg_samp_lin }, 1);
+    if (ntex && !ddg_uv_debug && !ddg_tex_flat) {
+        SDL_GPUTextureSamplerBinding sb[4];
+        int i;
+        for (i = 0; i < ntex; i++) {
+            sb[i].texture = texs[i];
+            sb[i].sampler = ddg_samp_lin;
+        }
+        SDL_BindGPUFragmentSamplers(rp, 0, sb, (Uint32)ntex);
+        /* One sampler bound while the shader declares several leaves the rest
+         * of the set unbound; the draw is dropped rather than drawing black, so
+         * say so -- this is the difference between "nothing happened" and
+         * "something happened and it was black". */
+        if (ddg_bind_log > 0) {
+            DDG_LOG("bind ntex=%d verts=%u\n", ntex, b->count);
+            ddg_bind_log--;
+        }
     }
-    SDL_DrawGPUPrimitives(rp, b->count, 1, 0, 0);
+    if (!ddg_skip_draw)
+        SDL_DrawGPUPrimitives(rp, b->count, 1, 0, 0);
     { static int p2 = 0; if (!p2) { p2 = 1; DDG_LOG("primitives drawn\n"); } }
     { static int q3 = 0; if (!q3) { q3 = 1; DDG_LOG("sampler bind + draw returned\n"); } }
     SDL_EndGPURenderPass(rp);
     if (stage == 4) { stage = 5; DDG_LOG("render pass ended\n"); }
-    SDL_SubmitGPUCommandBuffer(cmd);
+    /* The fence is what makes the ring honest: the slot's buffers may not be
+     * written again until this submit is done reading them. */
+    ddg_ring[ddg_ring_i].fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    if (!ddg_ring[ddg_ring_i].fence)
+        ddg_submit_fail("frame");
     { static int p3 = 0; if (!p3) { p3 = 1; DDG_LOG("submitted\n"); } }
 
-    ddg_frame_open = 1;
+    *ddg_open_cur = 1;
     ddg_n_draws++;
     if (ddg_n_draws == 1)
         DDG_LOG("first batch: %u verts, tex=%s, blend=%d, depth=%d, surface %ux%u\n",
@@ -659,29 +1678,113 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 }
 
 /* Blit the frame the GPU drew onto the swapchain image. Returns 1 if it did. */
-int dah_gpu_draw_present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *sc,
-                         uint32_t w, uint32_t h)
+/* Presenting.
+ *
+ * The frame is handed back to the CPU as a pixel snapshot rather than blitted
+ * from the render target to the swapchain. Presenting straight from the GPU
+ * gives the window and the rasteriser two owners of one texture: the executor
+ * clears and redraws the target the moment a frame is published, so the window
+ * thread's blit can land mid-frame and the screen visibly assembles itself a
+ * few triangles at a time. A CPU-side "frame ready" flag cannot fix that, and
+ * neither can rotating the target, because the flag says nothing about whether
+ * the GPU has run the blit yet.
+ *
+ * Downloading into the snapshot leaves exactly one owner of the window and
+ * reuses the handshake the software rasteriser already gets right. It costs one
+ * readback per frame, and it is the same choice the upstream SDL3 renderer
+ * documents for the same reason.
+ */
+static SDL_GPUTransferBuffer *ddg_dtb;
+static uint32_t ddg_dtb_size;
+
+/* Download the frame the title is about to present.
+ *
+ * `va` is the guest address of the front buffer the flip named; the render
+ * target for that address is the one that holds the finished frame. Falls back
+ * to whatever was drawn most recently if the title names a surface we never
+ * drew into. `*buf` is grown as needed; the caller holds the snapshot lock. */
+int dah_gpu_draw_download(uint32_t va, uint8_t **buf, size_t *cap,
+                          uint32_t *out_w, uint32_t *out_h)
 {
-    if (!ddg_frame_ready || !ddg_rt)
+    SDL_GPUCommandBuffer *cmd;
+    SDL_GPUCopyPass *cp;
+    SDL_GPUTransferBufferCreateInfo tbi;
+    SDL_GPUTextureRegion reg;
+    SDL_GPUTextureTransferInfo tr;
+    SDL_GPUFence *f;
+    const uint8_t *px;
+    SDL_GPUTexture *src = ddg_rt;
+    uint32_t sw = ddg_rt_w, sh = ddg_rt_h;
+    size_t need;
+
+    for (int i = 0; i < ddg_rt_n; i++)
+        if (ddg_rts[i].va == va && ddg_rts[i].rt) {
+            src = ddg_rts[i].rt; sw = ddg_rts[i].w; sh = ddg_rts[i].h;
+            break;
+        }
+    if (!src || !sw || !sh)
         return 0;
-    SDL_BlitGPUTexture(
-        cmd,
-        &(SDL_GPUBlitInfo){ .load_op = SDL_GPU_LOADOP_DONT_CARE,
-                            .filter = SDL_GPU_FILTER_LINEAR,
-                            .source = { .texture = ddg_rt, .w = ddg_rt_w,
-                                        .h = ddg_rt_h },
-                            .destination = { .texture = sc, .w = w, .h = h },
-                            .cycle = false,
-                            .clear_color = { 0, 0, 0, 1 } });
-    ddg_frame_ready = 0;
+    need = (size_t)sw * sh * 4;
+    if (*cap < need) {
+        uint8_t *b = (uint8_t *)realloc(*buf, need);
+        if (!b) return 0;
+        *buf = b; *cap = need;
+    }
+    if (ddg_dtb_size < need) {
+        if (ddg_dtb) SDL_ReleaseGPUTransferBuffer(ddg_dev, ddg_dtb);
+        memset(&tbi, 0, sizeof tbi);
+        tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+        tbi.size = (Uint32)need;
+        ddg_dtb = SDL_CreateGPUTransferBuffer(ddg_dev, &tbi);
+        ddg_dtb_size = ddg_dtb ? (uint32_t)need : 0;
+        if (!ddg_dtb)
+            return 0;
+    }
+
+    cmd = SDL_AcquireGPUCommandBuffer(ddg_dev);
+    if (!cmd)
+        return 0;
+    memset(&reg, 0, sizeof reg);
+    reg.texture = src; reg.w = sw; reg.h = sh; reg.d = 1;
+    memset(&tr, 0, sizeof tr);
+    tr.transfer_buffer = ddg_dtb; tr.pixels_per_row = sw;
+    cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_DownloadFromGPUTexture(cp, &reg, &tr);
+    SDL_EndGPUCopyPass(cp);
+    f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    if (!f)
+        return 0;
+    /* Waits on our own submit, which the unified queue orders after every batch
+     * of the frame. Not SDL_WaitForGPUIdle: that also waits on swapchain images
+     * the window thread holds, and the two threads deadlock. Fourth argument to
+     * SDL_WaitForGPUFences is the fence COUNT, not a timeout. */
+    if (!SDL_WaitForGPUFences(ddg_dev, true, &f, 1)) {
+        SDL_ReleaseGPUFence(ddg_dev, f);
+        return 0;
+    }
+    SDL_ReleaseGPUFence(ddg_dev, f);
+    px = (const uint8_t *)SDL_MapGPUTransferBuffer(ddg_dev, ddg_dtb, false);
+    if (!px)
+        return 0;
+    memcpy(*buf, px, need);
+    SDL_UnmapGPUTransferBuffer(ddg_dev, ddg_dtb);
+    *out_w = sw; *out_h = sh;
     return 1;
+}
+
+void dah_gpu_draw_consume(void)
+{
+    ddg_frame_ready = 0;
 }
 
 void dah_gpu_draw_stats(void)
 {
     DDG_LOG("%llu draws, %llu verts, %llu textures uploaded, %llu texture skips, "
-            "%ux%u target\n",
+            "%llu batches rejected to the CPU rasteriser, %ux%u target\n"
+            "      stages: %llu batches, %llu with t1, %llu with t2, %llu with t3\n",
             (unsigned long long)ddg_n_draws, (unsigned long long)ddg_n_verts,
             (unsigned long long)ddg_n_tex, (unsigned long long)ddg_n_tex_skip,
-            ddg_rt_w, ddg_rt_h);
+            (unsigned long long)ddg_n_reject,
+            ddg_rt_w, ddg_rt_h,
+            ddg_n_batch, ddg_n_t1, ddg_n_t2, ddg_n_t3);
 }

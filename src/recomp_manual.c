@@ -712,7 +712,17 @@ static void *dah_ram_ack_thread(void *arg)
 
     (void)arg;
     while (g_ram_ack_run) {
+        /* Same guard the fence thread uses. Without it this thread can run before
+         * g_xbox_mem_offset is set, and then (uint32_t)va + 0 dereferences the raw
+         * guest address as a host pointer and faults -- which is exactly the
+         * SIGSEGV at this line, in a thread whose whole job is watching. */
+        if (!g_xbox_mem_offset) {
+            usleep(200);
+            continue;
+        }
         for (i = 0; i < g_ram_ack_n; i++) {
+            if (!fence_addr_mapped(g_ram_ack[i].va))
+                continue;
             if (FENCE_MEM32(g_ram_ack[i].va) == g_ram_ack[i].expect) {
                 FENCE_MEM32(g_ram_ack[i].va) = 0;
                 if (++hits <= 8)
