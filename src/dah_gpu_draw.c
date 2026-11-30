@@ -682,6 +682,11 @@ static int ddg_rc_n;
  * of static. DAH_GPU_COMBINE_RC=0 falls back to the guessed multi-stage shader
  * for comparison. */
 static int ddg_rc_enable = 1;
+/* v1 (secondary vertex colour) is a vertex-shader output and never reaches a
+ * back end. Zero is the default because the final combiner on this title is
+ * clamp(v1 + r0): aliasing v1 to v0 adds the vertex colour twice and washes
+ * the picture out. DAH_GPU_V1=1 restores the alias for comparison. */
+static int ddg_v1_alias;
 static int ddg_rc_log;
 
 static uint32_t ddg_rc_hash(const Nv2aCombiner *rc)
@@ -799,10 +804,8 @@ static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
             "vec4 R[16];\n"
             "for (int i = 0; i < 16; i++) R[i] = vec4(0.0);\n"
             "R[4] = vCol;\n"
-            /* No secondary vertex colour reaches the vertex path yet, so v1
-             * aliases v0. A program that means them differently is wrong here
-             * and the batch log names it. */
-            "R[5] = vCol;\n")))
+            "R[5] = %s;\n", ddg_v1_alias ? "vCol" : "vec4(0.0)")));
+    if (!p)
         return 0;
     for (k = 0; k < ntex && k < 4; k++)
         if (!(p = ddg_emit(p, end, "R[%d] = texture(s%d, vUV);\n", 8 + k, k)))
@@ -1741,6 +1744,8 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
       { const char *rc = getenv("DAH_GPU_COMBINE_RC");
         if (rc && rc[0]) ddg_rc_enable = (int)strtol(rc, NULL, 0);
         ddg_rc_log = (rc && rc[0]) ? 3 : 0; }
+      { const char *v1 = getenv("DAH_GPU_V1");
+        if (v1 && v1[0]) ddg_v1_alias = (int)strtol(v1, NULL, 0); }
       { const char *bl = getenv("DAH_GPU_TEX_DUP");
         ddg_tex_dup = (bl && bl[0]) ? 1 : 0; }
       { const char *bl = getenv("DAH_GPU_SKIP_MULTI");
