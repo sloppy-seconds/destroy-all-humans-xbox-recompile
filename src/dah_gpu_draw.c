@@ -1248,6 +1248,7 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
             float xmin = 1e30f, xmax = -1e30f, ymin = 1e30f, ymax = -1e30f;
             float zmin = 1e30f, zmax = -1e30f;
             float rmin = 1e30f, rmax = -1e30f;
+            float m1 = 1e30f, M1 = -1e30f, m2 = 1e30f, M2 = -1e30f, p1, p2;
             uint32_t j, nan = 0, off = 0;
             for (j = 0; j < n; j++) {
                 const Nv2aVertex *w2 = &b->vertices[j];
@@ -1263,14 +1264,28 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
                 if (w2->z > zmax) zmax = w2->z;
                 if (w2->rhw < rmin) rmin = w2->rhw;
                 if (w2->rhw > rmax) rmax = w2->rhw;
+                /* Candidate transforms, per vertex, so the pairing is right. If
+                 * x is clip-space and rhw is 1/w then x*rhw is NDC and should sit
+                 * in -1..1; if rhw is actually w then x/rhw is the one that fits.
+                 * Measuring both settles the toolkit's contradiction without
+                 * guessing. */
+                if (!(w2->x == w2->x) || !(w2->rhw == w2->rhw))
+                    continue;
+                p1 = w2->x * w2->rhw;
+                p2 = w2->rhw != 0.0f ? w2->x / w2->rhw : 0.0f;
+                if (p1 < m1) m1 = p1;
+                if (p1 > M1) M1 = p1;
+                if (p2 < m2) m2 = p2;
+                if (p2 > M2) M2 = p2;
                 if (w2->x < 0.0f || w2->x > (float)s->width ||
                     w2->y < 0.0f || w2->y > (float)s->height)
                     off++;
             }
             DDG_LOG("verts n=%u surf=%ux%u x=%.1f..%.1f y=%.1f..%.1f z=%.4f..%.4f "
-                    "rhw=%.7g..%.7g nan=%u off-surface=%u\n",
+                    "rhw=%.7g..%.7g nan=%u off-surface=%u\n"
+                    "      x*rhw=%.3f..%.3f  x/rhw=%.1f..%.1f\n",
                     n, s->width, s->height, xmin, xmax, ymin, ymax, zmin, zmax,
-                    rmin, rmax, nan, off);
+                    rmin, rmax, nan, off, m1, M1, m2, M2);
             ddg_vert_log_n++;
         }
         /* Surface pixels -> Vulkan NDC. NV2A window coordinates have y growing
