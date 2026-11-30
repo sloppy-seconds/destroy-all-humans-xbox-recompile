@@ -51,6 +51,13 @@ pixel's UV instead of taking a whole-image mean.
 | `DAH_GPU_DEPTH_CLEAR=v` | depth clear value (assumed 1.0; not read from the title) |
 | `DAH_GPU_DEPTH_CLEAR_EACH=0` | stop clearing depth per frame — **this is a trap**: depth then persists across frames and keeps the nearest value ever written |
 | `DAH_GPU_NO_DEPTH=1` | disable depth test and write |
+| `DAH_GPU_ATEST=0` | disable the alpha-test discard (it is on by default; on this title it is inert because nearly every fragment is opaque) |
+| `DAH_GPU_ATEST_FUNC=0x204` | force the alpha-test function. The way to tell "implemented and inert" from "silently not wired up": force `0x204` with ref 254 and watch the frame lose pixels |
+| `DAH_GPU_ATEST_REF=n` | force the alpha-test reference, 0..255 |
+| `DAH_GPU_CULL=1` | honour `cull_enable`. **Off by default**: both front-face conventions darken the frame equally, so the arriving winding is inconsistent rather than reversed |
+| `DAH_GPU_DW=0` | ignore `depth_write` and always write depth (the old hardcoded behaviour) |
+| `DAH_GPU_FACE=0|1|2` | 0 = always counter-clockwise (old behaviour), 1 = honour `front_face`, 2 = force clockwise |
+| `DAH_GPU_PIPE_NOCACHE=1` | create a fresh graphics pipeline for every draw instead of caching |
 | `DAH_GPU_NO_BLEND=1` | disable blending |
 | `DAH_GPU_NO_TEX=1` | draw everything untextured |
 | `DAH_GPU_CLEARS=1` | pass the title's clear requests through instead of skipping them |
@@ -112,6 +119,13 @@ them fixes it; see the plan document for why.
 assumed front-buffer address and geometry.
 
 ## Habits that these switches exist to enforce
+
+- **A switch that cannot express "off" is worse than no switch.** `ddg_env()` returns
+  0 for both unset and set-to-zero, so a default written as `ddg_env(X) ? ddg_env(X)
+  : 1` silently turns an explicit `0` back into `1`. Several controls in this
+  investigation were actually running the feature they claimed to disable, which is
+  why four supposedly different configurations produced four identical numbers.
+  Presence of the variable decides; its value selects.
 
 - **Change one switch at a time.** Two switches in one run interact and produce
   results that look like the thing under test.
