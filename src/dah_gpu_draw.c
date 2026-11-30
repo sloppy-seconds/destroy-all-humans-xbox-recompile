@@ -48,6 +48,10 @@ extern uintptr_t g_xbox_mem_offset;
 /* Implemented in dah_gpu_sdl3.c; declared here for the callers below. */
 int  dah_gpu_draw_enabled(void);
 void dah_gpu_draw_stats(void);
+int  dah_gpu_draw_accepts(const Nv2aSurface *s, const Nv2aRenderState *rs,
+                          const Nv2aTexture *tex);
+static int ddg_tex_format(uint32_t fmt, SDL_GPUTextureFormat *out,
+                          uint32_t *bpp);
 void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b);
 
 /* ------------------------------------------------------------------ shaders */
@@ -124,7 +128,7 @@ static int    ddg_tex_next;
 static uint32_t ddg_tex_unsupported;      /* logged once per format code */
 
 /* Counters, for the periodic line. */
-static uint64_t ddg_n_draws, ddg_n_verts, ddg_n_tex, ddg_n_tex_skip;
+static uint64_t ddg_n_draws, ddg_n_verts, ddg_n_tex, ddg_n_tex_skip, ddg_n_reject;
 
 /* --------------------------------------------------------------- shader build */
 
@@ -499,6 +503,33 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
 
 int dah_gpu_draw_frame_ready(void) { return ddg_frame_ready; }
 
+/* What the back end can actually rasterise right now. Anything refused goes to
+ * the CPU rasteriser unchanged, so this list only ever costs speed -- which is
+ * the point: the GPU path can grow a state combination at a time and the
+ * picture never breaks on the way. */
+int dah_gpu_draw_accepts(const Nv2aSurface *s, const Nv2aRenderState *rs,
+                         const Nv2aTexture *tex)
+{
+    SDL_GPUTextureFormat f;
+    uint32_t bpp;
+
+    (void)rs;
+    if (!s || !s->color_va || s->bytes_per_pixel != 4) {
+        ddg_n_reject++;
+        return 0;               /* the render target format assumes 32-bit */
+    }
+    if (s->width < 2 || s->height < 2) { ddg_n_reject++; return 0; }
+    if (tex && tex->offset) {
+        const char *nt = getenv("DAH_GPU_NO_TEX");
+        if (nt && nt[0] != '0') { ddg_n_reject++; return 0; }
+        if (!tex->width || !tex->height || !ddg_tex_format(tex->color, &f, &bpp)) {
+            ddg_n_reject++;
+            return 0;           /* a format we cannot upload yet */
+        }
+    }
+    return 1;
+}
+
 int dah_gpu_draw_enabled(void) { return ddg_active && !ddg_failed; }
 
 void dah_gpu_draw_set_clear(uint32_t argb) { ddg_clear_rgba = argb; }
@@ -523,20 +554,42 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     SDL_FColor cc;
     int blend, depth;
 
-    if (!ddg_active || ddg_failed || !b->count || !s->width || !s->height)
+    static int stage = 0;
+    if (!stage) { stage = 1; DDG_LOG("draw entered: %u verts\n", b->count); }
+    if (!ddg_active || ddg_failed || !b->count || !s->width || !s->height) {
+        static int r0 = 0;
+        if (!r0) { r0 = 1;
+            DDG_LOG("exit 0: active=%d failed=%d count=%u w=%u h=%u\n", ddg_active,
+                    ddg_failed, b->count, s->width, s->height); }
         return;
-    if (!ddg_targets(s->width, s->height)) { ddg_failed = 1; return; }
+    }
+    if (!ddg_targets(s->width, s->height)) {
+        static int r1 = 0;
+        if (!r1) { r1 = 1; DDG_LOG("exit 1: ddg_targets(%u,%u) failed\n", s->width, s->height); }
+        ddg_failed = 1; return;
+    }
+    if (stage == 1) { stage = 2; DDG_LOG("targets ok\n"); }
 
     tex = b->texture ? ddg_texture(b->texture) : NULL;
     blend = b->state && b->state->blend_enable;
     depth = b->state && b->state->depth_test_enable;
     pipe = ddg_pipeline(tex != NULL, blend, depth);
-    if (!pipe) { ddg_failed = 1; return; }
+    if (!pipe) {
+        static int r2 = 0;
+        if (!r2) { r2 = 1; DDG_LOG("exit 2: pipeline(textured=%d) failed\n", tex != NULL); }
+        ddg_failed = 1; return;
+    }
 
     cmd = SDL_AcquireGPUCommandBuffer(ddg_dev);
+    if (stage == 2) { stage = 3; DDG_LOG("pipeline ok, cmd=%p\n", (void *)cmd); }
     if (!cmd) return;
 
-    if (!ddg_vertices(cmd, b, s, b->texture)) { SDL_CancelGPUCommandBuffer(cmd); return; }
+    if (!ddg_vertices(cmd, b, s, b->texture)) {
+        static int r3 = 0;
+        if (!r3) { r3 = 1; DDG_LOG("exit 3: ddg_vertices(%u verts) failed\n", b->count); }
+        SDL_CancelGPUCommandBuffer(cmd); return;
+    }
+    if (stage == 3) { stage = 4; DDG_LOG("vertices uploaded\n"); }
 
     cc.r = ((ddg_clear_rgba >> 16) & 0xFFu) / 255.0f;
     cc.g = ((ddg_clear_rgba >> 8) & 0xFFu) / 255.0f;
@@ -566,6 +619,7 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                                           .mip_level = 0, .layer = 0 });
 
     SDL_BindGPUGraphicsPipeline(rp, pipe);
+    { static int q1 = 0; if (!q1) { q1 = 1; DDG_LOG("pipeline bound\n"); } }
     SDL_SetGPUViewport(rp, &(SDL_GPUViewport){ .x = 0, .y = 0, .w = (float)s->width,
                                                .h = (float)s->height, .min_depth = 0.0f,
                                                .max_depth = 1.0f });
@@ -573,13 +627,18 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                                        .h = (int)s->height });
     SDL_BindGPUVertexBuffers(rp, 0,
         &(SDL_GPUBufferBinding){ .buffer = ddg_vb, .offset = 0 }, 1);
+    { static int q2 = 0; if (!q2) { q2 = 1; DDG_LOG("vb bound (tex=%p)\n", (void *)tex); } }
     if (tex) {
         SDL_BindGPUFragmentSamplers(rp, 0,
             &(SDL_GPUTextureSamplerBinding){ .texture = tex, .sampler = ddg_samp_lin }, 1);
     }
     SDL_DrawGPUPrimitives(rp, b->count, 1, 0, 0);
+    { static int p2 = 0; if (!p2) { p2 = 1; DDG_LOG("primitives drawn\n"); } }
+    { static int q3 = 0; if (!q3) { q3 = 1; DDG_LOG("sampler bind + draw returned\n"); } }
     SDL_EndGPURenderPass(rp);
+    if (stage == 4) { stage = 5; DDG_LOG("render pass ended\n"); }
     SDL_SubmitGPUCommandBuffer(cmd);
+    { static int p3 = 0; if (!p3) { p3 = 1; DDG_LOG("submitted\n"); } }
 
     ddg_frame_open = 1;
     ddg_n_draws++;

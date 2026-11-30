@@ -41,6 +41,8 @@ void dah_fb_flip_get(uint32_t *va, uint32_t *pitch, uint32_t *aa);
 int  dah_gpu_draw_init(SDL_GPUDevice *dev);
 int  dah_gpu_draw_enabled(void);
 void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b);
+int  dah_gpu_draw_accepts(const Nv2aSurface *s, const Nv2aRenderState *rs,
+                          const Nv2aTexture *tex);
 void dah_gpu_draw_frame_end(void);
 void dah_gpu_draw_set_clear(uint32_t argb);
 int  dah_gpu_draw_present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *sc,
@@ -805,9 +807,10 @@ static const Nv2aBackend dah_backend = {
  * itself for every batch. So it is a separate registration, chosen at start-up,
  * rather than a switch checked per batch. */
 static const Nv2aBackend dah_backend_gpu = {
-    .clear = dah_clear,
-    .draw = dah_gpu_draw,
-    .flip = dah_flip,
+    .clear   = dah_clear,
+    .accepts = dah_gpu_draw_accepts,
+    .draw    = dah_gpu_draw,
+    .flip    = dah_flip,
 };
 
 void dah_gpu_sdl3_start(void)
