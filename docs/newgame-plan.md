@@ -4000,6 +4000,47 @@ satisfies the test *after a timeout* — i.e. the same mechanism as attempt 1 bu
 armed only once the wait has run long enough to be a hang (>50 ms), instead of
 ever tick.
 
+## SDL3 GPU back end — milestone 0 done (clears)
+
+The toolkit defines a render back end in `src/kernel/nv2a_backend.h`: three
+functions (`clear`, `draw`, `flip`) plus an optional `present_sync`, registered
+with `nv2a_backend_register()`. The executor hands the back end work already
+decoded — surface, triangles in surface pixels (clipped at the near plane,
+colour, `1/w`, texel-space UVs), one texture, and NV2A-native blend/depth/
+cull/stencil state. Nothing in the toolkit implements it; DAH is the first.
+
+This is the correct route to hardware 3D for a title like ours. DAH calls the
+Xbox flat `D3DDevice_*` API (100 distinct entry points in the lifted code), so
+bridging to the PC-shaped `xbox_d3d8` COM layer would mean reimplementing the
+XDK surface — the pushbuffer back end is how the toolkit handles flat-API
+titles, and Burnout 3 is the proof.
+
+`src/dah_gpu_sdl3.c` implements milestone 0: colour clears on the GPU, with
+`.draw = NULL` so the CPU rasteriser still draws and the picture stays correct
+while the clear path is validated. Anything not supported on the GPU (16-bit
+surfaces, depth/stencil-only clears) is filled on the CPU in this file, so
+registering the back end never *loses* a clear.
+
+Measured, 30 s at the title screen: **800 colour clears on the GPU, 0 CPU
+fallbacks, 1 skipped** (the initial Z/stencil-only clear). Output correct, frame
+rate unchanged (23.5 vs 22.7 fps).
+
+Needs a real video driver — SDL's dummy driver has no GPU backend, and this
+shell has no `DISPLAY`:
+
+```sh
+XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
+SDL_VIDEODRIVER=wayland DAH_GPU_SDL3=1 ./build/dah_recomp
+```
+
+X11 fails here for want of an xauth cookie. Off unless `DAH_GPU_SDL3=1`.
+
+Next is milestone 1: implement `.draw` for flat 2D batches, which flips the
+executor out of the CPU rasteriser (`nv2a_pb_exec.c:807`) and makes the back end
+own the frame. The three gotchas the toolkit documents for a back end are window
+z compared as-is (no per-draw rescaling), stencil must be honoured, and culling
+must be decided from projected positions.
+
 ## Log
 
 (newest first, one line per meaningful step, with the commit hash if there was
