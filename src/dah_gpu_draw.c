@@ -444,6 +444,7 @@ static int ddg_max_tex = 4;
 static int ddg_skip_multi;
 static uint32_t ddg_only_tex;
 static int ddg_feedback;
+static int ddg_depth_map;
 static int ddg_vert_log;
 static float ddg_batch_rhw;
 static int ddg_vert_log_n;
@@ -1186,6 +1187,34 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
 
 /* ------------------------------------------------------------- vertex upload */
 
+/* Map a vertex depth into [0,1].
+ *
+ * z arrives in the title's own depth range, not normalised: measured on the title
+ * screen, perspective vertices carry z around 1,048,400 with SET_CLIP_MIN/MAX at
+ * 0..16,777,215 (2^24-1, NV2A's 24-bit depth). Clamping that to [0,1] parked every
+ * perspective vertex on the far plane, where it lost its depth test. Dividing by the
+ * clip span puts the same vertex at 0.0625, which is where it belongs.
+ *
+ * Gated behind DAH_GPU_DEPTH_MAP and off by default, which is honest rather than
+ * tidy: the mapping is measured and the clamp is certainly wrong, but turning it on
+ * makes the frame worse in a different way -- the dome disappears. With everything
+ * clamped to 1.0 the depth test passes for all of them and batches simply paint in
+ * submission order, which accidentally looks closer to right than a real depth
+ * buffer that nothing has been reconciled against yet. Enabling this needs depth
+ * ordering understood first: clear value, compare op, and whether NV2A's z runs the
+ * same direction as Vulkan's. */
+static float ddg_depth_norm(float z, const Nv2aBatch *b)
+{
+    float lo = 0.0f, hi = 1.0f;
+
+    if (b->state && b->state->depth_max > b->state->depth_min && ddg_depth_map) {
+        lo = b->state->depth_min;
+        hi = b->state->depth_max;
+    }
+    z = (z - lo) / (hi - lo);
+    return z < 0.0f ? 0.0f : (z > 1.0f ? 1.0f : z);
+}
+
 static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
                         const Nv2aSurface *s, const Nv2aTexture *tex)
 {
@@ -1283,9 +1312,20 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
             }
             DDG_LOG("verts n=%u surf=%ux%u x=%.1f..%.1f y=%.1f..%.1f z=%.4f..%.4f "
                     "rhw=%.7g..%.7g nan=%u off-surface=%u\n"
-                    "      x*rhw=%.3f..%.3f  x/rhw=%.1f..%.1f\n",
+                    "      x*rhw=%.3f..%.3f  x/rhw=%.1f..%.1f\n"
+                    "      clip z=%.4f..%.4f  z/clipspan=%.6f..%.6f\n",
                     n, s->width, s->height, xmin, xmax, ymin, ymax, zmin, zmax,
-                    rmin, rmax, nan, off, m1, M1, m2, M2);
+                    rmin, rmax, nan, off, m1, M1, m2, M2,
+                    b->state ? b->state->depth_min : -1.0f,
+                    b->state ? b->state->depth_max : -1.0f,
+                    b->state && b->state->depth_max > b->state->depth_min
+                        ? (zmin - b->state->depth_min) /
+                          (b->state->depth_max - b->state->depth_min)
+                        : -1.0f,
+                    b->state && b->state->depth_max > b->state->depth_min
+                        ? (zmax - b->state->depth_min) /
+                          (b->state->depth_max - b->state->depth_min)
+                        : -1.0f);
             ddg_vert_log_n++;
         }
         /* Surface pixels -> Vulkan NDC. NV2A window coordinates have y growing
@@ -1296,7 +1336,7 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
          * on the same vertex data. */
         f[0] = (v->x / (float)s->width) * 2.0f - 1.0f;
         f[1] = 1.0f - (v->y / (float)s->height) * 2.0f;
-        f[2] = v->z < 0.0f ? 0.0f : (v->z > 1.0f ? 1.0f : v->z);
+        f[2] = ddg_depth_norm(v->z, b);
         f[3] = 1.0f;
         f[4] = ((c >> 16) & 0xFFu) / 255.0f;
         f[5] = ((c >> 8) & 0xFFu) / 255.0f;
@@ -1955,6 +1995,8 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         if (fb && fb[0]) ddg_feedback = (int)strtol(fb, NULL, 0); }
       { const char *vl = getenv("DAH_GPU_VERT_LOG");
         if (vl && vl[0]) ddg_vert_log = (int)strtol(vl, NULL, 0); }
+      { const char *dm = getenv("DAH_GPU_DEPTH_MAP");
+        if (dm && dm[0]) ddg_depth_map = (int)strtol(dm, NULL, 0); }
       { const char *bl = getenv("DAH_GPU_MAX_TEX");
         if (bl && bl[0]) { ddg_max_tex = (int)strtoul(bl, NULL, 0);
                            if (ddg_max_tex < 1) ddg_max_tex = 1;
