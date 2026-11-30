@@ -486,6 +486,7 @@ static uint32_t ddg_dump_target;
 static int ddg_skip_additive;
 static uint32_t ddg_drop_tex;
 static uint32_t ddg_batch_of;
+static uint32_t ddg_batch_target;
 static unsigned long ddg_dump_tgt_n;
 static int ddg_cur_idx = -1;
 static int ddg_vert_log;
@@ -2157,6 +2158,8 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
        * texture-address identification so far has been wrong. This starts from the
        * pixel instead. */
       ddg_skip_additive = ddg_env("DAH_GPU_SKIP_ADDITIVE");
+      { const char *bt = getenv("DAH_GPU_BATCH_TARGET");
+        if (bt && bt[0]) ddg_batch_target = (uint32_t)strtoul(bt, NULL, 0); }
       { const char *bo = getenv("DAH_GPU_BATCH_OF");
         if (bo && bo[0]) ddg_batch_of = (uint32_t)strtoul(bo, NULL, 0); }
       { const char *sx = getenv("DAH_GPU_SKIP_TEX");
@@ -2439,7 +2442,8 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (b->texture3) ddg_n_t3++;
     if (ddg_batch_log > 0 && ((ddg_n_batch % (unsigned long long)ddg_batch_every) == 0
                               || (ddg_batch_of && b->texture
-                                  && b->texture->offset == ddg_batch_of))) {
+                                  && b->texture->offset == ddg_batch_of)
+                              || (ddg_batch_target && s->color_va == ddg_batch_target))) {
         const Nv2aTexture *t = b->texture;
         DDG_LOG("batch %u verts tex=%s off=0x%08X %ux%u fmt=0x%02X lv=%u filt=0x%08X "
                 "t1=%s t2=%s t3=%s blend=%u src=%u dst=%u depth=%u mask=0x%08X\n",
