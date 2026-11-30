@@ -445,6 +445,7 @@ static int ddg_skip_multi;
 static uint32_t ddg_only_tex;
 static int ddg_feedback;
 static int ddg_depth_map;
+static float ddg_depth_clear = 1.0f;
 static int ddg_vert_log;
 static float ddg_batch_rhw;
 static int ddg_vert_log_n;
@@ -2002,6 +2003,11 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         if (vl && vl[0]) ddg_vert_log = (int)strtol(vl, NULL, 0); }
       { const char *dm = getenv("DAH_GPU_DEPTH_MAP");
         if (dm && dm[0]) ddg_depth_map = (int)strtol(dm, NULL, 0); }
+      /* The title's own depth clear value is not exposed in Nv2aRenderState, so
+       * this exists to find it empirically: with the depth mapping on, whichever
+       * clear value puts the scene back is the one the title expects. */
+      { const char *dc = getenv("DAH_GPU_DEPTH_CLEAR");
+        if (dc && dc[0]) ddg_depth_clear = (float)strtod(dc, NULL); }
       { const char *bl = getenv("DAH_GPU_MAX_TEX");
         if (bl && bl[0]) { ddg_max_tex = (int)strtoul(bl, NULL, 0);
                            if (ddg_max_tex < 1) ddg_max_tex = 1;
@@ -2441,7 +2447,7 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                                             .stencil_store_op = SDL_GPU_STOREOP_STORE,
                                             .cycle = false, .clear_stencil = 0,
                                             .mip_level = 0, .layer = 0 }
-        : &(SDL_GPUDepthStencilTargetInfo){ .texture = ddg_depth, .clear_depth = 1.0f,
+        : &(SDL_GPUDepthStencilTargetInfo){ .texture = ddg_depth, .clear_depth = ddg_depth_clear,
                                           .load_op = *ddg_open_cur ? SDL_GPU_LOADOP_LOAD
                                                                     : SDL_GPU_LOADOP_CLEAR,
                                           .store_op = SDL_GPU_STOREOP_STORE,
