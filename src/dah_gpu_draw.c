@@ -687,6 +687,10 @@ static int ddg_rc_enable = 1;
  * clamp(v1 + r0): aliasing v1 to v0 adds the vertex colour twice and washes
  * the picture out. DAH_GPU_V1=1 restores the alias for comparison. */
 static int ddg_v1_alias;
+/* Diagnostic: emit v0 as white so the texture shows with no vertex colour
+ * multiplied in. If a map that is vivid on the CPU comes out grey on the GPU,
+ * this says whether the vertex colour is what greyed it. */
+static int ddg_v0_white;
 static int ddg_rc_log;
 
 static uint32_t ddg_rc_hash(const Nv2aCombiner *rc)
@@ -803,8 +807,9 @@ static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
             "void main(void){\n"
             "vec4 R[16];\n"
             "for (int i = 0; i < 16; i++) R[i] = vec4(0.0);\n"
-            "R[4] = vCol;\n"
-            "R[5] = %s;\n", ddg_v1_alias ? "vCol" : "vec4(0.0)")));
+            "R[4] = %s;\n"
+            "R[5] = %s;\n", ddg_v0_white ? "vec4(1.0)" : "vCol",
+            ddg_v1_alias ? "vCol" : "vec4(0.0)")));
     if (!p)
         return 0;
     for (k = 0; k < ntex && k < 4; k++)
@@ -1750,6 +1755,7 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         ddg_rc_log = (rc && rc[0]) ? 3 : 0; }
       { const char *v1 = getenv("DAH_GPU_V1");
         if (v1 && v1[0]) ddg_v1_alias = (int)strtol(v1, NULL, 0); }
+      ddg_v0_white = ddg_env("DAH_GPU_V0_WHITE");
       { const char *bl = getenv("DAH_GPU_TEX_DUP");
         ddg_tex_dup = (bl && bl[0]) ? 1 : 0; }
       { const char *bl = getenv("DAH_GPU_SKIP_MULTI");
