@@ -2685,8 +2685,19 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
      * therefore the compiled program, so it is not "the same draws minus one". */
     if (ddg_drop_tex && b->texture && b->texture->offset == ddg_drop_tex)
         skip_this = 1;
-    if (!ddg_skip_draw && !skip_this)
+    if (!ddg_skip_draw && !skip_this) {
+        /* "It is submitted" and "it is drawn" are different claims, and the whole
+         * ocean question rests on the second one. Count the batches that actually
+         * reach the draw call for a watched stage-0 address. */
+        if (ddg_batch_of && b->texture && b->texture->offset == ddg_batch_of) {
+            static unsigned long drawn;
+            drawn++;
+            if (drawn <= 3 || (drawn % 2000) == 0)
+                DDG_LOG("BATCH_OF drawn=%lu ntex=%d blend=%d depth=%d\n",
+                        drawn, ntex, blend, depth);
+        }
         SDL_DrawGPUPrimitives(rp, b->count, 1, 0, 0);
+    }
     { static int p2 = 0; if (!p2) { p2 = 1; DDG_LOG("primitives drawn\n"); } }
     { static int q3 = 0; if (!q3) { q3 = 1; DDG_LOG("sampler bind + draw returned\n"); } }
     SDL_EndGPURenderPass(rp);
