@@ -132,7 +132,8 @@ static uint64_t ddg_n_draws, ddg_n_verts, ddg_n_tex, ddg_n_tex_skip, ddg_n_rejec
 
 /* --------------------------------------------------------------- shader build */
 
-static int ddg_compile(SDL_GPUShaderStage stage, const char *src, SDL_GPUShader **out)
+static int ddg_compile(SDL_GPUShaderStage stage, const char *src, int samplers,
+                       SDL_GPUShader **out)
 {
     glslang_input_t in = {
         .language = GLSLANG_SOURCE_GLSL,
@@ -183,7 +184,13 @@ static int ddg_compile(SDL_GPUShaderStage stage, const char *src, SDL_GPUShader 
             ci.entrypoint = "main";
             ci.format = SDL_GPU_SHADERFORMAT_SPIRV;
             ci.stage = stage;
-            ci.num_samplers = 1;
+            /* Must match what the stage actually samples. SDL checks the
+             * pipeline's declared sampler count against the bindings made in
+             * the pass (SDL_GPU_CheckGraphicsBindings) and a mismatch is a
+             * release assert -- with asserts ignored it walks off the end of
+             * the binding table and segfaults. Declaring a sampler the stage
+             * never uses is enough to trip it. */
+            ci.num_samplers = (Uint32)samplers;
             shader = SDL_CreateGPUShader(ddg_dev, &ci);
             free(spv);
         }
@@ -479,9 +486,11 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t)
 int dah_gpu_draw_init(SDL_GPUDevice *dev)
 {
     ddg_dev = dev;
-    if (!ddg_compile(SDL_GPU_SHADERSTAGE_VERTEX, ddg_vert_src, &ddg_vs) ||
-        !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_plain_src, &ddg_fs_plain) ||
-        !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_tex_src, &ddg_fs_tex)) {
+    if (!ddg_compile(SDL_GPU_SHADERSTAGE_VERTEX, ddg_vert_src, 0, &ddg_vs) ||
+        !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_plain_src, 0,
+                     &ddg_fs_plain) ||
+        !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_frag_tex_src, 1,
+                     &ddg_fs_tex)) {
         ddg_failed = 1;
         return 0;
     }
