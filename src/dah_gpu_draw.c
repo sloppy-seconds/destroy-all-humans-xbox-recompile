@@ -672,7 +672,7 @@ static void ddg_blend_seed(void)
 {
     ddg_blend[1].src = 0x0302;         /* NV_BLEND_SRC_ALPHA           */
     ddg_blend[1].dst = 0x0303;         /* NV_BLEND_ONE_MINUS_SRC_ALPHA */
-    ddg_blend[1].eq  = 0x800A;         /* GL_FUNC_ADD                  */
+    ddg_blend[1].eq  = 0x8006;         /* GL_FUNC_ADD                  */
     ddg_blend[1].n   = 1;
 }
 
