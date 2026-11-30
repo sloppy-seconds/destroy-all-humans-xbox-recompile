@@ -275,6 +275,49 @@ static void dah_XInputOpen(void)
     g_esp += 20;   /* lift: `ret 16` -- 4 + 16 */
 }
 
+/* ── D3D_BlockOnTime (0x001DF560) ────────────────────────────
+ *
+ * The title's menu freezes in a busy loop. D3D_BlockOnTime calls
+ * KeWaitForSingleObject on a KEVENT the XDK built inside guest memory; that
+ * address is not a host handle, so the wait returns STATUS_UNSUCCESSFUL
+ * (eax=C0000001) at once and the caller retries -- 331,568 calls in one run,
+ * one core at 100%, no frames. The toolkit documents this exact shape, down
+ * to the register and the "the menu froze" outcome, and offers an opt-in fix
+ * (RECOMP_TITLE_KEVENTS). That switch kills the title at boot here, because
+ * what sets the event on hardware is the graphics interrupt and no interrupt
+ * is ever delivered. The same documentation says to bridge the entry point
+ * that owns the wait rather than synthesise interrupts, which is this.
+ *
+ * Returning immediately is honest, not a stub: there is nothing to wait for.
+ * The watchdog dump taken during the freeze showed the pushbuffer fully
+ * drained -- NV2A USER PUT == GET -- so the executor had already consumed
+ * everything the title submitted. A caught-up device is exactly the case this
+ * call is allowed to return for.
+ *
+ * Disable with DAH_BLOCK_ON_TIME=0 to measure against the original.
+ */
+static void dah_D3D_BlockOnTime(void)
+{
+    static unsigned long calls;
+
+    if (calls++ == 0)
+        fprintf(stderr, "[DAH] D3D_BlockOnTime bridged: returning D3D_OK, "
+                        "the executor is already drained\n");
+    g_eax = 0;             /* D3D_OK */
+    g_esp += 12;           /* lift: `ret 8` -- 4 + 8 */
+}
+
+static int dah_block_on_time_enabled(void)
+{
+    static int v = -1;
+
+    if (v < 0) {
+        const char *e = getenv("DAH_BLOCK_ON_TIME");
+        v = !(e && *e == '0');
+    }
+    return v;
+}
+
 /* ── Manual function overrides ─────────────────────────────── */
 
 /*
@@ -327,6 +370,8 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     default: break;
     }
     if (xbox_va == DAH_XINPUT_GETSTATE_VA) return dah_XInputGetState;
+    if (xbox_va == 0x001DF560u && dah_block_on_time_enabled())
+        return dah_D3D_BlockOnTime;
     /*
      * TODO: Add your overrides here. Examples:
      *
