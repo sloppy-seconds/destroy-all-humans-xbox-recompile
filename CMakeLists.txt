@@ -81,6 +81,7 @@ file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
 set(GAME_SOURCES
     src/main.c
     src/recomp_manual.c
+    src/dah_gpu_sdl3.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
     # src/custom_renderer.c
@@ -103,6 +104,24 @@ target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
 # The NV2A GPU model built fine on Linux all along -- libxbox_nv2a.a was being
 # produced and simply never linked, so nothing could answer a GPU register write.
 target_link_libraries(${PROJECT_NAME} PRIVATE xbox_nv2a)
+
+# SDL3 GPU (Vulkan) back end for the NV2A pushbuffer executor, src/dah_gpu_sdl3.c.
+# Optional: the file no-ops unless DAH_GPU_SDL3=1, but it must compile.
+find_package(SDL3 CONFIG QUIET)
+if(NOT SDL3_FOUND)
+    find_package(PkgConfig QUIET)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(SDL3 QUIET sdl3)
+    endif()
+endif()
+if(TARGET SDL3::SDL3)
+    target_link_libraries(${PROJECT_NAME} PRIVATE SDL3::SDL3)
+elseif(SDL3_FOUND OR SDL3_CFLAGS)
+    target_include_directories(${PROJECT_NAME} PRIVATE ${SDL3_INCLUDE_DIRS})
+    target_link_libraries(${PROJECT_NAME} PRIVATE ${SDL3_LIBRARIES})
+else()
+    message(WARNING "SDL3 not found - building the SDL3 GPU back end stub-free")
+endif()
 
 # Include paths for generated recomp headers
 target_include_directories(${PROJECT_NAME} PRIVATE

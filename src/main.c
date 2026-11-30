@@ -681,6 +681,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     extern void dah_nv2a_sem_start(void);
     dah_nv2a_sem_start();
 
+    /* Optional SDL3 GPU back end for the pushbuffer executor (DAH_GPU_SDL3=1).
+     * Milestone 0: colour clears run on the GPU, everything else still on the
+     * CPU rasteriser. See src/dah_gpu_sdl3.c. */
+    extern void dah_gpu_sdl3_start(void);
+    dah_gpu_sdl3_start();
+
     printf("\nStarting game...\n");
     fflush(stdout);
 
