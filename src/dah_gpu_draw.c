@@ -277,7 +277,7 @@ static SDL_GPUGraphicsPipeline *ddg_pipes[DDG_PIPE_MAX];
 static SDL_GPUTexture *ddg_rt, *ddg_depth;
 static SDL_GPUFence *ddg_fence;   /* last frame's submit, waited by the window thread */
 #define DDG_RT_MAX 8
-static struct { uint32_t va, w, h; int open; SDL_GPUTexture *rt, *depth; }
+static struct { uint32_t va, w, h; int open; unsigned long draws; SDL_GPUTexture *rt, *depth; }
     ddg_rts[DDG_RT_MAX];
 static int ddg_rt_n;
 static uint32_t ddg_rt_va;
@@ -482,6 +482,7 @@ static int ddg_depth_clear_each = 1;
 static int ddg_probe_on;
 static float ddg_probe_x, ddg_probe_y;
 static int ddg_probe_hits;
+static int ddg_cur_idx = -1;
 static int ddg_vert_log;
 static float ddg_batch_rhw;
 static int ddg_vert_log_n;
@@ -1183,6 +1184,8 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
             ddg_rt = ddg_rts[i].rt; ddg_depth = ddg_rts[i].depth;
             ddg_rt_va = va; ddg_rt_w = w; ddg_rt_h = h;
             ddg_open_cur = &ddg_rts[i].open;
+            ddg_rts[i].draws++;
+            ddg_cur_idx = i;
             return 1;
         }
     if (ddg_rt_n >= DDG_RT_MAX) {
@@ -1216,6 +1219,8 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
     ddg_rts[ddg_rt_n].va = va; ddg_rts[ddg_rt_n].w = w; ddg_rts[ddg_rt_n].h = h;
     ddg_rts[ddg_rt_n].rt = ddg_rt; ddg_rts[ddg_rt_n].depth = ddg_depth;
     ddg_open_cur = &ddg_rts[ddg_rt_n].open;
+    ddg_rts[ddg_rt_n].draws++;
+    ddg_cur_idx = ddg_rt_n;
     ddg_rt_n++;
     ddg_rt_va = va;
     ddg_rt_w = w; ddg_rt_h = h;
@@ -2745,8 +2750,9 @@ void dah_gpu_draw_stats(void)
         int i;
         list[0] = 0;
         for (i = 0; i < ddg_rt_n && used < sizeof list - 48; i++)
-            used += (size_t)snprintf(list + used, sizeof list - used, " 0x%08X:%ux%u",
-                                     ddg_rts[i].va, ddg_rts[i].w, ddg_rts[i].h);
+            used += (size_t)snprintf(list + used, sizeof list - used, " 0x%08X:%ux%u(#%lu)",
+                                     ddg_rts[i].va, ddg_rts[i].w, ddg_rts[i].h,
+                                     ddg_rts[i].draws);
         DDG_LOG("render targets:%s\n", list);
     }
     DDG_LOG("%llu draws, %llu verts, %llu textures uploaded, %llu texture skips, "
