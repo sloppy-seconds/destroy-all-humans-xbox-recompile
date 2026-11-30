@@ -31,6 +31,7 @@
 #include <SDL3/SDL_gpu.h>
 
 #include "nv2a_backend.h"
+#include "keyboard.h"
 
 extern ptrdiff_t g_xbox_mem_offset;
 #define GUEST_PTR(va) ((void *)((uintptr_t)(uint32_t)(va) + (uintptr_t)g_xbox_mem_offset))
@@ -44,6 +45,22 @@ static uint32_t s_w, s_h;
 static uint32_t s_tb_size;
 
 static unsigned long s_clears_gpu, s_clears_cpu, s_clears_skipped;
+
+/* The surface the game draws into moves: the shell renders one, the Bink
+ * intro another. Presenting a fixed address shows a stale or half-drawn
+ * surface, which is the flashing seen over the menu. dah_clear records the
+ * surface the executor last cleared and that is what goes on screen. */
+static uint32_t s_cur_va, s_cur_w, s_cur_h, s_cur_pitch;
+
+/* Snapshot taken at the flip, on the executor thread. Copying the guest
+ * framebuffer from the window thread raced the CPU rasteriser mid-frame, so
+ * the window showed a cleared star field with the objects landing on top of
+ * it -- visible as flicker that looked like a redraw. The flip is the only
+ * moment a frame is complete, so that is where the copy belongs. */
+static uint8_t *s_snap;
+static size_t s_snap_sz;
+static uint32_t s_snap_w, s_snap_h;
+static pthread_mutex_t s_snap_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---- device ---------------------------------------------------------- */
 
@@ -273,6 +290,10 @@ static void dah_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         return;
     }
     if ((flags & 0xF0u) && s->bytes_per_pixel == 4 && s->width && s->height) {
+        s_cur_va = s->color_va;
+        s_cur_w = s->width;
+        s_cur_h = s->height;
+        s_cur_pitch = s->pitch;
         if (gpu_clear(s, argb)) {
             s_clears_gpu++;
         } else {
@@ -317,6 +338,7 @@ static uint32_t s_fb_va = 0x80204000;   /* the surface the rasteriser draws into
 static uint32_t s_fb_w = 640, s_fb_h = 480, s_fb_pitch = 2560;
 static int s_win_dead;
 static volatile int s_new_frame;   /* set by the executor, drained by the window thread */
+static uint32_t s_win_w, s_win_h;  /* window size, fixed at creation */
 static unsigned long s_presents;
 
 static uint32_t env_u32(const char *name, uint32_t dflt)
@@ -326,6 +348,63 @@ static uint32_t env_u32(const char *name, uint32_t dflt)
         return dflt;
     }
     return (uint32_t)strtoul(e, NULL, 0);
+}
+
+/* Live keyboard. The toolkit maps Win32 virtual-key codes to Xbox buttons
+ * (RECOMP_KEYBOARD=1) but nothing feeds it on POSIX -- the note in
+ * win32_compat.c:1878 says it is waiting on the window port. This is that
+ * feed: SDL3 key events in, VK codes out via xbox_InputKeySet.
+ * Z/X/C/V are A/B/X/Y, arrows are the D-pad, Enter is Start. */
+static int sdl_vk(SDL_Keycode k)
+{
+    switch (k) {
+    case SDLK_RETURN:    return XBOX_VK_RETURN;
+    case SDLK_ESCAPE:    return 0x1B;
+    case SDLK_SPACE:     return 0x20;
+    case SDLK_TAB:       return XBOX_VK_TAB;
+    case SDLK_BACKSPACE: return XBOX_VK_BACK;
+    case SDLK_LEFT:      return 0x25;
+    case SDLK_UP:        return 0x26;
+    case SDLK_RIGHT:     return 0x27;
+    case SDLK_DOWN:      return 0x28;
+    case SDLK_Z:         return 0x5A;
+    case SDLK_X:         return 0x58;
+    case SDLK_C:         return 0x43;
+    case SDLK_V:         return 0x56;
+    case SDLK_A:         return 0x41;
+    case SDLK_B:         return 0x42;
+    case SDLK_Y:         return 0x59;
+    case SDLK_LSHIFT:    return XBOX_VK_SHIFT;
+    case SDLK_RSHIFT:    return XBOX_VK_SHIFT;
+    case SDLK_LCTRL:     return XBOX_VK_CONTROL;
+    case SDLK_RCTRL:     return XBOX_VK_CONTROL;
+    default:
+        if (k >= SDLK_0 && k <= SDLK_9) {
+            return 0x30 + (int)(k - SDLK_0);
+        }
+        return 0;
+    }
+}
+
+static void pump_keys(void)
+{
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP) {
+            int vk = sdl_vk(ev.key.key);
+            static int seen;
+            if (!seen++) {
+                fprintf(stderr, "[GPU] first key event: keycode 0x%X -> vk 0x%X (%s)\n",
+                        (unsigned)ev.key.key, vk,
+                        ev.type == SDL_EVENT_KEY_DOWN ? "down" : "up");
+            }
+            if (vk) {
+                xbox_InputKeySet(vk, ev.type == SDL_EVENT_KEY_DOWN);
+            }
+        } else if (ev.type == SDL_EVENT_QUIT) {
+            s_win_dead = 1;
+        }
+    }
 }
 
 static int window_init(void);
@@ -348,6 +427,7 @@ static void *win_thread(void *arg)
     }
     for (;;) {
         SDL_PumpEvents();
+        pump_keys();
         if (s_new_frame) {
             s_new_frame = 0;
             present_fb();
@@ -413,6 +493,47 @@ static int window_init(void)
     }
     fprintf(stderr, "[GPU] window open %ux%u from VA 0x%08X pitch %u\n",
             s_fb_w, s_fb_h, s_fb_va, s_fb_pitch);
+    s_win_w = s_fb_w * scale;
+    s_win_h = s_fb_h * scale;
+    return 1;
+}
+
+/* The presented surface can change size (intro vs shell), so the upload
+ * texture and transfer buffer are rebuilt when it does. */
+static int ensure_fb(uint32_t w, uint32_t h)
+{
+    if (s_fb_tex && s_up_tb && s_fb_w == w && s_fb_h == h) {
+        return 1;
+    }
+    if (s_fb_tex) {
+        SDL_ReleaseGPUTexture(s_dev, s_fb_tex);
+        s_fb_tex = NULL;
+    }
+    if (s_up_tb) {
+        SDL_ReleaseGPUTransferBuffer(s_dev, s_up_tb);
+        s_up_tb = NULL;
+    }
+    s_fb_tex = SDL_CreateGPUTexture(s_dev, &(SDL_GPUTextureCreateInfo){
+        .type = SDL_GPU_TEXTURETYPE_2D,
+        .format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
+        .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
+        .width = w, .height = h,
+        .layer_count_or_depth = 1, .num_levels = 1,
+        .sample_count = SDL_GPU_SAMPLECOUNT_1, .props = 0,
+    });
+    s_up_tb = SDL_CreateGPUTransferBuffer(s_dev, &(SDL_GPUTransferBufferCreateInfo){
+        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+        .size = w * h * 4,
+        .props = 0,
+    });
+    if (!s_fb_tex || !s_up_tb) {
+        fprintf(stderr, "[GPU] present resources failed (%s)\n", SDL_GetError());
+        return 0;
+    }
+    fprintf(stderr, "[GPU] presenting %ux%u from VA 0x%08X pitch %u\n",
+            w, h, s_cur_va ? s_cur_va : s_fb_va, s_cur_pitch ? s_cur_pitch : s_fb_pitch);
+    s_fb_w = w;
+    s_fb_h = h;
     return 1;
 }
 
@@ -421,10 +542,14 @@ static void present_fb(void)
     SDL_GPUCommandBuffer *cmd;
     SDL_GPUTexture *sc = NULL;
     uint8_t *dst;
-    uint32_t y;
+    uint32_t w = s_snap_w ? s_snap_w : s_fb_w;
+    uint32_t h = s_snap_h ? s_snap_h : s_fb_h;
 
     if (!s_win) {
         return;     /* window thread has not made it yet; skip this frame */
+    }
+    if (!ensure_fb(w, h)) {
+        return;
     }
     cmd = SDL_AcquireGPUCommandBuffer(s_dev);
     if (!cmd) {
@@ -439,19 +564,26 @@ static void present_fb(void)
         SDL_CancelGPUCommandBuffer(cmd);
         return;
     }
-    dst = (uint8_t *)SDL_MapGPUTransferBuffer(s_dev, s_up_tb, true);
-    if (!dst) {
-        SDL_CancelGPUCommandBuffer(cmd);
-        return;
-    }
     {
-        const uint8_t *src = (const uint8_t *)GUEST_PTR(s_fb_va);
-        for (y = 0; y < s_fb_h; y++) {
-            memcpy(dst + (size_t)y * s_fb_w * 4, src + (size_t)y * s_fb_pitch,
-                   (size_t)s_fb_w * 4);
+        /* Copy out of the snapshot, not guest memory: the rasteriser may be
+         * drawing the next frame into that surface right now. */
+        int have = 0;
+        pthread_mutex_lock(&s_snap_mu);
+        dst = (uint8_t *)SDL_MapGPUTransferBuffer(s_dev, s_up_tb, true);
+        if (dst && s_snap && s_snap_w == w && s_snap_h == h) {
+            memcpy(dst, s_snap, (size_t)w * h * 4);
+            have = 1;
         }
+        pthread_mutex_unlock(&s_snap_mu);
+        if (!have) {
+            if (dst) {
+                SDL_UnmapGPUTransferBuffer(s_dev, s_up_tb);
+            }
+            SDL_CancelGPUCommandBuffer(cmd);
+            return;
+        }
+        SDL_UnmapGPUTransferBuffer(s_dev, s_up_tb);
     }
-    SDL_UnmapGPUTransferBuffer(s_dev, s_up_tb);
     {
         SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
         SDL_UploadToGPUTexture(cp, &(SDL_GPUTextureTransferInfo){
@@ -459,13 +591,13 @@ static void present_fb(void)
             .pixels_per_row = s_fb_w, .rows_per_layer = 0,
         }, &(SDL_GPUTextureRegion){
             .texture = s_fb_tex, .mip_level = 0, .layer = 0,
-            .x = 0, .y = 0, .z = 0, .w = s_fb_w, .h = s_fb_h, .d = 1,
+            .x = 0, .y = 0, .z = 0, .w = w, .h = h, .d = 1,
         }, false);
         SDL_EndGPUCopyPass(cp);
     }
     SDL_BlitGPUTexture(cmd, &(SDL_GPUBlitInfo){
-        .source = { .texture = s_fb_tex, .w = s_fb_w, .h = s_fb_h },
-        .destination = { .texture = sc, .w = s_fb_w, .h = s_fb_h },
+        .source = { .texture = s_fb_tex, .w = w, .h = h },
+        .destination = { .texture = sc, .w = s_win_w, .h = s_win_h },
         .load_op = SDL_GPU_LOADOP_DONT_CARE,
         .filter = SDL_GPU_FILTER_NEAREST,
         .cycle = false,
@@ -484,10 +616,35 @@ static void dah_flip(void)
 {
     /* The executor thread only raises a flag. Window, swapchain and event
      * pumping all live on one thread; presenting from the executor thread
-     * stalled the title at 56 flips in D3D_BlockOnTime. */
-    if (s_enabled && !s_dead) {
+     * stalled the title at 56 flips in D3D_BlockOnTime. But the pixel copy
+     * happens here, not there, or it races the rasteriser (see s_snap). */
+    uint32_t va = s_cur_va ? s_cur_va : s_fb_va;
+    uint32_t w = s_cur_w ? s_cur_w : s_fb_w;
+    uint32_t h = s_cur_h ? s_cur_h : s_fb_h;
+    uint32_t pitch = s_cur_pitch ? s_cur_pitch : s_fb_pitch;
+    uint32_t y;
+
+    if (!s_enabled || s_dead) {
+        return;
+    }
+    pthread_mutex_lock(&s_snap_mu);
+    if (s_snap_sz < (size_t)w * h * 4) {
+        free(s_snap);
+        s_snap = (uint8_t *)malloc((size_t)w * h * 4);
+        s_snap_sz = s_snap ? (size_t)w * h * 4 : 0;
+        s_snap_w = s_snap_h = 0;
+    }
+    if (s_snap) {
+        const uint8_t *src = (const uint8_t *)GUEST_PTR(va);
+        for (y = 0; y < h; y++) {
+            memcpy(s_snap + (size_t)y * w * 4, src + (size_t)y * pitch,
+                   (size_t)w * 4);
+        }
+        s_snap_w = w;
+        s_snap_h = h;
         s_new_frame = 1;
     }
+    pthread_mutex_unlock(&s_snap_mu);
 }
 
 static const Nv2aBackend dah_backend = {
