@@ -236,6 +236,38 @@ static SDL_GPUShader *ddg_vs, *ddg_fs_plain, *ddg_fs_tex, *ddg_fs_texonly, *ddg_
 static SDL_GPUShader *ddg_fs_tex2, *ddg_fs_tex3, *ddg_fs_tex4;
 static SDL_GPUShader *ddg_fs_uv, *ddg_fs_flat;
 static SDL_GPUSampler *ddg_samp_near, *ddg_samp_lin;
+/* Sampler table: [linear][u wrap][v wrap].
+ *
+ * Both samplers in use were created CLAMP_TO_EDGE and the title's own wrap modes were
+ * never read, so a texture sampled with coordinates outside [0,1] got the edge texel
+ * instead of the wrapped one -- and the Earth geometry does exactly that, with UVs
+ * like (-92.754, 508.142) against a 256x256 map. */
+static SDL_GPUSampler *ddg_samps[2][3][3];
+static const Nv2aTexture *ddg_stage_tex[4];
+
+/* NV2A address modes: 1 WRAP, 2 MIRROR, 3 CLAMP, 4 BORDER, 5 CLAMP_TO_EDGE,
+ * 6 MIRROR_ONCE. Unknown falls back to wrap, the D3D default and what the
+ * out-of-range UVs seen here clearly expect. */
+static int ddg_wrap_index(uint32_t a)
+{
+    switch (a) {
+    case 1:  return 0;            /* WRAP */
+    case 2:  return 2;            /* MIRROR */
+    case 6:  return 2;            /* MIRROR_ONCE: closest SDL offers */
+    case 3:
+    case 5:  return 1;            /* CLAMP, CLAMP_TO_EDGE */
+    case 4:  return 1;            /* BORDER: no border colour plumbed */
+    default: return 0;
+    }
+}
+
+static SDL_GPUSampler *ddg_sampler_for(const Nv2aTexture *t, int linear)
+{
+    int u = t ? ddg_wrap_index(t->addr_u) : 0;
+    int v = t ? ddg_wrap_index(t->addr_v) : 0;
+    SDL_GPUSampler *s = ddg_samps[linear ? 1 : 0][u][v];
+    return s ? s : (linear ? ddg_samp_lin : ddg_samp_near);
+}
 
 /* Pipeline cache, keyed by: textured | blend<<1 | depth<<2 | texonly<<3 | uv<<4. */
 #define DDG_PIPE_MAX 8192
@@ -2137,6 +2169,24 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         ddg_samp_near = SDL_CreateGPUSampler(ddg_dev, &si);
         si.min_filter = si.mag_filter = SDL_GPU_FILTER_LINEAR;
         ddg_samp_lin = SDL_CreateGPUSampler(ddg_dev, &si);
+        {
+            static const SDL_GPUSamplerAddressMode modes[3] = {
+                SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+                SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT,
+            };
+            int li, u, v;
+            for (li = 0; li < 2; li++) {
+                si.min_filter = si.mag_filter =
+                    li ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+                for (u = 0; u < 3; u++)
+                    for (v = 0; v < 3; v++) {
+                        si.address_mode_u = modes[u];
+                        si.address_mode_v = modes[v];
+                        ddg_samps[li][u][v] = SDL_CreateGPUSampler(ddg_dev, &si);
+                    }
+            }
+        }
     }
     if (!ddg_samp_near || !ddg_samp_lin) { ddg_failed = 1; return 0; }
     ddg_blend_seed();
@@ -2422,6 +2472,8 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (!ddg_skip_tex) {
         const Nv2aTexture *stages[4] = { b->texture, b->texture1, b->texture2,
                                          b->texture3 };
+        for (int i = 0; i < 4; i++)
+            ddg_stage_tex[i] = stages[i];
         if (ddg_only_tex && (!b->texture || b->texture->offset != ddg_only_tex))
             return;
         for (int i = 0; i < 4; i++) {
@@ -2547,7 +2599,7 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         int i;
         for (i = 0; i < ntex; i++) {
             sb[i].texture = texs[i];
-            sb[i].sampler = ddg_samp_lin;
+            sb[i].sampler = ddg_sampler_for(ddg_stage_tex[i], 1);
         }
         SDL_BindGPUFragmentSamplers(rp, 0, sb, (Uint32)ntex);
         /* One sampler bound while the shader declares several leaves the rest
