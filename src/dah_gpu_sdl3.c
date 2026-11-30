@@ -469,6 +469,89 @@ static int sdl_vk(SDL_Keycode k)
     }
 }
 
+static int vk_from_name(const char *name)
+{
+    /* Same names the toolkit's own input map uses, so a script written against
+     * the docs works here unchanged. */
+    struct { const char *n; int k; } t[] = {
+        { "enter", XBOX_VK_RETURN }, { "return", XBOX_VK_RETURN },
+        { "escape", 0x1B }, { "space", 0x20 },
+        { "up", 0x26 }, { "down", 0x28 }, { "left", 0x25 }, { "right", 0x27 },
+        { "z", 0x5A }, { "x", 0x58 }, { "a", 0x41 }, { "b", 0x42 },
+        { "y", 0x59 }, { "c", 0x43 }, { "v", 0x56 }, { "start", XBOX_VK_RETURN },
+    };
+    size_t i;
+    for (i = 0; i < sizeof t / sizeof t[0]; i++)
+        if (strcasecmp(t[i].n, name) == 0)
+            return t[i].k;
+    return 0;
+}
+
+/* Scripted input: DAH_KEYS="enter@3000-3200,down@5000-5100,enter@5200-5400".
+ * Milliseconds since the window thread started; a bare "enter@3000" holds for
+ * 120 ms. Driving input from inside the process rather than through the
+ * compositor makes a run reproducible -- focus, workspace and the user's own
+ * keyboard all stop mattering -- and it puts the key presses on the same clock
+ * as the log lines they are meant to explain. */
+#define DAH_KEY_MAX 64
+static struct { int vk; long on, off; int down; } s_keys[DAH_KEY_MAX];
+static int s_nkeys;
+
+static void keys_load(void)
+{
+    const char *spec = getenv("DAH_KEYS");
+    char buf[512];
+    char *save = NULL, *tok;
+
+    if (!spec || !*spec)
+        return;
+    snprintf(buf, sizeof buf, "%s", spec);
+    for (tok = strtok_r(buf, ",", &save); tok && s_nkeys < DAH_KEY_MAX;
+            tok = strtok_r(NULL, ",", &save)) {
+        char *at = strchr(tok, '@');
+        char name[32];
+        long on, off;
+        int vk;
+
+        if (!at)
+            continue;
+        *at = 0;
+        if (snprintf(name, sizeof name, "%s", tok) >= (int)sizeof name)
+            continue;
+        vk = vk_from_name(name);
+        if (!vk)
+            continue;
+        on = strtol(at + 1, NULL, 10);
+        off = on + 120;
+        {
+            char *dash = strchr(at + 1, '-');
+            if (dash)
+                off = strtol(dash + 1, NULL, 10);
+        }
+        s_keys[s_nkeys].vk = vk;
+        s_keys[s_nkeys].on = on;
+        s_keys[s_nkeys].off = off;
+        s_keys[s_nkeys].down = 0;
+        s_nkeys++;
+    }
+    if (s_nkeys)
+        fprintf(stderr, "[GPU] scripted input armed: %d events\n", s_nkeys);
+}
+
+static void keys_apply(unsigned long now_ms)
+{
+    int i;
+    for (i = 0; i < s_nkeys; i++) {
+        int want = (long)now_ms >= s_keys[i].on && (long)now_ms < s_keys[i].off;
+        if (want != s_keys[i].down) {
+            s_keys[i].down = want;
+            xbox_InputKeySet(s_keys[i].vk, want);
+            fprintf(stderr, "[GPU] scripted key vk=0x%X %s at %lums\n",
+                    s_keys[i].vk, want ? "down" : "up", now_ms);
+        }
+    }
+}
+
 static void pump_keys(void)
 {
     SDL_Event ev;
@@ -508,10 +591,12 @@ static void *win_thread(void *arg)
     if (!window_init()) {
         return NULL;
     }
+    keys_load();
     for (;;) {
         uint64_t now;
         SDL_PumpEvents();
         pump_keys();
+        keys_apply((unsigned long)SDL_GetTicks());
         if (s_new_frame) {
             s_new_frame = 0;
             present_fb();
