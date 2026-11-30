@@ -282,6 +282,28 @@ rather than an offset. `DAH_GPU_BLEND_STATE=0` restores the old behaviour.
 `CONSTANT_COLOR` -- setting it on pipelines that do not declare the dynamic state
 blacked the scene out on this driver.
 
+## Register combiner (done)
+
+The blocker for a long time, and it turned out to be tractable once the state was
+plumbed through. `ddg_rc_emit()` in `dah_gpu_draw.c` walks an `Nv2aCombiner` and
+emits a fragment shader mirroring `nv2a_rc_eval` statement for statement: the
+16-entry register file as a local array, one stage per iteration computing
+`A*B + C*D` with the ICW input mappings and OCW output scale/bias, the
+dot-product and mux modes, destination writes including blue-to-alpha, then the
+final combiner. Constants are baked into the source; the pipeline is cached on a
+hash of the register block.
+
+Render target at the title screen, before -> after: mean pixel value 0.65 ->
+0.38, and the saucer, console panel and PRESS START come out as objects instead
+of static. With the combiner in play the stage-count guess stops mattering --
+identical output at one texture and four -- so `DAH_GPU_MAX_TEX` now defaults to
+4. `DAH_GPU_COMBINE_RC=0` falls back to the guessed shader.
+
+Two known gaps, both because the vertex path does not carry the input: **v1**
+(secondary vertex colour) aliases v0, and **fog** reads as zero. A program that
+leans on either is wrong. Colour is still washed out because the textures
+themselves are not fully decoded.
+
 ## Housekeeping owed
 
 - Working tree has uncommitted changes (present-path fix, fence/target/buffer
