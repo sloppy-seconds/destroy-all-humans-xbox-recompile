@@ -1771,6 +1771,20 @@ void dah_gpu_draw_dump(void)
     if ((ddg_dump_n++ % ddg_dump_every) != 0)
         return;
     ddg_download_ppm(ddg_rt, ddg_rt_w, ddg_rt_h, 4, "rt");
+    /* Every target, not just the current one. The Earth draws into an offscreen
+     * 320x240 surface and the composite samples it, so the question "what is in
+     * that surface?" can only be answered by reading that surface back. */
+    {
+        int i;
+        for (i = 0; i < ddg_rt_n; i++) {
+            char lab[32];
+            if (!ddg_rts[i].rt || ddg_rts[i].rt == ddg_rt)
+                continue;
+            snprintf(lab, sizeof lab, "rt-%08X-%ux%u", ddg_rts[i].va,
+                     ddg_rts[i].w, ddg_rts[i].h);
+            ddg_download_ppm(ddg_rts[i].rt, ddg_rts[i].w, ddg_rts[i].h, 4, lab);
+        }
+    }
     /* Read the big scene maps back off the GPU. The guest bytes for these decode
      * correctly on the CPU (Earth maps and a starfield), so if the GPU copy is
      * black the fault is in the upload or the binding, and if it is a clean image
