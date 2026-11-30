@@ -21,6 +21,7 @@
  */
 
 #include <stddef.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +47,7 @@ static unsigned long s_clears_gpu, s_clears_cpu, s_clears_skipped;
 
 /* ---- device ---------------------------------------------------------- */
 
-static int gpu_init(void)
+static int gpu_init_inner(void)
 {
     if (s_dead) {
         return 0;
@@ -83,6 +84,19 @@ static int gpu_init(void)
     fprintf(stderr, "[GPU] SDL3 GPU back end up, driver=%s\n",
             SDL_GetGPUDeviceDriver(s_dev));
     return 1;
+}
+
+/* gpu_init can be reached from the poll thread (first clear) and from the
+ * window thread at the same time, so it is serialised. */
+static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int gpu_init(void)
+{
+    int ok;
+    pthread_mutex_lock(&s_mu);
+    ok = gpu_init_inner();
+    pthread_mutex_unlock(&s_mu);
+    return ok;
 }
 
 /* Scratch texture + readback buffer sized to the surface being cleared. DAH
@@ -280,10 +294,200 @@ static void dah_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
     }
 }
 
+/* ---- window + present ------------------------------------------------
+ *
+ * The toolkit's own framebuffer window (src/video/fb_present_sdl.c) is SDL2,
+ * and SDL2 and SDL3 cannot both be live in one process: SDL_Init,
+ * SDL_CreateWindow and friends share names, so the dynamic linker binds every
+ * caller to whichever library wins and the loser gets a same-named function
+ * with different semantics. That is why RECOMP_FB_WINDOW reports "SDL video
+ * unavailable" once this file is in the binary. So when the GPU back end is
+ * on, the window is ours, made with SDL3.
+ *
+ * Created lazily inside flip() because SDL wants the window created and used
+ * from one thread, and the executor calls the back end on the NV2A poll
+ * thread. SDL 3.4 presents implicitly when the command buffer that acquired
+ * the swapchain texture is submitted -- there is no PresentGPUWindow call.
+ */
+
+static SDL_Window *s_win;
+static SDL_GPUTexture *s_fb_tex;
+static SDL_GPUTransferBuffer *s_up_tb;
+static uint32_t s_fb_va = 0x80204000;   /* the surface the rasteriser draws into */
+static uint32_t s_fb_w = 640, s_fb_h = 480, s_fb_pitch = 2560;
+static int s_win_dead;
+static volatile int s_new_frame;   /* set by the executor, drained by the window thread */
+static unsigned long s_presents;
+
+static uint32_t env_u32(const char *name, uint32_t dflt)
+{
+    const char *e = getenv(name);
+    if (!e || !*e) {
+        return dflt;
+    }
+    return (uint32_t)strtoul(e, NULL, 0);
+}
+
+static int window_init(void);
+static void present_fb(void);
+
+/* Wayland dispatches a connection from one thread at a time. The executor
+ * calls the back end on the NV2A poll thread, but the game's main thread also
+ * touches SDL (audio, and the toolkit's input path), so pumping events from
+ * the poll thread raced the main thread and the title froze at 56 flips in
+ * D3D_BlockOnTime. One thread owns the window and its events; the poll thread
+ * only submits GPU work, which SDL GPU documents as thread-safe. */
+static void *win_thread(void *arg)
+{
+    (void)arg;
+    if (!gpu_init()) {
+        return NULL;
+    }
+    if (!window_init()) {
+        return NULL;
+    }
+    for (;;) {
+        SDL_PumpEvents();
+        if (s_new_frame) {
+            s_new_frame = 0;
+            present_fb();
+        }
+        SDL_Delay(8);
+    }
+    return NULL;
+}
+
+static int window_init(void)
+{
+    int scale = (int)env_u32("DAH_GPU_SCALE", 1);
+
+    if (s_win_dead) {
+        return 0;
+    }
+    if (s_win) {
+        return 1;
+    }
+    s_fb_va = env_u32("DAH_GPU_FB_VA", s_fb_va);
+    s_fb_w = env_u32("DAH_GPU_FB_W", s_fb_w);
+    s_fb_h = env_u32("DAH_GPU_FB_H", s_fb_h);
+    s_fb_pitch = env_u32("DAH_GPU_FB_PITCH", s_fb_pitch);
+
+    s_win = SDL_CreateWindow("Destroy All Humans! (static recomp)",
+                             (int)(s_fb_w * scale), (int)(s_fb_h * scale),
+                             SDL_WINDOW_VULKAN);
+    if (!s_win) {
+        fprintf(stderr, "[GPU] SDL_CreateWindow failed (%s); no window\n",
+                SDL_GetError());
+        s_win_dead = 1;
+        return 0;
+    }
+    /* Without this the window has no swapchain and every
+     * SDL_WaitAndAcquireGPUSwapchainTexture hands back a NULL texture. */
+    if (!SDL_ClaimWindowForGPUDevice(s_dev, s_win)) {
+        fprintf(stderr, "[GPU] ClaimWindowForGPUDevice failed (%s); no window\n",
+                SDL_GetError());
+        SDL_DestroyWindow(s_win);
+        s_win = NULL;
+        s_win_dead = 1;
+        return 0;
+    }
+    s_fb_tex = SDL_CreateGPUTexture(s_dev, &(SDL_GPUTextureCreateInfo){
+        .type = SDL_GPU_TEXTURETYPE_2D,
+        .format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
+        .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
+        .width = s_fb_w, .height = s_fb_h,
+        .layer_count_or_depth = 1, .num_levels = 1,
+        .sample_count = SDL_GPU_SAMPLECOUNT_1, .props = 0,
+    });
+    s_up_tb = SDL_CreateGPUTransferBuffer(s_dev, &(SDL_GPUTransferBufferCreateInfo){
+        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+        .size = s_fb_w * s_fb_h * 4,
+        .props = 0,
+    });
+    if (!s_fb_tex || !s_up_tb) {
+        fprintf(stderr, "[GPU] present resources failed (%s); no window\n",
+                SDL_GetError());
+        s_win_dead = 1;
+        s_win = NULL;
+        return 0;
+    }
+    fprintf(stderr, "[GPU] window open %ux%u from VA 0x%08X pitch %u\n",
+            s_fb_w, s_fb_h, s_fb_va, s_fb_pitch);
+    return 1;
+}
+
+static void present_fb(void)
+{
+    SDL_GPUCommandBuffer *cmd;
+    SDL_GPUTexture *sc = NULL;
+    uint8_t *dst;
+    uint32_t y;
+
+    if (!s_win) {
+        return;     /* window thread has not made it yet; skip this frame */
+    }
+    cmd = SDL_AcquireGPUCommandBuffer(s_dev);
+    if (!cmd) {
+        return;
+    }
+    /* Non-blocking on purpose. The blocking SDL_WaitAndAcquireGPUSwapchainTexture
+     * deadlocks here: it waits for a free swapchain image, image release needs
+     * the compositor, and the compositor needs events pumped -- which only
+     * happens further down this same function. Measured: the title ran to 56
+     * flips and froze. Skipping a frame when none is free costs nothing. */
+    if (!SDL_AcquireGPUSwapchainTexture(cmd, s_win, &sc, NULL, NULL) || !sc) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        return;
+    }
+    dst = (uint8_t *)SDL_MapGPUTransferBuffer(s_dev, s_up_tb, true);
+    if (!dst) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        return;
+    }
+    {
+        const uint8_t *src = (const uint8_t *)GUEST_PTR(s_fb_va);
+        for (y = 0; y < s_fb_h; y++) {
+            memcpy(dst + (size_t)y * s_fb_w * 4, src + (size_t)y * s_fb_pitch,
+                   (size_t)s_fb_w * 4);
+        }
+    }
+    SDL_UnmapGPUTransferBuffer(s_dev, s_up_tb);
+    {
+        SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+        SDL_UploadToGPUTexture(cp, &(SDL_GPUTextureTransferInfo){
+            .transfer_buffer = s_up_tb, .offset = 0,
+            .pixels_per_row = s_fb_w, .rows_per_layer = 0,
+        }, &(SDL_GPUTextureRegion){
+            .texture = s_fb_tex, .mip_level = 0, .layer = 0,
+            .x = 0, .y = 0, .z = 0, .w = s_fb_w, .h = s_fb_h, .d = 1,
+        }, false);
+        SDL_EndGPUCopyPass(cp);
+    }
+    SDL_BlitGPUTexture(cmd, &(SDL_GPUBlitInfo){
+        .source = { .texture = s_fb_tex, .w = s_fb_w, .h = s_fb_h },
+        .destination = { .texture = sc, .w = s_fb_w, .h = s_fb_h },
+        .load_op = SDL_GPU_LOADOP_DONT_CARE,
+        .filter = SDL_GPU_FILTER_NEAREST,
+        .cycle = false,
+    });
+    if (!SDL_SubmitGPUCommandBuffer(cmd)) {
+        fprintf(stderr, "[GPU] present submit failed (%s)\n", SDL_GetError());
+        return;
+    }
+    s_presents++;
+    if (s_presents == 1 || (s_presents % 300) == 0) {
+        fprintf(stderr, "[GPU] presented %lu frames\n", s_presents);
+    }
+}
+
 static void dah_flip(void)
 {
-    /* Nothing to present: the CPU rasteriser still owns the framebuffer and
-     * the toolkit presents it. Milestone 1 will take the present over. */
+    /* The executor thread only raises a flag. Window, swapchain and event
+     * pumping all live on one thread; presenting from the executor thread
+     * stalled the title at 56 flips in D3D_BlockOnTime. */
+    if (s_enabled && !s_dead) {
+        s_new_frame = 1;
+    }
 }
 
 static const Nv2aBackend dah_backend = {
@@ -301,4 +505,10 @@ void dah_gpu_sdl3_start(void)
     s_enabled = 1;
     nv2a_backend_register(&dah_backend);
     fprintf(stderr, "[GPU] SDL3 back end registered (clears only)\n");
+    if (!env_u32("DAH_GPU_NOWIN", 0)) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, win_thread, NULL) == 0) {
+            pthread_detach(th);
+        }
+    }
 }
