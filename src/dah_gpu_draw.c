@@ -1653,6 +1653,24 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 b->state ? b->state->depth_test_enable : 0u,
                 b->state ? b->state->color_mask : 0u);
         ddg_batch_log--;
+        /* The combiner, in the same dump as the stages it consumes. The point of
+         * collecting this is to find out which programs this title actually
+         * emits before writing a translator for them -- the NV2A combiner is
+         * eight general stages plus a final, and translating all of it is a
+         * project, whereas the handful of programs a given game uses is usually
+         * small enough to cover exactly. */
+        if (b->rc) {
+            const Nv2aCombiner *rc = b->rc;
+            int ns = (int)(rc->control & 0xFF), st;
+            DDG_LOG("  rc control=0x%08X stages=%d final0=0x%08X final1=0x%08X\n",
+                    rc->control, ns, rc->final0, rc->final1);
+            for (st = 0; st < ns && st < 8; st++)
+                DDG_LOG("    s%d cicw=0x%08X cocw=0x%08X aicw=0x%08X aocw=0x%08X"
+                        " f0=0x%08X f1=0x%08X\n", st,
+                        rc->color_icw[st], rc->color_ocw[st],
+                        rc->alpha_icw[st], rc->alpha_ocw[st],
+                        rc->factor0[st], rc->factor1[st]);
+        }
         {
             const Nv2aTexture *st[4] = { b->texture, b->texture1, b->texture2,
                                          b->texture3 };
