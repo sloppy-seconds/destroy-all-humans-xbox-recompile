@@ -408,7 +408,33 @@ UVs -- and it is now being asked against a clean frame rather than noise, with t
 earlier red herrings (bad crop, `NO_BLEND` artifact, re-upload garbage) identified
 and cleared.
 
+## Correction: the degenerate-triangle count is not an Earth signal
+
+The previous commit called 12.8M degenerate/NaN triangles the tell. It is not.
+Isolating two unrelated textures gives the same shape -- 5,499,225 and 5,524,850 --
+and all three report "0 drawn, pixels 0 written, x 0..0 y 0..0". That line is the
+CPU rasteriser's own instrumentation, and in GPU-draw mode the CPU rasteriser never
+draws anything, so it reports zero pixels written for every configuration, and its
+degenerate count is a property of the counter, not of the batch under test.
+
+What still stands, and is all that round needs to say:
+
+- Both offscreen surfaces read back as exactly black (mean 0.0000) while the front
+  buffer reads 0.1526. Measured by GPU readback, so not a capture artifact.
+- Batches whose stage 0 is a blue Earth map are submitted -- 1500 draws, 144,000
+  vertices, 0 rejected -- and produce no pixels in the front buffer.
+
+So the Earth geometry reaches the GPU and yields nothing, and the offscreen surfaces
+stay empty. Still a geometry-side conclusion, but resting on two readbacks rather
+than on a stat line that was never observing the GPU path.
+
+Sixth self-correction this session, and the failure mode is consistent: a number that
+looks like a measurement of the thing under test, taken from a source that is not
+observing that thing. The control run -- same measurement, unrelated input -- costs
+one command and is the only reason this got caught rather than built on.
+
 ## Housekeeping owed
+
 
 - Working tree has uncommitted changes (present-path fix, fence/target/buffer
   safety changes, probes). Do not commit before the window works.
