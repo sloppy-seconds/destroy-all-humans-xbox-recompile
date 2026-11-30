@@ -740,7 +740,7 @@ static int ddg_blend_index(const Nv2aRenderState *st)
  * ---------------------------------------------------------------------- */
 
 #define DDG_RC_SRC_MAX 24576
-#define DDG_RC_PIPE_MAX 96
+#define DDG_RC_PIPE_MAX 512
 
 typedef struct {
     uint32_t hash;
@@ -1159,8 +1159,19 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
             ddg_rc_pipes[ddg_rc_n].fs = rc_fs;
             ddg_rc_pipes[ddg_rc_n].pipe = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
             ddg_rc_n++;
+            return ddg_rc_pipes[ddg_rc_n - 1].pipe;
         }
-        return ddg_rc_pipes[ddg_rc_n - 1].pipe;
+        /* Full. Returning ddg_rc_pipes[ddg_rc_n-1] here used to hand back whatever
+         * program happened to be stored last -- a silently wrong combiner with no
+         * error to see. Returning NULL is worse: the caller treats a NULL pipeline
+         * as fatal and stops all GPU drawing. Degrade to the fixed shader instead,
+         * which is the same thing that happens when the emitter cannot translate a
+         * program at all. */
+        static int warned;
+        if (!warned++)
+            DDG_LOG("rc pipe cache FULL (%d) -- falling back to the fixed shader\n",
+                    DDG_RC_PIPE_MAX);
+        rc_hash = 0;
     }
 
     ddg_pipes[key] = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
