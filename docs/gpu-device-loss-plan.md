@@ -462,6 +462,27 @@ Eighth correction. The failure was a metric answering a different question than 
 one being asked, and reading as a clean binary result -- which made it feel more
 conclusive than a fuzzy one would have.
 
+## Depth rejection is real, but it is not the Earth
+
+`DAH_GPU_NO_DEPTH=1` changes the ocean-blue pixel count from 0 to 6,237, which looks
+like the breakthrough until the pixels are located: bounding box x=300..593,
+y=73..236. That is the logo, not the planet. Some geometry really was being depth-
+rejected and now draws -- a genuine bug -- but the Earth region is unchanged to the
+last decimal (r 0.302965 g 0.275283 b 0.263245 with and without the depth test,
+against the CPU's r 0.0747 g 0.1961 b 0.3168).
+
+So depth is a separate defect, and the z value is the likely cause: perspective
+vertices arrive with z around 1,048,400 and the GPU path clamps to [0,1], parking
+everything on the far plane. `Nv2aRenderState` exposes `depth_min` and `depth_max`
+(`SET_CLIP_MIN`/`MAX`) and we ignore both; mapping through them instead of clamping is
+the fix, and it should also settle the logo geometry.
+
+The Earth itself is still unexplained. What has now been ruled out, each by
+measurement rather than argument: texture decode, texture upload, the re-upload path
+(fixed), colour transform, vertex colour, blend state, the combiner, surface feedback
+(surfaces read back black because nothing draws into them), the `rhw` convention (the
+toolkit already divides by w), and now depth rejection in the Earth region.
+
 ## Housekeeping owed
 
 
