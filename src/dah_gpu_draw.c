@@ -487,6 +487,7 @@ static int ddg_skip_additive;
 static int ddg_feedback_dump;
 static int ddg_surface_nocache;
 static uint32_t ddg_feedback_only;
+static uint32_t ddg_feedback_not;
 static int ddg_is_target_surface(uint32_t va);
 
 static int ddg_is_target_surface(uint32_t va)
@@ -1729,6 +1730,8 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
              * whole. */
             if (ddg_feedback_only && ddg_rts[i].va != ddg_feedback_only)
                 continue;
+            if (ddg_feedback_not && ddg_rts[i].va == ddg_feedback_not)
+                continue;
             if (ddg_rts[i].rt == ddg_rt)
                 break;
             ddg_n_feedback++;
@@ -2198,6 +2201,8 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
        * identify the Earth batch started from a texture address, and every
        * texture-address identification so far has been wrong. This starts from the
        * pixel instead. */
+      { const char *fn = getenv("DAH_GPU_FEEDBACK_NOT");
+        if (fn && fn[0]) ddg_feedback_not = (uint32_t)strtoul(fn, NULL, 0); }
       { const char *fo = getenv("DAH_GPU_FEEDBACK_ONLY");
         if (fo && fo[0]) ddg_feedback_only = (uint32_t)strtoul(fo, NULL, 0); }
       ddg_surface_nocache = ddg_env("DAH_GPU_SURFACE_NOCACHE");
