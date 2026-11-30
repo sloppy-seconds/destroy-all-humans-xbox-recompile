@@ -64,6 +64,15 @@ set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xboxrecomp" CACHE PA
 
 # Add xboxrecomp as a subdirectory -- this builds all 6 runtime libraries
 # and provides the 'xboxrecomp' umbrella target to link against.
+# SDL2 is left out of this binary completely. SDL2 and SDL3 export the same
+# symbol names with different contracts, so a process that links both binds
+# every caller to whichever the linker sees first -- and the loser fails
+# silently. The window is SDL3 (src/dah_gpu_sdl3.c), so the toolkit's SDL2
+# framebuffer window is replaced by inert entry points in src/dah_fb_stub.c
+# rather than linked alongside a second SDL.
+set(RECOMP_NO_SDL2 ON)
+set(RECOMP_NO_SDL2_WINDOW ON)
+
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 
 # ── Recompiled game executable ──────────────────────────────────
@@ -82,6 +91,7 @@ set(GAME_SOURCES
     src/main.c
     src/recomp_manual.c
     src/dah_gpu_sdl3.c
+    src/dah_fb_stub.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
     # src/custom_renderer.c
