@@ -484,6 +484,7 @@ static float ddg_probe_x, ddg_probe_y;
 static int ddg_probe_hits;
 static uint32_t ddg_dump_target;
 static int ddg_skip_additive;
+static int ddg_rt_persist;
 static uint32_t ddg_drop_tex;
 static uint32_t ddg_batch_of;
 static uint32_t ddg_batch_target;
@@ -2157,6 +2158,7 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
        * identify the Earth batch started from a texture address, and every
        * texture-address identification so far has been wrong. This starts from the
        * pixel instead. */
+      ddg_rt_persist = ddg_env("DAH_GPU_RT_PERSIST");
       ddg_skip_additive = ddg_env("DAH_GPU_SKIP_ADDITIVE");
       { const char *bt = getenv("DAH_GPU_BATCH_TARGET");
         if (bt && bt[0]) ddg_batch_target = (uint32_t)strtoul(bt, NULL, 0); }
@@ -2619,8 +2621,16 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         cmd,
         &(SDL_GPUColorTargetInfo){ .texture = ddg_rt, .mip_level = 0,
                                    .layer_or_depth_plane = 0, .clear_color = cc,
-                                   .load_op = *ddg_open_cur ? SDL_GPU_LOADOP_LOAD
-                                                             : SDL_GPU_LOADOP_CLEAR,
+                                   /* A forced clear per frame is our choice, not the
+                                    * title's. The title blits the front buffer early
+                                    * in a frame and expects the PREVIOUS frame's
+                                    * pixels there -- which is what guest RAM holds in
+                                    * CPU mode. Clearing on first use each frame hands
+                                    * that blit an empty surface. DAH_GPU_RT_PERSIST
+                                    * keeps the target's contents across frames. */
+                                   .load_op = (*ddg_open_cur || ddg_rt_persist)
+                                                ? SDL_GPU_LOADOP_LOAD
+                                                : SDL_GPU_LOADOP_CLEAR,
                                    .store_op = SDL_GPU_STOREOP_STORE,
                                    .resolve_texture = NULL, .resolve_mip_level = 0,
                                    .resolve_layer = 0, .cycle = false,
