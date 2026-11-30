@@ -324,6 +324,29 @@ means. Two bugs were found this way that screenshots had hidden:
 Screenshots also proved unreliable here: the window can land on another
 workspace and the capture silently shows the desktop. Readback does not care.
 
+## Correcting myself: the "untextured Earth" conclusion was a bad crop
+
+An earlier commit here states that the Earth batch draws untextured, measured by
+cropping a 200x140 box off the render-target dump and finding it neutral where
+the Earth map is blue.
+
+The box was not the Earth. It was the console panel and the PRESS START text,
+which are bright and neutral for reasons of their own. Re-cropped onto the actual
+dome, and measured across both the combiner path and the plain single-sampler
+path, the region is still neutral rather than the blue of the Earth map -- but
+that is an observation about a region I have not positively identified, not proof
+about how a batch is drawing. The diagnosis does not survive.
+
+What does survive: the Earth batch is identified (`batch 1482`, stage 0 = the
+Earth map at `0x8277BF00`, one combiner stage reading only `t0`, so the Earth is
+`v0 * t0`); the map itself is blue (r 0.274 g 0.502 b 0.680); and the two logging
+fixes.
+
+The methodological point is the useful one. Every colour measurement in this
+document has been a crop, and a crop is only as good as knowing what is inside it.
+Render the crop next to the full frame and look at it before trusting its
+numbers -- that costs one command and would have caught this immediately.
+
 ## Housekeeping owed
 
 - Working tree has uncommitted changes (present-path fix, fence/target/buffer
