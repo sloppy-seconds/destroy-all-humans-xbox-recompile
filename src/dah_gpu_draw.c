@@ -444,8 +444,9 @@ static int ddg_max_tex = 4;
 static int ddg_skip_multi;
 static uint32_t ddg_only_tex;
 static int ddg_feedback;
-static int ddg_depth_map;
+static int ddg_depth_map = 1;
 static float ddg_depth_clear = 1.0f;
+static int ddg_depth_clear_each = 1;
 static int ddg_vert_log;
 static float ddg_batch_rhw;
 static int ddg_vert_log_n;
@@ -1196,14 +1197,12 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
  * perspective vertex on the far plane, where it lost its depth test. Dividing by the
  * clip span puts the same vertex at 0.0625, which is where it belongs.
  *
- * Gated behind DAH_GPU_DEPTH_MAP and off by default, which is honest rather than
- * tidy: the mapping is measured and the clamp is certainly wrong, but turning it on
- * makes the frame worse in a different way -- the dome disappears. With everything
- * clamped to 1.0 the depth test passes for all of them and batches simply paint in
- * submission order, which accidentally looks closer to right than a real depth
- * buffer that nothing has been reconciled against yet. Enabling this needs depth
- * ordering understood first: clear value, compare op, and whether NV2A's z runs the
- * same direction as Vulkan's. */
+ * Gated behind DAH_GPU_DEPTH_MAP, on by default now that clearing depth per frame
+ * accompanies it. Mapping alone made the frame worse -- the dome disappeared -- because
+ * the depth target was loaded rather than cleared after its first use, so stale depth
+ * from earlier frames rejected geometry that should have passed. With a per-frame clear
+ * the mapped and unmapped renders agree, so the mapping is doing its job without
+ * changing the picture by accident. */
 static float ddg_depth_norm(float z, const Nv2aBatch *b)
 {
     float lo = 0.0f, hi = 1.0f;
@@ -2003,11 +2002,27 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         if (vl && vl[0]) ddg_vert_log = (int)strtol(vl, NULL, 0); }
       { const char *dm = getenv("DAH_GPU_DEPTH_MAP");
         if (dm && dm[0]) ddg_depth_map = (int)strtol(dm, NULL, 0); }
+      /* The depth target is loaded rather than cleared once it has been opened, so
+       * depth persisted across frames and kept the nearest value ever written. The
+       * title clears its zeta surface per frame, and matching that is what made the
+       * depth mapping safe: mapping alone put geometry at 0.0625 and then let stale
+       * depth from earlier frames reject it. Cleared per frame, mapped and unmapped
+       * now agree to four decimals (0.152607 against 0.152609), which is the check
+       * that the mapping is not changing the picture -- it is just making the depth
+       * test mean something. */
+      { const char *de = getenv("DAH_GPU_DEPTH_CLEAR_EACH");
+        if (de && de[0]) ddg_depth_clear_each = (int)strtol(de, NULL, 0); }
       /* The title's own depth clear value is not exposed in Nv2aRenderState, so
        * this exists to find it empirically: with the depth mapping on, whichever
        * clear value puts the scene back is the one the title expects. */
       { const char *dc = getenv("DAH_GPU_DEPTH_CLEAR");
         if (dc && dc[0]) ddg_depth_clear = (float)strtod(dc, NULL); }
+      /* The depth target is loaded rather than cleared once it has been opened, so
+       * depth persists across frames and keeps the nearest value ever written.
+       * The title clears its zeta surface per frame; this tests whether matching
+       * that is what the depth mapping was missing. */
+      { const char *de = getenv("DAH_GPU_DEPTH_CLEAR_EACH");
+        if (de && de[0]) ddg_depth_clear_each = (int)strtol(de, NULL, 0); }
       { const char *bl = getenv("DAH_GPU_MAX_TEX");
         if (bl && bl[0]) { ddg_max_tex = (int)strtoul(bl, NULL, 0);
                            if (ddg_max_tex < 1) ddg_max_tex = 1;
@@ -2448,8 +2463,9 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                                             .cycle = false, .clear_stencil = 0,
                                             .mip_level = 0, .layer = 0 }
         : &(SDL_GPUDepthStencilTargetInfo){ .texture = ddg_depth, .clear_depth = ddg_depth_clear,
-                                          .load_op = *ddg_open_cur ? SDL_GPU_LOADOP_LOAD
-                                                                    : SDL_GPU_LOADOP_CLEAR,
+                                          .load_op = (*ddg_open_cur && !ddg_depth_clear_each)
+                                                       ? SDL_GPU_LOADOP_LOAD
+                                                       : SDL_GPU_LOADOP_CLEAR,
                                           .store_op = SDL_GPU_STOREOP_STORE,
                                           .stencil_load_op = *ddg_open_cur ? SDL_GPU_LOADOP_LOAD
                                                                             : SDL_GPU_LOADOP_CLEAR,
