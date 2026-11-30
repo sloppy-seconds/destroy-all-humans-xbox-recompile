@@ -34,6 +34,19 @@
 #include "keyboard.h"
 
 extern ptrdiff_t g_xbox_mem_offset;
+/* Scanout surface the title asked for, recorded by src/dah_fb_stub.c. */
+void dah_fb_flip_get(uint32_t *va, uint32_t *pitch, uint32_t *aa);
+
+/* GPU rasterisation of batches, in src/dah_gpu_draw.c. */
+int  dah_gpu_draw_init(SDL_GPUDevice *dev);
+int  dah_gpu_draw_enabled(void);
+void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b);
+void dah_gpu_draw_frame_end(void);
+void dah_gpu_draw_set_clear(uint32_t argb);
+int  dah_gpu_draw_present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *sc,
+                          uint32_t w, uint32_t h);
+int  dah_gpu_draw_frame_ready(void);
+
 #define GUEST_PTR(va) ((void *)((uintptr_t)(uint32_t)(va) + (uintptr_t)g_xbox_mem_offset))
 
 static int s_enabled;
@@ -93,7 +106,7 @@ static int gpu_init_inner(void)
                                 SDL_GPU_SHADERFORMAT_DXIL |
                                 SDL_GPU_SHADERFORMAT_MSL |
                                 SDL_GPU_SHADERFORMAT_METALLIB,
-                                false, NULL);
+                                env_u32("DAH_GPU_DEBUG", 0) ? true : false, NULL);
     if (!s_dev) {
         fprintf(stderr, "[GPU] SDL_CreateGPUDevice failed (%s); back end disabled\n",
                 SDL_GetError());
@@ -276,11 +289,57 @@ static void cpu_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
 
 /* ---- Nv2aBackend ----------------------------------------------------- */
 
+/* Is this colour surface actually inside guest RAM? Xbox gives 64 MB at two
+ * aliases (0x80000000 cached, 0x88000000 uncached); anything else is a pointer
+ * the executor did not mean -- a swizzled or offset surface we do not model, or
+ * a field read from a method we do not decode. Clearing through one writes over
+ * unmapped host memory and takes the process down: the hangar crash was
+ * cpu_clear faulting on a surface whose color_va was 0xFF3F4747, with every
+ * guest register already zero because the fault landed on a host thread. */
+static int surface_ok(const Nv2aSurface *s)
+{
+    uint32_t va = s->color_va;
+    uint32_t off;
+    uint32_t bpp = s->bytes_per_pixel ? s->bytes_per_pixel : 4;
+    size_t need;
+
+    if (va >= 0x80000000u && va < 0x84000000u)
+        off = va - 0x80000000u;
+    else if (va >= 0x88000000u && va < 0x8C000000u)
+        off = va - 0x88000000u;
+    else
+        return 0;
+    /* off is relative to a 64 MB window; the bound below is that window. */
+
+    if (!s->width || !s->height || !s->pitch || bpp == 0 || bpp > 4)
+        return 0;
+    if (s->pitch < (uint32_t)s->width * bpp)
+        return 0;
+
+    need = (size_t)(s->height - 1) * s->pitch + (size_t)s->width * bpp;
+    return (size_t)off + need <= 0x4000000u;   /* 64 MB, not 4 MB */
+}
+
 static void dah_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
                       uint32_t flags, uint32_t argb, uint32_t zstencil)
 {
     if (!s_enabled || s_dead) {
         return;
+    }
+    if ((flags & 0xF0u) && !surface_ok(s)) {
+        /* One line per distinct bad surface, not one per frame. */
+        static uint32_t last_bad;
+        if (s->color_va != last_bad) {
+            last_bad = s->color_va;
+            fprintf(stderr, "[GPU] skipping clear on unusable surface "
+                            "va=0x%08X %ux%u pitch=%u bpp=%u\n",
+                    s->color_va, s->width, s->height, s->pitch,
+                    s->bytes_per_pixel);
+            fflush(stderr);
+        }
+        if (!(flags & 0x3u))
+            return;     /* nothing but colour was asked for */
+        flags &= ~0xF0u;    /* keep the depth/stencil half */
     }
     {   /* one-shot: prove whether the executor is calling us at all */
         static int once;
@@ -298,6 +357,9 @@ static void dah_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         s_cur_w = s->width;
         s_cur_h = s->height;
         s_cur_pitch = s->pitch;
+        /* The GPU render target is separate from guest memory, so it needs the
+         * clear colour the title asked for, not whatever is in RAM. */
+        dah_gpu_draw_set_clear(argb);
     }
     if (!env_u32("DAH_GPU_CLEARS", 0) && (flags & 0xF0u)) {
         /* Off by default. A GPU clear has to be waited on and read back before
@@ -581,6 +643,22 @@ static void present_fb(void)
     if (!s_win) {
         return;     /* window thread has not made it yet; skip this frame */
     }
+    if (dah_gpu_draw_enabled() && !dah_gpu_draw_frame_ready()) {
+        /* Nothing finished on the GPU yet. Bailing out *before* the swapchain is
+         * acquired is not cosmetic: SDL asserts if a command buffer is cancelled
+         * after a swapchain texture has been acquired, which is exactly what the
+         * snapshot-failure path below would do. */
+        return;
+    }
+    if (dah_gpu_draw_present(cmd, sc, s_win_w ? s_win_w : w, s_win_h ? s_win_h : h)) {
+        if (SDL_SubmitGPUCommandBuffer(cmd)) {
+            s_presents++;
+            if (s_presents == 1 || (s_presents % 300) == 0) {
+                fprintf(stderr, "[GPU] presented %lu frames\n", s_presents);
+            }
+        }
+        return;
+    }
     if (!ensure_fb(w, h)) {
         return;
     }
@@ -657,7 +735,44 @@ static void dah_flip(void)
     uint32_t pitch = s_cur_pitch ? s_cur_pitch : s_fb_pitch;
     uint32_t y;
 
+    /* The title's own scanout choice wins over our guess, when it has made
+     * one and it points somewhere plausible. */
+    {
+        uint32_t fva = 0, fpitch = 0, faa = 0;
+        dah_fb_flip_get(&fva, &fpitch, &faa);
+        if (fva >= 0x80000000u && fva < 0x8C000000u) {
+            va = fva;
+            if (fpitch >= 4) {
+                pitch = fpitch;
+                w = pitch / 4;
+            }
+            if (faa > 1 && h)
+                h /= faa;
+            if (!h)
+                h = 480;
+        }
+    }
+
     if (!s_enabled || s_dead) {
+        return;
+    }
+    {
+        static uint32_t last_va, last_w, last_h;
+        if (va != last_va || w != last_w || h != last_h) {
+            fprintf(stderr, "[GPU] present surface va=0x%08X %ux%u pitch=%u\n",
+                    va, w, h, pitch);
+            fflush(stderr);
+            last_va = va; last_w = w; last_h = h;
+        }
+    }
+    if (dah_gpu_draw_enabled()) {
+        /* The frame is on the GPU now; guest memory has nothing to copy. Wait
+         * for the batch submissions (the window thread must not blit a render
+         * target the poll thread is still writing), then wake it. */
+        dah_gpu_draw_frame_end();
+        pthread_mutex_lock(&s_snap_mu);
+        s_new_frame = 1;
+        pthread_mutex_unlock(&s_snap_mu);
         return;
     }
     pthread_mutex_lock(&s_snap_mu);
@@ -686,6 +801,15 @@ static const Nv2aBackend dah_backend = {
     .flip = dah_flip,
 };
 
+/* Registering .draw is all-or-nothing in the executor: it stops rasterising
+ * itself for every batch. So it is a separate registration, chosen at start-up,
+ * rather than a switch checked per batch. */
+static const Nv2aBackend dah_backend_gpu = {
+    .clear = dah_clear,
+    .draw = dah_gpu_draw,
+    .flip = dah_flip,
+};
+
 void dah_gpu_sdl3_start(void)
 {
     const char *e = getenv("DAH_GPU_SDL3");
@@ -693,8 +817,13 @@ void dah_gpu_sdl3_start(void)
         return;
     }
     s_enabled = 1;
-    nv2a_backend_register(&dah_backend);
-    fprintf(stderr, "[GPU] SDL3 back end registered (clears only)\n");
+    if (env_u32("DAH_GPU_DRAW", 0) && gpu_init() && dah_gpu_draw_init(s_dev)) {
+        nv2a_backend_register(&dah_backend_gpu);
+        fprintf(stderr, "[GPU] SDL3 back end registered (GPU rasterisation)\n");
+    } else {
+        nv2a_backend_register(&dah_backend);
+        fprintf(stderr, "[GPU] SDL3 back end registered (clears only)\n");
+    }
     if (!env_u32("DAH_GPU_NOWIN", 0)) {
         pthread_t th;
         if (pthread_create(&th, NULL, win_thread, NULL) == 0) {

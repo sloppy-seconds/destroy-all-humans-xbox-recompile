@@ -20,19 +20,33 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* AvSetDisplayMode points the window at a new scanout address and pitch. The
- * SDL3 back end tracks that itself, from the clears it sees, because the shell
- * and the intro use different surfaces and following the mode change alone
- * showed a stale one. */
+/* AvSetDisplayMode tells the host which surface is now scanout, with its pitch
+ * (and, separately, how many rows per displayed row when the title is running
+ * 2x2 anti-aliased). The back end used to ignore this and guess from the
+ * surfaces it saw cleared -- which held up across the shell and the intro and
+ * then went black the moment the game flipped to a surface it had not cleared
+ * first. The title says which surface to show; take the answer when it is
+ * given rather than inferring it. */
+static volatile uint32_t s_flip_va;
+static volatile uint32_t s_flip_pitch;
+static volatile uint32_t s_flip_aa = 1;
+
+void dah_fb_flip_get(uint32_t *va, uint32_t *pitch, uint32_t *aa)
+{
+    __atomic_load(&s_flip_va, va, __ATOMIC_RELAXED);
+    __atomic_load(&s_flip_pitch, pitch, __ATOMIC_RELAXED);
+    __atomic_load(&s_flip_aa, aa, __ATOMIC_RELAXED);
+}
+
 void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
 {
-    (void)fb_va;
-    (void)pitch;
+    __atomic_store_n(&s_flip_va, fb_va, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_flip_pitch, pitch, __ATOMIC_RELAXED);
 }
 
 void xbox_FramebufferWindowSetAA(uint32_t sy)
 {
-    (void)sy;
+    __atomic_store_n(&s_flip_aa, sy ? sy : 1, __ATOMIC_RELAXED);
 }
 
 void xbox_FramebufferWindowStart(void)

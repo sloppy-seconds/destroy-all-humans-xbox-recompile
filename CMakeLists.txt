@@ -91,6 +91,7 @@ set(GAME_SOURCES
     src/main.c
     src/recomp_manual.c
     src/dah_gpu_sdl3.c
+    src/dah_gpu_draw.c
     src/dah_fb_stub.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
@@ -131,6 +132,21 @@ elseif(SDL3_FOUND OR SDL3_CFLAGS)
     target_link_libraries(${PROJECT_NAME} PRIVATE ${SDL3_LIBRARIES})
 else()
     message(WARNING "SDL3 not found - building the SDL3 GPU back end stub-free")
+endif()
+
+# glslang, used by src/dah_gpu_draw.c to compile its GLSL to SPIR-V at start-up.
+# Compiling at run time rather than shipping precompiled SPIR-V keeps the shaders
+# readable text in the tree, and the toolkit's own reference renderer does the
+# same thing through this same C interface.
+find_path(GLSLANG_INCLUDE_DIR glslang/Include/glslang_c_interface.h)
+find_library(GLSLANG_LIBRARY glslang)
+find_library(GLSLANG_LIMITS_LIBRARY glslang-default-resource-limits)
+if(GLSLANG_INCLUDE_DIR AND GLSLANG_LIBRARY AND GLSLANG_LIMITS_LIBRARY)
+    target_include_directories(${PROJECT_NAME} PRIVATE ${GLSLANG_INCLUDE_DIR})
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+        ${GLSLANG_LIBRARY} ${GLSLANG_LIMITS_LIBRARY})
+else()
+    message(WARNING "glslang not found - the GPU draw path cannot compile shaders")
 endif()
 
 # Include paths for generated recomp headers

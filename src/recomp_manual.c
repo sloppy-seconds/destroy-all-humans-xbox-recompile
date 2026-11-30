@@ -451,10 +451,29 @@ void recomp_icall_not_code_log(uint32_t va)
         if (n != 1)
             return;
     }
+    /* The macro pushes the guest return address before dispatching, and only
+     * pops it after this call, so [g_esp] right now is the guest VA of the
+     * call site. Without it the line says "a null pointer was called"
+     * somewhere in 431M calls; with it it names the call, and a null vtable
+     * slot is nearly always one uninitialised structure away. */
     fprintf(stderr, "[ICALL] target 0x%08X is not code -- skipped %llu time(s) "
-                    "(null or wild function pointer, at call #%llu)\n",
+                    "(null or wild function pointer, at call #%llu) "
+                    "caller=0x%08X esp=0x%08X\n",
             va, (unsigned long long)hits[i],
-            (unsigned long long)g_icall_count);
+            (unsigned long long)g_icall_count,
+            DAH_MEM32(g_esp), g_esp);
+    /* And a shallow scan of the guest stack for anything that looks like a
+     * return address, because one caller is often a leaf helper and the frame
+     * above it is the interesting one. */
+    {
+        fprintf(stderr, "[ICALL]   stack:");
+        for (uint32_t off = 0; off <= 64; off += 4) {
+            uint32_t w = DAH_MEM32(g_esp + off);
+            if (w >= 0x00010000u && w < 0x00280000u)
+                fprintf(stderr, " 0x%08X", w);
+        }
+        fprintf(stderr, "\n");
+    }
     fflush(stderr);
 }
 
