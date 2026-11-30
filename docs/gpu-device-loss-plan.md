@@ -372,6 +372,42 @@ switches in one run can interact, and the interaction can look exactly like the
 thing being tested. Change one switch at a time, and when a result is surprising,
 look for the other switch before believing it.
 
+## The re-upload bug, and what it explains
+
+`ddg_texture`'s cache-hit path had two bugs that compounded. It re-uploaded the
+guest's raw compressed bytes into a texture created as B8G8R8A8 -- block data read
+as pixels, which is the static. And the change check hashed those compressed bytes
+against a hash recorded over decoded RGBA, so it never matched: every compressed
+texture re-uploaded every frame, overwriting correct pixels with garbage one frame
+after they were right. It also read `slot->bytes` (the decoded length) from a buffer
+holding compressed data, hashing four times past the end of the texture.
+
+Fixed by factoring the decode into `ddg_decode_bc` and using it on both paths, so
+hash and upload always see the same representation.
+
+Verified the way the earlier confusion required: raw bytes and decoded output
+captured at the same instant in one run, decoded offline, compared.
+
+| Earth map | offline decode | in-app decode | CPU rasteriser |
+|---|---|---|---|
+| 0x8277BF00 | 0.469048 | 0.469048 | 0.469048 |
+| 0x8278BF00 | 0.530079 | 0.530079 | 0.530079 |
+| 0x82793F00 | 0.400462 | 0.400462 | 0.400462 |
+
+All three agree to six decimal places, so the GPU now holds texture content matching
+the CPU's. Stability after the fix: 1200 presents over 60 s, no device loss; CPU
+fallback unaffected at 300 presents.
+
+The title screen went from washed-out static to a legible scene: the DESTROY ALL
+HUMANS logo renders crisply with its texture, Press START in yellow, the Earth dome
+with its atmospheric limb, space and lights behind it.
+
+**Still open:** the Earth shows no ocean. The texture is now provably correct and
+provably uploaded, so the question is which texture the sphere samples and with what
+UVs -- and it is now being asked against a clean frame rather than noise, with three
+earlier red herrings (bad crop, `NO_BLEND` artifact, re-upload garbage) identified
+and cleared.
+
 ## Housekeeping owed
 
 - Working tree has uncommitted changes (present-path fix, fence/target/buffer
