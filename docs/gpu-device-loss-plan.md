@@ -373,6 +373,25 @@ rewritten in place. To check: whether a slot re-created mid-frame can leave a bo
 descriptor pointing at the retired texture, and if so, bind the new object at
 record time instead.
 
+Two follow-ups temper that, and both are worth writing down before anyone acts on
+the paragraph above.
+
+The re-creation suspect is weaker than it looks. The cache-hit path re-uploads into
+the *same* `SDL_GPUTexture` (`ddg_tex_upload` on the existing slot); it does not
+re-create it. Re-creation only happens when offset, colour, size or pitch change,
+which is rarer than the byte-change path.
+
+And the result conflicts with an earlier measurement. With the combiner and `v0`
+forced white, the dome region read ~0.86 -- near white. If `t0` were sampling
+black there, `out = v0 * t0` would be black, not 0.86. So the same texture appears
+to read near-white through the combiner pipeline and black through the texel-direct
+pipeline, with the same sampler count and the same binding call.
+
+That points somewhere narrower than "binding is broken": the descriptor layout or
+binding differs *per pipeline*, not per texture. Reconciling those two
+measurements is the next thing to do, and until it is done the "samplers read
+black" line should be read as "read black in the texel-direct pipeline".
+
 ## Housekeeping owed
 
 - Working tree has uncommitted changes (present-path fix, fence/target/buffer
