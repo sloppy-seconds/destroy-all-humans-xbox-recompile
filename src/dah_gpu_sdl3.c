@@ -52,6 +52,8 @@ static unsigned long s_clears_gpu, s_clears_cpu, s_clears_skipped;
  * surface the executor last cleared and that is what goes on screen. */
 static uint32_t s_cur_va, s_cur_w, s_cur_h, s_cur_pitch;
 
+static uint32_t env_u32(const char *name, uint32_t dflt);
+
 /* Snapshot taken at the flip, on the executor thread. Copying the guest
  * framebuffer from the window thread raced the CPU rasteriser mid-frame, so
  * the window showed a cleared star field with the objects landing on top of
@@ -290,10 +292,22 @@ static void dah_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         return;
     }
     if ((flags & 0xF0u) && s->bytes_per_pixel == 4 && s->width && s->height) {
+        /* Remember what the executor is drawing into; that is what the window
+         * shows. The shell and the intro use different surfaces. */
         s_cur_va = s->color_va;
         s_cur_w = s->width;
         s_cur_h = s->height;
         s_cur_pitch = s->pitch;
+    }
+    if (!env_u32("DAH_GPU_CLEARS", 0) && (flags & 0xF0u)) {
+        /* Off by default. A GPU clear has to be waited on and read back before
+         * the CPU rasteriser can draw into the surface, so it costs a full GPU
+         * sync per clear and buys nothing until .draw exists. With it off the
+         * back end still provides the window and present, and clears run on
+         * the CPU exactly as the toolkit's own path did. */
+        cpu_clear(s, rs, argb);
+        s_clears_cpu++;
+    } else if ((flags & 0xF0u) && s->bytes_per_pixel == 4 && s->width && s->height) {
         if (gpu_clear(s, argb)) {
             s_clears_gpu++;
         } else {
