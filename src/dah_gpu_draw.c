@@ -443,6 +443,8 @@ static int ddg_max_tex = 4;
  * available approximation, not a correct one. */
 static int ddg_skip_multi;
 static uint32_t ddg_only_tex;
+static int ddg_feedback = 1;
+static unsigned long ddg_n_feedback;
 static int ddg_tex_dup;
 /* Per-batch blend state, or the old fixed SRC_ALPHA / ONE_MINUS_SRC_ALPHA for
  * every blended batch (DAH_GPU_BLEND_STATE=0).
@@ -1436,6 +1438,29 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
 
     if (!t || !t->width || !t->height)
         return NULL;
+    /* Surface feedback. The game renders the 3D scene into an offscreen surface
+     * and then composites that surface as a texture -- measured, a 320x240
+     * surface is stage 0 for more than half of all batches, and a 640x480 one is
+     * next. Reading guest RAM for those gives whatever the CPU left there, not
+     * what the GPU drew, which is why the composited scene came out grey. If we
+     * are also rendering into this address at this size, bind the render target
+     * itself. Targets are created with SAMPLER usage already for exactly this.
+     *
+     * Sampling the target we are currently drawing into is a feedback loop and
+     * undefined, so that case falls through to the normal path. */
+    if (ddg_feedback) {
+        for (i = 0; i < ddg_rt_n; i++) {
+            if (!ddg_rts[i].rt)
+                continue;
+            if (ddg_rts[i].va != t->offset || ddg_rts[i].w != t->width ||
+                ddg_rts[i].h != t->height)
+                continue;
+            if (ddg_rts[i].rt == ddg_rt)
+                break;
+            ddg_n_feedback++;
+            return ddg_rts[i].rt;
+        }
+    }
     if (ddg_tex_max && (t->width > ddg_tex_max || t->height > ddg_tex_max)) {
         ddg_n_tex_skip++;
         return NULL;            /* drawn untextured instead */
@@ -1842,6 +1867,8 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
        * draws the sphere at all". */
       { const char *ot = getenv("DAH_GPU_ONLY_TEX");
         if (ot && ot[0]) ddg_only_tex = (uint32_t)strtoul(ot, NULL, 0); }
+      { const char *fb = getenv("DAH_GPU_FEEDBACK");
+        if (fb && fb[0]) ddg_feedback = (int)strtol(fb, NULL, 0); }
       { const char *bl = getenv("DAH_GPU_MAX_TEX");
         if (bl && bl[0]) { ddg_max_tex = (int)strtoul(bl, NULL, 0);
                            if (ddg_max_tex < 1) ddg_max_tex = 1;
@@ -2446,10 +2473,12 @@ void dah_gpu_draw_stats(void)
 {
     DDG_LOG("%llu draws, %llu verts, %llu textures uploaded, %llu texture skips, "
             "%llu batches rejected to the CPU rasteriser, %ux%u target\n"
+            "      surface feedback: %llu texture binds served from a render target\n"
             "      stages: %llu batches, %llu with t1, %llu with t2, %llu with t3\n",
             (unsigned long long)ddg_n_draws, (unsigned long long)ddg_n_verts,
             (unsigned long long)ddg_n_tex, (unsigned long long)ddg_n_tex_skip,
             (unsigned long long)ddg_n_reject,
             ddg_rt_w, ddg_rt_h,
+            (unsigned long long)ddg_n_feedback,
             ddg_n_batch, ddg_n_t1, ddg_n_t2, ddg_n_t3);
 }
