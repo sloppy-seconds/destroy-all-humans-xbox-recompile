@@ -1122,6 +1122,8 @@ static int ddg_atest_emit(char **pp, char *end)
  *   cull=0 dw=1 face=0   0.0999  (216,198,186)   depth-write: neutral
  *   cull=0 dw=0 face=1   0.0999  (213,195,183)   front-face: neutral
  *   cull=1 dw=0 face=0   0.0733  (213,196,183)   culling: DARKENS
+ *   cull=1 face=1 (CCW)  0.0759  (  6,  3,  0)   culling: DARKENS
+ *   cull=1 face=2 (CW)   0.0759  (  6,  3,  0)   culling: DARKENS
  *
  * depth-write and front-face are therefore honoured: strictly more faithful than
  * hardcoding, and measurably free. Culling is not, and the reason is a winding
@@ -1131,6 +1133,13 @@ static int ddg_atest_emit(char **pp, char *end)
  * hands us is the reverse of what SDL_GPU takes as front-facing. Resolve that
  * convention and this can be turned on; until then no-culling is the correct
  * default, not a shortcut.
+ *
+ * And it is not simply reversed. Forcing front-face clockwise gives the same
+ * frame as counter-clockwise, to four decimals -- if the winding were uniformly
+ * backwards, flipping the convention would restore it. It does not, so the
+ * arriving triangles are wound inconsistently and either convention culls a
+ * slice of the scene. Fixing this means normalising winding upstream in the
+ * toolkit's vertex path, not choosing a flag here.
  *
  * The switches themselves are worth a note: ddg_env() returns 0 for both "unset"
  * and "set to 0", so gating a default on it silently turns an explicit 0 back
@@ -2873,8 +2882,11 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         ddg_cull_enable = b->state->cull_enable;
         (void)0;
         ddg_cull_face   = b->state->cull_face;
-        ddg_front_ccw   = ddg_face_on
-            ? (b->state->front_face ? b->state->front_face == 0x0901u : 1) : 1;
+        /* 2 forces clockwise, which is the hypothesis under test: if honouring
+         * cull_enable culls the geometry that should be visible, the winding
+         * arriving from the toolkit is the reverse of what SDL takes as front. */
+        ddg_front_ccw   = ddg_face_on == 2 ? 0
+            : ddg_face_on ? (b->state->front_face ? b->state->front_face == 0x0901u : 1) : 1;
         ddg_depth_write = b->state->depth_write;
         ddg_atest_enable = b->state->alpha_test_enable;
         ddg_atest_func   = b->state->alpha_func ? b->state->alpha_func : 0x207;
