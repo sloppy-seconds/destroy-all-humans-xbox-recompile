@@ -488,6 +488,7 @@ static int ddg_feedback_dump;
 static int ddg_surface_nocache;
 static uint32_t ddg_feedback_only;
 static uint32_t ddg_feedback_not;
+static uint32_t ddg_depth_func = 0x203;   /* NV2A arrives with GL enums */
 static int ddg_stat;
 static int ddg_is_target_surface(uint32_t va);
 
@@ -1048,6 +1049,25 @@ static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
     return p && ddg_emit(p, end, "}\n") ? 1 : 0;
 }
 
+/* The title's depth function arrives as a GL enum and was only ever logged --
+ * compare_op was hardcoded to LESS_OR_EQUAL, which happens to be what this title
+ * uses, so any other function would have been silently wrong. Map it, and fold it
+ * into the pipeline key so two different functions cannot share a pipeline. */
+static SDL_GPUCompareOp ddg_depth_op(uint32_t f)
+{
+    switch (f) {
+    case 0x200: return SDL_GPU_COMPAREOP_NEVER;
+    case 0x201: return SDL_GPU_COMPAREOP_LESS;
+    case 0x202: return SDL_GPU_COMPAREOP_EQUAL;
+    case 0x203: return SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+    case 0x204: return SDL_GPU_COMPAREOP_GREATER;
+    case 0x205: return SDL_GPU_COMPAREOP_NOT_EQUAL;
+    case 0x206: return SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
+    case 0x207: return SDL_GPU_COMPAREOP_ALWAYS;
+    default:    return SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+    }
+}
+
 static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
                                             const Nv2aCombiner *rc)
 {
@@ -1076,7 +1096,8 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
      * pipeline, which draws nothing at all. */
     key = (tex < 4 ? tex : 4) | ((blend < 32 ? blend : 0) << 3) | (depth ? 256 : 0)
         | ((tex && ddg_tex_only) ? 512 : 0) | ((tex && ddg_uv_debug) ? 1024 : 0)
-        | ((tex && ddg_tex_flat) ? 2048 : 0) | (ddg_col_flat ? 4096 : 0);
+        | ((tex && ddg_tex_flat) ? 2048 : 0) | (ddg_col_flat ? 4096 : 0)
+        | (depth ? (uint32_t)((ddg_depth_func & 7u) << 13) : 0);
 
     if (ddg_pipes[key])
         return ddg_pipes[key];
@@ -1167,7 +1188,7 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     ci.rasterizer_state.enable_depth_clip = false;
     ci.depth_stencil_state.enable_depth_test = depth ? true : false;
     ci.depth_stencil_state.enable_depth_write = depth ? true : false;
-    ci.depth_stencil_state.compare_op = depth ? SDL_GPU_COMPAREOP_LESS_OR_EQUAL
+    ci.depth_stencil_state.compare_op = depth ? ddg_depth_op(ddg_depth_func)
                                               : SDL_GPU_COMPAREOP_ALWAYS;
     ci.target_info.color_target_descriptions = &target;
     ci.target_info.num_color_targets = 1;
@@ -2643,6 +2664,7 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                                  ((b->state->blend_color >> 24) & 0xFFu) / 255.0f };
     }
     depth = b->state && b->state->depth_test_enable && !ddg_no_depth;
+    ddg_depth_func = (b->state && b->state->depth_func) ? b->state->depth_func : 0x203;
     pipe = ddg_pipeline(ntex, blend, depth, b->rc);
     if (!pipe) {
         static int r2 = 0;
