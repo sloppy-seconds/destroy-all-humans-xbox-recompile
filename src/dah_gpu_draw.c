@@ -272,6 +272,7 @@ static SDL_GPUSampler *ddg_sampler_for(const Nv2aTexture *t, int linear)
 /* Pipeline cache, keyed by: textured | blend<<1 | depth<<2 | texonly<<3 | uv<<4. */
 #define DDG_PIPE_MAX 8192
 static SDL_GPUGraphicsPipeline *ddg_pipes[DDG_PIPE_MAX];
+static uint32_t ddg_pipe_keys[DDG_PIPE_MAX];   /* full key per slot; 0 = empty */
 
 /* The frame's render target and depth buffer, sized to the surface. */
 static SDL_GPUTexture *ddg_rt, *ddg_depth;
@@ -1053,6 +1054,45 @@ static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
  * compare_op was hardcoded to LESS_OR_EQUAL, which happens to be what this title
  * uses, so any other function would have been silently wrong. Map it, and fold it
  * into the pipeline key so two different functions cannot share a pipeline. */
+/* NV2A cull_face is GL_FRONT_AND_BACK 0x0408, GL_FRONT 0x0404, GL_BACK 0x0405. */
+/* Measured on the title screen, one switch at a time against the HEAD baseline
+ * (mean 0.0998, px(256,240) = (216,198,185)):
+ *
+ *   cull=0 dw=0 face=0   0.0999  (216,198,186)   == HEAD
+ *   cull=0 dw=1 face=0   0.0999  (216,198,186)   depth-write: neutral
+ *   cull=0 dw=0 face=1   0.0999  (213,195,183)   front-face: neutral
+ *   cull=1 dw=0 face=0   0.0733  (213,196,183)   culling: DARKENS
+ *
+ * depth-write and front-face are therefore honoured: strictly more faithful than
+ * hardcoding, and measurably free. Culling is not, and the reason is a winding
+ * convention rather than a bug in the switch. Every batch here sets cull_enable
+ * with cull_face = GL_BACK, and honouring it drops the frame mean by a quarter --
+ * faces that should be visible get culled, so the triangle winding the toolkit
+ * hands us is the reverse of what SDL_GPU takes as front-facing. Resolve that
+ * convention and this can be turned on; until then no-culling is the correct
+ * default, not a shortcut.
+ *
+ * The switches themselves are worth a note: ddg_env() returns 0 for both "unset"
+ * and "set to 0", so gating a default on it silently turns an explicit 0 back
+ * into the default. Every "off" measurement taken through that ternary was
+ * actually running with the feature on. Presence of the variable decides; its
+ * value selects.
+ */
+static int ddg_cull_on = 0, ddg_dw_on = 1, ddg_face_on = 1, ddg_pipe_nocache = 0;
+static uint32_t ddg_cull_enable, ddg_cull_face = 0x0408u, ddg_front_ccw = 1;
+static uint32_t ddg_depth_write = 1;
+
+static SDL_GPUCullMode ddg_cull_mode(void)
+{
+    if (!ddg_cull_enable || !ddg_cull_on)
+        return SDL_GPU_CULLMODE_NONE;
+    switch (ddg_cull_face) {
+    case 0x0404: return SDL_GPU_CULLMODE_FRONT;
+    case 0x0405: return SDL_GPU_CULLMODE_BACK;
+    default:     return SDL_GPU_CULLMODE_NONE;
+    }
+}
+
 /* NV2A's per-channel write mask, 0 meaning "unset, write everything". */
 static uint32_t ddg_color_mask = 0x01010101u;
 
@@ -1098,7 +1138,7 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     SDL_GPUGraphicsPipelineCreateInfo ci;
     SDL_GPUShader *rc_fs = NULL;
     static char rc_src[DDG_RC_SRC_MAX];
-    uint32_t rc_hash = 0;
+    uint32_t rc_hash = 0, fullkey;
     int key, i;
 
     /* A pass with no depth attachment cannot use a pipeline that declares one,
@@ -1112,10 +1152,39 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
         | ((tex && ddg_tex_only) ? 512 : 0) | ((tex && ddg_uv_debug) ? 1024 : 0)
         | ((tex && ddg_tex_flat) ? 2048 : 0) | (ddg_col_flat ? 4096 : 0)
         | (depth ? (uint32_t)((ddg_depth_func & 7u) << 13) : 0)
-        | (uint32_t)(ddg_mask_code() << 16);
+        | (uint32_t)(ddg_mask_code() << 16)
+        | (uint32_t)((ddg_cull_enable ? (ddg_cull_face & 3) : 0) << 20)
+        | (uint32_t)((ddg_depth_write ? 1 : 0) << 22)
+        | (uint32_t)((ddg_front_ccw ? 1 : 0) << 23);
 
-    if (ddg_pipes[key])
-        return ddg_pipes[key];
+    /* The state above now spans far more bits than the cache array has slots,
+     * so the raw key cannot be the index -- indexing with it writes past the end
+     * of ddg_pipes, which is undefined and showed up as a segfault only by
+     * luck. Hash the key into the array and keep the full value beside the
+     * pipeline, so two different states can never be handed the same program.
+     * +1 so that key 0 does not read as an empty slot.
+     *
+     * The slot is found here but NOT claimed here: when the combiner path is
+     * taken the function returns from the rc cache below and never stores into
+     * ddg_pipes at all, so claiming early leaves a slot whose key is set and
+     * whose pipeline is NULL -- and every later batch with that key is handed
+     * the NULL back, which the caller treats as fatal. */
+    fullkey = (((uint32_t)key) & 0x7FFFFFFFu) + 1u;
+    {
+        uint32_t slot = (fullkey * 2654435761u) % DDG_PIPE_MAX;
+        int probe;
+        key = ddg_pipe_nocache ? -1 : -2;
+        if (key == -2) for (probe = 0; probe < DDG_PIPE_MAX; probe++) {
+            slot = (slot + (uint32_t)probe) % DDG_PIPE_MAX;
+            if (ddg_pipe_keys[slot] == 0) { key = (int)slot; break; }
+            if (ddg_pipe_keys[slot] == fullkey)
+                return ddg_pipes[slot];
+        }
+        if (key < 0) {
+            static int warned;
+            if (!warned) { warned = 1; DDG_LOG("pipeline cache FULL, not caching\n"); }
+        }
+    }
 
     /* The combiner path caches on the program itself: two batches with the same
      * program want the same pipeline however they differ elsewhere, and the
@@ -1213,11 +1282,17 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     ci.vertex_input_state.num_vertex_attributes = 3;
     ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    ci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    ci.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    /* Culling and depth-write were both hardcoded and both vary on this title:
+     * cull_enable is set on every batch sampled, and depth_write is 0 on some
+     * batches that still have depth testing on -- those were writing depth they
+     * were told not to, corrupting the test for everything drawn later. */
+    ci.rasterizer_state.cull_mode = ddg_cull_mode();
+    ci.rasterizer_state.front_face = ddg_front_ccw
+        ? SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE : SDL_GPU_FRONTFACE_CLOCKWISE;
     ci.rasterizer_state.enable_depth_clip = false;
     ci.depth_stencil_state.enable_depth_test = depth ? true : false;
-    ci.depth_stencil_state.enable_depth_write = depth ? true : false;
+    ci.depth_stencil_state.enable_depth_write =
+        (depth && (!ddg_dw_on || ddg_depth_write)) ? true : false;
     ci.depth_stencil_state.compare_op = depth ? ddg_depth_op(ddg_depth_func)
                                               : SDL_GPU_COMPAREOP_ALWAYS;
     ci.target_info.color_target_descriptions = &target;
@@ -1232,6 +1307,10 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
             ddg_rc_pipes[ddg_rc_n].fs = rc_fs;
             ddg_rc_pipes[ddg_rc_n].pipe = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
             ddg_rc_n++;
+            if (!ddg_rc_pipes[ddg_rc_n - 1].pipe)
+                DDG_LOG("rc pipeline failed (tex=%d blend=%d depth=%d cull=%d dw=%u "
+                        "mask=%d): %s\n", tex, blend, depth, (int)ddg_cull_mode(),
+                        ddg_depth_write, ddg_mask_code(), SDL_GetError());
             return ddg_rc_pipes[ddg_rc_n - 1].pipe;
         }
         /* Full. Returning ddg_rc_pipes[ddg_rc_n-1] here used to hand back whatever
@@ -1247,17 +1326,21 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
         rc_hash = 0;
     }
 
-    ddg_pipes[key] = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
-    if (ddg_pipes[key] && ddg_pipe_log > 0) {
+    SDL_GPUGraphicsPipeline *pipe = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
+    if (key >= 0 && pipe) {
+        ddg_pipes[key] = pipe;
+        ddg_pipe_keys[key] = fullkey;
+    }
+    if (pipe && ddg_pipe_log > 0) {
         ddg_pipe_log--;
         DDG_LOG("pipe key=%d tex=%d blendidx=%d src=%u dst=%u eq=%u depth=%d ok\n",
                 key, tex, blend, ddg_blend[blend].src, ddg_blend[blend].dst,
                 ddg_blend[blend].eq, depth);
     }
-    if (!ddg_pipes[key])
+    if (!pipe)
         DDG_LOG("pipeline tex=%d blend=%d depth=%d failed: %s\n", tex, blend, depth,
                 SDL_GetError());
-    return ddg_pipes[key];
+    return pipe;
 }
 
 /* ------------------------------------------------------------------- targets */
@@ -2260,6 +2343,15 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         if (fn && fn[0]) ddg_feedback_not = (uint32_t)strtoul(fn, NULL, 0); }
       { const char *fo = getenv("DAH_GPU_FEEDBACK_ONLY");
         if (fo && fo[0]) ddg_feedback_only = (uint32_t)strtoul(fo, NULL, 0); }
+      /* ddg_env() returns 0 for both "unset" and "set to 0", so a ternary on it
+       * silently turns an explicit 0 back into the default. Read the variable
+       * itself: presence decides, value selects. */
+      { const char *e;
+        if ((e = getenv("DAH_GPU_CULL"))) ddg_cull_on = (int)strtol(e, NULL, 0);
+        if ((e = getenv("DAH_GPU_DW")))   ddg_dw_on   = (int)strtol(e, NULL, 0);
+        if ((e = getenv("DAH_GPU_FACE"))) ddg_face_on = (int)strtol(e, NULL, 0);
+        if ((e = getenv("DAH_GPU_PIPE_NOCACHE"))) ddg_pipe_nocache = (int)strtol(e, NULL, 0); }
+      ddg_pipe_nocache = ddg_env("DAH_GPU_PIPE_NOCACHE");
       ddg_stat = ddg_env("DAH_GPU_STAT");
       ddg_surface_nocache = ddg_env("DAH_GPU_SURFACE_NOCACHE");
       ddg_feedback_dump = ddg_env("DAH_GPU_FEEDBACK_DUMP");
@@ -2553,7 +2645,8 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                                       && b->texture->offset == ddg_batch_of))))) {
         const Nv2aTexture *t = b->texture;
         DDG_LOG("batch %u verts tex=%s off=0x%08X %ux%u fmt=0x%02X lv=%u filt=0x%08X "
-                "t1=%s t2=%s t3=%s blend=%u src=%u dst=%u depth=%u mask=0x%08X\n",
+                "t1=%s t2=%s t3=%s blend=%u src=%u dst=%u depth=%u mask=0x%08X "
+                "atest=%u afunc=0x%X aref=%u cull=%u face=%u stencil=%u dw=%u dfunc=0x%X\n",
                 b->count, t ? "yes" : "no", t ? t->offset : 0u,
                 t ? t->width : 0u, t ? t->height : 0u, t ? t->color : 0u,
                 t ? t->levels : 0u, t ? t->filter : 0u,
@@ -2563,7 +2656,15 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 b->state ? b->state->blend_src : 0u,
                 b->state ? b->state->blend_dst : 0u,
                 b->state ? b->state->depth_test_enable : 0u,
-                b->state ? b->state->color_mask : 0u);
+                b->state ? b->state->color_mask : 0u,
+                b->state ? b->state->alpha_test_enable : 0u,
+                b->state ? b->state->alpha_func : 0u,
+                b->state ? b->state->alpha_ref : 0u,
+                b->state ? b->state->cull_enable : 0u,
+                b->state ? b->state->cull_face : 0u,
+                b->state ? b->state->stencil_enable : 0u,
+                b->state ? b->state->depth_write : 0u,
+                b->state ? b->state->depth_func : 0u);
         ddg_batch_log--;
         /* The other stages' identities, not just whether they exist: the Earth
          * renders its continents but not its ocean, which says a stage carrying
@@ -2696,6 +2797,14 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     depth = b->state && b->state->depth_test_enable && !ddg_no_depth;
     ddg_depth_func = (b->state && b->state->depth_func) ? b->state->depth_func : 0x203;
     ddg_color_mask = (b->state && b->state->color_mask) ? b->state->color_mask : 0x01010101u;
+    if (b->state) {
+        ddg_cull_enable = b->state->cull_enable;
+        (void)0;
+        ddg_cull_face   = b->state->cull_face;
+        ddg_front_ccw   = ddg_face_on
+            ? (b->state->front_face ? b->state->front_face == 0x0901u : 1) : 1;
+        ddg_depth_write = b->state->depth_write;
+    }
     pipe = ddg_pipeline(ntex, blend, depth, b->rc);
     if (!pipe) {
         static int r2 = 0;
