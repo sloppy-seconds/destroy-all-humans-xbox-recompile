@@ -304,6 +304,26 @@ Two known gaps, both because the vertex path does not carry the input: **v1**
 leans on either is wrong. Colour is still washed out because the textures
 themselves are not fully decoded.
 
+## Measuring against the CPU rasteriser
+
+The CPU path is the reference, and it can be dumped: `RECOMP_FB_DUMP=<prefix>`
+makes the executor write the rendered surface as a BMP per flip. That gives a
+number to aim at instead of an opinion -- mean pixel value of the title screen
+as it fades in runs 0.06 -> 0.24.
+
+Use `DAH_GPU_DUMP=<prefix>` on the GPU side for the matching frame, and compare
+means. Two bugs were found this way that screenshots had hidden:
+
+| | mean | |
+|---|---|---|
+| CPU reference | 0.24 | ground truth |
+| GPU, combiner, v1 = 0 | 0.202 | within 16% |
+| GPU, combiner, v1 = v0 | 0.383 | 60% too bright |
+| GPU, stage 0 only | 0.65 | the old default |
+
+Screenshots also proved unreliable here: the window can land on another
+workspace and the capture silently shows the desktop. Readback does not care.
+
 ## Housekeeping owed
 
 - Working tree has uncommitted changes (present-path fix, fence/target/buffer
