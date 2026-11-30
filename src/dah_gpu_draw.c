@@ -2011,7 +2011,7 @@ void dah_gpu_draw_dump(void)
      * the fault is in how the batch samples it. */
     if (ddg_dump_tex) {
         int i, shown = 0;
-        for (i = 0; i < DDG_TEX_SLOTS && shown < 12; i++) {
+        for (i = 0; i < DDG_TEX_SLOTS && shown < 80; i++) {
             if (!ddg_tex[i].tex || ddg_tex[i].bpp != 4)
                 continue;
             if (ddg_tex[i].fmt != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM)
