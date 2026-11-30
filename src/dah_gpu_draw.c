@@ -225,7 +225,7 @@ static SDL_GPUShader *ddg_fs_uv, *ddg_fs_flat;
 static SDL_GPUSampler *ddg_samp_near, *ddg_samp_lin;
 
 /* Pipeline cache, keyed by: textured | blend<<1 | depth<<2 | texonly<<3 | uv<<4. */
-#define DDG_PIPE_MAX 512
+#define DDG_PIPE_MAX 8192
 static SDL_GPUGraphicsPipeline *ddg_pipes[DDG_PIPE_MAX];
 
 /* The frame's render target and depth buffer, sized to the surface. */
@@ -410,6 +410,7 @@ static int ddg_col_flat;
 static int ddg_tex_log;
 static int ddg_batch_log;
 static int ddg_bind_log;
+static int ddg_pipe_log = 24;
 static int ddg_max_tex = 1;
 /* Multi-stage sampling is compiled and reachable via DAH_GPU_MAX_TEX, but it is
  * not the default, and it should stay that way until the combiner is modelled.
@@ -424,6 +425,17 @@ static int ddg_max_tex = 1;
  * available approximation, not a correct one. */
 static int ddg_skip_multi;
 static int ddg_tex_dup;
+/* Per-batch blend state, or the old fixed SRC_ALPHA / ONE_MINUS_SRC_ALPHA for
+ * every blended batch (DAH_GPU_BLEND_STATE=0).
+ *
+ * The per-batch mapping is the faithful one -- it is what the CPU rasterizer
+ * uses, and the title really does ask for additive (ONE / ONE) on some passes.
+ * Forcing SRC_ALPHA on those is not a neutral simplification: a pass that adds
+ * black leaves the frame alone, but the same pass alpha-blended overwrites it
+ * with black, and the whole scene disappears behind the stage-0 content. That
+ * is why the old fixed state now looks *better* than it should and worse than
+ * this one. */
+static int ddg_blend_state = 1;
 static unsigned long long ddg_n_batch, ddg_n_t1, ddg_n_t2, ddg_n_t3;
 static int ddg_bc_raw;
 static const char *ddg_tex_raw;
@@ -531,6 +543,94 @@ static int ddg_compile(SDL_GPUShaderStage stage, const char *src, int samplers,
 
 /* -------------------------------------------------------------- pipeline build */
 
+/* Blend state, taken from the batch instead of assumed.
+ *
+ * Every blended batch used to get SRC_ALPHA / ONE_MINUS_SRC_ALPHA / ADD, which
+ * is the NV2A default and right for the HUD, but the title also draws additive
+ * passes (measured here: src=1 dst=1, i.e. ONE / ONE) and those were being
+ * composited as ordinary alpha blends. The executor's blend_factor() in
+ * nv2a_pb_exec.c is the ground truth for the encoding; SDL's factors are the
+ * same OpenGL values but listed in a different order, so the mapping is a
+ * table rather than an offset.
+ *
+ * Distinct triples are rare -- a handful per title -- so they get an index and
+ * the pipeline cache keys on that. */
+#define DDG_BLEND_MAX 24
+static struct { uint32_t src, dst, eq; int n; int uses_const; } ddg_blend[DDG_BLEND_MAX];
+static int ddg_blend_n = 1;
+
+/* Slot 1 is the historical SRC_ALPHA / ONE_MINUS_SRC_ALPHA / ADD, and it has to
+ * be seeded: with DAH_GPU_BLEND_STATE off, ddg_blend_index is never called, and
+ * a zeroed slot would map to ZERO / ZERO and paint every blended batch black. */
+static void ddg_blend_seed(void)
+{
+    ddg_blend[1].src = 0x0302;         /* NV_BLEND_SRC_ALPHA           */
+    ddg_blend[1].dst = 0x0303;         /* NV_BLEND_ONE_MINUS_SRC_ALPHA */
+    ddg_blend[1].eq  = 0x800A;         /* GL_FUNC_ADD                  */
+    ddg_blend[1].n   = 1;
+}
+
+static SDL_GPUBlendFactor ddg_blend_factor(uint32_t f)
+{
+    switch (f) {
+    case 0x0000: return SDL_GPU_BLENDFACTOR_ZERO;
+    case 0x0001: return SDL_GPU_BLENDFACTOR_ONE;
+    case 0x0300: return SDL_GPU_BLENDFACTOR_SRC_COLOR;
+    case 0x0301: return SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR;
+    case 0x0302: return SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+    case 0x0303: return SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    case 0x0304: return SDL_GPU_BLENDFACTOR_DST_ALPHA;
+    case 0x0305: return SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA;
+    case 0x0306: return SDL_GPU_BLENDFACTOR_DST_COLOR;
+    case 0x0307: return SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR;
+    case 0x0308: return SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE;
+    case 0x8001: return SDL_GPU_BLENDFACTOR_CONSTANT_COLOR;
+    case 0x8002: return SDL_GPU_BLENDFACTOR_ONE_MINUS_CONSTANT_COLOR;
+    default:     return SDL_GPU_BLENDFACTOR_INVALID;
+    }
+}
+
+static SDL_GPUBlendOp ddg_blend_op(uint32_t e)
+{
+    switch (e) {
+    case 0x800A: return SDL_GPU_BLENDOP_SUBTRACT;         /* GL_FUNC_SUBTRACT        */
+    case 0x800B: return SDL_GPU_BLENDOP_REVERSE_SUBTRACT; /* GL_FUNC_REVERSE_SUBTRACT*/
+    case 0x8008: return SDL_GPU_BLENDOP_MIN;              /* GL_MIN                  */
+    case 0x8009: return SDL_GPU_BLENDOP_MAX;              /* GL_MAX                  */
+    default:     return SDL_GPU_BLENDOP_ADD;              /* GL_FUNC_ADD and unknowns */
+    }
+}
+
+/* Index 0 means "do not blend"; real states start at 1. Returns -1 when the
+ * factors are ones SDL cannot express, and the caller draws those unblended
+ * rather than with a guess. */
+static int ddg_blend_index(const Nv2aRenderState *st)
+{
+    int i;
+
+    if (!st || !st->blend_enable)
+        return 0;
+    if (ddg_blend_factor(st->blend_src) == SDL_GPU_BLENDFACTOR_INVALID ||
+        ddg_blend_factor(st->blend_dst) == SDL_GPU_BLENDFACTOR_INVALID)
+        return -1;
+
+    for (i = 1; i <= ddg_blend_n; i++)
+        if (ddg_blend[i].src == st->blend_src && ddg_blend[i].dst == st->blend_dst
+            && ddg_blend[i].eq == st->blend_eq)
+            return i;
+    if (ddg_blend_n + 1 >= DDG_BLEND_MAX)
+        return 1;                       /* out of slots: reuse the first state */
+    ddg_blend_n++;
+    ddg_blend[ddg_blend_n].src = st->blend_src;
+    ddg_blend[ddg_blend_n].dst = st->blend_dst;
+    ddg_blend[ddg_blend_n].eq  = st->blend_eq;
+    ddg_blend[ddg_blend_n].n   = 1;
+    ddg_blend[ddg_blend_n].uses_const =
+        st->blend_src == 0x8001 || st->blend_src == 0x8002 ||
+        st->blend_dst == 0x8001 || st->blend_dst == 0x8002;
+    return ddg_blend_n;
+}
+
 static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
 {
     SDL_GPUVertexBufferDescription vbd = {
@@ -553,9 +653,9 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
     /* Three bits for the stage count: 4 stages would otherwise land on the same
      * bit as the blend flag and hand a four-sampler batch a one-sampler
      * pipeline, which draws nothing at all. */
-    key = (tex < 4 ? tex : 4) | (blend ? 8 : 0) | (depth ? 16 : 0)
-        | ((tex && ddg_tex_only) ? 32 : 0) | ((tex && ddg_uv_debug) ? 64 : 0)
-        | ((tex && ddg_tex_flat) ? 128 : 0) | (ddg_col_flat ? 256 : 0);
+    key = (tex < 4 ? tex : 4) | ((blend < 32 ? blend : 0) << 3) | (depth ? 256 : 0)
+        | ((tex && ddg_tex_only) ? 512 : 0) | ((tex && ddg_uv_debug) ? 1024 : 0)
+        | ((tex && ddg_tex_flat) ? 2048 : 0) | (ddg_col_flat ? 4096 : 0);
 
     if (ddg_pipes[key])
         return ddg_pipes[key];
@@ -563,15 +663,29 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
     memset(&target, 0, sizeof target);
     target.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
     target.blend_state.enable_blend = blend ? true : false;
-    /* NV2A and SDL agree on the OpenGL enum values for factors and ops, and the
-     * executor passes them through, so the mapping is identity for the common
-     * cases; alpha mirrors colour, which is what NV2A's default does. */
-    target.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-    target.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-    target.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-    target.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-    target.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
-    target.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    if (blend > 0) {
+        target.blend_state.src_color_blendfactor =
+            ddg_blend_factor(ddg_blend[blend].src);
+        target.blend_state.dst_color_blendfactor =
+            ddg_blend_factor(ddg_blend[blend].dst);
+        /* NV2A drives colour and alpha with the same pair here; the executor
+         * does the same when the title has not split them. */
+        target.blend_state.src_alpha_blendfactor =
+            ddg_blend_factor(ddg_blend[blend].src);
+        target.blend_state.dst_alpha_blendfactor =
+            ddg_blend_factor(ddg_blend[blend].dst);
+        target.blend_state.color_blend_op =
+            ddg_blend_op(ddg_blend[blend].eq);
+        target.blend_state.alpha_blend_op =
+            ddg_blend_op(ddg_blend[blend].eq);
+    } else {
+        target.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        target.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        target.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        target.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        target.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        target.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    }
 
     memset(&ci, 0, sizeof ci);
     ci.vertex_shader = ddg_vs;
@@ -603,6 +717,12 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth)
     ci.target_info.has_depth_stencil_target = ddg_skip_depth ? false : true;
 
     ddg_pipes[key] = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
+    if (ddg_pipes[key] && ddg_pipe_log > 0) {
+        ddg_pipe_log--;
+        DDG_LOG("pipe key=%d tex=%d blendidx=%d src=%u dst=%u eq=%u depth=%d ok\n",
+                key, tex, blend, ddg_blend[blend].src, ddg_blend[blend].dst,
+                ddg_blend[blend].eq, depth);
+    }
     if (!ddg_pipes[key])
         DDG_LOG("pipeline tex=%d blend=%d depth=%d failed: %s\n", tex, blend, depth,
                 SDL_GetError());
@@ -1251,6 +1371,8 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         ddg_batch_log = (bl && bl[0]) ? (int)strtoul(bl, NULL, 0) : 0; }
       { const char *bl = getenv("DAH_GPU_BIND_LOG");
         ddg_bind_log = (bl && bl[0]) ? (int)strtoul(bl, NULL, 0) : 0; }
+      { const char *bl = getenv("DAH_GPU_BLEND_STATE");
+        if (bl && bl[0]) ddg_blend_state = (int)strtol(bl, NULL, 0); }
       { const char *bl = getenv("DAH_GPU_TEX_DUP");
         ddg_tex_dup = (bl && bl[0]) ? 1 : 0; }
       { const char *bl = getenv("DAH_GPU_SKIP_MULTI");
@@ -1314,6 +1436,7 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         ddg_samp_lin = SDL_CreateGPUSampler(ddg_dev, &si);
     }
     if (!ddg_samp_near || !ddg_samp_lin) { ddg_failed = 1; return 0; }
+    ddg_blend_seed();
     ddg_active = 1;
 /* Isolated check of the one thing the black screen points at: a texture that
  * is uploaded, bound at fragment slot 0 and sampled. Guest memory, the
@@ -1494,6 +1617,7 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     SDL_GPUGraphicsPipeline *pipe;
     SDL_GPUTexture *tex;
     SDL_FColor cc;
+    SDL_FColor blend_cc = { 0, 0, 0, 0 };
     int blend, depth;
 
     static int stage = 0;
@@ -1595,7 +1719,21 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
      * multi-sampler pipeline does not draw" from "the combine is wrong". */
     if (ntex > ddg_max_tex)
         ntex = ddg_max_tex;
-    blend = b->state && b->state->blend_enable && !ddg_no_blend;
+    blend = ddg_no_blend ? 0 : (ddg_blend_state ? ddg_blend_index(b->state) : 0);
+    if (blend < 0)
+        blend = 0;          /* factors SDL cannot express: draw unblended */
+    if (!ddg_blend_state && b->state && b->state->blend_enable)
+        blend = 1;          /* the historical SRC_ALPHA / ONE_MINUS_SRC_ALPHA */
+    if (b->state && blend > 0 && ddg_blend[blend].uses_const) {
+        /* Only for states that actually name CONSTANT_COLOR: vkCmdSetBlendConstants
+         * is dynamic state the pipeline only declares when it needs it, and
+         * setting it otherwise is undefined -- on this driver it painted the
+         * whole scene black. */
+        blend_cc = (SDL_FColor){ ((b->state->blend_color >> 16) & 0xFFu) / 255.0f,
+                                 ((b->state->blend_color >> 8) & 0xFFu) / 255.0f,
+                                 (b->state->blend_color & 0xFFu) / 255.0f,
+                                 ((b->state->blend_color >> 24) & 0xFFu) / 255.0f };
+    }
     depth = b->state && b->state->depth_test_enable && !ddg_no_depth;
     pipe = ddg_pipeline(ntex, blend, depth);
     if (!pipe) {
@@ -1654,6 +1792,8 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                                           .cycle = false, .clear_stencil = 0,
                                           .mip_level = 0, .layer = 0 });
 
+    if (blend > 0 && ddg_blend[blend].uses_const)
+        SDL_SetGPUBlendConstants(rp, blend_cc);
     SDL_BindGPUGraphicsPipeline(rp, pipe);
     { static int q1 = 0; if (!q1) { q1 = 1; DDG_LOG("pipeline bound\n"); } }
     SDL_SetGPUViewport(rp, &(SDL_GPUViewport){ .x = 0, .y = 0, .w = (float)s->width,
