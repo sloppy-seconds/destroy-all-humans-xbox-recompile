@@ -422,6 +422,11 @@ static int ddg_tex_flat;
 static int ddg_col_flat;
 static int ddg_tex_log;
 static int ddg_batch_log;
+/* Sampling was conflated into one number: DAH_GPU_BATCH_LOG was both the
+ * interval and the budget, so 40000 meant "log one batch in 40000, at most
+ * 40000 times" and yielded two lines from a hundred thousand batches. Now the
+ * interval is DAH_GPU_BATCH_EVERY (default 1) and the budget is the count. */
+static int ddg_batch_every = 1;
 static int ddg_bind_log;
 static int ddg_pipe_log = 24;
 static int ddg_max_tex = 4;
@@ -1745,7 +1750,10 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
       ddg_tex_raw = getenv("DAH_GPU_TEX_RAW");
       ddg_bc_raw = ddg_env("DAH_GPU_BC_RAW");
       { const char *bl = getenv("DAH_GPU_BATCH_LOG");
-        ddg_batch_log = (bl && bl[0]) ? (int)strtoul(bl, NULL, 0) : 0; }
+        ddg_batch_log = (bl && bl[0]) ? (int)strtoul(bl, NULL, 0) : 0;
+        { const char *be = getenv("DAH_GPU_BATCH_EVERY");
+          if (be && be[0]) { ddg_batch_every = (int)strtoul(be, NULL, 0);
+                             if (ddg_batch_every < 1) ddg_batch_every = 1; } } }
       { const char *bl = getenv("DAH_GPU_BIND_LOG");
         ddg_bind_log = (bl && bl[0]) ? (int)strtoul(bl, NULL, 0) : 0; }
       { const char *bl = getenv("DAH_GPU_BLEND_STATE");
@@ -2009,7 +2017,7 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (b->texture1) ddg_n_t1++;
     if (b->texture2) ddg_n_t2++;
     if (b->texture3) ddg_n_t3++;
-    if (ddg_batch_log > 0 && (ddg_n_batch % (unsigned long long)ddg_batch_log) == 0) {
+    if (ddg_batch_log > 0 && (ddg_n_batch % (unsigned long long)ddg_batch_every) == 0) {
         const Nv2aTexture *t = b->texture;
         DDG_LOG("batch %u verts tex=%s off=0x%08X %ux%u fmt=0x%02X lv=%u filt=0x%08X "
                 "t1=%s t2=%s t3=%s blend=%u src=%u dst=%u depth=%u mask=0x%08X\n",
@@ -2024,6 +2032,20 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 b->state ? b->state->depth_test_enable : 0u,
                 b->state ? b->state->color_mask : 0u);
         ddg_batch_log--;
+        /* The other stages' identities, not just whether they exist: the Earth
+         * renders its continents but not its ocean, which says a stage carrying
+         * the ocean colour is arriving empty, and the only way to tell "absent
+         * from the batch" from "present but sampling black" is to see what each
+         * stage actually points at. */
+        {
+            const Nv2aTexture *st[3] = { b->texture1, b->texture2, b->texture3 };
+            int si;
+            for (si = 0; si < 3; si++)
+                if (st[si])
+                    DDG_LOG("  stage%d off=0x%08X %ux%u pitch=%u fmt=0x%02X\n",
+                            si + 1, st[si]->offset, st[si]->width,
+                            st[si]->height, st[si]->pitch, st[si]->color);
+        }
         /* The combiner, in the same dump as the stages it consumes. The point of
          * collecting this is to find out which programs this title actually
          * emits before writing a translator for them -- the NV2A combiner is
