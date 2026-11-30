@@ -1399,6 +1399,32 @@ static int ddg_tex_upload(SDL_GPUCommandBuffer *cmd, DdgTex *sl,
     return 1;
 }
 
+/* Decode a block-compressed texture into freshly allocated RGBA8.
+ *
+ * Both the first upload and every later re-upload must go through this. The
+ * texture object is created as B8G8R8A8, so uploading the guest's compressed
+ * bytes into it is not a different encoding, it is garbage: four bytes of block
+ * data per texel slot, read as pixels. */
+static uint8_t *ddg_decode_bc(const Nv2aTexture *t, const uint8_t *src,
+                              size_t *out_len)
+{
+    size_t rgba = (size_t)t->width * t->height * 4;
+    uint32_t *d = (uint32_t *)malloc(rgba);
+    uint32_t xx, yy;
+
+    if (!d)
+        return NULL;
+    for (yy = 0; yy < t->height; yy++)
+        for (xx = 0; xx < t->width; xx++) {
+            uint32_t argb = 0xFF000000u;
+            if (!d3d8_dxt_decode_texel(src, t->color, xx, yy, t->width, &argb))
+                argb = 0xFF000000u;
+            d[(size_t)yy * t->width + xx] = argb;
+        }
+    *out_len = rgba;
+    return (uint8_t *)d;
+}
+
 static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *cmd)
 {
     SDL_GPUTextureFormat fmt;
@@ -1422,14 +1448,36 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
         }
     if (slot) {
         if (!ddg_tex_pattern && !ddg_tex_nocache && slot->frame != ddg_frame_no) {
-            const uint8_t *src = (const uint8_t *)GUEST_PTR(slot->offset);            uint64_t h = ddg_hash(src, slot->bytes);
+            const uint8_t *guest = (const uint8_t *)GUEST_PTR(slot->offset);
+            /* The hash has to be taken over the same representation the slot was
+             * created with, which for a compressed texture is the decoded RGBA.
+             * Hashing the guest's compressed bytes against a hash of decoded
+             * bytes never matches, so the slot re-uploaded every single frame --
+             * and the re-upload path did not decode, so each frame replaced a
+             * correct texture with raw block data. That is the noise: the Earth
+             * maps decode exactly right on first sight and are overwritten a
+             * frame later. */
+            const uint8_t *hs = guest;
+            size_t hn = slot->bytes;
+            uint8_t *dec = NULL;
+            uint64_t h;
+
+            if (d3d8_format_dxt_block_bytes(t->color) && !ddg_bc_raw)
+                dec = ddg_decode_bc(t, guest, &hn);
+            if (dec)
+                hs = dec;
+            else
+                hn = slot->bytes;
+
+            h = ddg_hash(hs, hn);
             slot->frame = ddg_frame_no;
             if (h != slot->hash) {
                 slot->hash = h;
                 ddg_n_tex_reup++;
                 if (!ddg_tex_noupload)
-                    ddg_tex_upload(cmd, slot, src);
+                    ddg_tex_upload(cmd, slot, hs);
             }
+            free(dec);
         }
         return slot->tex;
     }
@@ -1535,6 +1583,25 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
             uint32_t xx, yy;
             size_t rgba = (size_t)t->width * t->height * 4;
             uint32_t *d = (uint32_t *)malloc(rgba);
+            /* Same-instant raw copy. The other raw dump fires when a texture is
+             * first seen, while `saved` reflects the last upload, and these
+             * addresses are rewritten in place -- so the two can disagree for
+             * reasons that have nothing to do with the decode. Written here, the
+             * bytes and the decoded output are from one moment, and a
+             * difference means the decode, not the timing. */
+            if (ddg_tex_raw) {
+                char rp2[512];
+                FILE *rf2;
+                snprintf(rp2, sizeof rp2, "%s/same_%08X_%ux%u.raw", ddg_tex_raw,
+                         t->offset, t->width, t->height);
+                rf2 = fopen(rp2, "wb");
+                if (rf2) {
+                    fwrite(src, 1,
+                           (size_t)((t->width + 3) / 4) * ((t->height + 3) / 4) *
+                               d3d8_format_dxt_block_bytes(t->color), rf2);
+                    fclose(rf2);
+                }
+            }
             if (d) {
                 for (yy = 0; yy < t->height; yy++)
                     for (xx = 0; xx < t->width; xx++) {
