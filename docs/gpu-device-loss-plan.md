@@ -616,3 +616,26 @@ gained its cloud layer), a DXT re-upload that overwrote correct textures with ga
 transfer-buffer and texture-cache use-after-free, depth ordering, per-batch blend state,
 the register-combiner translator, and a combiner pipeline cache that returned a silently
 wrong program on overflow.
+
+## Performance: rendering is not the bottleneck, so GPU submission tuning would gain nothing
+
+Measured with wall-clock timing over 45-60 s runs, counting presented frames:
+
+| vblank | GPU path | CPU path |
+|---|---|---|
+| paced | 14.9 fps | 14.9 fps |
+| immediate | 13.2 fps | 13.3 fps |
+
+The two renderers are indistinguishable, and the vblank mode barely matters. So the frame
+rate is set by the recompiled game code's own execution rate, upstream of anything this
+file does. An earlier note in this document claimed roughly 35 fps GPU against 15.9 fps
+CPU; that is not reproducible and should be treated as wrong.
+
+The obvious-looking optimisation -- one command buffer and submit per frame instead of per
+batch -- was considered and dropped on the evidence. There are about 64 draws per frame,
+the per-batch fence is stored rather than waited on, and texture uploads are rare (77
+textures for a whole run, so the cache is working). With the renderer not on the critical
+path, restructuring submission would risk the ring-slot and use-after-free fixes that took
+considerable effort to land, for no measurable gain.
+
+If throughput ever matters, the place to look is the emulated game loop, not the renderer.
