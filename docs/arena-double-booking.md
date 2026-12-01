@@ -303,6 +303,42 @@ they were meaningful, and `1` means used, not free. The probe was right; the int
 alongside it was not. What remains true is only that the encoding had not been established at the
 time.
 
+### The root: the general heap owns the arena's span
+
+`sub_000D81B0` takes no arena argument at all — it reads a global pointer at guest `0x00250A9C` and
+calls `sub_000D99A0` with `(obj + 0x24)`. That global is **stable for the whole run** and names a
+heap object at `0x00278E58` (`/var/tmp/who2`, `who3`), so the page allocator is *not* arena B's
+allocator — that hypothesis is falsified.
+
+The heap's own header gives its extent:
+
+```text
+heap +20: 00278E58  81000000  82DE0000  81E99000
+          (self)    start     end       cursor
+heap +30: 82603000  002338D8
+          2nd cursor
+```
+
+**The general heap owns `0x81000000 .. 0x82DE0000` — 30 MB — and the farm arena
+(`0x81DFA800 .. 0x827FA800`) sits entirely inside it.** The heap bumps upward through the arena's
+territory; both of its cursors (`0x81E99000`, `0x82603000`) are inside the arena.
+
+That closes the chain end to end:
+
+```text
+general heap owns 0x81000000..0x82DE0000
+  farm arena placed at 0x81DFA800, inside that span
+    arena bitmap marks granule 1284 used (watched, bit by bit, from sub_0019F390)
+    heap hands page allocator 0x8207C000..0x8207D000 (grant #510) — never consults that bitmap
+      free-list headers land on 0x8207C800, the dispatcher's record array
+        resource loop reads headers as table_ptr and count
+          crash
+```
+
+The arena's arbitration is correct internally. The overlap is between **the arena and the general
+heap**, which is the original §4c double-booking seen from the other side — and the heap is the side
+that does not respect it.
+
 ### Probe defects that caused a false alarm
 
 Worth recording because both looked like findings about the game:
@@ -343,8 +379,13 @@ substantive findings above were not affected by the defects.
    structure works on one side only.** The page allocator's farm base is `0x81DFA000`, the same page
    the arena descriptor names at `+14`. The bitmap is 1 bit per granule, `0` = free, `1` = used; the
    block allocator marks every granule it grants (granule 1284 included, watched bit by bit) and the
-   page allocator never reads it. Open: whether `sub_000D81B0` is meant to hand the page allocator a
-   bounded sub-span rather than the arena's start, and whether a console would differ here.
+   page allocator never reads it. See "The root: the general heap owns the arena's span" above.
+6. **Who placed the arena at `0x81DFA800`, and why is it not accounted for in the heap?** The heap
+   owns `0x81000000..0x82DE0000` and the arena is inside it, so either the arena came from the heap
+   and the heap failed to advance past it, or it was placed at a derived address the heap was never
+   told about. This is the last unknown before a fix, and it is the same question as §5.2 ("where
+   does the base come from") — the `[CTOR]` stacks were identical at the top for every construction,
+   so the answer is deeper in the frame.
 
 ---
 

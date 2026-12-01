@@ -232,6 +232,47 @@ void dah_region_grant(uint32_t obj, uint32_t base, uint32_t size)
     static unsigned n;
 
     if (base < 0x80000000u || base > 0x8FFFFFFFu) return;
+    /* One-time identity check. sub_000D81B0 does not take an arena argument at all -- it reads a
+     * global allocator pointer at guest 0x00250A9C and calls sub_000D99A0 with (obj+0x24). So the
+     * page allocator's backing heap is whatever that global names, and the open question is whether
+     * it is arena B (0025F3F0, the one measured inside A#5 in section 4c) or a third heap. Dump it
+     * beside both arenas using the layout confirmed for 0025E7EC:
+     *   +00 granule  +04 units-1  +08 base  +0C shift  +10 mask  +14 bitmap page
+     */
+    if (obj == 0x0025E45Cu) {
+        static uint32_t last_g = 0xFFFFFFFFu;
+        uint32_t g = DAH_MEM32(0x00250A9Cu);
+        if (g != last_g) {
+            static const uint32_t who[4] = { 0x00250A9Cu, 0x0025E7ECu, 0x0025F3F0u, 0x0025E45Cu };
+            unsigned k;
+            last_g = g;
+            fprintf(stderr, "[RGN] --- backing heap changed to %08X at grant base=%08X\n", g, base);
+            for (k = 0; k < 4u; k++) {
+                uint32_t p = who[k], o = (k == 0u) ? g : p;
+                fprintf(stderr,
+                        "[RGN] %-10s %08X | +00=%08X +04=%08X +08=%08X +0C=%08X +10=%08X +14=%08X\n",
+                        k == 0u ? "global" : (k == 1u ? "arenaA" : (k == 2u ? "arenaB" : "pagealloc")),
+                        o, DAH_MEM32(o), DAH_MEM32(o + 4), DAH_MEM32(o + 8), DAH_MEM32(o + 0xC),
+                        DAH_MEM32(o + 0x10), DAH_MEM32(o + 0x14));
+            }
+            fflush(stderr);
+            /* The global is stable for the whole run, so this is the only chance to see the heap.
+             * +04/+08 spell "\x01memory", so the first words are a tag, not an extent -- walk
+             * further to find the span it believes it owns. That is the remaining question: the
+             * page allocator was handed 0x81DFA000, the farm arena's own bookkeeping page, so
+             * either this heap's free space covers the arena, or the arena was placed at an address
+             * the heap was never told about. */
+            {
+                int q;
+                for (q = 0; q < 16; q += 4)
+                    fprintf(stderr,
+                            "[RGN] heap +%02X: %08X %08X %08X %08X\n", q * 4,
+                            DAH_MEM32(g + q * 4), DAH_MEM32(g + q * 4 + 4),
+                            DAH_MEM32(g + q * 4 + 8), DAH_MEM32(g + q * 4 + 12));
+                fflush(stderr);
+            }
+        }
+    }
     fprintf(stderr, "[RGN] %3u obj=%08X base=%08X size=%06X end=%08X\n", n++, obj, base, size,
             base + size);
     if ((n & 15u) == 0u) fflush(stderr);
