@@ -6626,3 +6626,35 @@ So the two readings from the previous section stand, and this adds a cheap way t
 call site in the resource loop should be checked for whether it derives source and destination
 from **one** loaded value or from **two**. If two, and the second is read from the same wrong-end
 block, then reading the head explains both at once.
+
+## Corrected by addr2line: the fault is a memset, not a strncpy (2026-12-01)
+
+A probe at the entry of `sub_000D52C0` (the strncpy-style routine) logging `src`, `dst` and the
+real return address **never fired** -- zero hits. So the faulting routine was not the strncpy,
+and the `esi == edi` "self-copy" reading from the previous section is void.
+
+Resolving the crash RIP directly settles it:
+
+```
+$ addr2line -f -C -e build/dah_recomp 0x1193c86
+sub_000D51D0    recomp_0020.c:9404
+```
+
+`sub_000D51D0` is a **memset**: `rep stosd` + `rep movsb` tail, destination in `ecx`, fill value
+from the low byte of `edx`, count from the stack. The fault address `0x7F8862666742` is
+`XBOX_PTR(0xFF666742)`, so the memset is **writing to the bogus pointer**.
+
+That makes the chain shorter than believed, and consistent with everything still standing:
+
+```
+resource loop reads an entry from the wrong end of the block
+  -> gets 0xFF666742 (a live palette address in the image)
+  -> passes it as the DESTINATION of a memset
+  -> unmapped in the host mapping -> SIGSEGV
+```
+
+**Method note, and it is the cheapest lesson of the session:** `addr2line` on the recorded crash
+RIP is definitive and takes one second. Eight theories in this session came from interpreting
+which function a report or backtrace *named*; this is the first fault attribution resolved by
+symbolising the address itself, and it immediately contradicted the one in the crash report.
+Symbolise the RIP before reasoning about the function.
