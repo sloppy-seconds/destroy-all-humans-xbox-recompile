@@ -5331,6 +5331,33 @@ Consequences, stated carefully:
 Next: a counter at `loc_000DEEC4`. That is the missing number, and it is the first
 open quantity in this area rather than a hypothesis.
 
+## The books balance: releases = flag1 + flag2, exactly (2026-12-01)
+
+With both flag setters counted:
+
+```
+[CNT] enq=47 silent=46 flag1=16 calls=1269 releases=28 via_fall=46 via_wait=0 flag2=12
+```
+
+`flag1 + flag2 = 16 + 12 = 28 = releases`. Exact. So the release logic is fully
+accounted for and internally consistent: every release traces to exactly one flag
+set, and no release is going missing somewhere hidden.
+
+Both setters are frozen while `enq`, `silent` and `calls` keep advancing. So the
+statement is now precise rather than interpretive: **the two code paths that set the
+flag are no longer being entered**, while the consumer keeps running and keeps
+draining the queue through the callback-return fallthrough.
+
+That is the cleanest description of the stall this investigation has produced, and
+it came from counting, not from reading a branch and wanting a story. The remaining
+question is correspondingly narrow: what gates entry to the region containing
+`loc_000DEEC4` and `loc_000DEF3E`? Both sit earlier in the same routine, and the
+wait path was already seen to be visited only a handful of times.
+
+Next: predecessors of `loc_000DEEC4` and of `loc_000DEEBF`/`loc_000DEEC9` -- the
+comparison that guards it -- and a counter on each. Same method that produced every
+durable fact in this investigation.
+
 Also recorded as a dead end: the two handler candidates were not the release.
 `sub_0019E980` is a struct copy (four fields into `this`) and `sub_000DC830` is a
 container accessor using the same index-times-five, stride-eight idiom seen
