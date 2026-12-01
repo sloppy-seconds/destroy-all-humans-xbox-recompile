@@ -4370,6 +4370,30 @@ Two routes to it, both needing something new:
   a guard miss.
 - gdb is out for the reason above.
 
+## Correction: the offset is zero and the object is the one the game passed (2026-12-01)
+
+The stack layout answers the question without a new instrument. `sub_000F0CE0`'s
+return address sits at `0xf7fcc0`, so its argument is the word above it:
+
+```
+f7fcc0: 0x000debf4   return address into sub_000DE9F0
+f7fcc4: 0x8207c800   <-- the argument, the resource pointer
+```
+
+That is **exactly** the `esi` recovered from the callee's saved registers. So the
+offset added in `esi = MEM32(ebp + 0x24) + ecx` is zero, and `0x8207c800` is not
+a computed or corrupted pointer at all -- it is the object the game's own loader
+handed down the call chain.
+
+That retires the "wrong object reached the lock" framing from the previous note.
+What is left is narrower and stranger: the object is legitimate, `MEM32(obj + 8)`
+is a legitimate field, `table[17]` is a legitimate slot -- and the lock returned a
+palette entry instead of an address. The anomaly is inside the lock's return
+value, not in who called it.
+
+Which puts the next question on `sub_000DA4D0`, the function that computes the
+locked address, and on what it read to produce a colour.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
