@@ -529,8 +529,44 @@ the §7 error again.
 
 ---
 
-## 14. Method note
+## 14. Queue conflation proven: dequeue site 2 is a different queue (2026-12-01)
 
+Per-`(queue, site)` counters, one run:
+
+```
+[DQ] q=0025CBCC site=0 (enqueue)   n=33+
+[DQ] q=0025CBCC site=1 (dequeue 1) n=33+
+[DQ] q=0025C5A0 site=2 (dequeue 2) n=1
+```
+
+**Dequeue site 2 operates on a different queue object than site 0/1.** The
+`deq = silent + deq2` sum that produced `deq(74) != rel(34)` was adding two unrelated
+queues. The gap was conflation, not forty lost releases.
+
+On the queue that matters, enqueue and dequeue site 1 agree, and `rel(28) =
+flg(16+12)` still balances exactly.
+
+**Two caveats, both of them §7 again:**
+
+- The `n=33` figures are **lower bounds**. The periodic print fires every 32 hits and
+  this run segfaulted before the `atexit` FINAL dump ran, so the true totals are
+  unknown. Do not read 33 = 33 as a proven balance.
+- The stream queue here is `0x0025CBCC`; an earlier run reported `0x0025C00C` at the
+  same sites. Either the title uses several queue objects in that static region or
+  the earlier reading was of a different field. Unresolved.
+
+**Net:** the consumer is provisionally back in good standing on its own queue, and the
+release gap that §13 opened is an artifact. The open question returns to §2's second
+candidate, now with a cleaner target: on queue `0x0025CBCC`, items are enqueued and
+dequeued and releases are issued -- so which release was the stream thread's 41st
+wait waiting for, and did it ever get one?
+
+Fix before the next run: make the FINAL dump survive a segfault (dump on the fatal
+handler, not only `atexit`), or print every hit for the stream queue only.
+
+
+
+## 15. Method note
 
 Nine explanations were offered and withdrawn. Every one of them came from reading
 lifted game code and reasoning about what it meant. Every durable fact in this
