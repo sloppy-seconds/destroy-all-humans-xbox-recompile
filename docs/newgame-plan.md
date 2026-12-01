@@ -4189,6 +4189,43 @@ write: `esi = this->[0x24] + ecx` and the destination is `esi+4`, so finding
 which guest word holds the colour at the moment of the fill gives an address to
 put a hardware watchpoint on.
 
+## Fault reduction cannot unlock the debugger (2026-12-01)
+
 Also note the earlier crash addresses (`0xF800F804`, `0xA00FA013`) do **not**
 look like colours, so "the destination is always a stray data value" is not yet
 established for every crash site.
+
+The idea was that the MMIO storm (~1550 SIGSEGV/s) is why gdb cannot run this
+process, so shrinking it would make watchpoints usable. Measured, it does not
+work out.
+
+The POSIX path really is missing an optimisation the Windows path has: Windows
+maps the voice-processor page read-only, memcpy's the register values in, and
+lets reads land for free while writes keep trapping. On POSIX the whole 512 KB
+APU region is unmapped, so *every* access faults.
+
+But the traffic is writes, so the trick does not apply:
+
+```
+literal VP write sites in the lifted code: 32
+literal VP read sites:                    10
+```
+
+and the four heaviest addresses are all stores -- `MEM32(0xFE8202F8u) = eax;`
+and friends. Those are voice commands with real side effects. No mapping trick
+services them; they have to trap.
+
+The only sites a read-only page could serve are the SECTL/ISTS polls, about
+15,577 of 85,550 faults, or **18%**. That takes 1550/s to about 1270/s. Making
+gdb usable needs roughly 100x. So fault reduction is not the route to a
+watchpoint, and the earlier recommendation to do it first was wrong.
+
+What is left for catching the writer:
+
+- **Attach, set a hardware watchpoint, detach.** Debug registers survive detach,
+  so gdb is only in the loop for the microseconds it takes to set DR0 rather than
+  for the whole run. Needs the guest word address to be stable across runs, which
+  a second core dump would confirm.
+- **Lifter review of `sub_000F09A0`** against the original disassembly, on the
+  theory that a colour reached a pointer register because the lift is wrong.
+
