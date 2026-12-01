@@ -5302,3 +5302,37 @@ not where the release is lost either, and the search should stop here and go to
 whichever of the six handlers actually contains the release -- findable by grepping
 the six for the `esi + 8` SetEvent idiom, rather than by watching traffic.
 
+## The arithmetic impossibility, resolved: the flag has two setters (2026-12-01)
+
+`releases=35` against `flagged=20` could not be right, because `loc_000DEF6F` is
+only reachable when the flag is set -- releases could never exceed the flagged
+count. Grepping every write of that flag inside the function explains it:
+
+```
+MEM8(esp + 0x13) = 0;   at function entry          (initialise)
+MEM8(esp + 0x13) = 1;   at loc_000DEEC4            <-- never probed
+MEM8(esp + 0x13) = 1;   at loc_000DEF5C            <-- the probed one
+```
+
+`loc_000DEEC4` is reached from a comparison (`if (eax == ebx) goto DEEC4`) in a
+different part of the routine. So the real flagged count is roughly 20 plus whatever
+`DEEC4` contributes, which is exactly the ~15 needed to make the releases add up.
+
+Consequences, stated carefully:
+
+- the inconsistency is gone; nothing about the code is paradoxical, the model was
+  just missing a setter;
+- **"flagged is frozen at 20" is not established.** It shows one of two setters is
+  frozen. Whether `DEEC4` is still firing at the stall is unmeasured;
+- if `DEEC4` is still firing and releases are still frozen, then the flag is being
+  set and the release is still not happening, which would put the fault after the
+  flag check rather than before it.
+
+Next: a counter at `loc_000DEEC4`. That is the missing number, and it is the first
+open quantity in this area rather than a hypothesis.
+
+Also recorded as a dead end: the two handler candidates were not the release.
+`sub_0019E980` is a struct copy (four fields into `this`) and `sub_000DC830` is a
+container accessor using the same index-times-five, stride-eight idiom seen
+elsewhere. The grep-the-handlers shortcut came up empty.
+
