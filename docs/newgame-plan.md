@@ -5954,3 +5954,34 @@ Lesson recorded the hard way, third time this session: every conclusion here has
 narrative built from a few samples, and every one that was tested has broken. Run the
 experiment before writing the chain up.
 
+## There is no surviving control path (2026-12-01)
+
+`tools/run_farm.sh` (LOAD GAME -> save -> hanger -> Turnipseed Farm) was treated throughout
+as the run that reaches the farm level and survives, and was used as the control for the
+crashing new-game path. **It is not a control. It crashes identically.**
+
+```
+[FILL] dest=FF666742 stored=820D9570 store_base=8207C7C4 obj=8207C800 idx=00000011 table=820D9570
+[CRASH] signal 11 at RIP=0x1193606, fault addr=0x7FF7B8C66742 (unmapped)
+```
+
+Byte-identical to the new-game crash: same object, same index 17, same fault address. The
+`[LOOP]` instance lists from the two runs are also identical, all ten entries, including the
+anomalous `8207C800/32/8207C7C4`.
+
+Consequences:
+
+- The new-game crash and the farm level-load failure are **one bug on one code path**, not a
+  new-game-specific defect. Nothing about the new-game menu flow is implicated.
+- Comparisons made today "against the surviving path" are void, including the kernel-ordinal
+  histogram result (66 ordinals in both). That experiment compared a crash against the same
+  crash and proved nothing.
+- The only control that holds is the **intra-run** one: the nine healthy `[LOOP]` instances
+  with tables above the object or null, and stride-`0x20` partners. That comparison is
+  inside a single run and is unaffected.
+
+The mechanism the `[FILL]` probe shows is self-referential and worth stating plainly: the
+table is at `obj - 0x3C`, so index `0x11` lands at `obj - 0x3C + 0x44 = obj + 8`, which is
+the table-pointer field itself. The loop reads its own header as an entry, gets `0x820D9570`,
+and uses it as a fill source. Bound 32 over a 15-slot gap is what makes index 17 reachable.
+
