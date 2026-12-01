@@ -494,6 +494,19 @@ void dah_f30a0_probe(uint32_t esp, uint32_t obj)
     if ((n & 7u) == 0u) fflush(stderr);
 }
 
+/* Logs the element count of the list that drives the sub_000F30A0 producer.
+ *
+ * docs 4l established our run makes 3 producer calls where hardware makes 9-17. The loop at guest
+ * 0x000DEBB7 reads the count as MEM32(list), so this prints exactly the quantity that differs.
+ */
+void dah_count_probe(uint32_t list)
+{
+    static unsigned n;
+    if (n >= 200u) return;
+    fprintf(stderr, "[COUNT] %3u list=%08X count=%u\n", ++n, list, DAH_MEM32(list));
+    if ((n & 7u) == 0u) fflush(stderr);
+}
+
 void dah_lock_probe_obj(uint32_t obj) { dah_lock_obj = obj; }
 
 void dah_lock_probe_result(uint32_t result)

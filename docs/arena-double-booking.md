@@ -1255,6 +1255,37 @@ Every prior theory in this file examined the *value* at the divergence point. Th
 whole time and nobody counted. Logging the full sequence rather than a filtered anomaly is the
 cheapest instrument in this toolkit and produced the first structural finding of the investigation.
 
+## 4m. Two dead ends, recorded so they are not retried
+
+### The `contentmeta.xbx` thread — abandoned as speculative
+
+`tools/gdb/xemu_hw_open.py` breaks on the kernel routine behind the title's import slot `0x225A9C`
+(resolves to `0x8001694D` on hardware) and tries to decode `OBJECT_ATTRIBUTES` names from the stack.
+It never matched a name. Two hazards found on the way, both worth remembering:
+
+- the import table is **not populated at attach time** — the slot reads 0 until the XBE is resident, so
+  the target address must be read from a breakpoint inside the title, not at connection time;
+- **deleting a breakpoint from inside its own `stop()` callback segfaults gdb** — a fatal internal SIGSEGV,
+  not a Python exception. Guard with a flag instead.
+
+The thread was speculative to begin with: on a dev kit with no LIVE content, that open fails normally,
+so our `ERROR_PATH_NOT_FOUND` is very likely ordinary. Not pursued further.
+
+### The list-count probe — premise only partly true
+
+`dah_count_probe` at guest `0x000DEBB7` assumes `eax` is the list and `MEM32(eax)` the element count.
+Our run produced counts of 1 and 2 mostly, but also `6`, `7`, `18`, `897` and **`61072`**. A list of
+61072 elements is not plausible, so the label is reached with `eax` holding something that is not a
+list. Any conclusion drawn from this probe without separating those cases would be another 4h/4i-class
+over-generalisation, so it is left as-is and uninterpreted.
+
+### Where that leaves the investigation
+
+The solid results are unchanged and negative in useful ways: memory geometry matches hardware; the
+divergence is deterministic; no dropped instructions; no stubbed kernel thunks; the fault is a legitimate
+tagged value dereferenced because a guard took the other branch. What is **not** established is why our
+run reaches that state, and four attempts to answer that have each been overturned.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
