@@ -4757,6 +4757,100 @@ is what does it: the same code path, nine other times, with sane values. The
 question is no longer "why is the bound 32" but "why was a non-resource handed to
 a resource loop", which is upstream in whatever produced `0x8207C800`.
 
+## The bad resource is a computed pointer, not an allocation (2026-12-01)
+
+Probing the entry of `sub_000F0CE0` for the resource argument and its return
+address gives exactly one hit in a whole run:
+
+```
+[RES] #1 res=8207C800 ret=000DEBF4
+```
+
+One call, one caller -- and the caller is `sub_000DEDF0`, the same routine whose
+conditional `Signal()` stalled the stream load. The stall and the crash are
+reaching the same object.
+
+At `0x000DEBF4` the pointer is `ebx = eax`, the return value of `sub_0019F410`,
+which is not an allocator at all. It is a four-line getter:
+
+```c
+eax = MEM32(esp + 4);               /* index */
+edx = MEM32(ecx + 8);
+eax = eax + eax * 4;                /* index * 5 */
+eax = MEM32(edx + eax * 8 + 0x10);  /* table lookup, stride 8 */
+eax = eax + MEM32(ecx);             /* + container base */
+```
+
+So `0x8207C800` is `container_base + table[i] + 0x10`, computed from a table of
+40-byte records. A stale entry there yields a pointer that looks plausible and
+points at unrelated memory -- exactly the shape of what the loop found: a header
+whose bound is 32 and whose table sits 60 bytes below it.
+
+Next probe is `sub_0019F410`'s inputs -- `ecx`, the index, the raw table entry and
+`MEM32(ecx)` -- to say which one is stale. That is the last link.
+
+## Correction: not the getter (2026-12-01)
+
+The getter probe printed nothing across a full run while the bad resource still
+arrived, so `sub_0019F410` is not the producer. Reading the code between the
+return address and the call properly gives the real one:
+
+```c
+loc_000DEBD3:
+    eax = MEM32(ebp);
+    edx = eax + eax * 2;                 /* index * 3 */
+    eax = MEM32(esp + 0x18);
+    ecx = MEM32(eax + edx * 8 + 0x18);
+    eax = eax + edx * 8 + 4;
+loc_000DEBE9:
+    eax = MEM32(eax + 0xC);              /* per-record offset */
+    eax = eax + MEM32(esi + 0x14);       /* + container base */
+    PUSH32(esp, eax);                    /* -> the "resource" */
+```
+
+So the resource is `container_base + record.offset`, where the base is
+`MEM32(esi + 0x14)` and the offset is read from a record selected by an
+index-times-three, stride-eight table. Same family of idiom as the loop bound,
+which was also a `+0xC` read.
+
+The probe that finishes this prints three numbers at `loc_000DEBE9`: the record
+address, `MEM32(record + 0xC)`, and `MEM32(esi + 0x14)`. Whichever of the last two
+looks like it belongs to something else is the stale one.
+
+Worth recording that the getter theory was wrong within one turn of being written
+down, and the only reason it was caught is that the probe was gated to print only
+the culprit -- an empty result was informative rather than merely absent.
+
+## The last link: the record offset is zero (2026-12-01)
+
+```
+[REC] off=00000000 base=8207C800 res=8207C800
+```
+
+The per-record offset at `record + 0xC` is **zero**. The "resource" is nothing but
+the container base, because the record it was read from was never populated.
+
+That closes the chain, and it ties the crash back to the stall:
+
+- The stream thread stopped because the main thread's consumer stopped releasing
+  buffers.
+- The table the consumer fills therefore was never filled.
+- Something iterated that table anyway, took a zero offset, and got the container
+  base back.
+- The base is not a resource. Its `+0xC` field happens to read 32, its `+8` field
+  happens to point 60 bytes below itself.
+- The resource loop ran 32 iterations over a 15-slot pseudo-table, wrote slot 17
+  onto the header, and died.
+
+So the crash is not an independent bug. It is the consumer proceeding on an
+unfilled table after the stream stalled -- the same failure, one stage later. The
+real question goes back to why `sub_000DEDF0` stopped releasing buffers, which is
+where the investigation started before it detoured into memory layout.
+
+The control group is what made this leg possible: nine well-formed resources with
+bounds of 0, 2 and 7 told us the tenth was not one of its kind, instead of us
+trying to explain a header that had no coherent explanation.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
