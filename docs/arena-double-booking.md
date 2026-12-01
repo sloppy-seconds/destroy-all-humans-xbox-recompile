@@ -662,6 +662,50 @@ Two independent things follow from that, and they are worth separating:
    really does need that much (and on hardware the heap is larger, or earlier blocks are freed sooner),
    or something in our run is holding the shell group's memory past its lifetime.
 
+### The margin is ~3.7 MB — and it is not a leak
+
+Pairing every allocation with every free (instrumenting `sub_000DBA60` for requests and `sub_000D81D0`
+for releases, `edx` being the freed size) gives a full ledger, and it rules the leak hypothesis out:
+
+```text
+total requested across the run:  79.0 MB
+total freed   across the run:    64.5 MB
+frees during the farm group:     14 releases totalling 30.3 MB
+```
+
+Memory is being released, and heavily. The tail of the ledger shows the release pattern is healthy —
+blocks are handed back as they are consumed:
+
+```text
+  A 44  want  4960 KB   free 13056 KB
+  A 45  want 10076 KB   free 13056 KB     <- succeeds
+  A 46  want 10240 KB   free  6496 KB     << WONT FIT  (short by 3744 KB)
+```
+
+**The farm arena misses by about 3.7 MB.** That is a narrow margin, and it reframes the whole problem
+from "the farm cannot possibly fit" to "the heap is ~4 MB too small".
+
+The heap's size is fully determined, and the arithmetic closes exactly:
+
+```text
+free contiguous region      0x81000000 .. 0x84000000   = 48 MB
+  title subtracts its own literal 0x1200000           = 18 MB
+    heap span                                           = 30 MB   (matches measurement)
+```
+
+So there are exactly two ways to gain the missing 4 MB, and they are on different sides of the
+emulation boundary:
+
+1. **Make the free region start lower than `0x81000000`.** The first 16 MB of guest RAM
+   (`0x80000000..0x81000000`) holds the title image plus our own runtime. If our loader or runtime
+   reserves more there than a real Xbox's would, the contiguous region — and so the heap — is that
+   much smaller. This is the faithful thing to check first.
+2. **Increase total emulated RAM.** There is a `xbox_SetTotalRam()` but nothing calls it, and this
+   changes the machine rather than fixing our use of it — a last resort, not a fix.
+
+Option 1 is the next investigation, and it is a bounded one: inventory what occupies
+`0x80000000..0x81000000` and how much of it is ours rather than the title's.
+
 ### Probe defects that caused a false alarm
 
 Worth recording because both looked like findings about the game:

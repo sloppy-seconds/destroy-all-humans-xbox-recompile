@@ -403,16 +403,36 @@ void dah_ram_probe(uint32_t esi, uint32_t edi, uint32_t eax)
  * Sizes are what decide whether that block is a leaked arena or a legitimate large request, so log
  * the guest argument slots at entry, before the prologue shifts esp.
  */
+/* Heap boundary fields, guest addresses: the sub-allocator object is MEM32(0x250A9C)+0x24, whose +8
+ * is the low boundary (bumps up) and +0xC the high boundary (bumps down). Free space is the gap.
+ * Measured in tools/gdb/watch_heap_boundaries.gdb. */
+#define DAH_HEAP_LOW  0x00278E84u
+#define DAH_HEAP_HIGH 0x00278E88u
+
+void dah_heap_free(uint32_t edx, uint32_t esp)
+{
+    static unsigned n;
+    uint32_t lo = DAH_MEM32(DAH_HEAP_LOW), hi = DAH_MEM32(DAH_HEAP_HIGH);
+
+    if (n >= 400u) return;
+    n++;
+    fprintf(stderr, "[AFREE] %3u edx=%08X  free %08X..%08X (%7u KB)\n", n - 1u, edx, lo, hi,
+            (hi > lo ? hi - lo : 0) / 1024u);
+    if (n == 400u) fprintf(stderr, "[AFREE] ... capped\n");
+    fflush(stderr);
+}
+
 void dah_arena_call(uint32_t ctx, uint32_t esp)
 {
     static unsigned n;
+    uint32_t want = DAH_MEM32(esp + 8);
+    uint32_t lo = DAH_MEM32(DAH_HEAP_LOW), hi = DAH_MEM32(DAH_HEAP_HIGH);
+    uint32_t freeb = hi > lo ? hi - lo : 0;
 
     if (n >= 60u) return;
     n++;
-    fprintf(stderr, "[ACALL] %2u ctx=%08X  +%X=%08X +%X=%08X +%X=%08X +%X=%08X\n", n - 1u, ctx, 4,
-            DAH_MEM32(esp + 4), 8, DAH_MEM32(esp + 8), 0xC, DAH_MEM32(esp + 0xC), 0x10,
-            DAH_MEM32(esp + 0x10));
-    if (n == 60u) fprintf(stderr, "[ACALL] ... capped\n");
+    fprintf(stderr, "[ACALL] %2u ctx=%08X want=%08X (%6u KB) free=%08X..%08X (%7u KB) %s\n", n - 1u,
+            ctx, want, want / 1024u, lo, hi, freeb / 1024u, want > freeb ? "<< WONT FIT" : "");
     fflush(stderr);
 }
 
