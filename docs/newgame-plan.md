@@ -5505,3 +5505,28 @@ still partly inferred.
 Next: grep for every site that increments a `+ 0x10` counter alongside a node link,
 the way the dequeue sites decremented it, to find the missing twelve.
 
+## Five more enqueue sites -- the missing twelve are probably here (2026-12-01)
+
+The grep came back with five additional sites in the same module, each linking a
+node and incrementing a `+ 0x10` counter, exactly mirroring the dequeue sites:
+
+```
+sub_000DE380     sub_000DE520     sub_000DE580     sub_000DE690     sub_000DE840
+```
+
+Together with `sub_000DF010` (the one already counted), the queue has **at least six
+producers**. The twelve unaccounted enqueues are almost certainly spread across
+these, which also means the earlier statement "the stream thread is the producer"
+is too strong: `sub_000DF010` is one producer among several, and the others are in
+the `0x000DExxx` family rather than the stream thread's `0x000DDxxx` family.
+
+Next step is mechanical and bounded: a counter at each of the five increment sites,
+one run, and the twelve appear. That completes the enqueue side and makes the
+balance a fact rather than an inference.
+
+This is where the session stops. The state of the investigation, in one paragraph:
+the consumer is exonerated by arithmetic (every dequeue released), the crash is a
+symptom of the stall, the stall is production stopping, and production has six
+entry points of which only one has been counted. Everything else offered as an
+explanation has been tried and withdrawn.
+
