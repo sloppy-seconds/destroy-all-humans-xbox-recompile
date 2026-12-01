@@ -5162,3 +5162,35 @@ predecessor of `loc_000DEF18` and count arrivals from each. If most silent deque
 come from a route nobody has looked at, that route is the problem and the two paths
 examined here are irrelevant.
 
+## Every silent dequeue arrives the same way: the `loc_000DEF09` fallthrough
+
+Counting arrivals by predecessor, with the two routes into `loc_000DEF18` labelled:
+
+```
+[CNT] enq=46 silent=45 flagged=16 calls=1079 releases=28 via_fall=45 via_wait=0
+```
+
+`via_fall` equals `silent` exactly, and `via_wait` is zero. So **all** silent
+delequeues come in through `loc_000DEF09`, which falls through:
+
+```asm
+loc_000DEF09:
+    MEM32(esi + 0x13C0) = MEM32(esi + 0x13C0) - 1
+    ecx = MEM32(esi + 0x13D4)
+    MEM32(ebp) = ecx
+loc_000DEF18:            ; falls through -- the silent dequeue
+```
+
+and the post-wait silent route (`loc_000DEF4B`, taken when the wait returns 4)
+**never fires at all** -- which is consistent with the wait always answering 0, and
+closes that thread for good.
+
+`loc_000DEF09` is therefore the thing to understand. It decrements a different
+counter (`esi + 0x13C0`) and writes `esi + 0x13D4` into the current slot, which
+looks less like a consumer taking work and more like a completion or flush path.
+If that is the dominant way this queue is drained, then "silent" was never a
+missing release -- it is the normal drain, and the releases (28) come from
+somewhere else entirely.
+
+Next: predecessors of `loc_000DEF09`. Same method, one grep and one counter.
+
