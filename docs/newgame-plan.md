@@ -4970,6 +4970,36 @@ consumer looks healthy, the signal count is short, and the stream thread sleeps.
 in the experiment above would prove it. Given how many confident readings have
 been wrong on this bug, that check should run before anything is changed.
 
+## Counters: the silent path dominates, but that is not yet proof (2026-12-01)
+
+Raw counts over a run that reproduced the stall:
+
+```
+[CNT] silent=58 flagged=20
+```
+
+78 dequeues total, 58 of them through the path that does not set the flag. So the
+silent path is the common case, roughly three to one -- it is not an exotic branch.
+
+Two things this does **not** establish, and they are the reason no change was made:
+
+1. The flag is checked once per call, at loop exit, not per dequeue. A call that
+   took the silent path fifty times and the flagged path once still releases.
+   The quantity that matters is *calls that dequeued and exited with the flag
+   clear*, and that is not what was counted.
+2. This is the title's own code. A three-to-one ratio may be exactly what real
+   hardware produces. Without a reference measurement, "dominant" is not
+   "wrong".
+
+So the hypothesis survives, unconfirmed. The next measurement is the per-call one:
+a counter at the top of `sub_000DEDF0` and one at `loc_000DEF6F`, and the number
+of interest is the gap between calls entered and releases taken, restricted to
+calls that dequeued at least once.
+
+The cheaper version, and probably the better one: compare against xemu. The same
+code runs there; if xemu shows the same 3:1 ratio, this whole branch is a dead end
+and the difference is somewhere else entirely.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
