@@ -4662,6 +4662,39 @@ and why is it larger than the resource's slot count. The lock was called with
 `0xC` pushed as an argument, which is a different number again, so the two are not
 simply the same value passed through.
 
+## The loop bound: 32 iterations over a 15-slot table (2026-12-01)
+
+`edi` is not a constant. It is a loop counter, and the bound is a field:
+
+```c
+loc_000F0A0F:
+    eax = MEM32(esi + 0xC);   /* the count */
+    edi = 0;
+    if (eax <= 0) goto done;
+loc_000F0A27:                 /* body: lock, store table[edi], advance */
+```
+
+In the core `obj + 0xC = 0x00000020` -- **32 iterations**.
+
+The table starts at `0x8207C7C4` and the object starts at `0x8207C800`, which is
+`0x3C` = 60 bytes = **15 slots** later. So slots 0 through 14 are real table, and
+slot 15 onwards overlaps the object's own header. Slot 17 is `obj + 8`, the table
+pointer.
+
+That also explains why the crash is at 17 and not at 8 -- with a caveat. Slots 8
+through 14 read as zero in the core, so writing them would not have changed
+control flow, and slot 17 is the first that does. But the dump shows only **five**
+populated slots, not seventeen, and the loop body does have a conditional skip
+(`if (CMP_EQ(...)) goto loc_000F0A69`). So most iterations do not store at all,
+and "it corrupted the object for two iterations before becoming fatal" is not
+supported. What is supported: the loop can reach slot 17, slot 17 is `obj + 8`, and
+that is where it died.
+
+So the mismatch is 32 versus 15. Either the count field is wrong for this resource,
+or the table was allocated far too small. Given the table holds five populated
+pointers, a real count near 5 or 8 is more plausible than 32, which points at the
+count.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
