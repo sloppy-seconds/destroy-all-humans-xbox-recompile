@@ -116,16 +116,27 @@ position — not on "any `stream.pkg`", which matters (see §7).
 
 ---
 
-## 2. Current diagnosis, in four sentences
+## 2. Current diagnosis
 
-1. The stream thread stops enqueueing after 16 items and parks waiting for a buffer
-   release.
-2. The consumer is exonerated by arithmetic: one queue, 12 pre-linked + 16 enqueued
+1. The consumer is exonerated by arithmetic: one queue, 12 pre-linked + 16 enqueued
    = 28 dequeued = 28 releases = 28 flag sets. Nothing is lost anywhere.
-3. The `rep stosd` crash into AGP range is a **symptom** downstream of the stall,
+2. The `rep stosd` crash into AGP range is a **symptom** downstream of the stall,
    not a second bug.
-4. Therefore the open question is narrow: **why does the stream thread stop
-   enqueueing, and why does a release it already received not satisfy its wait?**
+3. The stream thread is parked in `NtWaitForSingleObjectEx` on `0x48000002`.
+
+**One condition, not two.** "The stream thread stopped enqueueing" and "a release it
+received did not satisfy its wait" are the same fact seen from two ends: a thread
+parked in a wait *cannot* enqueue, so the first is not an independent mystery and was
+framed as one. The only question is the second, and it narrows to two candidates:
+
+- **release identity mismatch** — the consumer releases a slot or buffer that is not
+  the one the stream thread's predicate checks, or
+- **wake-before-sleep / status-code mismatch** — the release lands while the stream
+  thread is not yet parked, and the status that gates the wait (the 3-or-4 value in
+  §3) is never re-checked against it.
+
+Both are single-bug explanations. Nothing measured so far distinguishes them, and
+neither has been tested.
 
 ---
 
@@ -191,6 +202,14 @@ Doubly-linked nodes with a depth counter at `+0x10`.
 The twelve pre-linked items are consistent with a statically initialised queue; no
 missing producer is required.
 
+**What the identity check does not prove.** It shows the enqueue site and the observed
+dequeue site touch the same list object. It says nothing about **buffer ownership**.
+Between the stream thread's chunk reader and `sub_000DEDF0` there may be a second
+ring, a slot array, or an ownership table deciding which buffer is free to fill, and
+a release could be recorded correctly there while naming the wrong slot. The queue
+being one object is not the same as the handoff being one object; the single-queue
+result does not close this.
+
 ### The gate that does not open
 
 `loc_000DEEC4` (flag setter 1) is reached only when a status value is zero:
@@ -215,8 +234,12 @@ loc_000DEEA3:
 ```
 
 The status at the stall is 3 or 4 — the same numbers the post-call path leaves
-behind. **This is suggestive and unproven.** The obvious version of it was tested
-and failed (§6).
+behind. **This is a clue, not causation, and it must be held that way.** The obvious
+version was tested and failed (§6): the `status == 2` path is demonstrably live at the
+stall (`stat2=14`, with `flag2=12` and `deq2=12` moving with it), so state 3 is not a
+parked state. What is frozen is only the `eax == 0` branch. Reading `state := 3` as
+the cause would be exactly the failure mode §12 warns about — a plausible story from
+goto-heavy lifted C, produced without a counter behind it.
 
 ---
 
@@ -233,9 +256,12 @@ Other durable measurements:
 
 - Consumer is alive and correctly idle: `calls` keeps climbing while everything else
   is frozen; pending oscillates 1↔2 (a working depth-2 pipeline) and last reads empty.
-- Every silent dequeue arrives via `loc_000DEF09` (`via_fall=45 = silent=45`);
-  the post-wait silent route (`via_wait`) is zero. `loc_000DEF09` is a **callback
-  return site** — the indirect call through `MEM32(edx)` returns into it.
+- Every silent dequeue arrives via `loc_000DEF09`; the post-wait silent route
+  (`via_wait`) is zero. `loc_000DEF09` is a **callback return site** — the indirect
+  call through `MEM32(edx)` returns into it. The durable part is the **invariant**
+  `via_fall == silent` with `via_wait == 0`, which held in every run. Absolute counts
+  are run-specific: an earlier longer run read 45/45, the runs above read 16/16. Do
+  not quote either as *the* number.
 - Callback dispatch is healthy: two stable targets, `0x000D2DB0` and `0x000DCDE0`,
   alternating, neither garbage. `sub_000DCDE0` is a 6-way state dispatcher and the
   state machine cycles normally (idx 0–4).
@@ -399,13 +425,21 @@ unmodelled registers is ~11 % (an AC97 pair), not the ~26 % first claimed.
 
 ## 10. Open question and next step
 
-**Open:** why does the stream thread stop enqueueing after 16 items, and why does a
-buffer release it already received not satisfy its wait?
+**Open:** does the release name the buffer the stream thread is waiting on, and is the
+status that gates its wait re-checked after a release that arrives before it parks?
+(§2: one condition, two candidate mechanisms.)
 
-**Next step:** examine the stream thread's wait condition itself — which buffer it is
-waiting on, and what condition the consumer's release actually satisfies. The
-surrounding machinery has now been measured and found correct, so this is the first
-lead that is not surrounded by speculation.
+**Next step:** instrument release and wait as a matched pair rather than as counts.
+For each release, log which buffer or slot it frees and on which thread. For each
+entry to and exit from the wait on `0x48000002`, log the buffer the stream thread
+expects. If the identities differ, it is a release-identity mismatch. If a release
+lands between the stream thread's decision to wait and its entry into the wait, it is
+wake-before-sleep. Either answer is actionable, and a counter alone cannot produce
+either.
+
+**Also open:** whether any buffer-ownership structure exists between the chunk reader
+and `sub_000DEDF0` (§3). If one does, the balance in §4 is being read off the wrong
+object and needs re-deriving.
 
 **Then:** verify the crash disappears when the stall is fixed.
 
