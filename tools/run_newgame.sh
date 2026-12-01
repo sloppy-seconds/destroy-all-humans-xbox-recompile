@@ -28,6 +28,11 @@ timeout "$SECS" env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
   ./build/dah_recomp >"$OUT/log" 2>&1 </dev/null
 echo "exit=$?"
 
+# PROGRESS METRIC: use the flip count below, NOT the number of .bmp dumps.
+# A run that dies early can still dump 2 frames, and a run that gets far into the
+# level can also dump only 2 -- the dump count is not a measure of how far the game
+# got. Measured: a baseline run died at ~2 frames of dumps while a patched run
+# reached 547 flips, both reporting "dumps: 2". Flips are the real signal.
 echo "last: $(grep -oE '[0-9.]+ fps \([0-9]+ flips\)' "$OUT/log" | tail -1)"
 echo "farm refs: $(grep -ci 'sites.farm' "$OUT/log")"
 echo "crash lines:"
