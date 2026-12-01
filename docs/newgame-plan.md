@@ -5041,6 +5041,47 @@ decrements `ebx + 0x10`. Grepping the lifted code for stores that write a pointe
 to both `MEM32(x)` and `MEM32(x + 4)` of a node, near an increment of a `+0x10`
 field, should find it.
 
+## The enqueue site, and the frozen/advancing split (2026-12-01)
+
+The grep found the link, at `loc_000DF08F` in the consumer's own module:
+
+```c
+MEM32(ecx)     = edx;   /* node.prev = tail */
+MEM32(ecx + 4) = esi;   /* node.next = head */
+MEM32(ecx + 8) = eax;   /* payload */
+MEM32(edx + 4) = ecx;   /* tail.next = node */
+MEM32(esi)     = ecx;   /* head.prev = node */
+MEM32(edx + 0x10) = MEM32(edx + 0x10) + 1;   /* the counter the unlink decrements */
+```
+
+Counting it gives the clearest single observation of the whole investigation:
+
+```
+[CNT] enq=57 silent=56 flagged=20 calls=1464 releases=35
+```
+
+Across the last samples `enq`, `silent` and `calls` keep advancing while
+`flagged` and `releases` are **frozen**. So:
+
+- the producer did **not** stop enqueueing -- that earlier conclusion was wrong,
+  and it was wrong because the count was read at one instant instead of watched
+  for movement;
+- the consumer keeps dequeuing, but only through the silent path;
+- the flagged path stopped, and with it the releases.
+
+That is the silent-path hypothesis returning, in a sharper form than before. The
+earlier disproof -- releases 35 exceeded flagged 20 -- still stands as a fact, so
+the flag has setters other than `loc_000DEF5C` earlier in the run. What the new
+data says is narrower: **at the stall, the flagged path and the releases stop
+together while everything else keeps moving.**
+
+Stated honestly, this investigation has now asserted and then retracted both
+directions on this question. The reliable content is the frozen/advancing split,
+which is a measurement, not an interpretation. The next step is to find what the
+flagged path requires that the silent path does not -- the two differ only in that
+`loc_000DEF5C` does `edi = MEM32(edi)` and decrements `esi + 0x13C0`, so the
+question is what makes that branch reachable.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
