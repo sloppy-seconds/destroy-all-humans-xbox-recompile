@@ -1,4 +1,21 @@
-# Status: cannot enter the first mission — handoff for a fresh session
+# Status: the first mission is reached and rendered
+
+**Resolved 2026-12-02.** The crash that this file was written about was a **spurious second
+dereference in our own lifted code** at guest `0xDEBE9` -- not a memory-model defect, not the arena
+double-booking, and not anything the emulator got wrong about the Xbox. The full account, including five
+wrong theories and what each one got wrong, is `docs/arena-double-booking.md` §4r-§4u. Read that before
+re-deriving anything here.
+
+What fixed it: the lifted C had two `eax = MEM32(eax + 0xC);` lines where the real instruction is one
+dereference followed by an `add`. `objdump` on `game_files/default.xbe` shows it in seconds, and nobody
+had done that. The guard now in place so it cannot recur: `src/recomp/gen/` is tracked in git, and
+`tools/verify_lift.sh` re-lifts to scratch and fails on any unmarked hand edit.
+
+Everything below is preserved as the audit trail it is. Sections 1-3 and 11 describe the pre-fix state
+and are marked where that state no longer holds; §6 (method rules) and §7 (ruled out) are still worth
+reading and were not invalidated.
+
+---
 
 Written 2026-12-01 after a 66-commit investigation (`09e0fa2..486c270`). This file is
 self-contained: you do not need to read `newgame-plan.md` (7,400-line chronological audit
@@ -35,19 +52,20 @@ need the provenance of a specific claim.
 
 ## 1. Current state
 
-**Works:** boot, BINK intro movies, title screen, menu, NEW GAME selection. CPU rasterizer.
+**Works:** boot, BINK intro movies, title screen, menu, NEW GAME selection, **and entry into the first
+mission**. The farm level loads and renders -- protagonist in the field at dusk, barn, trees, tractor
+beam, mothership -- and animates. Evidence frames are committed at `docs/evidence/`.
 
-**Does not work:** selecting NEW GAME (or loading the farm save) never reaches the mission.
-Two distinct symptoms, **two separate bugs**:
+~~**Does not work:** selecting NEW GAME (or loading the farm save) never reaches the mission.~~
+**This is no longer true.** The two-bug table below described the pre-fix state:
 
 | | symptom | status |
 |---|---|---|
-| **A. The crash** | SIGSEGV in a `memset` to an unmapped guest address | mechanism fully understood; no fix |
-| **B. The stall** | process lives, rendering never resumes | **separate bug**, masked by A |
+| **A. The crash** | SIGSEGV in a `memset` to an unmapped guest address | **fixed** -- spurious dereference in lifted code, see §4r |
+| **B. The stall** | process lives, rendering never resumes | **not reproduced** since the fix; a 1800s run climbed linearly to 11,611 flips with no stall |
 
-B was proven separate by experiment: neutralising A (see §4) removes the crash and the run
-reaches ~540 flips, but the mission still never loads. The long-held assumption that they were
-one bug is **false**.
+The open question is no longer "why does it crash" but "is it playable": the CPU rasterizer runs the
+farm at ~0.8 fps, and no input is scripted past the menu, so nobody has driven the character around yet.
 
 ## 2. Reproduce
 
@@ -60,8 +78,13 @@ tools/run_newgame.sh /var/tmp/ng 300        # CPU rasterizer, scripted Enter pre
 `.bmp` dump count** — a run reaching 540 flips and a run dying early both report `dumps: 2`.
 This cost real time.
 
-Baseline: ~540 flips, then the crash. `tools/README.md` indexes the helper scripts;
-`tools/gdb/` holds 21 working gdb scripts (see §6 for the recipe they encode).
+Baseline **before the fix**: ~540 flips, then the crash. **Now**: 11,611 flips in 1800s, climbing
+linearly, no crash -- the run ends because the time limit expires, not because anything fails.
+`tools/README.md` indexes the helper scripts; `tools/gdb/` holds 21 working gdb scripts (see §6 for the
+recipe they encode).
+
+Before rebuilding after a lifted-code change, run `tools/verify_lift.sh` -- it re-lifts to scratch and
+fails if `src/recomp/gen/` contains an unmarked hand edit.
 
 ## 3. Bug A — the crash, fully traced
 
@@ -228,6 +251,16 @@ scratch; do not re-apply the archived change.** See `boot-freeze-bink-audio.md` 
 
 ## 10. Repo state
 
+- **`src/recomp/gen/` is now tracked in git** (it used to be ignored as "regenerate from the XBE").
+  That reversal is deliberate and documented in `.gitignore`: an unmarked hand edit in lifted code was
+  invisible and cost five wrong theories. `tools/verify_lift.sh` is the check that enforces it.
+  **Before publishing this repo, `gen/` must come out of history** -- it is mechanically derived from the
+  retail XBE, same reason `game_files/` is excluded.
+- The lifted baseline is a **clean lift**: zero hand edits, zero probes. Probes from the investigation were
+  removed rather than kept; their bodies survive in `src/recomp_manual.c` and the call sites are in
+  `/var/tmp/gen_working_snapshot` if any need re-inserting.
+- `scripts/rerun_with_seeds.sh analysis/seeds_none.json` reproduces `gen/` **byte-for-byte** (verified
+  2026-12-02). `seeds_all`/`seeds_d3d`/`seeds_tailjmp` are obsolete workarounds.
 - Parent `486c270`, submodule `38bd9aa` on branch `local-diag-hooks` (diagnostic hooks only).
   **Both trees clean.**
 - Open upstream PR from branch `posix-port-fixes` (`a4fcd4d`). `local-diag-hooks` carries a
@@ -240,23 +273,25 @@ scratch; do not re-apply the archived change.** See `boot-freeze-bink-audio.md` 
 
 ## 11. Suggested first move
 
-**Superseded — see `docs/arena-double-booking.md` §5.** The §5 test below was run on 2026-12-01 and
-came back with the second outcome (no per-block restarts), which closed the allocation framing.
+**The crash is fixed; the questions below are about the title's allocator, not about progress.** They
+were the live questions when this file was written and they are still genuinely interesting, but none of
+them blocks anything any more -- see `docs/arena-double-booking.md` §4r.
 
-The live questions now, in order of cost:
+What is actually worth doing next, in order of value:
 
-1. **Why is arena A constructed twice?** Same descriptor, same 10 MB, same call site, bases
-   `0x81498800` then `0x81DFA800`, with arena B built in between. Correlate the two constructions
-   against package I/O (`tools/iopoll.sh`) — if `farm.dir`/`resident.pkg` activity brackets both,
-   it is a second pass of the level loader.
-2. **Does the overlap reproduce on hardware?** **Answered — yes.** Measured by flipping our
-   contiguous pool to the console's top-down direction (one env-gated run): every arena moved by
-   exactly `+0x1200000`, B was still inside A#5, and the fatal loop instance reproduced with the
-   same `bound=32` and `h8 = record − 0x3C` before dumping core. The layout is rigidly relative to
-   the granted block, so the double-booking is inherent title behaviour and no reference emulator
-   run is needed. See `docs/arena-double-booking.md` §4c.
-3. **What is the record array at `0x8207C800` for?** Still §3's question. The double-booking
-   explains why its memory is corrupt, not what it does.
+1. **Drive the game.** No input is scripted past the menu, so nobody has confirmed the character can
+   move, aim, or abduct. Extend `tools/run_newgame.sh` to send controller input after load and see what
+   breaks. This is the first time that has been possible.
+2. **Performance.** ~0.8 fps on the CPU rasterizer is unplayable. The farm is the first real scene, so
+   it is the right place to profile.
+3. **The occasional freeze** at ~401-409 flips spinning on `NV_PAPU_ISTS` (§1) -- never reached the arena,
+   so it is a genuinely separate bug that the crash used to hide. Check whether it still occurs now that
+   runs get further.
 
-Any eventual fix has to reserve a declared extent or reject a construction that overlaps a live
-arena — both of which are title-side behaviour, not emulator-side.
+Still-open allocator questions, unchanged in substance: why arena A is constructed twice (same descriptor,
+same 10 MB, same call site, bases `0x81498800` then `0x81DFA800`, arena B in between); what the record
+array at `0x8207C800` is for. Note that "why its memory is corrupt" is no longer a question -- 4h showed
+the field is not corrupt, hardware holds the same values.
+
+Any eventual fix to the double-booking has to reserve a declared extent or reject a construction that
+overlaps a live arena -- both title-side behaviour, not emulator-side.
