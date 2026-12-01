@@ -1416,6 +1416,48 @@ What should `MEM32(MEM32(rec+0xC)+0xC)` hold, and who writes it? On hardware the
 record; in our run the chase yields a value that, plus the base, is `0xAD6D08C1`. That is a specific
 field at a specific offset with a specific producer — not a mystery value.
 
+## 4q. The record's `+0xC` field holds a raw offset where hardware holds a pointer
+
+A probe at `loc_000DEBE9` logging the chase `a = *(rec+0xC)`, `b = *(a+0xC)`, `base = *(esi+0x14)` lands
+exactly on the faulting value:
+
+```text
+[CHASE] 28 rec=816F6FCC a=00013B30 b=2B02E0C1 base=826A2800 sum=AD6D08C1  << WILD
+```
+
+`AD6D08C1` is the value `sub_000CE770` dereferences and dies on. The chain is now fully accounted for.
+
+### The actual defect
+
+`a` — the result of the first dereference — is **not a pointer**. Every value seen at that position is a
+small, evenly spaced number:
+
+```text
+00000000  00000580  00000700  00000880  00000A00  00000B80  00000D00  00000E80  00001000  00001580 ...
+```
+
+Those are **offsets**. The code then dereferences `a + 0xC`, which reads low guest memory and returns
+noise. So the field at `rec+0xC` contains an unresolved offset in our run, and the code expects a
+resolved pointer.
+
+The arithmetic supports it: `base + offset = 0x826A2800 + 0x13B30 = 0x826B6330`, and hardware's value at
+the same index was `0x826BF330` — same block, same shape. Had the offset been resolved to a pointer the
+way hardware's is, the result would have landed in the same neighbourhood.
+
+### What this rehabilitates
+
+§1's record-array story was not wrong in kind — the record fields really are unresolved. What was wrong
+was §1's causal sentence ("the memset fault follows from that"): the fault is a read, elsewhere, and the
+mechanism is an unresolved offset rather than a double-booking per se. §4e showed the crash survives
+matched geometry, which was read as killing the record theory; it kills only that causal phrasing.
+
+### Next question, narrow and checkable
+
+On hardware, at the same label, what does `*(rec+0xC)` hold? If it is a pointer, then the divergence is
+a **fixup pass that our run does not perform (or performs too late)** — a patch-up step that converts
+stored offsets into addresses. That is a concrete, findable piece of title code, and it is the first
+question in this investigation whose answer is a specific routine rather than a category.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena

@@ -546,6 +546,25 @@ void dah_recaddr_probe(uint32_t rec, uint32_t idx3)
     fflush(stderr);
 }
 
+/* Logs the double pointer chase whose result becomes the faulting ebx.
+ *
+ * At guest 0x000DEBE9: a = *(rec+0xC); b = *(a+0xC); base = *(esi+0x14); the pushed value is b + base.
+ * On hardware that sum is a valid record address; ours faults on 0xAD6D08C1, so one of a, b, base is
+ * wrong here. This names which.
+ */
+void dah_chase_probe(uint32_t rec, uint32_t esi)
+{
+    static unsigned n;
+    if (n >= 60u) return;
+    uint32_t a = DAH_MEM32(rec + 0xC);
+    uint32_t b = (a >= 0x00010000u && a < 0x84000000u) ? DAH_MEM32(a + 0xC) : 0xDEADBEEFu;
+    uint32_t base = (esi >= 0x00010000u && esi < 0x84000000u) ? DAH_MEM32(esi + 0x14) : 0xDEADBEEFu;
+    int bad = (b + base) < 0x80000000u || (b + base) > 0x84000000u;
+    fprintf(stderr, "[CHASE] %3u rec=%08X a=%08X b=%08X base=%08X sum=%08X%s\n",
+            ++n, rec, a, b, base, b + base, bad ? "  << WILD" : "");
+    fflush(stderr);
+}
+
 void dah_lock_probe_obj(uint32_t obj) { dah_lock_obj = obj; }
 
 void dah_lock_probe_result(uint32_t result)
