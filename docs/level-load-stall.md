@@ -799,7 +799,32 @@ static data for the literal `0x0005A3C0`), identify the table it lives in, and c
 how often that table entry is dispatched -- before and during the final park.
 
 
-## 23. Method note
+## 23. One callback pointer, one place (2026-12-01)
+
+`sub_0005A3C0` appears in the lifted code only as a dispatch-table entry -- the generic
+address-to-function map used for indirect calls. So the reference that invokes it lives
+in **data**, not code. Searching the XBE image for the 4-byte literal `0x0005A3C0`:
+
+```
+file size 2,568,192   hits: 1   at file offset 0x227B28
+```
+
+**One hit in the whole image.** There is exactly one pointer to this handler, sitting
+in the static data region -- the same neighbourhood as the queue objects
+(`0x0025C00C`, `0x0025CBCC`) and the value seen at the `sub_000DAEC0` entry probe
+(`0x0022B510`). The file offset maps to a guest VA near `0x00227B28`; the exact VA needs
+confirming against the XBE section table rather than assuming offset == VA.
+
+That is as narrow as this gets: a single data word is the callback registration, and
+the stall means whatever walks that table stops walking it.
+
+Next: instrument the indirect-call path so that any icall resolving to `0x0005A3C0`
+logs its call site, and count those before versus during the final park. If the count
+goes to zero while tid 1003 keeps running, the caller of that table walk is the gate,
+and the icall log names it directly.
+
+
+## 24. Method note
 
 Nine explanations were offered and withdrawn. Every one of them came from reading
 lifted game code and reasoning about what it meant. Every durable fact in this
