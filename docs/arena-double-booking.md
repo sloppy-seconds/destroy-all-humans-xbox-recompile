@@ -408,6 +408,36 @@ The arena allocator handed the farm a span that already contained a live allocat
 nothing in the arena's own bitmap can express that, because the bitmap only describes granules the
 *arena* hands out.
 
+### The arena and the page allocator draw from one heap — which double-sold
+
+Following the virtual call to its end (`[AVT]` → `sub_000DBAD0` → `sub_000DBA60` → `sub_000D8210`):
+
+```text
+sub_000DBAD0   vtable 00233BC4 slot 0; returns {bitmap, size, bitmap}
+sub_000DBA60   rounds size up to 4 KB:  (size + 0xFFF) & ~0xFFF
+sub_000D8210   ecx = MEM32(0x250A9C) + 0x24;  call sub_000D9A10
+```
+
+`MEM32(0x250A9C)` is `0x00278E58` — **the same general heap the page allocator uses** (§4d), and
+`sub_000D81B0` reaches it the same way (`heap + 0x24`), differing only in the entry point
+(`sub_000D99A0` vs `sub_000D9A10`).
+
+**This falsifies the note above that "A#5 was not allocated from the general heap".** It was. One
+heap object served both the 10 MB arena and the 4 KB page grants, and it returned:
+
+```text
+arena request  0xA00000  ->  0x81DFA000 .. 0x827FA000
+page grants    0x1000    ->  0x81E98000, 0x81E99000, ... straight through that range
+```
+
+`0x81E98000` is inside the arena's span. **The heap sold overlapping ranges to two of its own
+callers.** That is a narrower and more tractable statement than "two allocators with independent
+cursors": there is one allocator, and its accounting is wrong.
+
+The remaining question is now a single, readable one: what do `sub_000D9A10` and `sub_000D99A0` do
+differently on the heap's free structure, and why does the bump path not respect the range handed to
+the arena path. That is a read of the heap implementation, not another probe.
+
 ### Probe defects that caused a false alarm
 
 Worth recording because both looked like findings about the game:

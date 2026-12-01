@@ -305,6 +305,59 @@ void dah_ctor_args(uint32_t desc, uint32_t esp)
     fflush(stderr);
 }
 
+/* DIAGNOSTIC: who computes the arena's address -- the frame above the ctor.
+ *
+ * [CARGS] proved the ctor is HANDED base (+8) and bitmap (+10), and that the farm arena
+ * 0x81DFA800..0x827FA000 starts below A#3's end 0x81E98000 -- which is exactly where the page
+ * allocator was anchored. So the overlap is created up here, not in the ctor.
+ *
+ * This is the call site in sub_000DC160 that pushes all seven arguments for sub_000DDE30. Dumping
+ * the guest stack here (rather than tracing which register carries what, which already misled once)
+ * shows the values before the wrapper reshuffles them, alongside the registers themselves.
+ *
+ * What would settle it: if one of these is a cursor that was simply advanced past a live region,
+ * the fix is to make that reservation account for the page allocator's anchor. If instead the value
+ * is computed from a size against some base, the arithmetic itself is what is wrong.
+ */
+void dah_arena_src(uint32_t eax, uint32_t ebx, uint32_t ecx, uint32_t edi, uint32_t esp)
+{
+    static unsigned n;
+    unsigned i;
+
+    if (n++ > 8u) return;
+    fprintf(stderr, "[ASRC] %u eax=%08X ebx=%08X ecx=%08X edi=%08X | stack:", n - 1u, eax, ebx, ecx,
+            edi);
+    for (i = 0; i <= 7u; i++) fprintf(stderr, " +%X=%08X", i * 4u, DAH_MEM32(esp + i * 4u));
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
+/* DIAGNOSTIC: name the virtual call that produces the arena's address.
+ *
+ * sub_000DC160 stores the farm arena's bitmap address into its context field +0x4B8 (watchpoint:
+ * three writes -- 0x81498000 for A#3, 0 by a teardown, then 0x81DFA000 for the farm), and it stores
+ * it from `MEM32(eax)` where eax is the result of an INDIRECT call through the context object's
+ * vtable. That dynamic dispatch is why static tracing dead-ended twice here.
+ *
+ * The dispatch at recomp_0021.c:loc_000DC3B2 is `ecx = esi; call MEM32(MEM32(esi))` -- vtable slot
+ * 0 on the context object. Logging the vtable, that slot, and the struct it returns turns "some
+ * indirect call produced this address" into a named function that can be read.
+ *
+ * The address it produces is the one at the centre of the whole investigation: 0x81DFA000 leads to an
+ * arena at 0x81DFA800..0x827FA000, which starts below A#3's end 0x81E98000 -- the live region the
+ * page allocator was anchored to.
+ */
+void dah_arena_vt(uint32_t ctx, uint32_t vtbl, uint32_t ret, uint32_t esp)
+{
+    static unsigned n;
+
+    if (n++ > 8u) return;
+    fprintf(stderr, "[AVT] %u ctx=%08X vtbl=%08X slot0=%08X -> struct=%08X {%08X %08X %08X}\n",
+            n - 1u, ctx, vtbl, DAH_MEM32(vtbl), ret, DAH_MEM32(ret), DAH_MEM32(ret + 4),
+            DAH_MEM32(ret + 8));
+    fflush(stderr);
+}
+
 void dah_lock_probe_obj(uint32_t obj) { dah_lock_obj = obj; }
 
 void dah_lock_probe_result(uint32_t result)
