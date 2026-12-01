@@ -5246,3 +5246,34 @@ and look for the call that releases a buffer -- a `SetEvent` through the same
 call exists and is not reached at the stall, the condition guarding it is the bug,
 and it will be a local one.
 
+## What `sub_000DCDE0` actually is, and a probe placement error (2026-12-01)
+
+It is not a completion handler with a release inside it. It is a **six-way state
+machine dispatcher**:
+
+```asm
+loc_000DCDE0:  eax = MEM32(esp + 0x10)
+loc_000DCDEB:  edx = MEM32(ecx + 8);  edx = edx - 3
+loc_000DCDF6:  edx = ZX8(MEM8(edx + 0xDCE74))     ; state byte from a static table
+               jump through MEM32(edx*4 + 0xDCE5C) ; 6 entries
+```
+
+and each arm tail-jumps to a different routine (`DC050`, `DC970`, `DC090`, `DC0C0`,
+...). So the release, wherever it is, lives in one of six handlers chosen by a state
+byte read out of a static table.
+
+**The probe was wrong and the numbers it printed mean nothing.** It was inserted at
+`loc_000DCDF6`, which is *before* the `ZX8` load, so it printed `MEM32(ecx+8) - 3`
+-- the offset used to fetch the state byte -- rather than the state byte itself.
+Values of 9, 0, 4, 5, 14, 9 are offsets, not handler indices, and the observation
+that some of them exceed the six-entry table is an artifact of reading the wrong
+variable, not a finding.
+
+Fix is one line: move the probe to the statement *after* the `ZX8` load so it
+prints the actual index. Until that is done, nothing is known about which handler
+runs at the stall.
+
+Same failure mode as the `[READ]` log capped at 500 lines and the per-frame counter
+read as a total: an instrument that measures something adjacent to what was asked
+for, and returns it confidently.
+
