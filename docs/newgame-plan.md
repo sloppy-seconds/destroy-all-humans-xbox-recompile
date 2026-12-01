@@ -7093,3 +7093,36 @@ was supposed to build it, and the answer is not reachable by watching this loop 
 **Diagnostic left in place:** `DAH_SKIPALIAS=1` in `src/recomp_manual.c` (`dah_bad_layout`),
 called from the resource loop. Off by default; it is the cleanest way to separate "crash" from
 "stall" when testing any future fix.
+
+## The defect as plain arithmetic: the loop's bound exceeds the table's capacity (2026-12-01)
+
+Dropping all interpretation of what the structures *are*, the numbers are:
+
+```
+table base        0x8207C7C4   (the value read from record+8)
+size field +8     0x38 = 56 bytes = 14 dwords
+table end         0x8207C7FC
+record start      0x8207C800   -> adjacent, 4 bytes after the table ends
+index 17          0x8207C7C4 + 68 = 0x8207C808  = 12 bytes PAST the table end
+declared bound    32      capacity 14      overrun 18 entries
+```
+
+So this is not aliasing, corruption, a race, or a relocation gap. It is an **out-of-bounds read**:
+`sub_000F09A0` iterates `bound = 32` over a table that holds 14 entries. Entries 14..31 read past
+the end of the table, and because the very next allocation is the record itself, the overrun reads
+-- and then writes -- the record's own header.
+
+The healthy record is consistent the same way: bound `2`, table above the object, no overrun.
+
+**Caveat, stated plainly:** the `0x38` at `table+8` is *assumed* to be a size field. The support for
+that is circumstantial but strong -- it makes the table end exactly 4 bytes before the next
+allocation begins, which is what two back-to-back heap allocations look like. If `0x38` is not a
+size, the overrun claim needs re-deriving.
+
+**The question this leaves, and it is now a single one:** which of the two is wrong -- the bound of
+32, or the 56-byte table? Both originate in guest data, so the recompiler is not obviously at fault
+for either. But if the table's *size* was computed by guest code from a value the recompiler
+supplies incorrectly (a capacity, an element count, a size field), then the short allocation is
+ours. That is a bounded thing to check: find the allocation that produced `0x8207C7C4` and read the
+requested size. Note that it was **not** produced by `sub_000DA4D0` -- that was measured directly
+earlier -- so the allocation path is still unidentified.
