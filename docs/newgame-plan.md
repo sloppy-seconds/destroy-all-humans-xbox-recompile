@@ -7390,3 +7390,22 @@ Stated precisely: the boundary is wrong in the sense that recompiler heap and ga
 allowed to occupy overlapping addresses through two different windows onto the same RAM. Whether
 that overlap is what breaks *this* record is unproven, and the check is cheap -- log
 `g_heap_next` and see whether the cursor ever crosses `0x0207C800`.
+
+## Heap-boundary audit: closed as a negative (2026-12-01)
+
+The cheap check named in the previous section, run: the recompiler's own allocations visible in a
+full run are thread stacks topping out at `0x012FCFF0`, plus small objects in `0x000xxxxx`–
+`0x007xxxxx`. **The recompiler's heap cursor never crosses `0x0207C800`.**
+
+So the region overlap between recompiler heap and the contiguous mirror is **real but latent** --
+it does not reach the addresses in this bug. The double-booking at `0x8207C800`/`0x8207C820` is
+between two of the title's own allocators, and the recompiler is not a party to it.
+
+**The heap-boundary audit item is therefore closed with no recompiler-side cause found.** That is
+a real result, not a shrug: it removes the last hypothesis that placed this bug in our code, and
+it was cheap to establish once the question was asked precisely.
+
+What is left, stated as one sentence: the title's bump allocator and the title's heap both hand
+out the same 176 KiB range, so the record array at `0x8207C800` is overwritten by 35 unrelated
+heap allocations -- and the reason the title does that is a question about the title's allocator
+state, not about the recompiler.
