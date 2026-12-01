@@ -5424,3 +5424,26 @@ Also recorded as a dead end: the two handler candidates were not the release.
 container accessor using the same index-times-five, stride-eight idiom seen
 elsewhere. The grep-the-handlers shortcut came up empty.
 
+## The state-3 hypothesis fails too (2026-12-01)
+
+Two probes, and the predicted half is wrong:
+
+```
+[W] res=3 handle=000DEE7B             ; state is 3, as predicted
+[CNT] ... releases=28 ... stat2=14    ; but the status==2 branch fires 14 times
+```
+
+The routine is in state 3, but the branch that state was supposed to have disabled
+**is** being taken -- fourteen times -- while the release count stays put. "Parked in
+state 3, never routes back through the release" is not supported.
+
+That is the eighth explanation offered for this stall and the eighth withdrawn. The
+durable measurements are unchanged and narrow: releases stop, both flag setters stop,
+the consumer keeps being called, the queue keeps draining, and the status gating the
+flag reads 3 or 4 instead of 0.
+
+The one structural gap left, and it is a gap rather than another interpretation: the
+second dequeue site has no counters. Until every writer of `ebx + 0x10` and every
+setter of the flag is counted, "the books balance" describes only the instrumented
+subset, not the routine. That is the next thing to close.
+
