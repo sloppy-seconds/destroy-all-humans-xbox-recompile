@@ -6224,3 +6224,28 @@ That leaves exactly one open question, and it is a small one: **what base was th
 handed, and why does it overlap a live lock-free list head?** The arithmetic is right, so the
 input is wrong. The next step is to log `sub_000DE580`'s incoming arena base and the caller
 that supplied it, and compare against where the list head at `0x8207C800` was allocated.
+
+## The allocator is innocent (2026-12-01)
+
+Logging the block start at every `sub_000DE580` allocation refutes the overlap theory:
+
+```
+#1 81DFA800   #2 81F26800   #3 81F7C000   #4 81FD1800   #5 82027000
+#6 8207C800  <- the "bad" base            #7 820A8800   #8 820D3800
+#9 820FE800  #10 82129800  #11 82150800  #12 82176000
+```
+
+Monotonic, evenly strided (`0x55800`, then `0x2B000`), and `0x8207C800` is allocated exactly
+once. It is not a recycled address, not a double allocation, and not a bad input base -- it is
+the next block in a normal bump sequence.
+
+So the two owners of `0x8207C800` are not racing for a block the allocator gave twice. They
+are two uses of **one** block, both at offset 0: the consumer's record array, and a lock-free
+list head. That makes the interesting question a design question rather than an allocator bug
+-- whether the block header is *meant* to hold a list head, in which case the resource loop
+should not be reading offset 0 as a record, or whether the list head legitimately clobbered a
+header the loop was entitled to read.
+
+The healthy arrays support the first reading: their element 0 is all zero and the loop's
+null-entry check makes it a no-op, while their real data sits at `+0x20`. The bad array's
+element 0 is occupied by a live list head, so the placeholder pass does real work on it.
