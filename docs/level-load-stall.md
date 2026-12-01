@@ -824,7 +824,43 @@ goes to zero while tid 1003 keeps running, the caller of that table walk is the 
 and the icall log names it directly.
 
 
-## 24. Method note
+## 24. Regression: the farm run stopped reaching the farm (2026-12-01)
+
+The icall hook added for §23's next step did not produce usable data and left the
+reproduction broken.
+
+What happened:
+
+1. A weak-symbol hook was added to `RECOMP_ICALL_SAFE_AT` (in both
+   `templates/runtime/recomp_types.h` and the generated copy) to log the call site of
+   any indirect call resolving to `0x0005A3C0`.
+2. The run that produced the site histogram **never reached the farm** -- the runner
+   reported `farm=0 stream=- presented 1 frames`, and the log contains no
+   `sites/farm` open. So the reported sites (`0x000DAA3F` x1218, three others x3) are
+   **boot/menu data, not stall data**. They are recorded here only so they are not
+   mistaken for a finding later.
+3. The hook was reverted from both headers (verified: zero occurrences, fork diff
+   clean, binary rebuilt). **The farm run still does not reach the farm** -- same
+   `presented 1 frames`, `park_events=59`.
+4. The binary itself boots fine: a plain 40 s run with no keys and no `RECOMP_WAIT_LOG`
+   starts, runs, and dumps icall feedback normally. Disk has 425 G free.
+
+So the regression is real, survives the revert, and is **not yet explained**. It is
+bounded: the binary boots, so this is not a general breakage; it is specific to the
+farm run path or to the current probe set.
+
+**Do not build on §23's icall numbers.** Before any further probe work, restore the
+farm reproduction and confirm a known-good run reproduces `stream=16712197` again.
+If it does not, bisect the probe set (the gate probes in `recomp_0007.c` /
+`recomp_0021.c` and the terminate-handler dump are the candidates added since the last
+known-good run).
+
+This is the state at the session boundary: the stall is localised to a single callback
+pointer and a chain above `sub_0005A3C0`, and the reproduction harness is currently
+regressed.
+
+
+## 25. Method note
 
 Nine explanations were offered and withdrawn. Every one of them came from reading
 lifted game code and reasoning about what it meant. Every durable fact in this
