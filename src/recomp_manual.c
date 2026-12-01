@@ -26,6 +26,9 @@
 #include <signal.h>
 #include <unistd.h>   /* _exit */
 #include <pthread.h>
+#include <sys/syscall.h>      /* gettid, to tell loader thread from consumer thread */
+
+static int dah_tid(void) { return (int)syscall(SYS_gettid); }
 
 #include "input/xinput_xbox.h"
 #include "input/keyboard.h"
@@ -52,6 +55,11 @@ void dah_lock_probe_obj(uint32_t obj) { dah_lock_obj = obj; }
 void dah_lock_probe_result(uint32_t result)
 {
     static int n;
+    /* Overlap test: did the allocator hand out both 0x8207C7C4 and 0x8207C800? */
+    if (result >= 0x8207C000u && result < 0x8207D000u) {
+        fprintf(stderr, "[ALLOC] returned %08X  (obj=%08X)\n", result, dah_lock_obj);
+        fflush(stderr);
+    }
     if (result < 0xE0000000u && n++ >= 5) return;
     fprintf(stderr, "[LOCK] result=%08X obj=%08X obj+0=%08X obj+0x10=%08X obj+0x14=%08X\n",
             result, dah_lock_obj,
@@ -352,6 +360,191 @@ void dah_ret_probe(uint32_t v)
     (void)v;
 }
 
+/* THROWAWAY: the value the lock-and-allocate actually returns to the resource loop.
+ * The fast path (sub_000DA4D0) never produced the bad pointer, so this catches the
+ * fallback path's result -- the last hop before it becomes a memset destination. */
+void dah_vt_result(uint32_t r)
+{
+    if (r >= 0xFD000000u) {
+        fprintf(stderr, "[VTR] lock-and-allocate returned %08X (obj=%08X obj+0x98=%08X)\n",
+                r, dah_lock_obj, DAH_MEM32(dah_lock_obj + 0x98));
+        fflush(stderr);
+    }
+}
+
+/* THROWAWAY: the strncpy-style routine that faults. Logs source, destination and the real
+ * return address, because the crash report's frame attribution for this site was wrong. */
+void dah_str_probe(uint32_t src, uint32_t dst, uint32_t guest_esp)
+{
+    static unsigned n = 0;
+    if (src >= 0xFD000000u || dst >= 0xFD000000u || src == dst) {
+        fprintf(stderr, "[STR %u] src=%08X dst=%08X ret=%08X\n", ++n, src, dst,
+                DAH_MEM32(guest_esp));
+        fflush(stderr);
+    }
+}
+
+/* THROWAWAY: byte-wise copy store, logged only when it targets the dispatcher's gate
+ * halfword (consumer+0x10). Goes to the same unbuffered stderr as the dispatcher probe,
+ * so ordering against the dispatcher's READ is trustworthy -- unlike interleaving gdb
+ * watchpoint output with program output, which is buffering-dependent. */
+void dah_gate_wr(uint32_t dest)
+{
+    if (dest == 0x811F1110u || dest == 0x811F1111u)
+        fprintf(stderr, "[GW] write to %08X (gate halfword)\n", dest);
+}
+
+/* EXPERIMENT: the dispatcher's gate decides whether the relocation pass is applied at the
+ * block head or at base+size+status (the tail). The gate value is loaded data and was seen to
+ * vary between runs. DAH_FORCEBASE=1 forces the head path for the stream whose descriptor is
+ * the consumer object, to test whether the negative gate value is the defect. */
+void dah_disp_gate(uint32_t *status, uint32_t desc)
+{
+    static int inited = -1;
+    if (inited < 0) inited = getenv("DAH_FORCEBASE") != NULL;
+    if (inited && desc == 0x811F1100u && (int16_t)*status < 0) {
+        fprintf(stderr, "[FORCEBASE] gate %04X -> 0 for desc %08X\n",
+                (unsigned)(uint16_t)*status, desc);
+        fflush(stderr);
+        *status = 0;
+    }
+}
+
+/* THROWAWAY: the stream dispatcher gates on a 16-bit status in the stream descriptor.
+ * A stream whose status is the 0xFFFE sentinel is skipped, so its records never get a
+ * table. Log status/descriptor/table-base and tally the sentinels. */
+void dah_disp_probe(uint32_t status, uint32_t desc, uint32_t table)
+{
+    static unsigned n, sent, neg, pos;
+    n++;
+    if (status == 0xFFFFFFFEu) sent++;
+    else if ((int32_t)status < 0) neg++;
+    else pos++;
+    if (n <= 30)
+        fprintf(stderr, "[DISP] #%u status=%08X desc=%08X table=%08X  [d0=%08X d4=%08X d8=%08X dC=%08X d14=%08X]\n",
+                n, status, desc, table,
+                DAH_MEM32(desc - 4), DAH_MEM32(desc), DAH_MEM32(desc + 4),
+                DAH_MEM32(desc + 8), DAH_MEM32(desc + 0x14));
+    if (n == 30 || status == 0xFFFFFFFEu)
+        fprintf(stderr, "[DISP] tally n=%u sentinel=%u negative=%u nonneg=%u\n",
+                n, sent, neg, pos);
+}
+
+/* THROWAWAY: the table installer. Healthy records get their +8 filled here; the bad
+ * record never appears, which is the actual defect. */
+/* DIAGNOSTIC: DAH_SKIPALIAS=1 makes the resource loop skip a record whose table span
+ * overlaps the record itself. That layout is arithmetically impossible for a real record:
+ * it means the "table" is not a table (measured: a heap chunk header 60 bytes below a
+ * 32-entry record, so index 17 lands on the record's own table-pointer field). Skipping
+ * uses the same exit the existing bound<=0 case uses, so it is a no-op record. */
+/* DIAGNOSTIC: DAH_FIXTBL=1 supplies the table pointer the record was never given.
+ * The value is the first real table the installer wrote for this stream's region. If the
+ * hypothesis "the defect is a missing store" is right, this should let the level load. */
+void dah_fix_tbl(uint32_t obj)
+{
+    static int inited = -1;
+    if (inited < 0) inited = getenv("DAH_FIXTBL") != NULL;
+    if (!inited || obj != 0x8207C800u) return;
+    if (DAH_MEM32(obj + 8) != 0x8207C7C4u) return;   /* only once, on the stale value */
+    fprintf(stderr, "[FIXTBL] record %08X: +8 %08X -> 82C02044 (real table from installer)\n",
+            obj, DAH_MEM32(obj + 8));
+    fflush(stderr);
+    DAH_MEM32(obj + 8) = 0x82C02044u;
+}
+
+int dah_bad_layout(uint32_t table, uint32_t bound, uint32_t obj)
+{
+    static int inited = -1;
+    if (inited < 0) inited = getenv("DAH_SKIPALIAS") != NULL;
+    if (!inited || bound == 0) return 0;
+    if (table >= obj) return 0;                       /* table above the record: normal */
+    if (table + (uint64_t)bound * 4u <= obj) return 0; /* table ends before the record */
+    fprintf(stderr, "[SKIPALIAS] record=%08X table=%08X bound=%u -> table span reaches the record\n",
+            obj, table, bound);
+    return 1;
+}
+
+/* DIAGNOSTIC: DAH_SKIPBAD=1 lets the resource loop survive a fill whose destination was
+ * never relocated, so we can see whether the relocation pass later reaches that record. */
+int dah_skip_bad(uint32_t dest)
+{
+    static int inited = -1;
+    if (inited < 0) inited = getenv("DAH_SKIPBAD") != NULL;
+    if (!inited || dest < 0xFD000000u) return 0;
+    fprintf(stderr, "[SKIPBAD] skipped fill into %08X\n", dest);
+    return 1;
+}
+
+uint32_t g_bigcount = 0;    /* big-table entries processed so far */
+uint32_t g_bigspan_hi = 0;      /* highest destination the big relocation table has written */
+uint32_t g_bigspan_lo = 0xFFFFFFFFu;
+
+void dah_tbl_probe(uint32_t dest, uint32_t val, uint32_t cont, uint32_t count)
+{
+    static unsigned n;
+    static uint32_t hi;
+    n++;
+    if (dest > hi)
+        hi = dest;
+    /* One line per distinct relocation table: base, declared count, and how many entries
+     * this pass has written so far for it. Compares the healthy section against this one. */
+    {
+        static uint32_t last_cont = 0xFFFFFFFFu;
+        static unsigned seen = 0;
+        if (cont != last_cont && seen < 60) {
+            seen++;
+            last_cont = cont;
+            fprintf(stderr, "[RTAB] tid=%d table=%08X count=%u  first_dest=%08X first_val=%08X\n",
+                    dah_tid(), cont, count, dest, val);
+        }
+        /* Is the bad record inside the big table's relocated span at all? */
+        if (cont == 0x823DA000u) {
+            uint32_t lo = g_bigspan_lo, hi2 = g_bigspan_hi;
+            g_bigcount++;
+            if (dest < g_bigspan_lo) g_bigspan_lo = dest;
+            if (dest > g_bigspan_hi) g_bigspan_hi = dest;
+            lo = g_bigspan_lo; hi2 = g_bigspan_hi;
+            if (dest == 0x8207C808u)
+                fprintf(stderr, "[RTAB] *** big table DOES relocate 0x8207C808 -> %08X\n", val);
+            if (n % 20000 == 0)
+                fprintf(stderr, "[RTAB] big table span so far: %08X .. %08X (contains 8207C808: %s)\n",
+                        lo, hi2, (dest >= lo && dest <= hi2) ? "?" : "no");
+        }
+    }
+    if (dest >= 0x8207C800u && dest < 0x8207C900u)
+        fprintf(stderr, "[TBL] HIT  %08X = %08X (n=%u)\n", dest, val, n);
+    else if (dest >= 0x82C02000u && dest < 0x82C03000u)
+        fprintf(stderr, "[TBL] OFFSETPATH %08X = %08X (n=%u)\n", dest, val, n);
+    else if (dest == 0x8176E008u) {
+        unsigned i;
+        fprintf(stderr, "[TBL] healthy record table installed: %08X = %08X (n=%u)\n", dest, val, n);
+        fprintf(stderr, "[TBL]   container=%08X count=%u  cont[0..0x1C]:", cont, count);
+        for (i = 0; i <= 0x1C; i += 4)
+            fprintf(stderr, " %08X", DAH_MEM32(cont + i));
+        fprintf(stderr, "\n");
+    }
+    /* Report the highest destination reached, so we can see whether the installer ever
+     * worked on addresses at or beyond the bad block. */
+    if (hi >= 0x8207C800u && hi < 0x8207C900u + 0x1000u) {
+        static int once;
+        if (!once) { once = 1; fprintf(stderr, "[TBL] highest dest seen = %08X\n", hi); }
+    }
+}
+
+/* THROWAWAY: the allocator's arithmetic is correct, so its input base is what
+ * overlaps the lock-free list head at 0x8207C800. Log block start and the arena's
+ * own cursor fields, and flag the call that produces the bad base. */
+void dah_alloc_probe(uint32_t start, uint32_t cur, uint32_t mask)
+{
+    static unsigned n;
+    n++;
+    if (start == 0x8207C800u)
+        fprintf(stderr, "[ALLOC] #%u BAD base: start=%08X arena_cur=%08X mask=%08X\n",
+                n, start, cur, mask);
+    else if (n <= 12)
+        fprintf(stderr, "[ALLOC] #%u start=%08X arena_cur=%08X mask=%08X\n", n, start, cur, mask);
+}
+
 uint32_t dah_rec_fix(uint32_t off)
 {
     static int on = -1;
@@ -424,17 +617,105 @@ void dah_res_probe(uint32_t res, uint32_t ra)
 void dah_loop_probe(uint32_t obj, uint32_t bound, uint32_t frame)
 {
     static unsigned n;
+    static int scanned;
     if (n++ < 40)
         fprintf(stderr, "[LOOP] #%u obj=%08X bound=%u h0=%08X h4=%08X h8=%08X hC=%08X frame=%08X\n",
                 n, obj, bound, DAH_MEM32(obj), DAH_MEM32(obj + 4),
                 DAH_MEM32(obj + 8), DAH_MEM32(obj + 0xC), frame);
+    /* Sample each frame AT ITS OWN ITERATION. Reading frames later is invalid: the
+     * healthy frame objects get recycled and their fields then read as garbage. */
+    {
+        static uint32_t last_frame;
+        if (frame && frame != last_frame) {
+            last_frame = frame;
+            fprintf(stderr, "[FRAME] %08X +08=%08X +0C=%u +10=%u +14=%08X +18=%08X"
+                            " +20=%08X +24=%08X +28=%u\n",
+                    frame, DAH_MEM32(frame + 0x8),
+                    (*((volatile uint8_t *)((uintptr_t)(uint32_t)(frame + 0xCu)
+                       + (uintptr_t)g_xbox_mem_offset))),
+                    DAH_MEM32(frame + 0x10), DAH_MEM32(frame + 0x14),
+                    DAH_MEM32(frame + 0x18), DAH_MEM32(frame + 0x20),
+                    DAH_MEM32(frame + 0x24), DAH_MEM32(frame + 0x28));
+            {
+                uint32_t d = DAH_MEM32(frame + 0x14);
+                fprintf(stderr, "[FRAME]   desc@%08X:", d);
+                for (int q = 0; q < 8; q++) fprintf(stderr, " %08X", DAH_MEM32(d + q*4u));
+                fprintf(stderr, "\n");
+            }
+        }
+    }
+    /* Whoever owns the lock-free list must hold a pointer to its head. Scan for
+     * holders of the bad address once, at the moment we know it is bad. */
+    if (obj == 0x8207C800u && !scanned) {
+        scanned = 1;
+        /* Head vs tail. If the tail block holds a sane (table, count) pair and the head does
+         * not, the tail is the real record and the loop was handed the wrong end. */
+        fprintf(stderr, "[VS] head @8207C800:");
+        for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", DAH_MEM32(0x8207C800u + i*4u));
+        fprintf(stderr, "\n[VS] tail @82C02758:");
+        for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", DAH_MEM32(0x82C02758u + i*4u));
+        fprintf(stderr, "\n[VS] tail-0x1C @82C0273C:");
+        for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", DAH_MEM32(0x82C0273Cu + i*4u));
+        fprintf(stderr, "\n");
+        /* Side-by-side: a healthy record that the same loop processed successfully. */
+        fprintf(stderr, "[VS] healthy @8176E000:");
+        for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", DAH_MEM32(0x8176E000u + i*4u));
+        fprintf(stderr, "\n[VS] healthy @8122D900:");
+        for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", DAH_MEM32(0x8122D900u + i*4u));
+        fprintf(stderr, "\n[VS] healthy @8173F000:");
+        for (int i = 0; i < 8; i++) fprintf(stderr, " %08X", DAH_MEM32(0x8173F000u + i*4u));
+        fprintf(stderr, "\n");
+        /* Is the FFFFFFFF a broad poison fill, or specific to this record? */
+        /* The frame object that produced these records, vs a healthy one. */
+        {
+            static const uint32_t fr[6] = {0x81F0AA00u,0x81E62560u,0x81F236F0u,
+                                           0x81F93490u,0x81F9BD70u,0x8208B590u};
+            fprintf(stderr, "[VS] frame        +0C  +10  +14      +18      +24(array)");
+            for (int k = 0; k < 6; k++)
+                fprintf(stderr, "\n[VS]   %08X  %2u %4u %08X %08X %08X", fr[k],
+                        (*((volatile uint8_t *)((uintptr_t)(uint32_t)(fr[k]+0xCu) + (uintptr_t)g_xbox_mem_offset))), DAH_MEM32(fr[k]+0x10),
+                        DAH_MEM32(fr[k]+0x14), DAH_MEM32(fr[k]+0x18),
+                        DAH_MEM32(fr[k]+0x24));
+            fprintf(stderr, "\n");
+        }
+        fprintf(stderr, "[VS] BAD frame  @8208B590:");
+        for (int i = 0; i < 10; i++) fprintf(stderr, " %08X", DAH_MEM32(0x8208B590u + i*4u));
+        fprintf(stderr, "\n[VS] good frame @81F9BD70:");
+        for (int i = 0; i < 10; i++) fprintf(stderr, " %08X", DAH_MEM32(0x81F9BD70u + i*4u));
+        fprintf(stderr, "\n");
+        fprintf(stderr, "[VS] wide around 8207C800:");
+        for (int i = 0; i < 48; i++) {
+            if (i % 8 == 0) fprintf(stderr, "\n  +%03X:", i * 4);
+            fprintf(stderr, " %08X", DAH_MEM32(0x8207C7C0u + i * 4u));
+        }
+        fprintf(stderr, "\n");
+    }
+    if (0) if (obj == 0x8207C800u && !scanned) {
+        scanned = 1;
+        fprintf(stderr, "[SCAN] holders of 0x8207C800 (list head == resource record):\n");
+        dah_find_ptrs_to(0x8207C800u, 0x00010000u, 0x10000000u, 40);
+        dah_find_ptrs_to(0x8207C800u, 0x80000000u, 0x84000000u, 40);
+        /* The record offset the loop needed was size+status = 0xB86000-168 = 0xB85F58.
+         * If that value exists anywhere, the scan points at the field meant to hold it. */
+        fprintf(stderr, "[SCAN] holders of the expected tail offset 0x00B85F58:\n");
+        dah_find_ptrs_to(0x00B85F58u, 0x00010000u, 0x10000000u, 40);
+        dah_find_ptrs_to(0x00B85F58u, 0x80000000u, 0x84000000u, 60);
+    }
 }
 
 void dah_fill_probe(uint32_t dest, uint32_t obj, uint32_t idx)
 {
     if (dest < 0xE0000000u) return;
-    fprintf(stderr, "[FILL] dest=%08X stored=%08X store_base=%08X obj=%08X idx=%08X table=%08X\n",
-            dest, dah_stored, dah_storebase, obj, idx, DAH_MEM32(obj + 8));
+    extern uint32_t g_bigspan_hi, g_bigspan_lo;
+    fprintf(stderr, "[FILL] tid=%d dest=%08X stored=%08X store_base=%08X obj=%08X idx=%08X table=%08X\n",
+            dah_tid(), dest, dah_stored, dah_storebase, obj, idx, DAH_MEM32(obj + 8));
+    /* Ordering test: had the big relocation pass reached this record yet? */
+    extern uint32_t g_bigcount;
+    fprintf(stderr, "[ORDER] big-table span at this moment: %08X .. %08X   record=%08X  reached=%s\n",
+            g_bigspan_lo, g_bigspan_hi, obj,
+            (g_bigspan_hi >= obj) ? "YES" : "NO -- loop ran ahead of relocation");
+    fprintf(stderr, "[ORDER] big-table entries processed: %u of 61072 (%.1f%%)\n",
+            g_bigcount, 100.0 * (double)g_bigcount / 61072.0);
 }
 
 /* The vtable slot the lock's virtual call actually reached. The lifted guard

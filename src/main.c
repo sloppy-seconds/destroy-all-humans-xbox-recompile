@@ -520,6 +520,9 @@ static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
      * targets you want, so the observations still go out. */
     RECOMP_ICALL_FEEDBACK_DUMP();
     print_guest_context(rip);
+    /* Exact counter totals at the fault, not stride-sampled lower bounds. The
+     * process often faults downstream of the stall, so atexit never runs. */
+    { extern void dah_diag_dump(void); dah_diag_dump(); }
     fflush(stderr);
 
     /* Restore the default action and re-raise, so a debugger or core dump
@@ -532,6 +535,7 @@ static void self_prof_report(void);
 
 static void posix_terminate_handler(int sig)
 {
+    { extern void dah_diag_dump(void); dah_diag_dump(); }
     /* `timeout` sends SIGTERM, and the toolkit's watchdog leaves the process
      * running after it prints -- so without this the feedback dump never gets
      * written, because atexit does not run for a signal-killed process. A hang
