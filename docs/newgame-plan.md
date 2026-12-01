@@ -6015,3 +6015,24 @@ What is established, with nothing inferred on top of it:
 - the healthy intra-run control (nine instances, tables above or null, stride-`0x20`
   partners) is the only control that holds
 
+## Negative result: the gdb line attribution does not name a constructor (2026-12-01)
+
+The plan was to ask whether `sub_000DA4D0` legitimately builds resource objects elsewhere,
+by instrumenting the two stores in it that the earlier backtrace implicated.
+
+It does not, and the routine is not a constructor. Both instrumented stores sit on a **hot
+generic path**: destinations march through `0x8100003C`, `0x81000258`, `0x81000374`,
+`0x81040390`, ... with small decreasing values, and the second store writes a **fixed stack
+slot** `0x00F7FD70` on every call. Neither store is the one that put `32` into
+`0x8207C80C`.
+
+The transferable point, and it is worth more than the result: **line attribution in the
+lifted code is off by several lines**, so a `bt` frame naming `recomp_0021.c:5159` does not
+identify the semantic operation that wrote a field. Watchpoints give a reliable *address and
+value*; they do not give a reliable *source line*. Anything that reads like "function X
+constructs this object" and was derived from a backtrace line should be re-derived from the
+value's origin, not trusted.
+
+Probes for this experiment were removed rather than left in place, so their absence is not
+mistaken for an untried idea.
+
