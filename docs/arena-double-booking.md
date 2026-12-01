@@ -1130,6 +1130,47 @@ Worth checking, in rough order of cost:
    given the fills carry contiguous allocation pointers.
 3. Whether a `Sleep`/yield difference changes the interleaving.
 
+## 4j. Correction to 4i: it is not ordering — same arm, same caller, same index; only the value differs
+
+4i concluded the difference was ordering, based on hardware showing `EMPTY idx=46` then later
+`FILLED idx=46`. That reading was wrong: the walk capture did not record **which caller** took each arm,
+and the two events were not causally linked. With callers logged
+(`tools/gdb/xemu_walk_full.gdb`, return address read at `[esp+0x10]`), hardware takes the EMPTY arm at
+idx 46 **from the same call site we do**:
+
+```text
+hardware EMPTY from 000f30b4:        ours (SLOT probe):
+  idx=44  ebx=826ab800                 idx=44  ebx=826A2800
+  idx=45  ebx=826b7f50                 idx=45  ebx=826A2800   <- same value twice
+  idx=46  ebx=826bf330                 idx=46  ebx=AD6D08C1   <- fault
+  idx=47  ebx=826c172c
+  idx=48  ebx=826c4140
+  idx=49  ebx=826c44ac
+```
+
+So there is no race and no divergent call site. Same function, same index, same arm of the guard. The
+only difference is the argument.
+
+And the shape of that difference is informative: hardware's values are **distinct and ascending** — a
+sequence of separate allocations, `826ab800 → 826b7f50 → 826bf330 → 826c172c → 826c4140 → 826c44ac`.
+Ours repeats one value (`826A2800` at both idx 44 and 45) and then yields a tagged value. So the object
+whose `-24` field supplies this argument is not being advanced the way hardware's is.
+
+### Also correcting 4h
+
+4h used nine `sub_000F30A0` hits taken during **boot** to conclude the `obj-24` field was never a
+pointer. Those nine came from caller `0x000DEBF4` on a boot path. The farm-path calls are a different
+population and on hardware they do carry valid pointers. Both 4h and 4i over-generalised from a sample
+that did not cover the failing path — the recurring failure mode in this file.
+
+### The question, restated for the fourth time, now with matched samples
+
+For the farm-path `sub_000F30A0` calls, what fills the object's `-24` field, and why does our run hold
+a stale/duplicated value where hardware holds a fresh allocation pointer each time?
+
+To answer it, capture on both sides at `sub_000F30A0` entry: the object pointer, the `-24` field, and a
+sequence number, restricted to the farm window. Then diff the object, not the field in isolation.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena

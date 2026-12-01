@@ -25,7 +25,8 @@ commands
   silent
   set $e = $e + 1
   if $e <= 4000
-    printf "[WALK] %4d EMPTY idx=%u ecx=%08x ebx=%08x\n", $e, $eax, $ecx, $ebx
+    printf "[WALK] %4d EMPTY idx=%u ecx=%08x ebx=%08x caller=%08x\n", $e, $eax, $ecx, $ebx, \
+      *(unsigned int *)($esp + 0x10)
   end
   continue
 end
@@ -36,7 +37,8 @@ commands
   silent
   set $f = $f + 1
   if $f <= 4000
-    printf "[WALK] %4d FILLED idx=%u ecx=%08x\n", $f, $eax, $ecx
+    printf "[WALK] %4d FILLED idx=%u ecx=%08x caller=%08x\n", $f, $eax, $ecx, \
+      *(unsigned int *)($esp + 0x10)
   end
   continue
 end
