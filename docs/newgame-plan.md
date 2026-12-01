@@ -6169,3 +6169,26 @@ Note the reversal: "two owners for one range" was retracted earlier in the sessi
 strong. It was right after all -- the earlier refutation measured write *ordering* and found
 no overlap, but the overlap is between two *subsystems'* uses of the same field, which an
 ordering test on one address cannot see.
+
+### Ordering, measured in one run (2026-12-01)
+
+Both watchpoints in a single run, so the order is not an inference across runs
+(`tools/gdb/order_two.gdb`):
+
+```
+[ORDER 1] ALLOCATOR wrote cursor 0x811F1114 = 0x8207C800   sub_000DE580 <- sub_000DC160
+[ORDER 2] LIST INSERT wrote 0x8207C808 = 0x8207C7C4        sub_000DA4D0 <- sub_000D97F0
+```
+
+The allocator publishes `0x8207C800` first; the list insert writes its node there second.
+`0x8207C800` is the arena **cursor** -- the next-free position -- and it is also the value the
+resource loop receives as its array base. So the cursor address is simultaneously "where the
+next allocation goes" and "the array the loop is reading", and a list insert then treats it
+as a free node.
+
+The question is now about the allocator's contract rather than the game's data, and it is
+narrow: **who handed `sub_000D97F0` the node pointer `0x8207C800`?** If it came from the same
+bump allocator, the allocator returned the cursor position as an allocation without advancing
+past it. If it came from reading the cursor field directly, a caller is using the cursor as a
+pointer instead of allocating from it. Either is a small, findable bug -- watch where `ecx` is
+set in `sub_000D97F0` before the call.
