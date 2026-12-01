@@ -4910,6 +4910,42 @@ see whether it stopped because the stream thread never produced the item, or
 because a separate gate ahead of it is closed. The unlink site is
 `loc_000DEF18`; the matching link site is what to find.
 
+## Sharp form of the next experiment (2026-12-01, handoff)
+
+There is an inconsistency worth attacking first, because it may not need the
+enqueue site at all.
+
+Established in the same run:
+
+- the consumer's queue **drains to zero**,
+- the consumer signals the buffer-release event **once per dequeue**,
+- the stream thread is parked waiting on that release event.
+
+If the queue drained, every dequeue should have released, and the stream thread
+should have been woken. It was not. So one of these is true, and they are cheap to
+tell apart:
+
+1. **Counts diverge** -- more dequeues than signals, meaning some dequeue paths
+   skip the `Signal()`. The flag at `esp + 0x13` is set on only one of two dequeue
+   paths (`loc_000DEF5C` sets it, `loc_000DEF18` does not), so a run that drains
+   the queue through the silent path would release nothing while looking healthy.
+   **This is the leading hypothesis** and it fits the evidence exactly.
+2. **Different event instances** -- the release the stream thread waits on is not
+   the one the consumer signals, despite matching tokens.
+
+Experiment, one run:
+
+- raw counter at `loc_000DEF18` (dequeues) and at `loc_000DEF5C` (flag-setting
+  dequeues), printed at exit or every 100;
+- the existing `RECOMP_WAIT_LOG` count of `Signal` on the release token.
+
+If dequeues > flag-dequeues and the gap matches the missing releases, the bug is
+that `loc_000DEF18` releases silently -- and the fix is to set the same flag there,
+or to signal unconditionally when a buffer was freed.
+
+Probes are uncommitted and marked `THROWAWAY`; `git checkout src/recomp_manual.c`
+plus a rebuild clears them. `tools/run_farm.sh <dir> 170` reproduces the stall.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
