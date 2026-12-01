@@ -645,7 +645,43 @@ stack per bridged `SetEvent`; run it and map each `esp` group to a return addres
 "all seven stopped" can be tested against "one gate stopped".
 
 
-## 19. Method note
+## 19. The seven esp buckets are three call sites in one call tree (2026-12-01)
+
+Mapping each esp bucket through the guest stack dump. **Every bucket contains
+`000DA918`** -- the return inside `sub_000DA910`, the `Signal()` method. So all seven
+frames are the same funnel at different depths, and the real callers are three:
+
+| esp bucket | n | caller return address | where |
+|---|---|---|---|
+| `0x00F7FC60` | 42 | **`0x000DD58A`** | `sub_000DD5B0` family |
+| `0x00F7FCD8` | 26 | **`0x000DEF77`** | inside `sub_000DEDF0` (the consumer) |
+| `0x00F7FBAC` | 8 | **`0x000DD4D6`** | `sub_000DD4xx` |
+| `0x00F7FC7C` | 4 | `0x000DD58A` | same as first |
+| `0x00F7FBD0` | 4 | `0x000DD4D6` | same as third |
+| `0x00F7FBC0` | 2 | `0x000DD4D6` | same as third |
+| `0x00F7FC04` | 1 | `0x000DD58A` | same as first |
+
+**They cluster; they are not spread across subsystems.** Three return addresses, all
+inside `0x000DD4xx`--`0x000DEF7x`, all funnelling through one `Signal()` method. The
+`0x000DEF77` group (26) matches the `rel=28` counter, which anchors the mapping.
+
+The other two groups -- 47 of the 89 releases, the majority -- come from
+`0x000DD58A` and `0x000DD4D6`, which sit in the **same routine family as the stream
+thread's own loop** (`sub_000DD5B0`) and the enqueue caller (`sub_000DD540`). Producer
+and the majority of releasers are neighbours in one module.
+
+So "all seven stopped" is really **"three call sites stopped, and they share a
+module"** -- which is much closer to one gate than seven bugs. The gate hunt narrows
+to what gates entry to `sub_000DD4xx`/`sub_000DD5B0` and to the `Signal()` call inside
+`sub_000DEDF0`.
+
+Note the shape worth testing first: `sub_000DD5B0` is the stream thread's loop, yet
+these releases are issued by **tid 1003**, not tid 1005. Either the routine runs on
+both threads, or the thread attribution and the routine family need rechecking --
+which is the kind of thing that has been assumed wrongly before.
+
+
+## 20. Method note
 
 Nine explanations were offered and withdrawn. Every one of them came from reading
 lifted game code and reasoning about what it meant. Every durable fact in this
