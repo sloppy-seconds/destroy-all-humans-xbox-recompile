@@ -56,6 +56,7 @@
 #endif
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
 #include <math.h>
@@ -346,6 +347,128 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
  *
  * Installed before xbox_WatchdogStart() so the toolkit's watchdog chains
  * through to us rather than the other way round. */
+/* ---- coalesced reporting for trapped-MMIO faults --------------------
+ *
+ * A trapped register faults once per access, and titles poll them. A 50-second
+ * run of Destroy All Humans takes 85,550 of these and each one is five lines,
+ * which is 99% of the log and enough of it to reach gigabytes before a run
+ * ends. The interesting lines do not survive that.
+ *
+ * A fault site is reported in full the first time it is seen, then counted, and
+ * a one-line running total is emitted every N repeats. A site not seen before
+ * still prints immediately and in full, so nothing is hidden -- only repeats
+ * fold. RECOMP_MMIO_LOG=1 restores the per-fault report; RECOMP_MMIO_LOG_EVERY
+ * sets N (default 1000).
+ *
+ * This runs inside a signal handler: no allocation, no locks, no clock. The
+ * counters are relaxed atomics, so a concurrent burst can under-count by a hit
+ * or two. That is a log, not a correctness property.
+ */
+#define MMIO_LOG_SLOTS 256
+
+typedef struct {
+    atomic_uint_least32_t va;
+    atomic_uint_least64_t rip;
+    atomic_uint_least64_t hits;
+} MmioLogSite;
+
+static MmioLogSite s_mmio_sites[MMIO_LOG_SLOTS];
+static atomic_int s_mmio_used;
+static atomic_ullong s_mmio_folded;
+static atomic_ullong s_mmio_untracked;
+static int s_mmio_verbose;
+static unsigned long long s_mmio_every = 1000;
+static int s_mmio_init;
+
+/* 1 if this fault should be reported in full now, 0 if it is a repeat. */
+static int mmio_site_gate(uint32_t va, uintptr_t rip)
+{
+    unsigned long long h;
+    const char *e;
+    int used;
+    size_t i;
+
+    if (!s_mmio_init) {
+        s_mmio_init = 1;
+        s_mmio_verbose = getenv("RECOMP_MMIO_LOG") ? 1 : 0;
+        e = getenv("RECOMP_MMIO_LOG_EVERY");
+        if (e && *e) {
+            unsigned long long v = strtoull(e, NULL, 10);
+            if (v)
+                s_mmio_every = v;
+        }
+    }
+    if (s_mmio_verbose)
+        return 1;
+
+    used = atomic_load_explicit(&s_mmio_used, memory_order_relaxed);
+    for (i = 0; i < (size_t)used; i++) {
+        if (atomic_load_explicit(&s_mmio_sites[i].va, memory_order_relaxed) != va
+         || atomic_load_explicit(&s_mmio_sites[i].rip, memory_order_relaxed)
+                != (uint64_t)rip)
+            continue;
+        h = atomic_fetch_add_explicit(&s_mmio_sites[i].hits, 1,
+                                      memory_order_relaxed) + 1;
+        if (h % s_mmio_every) {
+            atomic_fetch_add_explicit(&s_mmio_folded, 1, memory_order_relaxed);
+            return 0;
+        }
+        fprintf(stderr, "[MMIO] 0x%08X hit %llu times (site %zu, RIP=%p; "
+                        "%llu repeats folded so far)\n",
+                va, h, i, (void *)rip,
+                atomic_load_explicit(&s_mmio_folded, memory_order_relaxed));
+        return 0;
+    }
+
+    if (used >= MMIO_LOG_SLOTS) {
+        /* Out of tracking slots. Still surfaced, just not per-site: a brand new
+         * site here would otherwise be invisible, which is the failure mode
+         * this whole gate is supposed to avoid. */
+        unsigned long long u =
+            atomic_fetch_add_explicit(&s_mmio_untracked, 1,
+                                      memory_order_relaxed) + 1;
+        atomic_fetch_add_explicit(&s_mmio_folded, 1, memory_order_relaxed);
+        if (u % s_mmio_every == 1) {
+            fprintf(stderr, "[MMIO] site table full (%d); untracked fault "
+                            "0x%08X at RIP=%p (%llu untracked so far). "
+                            "RECOMP_MMIO_LOG=1 for every fault.\n",
+                    MMIO_LOG_SLOTS, va, (void *)rip, u);
+            return 0;
+        }
+        return 0;
+    }
+
+    i = (size_t)atomic_fetch_add_explicit(&s_mmio_used, 1, memory_order_relaxed);
+    if (i < MMIO_LOG_SLOTS) {
+        atomic_store_explicit(&s_mmio_sites[i].va, va, memory_order_relaxed);
+        atomic_store_explicit(&s_mmio_sites[i].rip, (uint64_t)rip,
+                              memory_order_relaxed);
+        atomic_store_explicit(&s_mmio_sites[i].hits, 1, memory_order_relaxed);
+    }
+    return 1;                       /* new site: report it in full */
+}
+
+/* The full per-fault report, factored out of posix_fault_handler so it can go
+ * out either before the MMIO dispatch (first sight of a site) or after it (a
+ * fault that turned out not to be MMIO, which is fatal either way). */
+static void report_fault(int sig, void *rip, uintptr_t fault, siginfo_t *si,
+                         uint32_t fva)
+{
+    fprintf(stderr, "[CRASH] signal %d at RIP=%p, fault addr=0x%lX (%s)\n",
+            sig, rip, (unsigned long)fault,
+            si->si_code == SEGV_ACCERR ? "access" :
+            si->si_code == SEGV_MAPERR ? "unmapped" : "other");
+    /* No guest EIP to print: the static recompiler keeps the guest PC implicit
+     * in the host code position, so there is nothing to read here. Mapping a
+     * fault back to a guest function is what RECOMP_SELF_PROFILE is for. */
+    fprintf(stderr, "  Xbox regs: eax=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X\n",
+            g_eax, g_ecx, g_edx, g_esp);
+    fprintf(stderr, "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n",
+            g_ebx, g_esi, g_edi);
+    fprintf(stderr, "  Xbox VA of fault: 0x%08X\n", fva);
+    fflush(stderr);
+}
+
 static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
@@ -371,25 +494,26 @@ static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
      *   - a worker overflowing its stack has no stack left to run a handler on;
      *     that is what the alternate stack in install_crash_handler and in the
      *     compat layer's thread trampoline is for. */
-    fprintf(stderr, "[CRASH] signal %d at RIP=%p, fault addr=0x%lX (%s)\n",
-            sig, rip, (unsigned long)fault,
-            si->si_code == SEGV_ACCERR ? "access" :
-            si->si_code == SEGV_MAPERR ? "unmapped" : "other");
-    /* No guest EIP to print: the static recompiler keeps the guest PC implicit
-     * in the host code position, so there is nothing to read here. Mapping a
-     * fault back to a guest function is what RECOMP_SELF_PROFILE is for. */
-    fprintf(stderr, "  Xbox regs: eax=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X\n",
-            g_eax, g_ecx, g_edx, g_esp);
-    fprintf(stderr, "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n",
-            g_ebx, g_esi, g_edi);
-    fprintf(stderr, "  Xbox VA of fault: 0x%08X\n",
-            (uint32_t)(fault - (uintptr_t)g_xbox_mem_offset));
-    fflush(stderr);
+    /* Folded reporting: a site already reported prints only a running total.
+     * A fault that is NOT MMIO is fatal, so it still gets the full report even
+     * when its address has been seen a thousand times as noise -- which is why
+     * the report moved inside the gate rather than being dropped outright. */
+    {
+        uint32_t fva = (uint32_t)(fault - (uintptr_t)g_xbox_mem_offset);
+        int fresh = mmio_site_gate(fva, (uintptr_t)rip);
 
-    if (xbox_PosixMmioFault(ucv, fault)) {
-        fprintf(stderr, "[CRASH] attributed to MMIO, resuming\n");
-        fflush(stderr);
-        return;     /* decoded and stepped over: resume */
+        if (fresh)
+            report_fault(sig, rip, fault, si, fva);
+
+        if (xbox_PosixMmioFault(ucv, fault)) {
+            if (fresh)
+                fprintf(stderr, "[CRASH] attributed to MMIO, resuming\n");
+            fflush(stderr);
+            return;     /* decoded and stepped over: resume */
+        }
+
+        if (!fresh)
+            report_fault(sig, rip, fault, si, fva);
     }
 
     /* A title that dies mid-boot is exactly the one whose indirect-branch
