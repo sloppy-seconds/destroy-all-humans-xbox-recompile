@@ -6865,3 +6865,29 @@ Two possibilities, and distinguishing them needs the package format rather than 
 full `(offset, value)` table for the healthy section against the same fields for this one. Both
 are already reachable from the existing probe's `esi`. If the counts differ from what the package
 declares, the defect is in the recompiler's extraction, which is a fixable bug with a clear owner.
+
+## Relocation tables enumerated; the ordering hypothesis is raised but NOT confirmed (2026-12-01)
+
+Six distinct relocation tables run during level load:
+
+```
+table=82DD8000 count=3437    table=811F0000 count=19806   table=828A2000 count=2373
+table=8126B000 count=3529    table=81EF4F6C count=54      table=823DA000 count=61072
+```
+
+The last one is the big table that installs healthy records. Its destinations are processed in
+**ascending order** -- the observed span grew `81242000 -> 813E0E84 -> 8163F2E8 -> 8181B088` --
+and it had not reached `0x8207C808` before the run died.
+
+That raises an obvious hypothesis: **the resource loop may consume the record before the
+relocation pass reaches it**, which would explain why `+8` is still raw data, why the healthy
+records (lower addresses, already relocated) are fine, and why forcing the dispatcher's base path
+changed nothing.
+
+**It is not confirmed, and the runs meant to confirm it did not run.** After adding the span
+comparison, subsequent runs stopped at 23 and 39 frames, never reaching the big table or the bad
+record at all. That is a harness or run-script variance that needs resolving before this
+hypothesis is worth anything. Recording it as a question, not a result.
+
+The test that would settle it is already written: `[ORDER]` prints the big table's span at the
+moment of the bad fill and says whether the record was reached. It needs a run that gets that far.
