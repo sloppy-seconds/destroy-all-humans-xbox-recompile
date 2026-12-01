@@ -5447,3 +5447,37 @@ second dequeue site has no counters. Until every writer of `ebx + 0x10` and ever
 setter of the flag is counted, "the books balance" describes only the instrumented
 subset, not the routine. That is the next thing to close.
 
+## The books balance exactly -- and that closes the lost-release framing (2026-12-01)
+
+With the second dequeue site counted:
+
+```
+[CNT] enq=16 silent=16 flag1=16 calls=281 releases=28 via_fall=16 via_wait=0
+      flag2=12 stat2=14 deq2=12
+```
+
+Three independent sums agree:
+
+- dequeues: `silent(16) + deq2(12) = 28`
+- releases: `28`
+- flag sets: `flag1(16) + flag2(12) = 28`
+
+**Every dequeue produced a release.** Nothing is lost, nothing is skipped, no branch
+is silent. The consumer took 28 items and released 28 buffers. The premise that
+something in this routine was failing to release is now closed -- not narrowed,
+closed, by arithmetic.
+
+What is frozen instead is `enq`: sixteen enqueues, then nothing, while `calls` keeps
+climbing. The consumer drains an empty queue forever and the stream thread waits for
+a buffer that was never queued. So the question is not why the release is missing but
+why production stopped -- and the earlier claim that "the producer did not stop"
+was made on a longer run where the count was still moving; in this run it plainly
+has.
+
+Both readings were taken from a single sample of a changing number. The lesson, again:
+watch movement, do not read a value.
+
+Next: the enqueue site's callers. `loc_000DF097` is the link; find who calls into it
+and what gates that caller. That is the first question in this whole investigation
+that the measurements actually license.
+
