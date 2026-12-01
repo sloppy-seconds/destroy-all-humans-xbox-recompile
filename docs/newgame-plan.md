@@ -7027,3 +7027,37 @@ field looks like when read at the wrong offset.
 `8176E000` from `8207C800` in the list the consumer walks? Both were handed to the same loop; one
 was initialised and one carries a sentinel fill. That difference is presumably set by whatever
 created the entry, and it is visible in the entry itself rather than in a call stack.
+
+## The bad "record" sits inside heap allocator bookkeeping (2026-12-01)
+
+A 48-dword window at `0x8207C7C0` shows what the region actually is:
+
+```
++000: 00000000 8207C788 00000038 0025E45C
++040: 820D9400 820D9430 8207C7C4 00000020 0025E45C FFFFFFFF FFFFFFFF FFFFFFFF
++06C:          ... 8207C808 00000030 0025E45C
++0A8:          ... 8207C834 00000038 0025E45C
+```
+
+`0x0025E45C` recurs at a fixed stride alongside small size fields (`0x38`, `0x30`) and pointers
+into the same block. That is a **heap chunk header pattern** -- `[owner][size][magic]` -- and the
+value `0x0025E45C` is the same one seen at `record + 0x10`.
+
+So the object the loop is walking is not a resource record at all: `0x8207C800` lands **inside
+heap allocator bookkeeping**, and the loop is reading chunk headers as a table pointer and a
+count. The "table pointer 60 bytes below the object" is a neighbouring chunk header field, and
+the "count of 32" is a size field.
+
+The `FFFFFFFF` lead dies with it: it is three dwords between chunk headers, not a poison fill,
+so "uninitialised record" is not the explanation.
+
+**This is the most economical explanation found all session, and it needs no call stack:** the
+consumer handed the resource loop a pointer into the heap allocator's own metadata instead of a
+constructed record. Everything downstream -- the aliasing at index 17, the corrupted table base,
+the `memset` to a palette address -- follows from a pointer of the wrong provenance.
+
+**Where to look next:** the value the consumer dequeued (`consumer->[0x14]`, written by the bump
+allocator as a block start). The question is what the recompiler's heap and the game's own
+allocator consider the boundary between them -- specifically whether the bump allocator is
+handing out a region the game's allocator already owns, which would put a chunk header exactly
+where a record was expected.
