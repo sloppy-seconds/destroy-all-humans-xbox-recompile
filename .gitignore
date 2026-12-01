@@ -31,8 +31,16 @@ Debug/
 Release/
 x64/
 
-# Generated recompiled code (regenerate from XBE with the recomp pipeline)
-src/recomp/gen/
+# Lifted code IS tracked, deliberately. It used to be ignored as "regenerate from
+# the XBE with the recomp pipeline", but that made every hand edit invisible: an
+# unmarked duplicated dereference at guest 0xDEBE9 sat in the lifted code and cost
+# five wrong theories before a fresh-lift control caught it (docs/arena-double-booking.md
+# 4r-4s). Tracking the output means any edit or lift change shows up in a diff.
+# Verify provenance with tools/verify_lift.sh, which re-lifts to scratch and diffs.
+#
+# NOTE for anyone publishing this repo: gen/ is mechanically derived from the retail
+# XBE and must be stripped from history before it goes public, for the same reason
+# game_files/ is excluded.
 
 # Game files (user must provide their own legally-owned copies)
 game/
