@@ -6701,3 +6701,40 @@ this one aliasing store: the "table" appearing 60 bytes below the object, the im
 installer populated the *tail* of that block, not the head. So the loop was pointed at the wrong
 end, read a bound and a table base out of unrelated loaded data, and the aliasing made the result
 fatal rather than merely wrong.
+
+## RETRACTION: "tail-allocated records / wrong end of block" is wrong (2026-12-01)
+
+The head-vs-tail dump settles it, and it goes against the conclusion two commits up:
+
+```
+head @8207C800:  820D9400  820D9430 [8207C7C4] [00000020]  0025E45C  FFFFFFFF ...
+                 +0 heap    +4 heap  +8 table   +0xC bound=32
+tail @82C02758:  00000000  00013F80  0EFEDB78  0EFEDB74 ...
+```
+
+The head is the **structured** one: two heap pointers, a table pointer, and a bound of 32. The
+tail is not a record at all. So the loop was **not** handed the wrong end of the block, and the
+"installer populated the tail, the loop read the head" story is void. That was the ninth theory
+this session to die on measurement, and it was mine from the same day.
+
+What the dump and the watchpoint do support is narrower and more mundane:
+
+- the record at `0x8207C800` is real, with `bound = 32`
+- its `+8` holds `0x8207C7C4`, i.e. `obj - 60`, and a 32-entry table needs 128 bytes, so the
+  table and the record **overlap** -- which is exactly why index 17 lands on `obj + 8`
+- the write that put `0x8207C7C4` there came from the allocator (`sub_000DA4D0`) reached through
+  a *different* consumer: `sub_000CF2F0 -> sub_0006B6F0 -> sub_000D97F0 -> sub_000DA4D0`
+
+So `0x8207C7C4` is an **allocation result** that some other path stored into this record's `+8`,
+and that allocation is adjacent to -- and if it is 128 bytes, overlapping -- the record itself.
+Healthy records get a table pointer *above* the object (`8176E000 -> 8176E550`); this one got a
+pointer 60 bytes *below* it.
+
+The question is now an allocator question, and a familiar one: **did the allocator hand out two
+overlapping blocks**, one at `0x8207C7C4` and one at `0x8207C800`? The self-aliasing store, the
+"table" 60 bytes below the object, and the fatal memset all follow from that single overlap. The
+watchpoint on the slot already shows both values arriving (`8207c7c4` then `820d9570`), which is
+consistent with two owners for one range.
+
+This is where the session's earlier "two owners for one range" phrasing -- which I also retracted
+as too strong -- turns out to have been closer than the refined version I replaced it with.
