@@ -6738,3 +6738,39 @@ consistent with two owners for one range.
 
 This is where the session's earlier "two owners for one range" phrasing -- which I also retracted
 as too strong -- turns out to have been closer than the refined version I replaced it with.
+
+## The overlap theory does not survive either (2026-12-01)
+
+Filtering the allocator's return values to the page around the record produced **zero** matches:
+`sub_000DA4D0` never returned anything in `0x8207C000..0x8207D000`. The 68 `[ALLOC]` lines in the
+log are the older bump-allocator probe, which independently flags:
+
+```
+[ALLOC] #6 BAD base: start=8207C800 arena_cur=811F1E3C mask=0000001C
+```
+
+So `0x8207C7C4` is **not** an allocation result. It is computed as `obj - 60` by whatever writes
+`obj + 8`, and the frame that the watchpoint blamed (`sub_000DA4D0`) is a line-attribution
+artefact -- the tenth instance of that failure mode, and the reason the overlap story looked
+plausible for about ten minutes.
+
+**Where this honestly stands.** Established by direct observation and still standing:
+
+1. the record at `0x8207C800` is real: two heap pointers at `+0`/`+4`, a table pointer at `+8`,
+   a bound of 32 at `+0xC`
+2. its table pointer is `obj - 60`, so a 32-entry table would overlap the record; index 17
+   therefore lands exactly on `obj + 8`
+3. the loop stores through that slot and then re-reads the table through the pointer it just
+   overwrote, obtaining `0xFF666742`, which becomes a `memset` destination and faults
+4. all ten writes to the slot are on one thread -- no race
+5. the faulting routine is a `memset` (`sub_000D51D0`), confirmed by `addr2line` on the crash RIP
+
+Not established: *why* the table pointer is `obj - 60` when healthy records get a pointer above
+the object. That is the remaining question, and every attempt to answer it from a backtrace has
+failed here.
+
+**Retractions this session, for the record:** use-after-free, allocator double-allocation, the
+capacity cap, `sub_000DA4D0` as a constructor, the lock as cause, the missing installer, counter
+underflow, the strncpy self-copy, tail-allocated records, and overlapping allocations. Ten. The
+nine that survived were all produced by watching an address and reading lifted C; the ten that
+died all involved naming a function from a backtrace line.
