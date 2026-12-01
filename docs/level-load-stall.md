@@ -860,7 +860,40 @@ pointer and a chain above `sub_0005A3C0`, and the reproduction harness is curren
 regressed.
 
 
-## 25. Method note
+## 25. The regression was environmental: vblank pacing stopped (2026-12-01)
+
+§24 recorded the reproduction as broken and unexplained. It is now explained, and it
+was **not** the probes.
+
+Control runs, no probes, no extra env:
+
+| vblank mode | result |
+|---|---|
+| `paced` (the baseline) | flips **frozen** at 371--563, `0.00 fps`, never reaches the farm |
+| `immediate` | flips advance normally (1089+), frames present |
+
+So the main loop was stalling in vblank pacing, not in the game logic. The likely
+mechanism is Wayland: an unmapped or occluded window stops sending frame callbacks, and
+a paced swap waits on them indefinitely. Nothing in the tree changed to cause it -- the
+display state did. GPU utilisation was 0 % with no stray processes, which fits: the
+process was waiting, not working.
+
+**Corrections to §24:** the icall hook was innocent; reverting it changed nothing because
+the cause was never in the tree. The `0x000DAA3F` icall numbers remain void, but for the
+mundane reason that those runs never reached the farm because the loop was stalled on
+vblank.
+
+**Practical note for future runs:** `EXTRA_ENV="RECOMP_VBLANK=immediate"` overrides the
+baseline (it is appended after `RECOMP_VBLANK=paced`, so the later assignment wins).
+If a run suddenly shows `0.00 fps` with a frozen flip count, **check the display state
+before suspecting the code** -- that cost a full detour here.
+
+Still open: with `immediate` the run presents frames but did not reach the farm within
+90 s, so the key-press schedule may need retiming for the different pacing. That is the
+next thing to settle before further stall probing resumes.
+
+
+## 26. Method note
 
 Nine explanations were offered and withdrawn. Every one of them came from reading
 lifted game code and reasoning about what it meant. Every durable fact in this
