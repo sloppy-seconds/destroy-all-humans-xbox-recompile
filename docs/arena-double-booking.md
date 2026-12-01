@@ -979,6 +979,69 @@ The probe route is cheaper and consistent with everything else in this file.
 
 Adds `tools/gdb/xemu_slot.gdb`.
 
+## 4g. Correction: the fault is a wild READ of a handed-in pointer, not a bad subscript
+
+Section 4f concluded "wild write from a corrupt subscript" from an optimised core dump. **That was
+wrong**, and the cause of the error is worth recording because it applies to every optimised core in
+this project: the values read with `info registers` were **host** registers. The translator keeps guest
+registers in C locals, and the compiler shuffles them freely, so guest `eax` was sitting in host `edx`
+and so on. The core showed `eax = 0x8B000000`, `edx = 0xAD6D08C1`; a C-level probe showed the guest
+index was `0x2E` — perfectly sane — and the garbage was in `ebx`.
+
+With probes reading the actual C locals (`dah_slot_probe`, `dah_f30a0_probe`), the real chain is:
+
+```text
+[SLOT] 51  idx=2D  ebx=826A2800   valid pointer
+[SLOT] 52  idx=2E  ebx=AD6D08C1   GARBAGE          <-- last entry before the fault
+         fault at recomp_0019.c:21929  ==  ecx = MEM32(ebx);
+```
+
+So the faulting instruction is `ecx = MEM32(ebx)` — a **read** of a pointer the function was handed,
+not a write through a bad index. The subscript was never the problem.
+
+### Where the garbage pointer comes from
+
+`sub_000F30A0` builds the argument:
+
+```asm
+loc_000F30A0:
+    eax = MEM32(esp + 4);
+    ecx = MEM32(ecx + -24);      ; <-- the pointer argument
+    PUSH32(esp, eax); PUSH32(esp, ecx);
+    ecx = MEM32(0x2745B4);
+    call sub_000CE770            ; return address 0x000F30B4
+```
+
+`dah_f30a0_probe` names the object and shows the field, only when the field is not a pointer into the
+RAM window:
+
+```text
+[F30A0] obj=82F6E85C field(-24)=E6405A53  neighbours: (-20)=82F6E8E0 (-16)=00000000 (-12)=00000007
+[F30A0] obj=82F7A4EC field(-24)=D8CA8A2C  neighbours: (-20)=82F7A570 (-16)=00000000 (-12)=00000007
+[F30A0] obj=82F7FB4C field(-24)=01498EB7  neighbours: (-20)=82F7FBD0 (-16)=00000000 (-12)=00000007
+```
+
+Three different objects, same shape: the field at `obj-24` is random-looking, while `obj-20` holds a
+sane self-relative pointer (`obj+0x84`) and the following fields are small integers. So a specific
+field is garbage in our run where hardware has a valid pointer.
+
+### Also notable
+
+The farm-path caller `0x000F30B4` (inside `sub_000F30A0`) **never appears among hardware's callers** in
+the captured window — hardware reached `sub_000CE770` only from `0x000F7282`, `0x000F2FB2`, `0x000F0891`.
+So this is not only a bad value, it may be a call site hardware does not take at all. That is the next
+thing to check on xemu, and it is a sharper question than anything earlier in this document.
+
+### Explicitly not yet explained
+
+A tempting reading is "uninitialised memory — our allocator does not zero what it hands out". Checked:
+there is no `ZERO_MEMORY` handling in the contiguous path, but the real kernel only zeroes on request
+(`bZeroMemory`), and reused pool memory is dirty on hardware too. So this is **not** established, and
+after two wrong causal theories in this file it is recorded as a hypothesis to test, not a conclusion.
+
+Adds `dah_slot_probe` and `dah_f30a0_probe` to `recomp_manual.c` (call sites reverted; bodies kept for
+re-insertion).
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena

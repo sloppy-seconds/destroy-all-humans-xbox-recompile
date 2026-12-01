@@ -436,6 +436,58 @@ void dah_arena_call(uint32_t ctx, uint32_t esp)
     fflush(stderr);
 }
 
+/* Probe for the faulting subscript at guest 0x000CE7C3.
+ *
+ * Ground truth (tools/gdb/xemu_slot.gdb) says hardware walks this table with a small counter:
+ * idx = 0,1,2...25, ecx constant at 0x00270db0, targets 0x2741b4..0x274218, ebx holding contiguous
+ * allocation pointers. Our core dump showed idx = 0x8B000000, outside the RAM window. So the table is
+ * fine and the counter is corrupt -- this logs the counter and its frame so we can see where a
+ * non-index got in.
+ *
+ * esp is passed in explicitly: the guest stack pointer is RECOMP_TLS and not reachable from here.
+ * Nothing here writes back to the caller's register locals; values are read-only arguments, so the
+ * compiler spills and reloads them across the call on its own.
+ */
+void dah_slot_probe(uint32_t esp, uint32_t eax, uint32_t ecx, uint32_t ebx)
+{
+    static unsigned n, bad;
+    uint32_t idx = eax;
+    uint32_t target = ecx + idx * 4u + 0x3404u;
+
+    /* Hardware never exceeded 25 here; anything past a page is definitionally not an index. */
+    int anomaly = idx > 0x1000u;
+    if (n >= 400u && !anomaly) return;
+    if (anomaly && bad >= 40u) return;
+    n++;
+    if (anomaly) bad++;
+    fprintf(stderr,
+            "[SLOT] %3u %s idx=%08X ecx=%08X ebx=%08X target=%08X | ret=%08X [esp+0x10]=%08X "
+            "[esp+0x18]=%08X [esp+0x1C]=%08X\n",
+            n - 1u, anomaly ? "<< BAD" : "     ", idx, ecx, ebx, target, DAH_MEM32(esp),
+            DAH_MEM32(esp + 0x10u), DAH_MEM32(esp + 0x18u), DAH_MEM32(esp + 0x1Cu));
+    fflush(stderr);
+}
+
+/* Logs the object sub_000F30A0 reads its argument pointer from.
+ *
+ * The chain, established by the probe above: sub_000CE770 faults on `ecx = MEM32(ebx)` with
+ * ebx = 0xAD6D08C1. That ebx is the second pushed argument, which sub_000F30A0 computes as
+ * MEM32(ecx + -24). So the garbage is a field at offset -24 of the object in ecx at entry here.
+ * This names the object and shows the field, and only prints when the field is not a pointer into the
+ * 64 MB RAM window -- i.e. only on the anomaly.
+ */
+void dah_f30a0_probe(uint32_t obj)
+{
+    uint32_t field = DAH_MEM32(obj - 24u);
+    int bad = field < 0x80000000u || field > 0x84000000u;
+    static unsigned n;
+    if (!bad || n >= 20u) return;
+    n++;
+    fprintf(stderr, "[F30A0] obj=%08X field(-24)=%08X  neighbours: (-20)=%08X (-16)=%08X (-12)=%08X\n",
+            obj, field, DAH_MEM32(obj - 20u), DAH_MEM32(obj - 16u), DAH_MEM32(obj - 12u));
+    fflush(stderr);
+}
+
 void dah_lock_probe_obj(uint32_t obj) { dah_lock_obj = obj; }
 
 void dah_lock_probe_result(uint32_t result)
