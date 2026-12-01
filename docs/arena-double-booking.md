@@ -271,6 +271,38 @@ constructor. What is *not* established is the encoding — the non-zero run stop
 words 0–40 are all-ones, so the page is not a plain 1-bit-per-granule array at the index assumed.
 **The next measurement is how each allocator updates that page on a grant**, not how it reads it.
 
+### The arbitration page's encoding, and which side ignores it
+
+Watchpointing the two words that cover the disputed granules settles both the encoding and the
+blame (`tools/gdb/watch_arbitration_page.gdb`, `/var/tmp/arb1`, `/var/tmp/arb2`).
+
+**Encoding: 1 bit per granule, packed into words, `0` = free, `1` = used.** At process start
+`word39 = word40 = word0 = 0`. The arena constructor's memset (`sub_000D51D0` from `sub_0019F250`)
+zeroes the page, and `sub_0019F390` — the arena's block allocator — ORs bits in as it grants:
+
+```text
+word40 -> 00000001 -> 00000003 -> 00000007 -> 0000000f -> 0000001f -> ... -> FFFFFFFF
+            #0 sub_0019F390  #1 sub_000DE580 (the carve)  #2 sub_000DC160
+```
+
+32 writes to `word40`, every one from `sub_0019F390` under the carve, marching one bit at a time.
+`word40` covers granules 1280–1311, so **granule 1284 — `0x8207C800`, the dispatcher's record array
+— is marked used by the carve**, at the fifth write (`0x1f`, bit 4).
+
+**So the block allocator marks correctly, and the page allocator does not consult.** Its base is set
+to `0x81DFA000` and it bumps upward in 4 KB steps without reading the bitmap: from `0x81DFA000` to
+grant #510's `0x8207C000` is exactly 130 pages, matching a blind bump. The carve had already marked
+granule 1284 used before that grant. That is the defect in one sentence: **the page allocator walks
+the arena by cursor and never looks at the structure that says which granules are taken.**
+
+### Second retraction: the bitmap retraction was itself wrong
+
+The note above (§4d, "the `[BM]` bitmap readings are void") was wrong in its reasoning. The
+all-ones readings were taken *during* the carve, after grants had been marked — not before — so
+they were meaningful, and `1` means used, not free. The probe was right; the interpretation written
+alongside it was not. What remains true is only that the encoding had not been established at the
+time.
+
 ### Probe defects that caused a false alarm
 
 Worth recording because both looked like findings about the game:
@@ -307,11 +339,12 @@ substantive findings above were not affected by the defects.
    title behaviour; our pool direction only moves the addresses.
 4. **What does the record array at `0x8207C800` do with block 6?** Still the original question in
    `HANDOFF.md` §3; the double-booking explains why its memory is corrupt, not what it is for.
-5. **Why do two allocators share one arena?** **Answered — they are meant to.** §4d: the page
-   allocator's base for the farm is `0x81DFA000`, the same page the arena descriptor names at `+14`.
-   The sharing is by design and the arbitration structure is that page. The defect is therefore that
-   one or both sides fails to mark or consult it. Open: the page's encoding, and what each allocator
-   writes to it on a grant.
+5. **Why do two allocators share one arena?** **Answered — they are meant to, and the arbitration
+   structure works on one side only.** The page allocator's farm base is `0x81DFA000`, the same page
+   the arena descriptor names at `+14`. The bitmap is 1 bit per granule, `0` = free, `1` = used; the
+   block allocator marks every granule it grants (granule 1284 included, watched bit by bit) and the
+   page allocator never reads it. Open: whether `sub_000D81B0` is meant to hand the page allocator a
+   bounded sub-span rather than the arena's start, and whether a console would differ here.
 
 ---
 
