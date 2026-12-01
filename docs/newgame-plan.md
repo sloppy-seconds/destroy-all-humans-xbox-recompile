@@ -6076,3 +6076,46 @@ that held it led directly to the code that produces it.
 > but it is not the origin of this value. Fourth conclusion of the session overturned, this
 > one by a direct measurement of the thing it was about.
 
+
+## The static read: the walk is two-pass, and element 0 is a placeholder (2026-12-01)
+
+Option 1 -- reading the lifted code instead of watching memory -- produced the first
+structurally clean picture of this loop, because it removed the attribution problem
+entirely.
+
+`sub_000F0CE0` is a thin wrapper, and it explains the layout that looked like corruption:
+
+```c
+eax = MEM32(esp + 4);        // caller's argument: the table pointer
+MEM32(ecx + 8) = eax;        // store it at X+8
+ecx = ecx + 0xFFFFFFE4u;     // ecx -= 0x1C
+call sub_000F09A0
+```
+
+The table pointer is written **by design** at `X+8`, and the loop's object sits at a fixed
+offset from `X`. The measured "table at `obj - 0x3C`" is consistent with `obj = X + 0x44`.
+So the table being below the object is layout, not corruption. That reading was wrong.
+
+Inside `sub_000F09A0` the walk is `base = ebp+0x24`, `count = ebp+0x28`, plus a **stride**
+taken from the frame. Logging all three at loop entry shows every array is visited **twice**,
+once with stride 0 and once with stride `0x20`:
+
+| base | count | stride | element | that element's bound |
+|---|---|---|---|---|
+| `0x8122D900` | 2 | `0` | `+0` | 0 -- placeholder, loop skips |
+| `0x8122D900` | 2 | `0x20` | `+0x20` | 7 -- real work |
+| `0x8176E000` | 2 | `0` | `+0` | 0 |
+| `0x8176E000` | 2 | `0x20` | `+0x20` | 2 |
+| **`0x8207C800`** | 2 | `0` | `+0` | **32** |
+| `0x8207C800` | 2 | `0x20` | -- | **never reached** |
+
+So element 0 of a healthy array is a placeholder whose bound is 0, and the loop's own
+`if (entry == 0) continue` makes that pass a no-op. The bad array's **element 0 carries
+bound 32**, so the placeholder pass does real work on a placeholder and dies before the
+legitimate stride-`0x20` pass can run.
+
+That reframes the question for the third time today, and this version is narrower and better
+posed than any before it: not "why is the table below the object" (it is supposed to be) but
+**why does the object at `0x8207C800` have a non-zero count where every healthy element 0 has
+zero**. The comparison is now exact: same field, same role, same position in the array, and
+healthy is 0.

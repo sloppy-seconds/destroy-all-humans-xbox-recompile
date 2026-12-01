@@ -33,6 +33,415 @@
 /* Guest memory access, for code that runs in place of a lifted function. */
 #define DAH_MEM32(addr) (*(volatile uint32_t *)((uintptr_t)(uint32_t)(addr) + (uintptr_t)g_xbox_mem_offset))
 
+extern ptrdiff_t g_xbox_mem_offset;   /* THROWAWAY: needed by the lock probe below */
+
+/*
+ * THROWAWAY DIAGNOSTIC -- level-load lock probe. Remove with the regenerated
+ * code. The lifted call sites are direct calls, so recomp_lookup_manual() is
+ * never consulted for them and this is the only way to see the values.
+ *
+ * The level load dies in a rep stosd whose destination is the return value of a
+ * resource Lock(), and that value is a palette colour (0xFF666742). The lock
+ * computes it as this->[0x10] + level. This records the object the lock was
+ * called on, then reports only the results that cannot be an address.
+ */
+static uint32_t dah_lock_obj;
+
+void dah_lock_probe_obj(uint32_t obj) { dah_lock_obj = obj; }
+
+void dah_lock_probe_result(uint32_t result)
+{
+    static int n;
+    if (result < 0xE0000000u && n++ >= 5) return;
+    fprintf(stderr, "[LOCK] result=%08X obj=%08X obj+0=%08X obj+0x10=%08X obj+0x14=%08X\n",
+            result, dah_lock_obj,
+            DAH_MEM32(dah_lock_obj), DAH_MEM32(dah_lock_obj + 0x10),
+            DAH_MEM32(dah_lock_obj + 0x14));
+}
+
+/*
+ * THROWAWAY -- catches the fill destination at the moment it is read out of the
+ * table, which is where the bad value is provably present regardless of which
+ * call produced it. The lock probe above turned out not to fire for the crashing
+ * value, so the chain assumption needs testing here instead.
+ */
+uint32_t dah_lock_vt;   /* set by the lock probe in chunk 9 */
+uint32_t dah_stored;    /* value the caller wrote into the table slot */
+uint32_t dah_storebase; /* the table base it wrote it through */
+uint32_t dah_storebase;
+void dah_store_probe(uint32_t v, uint32_t b) { dah_stored = v; dah_storebase = b; }
+
+/* THROWAWAY: which handler the completion dispatcher selects */
+void dah_sw(uint32_t idx)
+{
+    static uint32_t last = 0xFFFFFFFFu;
+    static unsigned n;
+    if (idx != last && n++ < 60) { fprintf(stderr, "[SW] idx=%u\n", idx); last = idx; }
+}
+
+/* THROWAWAY: the completion-callback dispatch target */
+void dah_icall(uint32_t t)
+{
+    static uint32_t last = 1u;
+    static unsigned n;
+    if (t != last && n++ < 50) { fprintf(stderr, "[ICALL] target=%08X\n", t); last = t; }
+}
+
+/* THROWAWAY: the wait result that selects the releasing branch */
+void dah_wprobe(uint32_t res, uint32_t handle)
+{
+    static uint32_t lr = 0xDEADBEEFu, lh;
+    static unsigned n;
+    if ((res != lr || handle != lh) && n++ < 200) {
+        fprintf(stderr, "[W] res=%u handle=%08X\n", res, handle);
+        lr = res; lh = handle;
+    }
+}
+
+/* THROWAWAY: count the two dequeue paths; silent = frees without signalling */
+/* THROWAWAY: per-(queue object, site) dequeue accounting.
+ * Splits "dequeue without release" into queue conflation vs a missed release on the
+ * queue that actually feeds the stream thread. */
+struct DahDq { uint32_t q, site, n; };
+static struct DahDq dah_dq_t[64];
+static int dah_dq_n;
+void dah_dq(uint32_t q, uint32_t site)
+{
+    static int armed;
+    int i;
+    struct DahDq *e = 0;
+    if (!armed) { armed = 1; }
+    for (i = 0; i < dah_dq_n; i++)
+        if (dah_dq_t[i].q == q && dah_dq_t[i].site == site) { e = &dah_dq_t[i]; break; }
+    if (!e) {
+        if (dah_dq_n < 64) {
+            e = &dah_dq_t[dah_dq_n++];
+            e->q = q; e->site = site; e->n = 0;
+            fprintf(stderr, "[DQ] NEW q=%08X site=%u\n", q, site);
+        } else { return; }
+    }
+    e->n++;
+    if ((e->n & 31) == 1)
+        fprintf(stderr, "[DQ] q=%08X site=%u n=%u\n", q, site, e->n);
+}
+static void dah_cnt_dump(void);
+static void dah_dq_dump(void);
+
+/* THROWAWAY: per-caller entry vs Signal() counts, split before/after the stream
+ * thread is parked on 0x48000002. Atomics only; dumped once at the fatal handler. */
+static volatile unsigned g_gate_pre[5][2];
+static volatile unsigned g_gate_post[5][2];
+static volatile unsigned g_parked;
+static volatile unsigned g_park_events;
+static volatile unsigned g_gate_snap;
+
+void dah_gate_mark_parked(void)
+{
+    unsigned i, s = 0;
+    __atomic_store_n(&g_parked, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_park_events, 1u, __ATOMIC_RELAXED);
+    /* Snapshot so the dump can report what happened during the LAST park only. */
+    for (i = 0; i < 5; i++)
+        s += g_gate_post[i][0] + g_gate_post[i][1] + g_gate_pre[i][0] + g_gate_pre[i][1];
+    __atomic_store_n(&g_gate_snap, s, __ATOMIC_RELAXED);
+}
+void dah_gate_clear_parked(void)
+{
+    __atomic_store_n(&g_parked, 0u, __ATOMIC_RELEASE);
+}
+void dah_gate_hit(unsigned idx, unsigned is_signal)
+{
+    if (idx > 4u || is_signal > 1u) return;
+    if (!__atomic_load_n(&g_parked, __ATOMIC_ACQUIRE))
+        __atomic_fetch_add(&g_gate_pre[idx][is_signal], 1u, __ATOMIC_RELAXED);
+    else
+        __atomic_fetch_add(&g_gate_post[idx][is_signal], 1u, __ATOMIC_RELAXED);
+}
+static void dah_gate_dump(void)
+{
+    static const char *nm[5] = { "DD540/DD58A", "DEDF0/DEF77", "DD4A0/DD4D6",
+                                 "DAEC0", "5A3C0" };
+    unsigned i, tot = 0;
+    for (i = 0; i < 5; i++)
+        tot += g_gate_pre[i][0] + g_gate_pre[i][1]
+             + g_gate_post[i][0] + g_gate_post[i][1];
+    fprintf(stderr, "[GATE] park_events=%u parked=%u during_last_park=%u\n",
+            g_park_events, g_parked, tot - g_gate_snap);
+    for (i = 0; i < 5; i++)
+        fprintf(stderr, "[GATE] %-14s pre=%u/%u post=%u/%u\n", nm[i],
+                g_gate_pre[i][0], g_gate_pre[i][1],
+                g_gate_post[i][0], g_gate_post[i][1]);
+}
+
+/* THROWAWAY: called from the icall path when an indirect call resolves to
+ * sub_0005A3C0 -- the single-pointer callback above the stall chain. */
+void dah_icall_watch(uint32_t va, uint32_t site)
+{
+    (void)va;
+    dah_dq(site, 6);
+}
+
+/* THROWAWAY: find the true guest VA of the single pointer to sub_0005A3C0 by
+ * scanning the image region of guest RAM. The XBE header is XOR-encrypted, so the
+ * file-offset -> VA mapping cannot be read from the file. */
+void dah_scan_5a3c0(void)
+{
+    extern ptrdiff_t g_xbox_mem_offset;
+    uint32_t va;
+    int n = 0;
+    if (!g_xbox_mem_offset) { fprintf(stderr, "[SCAN] ram not mapped\n"); return; }
+    for (va = 0x00001000u; va < 0x00400000u && n < 16; va += 4) {
+        if (*(volatile uint32_t *)((uintptr_t)va + (uintptr_t)g_xbox_mem_offset) == 0x0005A3C0u) {
+            fprintf(stderr, "[SCAN] ptr to 5A3C0 at VA %08X\n", va);
+            n++;
+        }
+    }
+    fprintf(stderr, "[SCAN] total %d\n", n);
+}
+
+/* THROWAWAY: dump the neighbourhood of the callback pointer so the table's shape is
+ * visible: how many entries, what else lives there, and whether the object seen at
+ * the sub_000DAEC0 entry (0x0022B510) is part of it. */
+void dah_dump_cbtable(void)
+{
+    extern ptrdiff_t g_xbox_mem_offset;
+    uint32_t va;
+    if (!g_xbox_mem_offset) return;
+    for (va = 0x0022B4F0u; va <= 0x0022B580u; va += 4) {
+        uint32_t v = *(volatile uint32_t *)((uintptr_t)va + (uintptr_t)g_xbox_mem_offset);
+        fprintf(stderr, "[TBL] %08X = %08X%s", va, v,
+                v == 0x0005A3C0u ? "   <-- callback to sub_0005A3C0" : "");
+        if (va == 0x0022B510u) fprintf(stderr, "   <-- object seen at DAEC0 entry");
+        fprintf(stderr, "\n");
+    }
+}
+
+/* THROWAWAY: called from the fatal signal handler so a crashing run still reports
+ * exact totals. fprintf from a handler is not strictly async-signal-safe; this is a
+ * diagnostic on a process that is about to die anyway. */
+void dah_diag_dump(void)
+{
+    dah_cnt_dump();
+    dah_dq_dump();
+    dah_gate_dump();
+    dah_scan_5a3c0();
+    dah_dump_cbtable();
+}
+
+static void dah_dq_dump(void)
+{
+    int i;
+    for (i = 0; i < dah_dq_n; i++)
+        fprintf(stderr, "[DQ] FINAL q=%08X site=%u n=%u\n",
+                dah_dq_t[i].q, dah_dq_t[i].site, dah_dq_t[i].n);
+}
+static unsigned dah_cnt_v[15];
+
+/* THROWAWAY: poor-man's watchpoint on the consumer's arena cursor. The bump
+ * allocator's walk is the thing under test -- its steps should be comparable to
+ * the entry-table offsets (0x580, 0x700, 0x880, ...). Polling a known guest
+ * address avoids the line-attribution problems in the lifted code. */
+static void dah_cursor_watch(void)
+{
+    static uint32_t last;
+    uint32_t v = DAH_MEM32(0x811F1114u);
+    if (v != last) {
+        fprintf(stderr, "[CUR] %08X -> %08X (delta %d)\n", last, v,
+                (int)(v - last));
+        last = v;
+    }
+}
+
+static void dah_cnt_dump(void)
+{
+    dah_cursor_watch();
+    fprintf(stderr, "[CNT] enq=%u/%u/%u/%u/%u deq=%u/%u rel=%u flg=%u/%u calls=%u\n",
+            dah_cnt_v[4], dah_cnt_v[10], dah_cnt_v[11], dah_cnt_v[12], dah_cnt_v[13],
+            dah_cnt_v[0] + dah_cnt_v[9], dah_cnt_v[14], dah_cnt_v[3],
+            dah_cnt_v[1], dah_cnt_v[7], dah_cnt_v[2]);
+}
+void dah_cnt(int which)
+{
+    static int armed;
+    static unsigned laststate, lastcalls, lines;
+    unsigned state = 0, i;
+    dah_cnt_v[which]++;
+    if (!armed) { armed = 1; atexit(dah_cnt_dump); atexit(dah_dq_dump); }
+    /* Sum everything EXCEPT `calls` (index 2), which climbs forever and would
+     * flood the log. Also emit every 1000 calls so the tail always shows the
+     * frozen state with `calls` still moving. */
+    for (i = 0; i < 15; i++) if (i != 2) state += dah_cnt_v[i];
+    if (lines < 3000 && (state != laststate ||
+                         dah_cnt_v[2] - lastcalls >= 1000)) {
+        laststate = state; lastcalls = dah_cnt_v[2]; lines++;
+        dah_cnt_dump();
+    }
+}
+
+/* THROWAWAY: consumer queue depth, printed only on change */
+void dah_q_probe(uint32_t pend, uint32_t c2)
+{
+    static uint32_t lp = 0xFFFFFFFFu, lc = 0xFFFFFFFFu;
+    static unsigned n;
+    if ((pend != lp || c2 != lc) && n++ < 500) {
+        fprintf(stderr, "[Q] pending=%u c13C0=%u\n", pend, c2);
+        lp = pend; lc = c2;
+    }
+}
+
+/* THROWAWAY: base + record offset that produced the bad resource.
+ * Prints the consumer too: field 0x14 of it is the arena base, so consumer+0x14
+ * is the address to watchpoint in order to catch the writer. */
+/* THROWAWAY: every guest address still holding a pointer to the recycled block.
+ * gdb's `find` over 64 MB takes minutes through ptrace; in C it is milliseconds.
+ * A hit list this small means one owner; a long list means a pool-wide reference. */
+static void dah_find_ptrs_to(uint32_t target, uint32_t lo, uint32_t hi, int max)
+{
+    int found = 0, scanned = 0;
+    for (uint32_t a = lo; a + 4 <= hi; a += 4) {
+        scanned++;
+        if (DAH_MEM32(a) == target) {
+            if (found < max)
+                fprintf(stderr, "[PTR] %08X -> %08X\n", a, target);
+            found++;
+        }
+    }
+    fprintf(stderr, "[PTR] %d hits for %08X over %d dwords\n", found, target, scanned);
+}
+
+/* THROWAWAY: guest address of the entry's arena-offset field, so it can be
+ * watchpointed. The entry passed the validity guard but its offset reads 0. */
+void dah_rec_addr_probe(uint32_t addr)
+{
+    static unsigned n;
+    if (n++ < 8)
+        fprintf(stderr, "[RECA] #%u offset_field=%08X value=%08X\n", n, addr,
+                DAH_MEM32(addr));
+    /* THROWAWAY EXPERIMENT: entries 1..7 form a strict +0x180 progression that
+     * back-extrapolates to 0x400 for entry 0, which currently reads 0. Force it
+     * and see whether the level loads. Falsifiable: if the crash survives, the
+     * zero-offset reading is not the cause. DAH_FIXENTRY=1 to enable. */
+    if (getenv("DAH_FIXENTRY") && addr == 0x828A08B0u && DAH_MEM32(addr) == 0) {
+        DAH_MEM32(addr) = 0x400u;
+        fprintf(stderr, "[RECA-FIX] %08X := 00000400 (readback %08X)\n", addr,
+                DAH_MEM32(addr));
+    }
+}
+
+/* THROWAWAY EXPERIMENT, applied at the consumer's own read so no address aliasing
+ * can hide it: entry[0]'s arena offset reads 0 where the +0x180 progression of
+ * entries 1..7 says 0x400. Force it and see if the level loads. DAH_FIXENTRY=1. */
+/* THROWAWAY, and it did not pay off: instrumenting the two stores in sub_000DA4D0
+ * that the gdb line attribution implicated showed a hot generic routine (many heap
+ * destinations, small decreasing values, plus a fixed stack slot 0x00F7FD70), not
+ * a dedicated builder of the bad object. Removed from the lifted code; kept here
+ * so the negative result is not mistaken for a missing probe. */
+void dah_ctor_probe(uint32_t dest, uint32_t val)
+{
+    (void)dest; (void)val;
+}
+
+/* THROWAWAY, negative result: instrumented at the call to sub_000DA190 to test
+ * whether the 32 seen in obj->[0xC] was this routine's capacity cap. It was not:
+ * returns were 4..18 over the first 40 calls and the cap was never reached. The
+ * cmp eax,0x20 near the store is real, but it is not where this 32 came from.
+ * Removed from the lifted code; kept as a stub so the negative is not read as an
+ * untried idea. */
+void dah_ret_probe(uint32_t v)
+{
+    (void)v;
+}
+
+uint32_t dah_rec_fix(uint32_t off)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("DAH_FIXENTRY") != NULL;
+    if (on && off == 0) {
+        fprintf(stderr, "[FIX] offset 0 -> 0x400\n");
+        return 0x400u;
+    }
+    return off;
+}
+
+void dah_rec_probe(uint32_t off, uint32_t base, uint32_t consumer)
+{
+    if (off + base != 0x8207C800u)
+        return;
+    fprintf(stderr, "[REC] off=%08X base=%08X res=%08X consumer=%08X watch=%08X\n",
+            off, base, off + base, consumer, consumer + 0x14);
+    /* gdb watchpoints are unavailable here, so identify the consumer by its
+     * header instead: dword 0 is the vtable, and a vtable constant is greppable
+     * in the lifted code, which names the constructor that writes +0x14. */
+    fprintf(stderr, "[RECH] c+0=%08X c+4=%08X c+8=%08X c+C=%08X c+10=%08X"
+                    " c+14=%08X c+18=%08X c+1C=%08X c+20=%08X c+24=%08X c+28=%08X\n",
+            DAH_MEM32(consumer), DAH_MEM32(consumer + 4), DAH_MEM32(consumer + 8),
+            DAH_MEM32(consumer + 0xC), DAH_MEM32(consumer + 0x10),
+            DAH_MEM32(consumer + 0x14), DAH_MEM32(consumer + 0x18),
+            DAH_MEM32(consumer + 0x1C), DAH_MEM32(consumer + 0x20),
+            DAH_MEM32(consumer + 0x24), DAH_MEM32(consumer + 0x28));
+    dah_find_ptrs_to(consumer, 0x00010000u, 0x10000000u, 40);   /* image, low heap, stack */
+    dah_find_ptrs_to(consumer, 0x80000000u, 0x84000000u, 40);   /* physical RAM mirror */
+}
+
+/* THROWAWAY: the getter that produced the bad resource; prints only the culprit */
+void dah_get_probe(uint32_t cont, uint32_t table, uint32_t entry)
+{
+    uint32_t res = entry + DAH_MEM32(cont);
+    if (res == 0x8207C800u)
+        fprintf(stderr, "[GET] cont=%08X base=%08X table=%08X entry=%08X res=%08X\n",
+                cont, DAH_MEM32(cont), table, entry, res);
+}
+
+/* THROWAWAY: the loop walks an array: base = ebp+0x24, count = ebp+0x28, and a
+ * stride read from the frame. The table pointer is written by design at X+8 by
+ * sub_000F0CE0, so "table below object" is layout, not corruption. The question
+ * is whether the walk lands on a real element. */
+void dah_arr_probe(uint32_t base, uint32_t count, uint32_t stride)
+{
+    static unsigned n;
+    if (n++ < 24)
+        fprintf(stderr, "[ARR] #%u base=%08X count=%u stride=%08X\n", n, base, count, stride);
+}
+
+/* THROWAWAY: who hands a resource to the loader, and from where */
+void dah_res_probe(uint32_t res, uint32_t ra)
+{
+    static unsigned n;
+    if (n++ < 300)
+        fprintf(stderr, "[RES] #%u res=%08X ret=%08X\n", n, res, ra);
+}
+
+/* THROWAWAY: what does the slot loop think its bound is, and what is the header */
+void dah_loop_probe(uint32_t obj, uint32_t bound)
+{
+    static unsigned n;
+    if (n++ < 40)
+        fprintf(stderr, "[LOOP] #%u obj=%08X bound=%u h0=%08X h4=%08X h8=%08X hC=%08X\n",
+                n, obj, bound, DAH_MEM32(obj), DAH_MEM32(obj + 4),
+                DAH_MEM32(obj + 8), DAH_MEM32(obj + 0xC));
+}
+
+void dah_fill_probe(uint32_t dest, uint32_t obj, uint32_t idx)
+{
+    if (dest < 0xE0000000u) return;
+    fprintf(stderr, "[FILL] dest=%08X stored=%08X store_base=%08X obj=%08X idx=%08X table=%08X\n",
+            dest, dah_stored, dah_storebase, obj, idx, DAH_MEM32(obj + 8));
+}
+
+/* The vtable slot the lock's virtual call actually reached. The lifted guard
+ * expects 0x000D97F0; if this differs, the guard missed and something else ran. */
+void dah_lock_probe_vt(uint32_t vt) { dah_lock_vt = vt; }
+
+/* THROWAWAY -- bisects sub_000D97F0's tail. The function returns ebx, not the
+ * sub-call result, and the probe at loc_000D980F showed every sub-call returning
+ * a good pointer. So ebx is reassigned somewhere in here. */
+void dah_tail_probe(const char *w, uint32_t v)
+{
+    if (v < 0xE0000000u) return;
+    fprintf(stderr, "[TAIL] %s -> %08X\n", w, v);
+}
+
 /* ── ICALL trace ring buffer ───────────────────────────────── */
 
 /*
