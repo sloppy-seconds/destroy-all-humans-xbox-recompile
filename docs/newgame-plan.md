@@ -6308,3 +6308,33 @@ lock's uncontended path must leave `+8`/`+0xC` alone, and only the **contended**
 queue. If that holds, the bug is "the loop reads its table and count from the same bytes the
 lock uses when it blocks", and the fix is either that the loop must hold the lock while reading
 them, or the record layout in the recompiled image is off by the size of the lock header.
+
+## Confirmed: the lock writes `+8` only when it blocks (2026-12-01)
+
+Watching a healthy record's `+8` (`0x8176E008`) for the whole run gives four writes and no
+more:
+
+```
+[H8 1-3] 07001800 / 07000000 / 00000000   sub_0019ECB0 <- sub_0019EDC0   (package byte copy)
+[H8 4]   8176e550                        sub_0019EAE0 <- sub_0019EC10   (installs the table)
+```
+
+`sub_000D97F0` -- the lock -- **never** appears. So the uncontended lock path leaves `+8` and
+`+0xC` untouched, and the bad record's `+8` holding a wait-queue link means that record's lock
+**took the contended path**.
+
+That is the root cause, and it is a single sentence: the resource loop reads its table pointer
+and entry count from the same four-byte fields the object's lock uses for its wait queue, so if
+the lock ever blocks, the loop proceeds and interprets lock internals as resource data. The
+loop does not appear to treat a failed acquisition as fatal -- it went straight on to read the
+table.
+
+Two consequences worth acting on, in order of value:
+
+1. **Find who holds that lock.** Something acquired the resource's lock and had not released it
+   when the loop tried to take it. That is very likely the same stalled producer behind the farm
+   level-load stall, which would make the crash and the stall one bug with a single fix.
+2. **Why is this record contended and the nine healthy ones not?** If contention here is an
+   artifact of the recompiler -- a wakeup that never arrives, a release path that is stubbed, a
+   thread that is never scheduled -- then fixing that removes the slow path and the crash
+   together, without touching the loop at all.
