@@ -893,7 +893,56 @@ Still open: with `immediate` the run presents frames but did not reach the farm 
 next thing to settle before further stall probing resumes.
 
 
-## 26. Method note
+## 26. `0x0022B510` is the base of a function-pointer table (2026-12-01)
+
+The runtime scan found the callback pointer's true guest VA: **`0x0022B548`** -- not the
+`0x00227B28` guessed from the file offset. The XBE header is XOR-encrypted, so
+file offset does not map linearly to VA; the guess was wrong by ~16 KB and only a
+runtime scan could settle it.
+
+Dumping the neighbourhood turned up something larger than expected. `0x0022B548` is not
+an isolated pointer -- it sits **inside a table of code addresses**:
+
+```
+0022B508 = 2E6F6675   "uo."
+0022B50C = 00676F6C   "log"      <- ASCII strings end here
+0022B510 = 0006B7E0   <-- base of the pointer table
+0022B514 = 0006B800
+0022B518 = 0006B820
+0022B51C = 000DB180
+   ...  (all entries are code addresses in 0x0005Axxx-0x000EBxxx)
+0022B544 = 0005A370
+0022B548 = 0005A3C0   <-- the callback above the stall
+0022B54C = 000DB0E0
+   ...
+0022B580 = 0005A540
+```
+
+**Why this matters:** `0x0022B510` is the value the `sub_000DAEC0` entry probe had been
+reporting 2912 times -- which I had dismissed as "a data pointer, wrong register." It is
+this table's base, and the dequeue probe independently logged it as `q=0022B510` 2241
+times. So the dispatch that gates the consumer is being handed **this table**, and the
+`5A3C0` callback is one slot in it.
+
+That reframes the gate: it is not "some upstream caller stops calling" in the abstract --
+it is a dispatcher walking a known table and stopping before, or skipping, one entry.
+
+## 27. Crash signature at the hanger (2026-12-01)
+
+With `RECOMP_VBLANK=immediate` the run now dies earlier than the farm stall -- at ~55 s,
+in the hanger:
+
+```
+fault Xbox VA = 0xD285118B   (wild; esi = 0xD285118B as well)
+in sub_00081A30+0x66
+guest stack: 0x00063A8F, 0x00065E1B
+```
+
+Same class as the earlier non-deterministic corruptions: a wild pointer, different
+address each run. Not yet connected to the table finding.
+
+
+## 28. Method note
 
 Nine explanations were offered and withdrawn. Every one of them came from reading
 lifted game code and reasoning about what it meant. Every durable fact in this
