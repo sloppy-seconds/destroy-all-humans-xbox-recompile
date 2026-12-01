@@ -7470,3 +7470,35 @@ probe on the argument to `sub_0019F390`. That is the next concrete measurement, 
 **Also corrected:** `arena_cur` in the `[ALLOC]` output is a misnomer. It prints `MEM32(esi+4)`,
 which is a list node pointer (`0x811Fxxxx`), not an arena cursor. It was never evidence of
 anything about cursor position.
+
+## The arena base is installed once, and it is the game's own choice (2026-12-01)
+
+The probe intended to read a "requested size" at `loc_000DE5BA` instead revealed something more
+useful: the value there is **not a size at all**. It fired **once** with `0x81DFA800` while the
+block probe fired 12 times -- so that call *installs the arena base*, and the 12 blocks are
+carved from it by a loop that does not pass through this site. My "requested quantity" label was
+wrong; the site is arena setup, not allocation.
+
+That pins the geometry down:
+
+```
+arena base installed   0x81DFA800        (once)
+blocks carved from it  0x81DFA800, 0x81F26800, 0x81F7C000, 0x81FD1800,
+                       0x82027000, 0x8207C800 <- the record block, 0x820A8800, ...
+general allocator      walks 0x8207C360 -> 0x8207CFB0, straight across 0x8207C800
+```
+
+**The recompiler did not hand out this arena.** The only 1 MB `MEM_RESERVE` in the run was
+satisfied at `0x00F90000..0x01090000` in the low heap, and the recompiler's heap cursor sits at
+`0x01090000` -- nothing like `0x01DFA800`, which is what `0x81DFA800` mirrors. The game chose this
+address itself and then let its general allocator walk through it.
+
+This is the third independent confirmation that the collision is guest-side: not the recompiler
+heap (cursor never reaches the range), not `NtAllocateVirtualMemory` (two benign calls), and not
+the reserve (wrong region entirely).
+
+**Where that leaves the investigation.** The mechanism is fully characterised -- two of the title's
+allocators share a region, so the record array is overwritten -- but *why* the title's general
+allocator is permitted to walk into a granted arena requires reverse-engineering that allocator's
+bookkeeping, which is a substantially larger and quite different task from anything attempted
+here. It is a real task with a real answer; it is not another watchpoint.
