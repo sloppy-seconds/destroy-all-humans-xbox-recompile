@@ -471,7 +471,7 @@ Useful environment switches: `RECOMP_WAIT_LOG=1`, `RECOMP_MISSING_FILES=1`,
 `RECOMP_APU_TRACE=1`, `RECOMP_KERNEL_LOG_BUDGET`, `RECOMP_WATCHDOG_SECS`,
 `RECOMP_FB_DUMP` (+ `RECOMP_FB_DUMP_FLIPS`), `DAH_KEYS`.
 
-Helper script: `/var/tmp/catch_stall.sh` — attaches gdb the instant the `stream.pkg`
+Helper script: `tools/catch_stall.sh` — attaches gdb the instant the `stream.pkg`
 position stops moving (0.5 s poll, 6 stable samples), dumps all-thread backtraces,
 and takes three repeated main-thread samples to distinguish "stuck" from "sampled
 here". Note gdb itself is unusable on this process (§9).

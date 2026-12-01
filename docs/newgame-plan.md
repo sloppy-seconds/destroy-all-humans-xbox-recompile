@@ -3666,7 +3666,7 @@ handler it installs; the earlier `^(int|void) ... (ucv|fault|sig)` grep found
 nothing, so the signature is different from what was assumed.
 
 
-`/var/tmp/newgame.sh` ends in a segfault by design, and the crash report names
+`tools/run_newgame.sh` ends in a segfault by design, and the crash report names
 the site precisely:
 
 ```
@@ -4123,7 +4123,7 @@ gone. **The level load still stalls at exactly 16,712,197 bytes.** The chain
 above was a genuine defect on the path, not the cause of the stall.
 
 What the stall looks like now, caught by attaching the instant the fd position
-stops moving (`/var/tmp/catch_stall.sh`):
+stops moving (`tools/catch_stall.sh`):
 
 - The game loop is alive: the per-frame manager tick `sub_0005A3C0` runs.
 - The main thread now reaches the loading state machine:

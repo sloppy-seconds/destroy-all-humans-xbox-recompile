@@ -21,6 +21,7 @@ my_xbox_game/
 │   └── ghidra_scripts/    PyGhidra export script + analysis options
 ├── third_party/xboxrecomp submodule @ v0.18.0  — do not edit
 ├── game_files/            default.xbe + disc data (gitignored except analysis json)
+├── references/            third-party docs, xemu-src, reference recomp projects
 └── src/                   main.c, recomp_manual.c
 ```
 
@@ -85,6 +86,41 @@ my_xbox_game/
    and callers come back with `esp`/`ebx`/`esi`/`edi` wrecked -- which surfaces
    much later as a garbage pointer in a completely unrelated function.
 
+## Which rasterizer, and why it matters
+
+There are **two** rasterizers and they are not equivalent. Confusing them has already produced a
+false "regression" report here.
+
+- **CPU** — `third_party/xboxrecomp/src/kernel/nv2a_pb_exec.c`. This is **the one to use.** It is
+  what `RECOMP_FB_DUMP` reads, and it renders the game correctly: blue Earth, the title-screen
+  saucer with its laser, the hanger scene.
+- **GPU** — `src/dah_gpu_sdl3.c` + `src/dah_gpu_draw.c`, SDL3/Vulkan, enabled by `DAH_GPU_DRAW=1`
+  (see `dah_gpu_sdl3.c:963`). **Deprioritized** while the farm mission start is being chased on CPU.
+  It has real defects the CPU path does not: desaturated Earth, and the title-screen saucer missing
+  with a black rectangle where it should be. Those are GPU-path bugs, not regressions.
+
+Two traps:
+
+1. `DAH_GPU_DRAW=1` leaves the CPU surface empty, so `RECOMP_FB_DUMP` writes **pure black** frames.
+   A black dump means the wrong renderer was on, not that nothing rendered. `tools/run_farm.sh`
+   deliberately omits `DAH_GPU_DRAW` for this reason.
+2. Never compare a `RECOMP_FB_DUMP` frame (CPU) against a `spectacle` screenshot (GPU) and conclude
+   something broke. Different renderers, different output.
+
+So the run command is `DAH_GPU_SDL3=1` **without** `DAH_GPU_DRAW=1`:
+
+```bash
+cd /var/home/paul/Projects/agents/dah/my_xbox_game
+env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 SDL_VIDEODRIVER=wayland \
+  SDL_ASSERT=ignore DAH_RAM_ACK=0x80774810:3 DAH_GPU_SDL3=1 \
+  RECOMP_VBLANK=immediate ./build/dah_recomp
+```
+
+Add `DAH_GPU_DRAW=1` only when deliberately working on the Vulkan back end. And **never** use
+`RECOMP_VBLANK=paced` unless Paul asks: it freezes flips at 0.00 fps through Wayland occlusion and
+looks exactly like a frozen guest. `tools/run_farm.sh` is the one exception and passes
+`EXTRA_ENV="RECOMP_VBLANK=immediate"`.
+
 ## Debugging
 
 **Before instrumenting anything, search the toolkit docs for the symptom.**
@@ -131,6 +167,40 @@ grep the offset against these tables.** A spin on an unlisted bit is a signal to
 *add a row*, not to write a handler. The tables' own comments say so: "extend as
 more handshakes turn up. A spin on a bit that is not listed still hangs."
 
+**Then check xemu -- it already implements the device.** xemu plays this game, so
+its MCPX and audio code is working reference, not speculation. You cannot port a
+device wholesale (it is a dynamic emulator: QOM devices, PCI BAR dispatch, a real
+audio backend; we flat-map 4 GB), but **per-register semantics** port cleanly and
+that is exactly what the tables above carry.
+
+```bash
+grep -rn "<offset or bit name>" references/xemu-src/hw/xbox/mcpx/apu/ \
+                                references/xemu-src/hw/audio/ \
+                                references/xemu-src/hw/xbox/mcpx/aci.c
+```
+
+**Start there for any audio spin.** `hw/audio/ac97.c` holds the real bus-master
+semantics (`CR_RR`, `reset_bm_regs`, `nabm_writeb`); `hw/xbox/mcpx/aci.c` gives
+the address map (NABM at ACI+`0x100`, and `MKREGS(SO, SO_INDEX*16)` with
+`SO_INDEX=7` puts `SO_CR` at `0x7B`, so guest `0xFEC0017B` is the SPDIF channel's
+control register). One lookup there settled in minutes what probing had not.
+Caveats so it is not over-trusted: only 4 of 8 bus-master channels are wired
+(`PI`/`PO`/`MC`/`SO`), `aci.c` has a commented-out BAR block and a `// FIXME`
+vmstate, and `DEBUG_AC97` is compiled off.
+
+**`RECOMP_AUDIO_HOST=1`** (or `RECOMP_APU_TRACE`) prints `[AUDIO-HOST]` once a
+second: `starves starved_ms underruns pending_ms q_min refused gap_max_ms
+trap_spells`. Those are **cumulative** -- read the delta between lines, never a
+single snapshot (the usual mistake here). `pending_ms` negative means the device
+still has data; positive and climbing means it is running dry.
+
+**And search xboxdevwiki.net.** It has per-device pages (`APU`, `DSP`, `ACI`,
+`NV2A`, ...) with register-level detail nobody else bothered to write, and is
+often the only source that names a register at all. Third party, not gospel --
+`[FIXME]` and `[citation needed]` are scattered through it, and `/DSP` says of
+itself "very incomplete and not much was tested on hardware either". Trust order
+is in the reference notes below.
+
 **On any hang, run the watchdog before writing a probe.**
 
 ```bash
@@ -161,6 +231,52 @@ The ones that have already cost us time:
 | `technical/xemu-debugging.md` | hardware watchpoints against real hardware |
 | `xbox_memory_layout.c` tables | `NV2A_ACK` / `NV2A_IDLE` / PFIFO `DMA_PUT→GET`: the sanctioned fix for a GPU handshake spin |
 | `references/.../work/dah-recomp/INTERNAL_BRINGUP.md` | what the reference project actually achieved — "interactive main menu at 30 FPS: **not yet achieved**", "never menu evidence". Read it before treating their README as a solved problem |
+| `references/xbox.Rmd.md` | third-party prose architecture tour. **No register tables** — do not go to it for offsets. Go to it for the *block split*: the APU "is responsible for processing audio data, but can't output sound directly"; that is the **Audio Controller Interface (ACI)**, which "reads audio data from RAM" and outputs PCM. i.e. APU and AC'97 are two devices, and a spin in one is not a bug in the other |
+
+### Third-party references — how to use them
+
+`references/xbox.Rmd.md` is a well-written community architecture explainer, saved
+2026-12-01. It is **not** a hardware reference and must not be quoted as gospel: it
+has no MMIO offsets, no bit definitions, and its register-level claims are absent
+rather than wrong. Its value is that it names the *hardware blocks and their
+responsibilities*, which is exactly the layer where we keep choosing the wrong one
+to fix. Cross-check any claim it makes against `xbox_memory_layout.c` comments or
+`references/xemu-src`.
+
+It is also the cheapest confirmation that MCPX is a rebadged nForce MCP, which is
+why the audio controller's bus-mastering registers follow the Intel ICH AC'97
+nAABM layout rather than anything Microsoft-invented.
+
+### xboxdevwiki.net — `APU`, `DSP`, `ACI`
+
+https://xboxdevwiki.net has real register-level pages, and it is the only
+third-party source that names the ACI channel bases. Also **not gospel**: the APU
+page is littered with `[FIXME]` and `[citation needed]`, and the DSP page says of
+itself *"This section is very incomplete and not much was tested on hardware
+either"*. Trust order for audio: **measured guest behaviour > `xbox_memory_layout.c`
+> xemu > xboxdevwiki > xbox.Rmd.md**.
+
+What it gets right that we had only inferred:
+
+- **`/ACI`**: the Xbox ACI "provides AC97", is "similar to the **AMD-768 ACI**, but
+  it is accessed through **MMIO** instead" — which is exactly why it sits in our
+  `0xFEC00000` aperture rather than in PCI IO space. Register addresses it lists:
+  **`0x110` PCM** and **`0x170` SPDIF**. So a control byte at `0xFEC0017B` is
+  `0x170 + 0x0B` = the **SPDIF** channel, and the channel table the title walks
+  (`0x10`, `0x70`, … at guest `0x20A158`) is PCM and SPDIF, not three PCM
+  channels. The AMD-768 datasheet (archived link on that page) is the authority
+  for the control/status bit definitions.
+- **`/ACI`**: "AC97 is only used to receive buffers from the APU" — one-way. It is
+  not the owner of the audio pipeline, so an ACI spin is a missing acknowledge, not
+  a missing device.
+- **`/APU`**: "The APU does only audio-processing but no audio output. Hence, one of
+  the DSPs typically uses programmable DMA to transfer the finished audio to system
+  memory, where it can be read by other components (such as AC97)." Confirms the
+  chain our stubbed GP/EP short-circuits.
+
+Useful tooling it links: `JayFoxRox/xbox-tools` `python-scripts/aci.py` (dump ACI
+registers and AC97 input buffers) and the APU register / voice buffer scripts —
+better reference for "what does real hardware put here" than reading xemu alone.
 
 Disassembly and probes are for what the docs do not cover, not for what has not
 been looked up yet. Two tells that the answer is written down: a probe returns
@@ -200,6 +316,45 @@ The pattern, every time:
 6. **No arbitrary `sleep` guesses.** If there is no sentinel to wait on, there is
    no reason the run should be in a live terminal at all -- run it in `bash` with
    a timeout and read the log.
+7. **Repro scripts live in `tools/`, never in `/var/tmp`.** A procedure that only exists
+   outside version control gets lost, and then someone re-derives it badly from scratch.
+   `/var/tmp` is for *output* (logs, dumps, frames), not for the scripts that produce it.
+   The canonical drivers are `tools/run_newgame.sh` (PRESS START then NEW GAME) and
+   `tools/run_farm.sh` (LOAD GAME path to the Turnipseed Farm level load). Note they use
+   **different key sequences** -- the farm script's timings will not start a new game.
+
+### Screenshots on this runtime
+
+The `capture_screenshot` tool **does not work in this session** -- it returns
+`Could not determine a supported screenshot backend for this session Backend:
+unknown`, because the agent shell has no `WAYLAND_DISPLAY` and no
+`XDG_CURRENT_DESKTOP`. Do not conclude screenshots are impossible from that.
+
+Compositor is `kwin_wayland` (KDE Plasma). `grim` is not installed, `wlr-randr`
+fails ("compositor doesn't support wlr-output-management-unstable-v1"), and
+ImageMagick's `import -window root` cannot open a display. What works:
+
+```bash
+env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
+    spectacle -b -n -o /var/tmp/<dir>/shot.png
+```
+
+**The gotcha that makes this look broken: `spectacle -b` returns immediately and
+writes the file asynchronously.** Exit code 0 means nothing yet, and an `ls` in
+the same command sees no file and reads as a failure. Wait, then verify:
+
+```bash
+sleep 2; identify /var/tmp/<dir>/shot.png
+```
+
+The capture is the whole display (2560x1440) and the game window is a small part
+of it, so crop before reading it if you need detail:
+`convert shot.png -crop WxH+X+Y +repage game.png`.
+
+For "is the game actually rendering", prefer the emulator's own dumps to a desktop
+capture -- they show what the GPU wrote rather than what the compositor
+composited: `DAH_GPU_DUMP=<path-prefix>` with `DAH_GPU_DUMP_EVERY=<n>` (and
+`DAH_GPU_DUMP_TARGET`) write render targets as `.ppm`.
 
 ### gdb specifics on this runtime
 
@@ -244,6 +399,8 @@ Step 2's `*_analysis.json` must sit next to the XBE — Step 3 auto-detects it.
 | TLS | index `0x00270948`, zero_fill 144 |
 | functions | 11,739 disasm · 14,031 after func_id · 409 named |
 | internal codename | `ufo` (grep strings for it) |
+| MCPX apertures | `0xFE800000` APU (512K, trapped → emulated APU) · `0xFEC00000` AC'97 / ACI bus-master (nAABM) · `0xFED00000` USB · `0xFEF00000` NIC |
+| AC'97 channel control byte | NABM + channel base + `0x0B`; **bit 1 = RR, "Reset Registers"**. Channel bases: `0x110` PCM, `0x170` SPDIF (xemu `SO_INDEX=7`), so `0xFEC0017B` = SPDIF `SO_CR`. Titles raise RR, read it back *once*, and spin on that stale register. **RR must never be deposited** -- `ac97_posix_wr` applies xemu's rule at deposit time; `ac97_clear_reset_bits` is only a backstop |
 
 ## Known gaps
 
