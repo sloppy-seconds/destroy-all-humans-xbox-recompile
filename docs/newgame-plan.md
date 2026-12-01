@@ -4636,6 +4636,32 @@ that confirmed it, which is the only reason the confirmation means anything. Eve
 earlier conclusion in this chain was stated after the fact and three of them were
 wrong.
 
+## Which half is wrong: the index, not the base (2026-12-01)
+
+Dumping the table at `0x8207C7C4` from the core settles it:
+
+```
+0x8207C7C4: 820d9450  820d9480  820d94a0  820d94d0   slots 0-3
+0x8207C7D4: 0  0  0  0
+0x8207C7E0: 0  820d94f0  0  0                        slot 7
+0x8207C7F0: 0  0  0  0
+0x8207C800: 820d9520  820d9540                       <- obj
+```
+
+Five populated pointers, all inside the first eight slots, then zeros, then the
+object. The table is about eight entries long. The code writes slot **17**.
+
+So the base was fine and the index is out of bounds: slot 17 is nine entries past
+the end of the table, which is exactly where `obj + 8` sits. The colour was never
+the mystery -- the write went off the end of an array and clobbered the next
+allocation's header, and the read-back picked up whatever palette data was
+already there.
+
+That makes the remaining question a normal one: where does `edi = 0x11` come from,
+and why is it larger than the resource's slot count. The lock was called with
+`0xC` pushed as an argument, which is a different number again, so the two are not
+simply the same value passed through.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
