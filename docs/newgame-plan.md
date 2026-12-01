@@ -6338,3 +6338,40 @@ Two consequences worth acting on, in order of value:
    artifact of the recompiler -- a wakeup that never arrives, a release path that is stubbed, a
    thread that is never scheduled -- then fixing that removes the slow path and the crash
    together, without touching the loop at all.
+
+## Correction: the lock write is incidental -- the table was never installed (2026-12-01)
+
+Sequencing **every** write to the bad record's `+8` (`0x8207C808`) rather than only the one
+value that looked suspicious reorders the whole story:
+
+```
+1-3  texture decode      sub_0020AB70 memmove, sub_0020D880
+4    fill routine        sub_000D5200
+5-8  package byte copy   sub_0019ECB0: 52e9db00 -> 52e90000 -> 52000000 -> 00000000
+9    lock / queue insert sub_000DA4D0: 8207c7c4
+10   the loop itself     sub_000F09A0: 820d9570   (writes back at table+0x44 == obj+8)
+```
+
+Put beside the healthy record's `+8`, which received package copy and then **`sub_0019EAE0`
+installing the real table `0x8176E550`**, the difference is not the lock at all:
+
+| | healthy `+8` | bad `+8` |
+|---|---|---|
+| package byte copy | yes | yes |
+| **table installed** | **yes -- `sub_0019EAE0`** | **never** |
+| later writes | none | lock queue link, then the loop's own write-back |
+
+So the defect is a **missing initialization**: the resource record at the arena base was never
+given a table by `sub_0019EAE0`/`sub_0019EC10`, so the slot still held raw loaded data when the
+loop read it. The lock's contended-path write happened afterwards into a field that should
+already have held a table pointer -- it is a bystander, not the cause.
+
+The lock finding is still worth keeping: it explains why the value that ended up in the slot
+looks like a queue link rather than random bytes, and it explains why a healthy record is never
+touched by the lock at all. But the question to chase is now: **why did the table installer
+never run for this record?** That is a load/registration question, not a locking one.
+
+Method note, fifth instance of the same lesson: a watchpoint conditioned on a suspicious value
+finds one write and invites a story about it. Watching the field unconditionally and taking the
+whole sequence is what showed the missing step. Condition on value to *confirm*; watch all
+writes to *understand*.
