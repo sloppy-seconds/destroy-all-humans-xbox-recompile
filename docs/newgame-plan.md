@@ -4147,3 +4147,48 @@ Retracting an earlier note: the stall position is **deterministic** at
 16,712,197 across every run. "Varies between runs" compared it against
 11,594,044, which was the menu stream going idle, not a level load. A
 deterministic offset points at data, not a race.
+
+## The crash destination is a colour, not a corrupted pointer (2026-12-01)
+
+Searching the `0x8xxxxxxx` mirror in the core for the fill destination
+`0xFF666742` finds it as live data, inside a run of values that are unmistakably
+a palette:
+
+```
+0xff6e714a  0xff646444  0xff585637  0xff6d6e47
+0xff5c5c3b  0xff6c6c48  [0xff666742]  0xff676744
+0xff6d704d  0xff515339  0xff494831  0xff494830
+```
+
+All opaque, all the same olive family. `0xFF666742` decodes as ARGB
+A=255, RGB=(102,103,66). So the `rep stosd` in `sub_000D51D0` was handed a
+colour where it wanted an address.
+
+That changes the shape of the bug. It is not memory corruption and it is not a
+missing subsystem -- it is a value of the wrong kind reaching a register, which
+points at the recompiled code rather than at the emulator's device models.
+
+Ruled out on the way here, each by a measurement rather than by reasoning:
+
+- **Not data from the package.** The value appears zero times in `stream.pkg`,
+  `resident.pkg`, `discard.pkg` and `farm.dir`.
+- **Not an unresolved indirect call.** The feedback reports
+  `guarded arms hit=22372 missed=19`, but a guard miss falls through to
+  `RECOMP_ICALL_SAFE_AT`, which resolves dynamically, and an unresolvable target
+  returns `eax=0` and logs. There are no such logs in the run, and a miss yields
+  NULL, not a colour.
+- **Not audio.** `g_state->vp.voice_locked` is all zeroes at the crash -- no
+  voice was ever submitted -- while `ep_frame_div` is 91171, so the APU loop is
+  alive. Audio initialisation now succeeds; the game dies before it plays
+  anything.
+
+Caveat, stated plainly: this proves the value exists as palette data in guest
+memory, which is strong evidence for a wrong-kind-of-value bug. It is not a
+trace showing the fill read it from that address. The next step is to catch the
+write: `esi = this->[0x24] + ecx` and the destination is `esi+4`, so finding
+which guest word holds the colour at the moment of the fill gives an address to
+put a hardware watchpoint on.
+
+Also note the earlier crash addresses (`0xF800F804`, `0xA00FA013`) do **not**
+look like colours, so "the destination is always a stray data value" is not yet
+established for every crash site.
