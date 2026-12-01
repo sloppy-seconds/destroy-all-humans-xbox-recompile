@@ -1216,6 +1216,45 @@ both sides over the same window and the first differing state is the answer, wit
 runs or reproduce a race. That is the expensive instrument we have been avoiding, and it is now the right
 one rather than a coin flip.
 
+## 4l. We take the whole path 3 times where hardware takes it 9–17 — this is not a bad value
+
+Logging **every** `sub_000F30A0` call rather than only the anomalous ones changes the shape of the
+problem entirely.
+
+```text
+ours:      3 calls,  every one from caller 0x000DEBF4
+hardware:  9 calls in one captured session, 17 implied by the walk capture in another,
+           also every one from caller 0x000DEBF4
+```
+
+Same caller, wildly different count. The three calls we do make account exactly for the three EMPTY
+entries at idx 44/45/46 seen earlier — so nothing is hidden, we simply **do not go around this loop often
+enough**.
+
+That inverts the framing used since 4f. There is no corrupt value to explain; there is a producer that
+runs three times where it should run a dozen-plus. The tagged value at `obj-24` is what the field
+contains when the object has not been filled — which is exactly what you would expect from a path that
+was entered before its inputs arrived, or that stopped early.
+
+### What to chase now
+
+One level up: the function containing call site `0x000DEBF4`. On hardware it drives a dozen-plus
+iterations; in our run three. Candidate explanations, all checkable by counting at that call site:
+
+1. A loop whose trip count depends on a count read from a header, directory, or stream — we would be
+   seeing a smaller count.
+2. A callback/registration list that is shorter in our run because fewer items were registered earlier.
+3. An early exit: a branch taken on the third iteration that hardware does not take.
+
+(3) is the most likely and the cheapest to confirm — if the third call is followed by the caller
+returning rather than looping, that is an early exit and the next question is the branch condition.
+
+### Method note
+
+Every prior theory in this file examined the *value* at the divergence point. The count was visible the
+whole time and nobody counted. Logging the full sequence rather than a filtered anomaly is the
+cheapest instrument in this toolkit and produced the first structural finding of the investigation.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena

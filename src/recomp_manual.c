@@ -476,16 +476,22 @@ void dah_slot_probe(uint32_t esp, uint32_t eax, uint32_t ecx, uint32_t ebx)
  * This names the object and shows the field, and only prints when the field is not a pointer into the
  * 64 MB RAM window -- i.e. only on the anomaly.
  */
-void dah_f30a0_probe(uint32_t obj)
+/* Logs EVERY sub_000F30A0 call, not just the anomalous ones.
+ *
+ * Purpose: find the first entry where our sequence and hardware's diverge. The comparison at the fault
+ * site (docs 4j) already differs at the first farm-path call, so the divergence starts earlier and the
+ * whole sequence is needed, not just the bad values. esp is passed to recover the caller, which is at
+ * [esp] on entry here.
+ */
+void dah_f30a0_probe(uint32_t esp, uint32_t obj)
 {
-    uint32_t field = DAH_MEM32(obj - 24u);
-    int bad = field < 0x80000000u || field > 0x84000000u;
     static unsigned n;
-    if (!bad || n >= 20u) return;
-    n++;
-    fprintf(stderr, "[F30A0] obj=%08X field(-24)=%08X  neighbours: (-20)=%08X (-16)=%08X (-12)=%08X\n",
-            obj, field, DAH_MEM32(obj - 20u), DAH_MEM32(obj - 16u), DAH_MEM32(obj - 12u));
-    fflush(stderr);
+    if (n >= 200u) return;
+    uint32_t field = DAH_MEM32(obj - 24u);
+    fprintf(stderr, "[F30A0] %3u obj=%08X f(-24)=%08X caller=%08X (-20)=%08X (-16)=%08X (-12)=%08X\n",
+            ++n, obj, field, DAH_MEM32(esp), DAH_MEM32(obj - 20u), DAH_MEM32(obj - 16u),
+            DAH_MEM32(obj - 12u));
+    if ((n & 7u) == 0u) fflush(stderr);
 }
 
 void dah_lock_probe_obj(uint32_t obj) { dah_lock_obj = obj; }
