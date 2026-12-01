@@ -6833,3 +6833,35 @@ relocation entry that should have written `obj + 8` present in the table at all?
 bounded by `MEM32(esi + 4)`, so either the entry is missing from the relocation table, or the
 table was processed against a different base. Both are properties of the loaded data, and the
 probe already logs every `(dest, value)` pair the pass writes.
+
+## Closing finding: the relocation pass never writes this record's `+8` (2026-12-01)
+
+Three independent measurements agree, and together they answer the question that was open all
+session:
+
+1. the relocation probe recorded **zero** writes in `0x8207C800..0x8207C900`
+2. the slot watch on `0x8207C808` recorded ten writes, **none** from the relocation pass -- they
+   are texture data, zeroed package bytes, the lock's queue link, and the loop's own store
+3. forcing the dispatcher onto the head path, which is the branch that would make the relocation
+   base this block, **did not change the outcome**
+
+So the relocation entry that should have installed a pointer at `obj + 8` is **absent from the
+relocation table**, and the record's `+8` is left holding whatever the loader and the lock put
+there. The loop then reads that as a table pointer.
+
+This is the end of what the instrumentation can settle without the game's own format
+documentation. What remains is a data question, not a code question: the relocation table for
+this section genuinely has no entry for offset `0x8`, where the equivalent healthy sections do
+(the healthy record's `+8 = obj + 0x550` is exactly such an entry, `ebx = 8`, `edx = 0x550`).
+
+Two possibilities, and distinguishing them needs the package format rather than more probes:
+
+- the recompiler extracted or sized this section's relocation table short, so the entry exists in
+  the package but never reached the table the pass iterates (bounded by `MEM32(esi + 4)`)
+- the section is genuinely unrelocated here and the loop's expectation that `+8` holds a pointer
+  is wrong for this record type -- i.e. the loop was handed a record it should not have processed
+
+**Recommended next step, concretely:** compare `MEM32(esi + 4)` (the relocation count) and the
+full `(offset, value)` table for the healthy section against the same fields for this one. Both
+are already reachable from the existing probe's `esi`. If the counts differ from what the package
+declares, the defect is in the recompiler's extraction, which is a fixable bug with a clear owner.
