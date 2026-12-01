@@ -609,7 +609,43 @@ handshake that has its own condition -- and that condition, not the consumer's f
 is what stopped firing.
 
 
-## 17. Method note
+## 18. The release event has seven setters, all on the main thread (2026-12-01)
+
+No new instrumentation: the existing `RECOMP_WAIT_LOG` line already carries `esp=`, and
+stack depth distinguishes call sites. Grouping the 89 releases on `0x5A000020`:
+
+```
+42  esp=0x00F7FC60   tid=1003
+28  esp=0x00F7FCD8   tid=1003
+ 8  esp=0x00F7FBAC   tid=1003
+ 4  esp=0x00F7FC7C   tid=1003
+ 4  esp=0x00F7FBD0   tid=1003
+ 2  esp=0x00F7FBC0   tid=1003
+ 1  esp=0x00F7FC04   tid=1003
+```
+
+Sums to 89. **Seven distinct call frames, every one on tid 1003.** So:
+
+- The stream thread's release event is signalled **exclusively by the main thread**,
+  from at least seven different code paths -- not a dedicated ack from
+  `sub_000DEDF0`. The largest group (42) is not even the one `rel` was counting (28).
+- **Zero releases occur after the stream thread's 90th START.** Not "few" -- none,
+  from any of the seven. The main thread keeps running for the rest of the log and
+  stops signalling this event from every path that ever signalled it.
+
+That last point reframes the stall again. It is not that one setter stopped; it is
+that **all seven stopped together**, while the thread that hosts them continues to
+run the game loop, render frames, and take MMIO faults. Seven independent call sites
+in one thread do not stop by coincidence. The likely shape is a single upstream
+condition -- a state field, a queue that is now empty of a particular kind of item, or
+a phase flag -- that gates entry to the whole region these seven live in.
+
+Next: name the seven sites. The stack-window dump (`1c2820a`) gives 12 words of guest
+stack per bridged `SetEvent`; run it and map each `esp` group to a return address, so
+"all seven stopped" can be tested against "one gate stopped".
+
+
+## 19. Method note
 
 Nine explanations were offered and withdrawn. Every one of them came from reading
 lifted game code and reasoning about what it meant. Every durable fact in this
