@@ -174,6 +174,88 @@ run is needed to decide this; it is measured.
 
 ---
 
+## 4d. The second owner of `0x8207C800` is a package-described region
+
+§4c concluded the overlap is inherent but did not name the second party. It is now named, and it is
+not another arena grant.
+
+**The sub-allocator.** Descriptor `0x0025E45C` is a bump allocator whose fields were read directly
+(`[DESC]`, `src/recomp_manual.c`):
+
+| field | value | meaning, from the writes observed |
+|---|---|---|
+| `+04` | `81DFA000` | same page as the farm arena's `+14` (see caveat below) |
+| `+08` | `8207D000` | region limit |
+| `+0C` | `8207C808` → `8207C834` | cursor, advancing `0x2C` per grant |
+| `+10` | `0000089C` → `00000870` | remaining, shrinking `0x2C` per grant |
+
+It is installed by `sub_000DA3A0` (`recomp_0021.c:4695` limit, `:4699` cursor), reached from
+`sub_000D97F0`, which does not obtain the region from an arena at all:
+
+```text
+edi = MEM32(esi + 0x98)      region base  <- package/stream object field
+call sub_000D81A0            limit check
+call sub_000D81B0(edi)       eax = size available
+sub_000DA3A0(eax, eax+edi)   installs [edi, edi+eax) as [cursor, limit)
+```
+
+The installed region was `[0x8207C000, 0x8207D000)` — `0x1000`, spanning granules 1283 and 1284.
+Granule 1284 is carve block #6's first granule, i.e. the dispatcher's record array. So the two
+owners of `0x8207C800` are a carve-assigned block and a package-described region.
+
+**The region is arena-relative, not absolute.** Bottom-up put the sub-heap's first grant at
+`0x81E98040`; top-down put it at `0x82387040` — a delta of exactly `+0x4EF000`, the same as the
+arena base shift. This is the mechanism behind §4c: both parties translate together, so no pool
+placement can separate them. §4c's conclusion stands, but for a reason — not because placement is
+arbitrary, but because both consumers are anchored to the same base.
+
+**The quantitative discrepancy.** Within the arena, the package region sits at offset `0x281800`
+(granule 1283) while the carve's boundary is at `0x282000` (granule 1284) — one granule apart,
+identically in both placements. That is the collision in one line. It is *not* yet attributable:
+the `[ALLOC]` starts are not contiguous (cumulative strides account for 1026 granules against an
+observed 1284), so roughly 258 granules of other arena activity lie in between and either party
+could be the one out of place.
+
+### Corrections to earlier sections
+
+Two claims in this document were produced by probes that were themselves defective.
+
+1. **The `[BM]` bitmap readings are void.** At carve block #1 — before any grant — `word[0]`
+   through `word[40]` already read `FFFFFFFF`, and granules 1283/1284 read 1. A field that is
+   all-ones before anything was granted carries no information about grants. The page at
+   `0x81DFA000` is not a plain granule bitmap: non-zero bytes stop at offset 388 while words 0–40
+   are all-ones, so it holds more than granule state and the indexing used here was wrong.
+   *Nothing should be concluded from it until its format is actually established.*
+2. **"Both allocators share one bitmap" is weaker than stated.** `0025E45C+04` and
+   `0025E7EC+14` do both equal `0x81DFA000`, but with the page's role unestablished this should be
+   read as "both reference the same header page", not as a shared free-list.
+
+### Probe defects that caused a false alarm
+
+Worth recording because both looked like findings about the game:
+
+- **Unsigned underflow inside the probe.** The `[BM]` window was `idx-4 .. idx+4`; at `idx = 0`
+   the lower bound wrapped to `0xFFFFFFFC`, the probe read unmapped memory and killed the process
+   *inside the probe*. The visible symptom was `[ALLOC]` collapsing from 172 grants to 1, which
+   reads as "the carve stopped early" — a game behaviour — not "my probe segfaulted". Fixed by
+   clamping the window.
+- **Register clobber at a probe site.** The `[DESC]`/`[BM]` carve probe sits immediately before
+   `MEM32(edx+0x14) = ebx` with `edx`/`ebx` live across it. A call there goes through the ABI and
+   destroys caller-saved registers. The pre-existing `dah_alloc_probe` at the same site survives
+   without saving, because the compiler happens to reload — which is not something a probe
+   watching that exact write may rely on. All probes at that site now save and restore explicitly.
+
+After both fixes, `ALLOC=172` and every observation in this section reproduces unchanged, so the
+substantive findings above were not affected by the defects.
+
+### What has *not* been observed
+
+`MEM32(stream_obj + 0x98)` — the value that positions the whole collision — has never been seen
+being written. That is the next input worth instrumenting, and the reference project's
+`[DAH-BLOCK-CB]`/`[DAH-STREAM-CB]` package callbacks are the ready-made map for it.
+
+---
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** Same site, same size, different base, ~2,400 log lines apart
@@ -190,6 +272,10 @@ run is needed to decide this; it is measured.
    title behaviour; our pool direction only moves the addresses.
 4. **What does the record array at `0x8207C800` do with block 6?** Still the original question in
    `HANDOFF.md` §3; the double-booking explains why its memory is corrupt, not what it is for.
+5. **Which party is out of place by one granule?** §4d pins the package region at arena offset
+   `0x281800` and the carve boundary at `0x282000`, but ~258 granules of other arena activity sit
+   between the accounted strides and the observed boundary, so neither can yet be blamed. Resolving
+   this needs `stream_obj+0x98` observed at the moment it is written, not read after the fact.
 
 ---
 

@@ -50,12 +50,139 @@ extern ptrdiff_t g_xbox_mem_offset;   /* THROWAWAY: needed by the lock probe bel
  */
 static uint32_t dah_lock_obj;
 
+/* DIAGNOSTIC: dump an allocator descriptor at the moment it grants an address of interest.
+ *
+ * The claim under test is one line of allocator state. Two grants from the farm arena overlap:
+ *   carve  block #6  = 0x8207C800   (sub_0019F390 via sub_000DE580, descriptor at recomp_0021.c:17667 esi)
+ *   lock   blocks     = 0x8207C7D0, 0x8207C820, ... (sub_000DA4D0 via sub_000D97F0, descriptor esi)
+ * and the lock headers were watched landing on top of the package data the carve had just
+ * loaded into block #6 (rw2 hits 4-14 = sub_0019ECB0 fill, hits 15-17 = sub_000DA4D0 headers).
+ *
+ * So: do these two descriptors describe the same arena, and do they disagree about who owns
+ * the granule at 0x8207C800? Header words are dumped raw because the field layout was inferred
+ * from the constructor (granule, units-1, base, shift, mask, bitmap) and the carve's own
+ * context object does not match it -- so let the data say which object is the arena.
+ */
+void dah_desc_dump(const char *tag, uint32_t desc, uint32_t addr)
+{
+    static unsigned n;
+    int i;
+    uint32_t w[10];
+    if (n++ > 40u) return;
+    for (i = 0; i < 10; i++) w[i] = DAH_MEM32(desc + (uint32_t)i * 4u);
+    fprintf(stderr, "[DESC] %-5s desc=%08X addr=%08X |", tag, desc, addr);
+    for (i = 0; i < 10; i++) fprintf(stderr, " +%02X=%08X", i * 4, w[i]);
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
+/* DIAGNOSTIC: read the arena bitmap around a granted address, using the layout that the
+ * descriptor dump confirmed exactly (0025E7EC: +00 granule 0x800, +04 units-1 0x13FF,
+ * +08 base 81DFA800, +0C shift 11, +10 mask 0x7FF, +14 bitmap 81DFA000).
+ *
+ * The arithmetic that makes this worth reading:
+ *   granule(0x8207C7D0) = (0x8207C7D0 - 0x81DFA800) >> 11 = 0x503   -> 0x8207C000..0x8207C800
+ *   granule(0x8207C800) =                                       0x504   -> 0x8207C800..0x8207D000
+ * The sub-allocator's own limit field (0025E45C+08) is 0x8207D000 -- the END of granule 0x504,
+ * while its first grant was 0x8207C7D0, inside granule 0x503. So either the arena handed that
+ * sub-allocator two granules and then re-granted 0x504 to the carve, or the sub-allocator's
+ * limit is one granule too far and it bumps into a live neighbour.
+ *
+ * Both encodings are printed because the bitmap is memset as a block and its element width was
+ * not established: 5120 granules in a 0x800-byte page fits 1 bit each (640 B) but not 1 byte
+ * each, so bits are expected -- but "expected" is what this checks.
+ */
+void dah_bitmap_dump(const char *tag, uint32_t desc, uint32_t addr)
+{
+    static unsigned n;
+    uint32_t gran = DAH_MEM32(desc), units = DAH_MEM32(desc + 4), base = DAH_MEM32(desc + 8);
+    uint32_t shift = DAH_MEM32(desc + 0xC), bm = DAH_MEM32(desc + 0x14);
+    int i;
+
+    if (n++ > 16u || gran == 0u || shift > 31u || bm < 0x80000000u || addr < base) return;
+    {
+        uint32_t idx = (addr - base) >> shift;
+        uint32_t nz = 0, first = 0xFFFFFFFFu, last = 0;
+        /* Census first: if the bitmap is entirely zero the arena is not using it for these
+         * grants and every bit reading below is meaningless. */
+        for (i = 0; i < 0x800; i += 4) {
+            uint32_t w = DAH_MEM32(bm + i);
+            if (w) {
+                nz += 4u;
+                if (first == 0xFFFFFFFFu) first = (uint32_t)i;
+                last = (uint32_t)i;
+            }
+        }
+        fprintf(stderr, "[BM] %s desc=%08X addr=%08X base=%08X gran=%08X units=%u bm=%08X idx=%u\n",
+                tag, desc, addr, base, gran, units + 1u, bm, idx);
+        fprintf(stderr, "[BM]   census: %u non-zero bytes in 0x800, first=%u last=%u\n", nz, first,
+                last);
+        /* Always report the two granules in dispute, whatever address triggered this dump, so the
+         * marking order is readable across the whole carve. */
+        fprintf(stderr, "[BM]   WATCH 1283:%d 1284:%d (word39=%08X word40=%08X)\n",
+                (DAH_MEM32(bm + (1283u >> 5) * 4u) >> (1283u & 31u)) & 1,
+                (DAH_MEM32(bm + (1284u >> 5) * 4u) >> (1284u & 31u)) & 1,
+                DAH_MEM32(bm + (1283u >> 5) * 4u), DAH_MEM32(bm + (1284u >> 5) * 4u));
+        /* Word-indexed bits: granule j lives in word j>>5 at bit j&31.
+         * The +/-4 window must be clamped: the block-#1 dump has idx=0, and `idx - 4u` on an
+         * unsigned wrapped to 0xFFFFFFFC, read unmapped memory and killed the process inside
+         * the probe -- which surfaced as [ALLOC] collapsing from 172 grants to 1, not as an
+         * obvious probe crash. */
+        uint32_t lo = idx > 4u ? idx - 4u : 0u, hi = idx + 4u, j;
+        fprintf(stderr, "[BM]   word-bits[%u..%u] word[%u]=%08X:", lo, hi, idx >> 5,
+                DAH_MEM32(bm + (idx >> 5) * 4u));
+        for (j = lo; j <= hi; j++)
+            fprintf(stderr, " %u:%d", j, (DAH_MEM32(bm + (j >> 5) * 4u) >> (j & 31u)) & 1);
+        /* Byte-per-granule, in case the page is a one-byte-per-granule state table. */
+        fprintf(stderr, "\n[BM]   bytes[%u..%u]:", lo, hi);
+        for (j = lo; j <= hi; j++)
+            fprintf(stderr, " %u:%02X", j, DAH_MEM32(bm + (j & ~3u)) >> ((j & 3u) * 8u) & 0xFFu);
+        fprintf(stderr, "\n");
+        fflush(stderr);
+    }
+}
+
+/* DIAGNOSTIC: the carve's per-block size arithmetic.
+ *
+ * Decoded from recomp_0021.c:17649-17666:
+ *   eax  = ZX16(MEM16(edi))            table index (a 16-bit word)
+ *   edx  = base + idx*40 + 4           entry pointer (stride 0x28)
+ *   raw  = MEM32(edx + 8)              the declared size, entry+0x0C
+ *   rnd  = (raw + mask) & ~mask        round_up(raw, granule)   <-- eax here
+ * so the block stride is the ROUNDED size, and any systematic inflation shifts every later
+ * block by the same amount. The measured skew this is hunting: the package's region pointer
+ * resolves 0x1000-aligned (0x8207C000) while carve blocks land 0x800-aligned (0x8207C800),
+ * and a live package region ended up on top of the dispatcher's record array.
+ *
+ * Reading this output: if sum(rnd) exceeds the observed carve span (0x611800 for 116 blocks),
+ * or if rnd - raw is non-zero for entries whose raw is already granule-multiple, the rounding
+ * is over-consuming and block #6 is displaced by exactly that much.
+ */
+void dah_size_probe(uint32_t idx, uint32_t entry, uint32_t raw, uint32_t rnd)
+{
+    static uint64_t sum_raw, sum_rnd;
+    static unsigned n;
+
+    sum_raw += raw;
+    sum_rnd += rnd;
+    fprintf(stderr, "[SZ] %3u idx=%3u entry=%08X raw=%7u rnd=%7u delta=%6u | cum_raw=%9llu cum_rnd=%9llu\n",
+            n++, idx, entry, raw, rnd, rnd - raw, (unsigned long long)sum_raw,
+            (unsigned long long)sum_rnd);
+    if ((n & 31u) == 0u) fflush(stderr);
+}
+
 void dah_lock_probe_obj(uint32_t obj) { dah_lock_obj = obj; }
 
 void dah_lock_probe_result(uint32_t result)
 {
     static int n;
-    /* Overlap test: did the allocator hand out both 0x8207C7C4 and 0x8207C800? */
+    /* Overlap test, widened: log every lock-and-allocate result anywhere in the farm arena so
+     * the sub-heap's full footprint can be compared against the carve grant list offline. */
+    if (result >= 0x81DFA800u && result < 0x827FA800u) {
+        static int nl;
+        if (nl++ < 400)
+            fprintf(stderr, "[SUBHEAP] %08X obj=%08X\n", result, dah_lock_obj);
+    }
     if (result >= 0x8207C000u && result < 0x8207D000u) {
         fprintf(stderr, "[ALLOC] returned %08X  (obj=%08X)\n", result, dah_lock_obj);
         fflush(stderr);
@@ -440,16 +567,63 @@ void dah_disp_probe(uint32_t status, uint32_t desc, uint32_t table)
 /* DIAGNOSTIC: DAH_FIXTBL=1 supplies the table pointer the record was never given.
  * The value is the first real table the installer wrote for this stream's region. If the
  * hypothesis "the defect is a missing store" is right, this should let the level load. */
+/* DIAGNOSTIC: DAH_ZEROTBL=1 makes a record whose +8 aliases the record itself read as an
+ * EMPTY table, so the resource loop walks `bound` null entries and moves on.
+ *
+ * Why this is the right discriminator now:
+ *   - all six relocation tables are applied in full (per-table tally: 90271 declared, 90271
+ *     processed) and the big table's destination span tops out at 0x8181B088, so relocation
+ *     provably never touches the farm arena -- the missing +8 is not a dropped fixup;
+ *   - DAH_SKIPALIAS=1 skips record 0 and record 1 immediately reads bound=272781C3, so the
+ *     whole array is stale allocator linkage, not one bad record;
+ *   - the loop already treats a null table entry as "nothing to do" (loc_000F0A31 skips on a
+ *     zero entry), so a zeroed table is a well-defined no-op rather than a fabrication.
+ * If the level loads with zeroed tables, the record CONTENT is the only blocker and we hunt
+ * the fill. If it still dies somewhere else, we have more than one bug and stop chasing this.
+ *
+ * Scratch comes from the top of the farm arena, below its declared end, one page per distinct
+ * bound, zeroed on first use. */
 void dah_fix_tbl(uint32_t obj)
 {
-    static int inited = -1;
-    if (inited < 0) inited = getenv("DAH_FIXTBL") != NULL;
-    if (!inited || obj != 0x8207C800u) return;
-    if (DAH_MEM32(obj + 8) != 0x8207C7C4u) return;   /* only once, on the stale value */
-    fprintf(stderr, "[FIXTBL] record %08X: +8 %08X -> 82C02044 (real table from installer)\n",
-            obj, DAH_MEM32(obj + 8));
+    static int on = -1;
+    static uint32_t scratch_next;
+    static struct { uint32_t n, addr; } pool[16];
+    static int pool_n;
+    static unsigned fired;
+    uint32_t t, n, sp;
+    int i;
+
+    if (on < 0) {
+        on = getenv("DAH_ZEROTBL") != NULL;
+        scratch_next = 0x827F0000u;
+    }
+    if (!on || fired > 200u) return;
+
+    n = DAH_MEM32(obj + 0xC);
+    t = DAH_MEM32(obj + 8);
+    if (n == 0u || n > 4096u) return;
+    /* Only the aliasing case: a table that reaches back into the record it belongs to. */
+    if (!(t < obj && t + (uint64_t)n * 4u > obj)) return;
+
+    sp = 0;
+    for (i = 0; i < pool_n; i++)
+        if (pool[i].n == n) { sp = pool[i].addr; break; }
+    if (sp == 0 && pool_n < 16 && scratch_next > 0x82410000u) {
+        uint32_t j;
+        sp = scratch_next - n * 4u;
+        for (j = 0; j < n; j++) DAH_MEM32(sp + j * 4u) = 0u;
+        scratch_next = sp - 0x10u;
+        pool[pool_n].n = n;
+        pool[pool_n].addr = sp;
+        pool_n++;
+    }
+    if (sp == 0) return;
+
+    DAH_MEM32(obj + 8) = sp;
+    if (fired++ < 24)
+        fprintf(stderr, "[ZEROTBL] record=%08X bound=%u stale=%08X -> zeroed table %08X\n", obj, n,
+                t, sp);
     fflush(stderr);
-    DAH_MEM32(obj + 8) = 0x82C02044u;
 }
 
 int dah_bad_layout(uint32_t table, uint32_t bound, uint32_t obj)
@@ -476,6 +650,29 @@ int dah_skip_bad(uint32_t dest)
 }
 
 uint32_t g_bigcount = 0;    /* big-table entries processed so far */
+
+/* TEMP-MEASURE: per-relocation-table accounting, file scope so the periodic tally can see it. */
+#define DAH_MAXTAB 24
+struct dah_tbl {
+    uint32_t cont, decl, done;
+};
+static struct dah_tbl g_tbl[DAH_MAXTAB];
+static int g_tbl_n;
+
+void dah_tbl_tally(uint32_t n)
+{
+    int i;
+    uint32_t d = 0, p = 0;
+    for (i = 0; i < g_tbl_n; i++) { d += g_tbl[i].decl; p += g_tbl[i].done; }
+    fprintf(stderr, "[RTAB-TALLY] n=%u tables=%d declared=%u processed=%u %s\n", n, g_tbl_n, d, p,
+            p == d ? "(all applied)" : "*** ENTRIES DROPPED ***");
+    for (i = 0; i < g_tbl_n; i++)
+        if (g_tbl[i].done != g_tbl[i].decl)
+            fprintf(stderr, "[RTAB-TALLY]   table %08X declared=%u processed=%u\n", g_tbl[i].cont,
+                    g_tbl[i].decl, g_tbl[i].done);
+    fflush(stderr);
+}
+
 uint32_t g_bigspan_hi = 0;      /* highest destination the big relocation table has written */
 uint32_t g_bigspan_lo = 0xFFFFFFFFu;
 
@@ -486,17 +683,36 @@ void dah_tbl_probe(uint32_t dest, uint32_t val, uint32_t cont, uint32_t count)
     n++;
     if (dest > hi)
         hi = dest;
+    if (n % 15000u == 0u)
+        dah_tbl_tally(n);
     /* One line per distinct relocation table: base, declared count, and how many entries
      * this pass has written so far for it. Compares the healthy section against this one. */
     {
         static uint32_t last_cont = 0xFFFFFFFFu;
         static unsigned seen = 0;
+        /* TEMP-MEASURE: declared vs processed, per relocation table. The six tables that appear
+         * declare 3437+19806+2373+3529+54+61072 = 90271 fixups, but the installer was counted at
+         * only 69398 when the healthy record was installed. If a table stops short of its declared
+         * count, its later entries -- which is where the farm's records would be -- are dropped. */
+        int si;
+        for (si = 0; si < g_tbl_n; si++)
+            if (g_tbl[si].cont == cont) { g_tbl[si].done++; break; }
+        if (si == g_tbl_n && g_tbl_n < DAH_MAXTAB) {
+            g_tbl[g_tbl_n].cont = cont; g_tbl[g_tbl_n].decl = count; g_tbl[g_tbl_n].done = 1;
+            g_tbl_n++;
+        }
         if (cont != last_cont && seen < 60) {
             seen++;
+            if (g_tbl_n >= 2)
+                fprintf(stderr, "[RTAB] table %08X CLOSED declared=%u processed=%u %s\n",
+                        g_tbl[g_tbl_n - 2].cont, g_tbl[g_tbl_n - 2].decl, g_tbl[g_tbl_n - 2].done,
+                        g_tbl[g_tbl_n - 2].done == g_tbl[g_tbl_n - 2].decl
+                            ? "complete" : "*** SHORT ***");
             last_cont = cont;
             fprintf(stderr, "[RTAB] tid=%d table=%08X count=%u  first_dest=%08X first_val=%08X\n",
                     dah_tid(), cont, count, dest, val);
         }
+        (void)si;
         /* Is the bad record inside the big table's relocated span at all? */
         if (cont == 0x823DA000u) {
             uint32_t lo = g_bigspan_lo, hi2 = g_bigspan_hi;
@@ -506,6 +722,12 @@ void dah_tbl_probe(uint32_t dest, uint32_t val, uint32_t cont, uint32_t count)
             lo = g_bigspan_lo; hi2 = g_bigspan_hi;
             if (dest == 0x8207C808u)
                 fprintf(stderr, "[RTAB] *** big table DOES relocate 0x8207C808 -> %08X\n", val);
+            /* Is the arena block's ADDRESS itself a relocation value? If some fixup writes
+             * 0x8207C800 into a descriptor, the descriptor was pointed into the runtime arena
+             * by the load, and the record there was never meant to be relocated. */
+            if (val == 0x8207C800u)
+                fprintf(stderr, "[RTAB] *** big table WRITES the address 8207C800 into %08X\n",
+                        dest);
             if (n % 20000 == 0)
                 fprintf(stderr, "[RTAB] big table span so far: %08X .. %08X (contains 8207C808: %s)\n",
                         lo, hi2, (dest >= lo && dest <= hi2) ? "?" : "no");
@@ -549,14 +771,57 @@ void dah_arena_base_probe(uint32_t v)
     fprintf(stderr, "[ARENA] #%u arena base installed = %08X\n", n, v);
 }
 
+/* TEMP-MEASURE 2026-12-01 -- the level-load completion poll, ported from the reference DAH
+ * recompilation (references/Destroy-All-Humans-2005-Static-Recompilation/.../recomp_0009.c,
+ * sub_000DB450 immediately after the icall through MEM32(edx+0x60)).
+ *
+ * It is a state machine, not a flag: their working runs walk six DISTINCT results and then
+ * commit. Their stuck levels return one value unchanged for dozens of calls while nothing draws.
+ *
+ *  working: 00000001, 0025CF01, 0025DB01, 0025E701, 00274500, 0025F301 -> committed after #6
+ *  stuck:   00000001, 0025CF01, 0025DB01, 00000000, 0025E701, 00274500 -> 00274500 forever
+ *
+ * Those handles sit in the same 0x0025xxxx heap region as our five per-package arena objects
+ * (0025CFE4, 0025DBE8, 0025E7EC, 0025F3F0), so this polls the same handover we watched being
+ * constructed -- and it is the step our load actually fails in. */
+void dah_finish_ready(uint32_t result, uint32_t thisp, uint32_t esp)
+{
+    static uint32_t n;
+    ++n;
+    if (n <= 64u || (n % 10000u) == 0u) {
+        const uint32_t vtbl = DAH_MEM32(thisp);
+        fprintf(stderr, "[FINISH-READY] call=%u result=%08X this=%08X vtbl=%08X handler=%08X "
+                        "st4A28=%08X st4A30=%08X\n",
+                n, result, thisp, vtbl, DAH_MEM32(vtbl + 0x60), DAH_MEM32(thisp + 0x4A28),
+                DAH_MEM32(thisp + 0x4A30));
+        fflush(stderr);
+    }
+}
+
+/* TEMP-MEASURE 2026-12-01 -- who hands the poll its result.
+ * The poll returns a stream of 0x0025xxxx handles; we want the producer, so log every
+ * write into the object's cursor/state words while the handover is running. */
+void dah_ready_state(uint32_t thisp, uint32_t off, uint32_t val, uint32_t esp)
+{
+    fprintf(stderr, "[READY-W] this=%08X +0x%X = %08X (st=%08X)\n", thisp, off, val,
+            DAH_MEM32(thisp + 0x4A30));
+    fflush(stderr);
+}
+
 void dah_alloc_probe(uint32_t start, uint32_t cur, uint32_t mask)
 {
     static unsigned n;
     n++;
+    /* TEMP-MEASURE: dump EVERY carve grant, not the first 12. The grant list plus the next
+     * grant's start gives each block's extent, which is what we need to decide whether the
+     * lock-and-allocate blocks at 8207C7D0/8207C820 really sit inside carve block #6 -- and,
+     * more importantly, whether the HEALTHY records (825CD600, bound=7, table above it) are
+     * carve grants too. If they are, arena residency is not the defect and only this one
+     * block is wrong. */
     if (start == 0x8207C800u)
         fprintf(stderr, "[ALLOC] #%u BAD base: start=%08X arena_cur=%08X mask=%08X\n",
                 n, start, cur, mask);
-    else if (n <= 12)
+    else
         fprintf(stderr, "[ALLOC] #%u start=%08X arena_cur=%08X mask=%08X\n", n, start, cur, mask);
 }
 
@@ -629,6 +894,31 @@ void dah_res_probe(uint32_t res, uint32_t ra)
 }
 
 /* THROWAWAY: what does the slot loop think its bound is, and what is the header */
+/* TEMP-MEASURE 2026-12-01: the two questions left after the double-booking was proven.
+ *
+ * (a) WHY IS ARENA A BUILT TWICE? Both constructions show an identical C stack (same function,
+ *     same line 0021:11318), and sub_000DDE30 has exactly one call site, guarded. So either the
+ *     enclosing routine runs twice or it loops. Count entries into the two frames the stack runs
+ *     through (sub_000DC160, sub_000DAEC0) and compare with the 5 constructions.
+ *
+ * (b) WHAT IS A HEALTHY sub_000F09A0 RECORD? Every healthy instance has a non-zero +0x08 that
+ *     points into the relocated image span (0x81242000..0x81C18E90); the failing one has a heap
+ *     address there. Dump what +8 points AT, so the record's meaning is data rather than a guess. */
+void dah_setup_count(uint32_t site)
+{
+    static unsigned n[4];
+    if (site < 4) {
+        n[site]++;
+        if (n[site] <= 12)
+            fprintf(stderr, "[SETUP] site=%u entry #%u\n", site, n[site]);
+    }
+}
+
+static int dah_in_image_span(uint32_t a)
+{
+    return a >= 0x81242000u && a < 0x81C18E90u;
+}
+
 void dah_loop_probe(uint32_t obj, uint32_t bound, uint32_t frame)
 {
     static unsigned n;
@@ -637,6 +927,22 @@ void dah_loop_probe(uint32_t obj, uint32_t bound, uint32_t frame)
         fprintf(stderr, "[LOOP] #%u obj=%08X bound=%u h0=%08X h4=%08X h8=%08X hC=%08X frame=%08X\n",
                 n, obj, bound, DAH_MEM32(obj), DAH_MEM32(obj + 4),
                 DAH_MEM32(obj + 8), DAH_MEM32(obj + 0xC), frame);
+    /* TEMP-MEASURE (b): what a healthy record's +8 actually points at. */
+    if (obj != 0x8207C800u && bound != 32u) {
+        static unsigned nh;
+        uint32_t t = DAH_MEM32(obj + 8);
+        if (nh++ < 3) {
+            int i;
+            fprintf(stderr, "[REC] healthy obj=%08X bound=%u table=%08X in_image_span=%d\n",
+                    obj, bound, t, dah_in_image_span(t));
+            fprintf(stderr, "[REC]   obj+0x00..0x1C:");
+            for (i = 0; i < 8; i++) fprintf(stderr, " %08X", DAH_MEM32(obj + (uint32_t)i * 4u));
+            fprintf(stderr, "\n[REC]   table[0..7]:");
+            if (t) for (i = 0; i < 8; i++) fprintf(stderr, " %08X", DAH_MEM32(t + (uint32_t)i * 4u));
+            fprintf(stderr, "\n[REC]   h0:%08X h4:%08X\n", DAH_MEM32(obj), DAH_MEM32(obj + 4));
+            fflush(stderr);
+        }
+    }
     /* Sample each frame AT ITS OWN ITERATION. Reading frames later is invalid: the
      * healthy frame objects get recycled and their fields then read as garbage. */
     {

@@ -98,3 +98,42 @@ and friends are *not* what the guest reaches. The thunks are dispatched through 
 placed in the same-named shim function compiles, links and never fires — which reads exactly like
 "the title never calls it". **Probe the bridge target, not the shim.** (`xbox_MmQueryStatistics` is
 the exception: its bridge at ordinal 181 does call through, so a probe there is real.)
+
+## Added 2026-12-02 — the second owner of `0x8207C800`
+
+Bodies in `src/recomp_manual.c`; call sites below are in generated code and must be re-inserted
+after regeneration. Findings in `docs/arena-double-booking.md` §4d.
+
+```text
+recomp_0021.c:1767   dah_desc_dump("lock", esi, eax) + dah_bitmap_dump("lock", 0x0025E7EC, eax)
+                     gated on eax in [0x8207C7D0, 0x8207C820]; wrapped in an explicit
+                     save/restore of eax/ebx/esi.
+recomp_0021.c:17670  dah_desc_dump("carve"/"arena", ...) + dah_bitmap_dump("carve", ...)
+                     gated on ebx == 0x8207C800 / 0x81DFA800 / 0x82027000; save/restore of
+                     eax/ebx/ecx/edx/esi. Sits immediately before MEM32(edx+0x14) = ebx.
+```
+
+`dah_desc_dump(tag, desc, addr)` prints ten header words of an allocator descriptor. The farm
+arena's layout is now confirmed exactly: `+00` granule `0x800`, `+04` units−1 `0x13FF`, `+08` base,
+`+0C` shift 11, `+10` mask `0x7FF`, `+14` bitmap page, `+18` the FINISH-READY handover object.
+
+`dah_bitmap_dump(tag, desc, addr)` reads that page. **Its output is not yet interpretable** — the
+page reads all-ones before any grant, so it is not a plain granule bitmap; see the corrections in
+§4d. Keep the probe, distrust the reading.
+
+### The rule these probes established
+
+**A probe inserted between flag computations must save and restore every live register.** The
+generated code keeps guest registers in C locals and interleaves flag assignments
+(`_fa`, `_fb`, `_cf`) between them, so a call placed mid-block goes through the ABI and destroys
+caller-saved registers. The pre-existing `dah_alloc_probe` at the same site survives without
+saving only because the compiler happens to reload — a probe that watches a specific write may not
+depend on that.
+
+Two false alarms came from ignoring this, and both looked like game behaviour:
+
+- an unsigned `idx - 4u` at `idx = 0` wrapped inside `[BM]`, read unmapped memory and killed the
+  process; the visible symptom was `[ALLOC]` dropping 172 → 1, i.e. "the carve stopped early"
+- a probe placed at what looked like the per-block size site turned out to be the once-only arena
+  size computation (`raw = 1228800`, exactly block #1's stride); the per-block strides are
+  recoverable from consecutive `[ALLOC]` `start` values instead, so no probe is needed there
