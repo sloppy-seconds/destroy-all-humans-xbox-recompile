@@ -6375,3 +6375,31 @@ Method note, fifth instance of the same lesson: a watchpoint conditioned on a su
 finds one write and invites a story about it. Watching the field unconditionally and taking the
 whole sequence is what showed the missing step. Condition on value to *confirm*; watch all
 writes to *understand*.
+
+## Confirmed: the table installer never processed the bad record (2026-12-01)
+
+Instrumenting the store in `sub_0019EAE0` that fills record `+8` with its table pointer:
+
+```
+[TBL] healthy record table installed: 8176E008 = 8176E550 (n=69398)
+[TBL] HIT  (any write in 8207C800..8207C900): none -- zero occurrences in the run
+```
+
+The routine ran tens of thousands of times and filled healthy records, but **never touched a
+single dword of the block at `0x8207C800`**. That is the missing initialization the write
+sequence implied, now confirmed positively rather than by absence of evidence.
+
+The installer's loop is bounded by a count read from its container (`MEM32(esi + 4)`, indexed
+by `eax`), so the two candidate explanations are:
+
+1. the record at `0x8207C800` was never added to the container the installer iterates, or
+2. the container's count is short, so the installer stops before reaching it.
+
+Both are load/registration defects rather than locking or allocator defects, and both are
+directly testable by logging the installer's container pointer and count on the call that
+handles the healthy record, then checking whether a container exists whose count would have
+included `0x8207C800`.
+
+This is where the investigation now stands: **one missing call**, with a named routine
+(`sub_0019EAE0`), a named field (`record+8`), a working control (the healthy record, filled at
+call #69398), and a bounded search for why the bad record was not in the iteration.
