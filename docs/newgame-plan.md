@@ -5130,3 +5130,35 @@ exceeded flagged dequeues because the flag can be set by an earlier iteration of
 the same call, so per-call and per-dequeue counts are not comparable. Both earlier
 readings were artifacts of counting the wrong thing, not paradoxes in the code.
 
+## That gate does not fire either: the wait answers 0, never 4 (2026-12-01)
+
+Logging the wait result and handle gives eleven transitions across a stalling run,
+and the result is never the value the silent branch is keyed on:
+
+```
+[W] res=0 handle=08000000
+[W] res=0 handle=08000001
+[W] res=0 handle=08000002
+```
+
+`res = 0` every time -- the success result -- so `if (eax != 4)` takes the
+**flagged** branch. The "the wait answers 4 at the stall" reading, written down an
+hour ago, is wrong.
+
+The probe says something else as well: eleven transitions is very few visits.
+Against `silent=57` dequeues, most silent dequeues are not arriving through
+`loc_000DEF3E` at all -- there is a route into `loc_000DEF18` this investigation has
+never enumerated.
+
+Honest summary: the release-side logic has now been examined three times and found
+innocent three times, and each suspicion came from reading lifted code rather than
+from a measurement that discriminated between possibilities. The only measurements
+that have held up are the counting ones -- enqueue advances, silent dequeue
+advances, flagged and releases frozen. That split is the fact; every offered
+explanation of it has been withdrawn.
+
+What would actually discriminate, and has not been tried: enumerate every
+predecessor of `loc_000DEF18` and count arrivals from each. If most silent dequeues
+come from a route nobody has looked at, that route is the problem and the two paths
+examined here are irrelevant.
+
