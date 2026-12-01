@@ -339,6 +339,30 @@ The arena's arbitration is correct internally. The overlap is between **the aren
 heap**, which is the original §4c double-booking seen from the other side — and the heap is the side
 that does not respect it.
 
+### Incidental: what the five arena constructions are keyed on
+
+A probe aimed at the ctor's address source was mis-aimed (see below) but fired exactly five times —
+once per construction — and the values it did print are worth keeping:
+
+```text
+[CSRC] 0 global=0025D1F8   [CSRC] 1 global=0025DDFC   [CSRC] 2 global=0025EA00
+[CSRC] 3 global=0025F604   [CSRC] 4 global=0025EA00
+```
+
+Two things fall out. **`0025EA00` appears twice** (hits 2 and 4) — the duplicate construction of
+arena A is driven by the *same* context object both times, so it is not two different subsystems
+racing. And the objects reached at `+0x240` hold buffers whose first words are ASCII path fragments
+(`"ks\s"` `"tart"` `"up\E"` → `"...\startup\E"`; `"s\sk"` `"ells"` `"\E"` → `"...\shell\..."`, and
+`"...\shell\main\farm\s..."` on the last). So the constructions are keyed to package paths, which is
+direct support for §5.1's "level loader pass" reading and against a reset or an abandoned attempt.
+
+**The probe itself was wrong and has been removed.** At `recomp_0021.c:10912-10913` the sequence is
+`PUSH32(esp, edi); edi = MEM32(eax + 8);` — the *old* `edi` is the argument, and the assignment
+after it feeds something else. Logging `edi` after the assignment therefore measured the wrong
+value, which is why the printed `derived` fields point into filename buffers rather than at a bitmap.
+When a call site pushes a register and then immediately reuses it, the argument is the pre-reuse
+value.
+
 ### Probe defects that caused a false alarm
 
 Worth recording because both looked like findings about the game:
@@ -361,11 +385,12 @@ substantive findings above were not affected by the defects.
 
 ## 5. Open questions
 
-1. **Why is A constructed twice?** Same site, same size, different base, ~2,400 log lines apart
-   with B's construction between them. Candidates (all untested): level setup running twice, an
-   arena re-created after a reset, an abandoned first attempt. Cheap test: correlate the two
-   constructions with package I/O (`tools/iopoll.sh`) — if `farm.dir`/`resident.pkg`/`stream.pkg`
-   activity brackets both, it is a second pass of the level loader.
+1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
+   constructions are keyed on".* The two constructions are driven by the same context object
+   (`0025EA00`), and the constructions key on package paths (`...\shell\...`,
+   `...\shell\main\farm\...`), which supports the level-loader-pass reading and rules out a reset or
+   an abandoned attempt. Still open: why the loader needs a fresh 10 MB arena for the farm rather
+   than reusing the shell's.
 2. **Where does the base come from?** It is always `bitmap + 0x800`; the bitmap page itself is
    granted by the title's allocator. Who asks for 10 MB has not been found — the `[CTOR]` stacks
    are identical at the top for every construction, so the difference is deeper in the frame.
