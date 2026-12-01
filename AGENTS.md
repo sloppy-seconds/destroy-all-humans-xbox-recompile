@@ -323,6 +323,14 @@ The pattern, every time:
    `tools/run_farm.sh` (LOAD GAME path to the Turnipseed Farm level load). Note they use
    **different key sequences** -- the farm script's timings will not start a new game.
 
+8. **Trust `build.ninja`, not the build tree, for what is compiled.** CMake leaves objects and
+   archives from earlier configurations behind, and they look live. `build/xboxrecomp/src/d3d/`
+   held `d3d8_gl.c.o` and `libxbox_d3d8.a` from a config that no longer builds D3D8 at all --
+   `grep -c <file> build/build.ninja` returned **0** for both. A dead `GetDeviceCaps` stub in a
+   dead object sent a whole investigation down the wrong path. To check what a binary actually
+   contains: `grep -A3 "^build dah_recomp:" build/build.ninja` for the linked archives, and
+   `grep -c <object> build/build.ninja` before believing an artifact is part of the build.
+
 ### Screenshots on this runtime
 
 The `capture_screenshot` tool **does not work in this session** -- it returns

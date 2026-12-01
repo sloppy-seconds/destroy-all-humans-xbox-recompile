@@ -5588,3 +5588,254 @@ the consumer had already granted. The next thing to look at is therefore the str
 thread's wait condition itself: what buffer it is waiting on, and why a release it
 already received does not satisfy it.
 
+## gdb hardware watchpoints DO work here (2026-12-01)
+
+Every earlier conclusion that the debugger could not be unlocked was **wrong, and it was
+the script's fault, not the environment's.** Two separate defects:
+
+1. **`disable-randomization` must be OFF.** gdb's default (on) makes the toolkit's pinned
+   guest-window allocations fail: `contiguous window at 0x80000000 ... failed (error 8)`,
+   and the same for the NV2A, MCPX and flash apertures. With
+   `set disable-randomization off` before `run`, all of those map cleanly.
+2. **This gdb has no `watch -a`.** It parses `-a` as an expression and dies with
+   `No symbol "a" in current context`. Plain `watch *$addr` works, and so does a
+   conditional write watchpoint: `watch *$w if *$w == 0x8207C800`.
+
+Recipe that finally worked, and the general way to watch a guest address:
+
+```gdb
+set disable-randomization off
+handle SIGSEGV nostop noprint pass
+break main.c:707          # g_xbox_mem_offset is assigned here, not before
+run
+next                      # executes the assignment
+set $w = (unsigned int *)(g_xbox_mem_offset + 0x811F1114)
+watch *$w if *$w == 0x8207C800
+continue
+bt 14
+```
+
+`XBOX_PTR(addr)` is `addr + g_xbox_mem_offset` (`src/recomp/gen/recomp_types.h:635`), and
+the offset is only valid after `src/main.c:707`, so arming at `main` watches a bogus host
+address and silently catches unrelated writes. Script kept at `/var/tmp/dah-bink/watch.gdb`.
+
+## The producer of the bad resource, caught by watchpoint (2026-12-01)
+
+Chased from the crash (`sub_000D51D0+0xF6`, a `rep movsd` whose src and dst were both the
+palette colour `0xFF666742`) backwards, each step measured:
+
+1. The faulting `rep movsd` is at `loc_000D52DD`, not at the `scasb` the reporter
+   attributes it to. `esi == edi == 0xFF666742`, `ecx == 3`: a self-copy of 3 dwords from
+   a colour. The fast-path guard `esi < 0xFD000000 && edi < 0xFD000000` correctly rejects
+   it and takes the slow `MEM32()` path, which faults on the guest address -- so this is a
+   genuine guest bad pointer, **not** a recompiler address-translation bug.
+2. The colour arrives as the fill destination of `sub_000D51D0`, called from
+   `sub_000F0A38` in `sub_000F09A0` (the resource loop).
+3. `sub_000F09A0` reads the object as `this->[0x24]`; `sub_000F0CE0` is a thunk that
+   stores its argument at `this->[8]` and then calls with `this - 0x1C`, so the object is
+   simply the argument handed to `sub_000F0CE0`.
+4. `[RES] #1 res=8207C800 ret=000DEBF4` -- exactly one resource is ever handed to the
+   loader in a new-game run, and it is the bad one.
+5. `[REC] off=00000000 base=8207C800` -- it is produced as `MEM32(esi + 0x14) + 0`, i.e.
+   the consumer's arena base with a **zero** record offset.
+6. `[GET]` never fires, which disproves the earlier getter hypothesis outright.
+7. `[RECH]` shows the consumer at `0x811F1100` is a manager object, not a resource:
+   `c+24` points at itself, several fields are code addresses that also appear in the crash
+   backtrace, and the address is identical across runs (deterministic, therefore watchable).
+
+The watchpoint then caught the writer:
+
+```
+new value = 8207c800
+#0  sub_000DE580   recomp_0021.c:17662
+#1  sub_000DC160   recomp_0021.c:11339
+#5  sub_0005A3C0   recomp_0007.c:28981     <- the level-load-stall dispatch gate
+#13 mainXapiStartup
+
+eax=0x86800000 ecx=0x8207C800 (the value) edx=0x811F1114 (dest)
+ebx=0xFFF9FE3C esi=0x00F7FC80 edi=0x811F10FC
+```
+
+`sub_000DE580` does not allocate. It materialises the pointer with mask-and-shift
+arithmetic -- a base-relative address computation:
+
+```c
+ecx = MEM32(ebp + 0x10);            /* mask base   */
+eax = (MEM32(edx + 8) + ecx) & ~ecx;
+eax = sar(eax, LO8(MEM32(ebp + 0xC)) & 31);
+eax = shl(eax, LO8(MEM32(MEM32(esp+0x14) + 0x10)) & 31);
+ebx = ebx + eax;
+```
+
+This confirms the earlier note "the bad resource is a computed pointer, not an
+allocation", and it moves the bug onto the **inputs**: a record field, the mask base, or
+one of the two shift counts. Not an allocator.
+
+Also established in the same session: the new-game path **does reach the farm level** --
+`farm.dir`, `resident.pkg`, `stream.pkg` and `discard.pkg` all open successfully before the
+crash -- and the CPU rasterizer is then fed garbage (`1578147 degenerate/NaN` triangles,
+bounding boxes like `x -3.2e12..2.2e33`). That matches the observed partial loading image,
+black screen and torn graphics at the point where xemu shows the "Destination Earth" card.
+So the shape is: level packages open, buffers get allocated, the relative-address
+computation yields a pointer into palette data, and the rasterizer draws uninitialised
+memory.
+
+Next: print the four inputs (`MEM32(edx+8)`, `MEM32(ebp+0x10)`, `MEM32(ebp+0xC)`,
+`MEM32(MEM32(esp+0x14)+0x10)`) and `ebx` at the watchpoint, and compare against a healthy
+resource's values. A wrong mask or shift is obvious against a control group.
+
+## It is a use-after-free, not a bad computation (2026-12-01)
+
+The inputs turned out to be **correct**, which rules out the "wrong mask or shift" theory.
+At the write, the guest frame held:
+
+```
+guest ebp+0x0C = 0x0000000B    shift = 11
+guest ebp+0x10 = 0x000007FF    mask  = ~0x7FF
+```
+
+`((x + 0x7FF) & ~0x7FF) >> 11` is align-up-to-2048 then divide by 2048, and the value is
+shifted back and added to a running pointer. So `sub_000DE580` is a **bump allocator
+walking an arena in 2048-byte units**, and `consumer->[0x14]` is that cursor. The
+arithmetic is sound.
+
+Two further watchpoints then settled the diagnosis:
+
+1. **Nothing ever writes `0x811F1100` with the class pointer `0x000932A1`** that the object
+   header shows. Its stability across runs is only the determinism of the whole run, not
+   evidence of construction.
+2. **Watching every write to `0x811F1100`** shows the writer is `sub_0019ECB0`
+   (`recomp_0039.c:28024`), a byte-wise copy/zero routine, and the dword evolves as
+   `fd0fb700 -> fd0f0000 -> fd000000` -- bytes being cleared one at a time. Earlier values
+   are `811f1110`, `811f1108`, `811f4108`, `81024108`: self-relative list pointers belonging
+   to a previous occupant.
+
+So `0x811F1100` is **recycled heap memory**, and the "consumer" read by `sub_000DE9F0` is a
+stale pointer into a freed and reused block. That single fact explains everything measured
+so far: the resource-loop bound of 32 against a 15-slot table, the table sitting exactly 60
+bytes below the object (it was never a table), the arena cursor landing in palette data,
+and the header fields differing between runs.
+
+The question is no longer "what is wrong with the resource" but **who holds a stale pointer
+to `0x811F1100`**, and who freed it while that pointer was live. Note this also connects to
+the farm stall: `sub_0005A3C0` is in the producer backtrace and is the same dispatch gate
+the stall investigation identified.
+
+Caveat to carry forward: the CPU rasterizer was measured receiving garbage (`1578147
+degenerate/NaN` triangles, bounding boxes to `2.2e33`) after the farm packages open. That
+is downstream of this, not a separate rendering bug.
+
+## The stale pointer is stack-resident (2026-12-01)
+
+> **CORRECTION, same day.** The section above concluded use-after-free. It was wrong, and
+> the ordering test below settles it: the block is **constructed before the pointer is
+> taken**, so the reference is valid. Everything claiming a dangling pointer is retracted.
+> What survives from that section is only the method (scan the low range too) and the fact
+> that no long-lived heap owner holds this object -- which is normal for a stack-scoped
+> temporary, not evidence of a bug.
+
+A C scan of guest RAM for pointers to `0x811F1100` (gdb's `find` over 64 MB times out via
+ptrace; the scan in `dah_rec_probe` covers 84 MB in milliseconds) found only:
+
+```
+0x811F1124 -> 0x811F1100     the object's own self-link at +0x24
+0x00F7FCBC -> 0x811F1100     guest STACK, = esp+0x3C of the loader frame
+                             (0x04/0x08/0x0C F7FCBC are mirror aliases)
+```
+
+**No heap structure owns this object.** The only reference is a stack local, which is why
+the block could be recycled underneath it. Note the first scan covered only `0x80000000..`,
+which is the physical mirror; the game's image, low heap and stack live in
+`0x00000000..0x0FFFFFFF` and must be scanned too -- that is what found it.
+
+Watching the stack slot gave both writes, both from inside the misusing function itself:
+
+```
+hit 1: sub_000DB1F0  recomp_0021.c:7947   called from sub_000DE9F0 :18465
+hit 2: sub_0019EC10  recomp_0039.c:27755  called from sub_000DE9F0 :18599
+```
+
+and the origin is `loc_000DEA12` in `sub_000DE9F0`:
+
+```c
+esi = MEM32(edi + 8);      // stale pointer read from a stack local (edi = 0xF7FCB4)
+PUSH32(esp, esi);
+RECOMP_ABI_CALL(0x000DB1F0u, sub_000DB1F0);
+```
+
+So the pointer is handed in by the caller chain through stack storage, never held by any
+long-lived owner, and the block it names is recycled by `sub_0019ECB0` before it is used.
+The remaining question is narrow: which earlier step wrote `0x811F1100` into that stack
+local, and what freed the block between then and `loc_000DEA12`.
+
+## Ordering test: the object is fine, the arena is empty (2026-12-01)
+
+Two watchpoints in one run, on the block and on the stack slot that holds the pointer, to
+establish which comes first. Result, in order:
+
+```
+SEQ 1..9    BLOCK 0x811F1100 written: 811f1110, 811f1108, 811f4108, 81024108,
+            24108, fd0fb700, fd0f0000, fd000000, 0     <- previous occupant cleared
+SEQ 10..11  BLOCK written: 1, then 30000001            <- NEW object constructed
+SEQ 12..13  STACK SLOT <- 0x811F1100                   <- pointer taken, after
+              #0 sub_000DB1F0   recomp_0021.c:7947  (from sub_000DE9F0:18465)
+              #0 sub_0019EC10   recomp_0039.c:27755 (from sub_000DE9F0:18599)
+```
+
+The byte-at-a-time writes at SEQ 1..9 are a *reuse* of freed memory by a new allocation,
+not a free under a live pointer. The object is constructed at SEQ 10-11 and only then
+handed to the loader. **There is no use-after-free.**
+
+Also measured, and it points elsewhere: a per-ordinal kernel-call histogram (`DAH_KSTAT=1`,
+`kernel_stats_dump_if_due` in `kernel_bridge.c`) diffed the crashing new-game path against
+the surviving load-game path. Both call **exactly the same 66 ordinals, none unique to
+either**. So the title is not taking a different kernel-API branch in the failing run, which
+closes off "the emulator returned an error and the game took a cleanup path" as an
+explanation at API-selection level.
+
+What is left, and it is the original shape of the complaint: the consumer object is real,
+the bump allocator's arithmetic is real, and the arena it hands back at `0x8207C800`
+contains
+
+```
+0x8207C800:  0  0  0  0x0000000A  0x158  0x328  0x00030028  0 ...
+```
+
+-- a plausible header and then nothing. The arena was **allocated but never filled**. That
+is the level data not arriving, which is what the torn-then-black screen and the garbage
+vertex stream have been pointing at all along.
+
+Next test: watch writes to `0x8207C800` and see whether anything ever writes level content
+into it. If nothing does, the failure is the read that should have populated it, and the
+question becomes which file offset should have landed there.
+
+## Result: two owners for one range (2026-12-01)
+
+Watching the arena's first dword gave nine writes and three writers:
+
+```
+values: 31ffe7, f6a0fb23, 0, 630088ff, 63008800, 63000000, 0, 820d9400, 820d9520
+writers: sub_0019ECB0 x3 (byte-wise copy), sub_000F09A0 x2 (the resource loop),
+         sub_0020D880 x1
+```
+
+Two unrelated things land on the same address. `sub_0019ECB0` copies **image data** there --
+`63 00 88 ff` is pixel/RGBA data, and this is where the earlier "the pointer is a palette
+colour" observation came from; it was never a corrupted pointer, it was a texture byte
+string read back as a word. `sub_000F09A0`, the resource loop, writes **pointers** there:
+`0x820D9400`, `0x820D9520`.
+
+So the range is simultaneously a texture buffer and a resource arena. That is an overlap
+between two allocations, and it is the first concrete defect in the chain rather than an
+inference: the bump allocator in `sub_000DE580` handed out a range that image data also
+occupies, and whichever writes second wins.
+
+Everything earlier in this chain -- the bound of 32, the "table" 60 bytes below the object,
+the arena base reading back as a colour -- is consistent with that overlap and needs no
+separate explanation.
+
+Open question, and it is now narrow: which of the two is the legitimate owner of
+`0x8207C800`, and what made the other one claim the same range. Compare the allocation that
+produced the image buffer against the bump allocator's base, both in this run and in the
+surviving load-game path.
+
