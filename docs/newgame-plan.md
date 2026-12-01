@@ -6576,3 +6576,34 @@ because the correct value is the tail displacement, not a stride.
 **Next step, concrete:** find what is supposed to fill that record offset with the tail
 displacement. It is read as `rec->[0xC]->[0xC]`, so the writer is whoever populates the object
 at `rec->[0xC]`. That is one field, one indirection, and now a known expected value.
+
+## Negative: the tail offset is computed, not stored (2026-12-01)
+
+Scanning all of guest memory for the value the loop's record offset should have held
+(`0xB86000 - 168 = 0xB85F58`) returned **zero hits** over 67,092,480 + 16,777,216 dwords.
+
+So that displacement exists nowhere in memory. It is produced by the dispatcher's arithmetic
+(`base + size + status`) and never stored as a value. The plan of "find the field holding the
+expected offset" is therefore void -- there is no field to find, and the loop's
+`rec->[0xC]->[0xC]` mechanism is a different mechanism that legitimately expects a stored
+offset.
+
+Two readings remain, and they are not distinguishable from the evidence so far:
+
+1. the loop was handed the wrong record -- one whose stored offset really is 0 because it is
+   not the tail-allocated stream the installer populated
+2. the loop's base should have been the dispatcher's computed tail pointer, and the field it
+   reads (`consumer->[0x14]`) holds the block base where the recompiler or the game expected the
+   computed tail
+
+What is established and does not depend on which of those is true:
+
+- the installer wrote 68 table entries at the block **tail** (`0x82C02044` and neighbours)
+- the installer wrote **nothing** at the block **head**
+- the loop read the block **head**, found loaded data, and treated it as a table and count
+- the loop's record offset was 0, and no memory anywhere holds the value that would have been
+  needed
+
+The crash register dump adds one small clue worth a look: `ebx = 0x82070000`, page-aligned,
+while the block base is `0x8207C800` -- so something in the fill path is working from a page
+base rather than the block base.
