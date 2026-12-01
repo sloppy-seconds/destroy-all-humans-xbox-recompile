@@ -7168,3 +7168,38 @@ into `+8` for a heap-allocated resource record, given that the healthy record's 
 relocation and therefore does not apply here. That is a question about the title's resource
 construction, and answering it needs either the format or a comparison against a run where the
 level actually loads -- and no such run exists in this build.
+
+## Closing synthesis: `+8` should point into the stream's tail region (2026-12-01)
+
+Putting the two independent measurements side by side, without re-asserting the retracted
+relocation claim:
+
+- the stream descriptor for this block reads `base = 0x8207C800`, `size = 0xB86000`,
+  `status = -168`, so the stream's computed location is `base + size + status = 0x82C02758`
+- the installer wrote **68 pointer pairs** in `0x82C02044..0x82C02138` -- inside that tail
+  region, and they look like real tables: consecutive pointers `0x82C02044 -> 0x82C02088`,
+  `0x82C02048 -> 0x82C02090`, and so on
+- the record at the block **head** holds, in `+8`, a stale pointer to an unrelated 2-entry
+  allocation instead of a pointer into that tail region
+
+So the missing step is specific and nameable: **something should have stored a tail-region
+pointer into `record + 8`**, and did not. The loop then used the stale value as a table base,
+iterated a bound of 32 over a region sized for 14 dwords, and index 17 wrote over the pointer
+field itself.
+
+This is consistent with everything that survived measurement today, and unlike several earlier
+versions of this story it does not depend on naming a function from a backtrace:
+
+| measured | value |
+|---|---|
+| record | `0x8207C800`, bound `32` at `+0xC` |
+| `+8` holds | `0x8207C7C4`, a 2-entry allocation (`count*20+16 = 0x38`) |
+| capacity at that pointer | 14 dwords |
+| index 17 lands on | `0x8207C808` = `record + 8` |
+| real tables live at | `0x82C02044..`, inside `base+size+status` |
+| fatal instruction | `memset` (`sub_000D51D0`) to `0xFF666742` |
+
+**Target for the fix:** find the step that should publish the stream's relocated table pointer
+into the record header. It is a missing store, not a wrong value, which is why every attempt to
+trace "who wrote the bad value" found only innocent bystanders -- the bad value was never written
+by anyone. It is simply what was already there.
