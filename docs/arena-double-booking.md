@@ -1084,6 +1084,52 @@ step — usually by treating a value that looked wrong as a value that *was* wro
 for what correct looks like. The xemu comparison is what caught the last two, and it should be treated
 as mandatory before any future theory here is written down as a finding.
 
+## 4i. The difference is ordering, not values — hardware fills the slot first
+
+With the walk captured uncapped through the farm (`tools/gdb/xemu_walk_full.gdb`, both arms of the guard
+broken on), hardware and ours agree on the index and disagree on what happens there.
+
+```text
+hardware:  EMPTY  idx=46  ebx=826bf330   valid pointer
+ours:      EMPTY  idx=46  ebx=AD6D08C1   tagged value -> fault
+```
+
+Both sides take the EMPTY arm at idx 46, so the index is not the difference. Across all 63 EMPTY hits on
+hardware, **every `ebx` was a pointer inside the RAM window — zero exceptions** — and hardware walked to
+idx 53, further than our 46. So hardware is not avoiding this index; it is arriving with a different
+argument.
+
+### The ordering, visible directly
+
+```text
+[WALK] 53 EMPTY  idx=46  ebx=826bf330     <- a valid-pointer caller fills slot 46
+[WALK] 63 FILLED idx=46  ecx=826c11dc     <- the F30A0 call arrives later, finds it FILLED, skips
+```
+
+On hardware the slot is populated *before* `sub_000F30A0` calls in, so the guard sends it down the skip
+arm and its tagged-value argument is never dereferenced. In our run the order is reversed: the
+`sub_000F30A0` call arrives while slot 46 is still EMPTY, takes the arm that dereferences its argument,
+and faults — because that argument is a tagged value that was never meant to be dereferenced.
+
+That reconciles everything that looked contradictory earlier: the field at `obj-24` is genuinely a
+tagged value on both sides (4h), and it is genuinely never dereferenced on hardware — not because the
+value differs, but because the guard skips it there.
+
+### So the question is now about scheduling
+
+Same code, same values, different order. The title is multithreaded, and the ordering of "table slot
+filled" versus "`sub_000F30A0` calls in" is exactly the kind of thing thread interleaving decides. That
+makes the next question: **what determines that order, and is our thread model or timing letting the
+`sub_000F30A0` call win a race that hardware loses?**
+
+Worth checking, in rough order of cost:
+
+1. Whether the fill and the `sub_000F30A0` call happen on different threads in our run (the recompiler's
+   thread mapping), and whether hardware's ordering is enforced by a lock we are not reproducing.
+2. Whether the fill is driven by something that is slower on our side — an I/O or streaming completion,
+   given the fills carry contiguous allocation pointers.
+3. Whether a `Sleep`/yield difference changes the interleaving.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
