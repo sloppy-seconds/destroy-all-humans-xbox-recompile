@@ -98,6 +98,14 @@ false "regression" report here.
   (see `dah_gpu_sdl3.c:963`). **Deprioritized** while the farm mission start is being chased on CPU.
   It has real defects the CPU path does not: desaturated Earth, and the title-screen saucer missing
   with a black rectangle where it should be. Those are GPU-path bugs, not regressions.
+- **GPU path, open latent defect: the BINK intro freeze.** Working on the GPU path introduced a
+  freeze on the boot movies that the CPU path does not have. It was "fixed" once by changing AC'97
+  `CR` deposit semantics -- **that was a mask, not a fix, and it has been reverted** (control run:
+  CPU path reaches the same point with and without it). A rasterizer switch has no plausible causal
+  path to AC'97 register semantics, so the real mechanism is most likely timing or thread
+  scheduling somewhere in the GPU path. **If the intro freeze reappears on GPU, diagnose it from
+  scratch; do not re-apply the archived change** (`archive/ac97-unverified` in the submodule).
+  See `docs/boot-freeze-bink-audio.md` § *Correction*.
 
 Two traps:
 
