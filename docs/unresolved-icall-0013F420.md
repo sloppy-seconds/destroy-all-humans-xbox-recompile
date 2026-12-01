@@ -89,5 +89,28 @@ FPU thunk addresses, consistent with the `_CI*` reading. The gap bytes decode cl
 0013f420  dd d8            fstp st(0)      <- referenced from .data, owned by no function
 ```
 
-That is a genuine callable target that was never lifted, which is exactly why the icall feedback reports
-it unresolved. One address, three instructions, no observed impact on the run.
+## The 4 mid-instruction ends: also all benign
+
+The audit also flags 4 functions whose recorded `end` lands inside an instruction. Reading the bytes:
+
+| function | why |
+|---|---|
+| `sub_000329F0` | the end falls inside a **jump table embedded at the function tail** — bytes `182a0300 1d2a0300` are pointers `0x32a18`, `0x32a1d`. Normal MSVC layout; linear decode just cannot tell a table from code. |
+| `sub_0021ABF0` | real code ends `ret 4` at `0x21AECB`; recorded end `0x21AECC` includes **one zero-padding byte**. |
+| `sub_0021C0D0` | same shape: `ret 4` ends `0x21C3AF`, recorded end `0x21C3B0`. |
+| `sub_0021E700` | same shape: `ret 4` ends `0x21E787`, recorded end `0x21E788`. |
+
+So: one tail jump table and three off-by-one-into-padding. Nothing lost, nothing unlifted.
+
+One incidental observation worth recording: the two `BINK*` cases (`sub_0021C0D0` in `BINK4444`,
+`sub_0021E700` in `BINKYUY2`) have recorded ends that fall **outside any section's declared
+`virtual_size`**. Those are exactly the executable sections the XBE does not mark as code, which
+`scripts/rerun_with_seeds.sh` sweeps via `--extra-sections`. The lifting works — the BINK movies play —
+but any tool that maps VA to file offset using `virtual_size` will report those addresses as unmapped,
+which is why the audit prints `va not in a sect` counts separately rather than treating them as errors.
+
+## Net result of the gap and boundary audit
+
+149 code-shaped gaps and 4 mid-instruction ends, and **exactly one real defect**: the three-instruction
+FPU thunk at `0x13F419..0x13F422`, referenced from a `.data` pointer table, which is the single
+unresolved icall target. Everything else was padding, embedded data tables, or a one-byte off-by-one.
