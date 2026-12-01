@@ -7354,3 +7354,39 @@ at, and it explains both bad records without invoking raw data, corruption, or a
 reserved twice, or a heap base/limit that lets the title's heap grow into a bump arena) or in the
 title's own allocator usage. That is now a question about two specific address ranges and the code
 that reserves them -- not a mystery.
+
+## Heap-boundary audit: the answer, and its honest limit (2026-12-01)
+
+The recompiler's own startup banner states the layout:
+
+```
+Heap: 48 MB at Xbox VA 0x00F80000-0x04000000
+Contiguous window: 64 MB at Xbox VA 0x80000000
+Physical names: heap pages below 64 MB alias into the first RAM mirror
+```
+
+`0x8207C800 - 0x80000000 = 0x0207C800`, and `0x00F80000 < 0x0207C800 < 0x04000000`. **So the
+address the game reaches through the contiguous mirror lands inside the recompiler's heap
+range.** The banner says as much in its third line.
+
+Two supporting facts from the same audit:
+
+- `NtAllocateVirtualMemory` is **not** how the arena got there -- only two calls happen in the
+  whole run, a 1 MB reserve with `base=0` and a `MEM_COMMIT` no-op at `0x00F90000`. Neither is
+  near `0x0207C800`.
+- The bridge already documents the general hazard, and admits the specific gap: *"The heap path
+  below never honours a base; it substitutes whatever its cursor is at, which breaks any title
+  that checks what it got against what it asked for"* (`kernel_bridge.c`, `RECOMP_EXT_VMA`
+  comment), plus an explicit alias warning for bases above the mapped RAM.
+
+**The honest limit, and it matters:** the double-booking measured above is between **two guest
+allocators** -- the title's bump allocator (`0x8207C800`) and the title's heap (`0x8207C820` and
+34 more). Neither is the recompiler's allocator. So this audit has established a *region* overlap
+between recompiler heap and game-addressed RAM, but has **not** shown that a recompiler
+allocation actually sits at `0x0207C800` and collides with the game. The recompiler's heap cursor
+may well still be far below it.
+
+Stated precisely: the boundary is wrong in the sense that recompiler heap and game heap are
+allowed to occupy overlapping addresses through two different windows onto the same RAM. Whether
+that overlap is what breaks *this* record is unproven, and the check is cheap -- log
+`g_heap_next` and see whether the cursor ever crosses `0x0207C800`.
