@@ -6436,3 +6436,46 @@ healthy record's table by **watching the healthy record's `+8` and taking the ba
 which was already done (`sub_0019EAE0 <- sub_0019EC10`) -- and then asking, from the *caller's*
 side, what set of records that call was handed. Watching the destination is reliable; naming the
 routine from a line number is not.
+
+## The dispatcher gate: the bad block's stream status is negative (2026-12-01)
+
+Instrumenting the gate in the stream dispatcher -- a 16-bit signed status read from the stream
+descriptor at `+0x10` -- produced the first clean discriminator in this whole investigation.
+The `d14` field of each descriptor is exactly the allocator's block start, so streams and
+allocations can be joined directly:
+
+| stream | status | block (`d14`) | path |
+|---|---|---|---|
+| #1 | `00000002` | `811B1000` | base |
+| #2 | `0000145A` | `828A9000` | base |
+| #3 | `00000002` | `811F1000` | base |
+| #4 | `00000021` | `823F0000` | base |
+| #5 | `FFFFFE30` (-464) | `81EF0800` | offset |
+| #6 | `000001DA` | `81242000` | base |
+| #7-#11 | `FFFFFFFE` | `81DFA800`, `81F26800`, `81F7C000`, `81FD1800`, `82027000` | **sentinel -> skipped** |
+| **#12** | **`FFFFFF58` (-168)** | **`8207C800`** | **offset** |
+
+Two things fall out of this at once.
+
+**First, the five skipped streams are the five allocator blocks that precede the bad one.** The
+`0xFFFFFFFE` sentinel means "not ready", and those blocks were allocated but their streams were
+never dispatched for processing.
+
+**Second, the bad block's stream descriptor is the consumer object itself** (`desc = 0x811F1100`),
+and its status is **-168**. Healthy streams carry small positive statuses; the skipped ones carry
+the sentinel; this one is negative and therefore takes the dispatcher's offset path:
+
+```c
+esi  = MEM32(edx + 0x14);        // block base, 0x8207C800
+esi += MEM32(edx + 8);           // + size, 0x00B86000
+esi += eax;                      // + status, -168
+```
+
+That computes a pointer near the *end* of the region rather than at its start, which is exactly
+the kind of value that would leave the record at the block base uninitialised -- matching what
+the record's `+8` was observed to contain (loaded data, never a table).
+
+A negative status on a stream that has a full-size block allocated is the shape of a **counter
+underflow**: more released than enqueued. That is a plausible single root cause for both this
+crash and the farm stall, and it is now testable directly -- watch the 16-bit status at
+`0x811F1110` and log every increment and decrement to find where it goes negative.
