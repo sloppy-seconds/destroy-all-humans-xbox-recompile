@@ -6403,3 +6403,36 @@ included `0x8207C800`.
 This is where the investigation now stands: **one missing call**, with a named routine
 (`sub_0019EAE0`), a named field (`record+8`), a working control (the healthy record, filled at
 call #69398), and a bounded search for why the bad record was not in the iteration.
+
+## Caveat on the "missing installer" finding (2026-12-01)
+
+Extending the probe to report its container gave real numbers -- `container=0x823DA000`,
+`count=61072`, `cont[1] = 0xEE90` matching the count -- but the same probe also logged writes
+**into the loaded image**:
+
+```
+[TBL] 0022B4F0 = 358637BD
+[TBL] 0022B500 = 656C6572      <- "resl"
+[TBL] 0022B504 = 00657361      <- "ase"
+```
+
+Writing ASCII into the image means the store I instrumented is a **generic routine**, not a
+purpose-built table installer. That is the sixth time a store chosen by line attribution turned
+out to be shared infrastructure, so "the installer never ran for the bad record" inherits the
+same weakness as the five conclusions before it: it may be describing a generic copy loop that
+legitimately never had reason to touch that address.
+
+What survives, because it was measured directly on the record rather than inferred from who was
+supposed to write it:
+
+- the bad record's `+8` held texture data, then zeroed package data, then a queue link -- it
+  never held a table pointer
+- a healthy record's `+8` held a real table pointer (`0x8176E550`) installed by a store at the
+  same instruction, and that record survived
+- the loop reads `+8` as a table and `+0xC` as a count, and skips zero entries
+
+The honest next step is not another probe on a guessed store site. It is to find the writer of a
+healthy record's table by **watching the healthy record's `+8` and taking the backtrace** --
+which was already done (`sub_0019EAE0 <- sub_0019EC10`) -- and then asking, from the *caller's*
+side, what set of records that call was handed. Watching the destination is reliable; naming the
+routine from a line number is not.
