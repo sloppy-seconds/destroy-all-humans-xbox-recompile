@@ -768,7 +768,38 @@ lines looked plausible with only three rows. Always confirm the build produced a
 binary before believing a measurement.
 
 
-## 22. Method note
+## 22. The dispatch has two live values, and the whole chain stops being entered (2026-12-01)
+
+Probing the actual comparison point (`loc_000DAEFD`), not the function entry -- the
+first probe logged `eax` at entry and got `0x0022B510`, a data pointer, because the
+switch loads `eax` later. Fourth time an instrument measured something adjacent to
+what was asked.
+
+At the real dispatch point the value is only ever one of two:
+
+```
+[DQ] FINAL q=9F05E66F site=5 n=1458   -> takes the consumer arm
+[DQ] FINAL q=BDF7C019 site=5 n=1457   -> falls through, skips the consumer
+```
+
+Almost exactly 1:1. So the gate is **not** "the value stops being `0x9F05E66F`" -- both
+values keep appearing right up to the end, alternating. The dispatch itself is healthy.
+
+Combined with §20 (`during_last_park=5`), the shape is: during the final park the whole
+chain `5A3C0 -> DAEC0 -> DEDF0` simply **stops being entered**, while tid 1003 keeps
+running the game loop, rendering and faulting. The gate is above `sub_0005A3C0`.
+
+**And `sub_0005A3C0` has no direct callers.** No `RECOMP_ABI_CALL(0x0005A3C0u)` exists
+anywhere in the lifted code -- it is reached only indirectly, through a function-pointer
+table or dispatch registration. That fits a phase/state callback: something decides
+*whether to invoke this handler at all*, and that decision is what stops.
+
+Next: find where `0x0005A3C0` is stored as a callback (grep the lifted image and the
+static data for the literal `0x0005A3C0`), identify the table it lives in, and count
+how often that table entry is dispatched -- before and during the final park.
+
+
+## 23. Method note
 
 Nine explanations were offered and withdrawn. Every one of them came from reading
 lifted game code and reasoning about what it meant. Every durable fact in this
