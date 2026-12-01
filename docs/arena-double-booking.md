@@ -438,6 +438,40 @@ The remaining question is now a single, readable one: what do `sub_000D9A10` and
 differently on the heap's free structure, and why does the bump path not respect the range handed to
 the arena path. That is a read of the heap implementation, not another probe.
 
+### The defect: the arena's base comes from a non-reserving peek
+
+Both heap entry points are small enough to read outright, and they are not symmetric.
+
+`sub_000D99A0` — the page allocator's entry — **is** an allocator. It reads `+8` and `+0xC`, computes
+the remaining span, and on success advances one of them:
+
+```text
+MEM32(ecx + 8)  += size      // bump the low pointer up
+   ... or ...
+MEM32(ecx + 0xC) -= size     // bump the high pointer down
+```
+
+A two-ended allocator: low and high grow toward each other, selected by a flag byte.
+
+`sub_000D9A10` — the arena's entry — **is not an allocator at all**:
+
+```text
+if (flag) return MEM32(ecx + 8);      // peek low boundary
+else      return MEM32(ecx + 0xC);    // peek high boundary
+```
+
+It returns a boundary pointer and **advances nothing**. `sub_000DBA60` rounds the requested size up to
+4 KB, takes that pointer as the arena's base, and the arena is built there — but the heap's
+accounting was never touched. **The arena never removes its 10 MB from the heap.**
+
+That is why the heap went on handing out pages inside the arena's span: from the heap's point of
+view the arena's memory was never taken. The page allocator's entry does reserve; the arena's entry
+only looks. The asymmetry between two calls on the same object, `heap+0x24`, is the whole bug.
+
+What remains to decide the *fix*: whether the flag byte is supposed to select a reserving path that
+this run never took, or whether a separate call is meant to advance the boundary after the arena is
+built and does not. The flag is `MEM8(esp + 4)` in `sub_000D9A10`, threaded from `MEM8(ctx + 0x18)`.
+
 ### Probe defects that caused a false alarm
 
 Worth recording because both looked like findings about the game:
