@@ -4474,6 +4474,59 @@ not `sub_000DA4D0`, and not a misresolved call.
 That is the narrowest this has been: one function, one region of it, with the
 input known good and the output known bad.
 
+## The `0x80000000` mirror does not alias physical RAM (2026-12-01)
+
+The tail probes contradicted the lock theory. `sub_000D97F0` has exactly one
+return, it was probed, and across a run that reproduced the crash it never once
+returned a value at or above `0xE0000000`. The three sub-calls in its tail were
+probed too: nothing bad. So the lock returned a good pointer -- and the caller
+still read a colour back out of the slot it had just written.
+
+A store and a load of the same guest address disagreeing points at the mapping,
+and the mapping is wrong. Comparing physical RAM with its uncached mirror in the
+core:
+
+```
+physical 0x0207c800:  00000000 00000000 00000000 00000000
+mirror   0x8207c800:  820d9520 820d9540 820d9570 00000020
+
+physical 0x020d95b0:  00000000 00000000 00000000 00000000
+mirror   0x820d95b0:  ff4e4f2a ff666742 ff52532e ff5d5d37
+```
+
+They are supposed to be the same pages. The toolkit says so explicitly at the
+mirror setup: *"All views alias the same physical pages, so reads and writes"*
+through one are visible through the other. They are not the same pages here. The
+mirror is a separate allocation, and the object the game built through the mirror
+simply does not exist in physical RAM.
+
+This also explains a startup warning that had been treated as harmless:
+
+```
+WARNING: contiguous window at 0x80000000 (native 0x800001a00000) failed
+         (error 8); pinned physical allocations will fault
+```
+
+Error 8 is ENOMEM. The contiguous window that would have made the aliases share
+pages failed to map, the layout code fell back, and the fallback silently produced
+independent memory where the design requires shared memory. Everything downstream
+inherits that.
+
+Why this fits the symptoms better than anything before it:
+
+- **Non-deterministic crash addresses.** Whether a given structure is reached
+  through the aliased view or the independent one depends on allocation order,
+  which is not stable.
+- **A store that appears not to land.** It landed. In the other copy.
+- **A colour where a pointer belonged.** The mirror copy held palette data at that
+  offset because the object was never built there -- the colour was never written
+  by this code path at all.
+
+Next step is to make the aliasing real, or make the fallback honest. The window is
+`0x80000000`-sized in the failing message, which is far larger than 64 MB, so the
+first question is why it is asking for that much and whether the pinned
+allocation can be dropped rather than enlarged.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
