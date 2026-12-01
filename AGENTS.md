@@ -184,6 +184,12 @@ semantics (`CR_RR`, `reset_bm_regs`, `nabm_writeb`); `hw/xbox/mcpx/aci.c` gives
 the address map (NABM at ACI+`0x100`, and `MKREGS(SO, SO_INDEX*16)` with
 `SO_INDEX=7` puts `SO_CR` at `0x7B`, so guest `0xFEC0017B` is the SPDIF channel's
 control register). One lookup there settled in minutes what probing had not.
+
+**But this is reference material, not a fix we applied.** A deposit-time `CR_RR` change was
+once landed on the strength of "the intro played after I made it" with no control run; the
+control showed the CPU rasterizer never needed it, and it was reverted. See
+`docs/boot-freeze-bink-audio.md` § *Correction*. If an AC'97 spin reappears, diagnose it fresh
+-- do not treat the archived change (`archive/ac97-unverified`) as the answer.
 Caveats so it is not over-trusted: only 4 of 8 bus-master channels are wired
 (`PI`/`PO`/`MC`/`SO`), `aci.c` has a commented-out BAR block and a `// FIXME`
 vmstate, and `DEBUG_AC97` is compiled off.

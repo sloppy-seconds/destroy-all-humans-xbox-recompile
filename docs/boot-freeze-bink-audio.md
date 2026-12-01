@@ -133,3 +133,37 @@ stall. None of that means the audio path is innocent.
 - Earth ocean: closed as a circular surface-coherence problem; needs a design decision.
 - Throwaway probes are still in `src/recomp_manual.c` and generated files; remove when
   the stalls are fixed.
+
+## Correction: the AC'97 "fix" was never load-bearing (2026-12-01)
+
+An earlier claim in this session's reporting was that this freeze was fixed by applying
+AC'97 bus-master `CR` semantics at deposit time in `ac97_posix_wr` (xemu's
+`if (val & CR_RR) reset_bm_regs(...)` behaviour). **That claim was wrong and has been
+reverted.**
+
+The control run settles it. CPU rasterizer, AC'97 change reverted, versus the run with it
+applied:
+
+| | flips | resource-loop hits | fatal |
+|---|---|---|---|
+| with the change | 537 | 10 | 1 |
+| **change reverted** | **541** | **10** | **1** |
+
+Identical. The intro plays without it. The basis for calling it a fix was "I made this change
+and then the movies played" -- no control was run, and the CPU rasterizer path never had this
+freeze in the first place.
+
+**Two things worth keeping straight:**
+
+1. **The register semantics in xemu are real and the address map is correct** -- `hw/audio/ac97.c`
+   does model `CR_RR`/`reset_bm_regs`, and `SO_CR` really is at guest `0xFEC0017B`. That reference
+   material is fine and stays in `AGENTS.md`. What was wrong was asserting that a *window* in our
+   deposit path was this freeze's cause.
+2. **The cause of the freeze is not established.** Switching a rasterizer has no plausible causal
+   path to AC'97 register semantics, so if the freeze is real on some path the mechanism is
+   probably timing or scheduling, not register state. Applying the deposit-time change to make the
+   symptom vanish would hide that defect behind a clean-looking history.
+
+**If this freeze comes back -- particularly on the GPU rasterizer: do not re-apply the AC'97
+change as a fix.** The commit is preserved as the tag `archive/ac97-unverified` in the submodule
+for reference only. Treat a recurrence as an open defect in whatever path shows it.
