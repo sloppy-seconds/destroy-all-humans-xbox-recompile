@@ -6535,3 +6535,44 @@ and should it have been non-negative by the time the dispatcher read it?** A run
 gate value that is sometimes negative and sometimes zero smells like a race or a missing
 synchronisation point between the loader and the dispatcher -- which would also be a perfectly
 good explanation for the farm stall.
+
+## The two sides disagree about where the records live (2026-12-01)
+
+With the gate value shown to be **loaded package data** -- assembled byte-by-byte into
+`consumer+0x10` before the dispatcher reads it, and stable in meaning across runs -- the
+dispatcher's "offset path" is legitimate, not a fault. Computing it:
+
+```
+block base  consumer->[0x14] = 0x8207C800
++ size      consumer->[0x8]  = 0x00B86000
++ status    gate, loaded     =       -168
+                               ----------
+                               0x82C02758     (tail of the block)
+```
+
+Instrumenting the installer for that region settles it:
+
+| location | installer writes | loop reads |
+|---|---|---|
+| block **head** `0x8207C800..0x8207C900` | **0 writes** | **yes** -- and crashes |
+| block **tail** `0x82C02000..0x82C03000` | **68 writes** (`82C02044`, `82C02048`, `82C020BC`, ...) | no |
+
+So the records are tail-allocated inside the block, the installer installed their tables at the
+tail, and the loop was handed the block **head** and interpreted raw loaded data as a table
+pointer and count.
+
+The loop's own expression is `record_offset + consumer->[0x14]`, and `record_offset` was
+measured as **0**. That is the defect: the offset that should relocate the loop from the block
+head to the tail is zero, so it reads the head. Everything else in this investigation -- the
+bogus "table" pointing 60 bytes below the object, the impossible count of 32, the lock's queue
+link landing in the slot, the loop walking its own header at index 17 -- is downstream of that
+one zero.
+
+This also closes the loop with the session's very first finding, where entry offsets in a table
+showed a `+0x180` progression and entry 0 read `0`. That was not a coincidence: the offset field
+is the thing that is wrong, and forcing it to a guessed value (`DAH_FIXENTRY=1`, `0x400`) failed
+because the correct value is the tail displacement, not a stride.
+
+**Next step, concrete:** find what is supposed to fill that record offset with the tail
+displacement. It is read as `rec->[0xC]->[0xC]`, so the writer is whoever populates the object
+at `rec->[0xC]`. That is one field, one indirection, and now a known expected value.
