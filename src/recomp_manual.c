@@ -476,6 +476,15 @@ void dah_slot_probe(uint32_t esp, uint32_t eax, uint32_t ecx, uint32_t ebx)
  * This names the object and shows the field, and only prints when the field is not a pointer into the
  * 64 MB RAM window -- i.e. only on the anomaly.
  */
+/* Shared ordering counter for the paired probes.
+ *
+ * The two probes disagreed within a single run: the F30A0 probe reported fields E6405A53/D8CA8A2C/
+ * 01498EB7 while the callee reported arg2 = 826A2800/826A2800/AD6D08C1, with matching call counts.
+ * Both cannot describe the same three calls, so ordering must be proven, not assumed: both probes take
+ * their sequence number from this counter, so the log interleaving IS the real order.
+ */
+static unsigned dah_seq;
+
 /* Logs EVERY sub_000F30A0 call, not just the anomalous ones.
  *
  * Purpose: find the first entry where our sequence and hardware's diverge. The comparison at the fault
@@ -485,13 +494,12 @@ void dah_slot_probe(uint32_t esp, uint32_t eax, uint32_t ecx, uint32_t ebx)
  */
 void dah_f30a0_probe(uint32_t esp, uint32_t obj)
 {
-    static unsigned n;
-    if (n >= 200u) return;
+    if (dah_seq >= 200u) return;
     uint32_t field = DAH_MEM32(obj - 24u);
     fprintf(stderr, "[F30A0] %3u obj=%08X f(-24)=%08X caller=%08X (-20)=%08X (-16)=%08X (-12)=%08X\n",
-            ++n, obj, field, DAH_MEM32(esp), DAH_MEM32(obj - 20u), DAH_MEM32(obj - 16u),
+            ++dah_seq, obj, field, DAH_MEM32(esp), DAH_MEM32(obj - 20u), DAH_MEM32(obj - 16u),
             DAH_MEM32(obj - 12u));
-    if ((n & 7u) == 0u) fflush(stderr);
+    fflush(stderr);
 }
 
 /* Logs the element count of the list that drives the sub_000F30A0 producer.
@@ -505,6 +513,37 @@ void dah_count_probe(uint32_t list)
     if (n >= 200u) return;
     fprintf(stderr, "[COUNT] %3u list=%08X count=%u\n", ++n, list, DAH_MEM32(list));
     if ((n & 7u) == 0u) fflush(stderr);
+}
+
+/* Logs sub_000CE770's incoming arguments at its entry, before it pushes anything.
+ * At entry: [esp]=return address, [esp+4]=arg1, [esp+8]=arg2. The function then does
+ * PUSH ecx; PUSH ebx; ebx = MEM32(esp + 0x10), which resolves to arg2 -- so arg2 is the value that
+ * ends up in ebx and eventually gets dereferenced.
+ */
+void dah_ce770_entry_probe(uint32_t esp)
+{
+    /* Only the calls arriving from sub_000F30A0; this function is called far too often to log whole.
+     * That makes the pairing with dah_f30a0_probe exactly 1:1.
+     */
+    if (DAH_MEM32(esp) != 0x000F30B4u) return;
+    if (dah_seq >= 200u) return;
+    fprintf(stderr, "[CE770 ] %3u ret=%08X arg1=%08X arg2=%08X\n",
+            ++dah_seq, DAH_MEM32(esp), DAH_MEM32(esp + 4), DAH_MEM32(esp + 8));
+    fflush(stderr);
+}
+
+/* Logs the record address the farm loop hands to sub_000F30A0.
+ *
+ * Chain, now verified end to end: the loop computes table + idx*24 + 4; sub_000F30A0 forwards it as its
+ * own incoming value; sub_000CE770 receives it as arg2, moves it into ebx, and dereferences it. Ours
+ * faults on 0xAD6D08C1, hardware on nothing -- so either idx or the table base is wrong here.
+ */
+void dah_recaddr_probe(uint32_t rec, uint32_t idx3)
+{
+    static unsigned n;
+    if (n >= 60u) return;
+    fprintf(stderr, "[REC] %3u rec=%08X idx=%u (edx3=%08X)\n", ++n, rec, idx3 / 3u, idx3);
+    fflush(stderr);
 }
 
 void dah_lock_probe_obj(uint32_t obj) { dah_lock_obj = obj; }

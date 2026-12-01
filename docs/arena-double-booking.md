@@ -1368,6 +1368,54 @@ this run resolved to lifted code. What it does **not** exclude is a function tha
 
 Recorded so nobody spends another pass on `saturated`.
 
+## 4p. The argument chain, verified end to end — and the audit's objection was correct
+
+The audit's central objection was that `ebx = MEM32(obj-24)` was never verified. Paired probes with a
+shared sequence counter settled it in one run:
+
+```text
+[F30A0] obj=82F6E85C f(-24)=E6405A53
+[CE770] ret=000F30B4 arg1=E6405A53  arg2=826A2800
+```
+
+The field is **arg1**, not arg2. `sub_000F30A0` pushes `eax` then `ecx`, so `ecx` lands nearer the return
+address. Sections 4g–4l were built on the wrong argument, exactly as the audit said.
+
+`ebx = MEM32(esp + 0x10)` after `PUSH ecx; PUSH ebx` does resolve to arg2, so the callee side was right;
+the error was identifying arg2 with the `-24` field.
+
+### Where arg2 actually comes from
+
+`loc_000DEBE9`, not the loop arithmetic:
+
+```c
+eax = MEM32(eax + 0xC);
+eax = MEM32(eax + 0xC);          // double pointer chase -> an offset
+...
+eax = eax + MEM32(esi + 0x14);   // plus a base
+PUSH32(esp, eax);                // becomes F30A0's incoming value -> CE770's arg2 -> ebx
+```
+
+So the faulting value is `MEM32(MEM32(rec+0xC)+0xC) + MEM32(esi+0x14)` — a double dereference plus a
+base, which is the record chain §1 and §4c were about.
+
+### What that rules in and out
+
+- The loop's own record addresses are **all valid**: 51 of 51 inside the RAM window, and `AD6D08C1`
+  appears as none of them. So the garbage is **not** a bad index or a bad table base — it comes from the
+  double dereference reading something that was never written.
+- `dah_rec_fix()` sits on this path but is gated on `DAH_FIXENTRY` and returns its argument unchanged by
+  default. Inert; not the cause.
+- This path already carries three probes from an earlier session (`dah_rec_addr_probe`, `dah_rec_fix`,
+  `dah_rec_probe`) targeting `0x8207C800`. The record-array story in §1 was never as dead as §4e made it
+  look — the faulting value is computed by that chain, even if §1's causal sentence about it was wrong.
+
+### Next question, stated narrowly
+
+What should `MEM32(MEM32(rec+0xC)+0xC)` hold, and who writes it? On hardware the sum lands on a valid
+record; in our run the chase yields a value that, plus the base, is `0xAD6D08C1`. That is a specific
+field at a specific offset with a specific producer — not a mystery value.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
