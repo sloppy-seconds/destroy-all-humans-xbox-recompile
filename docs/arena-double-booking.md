@@ -952,7 +952,32 @@ xemu can be asked the same question directly: breakpoint `sub_000CE770` on hardw
 `[esp+0x14]` slot. If hardware holds a sane small index there, the diff is in whatever fills that
 record, which is a much narrower question than "why does it crash".
 
-Adds `tools/run_under_gdb.sh` (kept, but note it perturbs this program) and `tools/gdb/crash_site.gdb`.
+**Done — hardware is clean.** `tools/gdb/xemu_slot.gdb` breaks on the faulting instruction and on the
+function entry. Across the boot and a driven farm transition, hardware shows a textbook table walk:
+
+```text
+[SLOT] 39  idx=24  ecx=00270db0  ebx=81bbfe8c  target=00274214
+[SLOT] 40  idx=25  ecx=00270db0  ebx=81bcc740  target=00274218
+```
+
+Indices 0..25, `ecx` constant at `0x00270db0`, targets walking `0x2741b4 → 0x274218`, and `ebx` holding
+contiguous allocation pointers. So the instruction stores allocation handles into a table indexed by a
+small counter. Ours had `idx = 0x8B000000`, which is outside the RAM window entirely — so the counter
+itself is corrupt, not the table.
+
+Callers seen on hardware: `0x000F7282` (27×), `0x000F2FB2` (7×), `0x000F0891` (6×).
+
+### Blocker for the next step, and it is mechanical
+
+To find where our garbage index comes from we need the guest stack at the fault — but the generated
+code is built with optimisation, so the guest `esp` (a C local, not the host register) is not available
+in the core dump. `info registers esp` returns the *host* stack pointer, and `print esp` returns nothing.
+
+So the next step is a debug build of the generated code (`-O0`/`-g` for `src/recomp/gen/`), or a C probe
+at `loc_000CE7C3` that logs `esp`, `[esp+0x14]` and the surrounding slots the way the other probes do.
+The probe route is cheaper and consistent with everything else in this file.
+
+Adds `tools/gdb/xemu_slot.gdb`.
 
 ## 5. Open questions
 
