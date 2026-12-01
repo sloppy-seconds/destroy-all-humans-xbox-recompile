@@ -472,6 +472,55 @@ What remains to decide the *fix*: whether the flag byte is supposed to select a 
 this run never took, or whether a separate call is meant to advance the boundary after the arena is
 built and does not. The flag is `MEM8(esp + 4)` in `sub_000D9A10`, threaded from `MEM8(ctx + 0x18)`.
 
+### The heap is a two-ended LIFO stack allocator, and the farm arena never reserved anything
+
+Watching both boundary fields for a whole run (`tools/gdb/watch_heap_boundaries.gdb`, 1907 writes)
+settles the reconciliation and reframes the allocator:
+
+```text
+writers                                   count
+sub_000D99A0:2229  (advance low upward)    1348
+sub_000D99A0:2242  (advance high downward)  508
+sub_000D99E0:2300/2314  (free: pop a boundary back)  50
+```
+
+**It is a stack allocator, not a free-list heap.** Alloc pushes `low` up or pulls `high` down; a free
+pops the same boundary back, strictly LIFO — the observed unwind was
+`0x820c3000 → 0x81e98000 → 0x81498000 → 0x812b8000 → …`, exactly the inverse of the preceding
+allocations. The two boundaries grow toward each other and meet in the middle.
+
+That answers the unreconciled point: **the low boundary really does move down**, via the free path
+`sub_000D99E0`. Possibility (a), not (b).
+
+And the decisive comparison — which arenas actually reserved:
+
+```text
+large upward jumps in low, matching an arena size:
+   81388000 -> 81488000   (+0x100000)
+   81498000 -> 81e98000   (+0xA00000)      <- A#3, a real 10 MB reservation
+```
+
+**Two of the five arenas show a reservation jump. The farm arena is not one of them.** A#3's span
+`0x81498000..0x81E98000` is visible as a single genuine allocation through the reserving path. The
+farm's `0x81DFA000` appears only as a *boundary value the heap passed through* — `low` reaches it
+during the free unwind, and `high` descends through it (`0x81e00000, 0x81dff000, … 0x81dfa000,
+0x81df9000`) — never as the base of a reservation.
+
+So the root cause, stated with nothing inferred:
+
+```text
+the farm arena obtained its base from sub_000D9A10, a peek that advances nothing
+  -> no reservation was ever made for those 10 MB
+    -> the heap, correctly tracking only its own reservations, kept allocating in that range
+      -> page grants landed on the arena's record array
+        -> the dispatcher read free-list headers as record fields -> crash
+```
+
+The earlier framing — "the arena allocator handed the farm a span containing a live region" — was
+almost right and slightly wrong. It did not hand the farm a span. **It handed the farm a pointer and
+never told the heap the span was taken.** The overlap is not a bad placement; it is a missing
+reservation.
+
 ### Probe defects that caused a false alarm
 
 Worth recording because both looked like findings about the game:

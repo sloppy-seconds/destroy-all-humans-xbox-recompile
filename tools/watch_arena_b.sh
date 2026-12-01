@@ -30,4 +30,4 @@ timeout "$SECS" env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
   >"$OUT/gdb.log" 2>&1 </dev/null
 echo "exit=$?"
 echo "--- gdb result (script: $SCRIPT):"
-grep -E '^\[AB\]|^\[RW\]|^\[DB\]|^\[SA\]|^\[OBJ\]|^\[ARB|^\[F4B8\]|^=== CTOR|^#[0-9]+ ' "$OUT/gdb.log" | head -200
+grep -E '^\[AB\]|^\[RW\]|^\[DB\]|^\[SA\]|^\[OBJ\]|^\[ARB|^\[F4B8\]|^\[HB\]|^\[LOW\]|^\[HIGH\]|^=== CTOR|^#[0-9]+ ' "$OUT/gdb.log" | head -200
