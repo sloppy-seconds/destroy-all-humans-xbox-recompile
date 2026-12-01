@@ -4605,6 +4605,37 @@ If it holds, the bug is that the table base and the object's own fields are
 adjacent and the index is large enough to reach the header -- which is a question
 about how the resource's table is sized, not about the emulator.
 
+## Confirmed: the store lands on the object's own table pointer (2026-12-01)
+
+The `edx` probe was added, and it came back exactly as predicted:
+
+```
+[FILL] dest=FF666742 stored=820D9570 store_base=8207C7C4 obj=8207C800 idx=00000011
+```
+
+`0x8207C7C4 + 0x11*4 = 0x8207C808`, which is `obj + 8` -- the table-pointer field
+itself. The store overwrote the pointer that the very next instruction reloads.
+
+So the mechanism is fully closed:
+
+1. `obj + 8` holds `0x8207C7C4`, a base **0x3C bytes below the object**.
+2. The lock returns `0x820D9570`.
+3. Writing it to `base + 17*4` lands on `obj + 8`, replacing the table pointer.
+4. The reload yields `0x820D9570`; slot 17 of *that* is `0x820D95B4`, which holds
+   palette data.
+5. The fill is handed a colour and faults.
+
+The half that is wrong is the **base**. A table whose slot 17 is meant to be a
+pointer should not start 60 bytes below the object that owns it, so slot 17
+aliases the owner's header. That is a resource-layout question -- how this
+resource's table was allocated and what `obj + 8` was supposed to point at -- not
+an emulator question.
+
+Worth noting how this was reached: the prediction was written down before the run
+that confirmed it, which is the only reason the confirmation means anything. Every
+earlier conclusion in this chain was stated after the fact and three of them were
+wrong.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
