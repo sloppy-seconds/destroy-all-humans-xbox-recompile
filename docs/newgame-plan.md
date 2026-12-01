@@ -6774,3 +6774,30 @@ capacity cap, `sub_000DA4D0` as a constructor, the lock as cause, the missing in
 underflow, the strncpy self-copy, tail-allocated records, and overlapping allocations. Ten. The
 nine that survived were all produced by watching an address and reading lifted C; the ten that
 died all involved naming a function from a backtrace line.
+
+## Reconciliation: `obj - 60` is the lock's queue link, not a table (2026-01-01)
+
+Today's `obj - 60` finding and the session's original root cause are the same fact seen from two
+ends. The full write history of `obj + 8`, from the slot watch, is:
+
+```
+texture decode data -> zeroed package bytes -> 0
+                  -> 8207c7c4   the lock's wait-queue link (previous node)
+                  -> 820d9570   the resource loop's own store
+```
+
+`0x8207C7C4` is therefore **not a table pointer at all**. It is the intrusive wait-queue link the
+lock writes when it blocks, and it happens to point 60 bytes below the object because that is
+where the previous queue node sits. The loop reads `+8` expecting a table, gets a queue link, and
+the aliasing at index 17 turns that into a fatal `memset`.
+
+So the two statements are consistent and both are needed:
+
+- **why the value is wrong:** the table was never installed at `+8` (original finding; healthy
+  records get a real table above the object, e.g. `8176E000 -> 8176E550`)
+- **why the wrong value is fatal rather than merely wrong:** the table-pointer field sits inside
+  the range the loop indexes, so storing through index 17 overwrites the field and the re-read
+  follows a corrupted base
+
+The open question is unchanged and is the original one: **why did this record never get its table
+installed.** Everything else is now explained.
