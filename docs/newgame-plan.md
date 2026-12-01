@@ -7315,3 +7315,42 @@ allocation and the stream transfer are all healthy; only the record construction
 That is the same conclusion the earlier rounds reached from a different direction, now arrived at
 by elimination rather than by inference -- which makes it the most trustworthy statement in this
 document.
+
+## The heap boundary conflict, measured: two allocators, one 176 KiB range (2026-12-01)
+
+The original "audit the heap boundary" question now has a measured answer.
+
+The bump allocator handed `0x8207C800` to the record/stream system as a block ending at
+`0x820A8800` (176 KiB). The title's own heap allocator (pool `0x0025E45C`) then handed out **35
+blocks inside that same range**:
+
+```
+bump block      0x8207C800 .. 0x820A8800        (176 KiB)
+heap blocks     0x8207C820 .. 0x8207CFB0       (35 of them, all inside the bump block)
+stream claims   size 0xB86000                  (11 MiB -- 67x the block)
+```
+
+**The first heap block is `0x8207C820` -- which is precisely record #11**, the record whose header
+read as `bound=656900547`, `h8=B071000E`. It was not raw stream data after all: it was
+**reallocated by the heap for something else**, so the record's fields now hold unrelated
+allocations.
+
+That reframes the "array is raw data" conclusion from earlier today, and corrects it: the array
+region is not raw, it is *shared*. Two owners, one range.
+
+Two further numbers bear on how far this reaches:
+
+- the stream's size field is `0xB86000` (11 MiB) against a 176 KiB block -- a **67x** mismatch, and
+  the installer really did write at `base + 0xB85844`, i.e. 67 blocks' worth past the block start
+- but a watch on `0x8207C800` recorded only **8 writes ever**, ending with constructed record
+  content (`820D9400`, `820D9520`), so the stream never actually performed the 11 MiB transfer.
+  The overwrite theory is dead; the block head holds real record data.
+
+**What is settled:** the record array's memory is double-booked between the bump allocator and the
+title's heap. That is a concrete, quantified defect at exactly the boundary this task was pointed
+at, and it explains both bad records without invoking raw data, corruption, or a race.
+
+**What remains:** whether the overlap originates in the recompiler's memory layout (a region
+reserved twice, or a heap base/limit that lets the title's heap grow into a bump arena) or in the
+title's own allocator usage. That is now a question about two specific address ranges and the code
+that reserves them -- not a mystery.
