@@ -1458,6 +1458,50 @@ a **fixup pass that our run does not perform (or performs too late)** — a patc
 stored offsets into addresses. That is a concrete, findable piece of title code, and it is the first
 question in this investigation whose answer is a specific routine rather than a category.
 
+## 4r. RESOLVED — a spurious second dereference in the lifted code caused the crash
+
+Disassembling the real guest bytes settles it. `game_files/default.xbe`, `.text` is `VA 0x11000 -> raw
+0x1000`, so guest `0xDEBE9` is file offset `0xCEBE9`:
+
+```asm
+mov eax, [eax+0xc]        ; one dereference -> a stored OFFSET
+add eax, [esi+0x14]       ; ADD the base -- not a dereference
+mov edx, [ecx]
+push eax
+call [edx]
+```
+
+The lifted C carried **two** `eax = MEM32(eax + 0xC);` lines. The second one turned the stored offset
+into a pointer and dereferenced low guest memory, producing the noise that, plus the base, became
+`0xAD6D08C1`. Removing the duplicate gives the intended `offset + base`.
+
+**Result: 777 flips, no crash** — through the farm and well past the ~570 plateau that had held for the
+entire investigation.
+
+### What this means for everything above
+
+Sections 4c through 4q were investigating a self-inflicted wound. That explains the pattern that made
+this bug so stubborn: every theory was built on measurements that were *accurate* — the offsets really
+were offsets, the geometry really did match, the divergence really was deterministic — but they were
+measurements of a defect we had written ourselves into the lifted code. No amount of hardware comparison
+could find it, because hardware was running the correct instruction all along.
+
+The one durable methodological lesson: the disassembly of the original binary was available the whole
+time (`game_files/default.xbe` plus `objdump`), and it takes seconds. Every theory in this file compared
+our behaviour against hardware's *behaviour*. Nobody compared our lifted code against the *original
+instruction*, which is the only check that can catch a bad lift.
+
+### Follow-ups this creates
+
+1. **`src/recomp/gen/` is gitignored.** The fix lives only in a generated file and will be lost on the
+   next lift. Determine where the duplicate came from — a hand edit, or the translator emitting two
+   statements for one instruction — and fix it at that source.
+2. **Audit the lifted code for other unmarked hand edits.** There are roughly seventy `THROWAWAY` probe
+   sites from earlier sessions, and the line that caused this had no marker at all, so marker-based
+   searching is not sufficient. A diff against a freshly lifted tree is the only reliable check.
+3. **The probes are now stale.** `dah_chase_probe` in particular models the two-dereference chain that no
+   longer exists and now reports 58/60 "wild" — an artifact of the probe, not the program. Remove them.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
