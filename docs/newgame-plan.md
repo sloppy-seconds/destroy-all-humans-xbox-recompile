@@ -4416,11 +4416,38 @@ the value is gone from the core. Checking each of the six addresses holding
 colours or `0xffffffff`, not a vtable. So the colour did not sit in a field of a
 recognisable object.
 
-This is where the core stops answering. The remaining unknown -- what
-`sub_000D8110` returned and what its `+0x10` field held -- exists only during the
-run, in a frame that is gone by the time anything can be observed. Reaching it
-needs the throwaway print in the generated code, which is a deliberate edit to
-regenerated output and so a decision rather than a step.
+## The lock chain is the expected path, not the actual one (2026-12-01)
+
+The throwaway probe worked, and it contradicts the section above.
+
+Caught live, in the run that crashed at the expected address:
+
+```
+[FILL] dest=FF666742 obj=8207C800 idx=00000011 table=820D9570
+```
+
+So the value really is read back out of the table slot the lock had just written
+-- the lock did return it. But the companion probe on `sub_000D97F0`'s return,
+which would have to fire for any lock that went through the guarded vtable slot,
+**never reported a bad result in that run**. Five lock results were sampled and
+all were ordinary pointers or zero.
+
+The two facts together mean the virtual lock call in the crashing path did not
+reach `sub_000D97F0` at all. The guard missed and a different vtable target ran,
+and that function is what returns a colour. So `6B6F0 -> D97F0 -> DA4D0` is what
+the lifter predicted, not what executed -- and everything concluded from `DA4D0`
+above is about a function the crash never entered.
+
+A third probe now records the real vtable target (`dah_lock_probe_vt`) and prints
+it with the `[FILL]` line. It is built and waiting; the runs since have not
+reproduced the `0xFF666742` crash -- four runs gave three different fault
+addresses, which is the non-determinism again, and a probe only helps on a run
+that crashes the same way.
+
+Note on method, since it nearly produced a wrong answer twice: the generated code
+is not tracked by git, so these probes are free to add and free to lose --
+`git status` shows only `src/recomp_manual.c` modified. Every probe is marked
+`THROWAWAY`.
 
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
