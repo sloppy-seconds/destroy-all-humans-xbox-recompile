@@ -5000,6 +5000,47 @@ The cheaper version, and probably the better one: compare against xemu. The same
 code runs there; if xemu shows the same 3:1 ratio, this whole branch is a dead end
 and the difference is somewhere else entirely.
 
+## The silent-path hypothesis is disproven by its own counters (2026-12-01)
+
+Adding the two missing counters -- calls into `sub_000DEDF0` and releases actually
+taken at `loc_000DEF6F` -- gives the complete picture for a run that stalls:
+
+```
+[CNT] silent=55 flagged=20 calls=1398 releases=35
+```
+
+Read against what the hypothesis predicted:
+
+- **Releases (35) exceed flagged dequeues (20).** If the silent path were starving
+  releases, the opposite would hold. The flag clearly has setters this probe did
+  not instrument, so the "drains silently and releases nothing" story is wrong.
+- **The consumer is alive at the stall.** 1398 calls, still incrementing in the
+  last samples, with only 75 dequeues behind them. It is polling, finding an empty
+  list, and behaving correctly.
+
+So the silent path is a red herring, and the earlier 3:1 ratio was just what a
+busy consumer looks like. Retired by measurement rather than by argument, which is
+the only kind of retirement worth having after four of these.
+
+What the numbers do confirm, firmly: **the consumer is not the problem.** It is
+running, it drains whatever it is given, and it releases more than it dequeues by
+the flagged path. The fault is entirely on the production side -- something that
+should be linking nodes onto that list stopped doing so.
+
+Next step, and it is a different search than any tried here: find the **enqueue**
+site. The unlink at `loc_000DEF18` is
+
+```c
+ecx = MEM32(edi + 4); eax = MEM32(edi);
+MEM32(ecx) = eax; MEM32(eax + 4) = ecx;
+```
+
+so the matching link writes a node into `MEM32(head+4)` and `MEM32(node)` /
+`MEM32(node+4)` together, and probably increments a counter the way the unlink
+decrements `ebx + 0x10`. Grepping the lifted code for stores that write a pointer
+to both `MEM32(x)` and `MEM32(x + 4)` of a node, near an increment of a `+0x10`
+field, should find it.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
