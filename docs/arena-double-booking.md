@@ -664,6 +664,10 @@ Two independent things follow from that, and they are worth separating:
 
 ### The margin is ~3.7 MB — and it is not a leak
 
+> **SUPERSEDED as a cause — see "Falsified: heap capacity is not the cause" below.** The ledger, the
+> 3.7 MB margin and the heap arithmetic are all correct measurements. The inference that closing the
+> margin would let the farm load was wrong: giving the title 17 MB more heap does not stop the crash.
+
 Pairing every allocation with every free (instrumenting `sub_000DBA60` for requests and `sub_000D81D0`
 for releases, `edx` being the freed size) gives a full ledger, and it rules the leak hypothesis out:
 
@@ -739,6 +743,58 @@ the machine rather than fix our use of it.
 
 Adds `DAH_CONTIG_LOG` (gated) to `xbox_ContiguousAllocEx`, which is what made the low-region
 inventory possible.
+
+### Falsified: heap capacity is not the cause
+
+The capacity chain was measured correctly and the conclusion drawn from it was wrong. Tested directly.
+
+The title's heap size comes from one instruction in `sub_000D8220` — `esi = eax - 0x1200000`, its own
+18 MB reservation for kernel and graphics. Shrinking that constant in the generated code to 14 MB
+should have given a ~34 MB heap, comfortably more than the 3.7 MB the farm was short.
+
+Measured with `tools/gdb/print_heap_span.gdb`:
+
+```text
+baseline   heap 0x81000000..0x82DE0000   30 MB   crash at ~540-575 flips
+experiment heap 0x81000000..0x83F00000   47 MB   crash at ~540 flips
+```
+
+**The heap grew by 17 MB — more than four times the shortfall — and the game still crashes at the same
+plateau.** With the larger heap the run dies *earlier* in one trial (423 flips, before the farm group
+begins allocating at all), so the extra memory changes where it fails, not that it fails.
+
+The reservation failure at request #46 is therefore a **symptom, not the cause**. Everything measured
+before it stands — the record array really is overwritten with allocator headers, the page allocator
+really does hand out pages inside the arena's span — but the inference that the failed reservation is
+what puts the arena in the wrong place is not supported. A larger heap gives the reservation room and
+the crash persists.
+
+This is recorded rather than quietly dropped because the chain to it was built entirely from
+measurements; the error was the causal step, not the data.
+
+### Runtime guest-code patching is inert in a static recompiler
+
+The first attempt at this experiment poked the guest bytes at `0x000D8245` — found exactly where
+predicted, verified in memory as `81 ee 00 00 0e 00` — and changed nothing. The heap span was
+identical.
+
+**The guest bytes are never executed.** The translator turned them into C at build time; the bytes sit
+in guest memory as data. Patching them cannot affect behaviour, and — worse — the poke *looks*
+successful: the write verifies, the run proceeds, and the result reads as a negative experimental
+finding rather than an untested one.
+
+Two consequences:
+
+- Any experiment that changes guest *code* must edit the generated C in `src/recomp/gen/` (gitignored,
+  rebuilt from the XBE by the translator) or the translator itself.
+- `RECOMP_POKE`-style patching remains valid for guest *data* — flags, table values, save state — but
+  not for instructions. Worth stating explicitly because the tooling does not distinguish them.
+
+A related trap hit while building this: gdb's `find` command **prints** a match but does not assign it
+to a convenience variable. An early version assumed it did, so the address variable kept its initial
+value and the patch landed at the start of the search range, corrupting guest code at `0x10002` and
+killing the run before a frame was drawn. `tools/gdb/poke_heap_reserve.gdb` now uses gdb Python,
+which returns the address as a value.
 
 ### Probe defects that caused a false alarm
 
