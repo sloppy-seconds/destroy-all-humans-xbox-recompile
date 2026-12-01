@@ -1502,6 +1502,27 @@ instruction*, which is the only check that can catch a bad lift.
 3. **The probes are now stale.** `dah_chase_probe` in particular models the two-dereference chain that no
    longer exists and now reports 58/60 "wild" — an artifact of the probe, not the program. Remove them.
 
+### Follow-up 1 answered: the reference lift is correct, so this was our corruption
+
+`references/Destroy-All-Humans-2005-Static-Recompilation/work/dah-recomp/src/recomp/gen/recomp_0010.c`
+(that tree splits files differently; this region is in `recomp_0010.c`, not `recomp_0021.c`) contains:
+
+```c
+    eax = MEM32(eax + 0xC);
+    eax = eax + MEM32(esi + 0x14);
+```
+
+One dereference, then the addition — exactly what the disassembly says. So the translator never emitted a
+duplicate; the second line was introduced into **our** tree, almost certainly an earlier session's
+speculative "fix" that was never reverted. It carried no `THROWAWAY` marker, which is why marker-based
+cleanup never caught it.
+
+That makes follow-up 2 concrete and cheap rather than open-ended: the reference tree is an independent
+lift of the same title, so **diffing our `src/recomp/gen/` against it will surface every other hand
+edit we have accumulated**. Two caveats for whoever does it — the file splits differ between the trees,
+and the reference tree has its own hand edits (guarded `getenv("DAH_PAIR_TRACE")` debug blocks), so the
+diff needs to be per-function and expect some noise.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
