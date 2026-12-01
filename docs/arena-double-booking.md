@@ -1347,6 +1347,27 @@ that nearly every *positive* causal statement still on the page fails, and the c
 fifth instance of the exact error this file names — promoting the odd-looking number to cause without
 checking it is the value being dereferenced.
 
+## 4o. The icall-feedback lead was a dead end — checked before it became a theory
+
+The audit flagged `12 saturated` and `missed=19` as the first concrete evidence for the bad-translation
+hypothesis. Reading the mechanism showed it is telemetry, not correctness:
+
+- `saturated` means a site reached more than `SITE_MAX` (6) distinct targets. The source comment is
+  explicit: *"which the lifter reads as 'do not guard this one'"* — it is an optimization hint consumed
+  by the **next** build, not a runtime failure.
+- `RECOMP_ICALL_GUARD_HIT()` / `MISS()` expand to `((void)g_icall_guard_hits++)` — pure counters with no
+  control-flow effect.
+- `RECOMP_ICALL_SAFE_AT` performs a real lookup chain (`recomp_lookup_manual` → `recomp_lookup` →
+  `recomp_lookup_kernel`) and calls whatever it resolves, so a guard miss falls back to a correct
+  dynamic dispatch rather than a wrong one.
+- `icall_targets.dump` reports **927 resolved, 0 unresolved targets**.
+
+So this *narrows* the translation hypothesis rather than supporting it: every indirect call observed in
+this run resolved to lifted code. What it does **not** exclude is a function that was lifted but lifted
+*incorrectly* — a wrong arithmetic op or struct offset leaves no trace in any of these counters.
+
+Recorded so nobody spends another pass on `saturated`.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
