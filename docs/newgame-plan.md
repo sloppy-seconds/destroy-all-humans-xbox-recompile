@@ -5559,3 +5559,32 @@ The test is identity, not shape: log the queue object address (`ebx` at the dequ
 conclusions in this document were built on two queues treated as one, and that needs
 rechecking rather than extending.
 
+## Identity check passes: one queue, and the twelve are pre-linked (2026-12-01)
+
+Both sites report the same object, unchanged for the whole run:
+
+```
+dequeue queue obj: 2477004   (0x0025C00C)
+enqueue queue obj: 2477004   (0x0025C00C)
+```
+
+So the two-queue worry is dispelled and the conclusions built on the balance stand.
+
+The address is itself informative: `0x0025C00C` is in the image's **static data**
+region, alongside the static tables seen earlier (`0x0025E45C`). A queue living in
+static data can arrive with nodes already linked, which accounts for the twelve
+without inventing a producer: 12 pre-linked + 16 enqueued = 28 dequeued, matching
+the release and flag counts exactly.
+
+That closes the accounting gap. The queue is one object, its consumption is fully
+balanced, and nothing is missing from the books.
+
+Which leaves the original question clean and unsoftened: **why does the stream thread
+stop enqueueing after sixteen items?** Everything around it has now been measured and
+found correct -- consumer, releases, flags, dispatch, state machine, queue identity.
+The remaining possibility is that the stream thread is not deciding to stop but is
+blocked, and the earlier evidence for that was its own wait on a buffer release that
+the consumer had already granted. The next thing to look at is therefore the stream
+thread's wait condition itself: what buffer it is waiting on, and why a release it
+already received does not satisfy it.
+
