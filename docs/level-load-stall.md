@@ -566,7 +566,50 @@ handler, not only `atexit`), or print every hit for the stream queue only.
 
 
 
-## 15. Method note
+## 16. Exact totals at fault time (2026-12-01)
+
+Fatal-handler dump added and working. One run, exact numbers, no stride sampling:
+
+```
+[DQ] FINAL q=0025CBCC site=0 (enqueue)   n=47
+[DQ] FINAL q=0025CBCC site=1 (dequeue 1) n=47
+[DQ] FINAL q=0025C5A0 site=2 (dequeue 2) n=12
+[CNT] enq=47/0/1/0/0 deq=59/0 rel=28 flg=16/12 calls=1291
+
+  tid=1005 waits on 0x48000002:  90 START / 89 END   (parked on the 90th)
+  NtSetEvent(0x5A000020) total:  89
+  NtSetEvent(0x5A000024) total: 221
+```
+
+Internal consistency is now exact: `deq(59) = site1(47) + site2(12)`, and
+`enq(47) = site0(47)`.
+
+**Three things this settles.**
+
+1. **On the stream queue, the consumer drains everything.** 47 enqueued, 47 dequeued,
+   exactly. No item is left sitting in `0x0025CBCC`.
+2. **The event plumbing is perfect.** 89 releases, 89 wakes, one for one. Every
+   `NtSetEvent(0x5A000020)` produced exactly one return from the stream thread's
+   wait. The wake-before-sleep candidate is now dead on exact numbers, not inference.
+3. **The release event has more than one setter.** `rel` -- counted at
+   `sub_000DEDF0` -- is 28, but 89 releases were issued on `0x5A000020`. So 61
+   releases come from elsewhere. Any statement of the form "the consumer releases N
+   times" was describing one contributor to a shared event, not the event.
+
+**And the sharpest form of the question yet.** The stream thread signals
+`0x5A000024` (data ready) **221** times and receives **89** releases, then parks on
+its 90th wait forever. Those are not the same order of magnitude, so "data ready" and
+"buffer released" are not a per-item handshake -- the ratio alone rules that model
+out. Whatever the stream thread's 90th wait was waiting for, it was not simply "one
+more release than has been issued".
+
+Next: count releases **per setter**, not per event. If 61 of 89 come from a path
+other than `sub_000DEDF0`, the release the stream thread needs may belong to a
+handshake that has its own condition -- and that condition, not the consumer's flag,
+is what stopped firing.
+
+
+## 17. Method note
 
 Nine explanations were offered and withdrawn. Every one of them came from reading
 lifted game code and reasoning about what it meant. Every durable fact in this
