@@ -7126,3 +7126,45 @@ supplies incorrectly (a capacity, an element count, a size field), then the shor
 ours. That is a bounded thing to check: find the allocation that produced `0x8207C7C4` and read the
 requested size. Note that it was **not** produced by `sub_000DA4D0` -- that was measured directly
 earlier -- so the allocation path is still unidentified.
+
+## What the pointer in `record+8` actually belongs to (2026-12-01)
+
+A watchpoint on the chunk size field at `0x8207C7C8` caught exactly **one** write of `0x38`, from
+`sub_000DA4D0` (the game's allocator), reached from `sub_000CF2F0`. That caller computes its
+allocation size in plain arithmetic:
+
+```c
+esi = arg;                       // a count
+eax = esi + esi*4;               // count * 5
+eax = eax << 2;                  // count * 20   <-- requested size
+call sub_0006B6F0                // lock-and-allocate
+```
+
+So the chunk at `0x8207C7C4` was allocated as **count x 20 bytes**. With a 16-byte header,
+`0x38` (56) means **count = 2**:
+
+```
+count 1 -> 20  +16 = 36   (0x24)
+count 2 -> 40  +16 = 56   (0x38)   <-- matches
+count 3 -> 60  +16 = 76   (0x4c)
+```
+
+**So the pointer in `record+8` is not a truncated table -- it is a pointer to an unrelated
+two-entry allocation.** The record declares 32 entries; the object `+8` points at was sized for
+two. There was never a 32-entry table anywhere.
+
+That finally makes the session's original finding fully concrete, with no attribution guessing
+left in it:
+
+1. the record at `0x8207C800` is a heap block whose `+8` was **never given a table**
+2. `+8` instead holds a stale pointer to a 2-entry (40-byte) allocation from `sub_000CF2F0`
+3. the loop reads `+8` as a table and iterates its declared bound of 32, overrunning a region
+   sized for 14 dwords
+4. index 17 lands on `record+8` itself; the store corrupts the pointer, the re-read follows it,
+   and the `memset` faults
+
+**The question is now a single, well-scoped one:** what is supposed to write a real table pointer
+into `+8` for a heap-allocated resource record, given that the healthy record's `+8` came from
+relocation and therefore does not apply here. That is a question about the title's resource
+construction, and answering it needs either the format or a comparison against a run where the
+level actually loads -- and no such run exists in this build.
