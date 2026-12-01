@@ -6036,3 +6036,36 @@ value's origin, not trusted.
 Probes for this experiment were removed rather than left in place, so their absence is not
 mistaken for an untried idea.
 
+## The bound of 32 is a capacity cap, not corruption (2026-12-01)
+
+Tracing the *value* rather than the line paid off where the line did not. A watchpoint on the
+stack slot that held the bound (`0xF7F1D0`, conditional on `== 32`) fired inside
+`sub_000DA4D0` at `recomp_0021.c:4931`, and reading that site shows where the number comes
+from:
+
+```c
+PUSH32(esp, 0x000DA510u); RECOMP_ABI_CALL(0x000DA190u, sub_000DA190);
+loc_000DA510: ;
+    /* cmp eax, 0x20 */
+    if (CMP_AE(eax, 0x20)) goto loc_000DA74E;   /* >= 32 -> early return */
+    eax = edi + eax * 4 + 0x14;                 /* < 32 -> index the table */
+```
+
+`loc_000DA74E` is the epilogue: `eax = ebx; ... ret 12`. So `32` is a **hard 32-entry
+capacity limit** with an explicit bail-out, and `sub_000DA190` returned exactly the cap.
+
+Consequences, stated without a narrative attached:
+
+- "the bound is corrupt" is wrong. `32` is a legitimate sentinel the code tests for by name.
+- the routine hit its own capacity and took the early-out path. That is a *resource exhaustion*
+  shape, not a memory-corruption shape, and it is the kind of thing an emulator can cause by
+  registering something repeatedly where the original registers it once -- retries, repeated
+  level-entry, or a cleanup that does not decrement a count.
+- this is now the most promising direction, and it is testable without more watchpoints:
+  count how many times `sub_000DA190` is called and what it returns each time, and check
+  whether the count climbs monotonically without ever being released.
+
+Note the method point again, because it is the third time: the backtrace line from a
+watchpoint sent me to a generic routine and was useless; watching the *value* at the address
+that held it led directly to the code that produces it.
+
