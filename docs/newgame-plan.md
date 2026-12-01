@@ -21,9 +21,13 @@
 >    Healthy records (e.g. `0x8176E000`) are inside the span -- that is why their
 >    `+8` looks like a table pointer.
 >
-> **The open question:** what is supposed to initialise `+8` on a freshly
-> allocated resource record, and why did it not run for the block at
-> `0x8207C800`? Everything else is downstream of that.
+> **The open question:** what is supposed to write a real table pointer into `+8` for a
+> heap-allocated resource record, and why did it not run for the block at `0x8207C800`?
+>
+> **Important caveat on that question:** supplying a plausible table pointer removes the crash
+> but does **not** get into the mission (`DAH_FIXTBL=1`, measured). So the crash and the farm
+> stall are separate work items -- the long-standing assumption that they are one bug is **not
+> supported**. Find the correct table pointer rather than guessing at it again.
 >
 > **Method rule, earned eleven times over:** conclusions from watching an address
 > unconditionally, and from reading lifted C, held. Conclusions from naming a
