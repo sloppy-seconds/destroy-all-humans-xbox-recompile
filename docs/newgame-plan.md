@@ -7061,3 +7061,35 @@ allocator as a block start). The question is what the recompiler's heap and the 
 allocator consider the boundary between them -- specifically whether the bump allocator is
 handing out a region the game's allocator already owns, which would put a chunk header exactly
 where a record was expected.
+
+## Negative: the bad record cannot be skipped -- it is genuinely required (2026-12-01)
+
+`DAH_SKIPALIAS=1` makes the resource loop skip a record whose table span overlaps the record
+itself -- an arithmetically impossible layout, and the same exit path the existing `bound <= 0`
+case already uses. It fired exactly once:
+
+```
+[SKIPALIAS] record=8207C800 table=8207C7C4 bound=32 -> table span reaches the record
+```
+
+Outcome, measured against the baseline:
+
+| | baseline | with `DAH_SKIPALIAS` |
+|---|---|---|
+| fatal `memset` fill | yes | **none** |
+| process lifetime | dies with core dump | **survives to the full timeout** |
+| rendering resumes | no | **no** |
+
+So the guard removes the crash but does **not** restore progress. That rules out the "wrong kind
+of record, safe to ignore" reading: the game needs this record's contents. Skipping converts the
+crash into a stall, which is precisely the farm level-load stall this repo already documents as
+the same bug -- and that equivalence is now demonstrated rather than inferred.
+
+**Consequence for the fix.** The record must be *constructed*, not bypassed. Combined with the
+previous section -- the pointer lands in heap chunk metadata -- the defect is that the consumer
+received a pointer to memory that was never built into a record. The productive question is what
+was supposed to build it, and the answer is not reachable by watching this loop any further.
+
+**Diagnostic left in place:** `DAH_SKIPALIAS=1` in `src/recomp_manual.c` (`dah_bad_layout`),
+called from the resource loop. Off by default; it is the cleanest way to separate "crash" from
+"stall" when testing any future fix.
