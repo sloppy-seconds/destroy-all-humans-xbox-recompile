@@ -6109,6 +6109,13 @@ once with stride 0 and once with stride `0x20`:
 | **`0x8207C800`** | 2 | `0` | `+0` | **32** |
 | `0x8207C800` | 2 | `0x20` | -- | **never reached** |
 
+> **Correction.** The table above has the two passes backwards, and the pairing is easy to
+> check directly: `[ARR] #8 stride=0` is followed by `[LOOP] #8 obj=8176E000 bound=2` (real
+> work), and `[ARR] #9 stride=0x20` by `[LOOP] #9 obj=8176E020 bound=0` (placeholder). So
+> **element 0 is the real slot and element 1 is the placeholder**, not the reverse. The bad
+> array's element 0 is therefore in the *same* role as a healthy element 0 -- the difference
+> is purely that its `+8`/`+0xC` hold list links instead of a table pointer and a count.
+
 So element 0 of a healthy array is a placeholder whose bound is 0, and the loop's own
 `if (entry == 0) continue` makes that pass a no-op. The bad array's **element 0 carries
 bound 32**, so the placeholder pass does real work on a placeholder and dies before the
