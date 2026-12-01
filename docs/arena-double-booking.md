@@ -235,6 +235,42 @@ address. A call that looked instrumented was returning nothing, and the absence 
 "nothing interesting comes out of here". Filtered probes must be checked against the value range
 they are expected to see.
 
+### What span the page allocator was handed — answering open question 5
+
+`0025E45C+04` is not a bitmap pointer. It is the allocator's **base**, and it is written exactly
+twice in a run, both times by `sub_000DA2E0` (`recomp_0021.c:4523`), which is the initialiser:
+
+```text
+MEM32(ebp + 4)  = esi    base
+MEM32(ebp + 8)  = eax    limit
+MEM32(ebp + 0xC) = esi   cursor
+MEM32(ebp + 0x10) = edi  remaining
+sub_000D51D0(ebp + 0x14, 0, 0x80)
+```
+
+`sub_000DA2E0` is called from `sub_000DA3A0`, which forwards the `(base, end)` pair it was given —
+so the base is whatever `sub_000D81B0` returned. The two values seen:
+
+| write | `+04` | corresponds to |
+|---|---|---|
+| 1 | `0x81E98000` | the shell/intro arena |
+| 2 | `0x81DFA000` | **the farm arena's own page** — exactly `0025E7EC+14` |
+
+The farm arena's data base is `0x81DFA800`; its descriptor's `+14` page is `0x81DFA000`, one granule
+below. So the page allocator's farm span begins at the arena's own bookkeeping page and walks upward
+through the same 10 MB the block allocator is laying blocks out in.
+
+**This answers the question directly: the arena is genuinely shared, and the coordination structure
+is the page at `0x81DFA000`.** Both descriptors reference it — `0025E45C+04` and `0025E7EC+14` are
+the same address. There is no external reservation step missing; the two allocators were handed the
+same span *by design* and are meant to arbitrate through that page, and they are failing to.
+
+That also rehabilitates the `[BM]` observation without over-claiming from it: the page reads
+all-ones before any grant, which is consistent with "all free" under a memset-to-`0xFF`
+constructor. What is *not* established is the encoding — the non-zero run stops at offset 388 while
+words 0–40 are all-ones, so the page is not a plain 1-bit-per-granule array at the index assumed.
+**The next measurement is how each allocator updates that page on a grant**, not how it reads it.
+
 ### Probe defects that caused a false alarm
 
 Worth recording because both looked like findings about the game:
@@ -271,12 +307,11 @@ substantive findings above were not affected by the defects.
    title behaviour; our pool direction only moves the addresses.
 4. **What does the record array at `0x8207C800` do with block 6?** Still the original question in
    `HANDOFF.md` §3; the double-booking explains why its memory is corrupt, not what it is for.
-5. **Why do two allocators share one arena?** §4d leaves the mechanism at: the block allocator
-   (`0025E7EC`) walks up from the arena base and a page allocator (`0025E45C`) walks up from
-   `0x81E98000`, independently, and they meet at granule 1284. Open: is `0025E45C` supposed to be
-   bounded to a sub-span of the arena that it is escaping, or is the arena genuinely shared and the
-   title relies on a reservation step we are not seeing? A watchpoint on `0025E45C`'s base field at
-   construction would say which span it was handed.
+5. **Why do two allocators share one arena?** **Answered — they are meant to.** §4d: the page
+   allocator's base for the farm is `0x81DFA000`, the same page the arena descriptor names at `+14`.
+   The sharing is by design and the arbitration structure is that page. The defect is therefore that
+   one or both sides fails to mark or consult it. Open: the page's encoding, and what each allocator
+   writes to it on a grant.
 
 ---
 
