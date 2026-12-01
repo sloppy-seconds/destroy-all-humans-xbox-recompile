@@ -174,61 +174,66 @@ run is needed to decide this; it is measured.
 
 ---
 
-## 4d. The second owner of `0x8207C800` is a package-described region
+## 4d. The second owner of `0x8207C800` — a page allocator sharing the arena
 
-§4c concluded the overlap is inherent but did not name the second party. It is now named, and it is
-not another arena grant.
+§4c concluded the overlap is inherent but did not name the second party. It is now named, and
+instrumented at the grant.
 
-**The sub-allocator.** Descriptor `0x0025E45C` is a bump allocator whose fields were read directly
-(`[DESC]`, `src/recomp_manual.c`):
-
-| field | value | meaning, from the writes observed |
-|---|---|---|
-| `+04` | `81DFA000` | same page as the farm arena's `+14` (see caveat below) |
-| `+08` | `8207D000` | region limit |
-| `+0C` | `8207C808` → `8207C834` | cursor, advancing `0x2C` per grant |
-| `+10` | `0000089C` → `00000870` | remaining, shrinking `0x2C` per grant |
-
-It is installed by `sub_000DA3A0` (`recomp_0021.c:4695` limit, `:4699` cursor), reached from
-`sub_000D97F0`, which does not obtain the region from an arena at all:
+**The second party is a 4 KB page allocator, descriptor `0x0025E45C`.** It bumps linearly, one page
+at a time, from `0x81E98000` upward — 1291 grants of exactly `0x1000` in one run (`[RGN]`,
+`dah_region_grant` at `recomp_0021.c:loc_000D9836`):
 
 ```text
-edi = MEM32(esi + 0x98)      region base  <- package/stream object field
-call sub_000D81A0            limit check
-call sub_000D81B0(edi)       eax = size available
-sub_000DA3A0(eax, eax+edi)   installs [edi, edi+eax) as [cursor, limit)
+[RGN] #26  obj=0025E45C base=81E98000 size=1000
+[RGN] #27  obj=0025E45C base=81E99000 size=1000
+...
+[RGN] #510 obj=0025E45C base=8207C000 size=1000 end=8207D000     <-- granule 1284
+[RGN] #511 obj=0025E45C base=8207D000 size=1000
 ```
 
-The installed region was `[0x8207C000, 0x8207D000)` — `0x1000`, spanning granules 1283 and 1284.
-Granule 1284 is carve block #6's first granule, i.e. the dispatcher's record array. So the two
-owners of `0x8207C800` are a carve-assigned block and a package-described region.
+Grant **#510 is `0x8207C000..0x8207D000`** — the region whose headers were watched landing on the
+record block. Carve block #6 starts at `0x8207C800`, the middle of that page. **90 page-allocator
+grants overlap carve block #6's extent.**
 
-**The region is arena-relative, not absolute.** Bottom-up put the sub-heap's first grant at
-`0x81E98040`; top-down put it at `0x82387040` — a delta of exactly `+0x4EF000`, the same as the
-arena base shift. This is the mechanism behind §4c: both parties translate together, so no pool
-placement can separate them. §4c's conclusion stands, but for a reason — not because placement is
-arbitrary, but because both consumers are anchored to the same base.
+The same base is handed out twice — #510 and #1705 are both `0x8207C000` — which is the farm arena
+re-construction (§5.1) showing up on this side too.
 
-**The quantitative discrepancy.** Within the arena, the package region sits at offset `0x281800`
-(granule 1283) while the carve's boundary is at `0x282000` (granule 1284) — one granule apart,
-identically in both placements. That is the collision in one line. It is *not* yet attributable:
-the `[ALLOC]` starts are not contiguous (cumulative strides account for 1026 granules against an
-observed 1284), so roughly 258 granules of other arena activity lie in between and either party
-could be the one out of place.
+**So this is two arena allocations after all**, not package data: a block allocator (the carve,
+descriptor `0025E7EC`) and a page allocator (`0025E45C`), each with its own cursor, drawing through
+one arena. The carve walks up from the arena base `0x81DFA800`; the page allocator walks up from
+`0x81E98000`. They meet at granule 1284 and neither knows the other exists.
 
-### Corrections to earlier sections
+The sub-allocator's own fields, read directly, are consistent with this being a page-fed bump
+region rather than an arena block: `+08` limit `0x8207D000` (= end of grant #510), `+0C` cursor
+`0x8207C808 → 0x8207C834`, `+10` remaining shrinking by `0x2C` per allocation.
 
-Two claims in this document were produced by probes that were themselves defective.
+### Retraction: the "package-described region" reading was wrong
 
-1. **The `[BM]` bitmap readings are void.** At carve block #1 — before any grant — `word[0]`
-   through `word[40]` already read `FFFFFFFF`, and granules 1283/1284 read 1. A field that is
-   all-ones before anything was granted carries no information about grants. The page at
-   `0x81DFA000` is not a plain granule bitmap: non-zero bytes stop at offset 388 while words 0–40
-   are all-ones, so it holds more than granule state and the indexing used here was wrong.
-   *Nothing should be concluded from it until its format is actually established.*
-2. **"Both allocators share one bitmap" is weaker than stated.** `0025E45C+04` and
-   `0025E7EC+14` do both equal `0x81DFA000`, but with the page's role unestablished this should be
-   read as "both reference the same header page", not as a shared free-list.
+The version of this section committed in `cda8a4e` claimed the region came from
+`MEM32(stream_obj + 0x98)` and was therefore title-side package data. **It is not.** A probe at
+`loc_000D9816` printed the value of that field and its object:
+
+```text
+[SREG] obj=00F7FD64 base=00010000 (new)
+[SREG] obj=0025E45C base=00001000 (new)
+```
+
+`0x1000` and `0x10000` are not addresses. `MEM32(esi + 0x98)` is a **request size** — `0x1000`,
+matching the observed region exactly. The base comes from `sub_000D81B0`, which is an arena
+allocation. The chain is:
+
+```text
+edi = MEM32(esi + 0x98)      request SIZE (0x1000)
+call sub_000D81A0            availability check: bail if size > eax
+call sub_000D81B0            ALLOCATE edi bytes -> eax = base      <-- the arena grant
+sub_000DA3A0(eax, eax+edi)   install [base, base+size) as [cursor, limit)
+```
+
+**Why this was missed:** the call already had a probe on it — `dah_tail_probe("D81B0", eax)` — but
+that probe begins `if (v < 0xE0000000u) return;`, so it silently discarded every arena-range
+address. A call that looked instrumented was returning nothing, and the absence was read as
+"nothing interesting comes out of here". Filtered probes must be checked against the value range
+they are expected to see.
 
 ### Probe defects that caused a false alarm
 
@@ -248,12 +253,6 @@ Worth recording because both looked like findings about the game:
 After both fixes, `ALLOC=172` and every observation in this section reproduces unchanged, so the
 substantive findings above were not affected by the defects.
 
-### What has *not* been observed
-
-`MEM32(stream_obj + 0x98)` — the value that positions the whole collision — has never been seen
-being written. That is the next input worth instrumenting, and the reference project's
-`[DAH-BLOCK-CB]`/`[DAH-STREAM-CB]` package callbacks are the ready-made map for it.
-
 ---
 
 ## 5. Open questions
@@ -272,10 +271,12 @@ being written. That is the next input worth instrumenting, and the reference pro
    title behaviour; our pool direction only moves the addresses.
 4. **What does the record array at `0x8207C800` do with block 6?** Still the original question in
    `HANDOFF.md` §3; the double-booking explains why its memory is corrupt, not what it is for.
-5. **Which party is out of place by one granule?** §4d pins the package region at arena offset
-   `0x281800` and the carve boundary at `0x282000`, but ~258 granules of other arena activity sit
-   between the accounted strides and the observed boundary, so neither can yet be blamed. Resolving
-   this needs `stream_obj+0x98` observed at the moment it is written, not read after the fact.
+5. **Why do two allocators share one arena?** §4d leaves the mechanism at: the block allocator
+   (`0025E7EC`) walks up from the arena base and a page allocator (`0025E45C`) walks up from
+   `0x81E98000`, independently, and they meet at granule 1284. Open: is `0025E45C` supposed to be
+   bounded to a sub-span of the arena that it is escaping, or is the arena genuinely shared and the
+   title relies on a reservation step we are not seeing? A watchpoint on `0025E45C`'s base field at
+   construction would say which span it was handed.
 
 ---
 

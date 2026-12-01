@@ -171,6 +171,72 @@ void dah_size_probe(uint32_t idx, uint32_t entry, uint32_t raw, uint32_t rnd)
     if ((n & 31u) == 0u) fflush(stderr);
 }
 
+/* DIAGNOSTIC: the value that positions the whole collision.
+ *
+ * docs/arena-double-booking.md §4d: sub_000D97F0 takes the sub-allocator's region from
+ * MEM32(stream_obj + 0x98) and installs it as [cursor, limit). That field has never been seen
+ * being written -- only read. This is the read site, so it at least establishes how many distinct
+ * stream objects feed the allocator, whether the field is stable per object, and when it changes.
+ *
+ * The collision is a one-granule discrepancy between this value (arena offset 0x281800) and the
+ * carve's boundary (0x282000). If the field is *stable* here and the carve boundary is what moves,
+ * the carve is the party to blame, and vice versa.
+ */
+void dah_stream_region(uint32_t obj, uint32_t base)
+{
+    static struct { uint32_t obj, last; unsigned seen; } hist[24];
+    static unsigned n, nh;
+    unsigned i;
+    int changed = -1;
+
+    if (n++ > 400u) return;
+    for (i = 0; i < nh; i++) {
+        if (hist[i].obj != obj) continue;
+        if (hist[i].last != base) changed = (int)i;
+        hist[i].last = base;
+        hist[i].seen++;
+        break;
+    }
+    if (i == nh && nh < 24u) {
+        hist[nh].obj = obj;
+        hist[nh].last = base;
+        hist[nh].seen = 1u;
+        nh++;
+        changed = -2; /* first sighting of this object */
+    }
+    /* Only report new objects and changes; a stable field would otherwise flood the log. */
+    if (changed == -1) return;
+    fprintf(stderr, "[SREG] obj=%08X base=%08X %s seen=%u\n", obj, base,
+            changed == -2 ? "(new)" : "(CHANGED)",
+            changed == -2 ? 1u : hist[(unsigned)changed].seen);
+    fflush(stderr);
+}
+
+/* DIAGNOSTIC: the region the sub-allocator is actually given.
+ *
+ * Corrects §4d of docs/arena-double-booking.md, which said the region came from package data.
+ * It does not. At loc_000D9816 `MEM32(esi + 0x98)` is a REQUEST SIZE (0x1000), not an address --
+ * proven by [SREG], which saw only two distinct "objects" (00F7FD64 -> 0x00010000 and the
+ * allocator context 0025E45C -> 0x0001000) and values far too small to be pointers.
+ *
+ * The base comes from sub_000D81B0, i.e. it IS an arena allocation, and the observed 0x1000 size
+ * matches the observed region [0x8207C000, 0x8207D000) exactly. So this is two arena allocations
+ * after all -- the carve and this one -- and the question reverts to why the arena handed the same
+ * granule to both.
+ *
+ * Note the trap that hid this: the pre-existing dah_tail_probe filters v < 0xE0000000, so it
+ * silently dropped every arena-range address and the call looked uninstrumented.
+ */
+void dah_region_grant(uint32_t obj, uint32_t base, uint32_t size)
+{
+    static unsigned n;
+
+    if (base < 0x80000000u || base > 0x8FFFFFFFu) return;
+    fprintf(stderr, "[RGN] %3u obj=%08X base=%08X size=%06X end=%08X\n", n++, obj, base, size,
+            base + size);
+    if ((n & 15u) == 0u) fflush(stderr);
+}
+
 void dah_lock_probe_obj(uint32_t obj) { dah_lock_obj = obj; }
 
 void dah_lock_probe_result(uint32_t result)

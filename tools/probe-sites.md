@@ -137,3 +137,23 @@ Two false alarms came from ignoring this, and both looked like game behaviour:
 - a probe placed at what looked like the per-block size site turned out to be the once-only arena
   size computation (`raw = 1228800`, exactly block #1's stride); the per-block strides are
   recoverable from consecutive `[ALLOC]` `start` values instead, so no probe is needed there
+
+### Third trap: a probe whose filter silently discarded everything
+
+`dah_tail_probe` opens with `if (v < 0xE0000000u) return;`. It was already wired to `sub_000D81B0`
+— the call that returns the arena region at the centre of the farm crash — and printed nothing,
+because every arena address is `0x8xxxxxxx`. The call therefore *looked* instrumented while
+returning no data, and the silence was read as "nothing interesting comes out of here", which led
+to a wrong conclusion that had to be retracted (`docs/arena-double-booking.md` §4d).
+
+**When a probe prints nothing, check its filter against the value range you expect before
+concluding anything about the game.**
+
+Current sites for the region-grant work:
+
+```text
+recomp_0021.c:loc_000D9816  dah_stream_region(esi, edi)   [SREG] -- proved MEM32(esi+0x98) is a
+                            request SIZE (0x1000), not an address
+recomp_0021.c:loc_000D9836  dah_region_grant(esi, eax, edi) [RGN] -- the arena grant that returns
+                            the 4 KB page; save/restore eax/edx/edi/esi
+```
