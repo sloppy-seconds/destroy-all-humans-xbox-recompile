@@ -1171,6 +1171,51 @@ a stale/duplicated value where hardware holds a fresh allocation pointer each ti
 To answer it, capture on both sides at `sub_000F30A0` entry: the object pointer, the `-24` field, and a
 sequence number, restricted to the farm window. Then diff the object, not the field in isolation.
 
+## 4k. The divergence is deterministic — races and timing are ruled out
+
+Ran the game twice with the slot probe active and diffed the logs.
+
+```text
+run1: flips=576  slot lines=53
+run2: flips=569  slot lines=53
+[diff of the 53 slot lines]: IDENTICAL
+```
+
+Byte-identical, including the garbage: both runs end
+
+```text
+[SLOT] 51 idx=2D ebx=826A2800
+[SLOT] 52 idx=2E ebx=AD6D08C1   <- same value, both runs
+```
+
+Flip counts differed (576 vs 569), so wall-clock timing genuinely varies between runs — the sequence is
+not merely replayed at a different speed, it is the same sequence computed the same way.
+
+### What that eliminates
+
+**Thread races and timing-dependent interleaving are out.** A race would move the divergence point
+between runs; it did not move at all. This retroactively kills the framing of 4i (which was already
+wrong for a different reason, see 4j) and it also weakens the broader "multithreaded title, we lose a
+race" family of explanations that had not yet been tested.
+
+### What it does NOT establish
+
+Determinism is not the same as "translation bug". Deterministic causes still on the list:
+
+1. A mis-emitted instruction or wrong struct offset in the translator — no marker is left, so grep cannot
+   rule it out, and only 11 instructions in the whole binary are marked `RECOMP_UNIMPL` (all privileged
+   stubs at `0x000B3DA4`/`0x000B6D64`, none on this path), so nothing was *dropped*.
+2. A deterministic difference in an emulated input — file/stream read, a syscall return, a value the
+   title reads from emulated hardware.
+3. A deterministic state difference earlier in the run that propagates here.
+
+### Why this makes the remaining work tractable
+
+A deterministic divergence means an **instruction-level trace diff will actually converge**: single-step
+both sides over the same window and the first differing state is the answer, with no need to average over
+runs or reproduce a race. That is the expensive instrument we have been avoiding, and it is now the right
+one rather than a coin flip.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
