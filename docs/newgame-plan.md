@@ -6502,3 +6502,36 @@ The open question is now what the descriptor layout actually is -- whether `0x81
 genuinely a stream descriptor or the dispatcher's index arithmetic landed on the consumer
 object by coincidence. That is answerable by reading the code that *builds* the stream table at
 `MEM32(ecx + 8)`, rather than by watching more fields.
+
+## The loader both allocates and installs -- and the dispatcher decides which (2026-12-01)
+
+A deep backtrace on the healthy record's table-install write gives the full chain:
+
+```
+sub_000DB0E0 -> sub_000DB450 -> sub_0005A3C0 -> sub_000DAEC0 -> sub_000DC160
+                                                            -> sub_0019EC10  (dispatcher)
+                                                            -> sub_0019EAE0  (installs table)
+```
+
+`sub_000DC160` is the same routine that calls the bump allocator (`sub_000DE580 <- sub_000DC160`,
+from the ordering test). So **one level-loader routine both allocates the block and installs its
+table**, and the dispatcher in the middle is what decides whether the install lands at the block
+base or somewhere else.
+
+That restores the dispatcher as relevant after I had written it off. The offset path it took for
+the bad block computes `base + size + status`, which is why nothing was installed at the base --
+the install went to a different address in the same region.
+
+One caution that must travel with this: the status value is **not stable across runs**. The
+dispatcher probe saw `-168`; a separate run watching the same halfword ended with `0`, and none
+of the seven values that watch recorded was `-168`. So the field is written at runtime, not read
+statically from the package, and any conclusion that depends on its particular value is
+run-dependent. What is run-independent is the *shape*: the dispatcher gates on it, the gate
+selects between installing at the base and installing elsewhere, and the bad block's stream did
+not take the base path.
+
+The question that now actually matters, and it is a small one: **what writes that status field,
+and should it have been non-negative by the time the dispatcher read it?** A runtime-written
+gate value that is sometimes negative and sometimes zero smells like a race or a missing
+synchronisation point between the loader and the dispatcher -- which would also be a perfectly
+good explanation for the farm stall.
