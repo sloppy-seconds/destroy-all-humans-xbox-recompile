@@ -67,3 +67,41 @@ unless Paul asks.
 `RECOMP_FENCE_LATCH=progress|stuck`). Those experiments failed and are written up in
 `docs/newgame-plan.md`; the knobs are documented there. `rf_imm.sh` was `run_farm.sh`
 with `immediate`, which is now the default.
+
+## gdb scripts (`tools/gdb/`)
+
+Hardware watchpoints work under gdb, but only with the right setup, and three separate
+trips made them look impossible. Before writing a new one:
+
+- `set disable-randomization off` **before `run`**. With gdb's default, the toolkit's pinned
+  `MAP_FIXED` guest-window allocations fail with `error 8` and nothing is watchable.
+- This gdb has **no `watch -a`** (it parses `-a` as an expression) and **no `find /wx`**.
+  Use `watch *$p if *$p == VALUE` and `find /w`.
+- Guest addresses are `addr + g_xbox_mem_offset`, and that is only assigned at
+  `src/main.c:707`. Arm with `break main.c:707`, `run`, `next` -- arming earlier watches a
+  bogus host address and silently catches unrelated writes.
+- gdb's `find` over 64 MB times out through ptrace. Scan guest RAM in C instead
+  (`dah_find_ptrs_to` in `src/recomp_manual.c` covers 84 MB in milliseconds), and scan
+  `0x00000000..0x0FFFFFFF` too -- the physical mirror at `0x80000000` misses the image,
+  the low heap and the stack.
+
+Invocation (CPU rasterizer, headless so gdb owns the process):
+
+```sh
+timeout 500 env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
+  SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore DAH_RAM_ACK=0x80774810:3 DAH_GPU_SDL3=1 \
+  RECOMP_HEADLESS=1 RECOMP_VBLANK=immediate RECOMP_KEY_PRESS="0x0D:2:14" \
+  gdb -batch -x tools/gdb/order.gdb --args ./build/dah_recomp
+```
+
+| script | what it answers |
+|---|---|
+| `watch.gdb` | who writes the arena cursor at `consumer+0x14`, and with what frame inputs |
+| `watch_ctor.gdb` | whether anything ever writes the object's supposed class pointer |
+| `watch_all.gdb` | every write to the object, with a hit counter |
+| `watch_stack.gdb` | who stores the object pointer into the guest-stack slot `0xF7FCBC` |
+| `arena.gdb` | who writes the arena at `0x8207C800` |
+| `order.gdb` | ordering: is the block recycled before the pointer is taken, or after |
+
+`order.gdb` is the one that overturned a wrong conclusion -- two watchpoints in a single run
+is the only cheap way to establish which of two memory events came first.
