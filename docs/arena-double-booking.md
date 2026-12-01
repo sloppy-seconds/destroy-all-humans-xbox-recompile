@@ -585,6 +585,35 @@ heap is exhausted**, not why a reservation is absent. Four arenas totalling 24 M
 at least one 10 MB arena was returned to the heap by the free cascade, yet by the time the farm asks
 for its 10 MB there is no room in a ~30 MB span.
 
+### What is holding the heap at the moment of exhaustion
+
+The boundary log is a complete allocation history, so the live set at convergence can be
+reconstructed without another run: 1072 live blocks totalling **27.6 MB** in a ~30 MB span. The heap
+was genuinely full.
+
+One block dominates:
+
+```text
+0x81242000..0x81c1a000   10,080 KB (~9.8 MB)   still live at convergence
+  #0 sub_000D99A0:2229        (advance low)
+  #1 sub_000D81B0:15877       (reserving entry)
+  #2 sub_000DBA60:9748        <-- the ARENA allocation path
+  #3 sub_000DBAD0:9796        <-- the arena vtable slot
+```
+
+**A ~9.8 MB arena-path allocation is still resident at the moment the farm arena fails to reserve its
+10 MB.** That is the shape of the problem: an arena-sized block from the same allocator, not released,
+in a heap that only has room for about three of them.
+
+Its size (`0x9D8000`) does not match any of the five arena sizes the constructor reported
+(`0x100000, 0x100000, 0xA00000, 0x300000, 0xA00000`), so either it predates the constructor calls that
+were captured, or the reservation is sized differently from the arena proper — `sub_000DBA60` reserves
+`rounded_size + size`, which is larger than the arena's own extent.
+
+This is the next thing to identify, and it is the most promising lead in the investigation: if that
+block belongs to a phase that should already have been torn down, the heap exhaustion — and therefore
+the whole crash — is a leak, not a capacity problem.
+
 ### Probe defects that caused a false alarm
 
 Worth recording because both looked like findings about the game:
