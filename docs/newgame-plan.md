@@ -6256,3 +6256,22 @@ header the loop was entitled to read.
 The healthy arrays support the first reading: their element 0 is all zero and the loop's
 null-entry check makes it a no-op, while their real data sits at `+0x20`. The bad array's
 element 0 is occupied by a live list head, so the placeholder pass does real work on it.
+
+## Who holds the bad address: the stack, not a container (2026-12-01)
+
+Scanning guest memory for holders of `0x8207C800` at the moment the loop touches it returns
+only stack slots -- `0xF7FC84`, `0xF7FC94`, `0xF7FCC4`, `0xF7FCF4`, `0xF7FCFC` (the
+`0x04F7xxxx` duplicates are an alias of the same stack, not separate holders). Nothing in the
+`0x80000000` mirror holds it.
+
+That rules out the "long-lived list object registered in a container" reading. The pointer is
+live only in the arguments and locals of the current call chain, which fits the code exactly:
+`sub_000D97F0` takes `this` in `ecx`, copies it to `esi`, and passes it straight through as the
+node to `sub_000DA4D0`. So some caller handed the consumer's arena base to that routine as if
+it were a list node.
+
+Net position: the allocator is correct, the consumer's arithmetic is correct, the loop's
+interpretation is correct for a well-formed record -- and the value that reaches the loop is a
+block that a *different* call also received as a node. The remaining fault is a caller passing
+the wrong pointer, reachable only through `sub_000D97F0`'s callers, which are indirect
+(vtable) and not reachable by a conditional breakpoint because guest registers are C locals.
