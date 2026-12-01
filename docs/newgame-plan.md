@@ -5277,3 +5277,28 @@ Same failure mode as the `[READ]` log capped at 500 lines and the per-frame coun
 read as a total: an instrument that measures something adjacent to what was asked
 for, and returns it confidently.
 
+## Corrected probe: the state machine is cycling normally (2026-12-01)
+
+With the probe moved after the `ZX8` load, the indices are in range and the machine
+is progressing:
+
+```
+[SW] idx=1  idx=2  idx=3  idx=0  idx=1  idx=2  idx=4  idx=3   (21 transitions)
+```
+
+All values are 0..4, inside the six-entry table, and they keep changing through the
+end of the run. So there is no stuck state and no out-of-range dispatch -- the
+dispatcher is healthy, which is the third time the release-side machinery has come
+back innocent.
+
+What transitions do **not** show is volume. Twenty-one transitions could be two
+visits each or two thousand visits concentrated in one state. The quantity that
+matters is **arrivals per index**, which would say whether the stall pins the
+dispatcher into a handler that does not release. That is six counters instead of
+one, and it is the next thing to run.
+
+If arrivals are spread evenly across states at the stall, then this dispatcher is
+not where the release is lost either, and the search should stop here and go to
+whichever of the six handlers actually contains the release -- findable by grepping
+the six for the `esi + 8` SetEvent idiom, rather than by watching traffic.
+
