@@ -1,0 +1,218 @@
+# Status: cannot enter the first mission — handoff for a fresh session
+
+Written 2026-12-01 after a 66-commit investigation (`09e0fa2..486c270`). This file is
+self-contained: you do not need to read `newgame-plan.md` (7,400-line chronological audit
+trail, many retracted headings) to start. Read this, then grep `newgame-plan.md` only if you
+need the provenance of a specific claim.
+
+---
+
+## 1. Current state
+
+**Works:** boot, BINK intro movies, title screen, menu, NEW GAME selection. CPU rasterizer.
+
+**Does not work:** selecting NEW GAME (or loading the farm save) never reaches the mission.
+Two distinct symptoms, **two separate bugs**:
+
+| | symptom | status |
+|---|---|---|
+| **A. The crash** | SIGSEGV in a `memset` to an unmapped guest address | mechanism fully understood; no fix |
+| **B. The stall** | process lives, rendering never resumes | **separate bug**, masked by A |
+
+B was proven separate by experiment: neutralising A (see §4) removes the crash and the run
+reaches ~540 flips, but the mission still never loads. The long-held assumption that they were
+one bug is **false**.
+
+## 2. Reproduce
+
+```bash
+cd /var/home/paul/Projects/agents/dah/my_xbox_game
+tools/run_newgame.sh /var/tmp/ng 300        # CPU rasterizer, scripted Enter presses
+```
+
+**Progress metric = the `flips` counter** in the `... fps (N flips)` line. **Do not use the
+`.bmp` dump count** — a run reaching 540 flips and a run dying early both report `dumps: 2`.
+This cost real time.
+
+Baseline: ~540 flips, then the crash. `tools/README.md` indexes the helper scripts;
+`tools/gdb/` holds 21 working gdb scripts (see §6 for the recipe they encode).
+
+## 3. Bug A — the crash, fully traced
+
+```
+consumer sub_000DE9F0 reads arena base at consumer+0x14, adds a record offset
+  -> hands the result to the resource loop sub_000F09A0 as a "record"
+loop reads table = record+0x08, bound = record+0x0C
+  bad record 0x8207C800: bound = 32, table = 0x8207C7C4
+  the region at 0x8207C7C4 holds 0x38 (56 bytes) at +4 => capacity ~14 dwords
+  index 17 -> 0x8207C7C4 + 68 = 0x8207C808 = record+0x08  (the table-pointer field itself)
+  the loop's own store overwrites the field it then re-reads
+  re-read follows the corrupted value -> memset (sub_000D51D0) to 0xFF666742 -> SIGSEGV
+```
+
+Verified facts, not inference:
+- The faulting routine is a **memset**, established by `addr2line` on the crash RIP. The crash
+  report's own attribution was wrong; so was a `strncpy` theory (its probe never fired).
+- **All writes to the aliased slot are on one thread.** There is no race.
+- The next record, `0x8207C820`, is equally garbage (`bound=656900547`, header bytes match raw
+  data at `0x8207C860`). Patching record 1 only advances the loop to record 2.
+
+## 4. Diagnostics available (all env-gated, all off by default)
+
+Bodies in `src/recomp_manual.c` (committed). **Call sites live in gitignored generated files**
+— the 45 insertion sites are listed in `tools/probe-sites.md`; re-insert after regeneration.
+
+| env var | effect | result |
+|---|---|---|
+| `DAH_SKIPALIAS=1` | skip records whose table span overlaps the record | removes crash → **stall** |
+| `DAH_FIXTBL=1` | writes a real installer table pointer into `record+8` | removes crash → **stall** |
+| `DAH_SKIPBAD=1` | neutralise the fatal memset fill | survives, no rendering |
+| `DAH_FORCEBASE=1` | force dispatcher base path for desc `0x811F1100` | **no effect** |
+| `DAH_FIXENTRY=1` | force entry offset 0 → 0x400 at consumer read | **no effect** |
+
+Observers: `[LOOP] [FRAME] [ARR] [ALLOC] [ARENA] [TBL] [FILL] [SCAN]`.
+
+## 5. Bug A's cause — where it stands
+
+**Established:** the record array's memory is shared with the title's general allocator.
+
+```
+arena base installed   0x81DFA800   (once, by the game, via sub_000DE580)
+bump blocks carved     81DFA800, 81F26800, 81F7C000, 81FD1800, 82027000,
+                       8207C800 <- record block, 820A8800, 820D3800 ...
+general allocator      21 allocations ending 0x8207C7D0, then 35 starting 0x8207C820
+                       strictly monotonic across the whole log
+```
+
+**⚠️ Read this before trusting the "collision" framing.** I concluded two *independent*
+allocators collide, citing strict monotonicity. **That reading is probably wrong.** Monotonic
+growth is exactly what a *block-consuming sub-allocator* does: fill block N, move to N+1. The
+21 allocations ending at `0x8207C7D0` are plausibly the tail of the *previous* bump block, not
+evidence of an independent allocator.
+
+**The better hypothesis, untested:** the general allocator legitimately sub-allocates from bump
+blocks, and the bug is a **0x20-byte overlap** — the record header is meant to occupy
+`block+0x00..0x3F`, but the sub-allocation arena starts at `block+0x20` instead of past the
+header. Record #2 sits at exactly `block+0x20`, the same address the sub-allocator handed out
+first. Not a random collision — an off-by-header-size in where the arena's usable start is set.
+This is more economical and explains why the overlap is *precisely* at `+0x20`.
+
+**The one cheap test that decides it:** widen the general-allocator probe's filter from the
+current `0x8207C000..0x8207D000` window to the whole arena. If returns form **runs, one per
+bump block, each starting at `block+0x20`** → sub-allocation confirmed, hunt for who sets the
+arena's usable start. If they wander freely across block boundaries → the independent-collision
+framing stands. One probe change, one run.
+
+## 6. Method rules — each of these cost hours
+
+- **Run the control.** Thirteen theories died because a plausible story substituted for a test.
+  The AC'97 "fix" (§8) is the worst example: no control, and the CPU path never needed it.
+- **`addr2line` the crash RIP.** Definitive, costs one second. Every conclusion drawn from
+  *which function a report or backtrace named* was wrong. Backtrace line attribution in lifted
+  code is off by several lines; frame #0 names are not trustworthy either.
+- **Watch unconditionally.** Value-conditioned watchpoints find one write and invite a story;
+  watching all writes revealed the missing step every time.
+- **A count at one instant is not a total.** Cumulative counters must be read as deltas.
+- **Reading a recycled object after the fact is invalid.** Frame objects get reused; sample
+  them at their own loop iteration.
+- **`src/recomp/gen/` IS the disassembly.** Don't re-disassemble; compute displacements
+  arithmetically. It is gitignored.
+
+### gdb recipe (works; earlier "the debugger can't be unlocked" was three script bugs)
+
+```
+set disable-randomization off        # BEFORE run
+break main.c:707                     # where g_xbox_mem_offset is set
+run
+next                                 # now XBOX_PTR() works
+watch *$p if *$p == VALUE            # NOT `watch -a`; `watch -fxh` unsupported
+find /w                              # not /wx
+```
+- Guest addr = `addr + g_xbox_mem_offset`. Still 0 at `main` entry.
+- **Guest registers are C locals, not gdb-visible.** `if $ecx == 0x...` tests the *host* reg and
+  never matches. Use memory watchpoints with value conditions.
+- `$_threadnum` invalid; use `$_gthread`.
+- Pointer scans must cover `0x00000000..0x0FFFFFFF` (image, low heap, **stack**) — scanning only
+  the `0x80000000` mirror misses the stack. Use the C scanner `dah_find_ptrs_to`, not gdb `find`
+  (which times out on 84 MB).
+- gdb watchpoint output interleaved with program stderr is buffering-dependent. Route both
+  through the same unbuffered stream (C probe → stderr) when ordering matters.
+
+## 7. Ruled out — do not re-litigate
+
+Each was a confident conclusion, killed by measurement:
+
+- **Recompiler heap boundary.** Recompiler heap is `0x00F80000-0x04000000` and *does* overlap
+  `0x0207C800` (mirror of the record block) in principle — but recompiler allocations top out
+  at `0x012FCFF0`. **Cursor never reaches the range.** Real overlap, latent, not causal.
+- **`NtAllocateVirtualMemory`.** Two calls in the whole run: a 1 MB reserve with `base=0`
+  satisfied at `0x00F90000`, and a `MEM_COMMIT` no-op. Neither near the arena. The game chose
+  `0x81DFA800` itself.
+- **Use-after-free.** The object is constructed before the pointer is taken (two-watchpoint
+  ordering test).
+- **Relocation gap.** `sub_0019EAE0` runs ~69,398× for healthy records, completes 100%, and
+  covers only `0x81242000..0x81C18E90`. The bad record is a heap block outside that span and
+  never will be relocated. Healthy records' `+8` looks like a table *because* they're inside.
+- **Entry-table offset 0.** Forcing it to `0x400` does nothing; 19 entries carry 0 normally.
+- **Capacity cap / counter underflow.** The 16-bit "counter" is loaded package data (7 writes,
+  no increment structure). `sub_000DA190` returns 4..18, never 32.
+- **Tail-allocated records.** Retracted; the head *is* the structured record.
+- **Block overlap from the allocator.** The allocator never returned `0x8207C7C4`; it's computed
+  as `record-60`.
+- **D3D8 stubs.** `libxbox_d3d8.a` is not linked at all — stale build artifacts. The title's
+  D3D8 runs as lifted guest code.
+- **Load-game as a control.** The farm load crashes identically. **No surviving control path
+  exists**; the only valid control is intra-run (healthy `[LOOP]` instances vs the bad one).
+- **Bump allocator arithmetic.** `sub_000DE580` is arithmetically correct. Bug is in inputs.
+
+### Functions — names are labels, not claims
+`sub_000F09A0` resource loop · `sub_000DE9F0` consumer · `sub_000DE580` bump allocator
+(installs arena base once) · `sub_000D51D0` memset (the fault) · `sub_0019EAE0` relocation pass
+· `sub_0019EC10` stream dispatcher · `sub_000D97F0` object lock method (called via virtual
+dispatch from the loop) · `sub_000CF2F0` sizes allocations as `count*5*4`.
+
+## 8. The AC'97 false fix — do not repeat
+
+A change to `ac97_posix_wr` (deposit-time `CR_RR` semantics, xemu-style) was landed on the
+strength of "the intro played after I made it." **No control was run.** The control now exists:
+
+| | flips | loop hits | fatal |
+|---|---|---|---|
+| with change | 537 | 10 | 1 |
+| **reverted** | **541** | **10** | **1** |
+
+Identical. The CPU rasterizer never needed it. **Reverted and deleted.** Kept as tag
+`archive/ac97-unverified` in the submodule for reference only.
+
+Why it matters: a rasterizer switch has no plausible causal path to AC'97 register semantics, so
+if an intro freeze is real on the GPU path the mechanism is probably timing/scheduling — and the
+change **masked** it rather than fixing it. **If the intro freeze reappears on GPU, diagnose from
+scratch; do not re-apply the archived change.** See `boot-freeze-bink-audio.md` § *Correction*.
+
+## 9. Explicitly out of scope
+
+- **GPU rasterizer** (`DAH_GPU_DRAW=1`) — deprioritized by Paul. Known GPU-only defects (desaturated
+  Earth, missing title saucer) are **not regressions**. `DAH_GPU_SDL3=1` *without* `DAH_GPU_DRAW=1`
+  is the correct config. Never compare `RECOMP_FB_DUMP` (CPU) against a `spectacle` screenshot (GPU).
+- **Audio crackle** — Paul: sidetrack, drop it.
+- **Never `RECOMP_VBLANK=paced`** — freezes flips at 0.00 fps via Wayland occlusion. Use `immediate`.
+- Store tracer is commented out of CMakeLists; the `--trace-stores` generator half was never
+  ported and it can't trace MMIO addresses.
+- `capture_screenshot` doesn't work in this environment; use `spectacle -b -n -o`.
+
+## 10. Repo state
+
+- Parent `486c270`, submodule `38bd9aa` on branch `local-diag-hooks` (diagnostic hooks only).
+  **Both trees clean.**
+- Open upstream PR from branch `posix-port-fixes` (`a4fcd4d`). `local-diag-hooks` carries a
+  "DO NOT MERGE" commit — do not upstream it.
+- `archive/ac97-unverified` tag holds the reverted AC'97 commit; delete if unwanted.
+- Trust `build.ninja`, not the build tree, for what is compiled — CMake leaves stale objects.
+- Build and test are separate steps: check exit code **and** binary mtime before running, or a
+  failed build silently reuses the old binary.
+- Scratch files go in `/var/tmp`, never `/tmp` (tmpfs = RAM). Repro scripts live in `tools/`.
+
+## 11. Suggested first move
+
+Run the §5 test. It is one probe-filter change and one run, it discriminates between the two
+remaining framings of the root cause, and everything downstream depends on which one is right.
