@@ -5093,3 +5093,40 @@ level load), so no watchpoint is available from that side; and the fault storm
 cannot be shrunk enough to matter, because the traffic is stores with real side
 effects.
 
+## The flagged path is gated on a blocking wait's return value (2026-12-01)
+
+The only jump to `loc_000DEF5C` -- the path that sets the release flag -- is guarded
+by a comparison against a constant:
+
+```asm
+loc_000DEF3E:
+    eax = MEM32(ebp + 0x20)
+    push eax                 ; handle
+    push 0xFFFFFFFF          ; INFINITE
+    goto loc_000DEEFA        ; -> a blocking wait
+loc_000DEF46:
+    if (eax != 4) goto loc_000DEF5C    ; flagged: sets the release flag
+    ; else fall through to DEF4B -> DEF18   ; silent: frees without flagging
+```
+
+So the two dequeue paths are not two kinds of queue node. They are **two outcomes
+of a wait**: return value 4 takes the silent path, anything else takes the flagged
+one.
+
+That states the frozen/advancing split precisely. At the stall this wait is
+answering 4 every time. The consumer keeps running, keeps dequeuing, keeps taking
+the silent branch, and never releases -- because the branch that releases is
+reserved for a different wait result.
+
+The open question is what `4` means here, and it is answerable: log the return
+value of the wait at `loc_000DEEFA` together with the handle `MEM32(ebp + 0x20)`,
+for a run that stalls. If the value is 4 on every iteration past some point, the
+whole stall reduces to one object being in a state that makes that wait answer 4
+instead of the usual result -- a concrete object with a concrete handle, rather
+than a thread that mysteriously stopped.
+
+This also explains why the earlier aggregates looked contradictory: releases
+exceeded flagged dequeues because the flag can be set by an earlier iteration of
+the same call, so per-call and per-dequeue counts are not comparable. Both earlier
+readings were artifacts of counting the wrong thing, not paradoxes in the code.
+
