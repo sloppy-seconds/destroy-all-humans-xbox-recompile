@@ -6926,3 +6926,39 @@ recompiler is not reproducing faithfully here. The productive places to look are
 thread synchronisation around level load, not the resource loop and not the allocator. Concretely:
 find what the game waits on between "section loaded" and "resources consumed", and check whether
 that wait is being satisfied too early by the recompiler's kernel emulation.
+
+## RETRACTION: relocation did not run late -- it completed and does not cover that address (2026-12-01)
+
+The ordering probe's `reached=NO` was read as "not yet". The entry counter says otherwise:
+
+```
+[ORDER] big-table span at this moment: 81242000 .. 81C18E90   record=8207C800
+[ORDER] big-table entries processed: 61072 of 61072 (100.0%)
+```
+
+The relocation pass was **finished**. Its destinations simply stop at `0x81C18E90`, so
+`0x8207C800` is outside the region that table relocates and never will be touched by it. The
+"loop ran ahead of relocation" conclusion is void -- eleventh retraction of the session, and the
+second of my own conclusions to fall within minutes of being written.
+
+Two further measurements that came out of the same probes, and which do hold:
+
+- **same thread.** The relocation pass and the resource loop both ran on `tid=2677868`, so this is
+  not an inter-thread race and the "missing synchronisation between loader and consumer" framing
+  is also void.
+- **a clean discriminator.** The healthy record at `0x8176E000` lies **inside** the relocated span
+  (`0x81242000..0x81C18E90`). The bad record at `0x8207C800` lies **outside** it. Every block the
+  bump allocator hands out (`0x81DFA800`, `0x81F26800`, `0x82027000`, `0x8207C800`, ...) is above
+  the span's end.
+
+That reframes the whole thing more simply than any earlier version: **relocation only ever covers
+the loaded image region.** Healthy records are inside the image and get relocated pointers, which
+is why their `+8` looks like a table. The bad record is a **heap block**, and heap blocks are built
+at runtime, not relocated -- so its `+8` was always going to hold whatever runtime code left there.
+
+Which means the session's very first root-cause statement was right after all, and the relocation
+detour was a wrong turn: **some runtime step that should have initialised this heap record's `+8`
+never ran.** The loop then treated a heap block as if it were a relocated image record.
+
+The question is now well-posed and narrow: what is supposed to initialise `+8` on a freshly
+allocated resource record, and why did it not run for the block at `0x8207C800`?
