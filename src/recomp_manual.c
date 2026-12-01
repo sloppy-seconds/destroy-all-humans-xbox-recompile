@@ -35,6 +35,7 @@ static int dah_tid(void) { return (int)syscall(SYS_gettid); }
 
 /* Guest memory access, for code that runs in place of a lifted function. */
 #define DAH_MEM32(addr) (*(volatile uint32_t *)((uintptr_t)(uint32_t)(addr) + (uintptr_t)g_xbox_mem_offset))
+#define DAH_MEM8(addr) (*(volatile uint8_t *)((uintptr_t)(uint32_t)(addr) + (uintptr_t)g_xbox_mem_offset))
 
 extern ptrdiff_t g_xbox_mem_offset;   /* THROWAWAY: needed by the lock probe below */
 
@@ -352,9 +353,15 @@ void dah_arena_vt(uint32_t ctx, uint32_t vtbl, uint32_t ret, uint32_t esp)
     static unsigned n;
 
     if (n++ > 8u) return;
-    fprintf(stderr, "[AVT] %u ctx=%08X vtbl=%08X slot0=%08X -> struct=%08X {%08X %08X %08X}\n",
+    /* The flag byte at ctx+0x18 is what sub_000D9A10 branches on to pick which boundary to peek.
+     * If it is constant across all five constructions, this run only ever exercised one path and a
+     * reserving path may exist but be unreachable here -- which would point the fix at the caller
+     * choosing the flag. If it varies, the peek-vs-reserve choice is per-arena and the farm simply
+     * got the non-reserving one. */
+    fprintf(stderr,
+            "[AVT] %u ctx=%08X vtbl=%08X slot0=%08X -> struct=%08X {%08X %08X %08X} flag=%02X\n",
             n - 1u, ctx, vtbl, DAH_MEM32(vtbl), ret, DAH_MEM32(ret), DAH_MEM32(ret + 4),
-            DAH_MEM32(ret + 8));
+            DAH_MEM32(ret + 8), DAH_MEM8(ctx + 0x18));
     fflush(stderr);
 }
 
