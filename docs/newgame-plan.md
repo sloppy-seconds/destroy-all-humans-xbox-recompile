@@ -5481,3 +5481,27 @@ Next: the enqueue site's callers. `loc_000DF097` is the link; find who calls int
 and what gates that caller. That is the first question in this whole investigation
 that the measurements actually license.
 
+## The enqueue is called from the stream thread's own family (2026-12-01)
+
+`loc_000DF097` lives in `sub_000DF010`, which has exactly one caller:
+
+```
+sub_000DD540        (recomp_0021.c:14529)
+```
+
+`sub_000DD540` sits immediately next to `sub_000DD5B0` -- the routine on the stream
+thread's stack (`XapiThreadStartup -> sub_000DD5B0 -> ...`). So the producer of this
+queue is the stream thread itself: it reads, it links a node, and then it parks
+waiting for a buffer release.
+
+**One loose end, flagged rather than smoothed over.** The books balanced as
+`dequeues(28) = releases(28) = flags(28)`, but enqueues were only 16. Dequeues exceed
+enqueues by twelve, which means either items were already linked before the probe
+began counting, or there is a second enqueue site that has not been found -- exactly
+like the second dequeue site, which was also missed until it turned up by accident.
+Until that gap is closed, the enqueue side is not fully enumerated and the balance is
+still partly inferred.
+
+Next: grep for every site that increments a `+ 0x10` counter alongside a node link,
+the way the dequeue sites decremented it, to find the missing twelve.
+
