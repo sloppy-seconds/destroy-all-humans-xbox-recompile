@@ -4297,10 +4297,21 @@ All three of the object's fields point at the same kind of thing:
 0x820d9570: ff353715 ff3e401f ff3c401d ff3a3e1b 820d9558 00000a75 0025e45c 00000000
 ```
 
-Each is a small object of size `0x1c` (28 bytes) with vtable `0x0025e45c` and a
-handful of inline ARGB colours. `0x820d9570 + 17*4 = 0x820d95b4` is **forty bytes
-past the end of a twenty-eight byte object**, sitting in the middle of the next
-object's colour data.
+Each entry points at a record of about `0x1c` bytes that contains inline ARGB
+colours and a pointer to `0x0025e45c`. **Correction:** `0x0025e45c` is not a
+vtable. Reading it gives `0x002338d8, 0x81dfa000, 0x820da000, 0x820d9580` -- a
+static table in the image's data section holding buffer pointers, not method
+pointers. So "small object with vtable `0x0025e45c`" was an over-reading and the
+class-inference built on it does not hold.
+
+What survives the correction, and it is the part that matters: `0x820d9570 + 17*4
+= 0x820d95b4` sits in a region whose neighbours are all `0xff??????` ARGB values,
+and the lock returned one of those values. The caller then used it as a fill
+destination.
+
+`0x820d9570 + 17*4 = 0x820d95b4` is also **forty bytes past the end of a
+twenty-eight byte record**, sitting in the middle of the next record's colour
+data.
 
 So the lock really did hand back `0xFF666742`: the caller wrote the lock's return
 value to `0x820d95b4` and read the same word straight back, and that word is the
