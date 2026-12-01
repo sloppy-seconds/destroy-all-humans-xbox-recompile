@@ -6607,3 +6607,22 @@ What is established and does not depend on which of those is true:
 The crash register dump adds one small clue worth a look: `ebx = 0x82070000`, page-aligned,
 while the block base is `0x8207C800` -- so something in the fill path is working from a page
 base rather than the block base.
+
+## The page-base clue is dead; the fill is a strncpy with src == dst (2026-12-01)
+
+`ebx = 0x82070000` in the crash dump looked like a 64 KB chunk mask on the block base. It is
+not. The faulting routine `sub_000D52C0` is a strncpy-style copy -- scan forward for a NUL from
+the source, take `length = eax - esi`, then `rep movsd` plus a `rep movsb` tail -- and it
+touches only `eax`, `esi`, `edi`, `ecx`. `ebx` is never read or written in it, so the value is a
+stale register from the caller. No page-base arithmetic exists here.
+
+What the routine does show is worth keeping: at the fault `esi == edi == 0xFF666742`, i.e. the
+caller handed the **same pointer as both source and destination**. A copy onto itself of a
+NUL-terminated string is not something a healthy caller does. That is the same defect seen from
+the other side -- the loop read a header field as an entry and then used that one value in two
+places that should have held two different pointers (the resource and its payload).
+
+So the two readings from the previous section stand, and this adds a cheap way to test them: the
+call site in the resource loop should be checked for whether it derives source and destination
+from **one** loaded value or from **two**. If two, and the second is read from the same wrong-end
+block, then reading the head explains both at once.
