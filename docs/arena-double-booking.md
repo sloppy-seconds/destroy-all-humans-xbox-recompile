@@ -1042,6 +1042,48 @@ after two wrong causal theories in this file it is recorded as a hypothesis to t
 Adds `dah_slot_probe` and `dah_f30a0_probe` to `recomp_manual.c` (call sites reverted; bodies kept for
 re-insertion).
 
+## 4h. Correction to 4g: that field is NOT corrupt — hardware holds the same values
+
+4g claimed "a specific field is garbage in our run where hardware has a valid pointer". **Wrong**, and
+falsified directly: `tools/gdb/xemu_f30a0.gdb` breaks on `sub_000F30A0` on hardware and dumps the same
+field with the same rule.
+
+```text
+hardware:  obj=82f7785c  f(-24)=e6405a53  caller=000debf4  (-20)=82f778e0  (-16)=0  (-12)=7
+ours:      obj=82F6E85C  f(-24)=E6405A53  (-20)=82F6E8E0   (-16)=0  (-12)=7
+```
+
+All nine hardware hits were flagged by the same "not a pointer into the RAM window" filter, and
+`e6405a53`, `d8ca8a2c`, `01498eb7` appear on **both** sides, from the same caller `0x000DEBF4`. So the
+field is ordinary data — a hash or tagged value, most likely — and the filter was the wrong test, not a
+detection.
+
+### What that leaves, stated precisely
+
+The value is normal on both sides. The difference is that **our run dereferences it and hardware does
+not.** Looking back at the code, the path to the fault is guarded:
+
+```asm
+    edx = MEM32(ecx + eax * 4 + 0x3404);
+    if (CMP_NE(edx, 0)) goto loc_000CE826;   ; table[idx] already filled -> skip, never touch ebx
+loc_000CE7C3:
+    MEM32(ecx + eax * 4 + 0x3404) = ebx;
+    ecx = MEM32(ebx);                        ; <-- our fault
+```
+
+So `ebx` is only dereferenced when `table[idx] == 0`. Hardware walked indices 0..25; ours reached
+`idx = 0x2E` (46). The live question is now: **why does our run reach an index whose table slot is still
+zero, when hardware's walk never does?** That is a control-flow / table-population difference, not a
+memory-corruption one.
+
+### Meta, because it matters for how the rest of this file is read
+
+This is the third causal theory in this document that measurement has killed: heap capacity, the corrupt
+subscript, and the corrupt field. Each was built from real measurements and each failed on the causal
+step — usually by treating a value that looked wrong as a value that *was* wrong, without a reference
+for what correct looks like. The xemu comparison is what caught the last two, and it should be treated
+as mandatory before any future theory here is written down as a finding.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
