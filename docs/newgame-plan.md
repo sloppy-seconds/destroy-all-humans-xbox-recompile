@@ -5985,3 +5985,33 @@ table is at `obj - 0x3C`, so index `0x11` lands at `obj - 0x3C + 0x44 = obj + 8`
 the table-pointer field itself. The loop reads its own header as an entry, gets `0x820D9570`,
 and uses it as a fill source. Bound 32 over a 15-slot gap is what makes index 17 reachable.
 
+## Measured difference in how the bad object is built (2026-12-01)
+
+With watchpoints working, the same field -- `obj->[0xC]`, the loop bound -- was traced on
+both a healthy instance and the bad one, and the writers are different code:
+
+| instance | bound value | written by |
+|---|---|---|
+| `0x8176E000` (healthy) | `2` | `sub_0019ECB0` byte copy, from `sub_000DC160:11053` -- **package file data** |
+| `0x8207C800` (bad) | `32` | `sub_000DA4D0`, from `sub_000D97F0` -- **a value already on the caller's stack** |
+
+The healthy object's header is filled by a memcpy of file contents. The bad object's header
+is filled by a computed store from a different subsystem. That is a measured difference, not
+an interpretation, and it is the strongest remaining lead: the resource loop is being handed
+an object that a different subsystem built, whose `+8` and `+0xC` mean something else in that
+subsystem.
+
+Also corrected here: the cursor is **written once**, not walked. Twelve writes to
+`0x811F1114` in a run, eleven of them recycled garbage, the twelfth `0x8207C800`. The
+"bump allocator walking an arena" framing in the section above is wrong -- the arithmetic in
+`sub_000DE580` is real but executes once for this field.
+
+What is established, with nothing inferred on top of it:
+
+- one bug, one code path; both the new-game and load-game flows die at the same instruction
+- the loop bound of 32 over a table 15 slots below the object makes index `0x11` alias the
+  object's own header, and that aliased value is then used as a fill source
+- the bad object's header is built by a different code path than a healthy object's
+- the healthy intra-run control (nine instances, tables above or null, stride-`0x20`
+  partners) is the only control that holds
+
