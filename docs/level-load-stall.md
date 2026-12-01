@@ -1,0 +1,453 @@
+# Level-load stall — Turnipseed Farm
+
+Status: **open**. Root cause not found. The failure is precisely characterised and
+the surrounding machinery has been measured and ruled out, but the thing that
+actually stops is not yet identified.
+
+This document is the consolidated current state. The chronological record — every
+probe, every intermediate claim and every retraction — is in
+[[newgame-plan.md]], sections dated 2026-12-01 from
+*The consumer is a linked-list dequeue* onward. This file supersedes it for
+"what do we know"; that file is the audit trail for "why do we know it".
+
+---
+
+## 0. Project context
+
+What this project is, since the stall only makes sense inside it.
+
+**The game.** *Destroy All Humans!* (Xbox, 2005, THQ / Pandemic Studios). Files under
+`game_files/`: `default.xbe` (2,568,192 bytes), `blocks/`, `movies/`. The farm level
+lives in `sites/farm/` as `farm.dir`, `resident.pkg`, `stream.pkg`, `discard.pkg`.
+
+**The approach.** Static recompilation, not emulation. The Xbox binary is analysed
+offline and lifted to C, then compiled natively. The toolkit is
+[`xboxrecomp`](https://github.com/sp00nznet/xboxrecomp), vendored as a git submodule
+at `third_party/xboxrecomp` on branch **`posix-port-fixes`** — a Linux port of a
+toolkit written for Windows. Our work on that branch includes:
+
+| Commit | What |
+|---|---|
+| `a4fcd4d` | Decode the ALU/TEST group on POSIX trapped MMIO, not just MOV |
+| `1c2820a` | Dump the guest stack window at each bridged `SetEvent` |
+| `fbdb2c3` | Log handle-token creation; pair blocking waits |
+| `e9e28d7` | Add `const Nv2aCombiner *rc` to `Nv2aBatch` |
+
+**Analysis pipeline.** Ghidra 12.2 (Homebrew) with openjdk@25, driven through
+PyGhidra 3.2.0 and capstone, inside `.venv` (CPython 3.12.16). System Python 3.15.2
+is too new for capstone — do not use it. capstone reports 5.0.7 installed while
+`DECOMP_LOG.md` records 5.0.9; the log may be stale. Scripts in `scripts/`
+(`run_ghidra_xbe.sh`, `run_ghidra_export.sh`, `ghidra_scripts/`). Full procedure and
+every divergence from upstream's Windows-oriented `GETTING_STARTED.md` is in
+`DECOMP_LOG.md`.
+
+**What the pipeline produced.** 12,176 lifted functions across 53 generated C files
+in `src/recomp/gen/`. Generated files are disposable by design and untracked — that
+is what makes throwaway probes cheap (§11). Lifted code is goto-based C mirroring
+x86 control flow (`MEM32()`, `CMP_EQ()`, `PUSH32()`, `loc_` labels), which is why
+reading it produces plausible-sounding and frequently wrong theories (§12).
+
+**Build.** CMake 4.3.0, GCC 16.2.1, SDL3 from linuxbrew (`libSDL3.so.0.4.20`,
+v3.4 series). `cmake --build build -j$(nproc)` from the project root.
+
+**Our code, as distinct from the toolkit's** (`src/`, ~6,300 lines):
+
+| File | Role |
+|---|---|
+| `main.c` (1,156) | Entry, crash handler, MMIO log coalescer |
+| `dah_gpu_draw.c` (3,181) | SDL3 GPU backend: NV2A batches → Vulkan via SDL GPU, register-combiner→GLSL translator, texture decode, render targets |
+| `dah_gpu_sdl3.c` (977) | Window, present, input, scripted key injector (`DAH_KEYS`) |
+| `recomp_manual.c` (928) | Hand-written bridges and diagnostic probes |
+| `dah_fb_stub.c` (91) | Framebuffer stub for the CPU path |
+
+**Host.** `jarvis`, Bazzite 45 (Fedora Atomic), Wayland (`wayland-1`), NVIDIA RTX
+4070 Ti SUPER, driver 580.196.07, Vulkan 1.4.312.
+
+**Two render paths, both live.** The CPU rasteriser in the toolkit writes the
+framebuffer into guest RAM; the SDL3 GPU path renders to GPU textures. The GPU path
+is what made the window work; the CPU path must never be broken and is used as
+measurement ground truth. Rendering is **not** the bottleneck here — both paths run
+at ~14.9 fps, set by the recompiled game code's execution rate.
+
+**Reference material** in `references/`: `xemu` + `xemu-src` (GPU format decode,
+swizzle, combiners — reference only, different architecture), `sdl3-xboxrecomp` (a
+second SDL3 GPU port, milestones 0–1 only, 2D), `blinx2-xboxrecomp`,
+`burnout3-recomp`, `Destroy-All-Humans-2005-Static-Recompilation` (static analysis of
+this exact title), `xbox`. xemu is also installed as a flatpak
+(`flatpak run app.xemu.xemu`) and runs the same disc — it is the behavioural ground
+truth for what the farm level should do, but it cannot host probes, so it cannot be
+used as a comparison rig for this investigation.
+
+**Other project docs:** `docs/newgame-plan.md` (chronological trail),
+`docs/gpu-device-loss-plan.md` (the GPU work that preceded this),
+`docs/gpu-diagnostics.md` (all 64 `DAH_GPU_*` switches and their traps),
+`docs/posix-nv2a-port.md`, `DECOMP_LOG.md`.
+
+---
+
+## 1. The failure
+
+After the title screen, save load, hanger and `INVADE!`, the game begins loading the
+farm level and stops partway through.
+
+- All four farm packages open successfully: `farm.dir`, `resident.pkg`,
+  `stream.pkg`, `discard.pkg`. No missing files, no short reads, no I/O errors.
+- `stream.pkg` reaches **16,712,197 of 18,364,424 bytes** (91 %) and never advances.
+- Deterministic: the same byte offset in every run.
+- Farm opens at ~55 s; the position is frozen for the following 185+ s.
+- Screen is black after `INVADE!`. That black screen **is** the stall, not a
+  cosmetic bug.
+- The transition movies (`m4_dvin1.pmv`, `m4_dvin2.pmv`, `saucer.bik`, `plan9.bik`)
+  exist in `game_files/movies/` and are never requested.
+
+Reference behaviour (xemu, `~/Videos/Screencasts/Screencast_20261201_062921.webm`):
+`DESTINATION EARTH!` card → night sky → Blue Moon drive-in → farm level with cows,
+saucer landing, Crypto teleport. None of this is reached.
+
+### Reproduction
+
+```sh
+./tools/run_farm.sh <outdir> <seconds>      # reaches farm at ~55 s
+EXTRA_ENV="RECOMP_WAIT_LOG=1" ./tools/run_farm.sh /var/tmp/run 170
+```
+
+`tools/run_farm.sh` keys on `sites/farm` and on the farm's own `stream.pkg`
+position — not on "any `stream.pkg`", which matters (see §7).
+
+---
+
+## 2. Current diagnosis, in four sentences
+
+1. The stream thread stops enqueueing after 16 items and parks waiting for a buffer
+   release.
+2. The consumer is exonerated by arithmetic: one queue, 12 pre-linked + 16 enqueued
+   = 28 dequeued = 28 releases = 28 flag sets. Nothing is lost anywhere.
+3. The `rep stosd` crash into AGP range is a **symptom** downstream of the stall,
+   not a second bug.
+4. Therefore the open question is narrow: **why does the stream thread stop
+   enqueueing, and why does a release it already received not satisfy its wait?**
+
+---
+
+## 3. The mechanism as understood
+
+Two threads, one queue, two events.
+
+**Stream thread** — tid 1005, guest thread T18.
+
+```
+XapiThreadStartup → sub_000DD5B0 → sub_000DA920 → sub_000B42F1
+                  → sub_000B41DB → NtWaitForSingleObjectEx
+```
+
+Loop: read the next chunk of `stream.pkg` → signal the consumer → wait for a buffer
+release. It is a **victim, not a cause**: it cannot advance without a released
+buffer.
+
+**Main thread** — tid 1003. Healthy throughout: game loop running, flip count
+advancing (600 → 900 → 1200 → 1500 → 1800 during the "stall"), stack varies between
+samples (`sub_000E02E0`, `sub_000D24D0`, `sub_001F4F98`) i.e. cycling normally.
+Its level-load consumer is `sub_000DEDF0`.
+
+**Events.**
+
+| Guest token | Native handle | Role |
+|---|---|---|
+| `0x48000002` | `0x5A000020` | buffer released (stream thread waits on this) |
+| — | `0x5A000024` | data ready (stream thread signals this) |
+
+`0x48000002` is a real `NtCreateEvent` (notification, initially non-signalled)
+created by the main thread at boot and never closed. All observed signals of
+`0x5A000020` come from one guest call site, `0x000B414F` — the `SetEvent()` API
+wrapper — whose real caller is `sub_000DEDF0`.
+
+**The consumer's signal is conditional**: `if (flag != 0) Signal()`, where the flag
+means "I actually moved something". A thread parked in `Wait()` may therefore simply
+be idle with nothing queued, which is normal and was initially misread as a
+deadlock.
+
+### The queue
+
+Single object at **`0x0025C00C`** — in the image's static data region, alongside
+other static tables (e.g. `0x0025E45C`). Confirmed identical at both ends:
+
+```
+dequeue queue obj: 0x0025C00C
+enqueue queue obj: 0x0025C00C      # unchanged for the whole run
+```
+
+Doubly-linked nodes with a depth counter at `+0x10`.
+
+| Site | Address | Count |
+|---|---|---|
+| enqueue | `loc_000DF097` in `sub_000DF010` | 16 |
+| dequeue (silent) | `loc_000DEF18` | 16 |
+| dequeue (second site) | the block jumping to `loc_000DEECB` | 12 |
+| release | `SetEvent` from `sub_000DEDF0` | 28 |
+| flag setter 1 | `loc_000DEEC4` | 16 |
+| flag setter 2 | `loc_000DEF5C` | 12 |
+
+`12 pre-linked + 16 enqueued = 28 dequeued = 28 releases = 16 + 12 flags`.
+The twelve pre-linked items are consistent with a statically initialised queue; no
+missing producer is required.
+
+### The gate that does not open
+
+`loc_000DEEC4` (flag setter 1) is reached only when a status value is zero:
+
+```asm
+loc_000DEEB6:  if (eax == 5) goto loc_000DEE54
+loc_000DEEBB:  if (eax == 0) goto loc_000DEEC4   ; sets the release flag
+loc_000DEEBF:  if (eax != 4) goto loc_000DEEC9   ; skips past it
+```
+
+Through the whole stalling period that status reads **3 or 4, never 0**. So the
+branch that would set the flag is not taken because this status is not zero.
+
+When the status is 2 the routine instead makes a four-argument indirect call through
+`MEM32(MEM32(ebp + 0x10C))`, and the return path is:
+
+```asm
+loc_000DEEA3:
+    MEM32(ebp + 0x10C) = 0
+    MEM32(ebp + 4) = 3          ; state := 3
+    goto loc_000DEEC9            ; skips the flag setter
+```
+
+The status at the stall is 3 or 4 — the same numbers the post-call path leaves
+behind. **This is suggestive and unproven.** The obvious version of it was tested
+and failed (§6).
+
+---
+
+## 4. Complete measurement set
+
+Final counter line, one run:
+
+```
+[CNT] enq=16 silent=16 flag1=16 calls=281 releases=28 via_fall=16 via_wait=0
+      flag2=12 stat2=14 deq2=12
+```
+
+Other durable measurements:
+
+- Consumer is alive and correctly idle: `calls` keeps climbing while everything else
+  is frozen; pending oscillates 1↔2 (a working depth-2 pipeline) and last reads empty.
+- Every silent dequeue arrives via `loc_000DEF09` (`via_fall=45 = silent=45`);
+  the post-wait silent route (`via_wait`) is zero. `loc_000DEF09` is a **callback
+  return site** — the indirect call through `MEM32(edx)` returns into it.
+- Callback dispatch is healthy: two stable targets, `0x000D2DB0` and `0x000DCDE0`,
+  alternating, neither garbage. `sub_000DCDE0` is a 6-way state dispatcher and the
+  state machine cycles normally (idx 0–4).
+- The blocking wait always returns **0 (success), never 4**, on handles
+  `08000000/01/02`, across the whole stalling run.
+- Thread census during the stall (26 threads): 1 running (spinner), 19
+  `futex_do_wait`, 5 `hrtimer_nanosleep`, 1 `poll_schedule_timeout`.
+- Kernel call summary during the stall (187 M calls): ordinal 128
+  `KeQuerySystemTime` 150 M, ordinal 234 `NtWaitForSingleObjectEx` 57.5 M,
+  ordinal 221 `NtReleaseMutant` 57.5 M.
+- Worker threads 1006–1009 poll `0x5a000054` / `0x5a000064` at 76 ms / 200 ms and
+  always get `WAIT_TIMEOUT`.
+- Three load waits complete normally (22.8 s, 38.5 s, 13.8 s); the fourth never
+  returns.
+
+---
+
+## 5. The crash (symptom, not a second bug)
+
+After the POSIX MMIO decoder fix (§8) the failure moved from a pure freeze to a
+freeze **plus** a fault within seconds.
+
+Chain: `sub_0005A3C0 → sub_000DAEC0 → sub_000DE9F0 → sub_000F0CE0 → sub_000F09A0 →
+sub_000D51D0`. Inside `sub_000D51D0`, a `rep stosd` executes with
+`edi = 0xFF666742` (unaligned, AGP/MMIO range, no aperture mapped there).
+Guest regs: `eax=0 ecx=3 edx=0xC esi=edi=0xFF666742`.
+
+Observed destinations: `0xFF666742`, `0xF800F804`, `0xE73A0842` — all in
+`0xE0000000+`, the AGP/MMIO half of the Xbox map.
+
+Fully traced mechanism:
+
+- Loop bound `MEM32(obj + 0xC) = 32` over a **15-slot** table → out-of-bounds write.
+- The bound of 32 comes from the D3D runtime, not from the resource.
+- Slot 17 lands on `obj + 8`, which is the table pointer itself. The store
+  overwrites it; the reload yields the lock's buffer; slot 17 of *that* is palette
+  data; the `rep stosd` then faults.
+- `store_base = 0x8207C7C4`, `idx = 0x11`, and `0x8207C7C4 + 0x44 = 0x8207C808 = obj+8`.
+  Predicted before the run, confirmed exactly.
+- The "resource" at `0x8207C800` is **not a real resource**: its record offset is
+  zero, so it is just the container base. Control group: nine other resources have
+  bound 0/2/7, tables in a separate region, objects in pairs at stride 0x20.
+- `0xFF666742` is live palette data (ARGB A=255, RGB=(102,103,66), olive/khaki
+  family) found in the `0x8xxxxxxx` mirror region — not data from any farm package.
+
+**Interpretation:** the consumer proceeds on an unfilled table. The crash is the
+stall one stage later. Fixing the stall should remove the crash; that verification
+has not been run.
+
+---
+
+## 6. Hypotheses offered and withdrawn
+
+Nine. Each is listed with what killed it, because each looked reasonable at the time
+and each was generated by reading lifted code rather than by counting.
+
+| # | Hypothesis | Killed by |
+|---|---|---|
+| 1 | The consumer stopped releasing | Counters: consumer alive, `calls` climbing, queue drained to empty |
+| 2 | The producer stopped enqueueing (early form) | Enqueue count was still advancing in a longer run |
+| 3 | The silent dequeue path is broken | It is the *normal* drain; `releases > flagged` proved uninstrumented flag setters |
+| 4 | The blocking wait returns 4 and takes a bad branch | Wait returns 0, never 4, across the whole run |
+| 5 | The callback dispatch is corrupt | Two stable, alternating, sane targets |
+| 6 | `sub_000DCDE0` is the completion handler | It is a 6-way state dispatcher; state machine cycles normally |
+| 7 | Releases exceed flags → arithmetic impossibility | The flag has **two** setters; `28 = 16 + 12` exactly |
+| 8 | Parked in state 3, so the `status == 2` branch is dead | State is 3 as predicted, but that branch fires 14 times anyway |
+| 9 | Six producers; the missing twelve are in the `DExxx` family | All five candidate sites count zero across a full run |
+
+Also closed as a **design** question rather than a bug, and unrelated to this stall:
+the Earth-ocean gap in the GPU path (see [[gpu-device-loss-plan.md]]).
+
+---
+
+## 7. Instrument-induced errors (read before trusting any number)
+
+These are errors of measurement, not of theory. They cost more time than the bugs.
+
+- **Menu stream mistaken for level load.** "Deterministic stall at 11,594,044" was
+  the *menu's* `stream.pkg` going idle. That number is not a level-load datum and
+  was retracted. Detectors must key on `sites/farm`.
+- **`[READ]` log is capped at 500 lines.** The "last reads" pulled from a log were
+  the 500th reads, not the final ones. The fd position is the only trustworthy
+  measure of where reading stopped.
+- **A single backtrace is not a wedge.** The main thread's stack differs between
+  samples; one sample says nothing.
+- **`grep | head -N` truncation is not absence.** A truncated grep nearly caused a
+  "fix" to code that was already correct.
+- **A partial output is not a total.** Reading the first periodic log line as the
+  final answer produced "zero feedback binds" where the real count was 176,848.
+- **Probe placed before a `ZX8` load** measured the table offset instead of the
+  handler index.
+- **Global diagnostic latches latch.** A per-batch assignment to a global switch
+  disabled it for every later batch in the run.
+- **A count read at one instant is not a trend.** Both "the producer stopped" and
+  "the producer did not stop" were read from single samples of a moving number, and
+  both were wrong.
+- **Two switches in one run interact.** Results that look like the thing under test
+  are often the other switch. Change one at a time.
+- **Control runs are mandatory.** Before a statistic becomes a diagnosis, measure the
+  same thing on unrelated input. Costs one command; caught a degenerate-triangle
+  count that was the inactive CPU rasteriser, not a game signal.
+
+---
+
+## 8. Fixed along the way (real bugs, not the stall)
+
+| Fix | Commit | Effect |
+|---|---|---|
+| POSIX MMIO decoder ALU/TEST group | fork `a4fcd4d` | `mmio_decode_x86_64.h` was MOV-only while the Windows decoder had full ALU/TEST/CMP. An undecoded SIB `TEST` had silently disarmed the APU page. APU registers now populate (`SECTL=0xf`, `SSL=0x800`); audio wedge gone. **Did not move the stall.** New test suite added (the old one is Windows-only). |
+| Log coalescing | `244eca3` | 431,624 → 5,337 lines (98.8 %). Fault site prints in full on first sight, then counts, running total every 1000. `RECOMP_MMIO_LOG=1` restores detail. Signal-handler safe. |
+| Handle diagnostics | `fbdb2c3` | Logs handle-token creation (token, native handle, creating tid) and pairs blocking waits with start/end, tid, result, duration. |
+| Stack-window diagnostic | `1c2820a` | Dumps 12 words of guest stack at each bridged `NtSetEvent` — the only way the real caller of a leaf `SetEvent` wrapper was found. |
+| `tools/run_farm.sh` | `c3b82ac` | Correct reproduction of the stall. |
+
+Also investigated and correctly left alone: the "MCIP registers" at
+`0xFE8202F8/FC/304/368` are **not MCIP** — they are NV1BA0 voice-processor front-end
+PIO commands, already implemented via `fe_method()`. Mapping them as RAM would
+silently drop voice commands. Honest ceiling on fault reduction from remaining
+unmodelled registers is ~11 % (an AC97 pair), not the ~26 % first claimed.
+
+---
+
+## 9. Ruled out, with the evidence
+
+- **Audio / APU wedge.** Main thread cycles normally; `KeStallExecutionProcessor(0x2710)`
+  is a normal 10 ms per-frame stall in `DirectSoundDoWork`; the toolkit already has
+  full APU interrupt delivery (`update_irq`, `apu_call_isr`, `Xbox_IrqPost(XBOX_IRQ_APU)`,
+  vector 5, IRQL gating). `g_state->vp.voice_locked` all zeros — the game dies before
+  it plays anything.
+- **Undelivered DPCs.** `KeInsertQueueDpc` (ordinal 119) never appears in the call
+  summary; zero "DPC routine not in dispatch" messages.
+- **MMIO fault storm.** Same rate (~925–1600/s) at the menu where the game works.
+  Background noise.
+- **Slow loading.** Nine-minute run: `stream.pkg` frozen, fourth wait pending ~7 min,
+  zero progress.
+- **Missing or short file reads.** All farm packages open; no short reads.
+- **`RECOMP_TITLE_KEVENTS`.** Enabling it breaks boot at 1 frame.
+- **`RECOMP_ASYNC_IO`.** Off by default is correct; enabling it crashed before
+  reaching the farm.
+- **Out of memory.** `xbox_HeapAlloc: out of memory` never fires.
+- **`DAH_GPU_WRITEBACK`.** Defaults off; not the crash cause.
+- **The `0x80000000` mirror not aliasing physical RAM.** Real observation, but the
+  separation is **deliberate** and documented ("Deliberately NOT a view of the 64 MB
+  RAM mapping"). The contiguous window maps fine in normal runs; the `ENOMEM` was
+  gdb-only. Four separate root-cause claims were retracted on this path.
+- **The lock chain `sub_0006B6F0 → sub_000D97F0 → sub_000DA4D0`.** Correct. Guard
+  hit confirmed (`lock_vt_target=000D97F0`); both returns probed and never bad.
+- **Indirect-call misses.** Guard miss falls through to `RECOMP_ICALL_SAFE_AT`, which
+  resolves dynamically; unresolvable targets return `eax=0`, not a colour. No icall
+  failures in the run.
+- **Two different queues.** Identity check: same object `0x0025C00C` at both ends.
+- **gdb as an instrument.** Cannot run this process at all — it dies within 128 lines
+  of output. The MMIO storm makes every fault trap into the debugger even with
+  `handle SIGSEGV nostop noprint pass`. No watchpoint available from that side.
+  Fault reduction cannot fix this: traffic is writes (32 write sites vs 10 read
+  sites), only ~18 % servable from memory, and gdb needs ~100×.
+- **xemu as a comparison rig.** Not practical — xemu runs the original binary, so C
+  probes cannot be placed in it.
+
+---
+
+## 10. Open question and next step
+
+**Open:** why does the stream thread stop enqueueing after 16 items, and why does a
+buffer release it already received not satisfy its wait?
+
+**Next step:** examine the stream thread's wait condition itself — which buffer it is
+waiting on, and what condition the consumer's release actually satisfies. The
+surrounding machinery has now been measured and found correct, so this is the first
+lead that is not surrounded by speculation.
+
+**Then:** verify the crash disappears when the stall is fixed.
+
+**Then:** remove the throwaway probes (see §11).
+
+---
+
+## 11. Instrumentation currently in the tree
+
+Throwaway probes live in `src/recomp_manual.c` and in generated files
+(`recomp_0009.c`, `recomp_0021.c`, `recomp_0023.c`, `recomp_0039.c`). Generated
+files are untracked by design, so probes there are free to lose. `git status` shows
+only `src/recomp_manual.c` modified.
+
+Probe helpers: `dah_cnt(int)` (counter array, coalesced `[CNT]` dump, `atexit`),
+`dah_wprobe(uint32_t value, uint32_t tag)` (coalesced value-change log),
+`dah_lock_probe_obj`, `dah_lock_probe_result`, `dah_lock_probe_vt`, `dah_fill_probe`,
+`dah_tail_probe`.
+
+To clear: `git checkout src/recomp_manual.c`, regenerate, rebuild.
+
+Useful environment switches: `RECOMP_WAIT_LOG=1`, `RECOMP_MISSING_FILES=1`,
+`RECOMP_MMIO_LOG=1`, `RECOMP_MMIO_LOG_EVERY`, `RECOMP_INPUT_TRACE=1`,
+`RECOMP_APU_TRACE=1`, `RECOMP_KERNEL_LOG_BUDGET`, `RECOMP_WATCHDOG_SECS`,
+`RECOMP_FB_DUMP` (+ `RECOMP_FB_DUMP_FLIPS`), `DAH_KEYS`.
+
+Helper script: `/var/tmp/catch_stall.sh` — attaches gdb the instant the `stream.pkg`
+position stops moving (0.5 s poll, 6 stable samples), dumps all-thread backtraces,
+and takes three repeated main-thread samples to distinguish "stuck" from "sampled
+here". Note gdb itself is unusable on this process (§9).
+
+**Disk hygiene:** `RECOMP_FB_DUMP` writes a BMP per flip with no cap (4–6 GB
+directories). Long runs with MMIO storms write ~500 MB/min. Cap dumps with a stride
+and pipe logs through `tail -c` / `head -c`. Scratch goes under `/var/tmp`, never
+`/tmp`.
+
+---
+
+## 12. Method note
+
+Nine explanations were offered and withdrawn. Every one of them came from reading
+lifted game code and reasoning about what it meant. Every durable fact in this
+document came from counting. That asymmetry is the most useful thing here: when the
+next hypothesis is formed, the test should be a counter, not another read of the
+listing.
