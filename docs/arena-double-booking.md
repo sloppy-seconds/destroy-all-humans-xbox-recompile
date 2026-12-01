@@ -816,6 +816,86 @@ substantive findings above were not affected by the defects.
 
 ---
 
+## 4e. Ground truth from xemu: the memory model was wrong, and fixing it does not fix the crash
+
+A real Xbox was finally available for comparison: xemu 0.8.136 (Flathub) running the retail disc on a
+Complex 4627 dev BIOS. The title boots and reaches the farm normally. Because the translator preserved
+guest addresses, the same functions could be breakpointed at the same addresses, and QEMU's monitor
+could read guest RAM without halting the title.
+
+### The title's demand is identical on both sides
+
+Full farm-group ledger, hardware (`tools/gdb/xemu_ledger.gdb`) versus our recompiler in **bottom-up**
+mode, the historical default:
+
+| want | ours, bottom-up | hardware |
+|---|---|---|
+| 331 KB | 11,388 KB free | 24,732 KB free |
+| 4,958 KB | 11,056 KB | 24,400 KB |
+| 3,612 KB | 5,724 KB | 19,068 KB |
+| 4,960 KB | 13,056 KB | 26,400 KB |
+| 10,076 KB | 13,056 KB | 26,400 KB |
+| **10,240 KB** | **6,496 KB — FAILS** | **19,840 KB — succeeds** |
+
+Every request matches to the byte, in the same order, from the same return addresses
+(`000dbae6`, `000dbbc4`, `000dbc80`). The title is not asking for more on our side. It simply has 13 MB
+less to work with, and the farm's arena does not fit.
+
+### The cause was our placement direction, and top-down fixes it exactly
+
+Bottom-up placement plus the 15–16 MB low reserve caps the largest contiguous block at
+`0x81000000..0x84000000` = 48 MB, so the title's trial-allocation probe sizes its heap from 48 MB.
+A real kernel allocates from the top, leaves low memory free, and yields 60 MB — a 42 MB heap instead
+of 30 MB.
+
+Measured in top-down mode (now the default, from the sdl3 port), the ledger matches hardware to
+within ~36 KB on every single request:
+
+| want | ours, top-down | hardware |
+|---|---|---|
+| 494 KB | 33,940 KB | 33,904 KB |
+| 2,472 KB | 33,608 KB | 33,572 KB |
+| 3,072 KB | 29,272 KB | 29,236 KB |
+| 4,960 KB | 26,436 KB | 26,400 KB |
+| 10,076 KB | 26,436 KB | 26,400 KB |
+| **10,240 KB** | **19,876 KB — succeeds** | **19,840 KB — succeeds** |
+
+`WONT FIT` count across the whole run: **0**. The reservation failure is gone.
+
+### And the game still crashes
+
+At the same plateau, ~568 flips, same core dump — with a memory ledger that now matches hardware
+almost exactly and with the farm's arena successfully reserved.
+
+So the reservation failure was a genuine defect of bottom-up placement, and the top-down port fixed
+something real, but **it was never the cause of this crash.** The capacity chain is now closed on both
+counts: bottom-up starved the heap (fixed), and that starvation was not what faulted (confirmed twice —
+once by patching the title's reservation constant, once by matching hardware's geometry outright).
+
+### What this leaves
+
+The memory model is validated against ground truth, which makes it a usable baseline rather than a
+suspect. The crash survives correct memory geometry, so the remaining candidates are the ones xemu can
+also be asked about: GPU and APU behaviour, timing, and the record-array corruption itself, whose
+origin is still not explained by capacity.
+
+Adds `tools/monitor_poll.py` (reads guest RAM over the QEMU monitor at full speed; note `x/` is virtual
+and `xp/` physical, and the XDK runs with the MMU on so only the virtual form matches gdb) and
+`tools/gdb/xemu_ledger.gdb`. The earlier `xemu_drive_capture.gdb` read `ecx` for the size and `+0x24`
+for the cursors; both were wrong and its numbers should not be trusted.
+
+### Running xemu for this comparison
+
+```sh
+# Disc goes in the config, NOT on the command line: xemu builds its own QEMU argv and appends CLI
+# args after it, so a CLI -cdrom is shadowed by its own empty cdrom drive -> "please insert an xbox disk".
+#   [sys.files] dvd_path = '.../Destroy All Humans (USA).iso'      # NOT [frontpanel] disc (rejected)
+# Settings are only written on a CLEAN exit. SIGTERM discards them, which is why the input device kept
+# reverting. Quit via the monitor:  echo quit | (exec 3<>/dev/tcp/127.0.0.1/4444; cat >&3; cat <&3)
+export WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000
+flatpak run app.xemu.xemu -s -S -monitor tcp::4444,server,nowait
+```
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
