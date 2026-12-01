@@ -68,3 +68,33 @@ recomp_0039.c:29703  dah_get_probe(ecx, edx, eax);          /* THROWAWAY */
 - `dah_lock_probe_result`'s per-result window was widened to the whole arena once (2026-12-01,
   the HANDOFF §5 test) and then reverted; the committed body is back to the 4 KiB
   `0x8207C000..0x8207D000` window.
+
+## Removed 2026-12-01 — the arena double-booking probes
+
+Seven measurement points added and removed in one session. **Bodies live in
+`docs/arena-double-booking.md` §6; what each one established (and which hypotheses it killed) is
+§2–§3 of that file.** Recorded here so they can be re-inserted after a regeneration without
+re-deriving them. Line numbers are the pre-removal generation.
+
+```
+recomp_0021.c:17671  dah_carve_size(ebx, MEM32(edx + 8), ZX16(MEM16(edi)));  /* [CSZ]  carve loop */
+recomp_0021.c:16004  dah_grant_probe(1, eax, esp);   /* [GRANT] site 1 (ret 0x000DDCC0) */
+recomp_0021.c:17006  dah_grant_probe(2, eax, esp);   /* [GRANT] site 2 (ret 0x000DE263) */
+recomp_0021.c:17605  dah_grant_probe(3, eax, esp);   /* [GRANT] site 3 (ret 0x000DE5AC, the carve) */
+recomp_0039.c:29307  dah_arena_ctor(esi, MEM32(esp + 0xC), eax, esp);  /* [CTOR] after the +4 store */
+recomp_0039.c:29439  dah_bitmap_entry(ecx, esp);     /* [BM]   loc_0019F310 entry */
+recomp_0039.c:29523  dah_bitmap_exit(edi, esi);      /* [BM]   loc_0019F371 */
+```
+
+The `[WIN]` measurement was inline in `dah_lock_probe_result` and the `[CENSUS]` sample was hooked
+into it as well; both are described in the same doc.
+
+**A trap these probes exposed, worth remembering:** every probe in this list had to pass `esp`
+explicitly, because `g_esp` is `RECOMP_TLS` and is not visible from `src/recomp_manual.c`.
+
+**Second trap, which cost a run to false-negative:** the kernel shim's `xbox_MmAllocateContiguousMemory*`
+and friends are *not* what the guest reaches. The thunks are dispatched through `kernel_bridge.c`
+(ordinals 165/166), whose handlers call `xbox_ContiguousAlloc` / `xbox_HeapAlloc` instead. A probe
+placed in the same-named shim function compiles, links and never fires — which reads exactly like
+"the title never calls it". **Probe the bridge target, not the shim.** (`xbox_MmQueryStatistics` is
+the exception: its bridge at ordinal 181 does call through, so a probe there is real.)

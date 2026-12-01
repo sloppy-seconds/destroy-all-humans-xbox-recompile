@@ -5,6 +5,32 @@ self-contained: you do not need to read `newgame-plan.md` (7,400-line chronologi
 trail, many retracted headings) to start. Read this, then grep `newgame-plan.md` only if you
 need the provenance of a specific claim.
 
+> **UPDATE (later on 2026-12-01): `docs/arena-double-booking.md`.** The §5 test below was run and
+> **falsified the sub-allocator framing**; the root cause has since been traced to arena
+> construction, not allocation. Read that file before acting on §5 or §11 — three paragraphs here
+> are now known wrong:
+>
+> - **§5's "one cheap test"** — done, negative. Returns do **not** restart at `block+0x20`; the
+>   carved blocks are exactly contiguous, and the `+0x20` offsets are the sizes of allocations
+>   straddling each boundary. Independent-collision framing stands.
+> - **"Runs freeze ~12,000 log lines before the fault"** — wrong. That gap is the 20-second
+>   `[GPU]` self-profile interval. Flips climb steadily right up to the crash. No stall precedes
+>   the fault. The only real freeze is a separate, occasional one at ~401–409 flips that spins on
+>   `NV_PAPU_ISTS` and never reaches the arena at all.
+> - **"12 carved blocks"** (here and in `newgame-plan.md`) — a probe print cap. The carve lays out
+>   **116** blocks from the title's own size table, `0x81DFA800` to `0x8240C000`.
+>
+> Established instead: the record block `0x8207C800` sits inside **two** bitmap arenas whose
+> extents overlap (`0x81DFA800` 10 MB and `0x81EF0800` 3 MB), each with its own bitmap, neither
+> reserving anything. Measured: 1377 granules granted by one arena lie inside the other's range.
+>
+> **Correction, same day:** `DAH_RAM_ACK=0x80774810:3` is **not** a memory-size patch — it is the
+> RAM-resident GPU handshake (a thread clearing a D3D state marker). The title never queries kernel
+> memory information at all: zero `MmQueryStatistics` / `MmAllocateContiguousMemory*` calls in a
+> run. What *is* emulation-specific is placement — our contiguous pool fills **bottom-up** where
+> the console fills **top-down**, so every contiguous address the title receives is ours, not the
+> console's. See `docs/arena-double-booking.md` §4a.
+
 ---
 
 ## 1. Current state
@@ -214,5 +240,22 @@ scratch; do not re-apply the archived change.** See `boot-freeze-bink-audio.md` 
 
 ## 11. Suggested first move
 
-Run the §5 test. It is one probe-filter change and one run, it discriminates between the two
-remaining framings of the root cause, and everything downstream depends on which one is right.
+**Superseded — see `docs/arena-double-booking.md` §5.** The §5 test below was run on 2026-12-01 and
+came back with the second outcome (no per-block restarts), which closed the allocation framing.
+
+The live questions now, in order of cost:
+
+1. **Why is arena A constructed twice?** Same descriptor, same 10 MB, same call site, bases
+   `0x81498800` then `0x81DFA800`, with arena B built in between. Correlate the two constructions
+   against package I/O (`tools/iopoll.sh`) — if `farm.dir`/`resident.pkg` activity brackets both,
+   it is a second pass of the level loader.
+2. **Does the overlap reproduce on hardware?** The absolute addresses are emulation-specific — our
+   contiguous pool fills bottom-up where the console fills top-down (see
+   `docs/arena-double-booking.md` §4a). The arena offsets inside the granted block are constant
+   (+0x498000, +0xDFA000, +0xEF0000), which suggests the overlap would reproduce at different
+   addresses, but that is unproven and needs a reference emulator run.
+3. **What is the record array at `0x8207C800` for?** Still §3's question. The double-booking
+   explains why its memory is corrupt, not what it does.
+
+Any eventual fix has to reserve a declared extent or reject a construction that overlaps a live
+arena — both of which are title-side behaviour, not emulator-side.
