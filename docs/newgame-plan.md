@@ -6275,3 +6275,36 @@ interpretation is correct for a well-formed record -- and the value that reaches
 block that a *different* call also received as a node. The remaining fault is a caller passing
 the wrong pointer, reachable only through `sub_000D97F0`'s callers, which are indirect
 (vtable) and not reachable by a conditional breakpoint because guest registers are C locals.
+
+## The "list insert" is the object's own lock method (2026-12-01)
+
+Watching the first stack slot that received `0x8207C800` names the caller unambiguously:
+
+```
+#0 sub_000D97F0    the tagged-pointer "list insert"
+#1 sub_0006B6F0    virtual-call trampoline
+#2 sub_000F09A0    the resource loop
+#3 sub_000F0CE0    the wrapper that passed the resource
+```
+
+The resource loop makes a **virtual call on the resource object**, and the existing docs
+already identify that call: it is the lock, and there is a lifted guard that expects the slot
+to resolve to `0x000D97F0`. So `sub_000D97F0` is not a foreign subsystem inserting into the
+object -- it is the object's own lock routine, and the tagged pointer plus intrusive queue it
+writes at `+0/+4/+8` is a **wait queue embedded in the lockable object**.
+
+That makes the collision a field overlap inside one object rather than two subsystems fighting
+over an address:
+
+| offset | lock's use | resource loop's use |
+|---|---|---|
+| `+0x00` | queue link / state | (unused) |
+| `+0x04` | tagged pointer | (unused) |
+| `+0x08` | wait-queue `next` | **table pointer** |
+| `+0x0C` | queue bookkeeping | **entry count** |
+
+The testable consequence, and the natural next step: healthy records also carry a lock, so the
+lock's uncontended path must leave `+8`/`+0xC` alone, and only the **contended** path writes the
+queue. If that holds, the bug is "the loop reads its table and count from the same bytes the
+lock uses when it blocks", and the fix is either that the loop must hold the lock while reading
+them, or the record layout in the recompiled image is off by the size of the lock header.
