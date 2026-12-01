@@ -4449,6 +4449,31 @@ is not tracked by git, so these probes are free to add and free to lose --
 `git status` shows only `src/recomp_manual.c` modified. Every probe is marked
 `THROWAWAY`.
 
+## Correction to the correction: the guard did not miss (2026-12-01)
+
+The previous section was wrong, and the third probe settled it. On a run that
+reproduced the crash:
+
+```
+[FILL] dest=FF666742 obj=8207C800 idx=00000011 table=820D9570 lock_vt_target=000D97F0
+```
+
+The vtable slot really is `0x000D97F0`. The guard hit; the chain is what the
+lifter said it was.
+
+What the probe on `sub_000D97F0` at `loc_000D980F` -- the instruction right after
+`sub_000DA4D0` returns -- showed instead: it fires on every lock call, and across
+the crashing run it never once saw a value at or above `0xE0000000`. Every value
+it saw was an ordinary pointer or zero.
+
+So `sub_000DA4D0` returned a **good** pointer, and `sub_000D97F0` turned it into
+`0xFF666742` somewhere between `loc_000D980F` and its own return. The function
+that produces the bad value is `sub_000D97F0`, in the tail after the sub-call --
+not `sub_000DA4D0`, and not a misresolved call.
+
+That is the narrowest this has been: one function, one region of it, with the
+input known good and the output known bad.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
