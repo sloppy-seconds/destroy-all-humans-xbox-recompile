@@ -706,6 +706,40 @@ emulation boundary:
 Option 1 is the next investigation, and it is a bounded one: inventory what occupies
 `0x80000000..0x81000000` and how much of it is ours rather than the title's.
 
+### The low reserve is not the lever — tested and falsified
+
+The low 16 MB looked like the missing 4 MB. Grants below `0x81000000` only reach **`0x80A01000`**
+(~10 MB, mostly video buffers at 2400 KB and 1200 KB plus the probe loop's own allocations), so
+roughly 5 MB sits between there and the reserve — almost exactly the 3.7 MB the farm needs. And
+`CONTIG_LOW_RESERVE_START/END` (15–16 MB) forces any request straddling that band entirely above
+16 MB, which is why the title's probe always lands its heap at `0x81000000`.
+
+Measured, with the reserve bypassed:
+
+| configuration | flips | `arena exhausted` errors |
+|---|---|---|
+| bottom-up, reserve (baseline) | ~540–570 | 0 |
+| **bottom-up, no reserve** | **393** | **524** |
+| top-down, reserve | 573 | 10 |
+| top-down, no reserve | 566 | 14 |
+
+Removing the reserve in bottom-up mode is **dramatically worse** — 524 failures, which is precisely
+the D3D visibility-report-page starvation the reserve was added to prevent. In top-down mode it
+changes nothing material, and the crash still occurs at the same plateau.
+
+So the trade-off the reserve encodes is real: on a console, top-down placement gives the title a high
+heap *and* leaves the low 16 MB free for the GPU's 24-bit-offset report pages, so both needs are
+satisfied at once. Our bottom-up mode cannot do both, and the reserve chooses the GPU. Neither
+direction reclaims the farm's 3.7 MB.
+
+**What this rules out:** the heap size is not being clipped by our placement policy. It is set by the
+title's own arithmetic — a ~48 MB probed region minus its own hardcoded 18 MB — and closing a 3.7 MB
+shortfall would require either more emulated RAM or changing that constant in guest code. Both change
+the machine rather than fix our use of it.
+
+Adds `DAH_CONTIG_LOG` (gated) to `xbox_ContiguousAllocEx`, which is what made the low-region
+inventory possible.
+
 ### Probe defects that caused a false alarm
 
 Worth recording because both looked like findings about the game:
