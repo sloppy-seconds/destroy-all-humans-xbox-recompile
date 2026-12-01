@@ -6658,3 +6658,46 @@ RIP is definitive and takes one second. Eight theories in this session came from
 which function a report or backtrace *named*; this is the first fault attribution resolved by
 symbolising the address itself, and it immediately contradicted the one in the crash report.
 Symbolise the RIP before reasoning about the function.
+
+## Confirmed end to end: the loop overwrites its own table pointer (2026-12-01)
+
+A watch on the slot `0x8207C808` recorded **ten writes, all on the main thread** -- so there is
+no race, and the earlier "another thread must write this" reading is void. The last two are the
+mechanism:
+
+```
+[SLOT 9]  0x8207C808 = 8207c7c4   table-pointer field, holding its own table base
+[SLOT 10] 0x8207C808 = 820d9570   the resource loop's own store
+```
+
+The arithmetic that makes this self-referential:
+
+```
+obj                       = 0x8207C800
+table base  obj->[8]      = 0x8207C7C4      (obj - 60, i.e. 15 dwords below obj)
+loop bound  obj->[0xC]    = 32              -> index 17 is reachable
+slot address for index 17 = 0x8207C7C4 + 17*4 = 0x8207C808  ==  obj + 8
+```
+
+Index 17 **is** the table-pointer field. So in `sub_000F09A0`:
+
+```c
+edx = MEM32(esi + 8);  MEM32(edx + edi*4) = eax;   // stores the allocation result
+eax = MEM32(esi + 8);  ecx = MEM32(eax + edi*4);   // re-reads the table -- through the
+                                                    // pointer it just overwrote
+```
+
+The store writes the lock-and-allocate result (`0x820D9570`) into the field that *holds the table
+base*. The next statement reads the table base again, gets `0x820D9570`, indexes it, and obtains
+`0xFF666742` -- a live palette address in the image -- which then becomes the destination of a
+`memset` and faults.
+
+This closes the loop that has been open all session. Every odd observation was a consequence of
+this one aliasing store: the "table" appearing 60 bytes below the object, the impossible bound of
+32, the lock's queue link appearing in the slot, and the loop appearing to read its own header.
+
+**What is still not explained, and is now the only open question:** the bound of 32 against a
+15-slot table. The bound and the table base both come from the block the loop was handed, and the
+installer populated the *tail* of that block, not the head. So the loop was pointed at the wrong
+end, read a bound and a table base out of unrelated loaded data, and the aliasing made the result
+fatal rather than merely wrong.
