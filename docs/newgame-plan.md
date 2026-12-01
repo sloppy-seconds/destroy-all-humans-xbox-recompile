@@ -4220,12 +4220,61 @@ The only sites a read-only page could serve are the SECTL/ISTS polls, about
 gdb usable needs roughly 100x. So fault reduction is not the route to a
 watchpoint, and the earlier recommendation to do it first was wrong.
 
-What is left for catching the writer:
+## The lock returns a colour: the chain is now named (2026-12-01)
 
-- **Attach, set a hardware watchpoint, detach.** Debug registers survive detach,
-  so gdb is only in the loop for the microseconds it takes to set DR0 rather than
-  for the whole run. Needs the guest word address to be stable across runs, which
-  a second core dump would confirm.
-- **Lifter review of `sub_000F09A0`** against the original disassembly, on the
-  theory that a colour reached a pointer register because the lift is wrong.
+Reading the lifted code end to end settles where the colour enters. The fill
+helper's destination is not read from a field at all:
+
+```c
+/* sub_000D51D0 */
+edi = ecx;                    /* dest = caller's ecx */
+ecx = MEM32(esp + 0x10);      /* byte count */
+ecx >>= 2;
+rep stosd                     /* fills dest */
+```
+
+and the caller produced that `ecx` by writing a return value into a table and
+reading it straight back:
+
+```c
+/* sub_000F09A0, loc_000F0A31 */
+PUSH32(esp, 0xC);
+call sub_0006B6F0                 /* resource Lock(); returns a pointer */
+loc_000F0A38:
+    edx = MEM32(esi + 8);
+    MEM32(edx + edi * 4) = eax;   /* table[edi] = lock result */
+    eax = MEM32(esi + 8);
+    ecx = MEM32(eax + edi * 4);   /* read it back */
+    call sub_000D51D0             /* fill that pointer */
+```
+
+So `edi` in the caller is an index, which is why the store at `loc_000F0A38` did
+not fault -- and why the colour only exploded two frames later. **The lock
+returned `0xFF666742` where it should have returned an address.**
+
+The lock is a virtual call with a guarded slot:
+
+```
+sub_0006B6F0:  call sub_000D8110          ; get the interface
+               edx = MEM32(eax)           ; vtable
+               call [edx + 4]             ; slot 1, guarded to 0x000D97F0
+sub_000D97F0:  call sub_000DA4D0(this, level, flags, MEM8(this + 0x94))
+               ebx = eax                  ; the pointer that comes back
+```
+
+That also explains why the indirect-call check was a dead end: the guard and the
+dynamic lookup both land on `0x000D97F0`, so a guard miss here changes nothing.
+
+The investigation now has a name and a shape. `sub_000DA4D0` computes the address
+of a locked resource surface and is returning a palette entry instead. Either it
+reads a resource field that holds a colour -- wrong object layout, or a resource
+created with bad parameters -- or it adds an offset to something that was never
+initialised. That is a bounded question about one function, not a hunt through
+the whole loader.
+
+Why the earlier routes were wrong, kept for the record: gdb cannot run this
+process at all (it dies with SIGSEGV within 128 lines of output, before the
+level load), so no watchpoint is available from that side; and the fault storm
+cannot be shrunk enough to matter, because the traffic is stores with real side
+effects.
 
