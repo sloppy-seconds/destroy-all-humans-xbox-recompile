@@ -61,3 +61,33 @@ lifted. That is the general risk, independent of this one address.
 
 `tools/audit_function_bounds.py` now reports gaps as well as mid-instruction ends, which is the property
 that actually surfaces this class.
+
+## Triage of the other 148 code-shaped gaps: none are unlifted code
+
+The audit flags 149 gaps whose bytes decode as something other than int3/nop. `tools/triage_gaps.py`
+narrows that by requiring a real reference -- a run of 3 or more consecutive dwords that all land in
+`.text`, i.e. a jump table or function-pointer table -- rather than "the address appears as a dword
+somewhere". Result: 3 hits, and reading their bytes reduces that to 1.
+
+| gap | what it actually is |
+|---|---|
+| `0x29CDB..0x29D10` | a jump table (data): `0x29b62, 0x29cd3, 0x29b72, 0x29bed, 0x29c97, 0x29cb9` then `int3`. It decoded as instructions only through drift. |
+| `0x41457..0x41480` | same: pointers `0x40412, 0x41212, 0x412d5, 0x41313, 0x4138c, 0x413cc, 0x41414` then `int3`. |
+| `0x13F419..0x13F422` | real -- see below. |
+
+So 148 of 149 are padding or data tables. No further unlifted-code defect.
+
+## Stronger evidence for the real one
+
+`0x13F420` is referenced exactly once, from a pointer table in `.data` (file `0x256650`), whose
+neighbours are `0x13f4c2, 0x13f45b, 0x13f4c2, 0x13f420, 0x13f4c2, 0x13f45b, 0x13f4c2` -- a table of small
+FPU thunk addresses, consistent with the `_CI*` reading. The gap bytes decode cleanly with no drift:
+
+```asm
+0013f419  e8 b7 00 00 00   call 0x13f4d5
+0013f41e  eb f6            jmp 0x13f416
+0013f420  dd d8            fstp st(0)      <- referenced from .data, owned by no function
+```
+
+That is a genuine callable target that was never lifted, which is exactly why the icall feedback reports
+it unresolved. One address, three instructions, no observed impact on the run.
