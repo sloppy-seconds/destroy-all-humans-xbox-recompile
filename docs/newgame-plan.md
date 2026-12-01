@@ -5194,3 +5194,33 @@ somewhere else entirely.
 
 Next: predecessors of `loc_000DEF09`. Same method, one grep and one counter.
 
+## `loc_000DEF09` is a return site, not a branch target
+
+There are no `goto`s into it. The only way in is that the preceding indirect call
+returns:
+
+```c
+PUSH32(esp, eax);
+eax = MEM32(ebp + 4);
+PUSH32(esp, eax);
+RECOMP_ICALL_SAFE_AT(MEM32(edx), ..., 0x000DEF07u);   /* returns into DEF09 */
+
+loc_000DEF09:      /* decrement esi+0x13C0, write esi+0x13D4, fall into DEF18 */
+```
+
+So the dominant "silent drain" is what happens **after a callback returns**. The
+callee is a dynamic dispatch through `MEM32(edx)` with two arguments, one of them
+`MEM32(ebp + 4)`. That is a completion callback, which supports the reading from the
+previous note: this path is the normal drain, not a broken one.
+
+It also means the interesting quantity is the **call target**, not the branch. If
+the callback is the thing that is supposed to arrange the release, then the
+question is which function is being dispatched to, and whether that is the one the
+title expected at this point in the load.
+
+Next probe, and it is the narrowest one yet: log `MEM32(edx)` at `loc_000DEF07`
+coalesced on change. One value, printed once per distinct target. If it is a single
+stable address, the dispatch is fine and the release must be the callee's
+responsibility -- which moves the investigation into that function, a specific and
+small place rather than a thread interaction.
+
