@@ -6891,3 +6891,38 @@ hypothesis is worth anything. Recording it as a question, not a result.
 
 The test that would settle it is already written: `[ORDER]` prints the big table's span at the
 moment of the bad fill and says whether the record was reached. It needs a run that gets that far.
+
+## CONFIRMED: the resource loop runs ahead of relocation (2026-12-01)
+
+With the run-script variance resolved (two consecutive runs both reached the bad fill), the
+ordering probe answered the question directly:
+
+```
+[FILL]  dest=FF666742 obj=8207C800 idx=00000011
+[ORDER] big-table span at this moment: 81242000 .. 81C18E90   record=8207C800
+        reached=NO -- loop ran ahead of relocation
+```
+
+The big relocation table (`823DA000`, 61072 entries) processes destinations in ascending order
+and had reached `0x81C18E90` when the resource loop consumed the record at `0x8207C800`. The
+record's `+8` had therefore **not been relocated yet** -- which is exactly why it held a lock
+queue link instead of a pointer, why every lower-addressed record was fine, and why forcing the
+dispatcher's base path changed nothing.
+
+**This is an ordering defect, not a data defect.** The consumer is processing a record from a
+section that is still being relocated.
+
+**What is not established:** that relocation would ever have reached this record. `DAH_SKIPBAD=1`
+makes the fatal fill a no-op and it fired once, but the run still terminated shortly after and
+the probe never reported a relocation write to `0x8207C808`. So the two halves must be kept
+apart:
+
+- **confirmed:** relocation had not reached the record when the loop used it
+- **not confirmed:** that it ever would have
+
+**Fix direction, for whoever picks this up.** On original hardware the loader and the consumer are
+two guest threads synchronised by something -- an event, a priority, a completion port -- that the
+recompiler is not reproducing faithfully here. The productive places to look are therefore the
+thread synchronisation around level load, not the resource loop and not the allocator. Concretely:
+find what the game waits on between "section loaded" and "resources consumed", and check whether
+that wait is being satisfied too early by the recompiler's kernel emulation.
