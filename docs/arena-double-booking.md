@@ -1286,6 +1286,67 @@ divergence is deterministic; no dropped instructions; no stubbed kernel thunks; 
 tagged value dereferenced because a guard took the other branch. What is **not** established is why our
 run reaches that state, and four attempts to answer that have each been overturned.
 
+## 4n. Independent audit: the live theory is contradicted by our own logs
+
+An `evidence-auditor` subagent on a different model (`local/deepseek-flash`) was given this document and
+the raw capture files, with instructions to judge only whether conclusions follow from evidence. Its
+verdict, and the two points verified by hand afterwards:
+
+### The central defect: the `ebx = MEM32(obj-24)` identity was never verified, and is false
+
+Sections 4g through 4l all assume the faulting `ebx` is the `-24` field read by `sub_000F30A0`. The two
+probes disagree:
+
+```text
+F30A0 probe, field values:            E6405A53   D8CA8A2C   01498EB7
+values actually passed at calls from
+0x000F30B4 (SLOT probe, [esp+0x18]):  826A2800   826A2800   AD6D08C1
+```
+
+**No value matches.** Either the `sub_000F30A0` probe is missing calls (its entry breakpoint does not see
+every arrival), or the field is simply not the argument. Both possibilities destroy the chain of reasoning
+built on it. The audit's phrasing is fair: whoever writes the next theory must show the register carrying
+the faulting value, on both sides, before naming a field.
+
+This also means §4l's "producer runs 3 times instead of 9–17" cannot be trusted — the 3 came from the
+same probe that demonstrably does not see every call.
+
+### A real signal that was never examined
+
+Our own run log contains, in plain sight:
+
+```text
+[icall-feedback] analysis/icall_sites.dump: 1240 sites, 12 saturated; guarded arms hit=19521 missed=19
+```
+
+Twelve **saturated indirect-call sites** and nineteen **missed guarded arms** are exactly the translator
+control-flow anomaly class that the `RECOMP_UNIMPL` count cannot see — so "no instructions were dropped"
+was overstated, and this is the first concrete, unexamined evidence bearing on the bad-translation
+hypothesis. It should be looked at before anything else.
+
+### Other corrections owed by this document
+
+- **§4d arithmetic is wrong.** `0x8207C000 − 0x81DFA000 = 0x282000` = 642 pages, not 130; from the first
+  base `0x81E98000` it is 484. The "matches a blind bump" argument does not survive its own numbers.
+- **§1 still asserts things later sections falsified**: the double-booked record array as the cause of the
+  fault (4e/4g show the fault is a read, elsewhere, and survives matched geometry); "no RAM value reaches
+  the title" (4e shows the trial-allocation probe sizes the heap from 48 MB); `sub_0019F390` "runs only
+  twice" (4d reports 32 writes from it).
+- **"Memory geometry matches hardware" is weaker than stated**: six ledger rows per table, the two tables
+  covering different rows, one run per side, an unexplained constant ~36 KB residual, and it compares
+  free-space bookkeeping rather than placement. No hardware arena address was ever compared with ours.
+- **§4h's scope was overstated**: the three shared tagged values are real, but the value actually
+  dereferenced, `AD6D08C1`, appears in no hardware capture. Calling it "legitimate" was an extrapolation.
+- **§4c's "nothing else changed"** is falsified by its own flip column (570 vs 561).
+
+### What survives
+
+The negative results: capacity was not the cause; the reservation bug was real but not the cause; the
+fault is a read of a bad pointer; the slot sequence is reproducible run to run. The audit's summary is
+that nearly every *positive* causal statement still on the page fails, and the current live theory is a
+fifth instance of the exact error this file names — promoting the odd-looking number to cause without
+checking it is the value being dereferenced.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
