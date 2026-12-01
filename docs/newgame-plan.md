@@ -4851,6 +4851,65 @@ The control group is what made this leg possible: nine well-formed resources wit
 bounds of 0, 2 and 7 told us the tenth was not one of its kind, instead of us
 trying to explain a header that had no coherent explanation.
 
+## The consumer is a linked-list dequeue, so the stall is countable (2026-12-01)
+
+`sub_000DEDF0`'s release path at `loc_000DEF18` is a textbook intrusive
+list unlink:
+
+```c
+ecx = MEM32(edi + 4);   /* next */
+eax = MEM32(edi);       /* prev */
+MEM32(ecx) = eax;       /* unlink */
+MEM32(eax + 4) = ecx;
+MEM32(edi) = 0; MEM32(edi + 4) = 0; MEM32(edi + 8) = 0;   /* clear node */
+MEM32(ebx + 0x10) = MEM32(ebx + 0x10) - 1;                /* pending count */
+edi = eax;
+```
+
+and the "I moved something" flag is set on the sibling path (`loc_000DEF5C`),
+which also does `edi = MEM32(edi)` and decrements a second counter at
+`esi + 0x13C0`.
+
+So the conditional `Signal()` means exactly what it looked like: **the consumer
+signals only when it actually unlinked a node.** The stream thread waits forever
+when the list is empty.
+
+That turns a vague "the consumer stopped" into a question with two answers and a
+measurement that distinguishes them:
+
+- **List empty** -- the producer stopped enqueueing, so the consumer is correctly
+  idle and the fault is upstream of both threads.
+- **List non-empty** -- items are queued and nobody is looking: a lost wakeup, and
+  the bug is in how the consumer is woken.
+
+The measurement is the pending count at `ebx + 0x10` and the list head, sampled
+once at the stall. `esi + 0x13C0` and `esi + 0x13D4` are the companion counters and
+are worth taking in the same sample.
+
+## The list is empty: the consumer is correctly idle (2026-12-01)
+
+Sampling the pending count on every change gives fifteen transitions in a whole
+run, oscillating between 1 and 2 -- a depth-two pipeline, working normally -- and
+the last one before the stall is:
+
+```
+[Q] pending=1 c13C0=0     (printed before the decrement, so it goes to 0)
+```
+
+**The queue drains and stays drained.** So of the two hypotheses, it is the first:
+the consumer is not stuck and has not lost a wakeup -- it has genuinely nothing to
+do. The producer stopped enqueueing.
+
+That matters because the stream thread is parked waiting for a buffer release, and
+the release comes from this dequeue. Empty queue, no release, stream thread sleeps,
+main thread waits for the next step. Both threads are behaving correctly with
+respect to each other; the thing that stopped is whatever feeds the queue.
+
+Next instrument is the **enqueue** side -- whoever links nodes onto this list -- to
+see whether it stopped because the stream thread never produced the item, or
+because a separate gate ahead of it is closed. The unlink site is
+`loc_000DEF18`; the matching link site is what to find.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
