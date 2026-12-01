@@ -278,6 +278,33 @@ void dah_region_grant(uint32_t obj, uint32_t base, uint32_t size)
     if ((n & 15u) == 0u) fflush(stderr);
 }
 
+/* DIAGNOSTIC: the arena constructor's real arguments -- open question 5.6.
+ *
+ * The chain is sub_000DC160 -> sub_000DDE30 -> sub_0019F250, and sub_000DDE30 is a thin forwarder,
+ * so the address originates above. Reading it statically mis-mapped the arguments once already (see
+ * the removed [CSRC] probe), so read them off the guest stack instead of guessing which register
+ * carries what.
+ *
+ * At loc_0019F250 entry the guest stack is: esp+0 return address, esp+4.. the pushed args. The
+ * wrapper pushed five values, so dump six slots to be sure of the framing.
+ *
+ * What would settle 5.6: one of these args should be the bitmap page (0x81DFA000) or the arena base
+ * (0x81DFA800). If it is, the caller above is who to blame. If instead the args are only sizes and
+ * the address is *derived* inside the ctor, then the ctor itself is choosing a location the general
+ * heap (which owns 0x81000000..0x82DE0000) was never told about -- a different fix entirely.
+ */
+void dah_ctor_args(uint32_t desc, uint32_t esp)
+{
+    static unsigned n;
+    unsigned i;
+
+    if (n++ > 8u) return;
+    fprintf(stderr, "[CARGS] %u this=%08X ret=%08X |", n - 1u, desc, DAH_MEM32(esp));
+    for (i = 1; i <= 6u; i++) fprintf(stderr, " +%X=%08X", i * 4u, DAH_MEM32(esp + i * 4u));
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
 void dah_lock_probe_obj(uint32_t obj) { dah_lock_obj = obj; }
 
 void dah_lock_probe_result(uint32_t result)

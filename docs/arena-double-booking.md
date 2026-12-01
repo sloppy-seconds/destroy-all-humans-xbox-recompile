@@ -363,6 +363,51 @@ value, which is why the printed `derived` fields point into filename buffers rat
 When a call site pushes a register and then immediately reuses it, the argument is the pre-reuse
 value.
 
+### Where the arena's address comes from — answering §5.6
+
+Reading the arguments off the guest stack at the ctor entry (`[CARGS]`, `dah_ctor_args` at
+`recomp_0039.c:loc_0019F250`) rather than guessing register roles:
+
+```text
+this=0025CFE4  +4=00000800  +8=81388800  +C=000FF800  +10=81388000  +14=00000800  +18=0025B1D0
+this=0025DBE8  +4=00000800  +8=82610800  +C=000FF800  +10=82610000  +14=00000800  +18=0025B1D0
+this=0025E7EC  +4=00000800  +8=81498800  +C=009FF800  +10=81498000  +14=00000800  +18=0025B1D0
+this=0025F3F0  +4=00000800  +8=81EF0800  +C=002FF800  +10=81EF0000  +14=00000800  +18=0025B1D0
+this=0025E7EC  +4=00000800  +8=81DFA800  +C=009FF800  +10=81DFA000  +14=00000800  +18=0025B1D0
+```
+
+The framing is now unambiguous: **`+8` is the arena base and `+10` is the bitmap page, both supplied
+by the caller** — the ctor does not derive a location, it is handed one. `+4`/`+14` are the granule
+(`0x800`), `+C` is the size, `+18` is the constant handover object `0025B1D0`. `+10` is always
+`+8 − 0x800`, which is why "base is always bitmap + 0x800" looked like a ctor rule; it is a caller
+convention.
+
+**And the five extents show the overlap directly.** The farm arena is the last line:
+
+| arena | base | size | end |
+|---|---|---|---|
+| A#3 `0025E7EC` | `0x81498800` | `0x9FF800` (10 MB) | **`0x81E98000`** |
+| B `0025F3F0` | `0x81EF0800` | `0x2FF800` (3 MB) | `0x821F0000` |
+| **A#5 `0025E7EC`** | **`0x81DFA800`** | `0x9FF800` (10 MB) | `0x827FA000` |
+
+A#5's base `0x81DFA800` is **below A#3's end `0x81E98000`** — the two ten-megabyte arenas overlap by
+`0x9D800` (~630 KB). And `0x81E98000` is exactly the value the page allocator was anchored to
+(§4d): the page allocator's region begins `0xE8800` *inside* the farm arena.
+
+So the ordering is the defect, stated at last:
+
+```text
+A#3 occupies 0x81498800..0x81E98000
+  page allocator is anchored at 0x81E98000, just past it, and bumps upward
+    A#5 is then allocated at 0x81DFA800..0x827FA000 -- swallowing 0x81E98000
+      the page allocator's upward bump walks straight into A#5
+        ...
+```
+
+The arena allocator handed the farm a span that already contained a live allocator's region, and
+nothing in the arena's own bitmap can express that, because the bitmap only describes granules the
+*arena* hands out.
+
 ### Probe defects that caused a false alarm
 
 Worth recording because both looked like findings about the game:
@@ -405,12 +450,12 @@ substantive findings above were not affected by the defects.
    the arena descriptor names at `+14`. The bitmap is 1 bit per granule, `0` = free, `1` = used; the
    block allocator marks every granule it grants (granule 1284 included, watched bit by bit) and the
    page allocator never reads it. See "The root: the general heap owns the arena's span" above.
-6. **Who placed the arena at `0x81DFA800`, and why is it not accounted for in the heap?** The heap
-   owns `0x81000000..0x82DE0000` and the arena is inside it, so either the arena came from the heap
-   and the heap failed to advance past it, or it was placed at a derived address the heap was never
-   told about. This is the last unknown before a fix, and it is the same question as §5.2 ("where
-   does the base come from") — the `[CTOR]` stacks were identical at the top for every construction,
-   so the answer is deeper in the frame.
+6. **Who placed the arena at `0x81DFA800`, and why is it not accounted for in the heap?**
+   **Answered — the caller supplies it, and it overlaps a live region.** `[CARGS]`: the ctor is
+   handed base (`+8`) and bitmap (`+10`) directly. The farm arena `0x81DFA800..0x827FA000` starts
+   *below* A#3's end `0x81E98000`, and `0x81E98000` is exactly where the page allocator was anchored.
+   So the arena allocator handed the farm a span containing a live allocator's region. Open: who
+   computes `+8` above `sub_000DC160`, and what it was supposed to be checking.
 
 ---
 

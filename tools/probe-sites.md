@@ -156,4 +156,13 @@ recomp_0021.c:loc_000D9816  dah_stream_region(esi, edi)   [SREG] -- proved MEM32
                             request SIZE (0x1000), not an address
 recomp_0021.c:loc_000D9836  dah_region_grant(esi, eax, edi) [RGN] -- the arena grant that returns
                             the 4 KB page; save/restore eax/edx/edi/esi
+recomp_0039.c:loc_0019F250  dah_ctor_args(ecx, esp)          [CARGS] -- the arena ctor's real
+                            arguments, read off the guest stack. Save ecx (live into `esi = ecx`).
+                            +8 = base, +10 = bitmap, +C = size, +18 = handover object.
 ```
+
+**Reading a ctor's arguments: dump the guest stack, do not trace registers.** The wrapper chain
+`sub_000DC160 -> sub_000DDE30 -> sub_0019F250` forwards five values through a mix of `ecx` and
+`PUSH32`, and one attempt to follow them statically produced a probe that logged the wrong register
+(the call site pushes `edi` and *then* reassigns it). `[CARGS]` got the framing right in one run by
+printing `esp+4 .. esp+18`.
