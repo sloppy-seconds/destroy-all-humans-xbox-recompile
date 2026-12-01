@@ -4695,6 +4695,27 @@ or the table was allocated far too small. Given the table holds five populated
 pointers, a real count near 5 or 8 is more plausible than 32, which points at the
 count.
 
+## Update: the 32 comes from the D3D runtime (2026-12-01)
+
+Only two places in the lifted code store `0x20` to a `+0xC` field, and both are
+high-address library routines in the same region as `D3DResource_Register`
+(`0x001DD4C0`):
+
+```
+recomp_0050.c:13819  in sub_002245D6
+recomp_0049.c:9265   in sub_0020E090
+```
+
+So `obj + 0xC = 32` is written by the title's own Direct3D runtime, not by anything
+this port controls. That weakens "the count is wrong" and moves suspicion to the
+other half: **`obj + 8` points at a table that is too small**. It held
+`obj - 0x3C`, a region that runs out fifteen slots later exactly where the object
+begins, while a 32-slot table needs 128 bytes. Either that pointer is wrong, the
+allocation behind it is undersized, or the field was never properly initialised.
+
+That is the next thread, and it is a fresh-context job: chasing which write
+initialises `obj + 8` across the lifted code needs more room than is left here.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
