@@ -400,8 +400,16 @@ void dah_get_probe(uint32_t cont, uint32_t table, uint32_t entry)
 void dah_arr_probe(uint32_t base, uint32_t count, uint32_t stride)
 {
     static unsigned n;
-    if (n++ < 24)
+    if (n++ < 24) {
+        unsigned i;
         fprintf(stderr, "[ARR] #%u base=%08X count=%u stride=%08X\n", n, base, count, stride);
+        fprintf(stderr, "[ARR]   region base-0x40 .. base+0x60 (dwords, obj fields at +0):\n");
+        for (i = 0; i < 8; i++) {
+            uint32_t a = base - 0x40 + i * 8;
+            fprintf(stderr, "[ARR]   %08X: %08X %08X %08X %08X\n", a,
+                    DAH_MEM32(a), DAH_MEM32(a + 4), DAH_MEM32(a + 8), DAH_MEM32(a + 0xC));
+        }
+    }
 }
 
 /* THROWAWAY: who hands a resource to the loader, and from where */
@@ -413,13 +421,13 @@ void dah_res_probe(uint32_t res, uint32_t ra)
 }
 
 /* THROWAWAY: what does the slot loop think its bound is, and what is the header */
-void dah_loop_probe(uint32_t obj, uint32_t bound)
+void dah_loop_probe(uint32_t obj, uint32_t bound, uint32_t frame)
 {
     static unsigned n;
     if (n++ < 40)
-        fprintf(stderr, "[LOOP] #%u obj=%08X bound=%u h0=%08X h4=%08X h8=%08X hC=%08X\n",
+        fprintf(stderr, "[LOOP] #%u obj=%08X bound=%u h0=%08X h4=%08X h8=%08X hC=%08X frame=%08X\n",
                 n, obj, bound, DAH_MEM32(obj), DAH_MEM32(obj + 4),
-                DAH_MEM32(obj + 8), DAH_MEM32(obj + 0xC));
+                DAH_MEM32(obj + 8), DAH_MEM32(obj + 0xC), frame);
 }
 
 void dah_fill_probe(uint32_t dest, uint32_t obj, uint32_t idx)
