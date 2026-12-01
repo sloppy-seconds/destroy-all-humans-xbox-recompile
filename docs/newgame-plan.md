@@ -4394,6 +4394,34 @@ value, not in who called it.
 Which puts the next question on `sub_000DA4D0`, the function that computes the
 locked address, and on what it read to produce a colour.
 
+## The lock's return formula (2026-12-01)
+
+Three of `sub_000DA4D0`'s exits compute the result the same way:
+
+```c
+eax = MEM32(edi + 0x10);   /* edi = this */
+eax = eax + ebp;           /* + the level/offset argument */
+```
+
+So the locked address is `this->[0x10] + level`. For the crash value to be a
+palette entry, either that field already held a colour, or a different exit
+produced it -- the function also has exits computing `MEM32(esp+0x10)`,
+`eax + ecx + 0xC`, and `eax | 1`.
+
+The object in question is **not** the `0x8207c800` resource. It is what
+`sub_000D8110` returned one call earlier, which `sub_000D97F0` held in `esi` and
+pushed -- but that frame was popped and overwritten by the later fill frame, so
+the value is gone from the core. Checking each of the six addresses holding
+`0xFF666742` as a candidate `obj + 0x10` came up empty: at `obj + 0` they hold
+colours or `0xffffffff`, not a vtable. So the colour did not sit in a field of a
+recognisable object.
+
+This is where the core stops answering. The remaining unknown -- what
+`sub_000D8110` returned and what its `+0x10` field held -- exists only during the
+run, in a frame that is gone by the time anything can be observed. Reaching it
+needs the throwaway print in the generated code, which is a deliberate edit to
+regenerated output and so a decision rather than a step.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
