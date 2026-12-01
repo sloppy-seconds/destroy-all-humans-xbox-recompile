@@ -6991,3 +6991,39 @@ never ran.** The loop then treated a heap block as if it were a relocated image 
 
 The question is now well-posed and narrow: what is supposed to initialise `+8` on a freshly
 allocated resource record, and why did it not run for the block at `0x8207C800`?
+
+## Record layouts side by side: the bad record does not match the shape the loop expects (2026-12-01)
+
+Same loop, same run, dumped identically:
+
+```
+bad     @8207C800: 820D9400 820D9430 [8207C7C4] [00000020] 0025E45C FFFFFFFF FFFFFFFF FFFFFFFF
+healthy @8176E000: 81F9C5D0 81F9C600 [8176E550] [00000002] 00000018 00000029 00010028 8176E4C0
+healthy @8173F000: 81F25F20 81F25F50  00000000  00000000  00000573 00000D8A 00060028 8174E5F8
+healthy @8122D900: 7327AE5D 00000F9B  00000000  00000000  00000000 00000000 00000000 00000000
+```
+
+Reading the columns as the loop reads them (`+8` table, `+0xC` count):
+
+- **`+0`/`+4`** -- both records hold a pair of heap pointers `0x30` apart. Same shape, so the
+  header start is genuinely common.
+- **`+8`** -- healthy points **above** itself (`obj+0x550`); the bad one points **below** itself
+  (`obj-60`). Only one properly initialised record exists in this run, and its table is above.
+- **`+0xC`** -- healthy count is `2`; the bad one is `32`.
+- **`+0x10`..`+0x1C`** -- healthy holds small integers and a pointer back into its own block.
+  The bad record holds `0025E45C` then a run of **`FFFFFFFF`**.
+
+Two of the "healthy" instances (`8173F000`, `8122D900`) have `+8 = 0` and `+0xC = 0`, which is why
+they survive: the loop's zero-entry skip makes them no-ops. So there is exactly **one** properly
+initialised record in this run, and the bad record matches none of the three shapes seen.
+
+The `FFFFFFFF` run at `+0x14..+0x1C` is the most concrete new lead in some time. It is a sentinel
+pattern, not data: it suggests the bad record is either uninitialised past `+0x10`, or is a
+**different struct type** whose `+0xC` is not a count at all. If the latter, the loop was handed
+an object of the wrong kind, and the "table pointer below the object" is simply what an unrelated
+field looks like when read at the wrong offset.
+
+**Where to look next, stated as a question about data rather than about code:** what distinguishes
+`8176E000` from `8207C800` in the list the consumer walks? Both were handed to the same loop; one
+was initialised and one carries a sentinel fill. That difference is presumably set by whatever
+created the entry, and it is visible in the entry itself rather than in a call stack.
