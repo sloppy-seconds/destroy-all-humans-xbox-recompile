@@ -896,6 +896,64 @@ export WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000
 flatpak run app.xemu.xemu -s -S -monitor tcp::4444,server,nowait
 ```
 
+## 4f. The crash, re-identified in top-down mode from an unperturbed core
+
+The old fault analysis was all bottom-up, and gdb turned out to be unusable here: run under gdb the
+recompiler dies in early init instead — twice, at two different sites (`sub_000B3CA1` in the XAPI
+startup thread reading `MEM32(0x8001003C)`, and `sub_001E1831` inside `CMiniport_InitHardware`), never
+rendering a frame. So gdb could not be the diff instrument.
+
+What works: run normally with cores enabled and analyse afterwards. Fedora routes them to
+systemd-coredump, so:
+
+```sh
+( ulimit -c unlimited; ./build/dah_recomp ... )      # crashes at ~574 flips, exit 139
+coredumpctl list --no-pager | tail -1
+coredumpctl dump <PID> --output=/var/tmp/cores/core.dah
+gdb -batch -ex 'bt 12' ./build/dah_recomp /var/tmp/cores/core.dah
+```
+
+That gives the real site with zero perturbation:
+
+```text
+#4  sub_000CE770   recomp_0019.c:21924     <-- fault
+#5  sub_000F30A0   recomp_0023.c:26196
+#6  sub_000DE9F0   recomp_0021.c:18776     <-- the +0x1C cursor writer identified earlier
+#7  sub_000DAEC0   recomp_0021.c:7458
+#8  sub_0005A3C0   recomp_0007.c:28868
+```
+
+Same resource-dispatcher chain as bottom-up, so the top-down port changed addresses but not the bug —
+further confirmation that memory geometry was not the cause.
+
+### The fault is a wild write from a corrupt index
+
+```c
+loc_000CE7C3:
+    MEM32(ecx + eax * 4 + 0x3404) = ebx;   /* faults */
+```
+
+with `eax = 0x8B000000`, `ecx = 0x27426C`, `ebx = 0xFFF9FE2C`. `eax` is used as a 32-bit array
+subscript, so the target lands far outside the 64 MB RAM window.
+
+What makes it interesting rather than just a wild pointer: `eax` is read from the guest stack
+(`eax = MEM32(esp + 0x14)`), and the function *does* validate it — it compares against `0x100` and
+against `0xFFFFFFFF` before use. `0x8B000000` passes both tests and then indexes wildly. So the
+sentinel checks are not the guard we would want; the value is a slot index that is garbage in a way the
+title does not expect.
+
+That is the same phenomenon the bottom-up analysis found — record fields containing allocator headers
+rather than records — now expressed as a concrete, reproducible bad subscript in the mode we actually
+ship.
+
+### Next comparison
+
+xemu can be asked the same question directly: breakpoint `sub_000CE770` on hardware and dump the same
+`[esp+0x14]` slot. If hardware holds a sane small index there, the diff is in whatever fills that
+record, which is a much narrower question than "why does it crash".
+
+Adds `tools/run_under_gdb.sh` (kept, but note it perturbs this program) and `tools/gdb/crash_site.gdb`.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
