@@ -1475,8 +1475,19 @@ The lifted C carried **two** `eax = MEM32(eax + 0xC);` lines. The second one tur
 into a pointer and dereferenced low guest memory, producing the noise that, plus the base, became
 `0xAD6D08C1`. Removing the duplicate gives the intended `offset + base`.
 
-**Result: 777 flips, no crash** — through the farm and well past the ~570 plateau that had held for the
-entire investigation.
+**Result: no crash, and the ~570-flip plateau that had held for the entire investigation is gone.**
+
+Two claims I made here at the time and both were wrong, recorded so nobody re-derives them:
+
+- *"777 flips"* was a **truncated reading**. That run was interrupted mid-flight; the same log later
+  showed 2896 flips. The clean lift did not buy a 4x improvement over the probe-laden tree -- both reach
+  roughly 2900.
+- *"through the farm"* was not established. The `d:\blocks\sites\farm\*.pkg` opens happen in the old
+  ~570-flip runs too; they were never new. What changed is that the run no longer dies there.
+
+What is actually established: the fault is gone, and runs now continue to the end of the measurement
+window (~2900 flips at ~0.84 fps on the CPU rasterizer) instead of stopping at ~570. Whether that 2900
+is a hang or simply the time limit is a separate question -- see 4u.
 
 ### What this means for everything above
 
