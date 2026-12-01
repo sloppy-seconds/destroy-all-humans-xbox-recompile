@@ -440,6 +440,11 @@ the arena path. That is a read of the heap implementation, not another probe.
 
 ### The defect: the arena's base comes from a non-reserving peek
 
+> **SUPERSEDED — see "Correction: the reservation is attempted" below.** This section is kept because
+> the peek itself is real and still matters, but the conclusion drawn from it ("the arena never
+> reserves") was wrong: `sub_000DBA60` goes on to call the reserving entry and simply ignores the
+> failure. Reading only the first half of that function caused the error.
+
 Both heap entry points are small enough to read outright, and they are not symmetric.
 
 `sub_000D99A0` — the page allocator's entry — **is** an allocator. It reads `+8` and `+0xC`, computes
@@ -473,6 +478,9 @@ this run never took, or whether a separate call is meant to advance the boundary
 built and does not. The flag is `MEM8(esp + 4)` in `sub_000D9A10`, threaded from `MEM8(ctx + 0x18)`.
 
 ### The heap is a two-ended LIFO stack allocator, and the farm arena never reserved anything
+
+> **SUPERSEDED in its last clause.** The two-ended LIFO finding is solid and stands. "The farm arena
+> never reserved anything" is the error corrected below — it *tried* to reserve and failed.
 
 Watching both boundary fields for a whole run (`tools/gdb/watch_heap_boundaries.gdb`, 1907 writes)
 settles the reconciliation and reframes the allocator:
@@ -520,6 +528,62 @@ The earlier framing — "the arena allocator handed the farm a span containing a
 almost right and slightly wrong. It did not hand the farm a span. **It handed the farm a pointer and
 never told the heap the span was taken.** The overlap is not a bad placement; it is a missing
 reservation.
+
+### Correction: the reservation is attempted, and it fails — the failure is ignored
+
+The previous section said the arena "never reserves". That was wrong: `sub_000DBA60` does more than
+peek. After the peek it rounds the size and calls `sub_000D81B0` — the *reserving* entry — at
+`recomp_0021.c:loc_000DBAA9`. Reading only the first half of the function produced the error.
+
+Re-checking the boundary log against all five arenas, with the flag→end mapping (`flag != 0` peeks
+low, `flag == 0` peeks high), **four of the five show a reservation jump on the correct end**:
+
+```text
+arena                flag   expected end   observed boundary jump
+#0   1 MB  0x81388000  01    low            LOW  81388000 -> 81488000  (+0x100000)   OK
+#1   1 MB  0x82610000  00    high           HIGH 82710000 -> 82610000  (-0x100000)   OK
+#2  10 MB  0x81498000  01    low            LOW  81498000 -> 81e98000  (+0xA00000)   OK
+#3   3 MB  0x81EF0000  00    high           HIGH 821f0000 -> 81ef0000  (-0x300000)   OK
+#4  10 MB  0x81DFA000  01    low            (nothing)                                 FAIL
+```
+
+For the farm arena there is **no `+0xA00000` jump on low**, and `0x827FA000` — the end such a
+reservation would have produced — **never appears as a boundary value anywhere in the run**.
+
+And the reason is visible in the same log. The two boundaries converged on the farm arena's base from
+opposite directions:
+
+```text
+idx  907   HIGH -> 0x81dfa000     (high descended 0x81e00000 -> ... -> 0x81dfa000 in 0x1000 steps)
+idx 1168   LOW  -> 0x81dfa000     (low climbed to the same address)
+```
+
+**The heap was exhausted.** Low and high met at `0x81DFA000`. The farm's 10 MB reservation could not
+be satisfied, `sub_000D99A0` returned failure — and `sub_000DBA60` **does not check it**:
+
+```text
+loc_000DBAA9:  ecx = edi;  call sub_000D81B0      # the reservation attempt
+loc_000DBAB2:  eax = MEM32(esp + 0x14)            # return value never tested
+               MEM32(eax)     = esi              # writes the peeked base anyway
+               MEM32(eax + 8) = ebp
+               MEM32(eax + 4) = ecx
+               MEM32(eax + 0xC) = edi
+```
+
+So the corrected root cause is:
+
+```text
+the heap runs out of room: low and high converge at 0x81DFA000
+  the farm arena's 10 MB reservation fails
+    sub_000DBA60 ignores the failure and installs the peeked base anyway
+      an arena is built on live, already-allocated memory
+        the heap keeps allocating there -> headers land on the record array -> crash
+```
+
+That is a different and much more actionable bug than a missing reservation: **the question is why the
+heap is exhausted**, not why a reservation is absent. Four arenas totalling 24 MB were allocated and
+at least one 10 MB arena was returned to the heap by the free cascade, yet by the time the farm asks
+for its 10 MB there is no room in a ~30 MB span.
 
 ### Probe defects that caused a false alarm
 
