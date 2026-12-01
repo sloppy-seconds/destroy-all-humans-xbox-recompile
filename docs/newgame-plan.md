@@ -21,13 +21,27 @@
 >    Healthy records (e.g. `0x8176E000`) are inside the span -- that is why their
 >    `+8` looks like a table pointer.
 >
-> **The open question:** what is supposed to write a real table pointer into `+8` for a
-> heap-allocated resource record, and why did it not run for the block at `0x8207C800`?
+> **Root cause, established by elimination:** the record array's memory is **double-booked**.
+> The title's bump allocator handed out `0x8207C800` as a 176 KiB block (next block starts at
+> `0x820A8800`), and the title's own heap allocator then handed out **35 blocks inside that same
+> range** (`0x8207C820 .. 0x8207CFB0`). The first of them, `0x8207C820`, *is* the second record
+> the loop choked on -- it had been reallocated out from under the record array. So `record+8`
+> was never given a table because the record was overwritten by unrelated heap allocations.
 >
-> **Important caveat on that question:** supplying a plausible table pointer removes the crash
-> but does **not** get into the mission (`DAH_FIXTBL=1`, measured). So the crash and the farm
-> stall are separate work items -- the long-standing assumption that they are one bug is **not
-> supported**. Find the correct table pointer rather than guessing at it again.
+> **The heap-boundary audit closed as a negative.** The recompiler's heap (`0x00F80000-0x04000000`)
+> and the contiguous mirror (`0x80000000`) do overlap in principle -- `0x8207C800` mirrors
+> `0x0207C800`, which is inside recompiler heap space. But recompiler allocations top out at
+> `0x012FCFF0`, so **the cursor never reaches the range**. The overlap is real but latent; the
+> double-booking is between two of the *title's* allocators, not ours.
+>
+> **Two separate work items, not one bug:** supplying a plausible table pointer removes the crash
+> but does **not** get into the mission (`DAH_FIXTBL=1`, measured -- the loop simply advances to
+> the next overwritten record). The farm stall survives the crash being fixed.
+>
+> **Reproducibility:** probe bodies are committed in `src/recomp_manual.c`; the 45 call sites live
+> in gitignored generated files and are listed in `tools/probe-sites.md`. The submodule gitlink
+> points at branch `local-diag-hooks` (AC97 fix + a "DO NOT MERGE" diagnostics commit); open any
+> upstream PR from `ac97-rr-deposit-time` @ `04a5ef7` instead.
 >
 > **Method rule, earned eleven times over:** conclusions from watching an address
 > unconditionally, and from reading lifted C, held. Conclusions from naming a
