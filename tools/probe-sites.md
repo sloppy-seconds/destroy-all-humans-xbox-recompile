@@ -31,6 +31,7 @@ recomp_0021.c:1789  dah_tail_probe("D81A0", eax);   /* THROWAWAY */
 recomp_0021.c:1803  dah_tail_probe("D81B0", eax);   /* THROWAWAY */
 recomp_0021.c:1819  dah_tail_probe("DA3A0", eax);   /* THROWAWAY */
 recomp_0021.c:1852  dah_tail_probe("ret_ebx", ebx); /* THROWAWAY */
+recomp_0021.c:17608  dah_arena_base_probe(ebx);   /* DIAGNOSTIC: arena base at loc_000DE5BA */
 recomp_0021.c:17662  dah_alloc_probe(ebx, MEM32(esi + 4), MEM32(esi + 0xC)); } /* THROWAWAY */
 recomp_0021.c:18723  { extern uint32_t dah_rec_fix(uint32_t); eax = dah_rec_fix(eax); } /* THROWAWAY */
 recomp_0023.c:10  void dah_lock_probe_obj(uint32_t obj);   /* THROWAWAY */
@@ -57,3 +58,13 @@ recomp_0039.c:27765  dah_disp_gate(&eax, edx);   /* THROWAWAY: DAH_FORCEBASE=1 f
 recomp_0039.c:27767  dah_disp_probe(eax, edx, esi); } /* THROWAWAY */
 recomp_0039.c:28049  dah_gate_wr(ebx);            /* THROWAWAY: logs only dest == consumer+0x10 */
 recomp_0039.c:29703  dah_get_probe(ecx, edx, eax);          /* THROWAWAY */
+
+## Known probe caps (traps)
+
+- **`dah_alloc_probe` prints carves only while `n <= 12`.** `sub_000DE580` actually leaves its
+  cursor at `0x8240C000`, ~6.36 MB above the `0x81DFA800` base, so there are **more than 12
+  blocks**. Every "12 blocks" figure in `newgame-plan.md` / `HANDOFF.md` is this cap, not the
+  allocator's geometry. Raise the cap before quoting block counts.
+- `dah_lock_probe_result`'s per-result window was widened to the whole arena once (2026-12-01,
+  the HANDOFF §5 test) and then reverted; the committed body is back to the 4 KiB
+  `0x8207C000..0x8207D000` window.
