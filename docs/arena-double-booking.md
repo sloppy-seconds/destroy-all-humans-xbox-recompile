@@ -1584,6 +1584,34 @@ adding so this cannot recur:
 2. **Never hand-edit `src/recomp/gen/` without a marker.** The rule that would have prevented this had it
    existed; the duplicate had none, which is why every cleanup pass walked straight past it.
 
+## 4t. The full pipeline re-run reproduces the baseline byte-for-byte
+
+`scripts/rerun_with_seeds.sh analysis/seeds_none.json` was run end to end — disasm (with the
+extra-sections convergence loop), `func_id`, `abi_analysis`, the Ghidra name merge, the libc-collision
+renames, and the recompile into `src/recomp/gen/`. Result: **`git diff src/recomp/gen/` is empty.**
+
+That is the reproducibility result, and the evidence is the mtimes rather than the diff. Every file kept
+its old mtime — `recomp_funcs.h` still reads 2026-11-28 21:16 — because `translator.py:192`
+`write_if_changed()` only writes when the bytes differ. A no-op re-run and a byte-identical re-run look
+the same in a diff; they look very different in mtimes, and the tool's own docstring explains why it
+compares first (an mtime bump forces the compiler to redo the whole 365 MB at /O2). So the untouched
+mtimes mean the translator ran, produced identical output, and declined to rewrite.
+
+Independent confirmation: `tools/verify_lift.sh` re-lifted from the *new* `functions.json` (rewritten
+08:18) and reported 55/55 identical to the committed baseline.
+
+Two notes for whoever runs this next:
+
+- **`seeds_none.json` is the current seed.** `seeds_all`, `seeds_d3d` and `seeds_tailjmp` are documented
+  as obsolete workarounds in `docs/posix-nv2a-port.md`; the empty seed list matches the timestamp on the
+  `functions.json` the pipeline had been using.
+- **The script took a seed path relative to `$TOOL_DIR`, not the caller's cwd**, so the documented usage
+  (`from anywhere`) failed with a bare "No such file or directory" in a log nobody watches. Fixed to
+  resolve against the caller's cwd and fail with a clear message.
+
+Because `gen/` is byte-identical, the binary is unchanged and the 2903-flip result stands — no re-run of
+the game was needed to conclude that.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena

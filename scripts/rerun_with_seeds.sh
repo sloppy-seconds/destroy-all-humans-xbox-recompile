@@ -14,6 +14,17 @@ TOOL_DIR="$GAME_DIR/third_party/xboxrecomp"
 PY="$GAME_DIR/.venv/bin/python"
 XBE="$GAME_DIR/game_files/default.xbe"
 SEEDS="${1:?usage: rerun_with_seeds.sh <seed-file.json>}"
+
+# Resolve the seed path against the caller's cwd, not $TOOL_DIR. The script `cd`s to
+# $TOOL_DIR below before invoking the tools, so a repo-relative path like
+# `analysis/seeds_none.json` silently failed to resolve and the disassembler died with
+# "No such file or directory" -- confusing, because the usage line implies any path works.
+# Failing here with a clear message beats a disasm log nobody is watching.
+case "$SEEDS" in
+    /*) ;;
+    *) SEEDS="$PWD/$SEEDS" ;;
+esac
+[ -f "$SEEDS" ] || { echo "ERROR: seed file not found: $SEEDS" >&2; exit 1; }
 FUNCS="$TOOL_DIR/tools/disasm/output/functions.json"
 
 # Executable sections the XBE does not mark as code, so the sweep skips them
