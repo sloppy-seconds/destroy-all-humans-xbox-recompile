@@ -69,7 +69,7 @@ void dah_desc_dump(const char *tag, uint32_t desc, uint32_t addr)
     static unsigned n;
     int i;
     uint32_t w[10];
-    if (n++ > 40u) return;
+    if (n++ > 90u) return;
     for (i = 0; i < 10; i++) w[i] = DAH_MEM32(desc + (uint32_t)i * 4u);
     fprintf(stderr, "[DESC] %-5s desc=%08X addr=%08X |", tag, desc, addr);
     for (i = 0; i < 10; i++) fprintf(stderr, " +%02X=%08X", i * 4, w[i]);
@@ -362,6 +362,32 @@ void dah_arena_vt(uint32_t ctx, uint32_t vtbl, uint32_t ret, uint32_t esp)
             "[AVT] %u ctx=%08X vtbl=%08X slot0=%08X -> struct=%08X {%08X %08X %08X} flag=%02X\n",
             n - 1u, ctx, vtbl, DAH_MEM32(vtbl), ret, DAH_MEM32(ret), DAH_MEM32(ret + 4),
             DAH_MEM32(ret + 8), DAH_MEM8(ctx + 0x18));
+    fflush(stderr);
+}
+
+/* DIAGNOSTIC: how much RAM does the title think it has, and how does it find out?
+ *
+ * sub_000D80B0 is a trial-allocation loop: it doubles a size and calls the contiguous allocator
+ * through import slot 0x225B00 until the call fails. sub_000D8220 then takes that total, subtracts
+ * 0x1200000 (18 MB), allocates it, and installs the result as the heap span whose two boundaries the
+ * arena allocator later peeks without reserving.
+ *
+ * So the entire arena layout descends from what our emulation answers here. If we happily satisfy
+ * probes that a 64 MB console would refuse, the title derives a span it would never have had on
+ * hardware -- and that would make the missing-reservation crash an emulation-side layout bug with a
+ * clean fix, rather than title behaviour we have to work around.
+ *
+ * The arithmetic to compare against: a real Xbox has 64 MB (0x4000000) at 0x80000000, and the
+ * observed heap span 0x81000000..0x82DE0000 is 0x1DE0000 (~30 MB). Whether that is what a 64 MB
+ * probe sequence would produce is exactly what this prints.
+ */
+void dah_ram_probe(uint32_t esi, uint32_t edi, uint32_t eax)
+{
+    static unsigned n;
+
+    if (n++ > 90u) return;
+    fprintf(stderr, "[RAMP] %2d want=%08X (%6u) acc=%08X -> %s (%08X)\n", n - 1u, edi + esi,
+            edi + esi, edi, eax ? "OK" : "FAIL", eax);
     fflush(stderr);
 }
 
