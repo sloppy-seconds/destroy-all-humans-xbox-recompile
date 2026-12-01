@@ -4272,6 +4272,58 @@ created with bad parameters -- or it adds an offset to something that was never
 initialised. That is a bounded question about one function, not a hunt through
 the whole loader.
 
+## The resource object is the wrong object (2026-12-01)
+
+The callee-saved registers the fill helper pushed are still on the guest stack at
+the crash, which recovers the caller's real values -- the globals were long since
+clobbered:
+
+```
+[esp]    0x00000011   saved edi  -> index 17
+[esp+4]  0x8207c800   saved esi  -> the "resource" object
+[esp+8]  0x8207c7c4   saved ebx
+[esp+c]  0x000f0a50   return address, matches loc_000F0A50
+```
+
+So the code did `table = MEM32(0x8207c800 + 8)` = `0x820d9570`, then wrote and
+read `table[17]` at `0x820d95b4`. But `0x820d9570` is not an array of pointers.
+All three of the object's fields point at the same kind of thing:
+
+```
+0x8207c800: 0x820d9520  0x820d9540  0x820d9570  0x00000020
+
+0x820d9520: 00000001 020d9400 00000000 ff4e5025 ... 820d9508 0000001c 0025e45c ffffffff
+0x820d9540: 00000001 020d9430 00000000 ff393b1c ... 820d9530 0000001c 0025e45c ffffffff
+0x820d9570: ff353715 ff3e401f ff3c401d ff3a3e1b 820d9558 00000a75 0025e45c 00000000
+```
+
+Each is a small object of size `0x1c` (28 bytes) with vtable `0x0025e45c` and a
+handful of inline ARGB colours. `0x820d9570 + 17*4 = 0x820d95b4` is **forty bytes
+past the end of a twenty-eight byte object**, sitting in the middle of the next
+object's colour data.
+
+So the lock really did hand back `0xFF666742`: the caller wrote the lock's return
+value to `0x820d95b4` and read the same word straight back, and that word is the
+colour. The write did not fault because the address is ordinary RAM -- it just
+lands in the middle of a neighbouring object's colour data, forty bytes past the
+end of a twenty-eight byte object.
+
+The deeper point is what that tells us about the object. A lock that returns a
+palette entry, into a table slot that is already full of palette entries, means
+this code path was handed a colour record where it expected a buffer. The wrong
+thing is not the lock; it is the object that reached it.
+
+The expression that produced the bad pointer is in `sub_000F09A0`:
+
+```c
+esi = MEM32(ebp + 0x24);   /* ebp = this, inherited from sub_000F0CE0 */
+esi = esi + ecx;
+```
+
+That is the next thing to pin down: whether `MEM32(this + 0x24)` is wrong, or the
+`ecx` added to it is. Either way this is now a wrong-base-plus-offset bug in one
+call path, with the object layout in hand to check against.
+
 Why the earlier routes were wrong, kept for the record: gdb cannot run this
 process at all (it dies with SIGSEGV within 128 lines of output, before the
 level load), so no watchpoint is available from that side; and the fault storm
