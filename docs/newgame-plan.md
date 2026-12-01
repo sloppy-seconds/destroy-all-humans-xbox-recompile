@@ -5875,7 +5875,53 @@ handed to the loader was `arena_base + 0`, a zero record offset, i.e. the arena 
 handed out as if it were the first record.
 
 The question is now a single arithmetic one: what should the record offset have been. The
-bump allocator in `sub_000DE580` advances in 2048-byte units from a base, and the consumer
+bump allocator in `sub_000DE580` advances in 2488-byte units from a base, and the consumer
 reads `MEM32(esi + 0x14) + offset` with `offset == 0`. If records begin after a header, the
 first record is `base + header_size`, and a zero offset is an off-by-one-header bug.
+
+## Found: entry[0]'s arena offset is 0 where the progression says 0x400 (2026-12-01)
+
+The offset is not a constant. It is a table field. At `loc_000DEBE9` in `sub_000DE9F0`:
+
+```c
+eax = MEM32(ebp);                  // record index
+edx = eax + eax*2;                 // index*3
+eax = MEM32(esp + 0x18);           // entry table base
+ecx = MEM32(eax + edx*8 + 0x18);   // entry->[0x18]  <- validity guard
+eax = eax + edx*8 + 4;             // entry+4, stride 0x18
+if (ecx == 0) goto loc_000DEBF4;   // skip invalid
+eax = MEM32(eax + 0xC);            // entry->[0x10]  <- the arena offset
+res = eax + MEM32(esi + 0x14);     // arena base + offset
+```
+
+Dumping the field address and value for the first eight entries (`dah_rec_addr_probe`,
+`[RECA]`), table at `0x828A08B0`, stride `0x18`:
+
+```
+entry 0  0x828A08B0  offset = 0x00000000   <-- bad
+entry 1  0x828A08C8  offset = 0x00000580
+entry 2  0x828A08E0  offset = 0x00000700   +0x180
+entry 3  0x828A08F8  offset = 0x00000880   +0x180
+entry 4  0x828A0910  offset = 0x00000A00   +0x180
+entry 5  0x828A0928  offset = 0x00000B80   +0x180
+entry 6  0x828A0940  offset = 0x00000D00   +0x180
+entry 7  0x828A0958  offset = 0x00000E80   +0x180
+```
+
+Entries 1..7 are a strict `+0x180` arithmetic progression. Extrapolating backwards, entry 0
+should be `0x580 - 0x180 = 0x400`. It is **0**, and its validity guard `entry->[0x18]` is
+non-zero, so the consumer accepts it and computes `arena_base + 0` -- the header, handed out
+as record 0. That is the whole causal chain resolved to one missing value.
+
+### Trap: do not paste addresses from a normal run into a gdb run
+
+Watching `0x828A08B0` and `0x828A08C8` under gdb produced five writes each, ending in ASCII
+(`'s','st','sto','stoo'` and `'r','ra','rac','ract'`), and **none** of entry 1's writes had
+the value `0x580` that the normal run's probe read. So those host addresses are not the
+entry table under gdb: **the guest heap is laid out differently under gdb**, and an address
+harvested from a normal run is invalid there. The "string data overwrites the entry table"
+reading was an artifact of that mismatch and is discarded.
+
+To watch a runtime-discovered address under gdb, derive it inside the gdb session -- break
+on the probe function and read its argument -- rather than copying a constant in.
 
