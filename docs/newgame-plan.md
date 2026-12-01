@@ -6775,7 +6775,7 @@ underflow, the strncpy self-copy, tail-allocated records, and overlapping alloca
 nine that survived were all produced by watching an address and reading lifted C; the ten that
 died all involved naming a function from a backtrace line.
 
-## Reconciliation: `obj - 60` is the lock's queue link, not a table (2026-01-01)
+## Reconciliation: `obj - 60` is the lock's queue link, not a table (2026-12-01)
 
 Today's `obj - 60` finding and the session's original root cause are the same fact seen from two
 ends. The full write history of `obj + 8`, from the slot watch, is:
