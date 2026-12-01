@@ -681,7 +681,46 @@ both threads, or the thread attribution and the routine family need rechecking -
 which is the kind of thing that has been assumed wrongly before.
 
 
-## 20. Method note
+## 20. The gate is above the three sites, not inside them (2026-12-01)
+
+Per-caller entry vs `Signal()` counts, with a snapshot taken at each park entry so
+the **final** park can be isolated from the 111 ordinary ones.
+
+```
+[GATE] park_events=112 parked=1 during_last_park=2
+[GATE] DD540/DD58A    pre=1/2    post=57/56
+[GATE] DEDF0/DEF77    pre=0/8    post=1465/1457
+[GATE] DD4A0/DD4D6    pre=0/5    post=18/13
+```
+
+(`entry/signal` per caller; `post` = while the stream thread is parked.)
+
+**The discriminator the design was built for, and it comes back clean:** during the
+final, permanent park the three sites together were touched **twice** -- against
+thousands of entries during the ordinary parked periods (`DEDF0` alone: 1465 entries,
+1457 `Signal()` calls). So:
+
+- The callers are **not** being entered and failing an internal guard. They are
+  essentially never entered at all.
+- The gate therefore sits **above** `sub_000DD540`, `sub_000DEDF0` and `sub_000DD4A0`,
+  in whatever dispatches work to them on tid 1003.
+- Two touches, not zero: something still reaches them twice. Worth naming, but it does
+  not change the shape.
+
+This is the first result in the investigation that matches the "one upstream gate"
+prediction rather than merely failing an alternative. It also retires the framing that
+the consumer "stops releasing": it is not reached often enough to release.
+
+**Next:** find what calls into this `0x000DD4xx`--`0x000DEF7x` region from tid 1003's
+game loop, and what condition it checks. That is one site, not seven, and not three.
+
+**Instrumentation note.** Two gaps had to be closed before this was readable: the dump
+only ran on `SIGSEGV`, so a clean timeout-kill produced no totals (now also on the
+terminate handler); and `post` initially meant "after the first park", which made the
+first run's numbers meaningless. The per-park snapshot is what isolates the final one.
+
+
+## 21. Method note
 
 Nine explanations were offered and withdrawn. Every one of them came from reading
 lifted game code and reasoning about what it meant. Every durable fact in this
