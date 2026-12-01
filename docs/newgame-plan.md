@@ -4701,6 +4701,10 @@ Only two places in the lifted code store `0x20` to a `+0xC` field, and both are
 high-address library routines in the same region as `D3DResource_Register`
 (`0x001DD4C0`):
 
+> **Correction:** that grep was wrong. `= 0x20` matched the prefix of `= 0x20DD40`.
+> With an exact match there is exactly **one** such store, in unrelated device code
+> at `esi + 0x418` scale, and it is not our object. See the next section.
+
 ```
 recomp_0050.c:13819  in sub_002245D6
 recomp_0049.c:9265   in sub_0020E090
@@ -4715,6 +4719,43 @@ allocation behind it is undersized, or the field was never properly initialised.
 
 That is the next thread, and it is a fresh-context job: chasing which write
 initialises `obj + 8` across the lifted code needs more room than is left here.
+
+## The object is not one of its own kind (2026-12-01)
+
+Chasing writers was the wrong move; printing the loop's own header at entry was
+not. Every resource that reaches this loop, with its bound and table pointer:
+
+```
+[LOOP] #1  obj=8122D900 bound=0   h8=00000000
+[LOOP] #2  obj=8122D920 bound=7   h8=81245518
+[LOOP] #3  obj=825CD600 bound=7   h8=825D494C
+[LOOP] #5  obj=8173F000 bound=0   h8=00000000
+[LOOP] #6  obj=8173F020 bound=7   h8=81756C18
+[LOOP] #8  obj=8176E000 bound=2   h8=8176E550
+[LOOP] #10 obj=8207C800 bound=32  h8=8207C7C4   <- ours
+```
+
+Two things stand out, and they agree:
+
+- **Bound.** Every legitimate one is 0, 2 or 7. Ours is 32.
+- **Table location.** Legitimate tables live in a different region entirely
+  (`0x8124xxxx`, `0x825Dxxxx`, `0x8175xxxx`, `0x8176Exxxx`). Ours is
+  `obj - 0x3C` -- immediately below the object, which is why slot 17 lands on the
+  header.
+
+Legitimate objects also come in pairs at stride `0x20` (`8122D900`/`8122D920`,
+`8173F000`/`8173F020`); ours has no partner.
+
+So the answer to "who initialises `obj + 8`" is: **nobody, not in the way the
+others are**. The object at `0x8207C800` is not a properly constructed member of
+this family. Its header is data that happens to sit at that address -- which is
+also why the only lifted store of `0x20` to a `+0xC` field turned out to be
+unrelated device code. The value was never written as a bound.
+
+That reframes the crash for the third time today, and this time the control group
+is what does it: the same code path, nine other times, with sane values. The
+question is no longer "why is the bound 32" but "why was a non-resource handed to
+a resource loop", which is upstream in whatever produced `0x8207C800`.
 
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
