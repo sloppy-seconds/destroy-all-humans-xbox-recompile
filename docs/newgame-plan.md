@@ -5530,3 +5530,32 @@ symptom of the stall, the stall is production stopping, and production has six
 entry points of which only one has been counted. Everything else offered as an
 explanation has been tried and withdrawn.
 
+## The five extra enqueue sites are dead -- so the twelve are elsewhere (2026-12-01)
+
+Counters on all five came back zero across a full run:
+
+```
+[CNT] enq=16/0/0/0/0 deq=28/0 rel=28 flg=16/12 calls=270
+```
+
+`sub_000DF010` produced 16; `DE380`, `DE520`, `DE580`, `DE690` and `DE840` produced
+nothing at all. They are structurally enqueue-shaped but this title never reaches
+them. So the twelve are not there, and the "six producers" reading was a grep
+artifact, not a finding.
+
+**The consumer conclusion still stands**, because it never depended on the enqueue
+count: `dequeues(28) = releases(28) = flags(28)` is an internal balance within the
+consumer and it holds.
+
+What the gap now suggests, as a possibility rather than a conclusion: the dequeue
+counters and the enqueue counter may not be the same queue. They were matched on
+shape -- a `+ 0x10` counter, a doubly-linked node -- not on identity. If the consumer
+drains a queue that was populated elsewhere, or populated before the probe's site was
+reached, then twelve pre-existing items explain the difference without any missing
+producer.
+
+The test is identity, not shape: log the queue object address (`ebx` at the dequeue,
+`edx` at the enqueue) and check they are the same object. If they differ, several
+conclusions in this document were built on two queues treated as one, and that needs
+rechecking rather than extending.
+
