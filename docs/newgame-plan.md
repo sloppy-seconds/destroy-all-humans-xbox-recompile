@@ -7240,3 +7240,41 @@ unknown. What is now settled regardless:
 
 Anyone continuing should treat the crash and the stall as separate work items until shown
 otherwise, and should find the correct table pointer rather than guessing at it again.
+
+## With the crash patched, the loop walks the NEXT bogus record -- so the array itself is bogus (2026-12-01)
+
+`DAH_FIXTBL` does not merely stop the crash: the run reaches **547 flips** before dying, versus an
+early death at baseline. The frame-bmp count of 2 was a misleading metric -- `flips` from the
+self-profile line is the real progress signal, and it shows substantial forward movement.
+
+The new death is **the same loop, the next record**:
+
+```
+[LOOP] #10 obj=8207C800 bound=32        h8=8207C7C4  hC=00000020   frame=8208B590
+[LOOP] #11 obj=8207C820 bound=656900547 h8=B071000E hC=272781C3   frame=8208B590
+```
+
+`h8=B071000E` and `hC=272781C3` are the raw bytes previously seen at `0x8207C860` -- i.e. record
+#11's header is raw stream data. Patching record #10 simply let the loop advance to record #11,
+which is equally bogus. **So the whole array is raw data, not records, and the defect is upstream
+of the records** -- in whatever handed the consumer an array of uninitialised memory.
+
+The healthy records show a pattern the bad frame violates:
+
+| frame | records produced |
+|---|---|
+| `81F0AA00` | `8122D900` bound 0, `8122D920` bound 7 |
+| `81F236F0` | `8173F000` bound 0, `8173F020` bound 7 |
+| `81F9BD70` | `8176E000` bound 2, `8176E020` bound 0 |
+| `8208B590` | `8207C800` bound 32, `8207C820` bound 656900547 |
+
+Healthy frames emit a **pair** at `obj` and `obj+0x20`, one with a small bound and one with bound
+0. The bad frame emits two garbage records.
+
+**A comparison that did NOT hold up, recorded so it is not repeated:** I dumped the six frame
+objects' `+0x0C` / `+0x24` fields at the moment of the bad record, hoping `+0x0C` would separate
+bad from healthy. It does not -- and more importantly the dump is **invalid**: the healthy frames
+were read long after their own loops ran, by which time their memory had been recycled (`+0x24`
+reads as garbage for frames that had produced perfectly good records). Reading a reused object
+after the fact is the same class of error as a single-instant count. To compare frames they must be
+sampled at their own loop iteration, not afterwards.
