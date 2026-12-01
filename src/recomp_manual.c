@@ -391,6 +391,31 @@ void dah_ram_probe(uint32_t esi, uint32_t edi, uint32_t eax)
     fflush(stderr);
 }
 
+/* DIAGNOSTIC: every call to the arena-path allocator, with its requested size.
+ *
+ * The reconstruction in docs/arena-double-booking.md found a ~9.8 MB block (0x81242000..0x81c1a000)
+ * still live at the instant the farm arena's 10 MB reservation failed, allocated through
+ * sub_000DBA60. Its size matched none of the five arena sizes the ctor reported -- and a breakpoint
+ * on sub_000DBA60 shows why: it is called 47 times per run, not 5, from several callers
+ * (sub_000DBAD0, sub_000DBC20, sub_000DBB80, sub_000DC830). So "the arena path" is really a general
+ * sub-allocator, and the 9.8 MB block is just the largest of 47 requests.
+ *
+ * Sizes are what decide whether that block is a leaked arena or a legitimate large request, so log
+ * the guest argument slots at entry, before the prologue shifts esp.
+ */
+void dah_arena_call(uint32_t ctx, uint32_t esp)
+{
+    static unsigned n;
+
+    if (n >= 60u) return;
+    n++;
+    fprintf(stderr, "[ACALL] %2u ctx=%08X  +%X=%08X +%X=%08X +%X=%08X +%X=%08X\n", n - 1u, ctx, 4,
+            DAH_MEM32(esp + 4), 8, DAH_MEM32(esp + 8), 0xC, DAH_MEM32(esp + 0xC), 0x10,
+            DAH_MEM32(esp + 0x10));
+    if (n == 60u) fprintf(stderr, "[ACALL] ... capped\n");
+    fflush(stderr);
+}
+
 void dah_lock_probe_obj(uint32_t obj) { dah_lock_obj = obj; }
 
 void dah_lock_probe_result(uint32_t result)

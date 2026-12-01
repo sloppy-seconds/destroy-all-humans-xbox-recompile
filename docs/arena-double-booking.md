@@ -614,6 +614,54 @@ This is the next thing to identify, and it is the most promising lead in the inv
 block belongs to a phase that should already have been torn down, the heap exhaustion — and therefore
 the whole crash — is a leak, not a capacity problem.
 
+### Why the heap is exhausted: the farm group requests ~39 MB into a ~30 MB heap
+
+`sub_000DBA60` is called **47 times per run, not 5** — it is a general sub-allocator with several
+ callers (`sub_000DBAD0`, `sub_000DBC20`, `sub_000DBB80`, `sub_000DC830`), so "the arena path" was a
+ misnomer. Logging the requested size (argument `+8`) for every call, grouped by context object, gives
+ the actual demand:
+
+```text
+shell group   ctx 0025E3F0, first construction
+  0x1D90  0x5BF10  0x4A48  0x1B62  0x2000  0x5000  0x5C000  0xC6900  0xA00000
+  total ~ 11.6 MB
+
+farm group    ctx 0025E3F0, second construction (same context object)
+  0x52F50  0x4D7942  0x5CDEE  0x387205  0x41622  0xCEB07
+  0x388000  0x774A0  0x4D8000  0x9D70AE  0xA00000
+  total ~ 39.2 MB
+```
+
+The last two farm requests are the ones that matter, and they are adjacent:
+
+```text
+  #45  0x9D70AE   ~9.8 MB   <- the block found still live at convergence; rounds to 0x9D8000
+  #46  0xA00000   10.0 MB   <- the farm arena itself, which FAILS
+```
+
+So the picture is complete and it is not a leak and not a missing reservation:
+
+```text
+the farm package group requests ~39 MB of sub-allocations
+  the heap span is ~30 MB (probed free RAM minus the title's own 18 MB reservation)
+    the 9.8 MB request succeeds and pushes the two boundaries together
+      the farm arena's 10 MB request fails
+        sub_000DBA60 ignores the failure and installs the peeked base anyway
+          arena built on live memory -> headers on the record array -> crash
+```
+
+The shell group needed 11.6 MB and fitted comfortably. The farm needs 39.2 MB and cannot fit, so the
+failure is a **capacity mismatch**, and the unchecked return value is what turns an out-of-memory
+condition into memory corruption instead of a clean error.
+
+Two independent things follow from that, and they are worth separating:
+
+1. **The unchecked reservation failure is a real robustness bug** regardless of capacity — an OOM here
+   silently corrupts memory rather than reporting. That is the defensible fix on our side.
+2. **Why the farm needs 39 MB where the shell needed 11 MB** is the open question. Either the title
+   really does need that much (and on hardware the heap is larger, or earlier blocks are freed sooner),
+   or something in our run is holding the shell group's memory past its lifetime.
+
 ### Probe defects that caused a false alarm
 
 Worth recording because both looked like findings about the game:
