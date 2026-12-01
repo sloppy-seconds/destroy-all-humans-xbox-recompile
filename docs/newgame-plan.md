@@ -4331,9 +4331,49 @@ esi = MEM32(ebp + 0x24);   /* ebp = this, inherited from sub_000F0CE0 */
 esi = esi + ecx;
 ```
 
-That is the next thing to pin down: whether `MEM32(this + 0x24)` is wrong, or the
-`ecx` added to it is. Either way this is now a wrong-base-plus-offset bug in one
-call path, with the object layout in hand to check against.
+## `this` is a member offset, and the resource was stored one instruction earlier (2026-12-01)
+
+`sub_000F0CE0` does this immediately before the call:
+
+```c
+loc_000F0CE0:
+    eax = MEM32(esp + 4);      /* the resource pointer, an argument */
+    MEM32(ecx + 8) = eax;      /* store it into the object */
+    ecx = ecx + 0xFFFFFFE4u;   /* ecx = this - 0x1C */
+    call sub_000F09A0
+```
+
+and `sub_000F09A0` starts with `ebp = ecx`, then `esi = MEM32(ebp + 0x24) + ecx`.
+
+Those two line up exactly: `(this - 0x1C) + 0x24 == this + 8`, which is the slot
+the resource pointer was just written into. So
+
+```
+esi = <resource pointer just stored> + <an offset>
+```
+
+and `esi` is known to be `0x8207c800`. The bad pointer is therefore **resource +
+offset**, not a wild value: either the stored resource pointer is not a resource,
+or the offset added to it is too large. That is a much smaller question than the
+one this started as.
+
+What is still missing is `this` itself, and it is not recoverable from the core:
+`sub_000F09A0` is frameless, `this` arrives in `ecx`, and every callee since has
+overwritten that global. The pushed `ebp` on the stack is the inherited SEH frame,
+not `this`.
+
+Two routes to it, both needing something new:
+
+- The manual-function table cannot help: `0x000F09A0` and `0x0006B6F0` are both
+  **direct** calls in the lifted code, so `recomp_lookup_manual` is never asked
+  about them. Only the virtual slot at `0x000D97F0` goes through it, and only on
+  a guard miss.
+- gdb is out for the reason above.
+
+So the practical option is a throwaway edit to the generated file at the
+`loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
+Generated output, so it is disposable -- but it is a deliberate edit to a
+regenerated file and worth saying out loud before doing it.
 
 Why the earlier routes were wrong, kept for the record: gdb cannot run this
 process at all (it dies with SIGSEGV within 128 lines of output, before the
