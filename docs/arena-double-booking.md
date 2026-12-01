@@ -1641,6 +1641,12 @@ there — which is the expected result for an unattended run.
 
 That is the original goal: NEW GAME now reaches the first mission instead of faulting on the way in.
 
+Evidence, committed so it survives the tmpfs the run wrote it to:
+
+- `evidence/farm_first_mission.png` — final frame of the 1800s run.
+- `evidence/farm_first_mission_earlier.png` — frame 150, same scene with a different character pose,
+  which is what distinguishes an animating world from a frozen one.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
