@@ -12,6 +12,13 @@ in the logs listed against each probe.
 
 ## 1. What is established
 
+> **Read this section with 4r in hand.** The measurements below are real, but the causal claim this
+> section opened with -- that the fault is a double-booked memory range -- is wrong. The fault was a
+> spurious second dereference in our own lifted code, and the whole arena investigation was chasing a
+> self-inflicted wound. Rows 1-9 stand as measurements of the title's allocator model; the "consequence"
+> sentence and two specifics below did not survive and are corrected in place rather than deleted, so the
+> trail stays readable.
+
 The fault is a **double-booked memory range**, created by the title's own allocator model going
 wrong at construction time. The chain, each link measured:
 
@@ -26,10 +33,16 @@ wrong at construction time. The chain, each link measured:
 | 7 | All five arena constructions come through the **same call site** (`000DDE55`, in `sub_000DDE30`) | `[CTOR]` stacks |
 | 8 | Extents are **declared, never reserved**: A has granted 1377 granules physically inside B's range while B's own bitmap carries an independent count | `[CENSUS]` |
 | 9 | The level's block carve is **not** at fault: 116 blocks, sizes read from the title's own table and rounded to `0x800`, last block ends exactly at the measured exit cursor `0x8240C000` | `[CSZ]` |
-| 10 | The carve and the general allocator take **granule index 0 of their arenas** from `sub_0019F390`, which runs only **twice** in a whole run | `[GRANT]` |
+| 10 | The carve and the general allocator take **granule index 0 of their arenas** from `sub_0019F390` | `[GRANT]` |
+
+~~which runs only **twice** in a whole run~~ — **wrong**, and 4d is what killed it: that routine performs
+32 writes in a run, not two grants. The granule-index-0 observation is fine; the count was not.
 
 Consequence: the record array at `0x8207C800` lives in memory that two of the title's allocators
-each consider free, and the memset fault follows from that.
+each consider free. ~~and the memset fault follows from that~~ — **does not follow.** 4e removed the
+phrasing and 4r replaced the theory: the fault is a wild *read* at guest `0xDEBE9`, not the memset, and
+the records being unresolved is a separate observation from the crash. The double-booking is a real
+property of the title's allocator; it is not what was crashing.
 
 ### Why this is a game-side defect, not an emulation one
 
@@ -38,10 +51,11 @@ computed by the title's own allocator arithmetic, and `HANDOFF.md` §7 had alrea
 recompiler heap never reaches them. The sequence is also **deterministic** — bit-identical across
 independent runs (ng12, ng13).
 
-Where an emulation cause could still live is the *placement* of the block the arenas are carved
-from. Measured since — **§4a**: no RAM value reaches the title at all, but our contiguous pool
-fills bottom-up where the console fills top-down, so the absolute addresses are ours even though
-the allocator arithmetic that produces the overlap is the title's.
+~~Measured since — **§4a**: no RAM value reaches the title at all~~ — **wrong as written**, and the
+correction turned out to matter: RAM values do reach the title, and our contiguous pool was filling
+bottom-up where the console fills top-down. §4e fixed the placement model to match hardware within
+~36 KB, and the crash survived anyway -- which is what finally showed the memory model, however
+accurate, was not the problem.
 
 The one place an emulation cause could still hide is **placement**: A's second construction landed
 its bitmap page inside A's first declared range, and that depends on the title's free-memory
@@ -1649,6 +1663,10 @@ Evidence, committed so it survives the tmpfs the run wrote it to:
 
 ## 5. Open questions
 
+> These are open questions about the **title's allocator model**, which is a real and interesting
+> double-booking. They are no longer open questions about *the crash* -- that was resolved in 4r and had
+> nothing to do with any of this. Worth keeping, but they should not be read as blocking progress.
+
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
    constructions are keyed on".* The two constructions are driven by the same context object
    (`0025EA00`), and the constructions key on package paths (`...\shell\...`,
@@ -1663,7 +1681,9 @@ Evidence, committed so it survives the tmpfs the run wrote it to:
    reproduced the overlap, the fatal loop instance and the crash. The double-booking is inherent
    title behaviour; our pool direction only moves the addresses.
 4. **What does the record array at `0x8207C800` do with block 6?** Still the original question in
-   `HANDOFF.md` §3; the double-booking explains why its memory is corrupt, not what it is for.
+   `HANDOFF.md` §3. ~~the double-booking explains why its memory is corrupt~~ — 4h showed the field is
+   **not** corrupt: hardware holds the same values there. What remains genuinely unknown is what block 6
+   is *for*, not why it looks wrong.
 5. **Why do two allocators share one arena?** **Answered — they are meant to, and the arbitration
    structure works on one side only.** The page allocator's farm base is `0x81DFA000`, the same page
    the arena descriptor names at `+14`. The bitmap is 1 bit per granule, `0` = free, `1` = used; the
