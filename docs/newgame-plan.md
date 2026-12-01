@@ -6119,3 +6119,53 @@ posed than any before it: not "why is the table below the object" (it is suppose
 **why does the object at `0x8207C800` have a non-zero count where every healthy element 0 has
 zero**. The comparison is now exact: same field, same role, same position in the array, and
 healthy is 0.
+
+## Two owners of one address: a tagged list insert writes the resource loop's fields (2026-12-01)
+
+Watching `obj+8` (guest `0x8207C808`) for the exact value `0x8207C7C4` fired **once**, with a
+backtrace, and the code at that site settles it. `sub_000DA4D0` is an intrusive list insert:
+
+```c
+eax = ebp | 1;            // tag the low bit
+MEM32(esi + 4) = edx;
+MEM32(ecx + 4) = eax;     // tagged pointer
+eax = eax & ~1;
+MEM32(ecx + 8) = edi;     // next = edi
+MEM32(ecx)     = esi;     // prev = esi
+edx = MEM32(edi + 8);     // successor's next
+if (eax + ecx + 0xC >= edx) goto loc_000DA671;
+MEM32(eax) = ecx;         // back-patch predecessor's next
+```
+
+The watchpoint fired on `MEM32(ecx + 8) = edi` with `ecx = 0x8207C800`. So the list node and
+the resource object **occupy the same address**, and these are the same four bytes:
+
+| offset | list insert's meaning | resource loop's meaning |
+|---|---|---|
+| `+0x00` | `prev` | (unused) |
+| `+0x04` | tagged pointer | (unused) |
+| `+0x08` | `next` | **table pointer** |
+| `+0x0C` | list bookkeeping | **entry count** |
+
+That is why the "table" points 60 bytes below the object and points at what is plainly data
+(`8207C788, 00000038, 0025E45C, 00000038, 0025E45C, 008B0000`) rather than resource entries,
+and why the count is 32 -- `0x20` is not a count at all. A healthy element 0 has `+8 = 0`
+and `+C = 0` because nothing ever inserted a list node over it, and the loop's own
+`if (entry == 0) continue` makes that case harmless.
+
+Chain of custody, all measured:
+
+- `sub_000DA4D0` writes `0x8207C7C4` into `0x8207C808`, once per run, from `sub_000D97F0`
+- that instruction is a list-insert `next` store, with `ecx` = the resource object's address
+- the resource loop reads `+8` as a table and `+0xC` as a count, and skips zero entries
+- the bump allocator writes the consumer's arena cursor to `0x8207C800`, once per run
+
+What is still inference, stated as such: that the bump allocator handed out a block that the
+list already occupies, rather than the resource loop being handed a wrong object pointer. The
+decisive test is to watch `0x8207C800` for both writers in one run and compare their order
+against the loop's read, and to check the allocator's block extent against the node's extent.
+
+Note the reversal: "two owners for one range" was retracted earlier in the session as too
+strong. It was right after all -- the earlier refutation measured write *ordering* and found
+no overlap, but the overlap is between two *subsystems'* uses of the same field, which an
+ordering test on one address cannot see.
