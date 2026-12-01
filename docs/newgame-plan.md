@@ -6801,3 +6801,35 @@ So the two statements are consistent and both are needed:
 
 The open question is unchanged and is the original one: **why did this record never get its table
 installed.** Everything else is now explained.
+
+## Negative: forcing the dispatcher's base path does not prevent the bad record (2026-12-01)
+
+`DAH_FORCEBASE=1` rewrites the gate to `0` for the stream whose descriptor is the consumer
+object, which sends the relocation pass down the head path instead of `base + size + status`.
+It fired exactly once (`[FORCEBASE] gate FF58 -> 0 for desc 811F1100`) and the run still
+produced the same bad fill.
+
+So the negative gate value is **not** the defect, and the "relocations landed at the tail because
+the gate was negative" reading is void -- which also retires the run-to-run-varying-gate /
+loader-race line of reasoning that grew out of it.
+
+What the relocation pass *is*, read directly from `sub_0019EAE0` rather than inferred:
+
+```c
+edi = MEM32(edx + 0x14);                          // section base
+for (eax = 0; eax < MEM32(esi + 4); eax++) {
+    ebx = MEM32(esi + eax*8 + 0x20);              // offset to write at
+    edx = MEM32(esi + eax*8 + 0x24) + edi;        // pointer to install
+    MEM32(edi + ebx) = edx;
+}
+```
+
+It is a **relocation/fixup pass**: it installs absolute pointers into a loaded section from an
+offset/pointer table. That accounts for the healthy record's `+8 = obj + 0x550` exactly
+(`ebx = 8`, `edx = 0x550`) -- it was never a hand-written table pointer, it is a relocated field.
+
+Which sharpens the open question into something checkable rather than archaeological: **was the
+relocation entry that should have written `obj + 8` present in the table at all?** The pass is
+bounded by `MEM32(esi + 4)`, so either the entry is missing from the relocation table, or the
+table was processed against a different base. Both are properties of the loaded data, and the
+probe already logs every `(dest, value)` pair the pass writes.
