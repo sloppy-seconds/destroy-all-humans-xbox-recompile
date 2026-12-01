@@ -5925,3 +5925,32 @@ reading was an artifact of that mismatch and is discarded.
 To watch a runtime-discovered address under gdb, derive it inside the gdb session -- break
 on the probe function and read its argument -- rather than copying a constant in.
 
+## Falsified: forcing entry[0] = 0x400 does not fix the crash (2026-12-01)
+
+The section above predicted that entry 0's zero offset was the bug, back-extrapolated from
+the `+0x180` progression of entries 1..7. Tested directly, and it is **wrong**.
+
+The experiment was applied at the consumer's own read, not by writing to the table, because
+a write to the address the probe computed provably did not affect the load: the probe wrote
+`0x400`, read it back as `0x400`, and the very next guest instruction still loaded `0`. So
+the address the probe derived and the address the consumer loads are not the same host byte.
+That is worth remembering independently -- a probe that prints an address is not proof the
+consumer reads that byte.
+
+With the override applied in the lifted code (`dah_rec_fix`, env `DAH_FIXENTRY=1`):
+
+- **19 entries carry offset 0 in a normal run.** Zero is an ordinary value for this field,
+  not a missing write. The `+0x180` progression of entries 1..7 was over-fitted to eight
+  samples and does not imply entry 0 should be `0x400`.
+- The run still crashes.
+
+So the chain is *not* closed at the entry table. What is still solid, because it was
+measured and not inferred: the consumer receives a resource equal to the arena base, the
+object it then walks has a table pointer below itself where every healthy instance has one
+above or null, and it has no stride-`0x20` partner where every healthy instance does. Those
+two anomalies are real. The story connecting them to a zero offset is not.
+
+Lesson recorded the hard way, third time this session: every conclusion here has been a
+narrative built from a few samples, and every one that was tested has broken. Run the
+experiment before writing the chain up.
+
