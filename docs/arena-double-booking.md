@@ -115,12 +115,9 @@ So the console is **top-down** and we are **bottom-up**. Every contiguous addres
 receives, `0x81000000` included, is a placement the console would not have produced. `0x81DFA000`
 is therefore an emulation-shaped *address*.
 
-Whether the *overlap* is emulation-caused is a different question, and the evidence points the
-other way: the three bitmap pages sit at fixed offsets from the granted block (+0x498000,
-+0xDFA000, +0xEF0000). If the title lays its arenas out relative to whatever block it is given —
-which those constant offsets suggest — a top-down console placement would move the addresses and
-reproduce the same overlap inside the block. **Not proven**; it is the one thing a reference run
-could settle.
+Whether the *overlap* is emulation-caused was a separate question, and it is now **answered: no**
+— measured, not argued, in §4c: flipping the pool to the console's top-down direction moved every
+arena by exactly `+0x1200000` and reproduced the overlap and the crash unchanged.
 
 ---
 
@@ -148,6 +145,35 @@ Measured 2026-12-01 with temporary probes in the kernel shim, then removed (run 
 
 ---
 
+## 4c. The direction experiment: the overlap is inherent
+
+The one variable between our placement and the console's is allocation **direction** (§4a). So it
+was set: `DAH_CONTIG_TOPDOWN=1` added a top-down search to `xbox_ContiguousAllocEx` (env-gated,
+default off, lower bound and low reserve unchanged), and the same binary was run both ways.
+
+| | control (bottom-up, `/var/tmp/ctl1`) | top-down (`/var/tmp/td1`) |
+|---|---|---|
+| flips | 570 | 561 |
+| arena 1 `0025CFE4` (1 MB) | `81388800` | `82588800` |
+| arena 2 `0025DBE8` (1 MB) | `82610800` | `83810800` |
+| **A#3** `0025E7EC` (10 MB) | `81498800` → `81E98800` | `82698800` → `83098800` |
+| **B** `0025F3F0` (3 MB) | `81EF0800` → `821F0800` | `830F0800` → `833F0800` |
+| **A#5** `0025E7EC` (10 MB) | `81DFA800` → `827FA800` | `82FFA800` → `839FA800` |
+| fatal loop | `obj=8207C800 bound=32 h8=8207C7C4` | `obj=8327C800 bound=32 h8=8327C7C4` |
+| outcome | dumped core | dumped core |
+
+**Every arena shifted by exactly `+0x1200000`, and nothing else changed.** Same objects, same order,
+same sizes. B is inside A#5 in *both* runs (`0x830F0800..0x833F0800` ⊂ `0x82FFA800..0x839FA800`),
+and the fatal loop instance reproduces with identical fields — `bound=32`, `h8 = record − 0x3C` —
+at the translated address, then dumps core.
+
+The layout is rigidly relative to the block the title is granted. **Conclusion: the double-booking
+is inherent title behaviour, not an artifact of our bottom-up pool.** On a console — top-down —
+the same overlap occurs at different addresses and the same fault follows. No reference emulator
+run is needed to decide this; it is measured.
+
+---
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** Same site, same size, different base, ~2,400 log lines apart
@@ -158,11 +184,10 @@ Measured 2026-12-01 with temporary probes in the kernel shim, then removed (run 
 2. **Where does the base come from?** It is always `bitmap + 0x800`; the bitmap page itself is
    granted by the title's allocator. Who asks for 10 MB has not been found — the `[CTOR]` stacks
    are identical at the top for every construction, so the difference is deeper in the frame.
-3. **Does the overlap reproduce on hardware?** The absolute addresses are emulation-specific —
-   our contiguous allocator is bottom-up where the console's is top-down (§4a). The arena offsets
-   inside the granted block are constant (+0x498000, +0xDFA000, +0xEF0000), which suggests the
-   overlap would reproduce at different addresses, but that is unproven. Settling it needs a
-   reference emulator run; every cheaper avenue has been measured, see §4a.
+3. **Does the overlap reproduce on hardware?** **Answered — yes, see §4c.** Flipping our contiguous
+   pool to top-down (the console's direction) moved every arena by exactly `+0x1200000` and
+   reproduced the overlap, the fatal loop instance and the crash. The double-booking is inherent
+   title behaviour; our pool direction only moves the addresses.
 4. **What does the record array at `0x8207C800` do with block 6?** Still the original question in
    `HANDOFF.md` §3; the double-booking explains why its memory is corrupt, not what it is for.
 

@@ -249,11 +249,12 @@ The live questions now, in order of cost:
    `0x81498800` then `0x81DFA800`, with arena B built in between. Correlate the two constructions
    against package I/O (`tools/iopoll.sh`) — if `farm.dir`/`resident.pkg` activity brackets both,
    it is a second pass of the level loader.
-2. **Does the overlap reproduce on hardware?** The absolute addresses are emulation-specific — our
-   contiguous pool fills bottom-up where the console fills top-down (see
-   `docs/arena-double-booking.md` §4a). The arena offsets inside the granted block are constant
-   (+0x498000, +0xDFA000, +0xEF0000), which suggests the overlap would reproduce at different
-   addresses, but that is unproven and needs a reference emulator run.
+2. **Does the overlap reproduce on hardware?** **Answered — yes.** Measured by flipping our
+   contiguous pool to the console's top-down direction (one env-gated run): every arena moved by
+   exactly `+0x1200000`, B was still inside A#5, and the fatal loop instance reproduced with the
+   same `bound=32` and `h8 = record − 0x3C` before dumping core. The layout is rigidly relative to
+   the granted block, so the double-booking is inherent title behaviour and no reference emulator
+   run is needed. See `docs/arena-double-booking.md` §4c.
 3. **What is the record array at `0x8207C800` for?** Still §3's question. The double-booking
    explains why its memory is corrupt, not what it does.
 

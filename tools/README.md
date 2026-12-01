@@ -10,7 +10,7 @@ untracked and unfindable.
 
 | Script | What it does |
 |---|---|
-| `run_newgame.sh [out] [secs]` | PRESS START then select **NEW GAME**. Entry point for first-mission work. Analysis: `docs/newgame-plan.md`. |
+| `run_newgame.sh [out] [secs]` | PRESS START then select **NEW GAME**. Entry point for first-mission work. Analysis: `docs/newgame-plan.md`. Set `EXTRA_ENV="K=V ..."` to add env for one run (e.g. the top-down placement experiment in `docs/arena-double-booking.md` §4c). |
 | `run_farm.sh [out] [secs]` | LOAD GAME path to the Turnipseed Farm level load, scripted keys. Pass `EXTRA_ENV="RECOMP_VBLANK=immediate"`. Analysis: `docs/level-load-stall.md`. |
 
 These two use **different key sequences**. The farm script will not start a new game.
