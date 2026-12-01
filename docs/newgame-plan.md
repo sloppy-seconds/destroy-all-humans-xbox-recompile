@@ -6479,3 +6479,26 @@ A negative status on a stream that has a full-size block allocated is the shape 
 underflow**: more released than enqueued. That is a plausible single root cause for both this
 crash and the farm stall, and it is now testable directly -- watch the 16-bit status at
 `0x811F1110` and log every increment and decrement to find where it goes negative.
+
+## The counter-underflow theory does not survive (2026-12-01)
+
+Watching the 16-bit "status" halfword at `0x811F1110` gave seven writes, all from the package
+byte-copy routine `sub_0019ECB0`, with values `4384, 4480, 16768, 5381, -2811, -2816, 0`.
+
+There is no increment/decrement structure to that at all. It is **loaded data**, and the address
+is just `consumer + 0x10`. So the negative status the dispatcher gated on for the bad block is
+not an underflowed counter -- it is whatever the loader wrote into that field, and the
+dispatcher read a halfword of loaded content as a stream status.
+
+That leaves the dispatcher observation intact as a *description* and void as a *cause*:
+
+- **still true and measured:** the dispatcher gates on a 16-bit signed value read from the
+  descriptor at `+0x10`; for the bad block that value is negative, so it takes the offset path
+  `base + size + status`; the five preceding blocks carry the `0xFFFFFFFE` sentinel and are
+  skipped outright
+- **not supported:** that a counter went negative through release/enqueue imbalance
+
+The open question is now what the descriptor layout actually is -- whether `0x811F1100` is
+genuinely a stream descriptor or the dispatcher's index arithmetic landed on the consumer
+object by coincidence. That is answerable by reading the code that *builds* the stream table at
+`MEM32(ecx + 8)`, rather than by watching more fields.
