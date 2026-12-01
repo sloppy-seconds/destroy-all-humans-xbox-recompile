@@ -7423,3 +7423,50 @@ What is left, stated as one sentence: the title's bump allocator and the title's
 out the same 176 KiB range, so the record array at `0x8207C800` is overwritten by 35 unrelated
 heap allocations -- and the reason the title does that is a question about the title's allocator
 state, not about the recompiler.
+
+## The collision, proven with ordering and monotonicity (2026-12-01)
+
+An earlier section claimed the record array was "double-booked" on the strength of *35 heap blocks
+found inside the bump block*. That evidence was insufficient, and two holes in it are now closed:
+
+**Hole 1 -- were these even different allocators?** Yes, verified: the two log lines come from
+different probes on different routines (`dah_lock_probe_result` observes the lock-and-allocate
+return inside `sub_000D97F0`; `dah_alloc_probe` observes the bump allocator `sub_000DE580`).
+
+**Hole 2 -- could the blocks inside the block be normal arena sub-allocation?** No. The general
+allocator's returns are **strictly monotonic across the whole log**:
+
+```
+21 blocks ending at 0x8207C7D0      (below the bump block)
+35 blocks starting at 0x8207C820    (inside it), up to 0x8207CFB0
+monotonic across the entire log: True
+```
+
+And the ordering is pinned in one stream:
+
+```
+line 4659  bump allocator takes 0x8207C800 as a block ending at 0x820A8800
+line 4833  general allocator returns 0x8207C360   (below the block, climbing)
+line 4843  general allocator returns 0x8207C590
+   ...     general allocator crosses 0x8207C800 and continues to 0x8207CFB0
+```
+
+So the general allocator was **walking upward through the region and walked straight into the block
+the bump allocator had already taken**, with no gap, no reuse, and no awareness of it. This is not
+sub-allocation from a shared arena -- a sub-allocator would not have 21 blocks sitting *below* the
+arena it supposedly lives in.
+
+**Two candidate mechanisms remain, and they are different bugs:**
+
+1. the bump allocator requested a block and the general allocator's free pointer was not advanced
+   past it -- a bookkeeping failure in the general allocator;
+2. the bump allocator was handed a *small* block and treated it as a large arena. The "176 KiB
+   block" is an inference from the next bump start (`0x820A8800`), never from an observed
+   reservation size.
+
+Distinguishing them needs the requested size at the bump allocator's own allocation call -- one
+probe on the argument to `sub_0019F390`. That is the next concrete measurement, and it is cheap.
+
+**Also corrected:** `arena_cur` in the `[ALLOC]` output is a misnomer. It prints `MEM32(esi+4)`,
+which is a list node pointer (`0x811Fxxxx`), not an arena cursor. It was never evidence of
+anything about cursor position.
