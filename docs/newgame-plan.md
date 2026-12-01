@@ -5839,3 +5839,43 @@ Open question, and it is now narrow: which of the two is the legitimate owner of
 produced the image buffer against the bump allocator's base, both in this run and in the
 surviving load-game path.
 
+## Control group: the object is the wrong kind of thing (2026-12-01)
+
+The "two owners for one range" framing above was also too strong and is superseded by this.
+All ten resource-loop instances from one new-game run, with `obj->[8]` expressed as an
+offset from `obj`:
+
+```
+obj=8122D900 bound=0   h8=00000000   null table
+obj=8122D920 bound=7   h8=81245518   +97272 above obj
+obj=825CD600 bound=7   h8=825D494C   +29516 above obj
+obj=825CD620 bound=0   h8=00000000   null table
+obj=8173F000 bound=0   h8=00000000   null table
+obj=8173F020 bound=7   h8=81756C18   +97272 above obj
+obj=8179F400 bound=0   h8=00000000   null table
+obj=8176E000 bound=2   h8=8176E550   +1360 above obj
+obj=8176E020 bound=0   h8=00000000   null table
+obj=8207C800 bound=32  h8=8207C7C4   -60 BELOW obj      <-- the only one
+```
+
+Three discriminators, all consistent:
+
+1. Every healthy table is **null when `bound == 0`, or at a positive offset above `obj`**.
+   The failing instance is the only one whose table lies below the object. That is a
+   back-pointer to a containing block, not an array.
+2. Healthy objects come **in pairs at stride `0x20`** (`900/920`, `D600/D620`, `F000/F020`,
+   `E000/E020`), one member `bound=0` and the other populated. `0x8207C800` has no partner
+   at `0x8207C820`.
+3. `bound` is `32` against a healthy set of `{0, 2, 7}`.
+
+Conclusion, with a control this time rather than inference: **`0x8207C800` is not a
+constructed resource object.** Its `+8` is a parent pointer and its `+0xC` is not a count.
+This is the same thing the very first measurement said, in different words -- the resource
+handed to the loader was `arena_base + 0`, a zero record offset, i.e. the arena header
+handed out as if it were the first record.
+
+The question is now a single arithmetic one: what should the record offset have been. The
+bump allocator in `sub_000DE580` advances in 2048-byte units from a base, and the consumer
+reads `MEM32(esi + 0x14) + offset` with `offset == 0`. If records begin after a header, the
+first record is `base + header_size`, and a zero offset is an off-by-one-header bug.
+
