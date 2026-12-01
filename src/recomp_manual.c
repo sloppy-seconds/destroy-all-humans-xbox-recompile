@@ -534,6 +534,21 @@ void dah_tbl_probe(uint32_t dest, uint32_t val, uint32_t cont, uint32_t count)
 /* THROWAWAY: the allocator's arithmetic is correct, so its input base is what
  * overlaps the lock-free list head at 0x8207C800. Log block start and the arena's
  * own cursor fields, and flag the call that produces the bad base. */
+/* DIAGNOSTIC: the value handed to the allocator's grant call at loc_000DE5BA.
+ *
+ * MISNAMED AT FIRST: it was written to capture a requested SIZE. It is not a size. It fires
+ * ONCE, with 0x81DFA800, while the block probe fires 12 times -- so this call installs the
+ * ARENA BASE and the blocks are carved elsewhere. Renamed to say so.
+ *
+ * Useful property: it answers "did the recompiler hand this arena to the game?" without any
+ * unit interpretation. It did not -- see docs/newgame-plan.md. */
+void dah_arena_base_probe(uint32_t v)
+{
+    static unsigned n;
+    n++;
+    fprintf(stderr, "[ARENA] #%u arena base installed = %08X\n", n, v);
+}
+
 void dah_alloc_probe(uint32_t start, uint32_t cur, uint32_t mask)
 {
     static unsigned n;
