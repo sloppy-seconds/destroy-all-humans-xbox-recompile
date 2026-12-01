@@ -720,7 +720,55 @@ terminate handler); and `post` initially meant "after the first park", which mad
 first run's numbers meaningless. The per-park snapshot is what isolates the final one.
 
 
-## 21. Method note
+## 21. The gate is a magic-value dispatch, and the consumer is one arm of it (2026-12-01)
+
+Two more gate counters, one level up the chain. `sub_000DEDF0` has exactly one caller,
+inside `sub_000DAEC0`, which is called from `sub_0005A3C0` -- the same function at the
+head of the crash chain.
+
+```
+[GATE] park_events=110 parked=1 during_last_park=5
+[GATE] DD540/DD58A    pre=1/1  post=57/57
+[GATE] DEDF0/DEF77    pre=0/6  post=1450/1444
+[GATE] DD4A0/DD4D6    pre=0/4  post=18/14
+[GATE] DAEC0          pre=32/0 post=4331/0
+[GATE] 5A3C0          pre=61/0 post=4302/0
+```
+
+`sub_0005A3C0` and `sub_000DAEC0` are entered **thousands** of times during parked
+periods -- they are hot, in the frame loop, and they do not stop. But `sub_000DEDF0`
+is entered only ~1450 times. So the gate is **between `DAEC0` and `DEDF0`**, and there
+is exactly one call site. Reading it:
+
+```asm
+loc_000DAEE3:  if (eax != 0x1AE7CEFD) goto loc_000DB040
+loc_000DAEEE:  eax = MEM32(esp + 0xC)
+               if (eax == 0x56EF664A) goto loc_000DAFD9
+loc_000DAEFD:  if (eax != 0x9F05E66F) goto loc_000DB0CD
+loc_000DAF08:  ecx = MEM32(esi + 0x1A14)
+               call sub_000DEDF0          ; <-- the only call to the consumer
+```
+
+**`sub_000DAEC0` is a switch on magic constants, and the consumer is the arm taken
+only when the value is `0x9F05E66F`.** That is the gate: a command or state code, not
+a queue depth, not a buffer count, not a lock. If that value stops being
+`0x9F05E66F`, the consumer is never called, no release is issued, and the stream
+thread parks forever -- which is exactly the pattern measured in §20.
+
+It also explains why the consumer looked "alive but not releasing": it *is* still
+called, just far less often than its parent, and only on one dispatch arm.
+
+**Next, and it is one probe:** log the dispatch value at the top of `sub_000DAEC0`
+(the `eax` and the `MEM32(esp+0xC)` that feed this switch) and see what it holds
+during the stall instead of `0x9F05E66F`. That names the state the load is stuck in.
+
+**Build note:** the first run of this probe silently reused the previous binary -- a
+redeclaration error meant the build failed while the run proceeded, and the `[GATE]`
+lines looked plausible with only three rows. Always confirm the build produced a new
+binary before believing a measurement.
+
+
+## 22. Method note
 
 Nine explanations were offered and withdrawn. Every one of them came from reading
 lifted game code and reasoning about what it meant. Every durable fact in this
