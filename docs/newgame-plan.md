@@ -7203,3 +7203,36 @@ versions of this story it does not depend on naming a function from a backtrace:
 into the record header. It is a missing store, not a wrong value, which is why every attempt to
 trace "who wrote the bad value" found only innocent bystanders -- the bad value was never written
 by anyone. It is simply what was already there.
+
+## Supplying a table pointer removes the crash but does not restore rendering (2026-12-01)
+
+`DAH_FIXTBL=1` writes a real installer-produced table pointer (`0x82C02044`) into `record+8`
+where the stale 2-entry allocation pointer used to be. It fired once, and:
+
+| | baseline | `DAH_SKIPALIAS` | `DAH_FIXTBL` |
+|---|---|---|---|
+| fatal `memset` fill | yes | none | **none** |
+| process lifetime | dies | survives to timeout | survives to timeout |
+| rendering resumes | no | no | **no** |
+
+So the loop now walks the supplied table without faulting -- the crash mechanism is confirmed and
+is fully accounted for by the missing store. **But the level still does not come up.**
+
+Two explanations remain and this experiment cannot separate them, because `0x82C02044` is a *guess*
+at the table pointer, not the correct one:
+
+1. the supplied table is the wrong table, so the loop dutifully initialises the wrong objects and
+   the level never assembles
+2. the crash and the stall are after all **two separate defects**, and fixing the crash simply
+   uncovers the stall that `docs/level-load-stall.md` describes
+
+Distinguishing them needs the correct table pointer, which is exactly the thing that is still
+unknown. What is now settled regardless:
+
+- the crash mechanism is proven, end to end, and is a missing store into `record+8`
+- removing the crash does **not** by itself get into the mission
+- therefore the claim "the new-game crash and the farm stall are one bug" is **not supported** by
+  this evidence; they share a code path, but the stall survives the crash being fixed
+
+Anyone continuing should treat the crash and the stall as separate work items until shown
+otherwise, and should find the correct table pointer rather than guessing at it again.
