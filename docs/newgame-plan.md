@@ -1,5 +1,34 @@
 # New Game → First Mission: autonomous plan
 
+> ## Current state (read this before the body below)
+>
+> **The body of this file is a chronological audit trail, and eleven of its
+> conclusions were later retracted -- including two `## CONFIRMED` headings.**
+> Read it newest-first, or trust only this block.
+>
+> **Solid, measured, still standing:**
+> 1. The crash is a `memset` (`sub_000D51D0`) to guest `0xFF666742`, an unmapped
+>    address. Established by `addr2line` on the crash RIP -- not by the crash
+>    report's own attribution, which was wrong.
+> 2. The resource loop (`sub_000F09A0`) reads a table pointer at `record+8` and a
+>    bound at `record+0xC`. For the bad record the bound is 32 and the table base
+>    is `record-60`, so index 17 aliases `record+8`: the loop's own store
+>    overwrites the field it then re-reads, and follows a corrupted base.
+> 3. All ten writes to that slot are on **one thread**. There is no race.
+> 4. The relocation pass (`sub_0019EAE0`) covers only the loaded image region
+>    (`0x81242000..0x81C18E90`) and **completes 100%**. The bad record at
+>    `0x8207C800` is a heap block, outside that span, and is never relocated.
+>    Healthy records (e.g. `0x8176E000`) are inside the span -- that is why their
+>    `+8` looks like a table pointer.
+>
+> **The open question:** what is supposed to initialise `+8` on a freshly
+> allocated resource record, and why did it not run for the block at
+> `0x8207C800`? Everything else is downstream of that.
+>
+> **Method rule, earned eleven times over:** conclusions from watching an address
+> unconditionally, and from reading lifted C, held. Conclusions from naming a
+> function a backtrace or crash report pointed at died every single time.
+
 State file for unattended work. **If you are resuming this session, read this
 file first, then `git log --oneline -8`, then start at the first phase not
 marked done.** Update the Status section as you go; it is the only reliable
