@@ -1523,6 +1523,67 @@ edit we have accumulated**. Two caveats for whoever does it — the file splits 
 and the reference tree has its own hand edits (guarded `getenv("DAH_PAIR_TRACE")` debug blocks), so the
 diff needs to be per-function and expect some noise.
 
+## 4s. Origin established: the lift is clean, so the corruption was ours — and regenerating is safe
+
+The fresh lift is the control that answers how the corrupt code got there.
+
+**Inputs were identical.** `third_party/xboxrecomp/tools/disasm/output/{functions,labels,strings}.json`
+are untouched since Nov 28 — the same artifacts that produced our tree. Re-running
+`python -m tools.recomp game_files/default.xbe --all --split 250 --gen-dir /var/tmp/gen_fresh`
+(53 files, 56 MB, same split) produced, at the same address in the same file:
+
+```c
+loc_000DEBE9: ;
+    eax = MEM32(eax + 0xC);
+    eax = eax + MEM32(esi + 0x14);      // one dereference, then the add -- correct
+```
+
+**The translator never emitted the duplicate.** It was hand-inserted into our tree, and the fresh lift
+reproduces the correct code from the same inputs.
+
+### The Ghidra-combining step is exonerated too
+
+The pipeline (`scripts/rerun_with_seeds.sh`) is six steps, and steps 1-5 are the "combining": disasm ->
+`func_id` -> `abi_analysis` -> `merge_names.py` applying Ghidra XBE-profile names ->
+`rename_libc_collisions.py`. All of that writes into `disasm/output/functions.json`. **Nothing in the
+pipeline writes into `src/recomp/gen/` after step 6** — the only other script naming `--gen-dir` is
+`tools/fusion/lifter_diff.py`, and it opens files read-only.
+
+So the combining feeds the lift rather than post-processing it, and the control already covers it: the
+fresh lift read the same `functions.json` (Nov 28 21:16, i.e. *after* names and libc-renames were
+applied; `functions.json.bak` at 16:37 is the pre-naming copy). The function metadata both lifts saw is
+byte-identical — same `Original: 0x000DE9F0 - 0x000DEC74 (644 bytes, 214 insns)`, same `CC: cdecl, 0
+params`, same `Frame: fpo_leaf` — yet the outputs differ by exactly the hand-inserted line. Identical
+combined input, different output, and the difference is ours.
+
+The exact step-6 command is `tools.recomp "$XBE" --all --split 250 --gen-dir ... --game-name dah`; the
+control run omitted only `--game-name`, which accounts for the 2-line banner difference in every file.
+
+### Full diff of our tree against a clean lift
+
+Snapshot first (`/var/tmp/gen_working_snapshot`, md5-verified) — `gen/` is gitignored, so that snapshot
+was the only copy of a working tree. Diffing it against `/var/tmp/gen_fresh` classifies every difference:
+
+| bucket | what | risk |
+|---|---|---|
+| banner | `--game-name` differs (`dah` vs `Destroy All Humans!`), 2 lines per file | none |
+| probes | ~70 `THROWAWAY` sites, plus save/restore scaffolding (`_sv_eax` …) | marked; scaffolding can itself corrupt live registers — one comment records a probe cutting `[ALLOC]` from 172 grants to 1 |
+| diagnostic | one early-return in `recomp_0020.c` gated on `dah_skip_bad()` | marked; env-gated on `DAH_SKIPBAD`, inert by default |
+| **unmarked corruption** | the duplicate `eax = MEM32(eax + 0xC);` at `0xDEBE9` | **was the crash**; no marker, no comment |
+
+That is the whole list. Nothing else in the lifted code differs from a clean lift.
+
+### So: yes, regenerate — and it is now demonstrably safe
+
+A clean lift plus a curated re-application of only the edits we actually want is strictly better than the
+current tree, because the only *load-bearing* difference in the whole 56 MB was the bug. Two guards worth
+adding so this cannot recur:
+
+1. **`gen/` needs a manifest.** A checksum file committed alongside it, or a CI step that re-lifts to a
+   scratch dir and diffs. Any unmarked edit then fails loudly instead of costing five theories.
+2. **Never hand-edit `src/recomp/gen/` without a marker.** The rule that would have prevented this had it
+   existed; the duplicate had none, which is why every cleanup pass walked straight past it.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
