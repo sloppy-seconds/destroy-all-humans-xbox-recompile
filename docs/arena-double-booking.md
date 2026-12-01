@@ -1623,6 +1623,24 @@ Two notes for whoever runs this next:
 Because `gen/` is byte-identical, the binary is unchanged and the 2903-flip result stands — no re-run of
 the game was needed to conclude that.
 
+## 4u. Verified: NEW GAME reaches and renders the first mission
+
+A 1800-second run on the clean baseline, CPU rasterizer:
+
+- **11,611 flips**, climbing linearly the whole time (6141 → 7094 → 8044 → 8988 → 9926 → 10863), so the
+  ~2900 seen earlier was purely the 400-second measurement window, not a hang.
+- **Zero fatal signals.** The `[CRASH] signal N ... fault addr 0xFD...` lines are MMIO-window accesses the
+  emulator attributes and resumes from — the same class that appeared before the fix, just with more
+  distinct addresses as more of the title runs.
+
+Frame dumps settle the question the logs could not. The final frame shows the farm level rendered: the
+protagonist standing in the field at dusk, barn and trees in the background, the tractor-beam column and
+the mothership. All **178 dumped frames are distinct**, and the character's pose changes between them, so
+the world is animating rather than frozen. No input is being supplied, so the character simply stands
+there — which is the expected result for an unattended run.
+
+That is the original goal: NEW GAME now reaches the first mission instead of faulting on the way in.
+
 ## 5. Open questions
 
 1. **Why is A constructed twice?** *Partly answered — see "Incidental: what the five arena
