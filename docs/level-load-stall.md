@@ -138,6 +138,11 @@ framed as one. The only question is the second, and it narrows to two candidates
 Both are single-bug explanations. Nothing measured so far distinguishes them, and
 neither has been tested.
 
+**Update (§13):** the combined run shows the consumer *is* still entered and still
+dequeues after the stream thread parks, but stops releasing -- and `deq(74) != rel(34)`
+in that run, so the clean balance below is run-specific and this exoneration is
+**provisional**, not established.
+
 ---
 
 ## 3. The mechanism as understood
@@ -478,7 +483,54 @@ and pipe logs through `tail -c` / `head -c`. Scratch goes under `/var/tmp`, neve
 
 ---
 
-## 12. Method note
+## 13. The combined run overturns two findings (2026-12-01)
+
+First run with `RECOMP_WAIT_LOG=1` and the `[CNT]` probes in the **same process**,
+so the wait sequence and the consumer counters share one timeline. Stall reproduced
+at the same byte, 16,712,197.
+
+Final state:
+
+```
+[CNT] enq=58/0/1/116/0 deq=74/0 rel=34 flg=20/14 calls=1484
+```
+
+Three things follow, and two of them contradict §4 and §6.
+
+**1. `calls` keeps climbing after the stream thread parks.** The last three `[CNT]`
+lines all appear *after* the final `START tid=1005 token=0x48000002`, with
+`calls=1484` and `deq` advancing 73 -> 74 while `rel` stays 34. So the consumer
+routine **is** still entered and **does** still dequeue after the stream thread is
+parked forever. It simply does not release. This is the answer §10 asked for: the
+code path is reached; the release is what does not follow.
+
+**2. The "five dead enqueue sites" finding is wrong.** `sub_000DE637` fired **116
+times** in this run. In the earlier runs it counted zero. Those sites are not dead;
+they activate later in the load, and the runs that measured them as dead had not
+progressed far enough to reach them. §6 row 9 is retracted.
+
+**3. The exact balance was run-specific, not a law.** This run gives
+`deq=74` against `rel=34` -- forty dequeues with no release. The earlier
+`deq(28) = rel(28) = flg(28)` held only in runs where a single queue was active.
+With more of the load progressing, additional queues come alive and the counters
+conflate them -- the exact hazard §3 warned about, now demonstrated rather than
+speculated.
+
+What still holds: `rel(34) = flg(20+14)`, exactly. Releases still track the flag
+setters one for one. The gap has moved to **dequeues versus releases**, which is
+where the missing releases now have to be looked for -- and it means the consumer
+exoneration in §2 and §4 is not established and must be treated as provisional.
+
+**Instrumentation note.** The first combined run truncated `[CNT]` at its own 400-line
+cap, line 3490 of 8044, so it could not answer the question at all; the trigger now
+ignores `calls` and emits every 1000 calls so the tail always shows the frozen state
+with `calls` moving. Reading that truncated tail as "counters frozen" would have been
+the §7 error again.
+
+---
+
+## 14. Method note
+
 
 Nine explanations were offered and withdrawn. Every one of them came from reading
 lifted game code and reasoning about what it meant. Every durable fact in this
