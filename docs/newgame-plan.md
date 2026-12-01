@@ -5224,3 +5224,25 @@ stable address, the dispatch is fine and the release must be the callee's
 responsibility -- which moves the investigation into that function, a specific and
 small place rather than a thread interaction.
 
+## The dispatch is healthy: two stable callees (2026-12-01)
+
+Ten transitions across a stalling run, between exactly two targets:
+
+```
+[ICALL] target=000D2DB0
+[ICALL] target=000DCDE0
+```
+
+They alternate and neither is garbage or zero, so the callback dispatch is doing
+what it should and the release is one of those two callees' responsibility.
+
+`0x000DCDE0` is in the same module family as the consumer (`0x000DExxx`), which
+makes it the likely completion handler; `0x000D2DB0` is a different family and is
+probably the queue or allocator.
+
+Next step is ordinary code reading rather than instrumentation: open `sub_000DCDE0`
+and look for the call that releases a buffer -- a `SetEvent` through the same
+`esi + 8` idiom seen at `loc_000DEF6F`, or a store marking a slot free. If such a
+call exists and is not reached at the stall, the condition guarding it is the bug,
+and it will be a local one.
+
