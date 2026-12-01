@@ -5358,6 +5358,36 @@ Next: predecessors of `loc_000DEEC4` and of `loc_000DEEBF`/`loc_000DEEC9` -- the
 comparison that guards it -- and a counter on each. Same method that produced every
 durable fact in this investigation.
 
+## The value that gates the release: 3 or 4 at the stall, never 0 (2026-12-01)
+
+`loc_000DEEC4` -- one of the two flag setters -- is reached only when a status value
+is zero. Three comparisons in a row read it:
+
+```asm
+loc_000DEEB6:  if (eax == 5) goto loc_000DEE54
+loc_000DEEBB:  if (eax == 0) goto loc_000DEEC4   ; sets the release flag
+loc_000DEEBF:  if (eax != 4) goto loc_000DEEC9   ; skips past it
+```
+
+Logging that value gives, for the whole stalling period:
+
+```
+[W] res=3 handle=000DEEBB
+[W] res=4 handle=000DEEBB
+```
+
+**3 or 4, never 0.** So the branch that would set the flag is not taken because this
+status is not zero -- which is the first concrete, named quantity that explains a
+frozen setter rather than merely observing that it is frozen.
+
+The value is a small result code, and the same routine also compares it against 4
+on the wait path, so it is a shared status rather than a local fluke. Whatever
+produces it is the thing to look at next: find the call or load that writes `eax`
+before `loc_000DEEB6`, and ask why it answers 3 or 4 once the load stalls instead of
+0. That is a producer with an address, and it is the first place in this
+investigation where a measurement points at a specific value rather than at a
+thread, a queue, or a branch.
+
 Also recorded as a dead end: the two handler candidates were not the release.
 `sub_0019E980` is a struct copy (four fields into `this`) and `sub_000DC830` is a
 container accessor using the same index-times-five, stride-eight idiom seen
