@@ -7278,3 +7278,40 @@ were read long after their own loops ran, by which time their memory had been re
 reads as garbage for frames that had produced perfectly good records). Reading a reused object
 after the fact is the same class of error as a single-instant count. To compare frames they must be
 sampled at their own loop iteration, not afterwards.
+
+## The valid frame comparison: frames and descriptors are all healthy (2026-12-01)
+
+Sampling each frame **at its own loop iteration** (the earlier after-the-fact dump was invalid) gives
+a sound comparison. All six frames are structurally identical:
+
+```
+frame       +08        +0C +10 +14        +18        +20        +24(array) +28(count)
+81F0AA00  81F0AA70     0   1  811F1110  0000004E  811EF568  8122D900   2
+81E62560  81E62520     0   1  82653158  0000004E  828A1114  825CD600   2
+81F236F0  81F20B00     0   1  813AED08  FF00004E  81204E04  8173F000   2
+81F93490  81F93500     0   1  81552B7C  FF6E000E  812051DC  8179F400   1
+81F9BD70  81F9BDC0     3   1  814468A8  FF96000E  81204E34  8176E000   2
+8208B590  8208B600     0   1  81443840  022C006E  81204CFC  8207C800   2
+```
+
+Each frame's `+0x14` descriptor is also well-formed and identically shaped -- magic `7C6FF505`,
+an id matching `frame+0x04`, `3F800000` (float 1.0) at `+08` and `+1C`, plausible float
+parameters between:
+
+```
+desc@814468A8 (good): 7C6FF505 192560F4 3F800000 00000000 00000000 36980000 00000000 3F800000
+desc@81443840 (bad) : 7C6FF505 CA032B08 3F800000 00000000 00000000 38E5A800 00000000 3F800000
+```
+
+**Two candidate causes are now eliminated**: the frame object is not bogus, and its descriptor is
+not bogus. The bad frame is a normal, well-formed object whose `+0x24` array base happens to
+point at `0x8207C800` -- which is a **stream destination buffer** (the stream descriptor for this
+block reads `base = 0x8207C800`, `size = 0xB86000`), not a constructed record array.
+
+So the defect is narrowed to one step: **something should have parsed/constructed two 0x20-byte
+records at the head of that stream buffer, and did not.** The frame, the descriptor, the
+allocation and the stream transfer are all healthy; only the record construction is missing.
+
+That is the same conclusion the earlier rounds reached from a different direction, now arrived at
+by elimination rather than by inference -- which makes it the most trustworthy statement in this
+document.
