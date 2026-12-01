@@ -6192,3 +6192,35 @@ bump allocator, the allocator returned the cursor position as an allocation with
 past it. If it came from reading the cursor field directly, a caller is using the cursor as a
 pointer instead of allocating from it. Either is a small, findable bug -- watch where `ecx` is
 set in `sub_000D97F0` before the call.
+
+## The chain is closed; one question remains (2026-12-01)
+
+Reading the consumer's own expression at `recomp_0021.c:18716` removed the last inference:
+
+```c
+eax = MEM32(eax + 0xC);
+eax = MEM32(eax + 0xC);            // record -> [0xC] -> [0xC]   = record offset, 0 here
+eax = eax + MEM32(esi + 0x14);     // + consumer->[0x14]         = arena base
+PUSH32(esp, eax);                  // virtual call -> sub_000F0CE0
+```
+
+So `resource = record_offset + consumer->[0x14]`, and `consumer->[0x14]` is the same field
+the bump allocator writes. The full chain, every link measured:
+
+1. `sub_000DE580` writes `consumer->[0x14] = 0x8207C800` -- the arena base for this consumer
+2. `sub_000DE9F0` computes `0 + 0x8207C800` and passes it as the resource
+3. `sub_000F0CE0` stores it at `X+8`, shifts `X -= 0x1C`, calls the loop -- which is why the
+   loop's `ebp+0x24` *is* that slot, and why the base looked "computed"
+4. `sub_000F09A0` walks it as `{table at +8, count at +0xC}`
+5. `sub_000DA4D0`, via `sub_000D97F0`'s `this`, uses `0x8207C800` as a lock-free list head and
+   writes `prev`/tagged/`next` into `+0/+4/+8`
+
+A hypothesis worth recording as dead, because it was the obvious candidate: the consumer
+reading the **post-increment** cursor instead of the block start. It is wrong. In
+`sub_000DE580` the store `MEM32(edx + 0x14) = ebx` executes *before* `ebx = ebx + eax`, so the
+consumer gets the block start and the allocator's arithmetic is correct.
+
+That leaves exactly one open question, and it is a small one: **what base was the allocator
+handed, and why does it overlap a live lock-free list head?** The arithmetic is right, so the
+input is wrong. The next step is to log `sub_000DE580`'s incoming arena base and the caller
+that supplied it, and compare against where the list head at `0x8207C800` was allocated.
