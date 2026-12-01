@@ -4522,10 +4522,88 @@ Why this fits the symptoms better than anything before it:
   offset because the object was never built there -- the colour was never written
   by this code path at all.
 
-Next step is to make the aliasing real, or make the fallback honest. The window is
-`0x80000000`-sized in the failing message, which is far larger than 64 MB, so the
-first question is why it is asking for that much and whether the pinned
-allocation can be dropped rather than enlarged.
+## Retraction: the separate mirror is deliberate, not a fallback failure (2026-12-01)
+
+The previous section is wrong on the key point, and the code says so in plain
+words directly above the code that does it:
+
+> *"Deliberately NOT a view of the 64 MB RAM mapping. On hardware this window
+> aliases physical RAM, but we load the XBE image into the low addresses of that
+> same region, so aliasing would put a title's pinned pools on top of its own
+> code. Separate storage costs an extra mapping and behaves correctly; nothing
+> here depends on the aliasing."*
+
+So `0x8207c800` differing from `0x0207c800` is the intended design, not a
+degradation. The measurement was right; the interpretation was invented. Reading
+the comment before writing the conclusion would have taken ten seconds.
+
+Two further errors in the same note, both worth recording:
+
+- The warning's `0x80000000` is the **base**, not the size. `XBOX_CONTIG_SIZE` is
+  64 MB (`kernel.h:405`). "Why is it asking for that much" was a question that
+  had already been answered.
+- "The fallback silently produced independent memory" -- there is no silent
+  fallback. The separation is the primary design.
+
+What survives is smaller still, and the log settles it. In a normal run the window
+maps without trouble:
+
+```
+Contiguous window: 64 MB at Xbox VA 0x80000000
+  RAM mirror: 28/28 views mapped (covers 1856 MB)
+  Tiled aperture: 64 MB at Xbox VA 0xF0000000 (aliases the contiguous window)
+```
+
+The ENOMEM appears only in the gdb runs, because the debugger's inferior has a
+different address-space layout. So there is no mapping failure to find, and the
+"toolkit predicts the symptom" reading was reaching again.
+
+What is actually established, all of it measured:
+
+- The fill destination is `0xFF666742`, read back from a slot the resource lock
+  had just been written to.
+- The lock resolves to `sub_000D97F0` through the guarded vtable slot, as the
+  lifter predicted.
+- `sub_000D97F0` has one return, probed, and never returned a value at or above
+  `0xE0000000` in a run that reproduced the crash. Its three tail sub-calls were
+  probed and were clean.
+- The object is `0x8207c800`, index `0x11`, table `0x820d9570` -- all inside the
+  contiguous window, which is separate storage by design.
+
+## The store and the load use different addresses (2026-12-01)
+
+The last probe settled the contradiction. On a reproducing run:
+
+```
+[FILL] dest=FF666742 stored=820D9570 obj=8207C800 idx=00000011 table=820D9570
+```
+
+`MEM32` is `volatile` (`recomp_types.h:640`), so the store cannot have been
+reordered or eliminated. The store wrote `0x820D9570` and the load returned a
+colour -- which means they were not the same address. The table base changed
+between them, and the store is what changed it:
+
+- The store target is `edx + idx*4` where `edx` is the table base **before** the
+  store.
+- The load target is `eax + idx*4` where `eax` is `MEM32(obj + 8)` **after** it.
+- If the old base was `0x8207C7C4`, then `0x8207C7C4 + 0x44 = 0x8207C808`, which
+  **is `obj + 8`**. The store overwrote the table pointer itself.
+
+And `0x8207C7C4` is not a guess: it is the saved `ebx` recovered from the crash
+stack earlier, sitting right below the saved `esi = 0x8207C800`.
+
+So the sequence is: the lock returns a buffer pointer, the caller writes it into
+what it believes is slot 17 of the old table, that write lands on the object's
+table-pointer field, the caller then reloads the table pointer -- now the lock's
+return -- indexes slot 17 of it, and finds palette data where a pointer should be.
+
+Stated as inference, not measurement: the arithmetic and the recovered register
+agree, but `edx` was never printed directly. Printing it is the one probe that
+would close this, and it is the same edit as the others.
+
+If it holds, the bug is that the table base and the object's own fields are
+adjacent and the index is large enough to reach the header -- which is a question
+about how the resource's table is sized, not about the emulator.
 
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
