@@ -5388,6 +5388,37 @@ before `loc_000DEEB6`, and ask why it answers 3 or 4 once the load stalls instea
 investigation where a measurement points at a specific value rather than at a
 thread, a queue, or a branch.
 
+## Two things found while tracing that status (2026-12-01)
+
+**A second dequeue site.** Immediately before the status check there is another copy
+of the unlink idiom -- unlink the node, clear it, decrement `MEM32(ebx + 0x10)` --
+but it jumps to `loc_000DEECB` instead of falling into `loc_000DEF18`. So the queue
+has at least two consumers-of-nodes, and the `silent` / `via_fall` counters only
+cover the `DEF18` one. Any total drawn from those counters is a partial, which is
+exactly the mistake flagged earlier in this document and worth repeating because it
+is easy to make again here.
+
+**What the status gates.** When the status equals 2, the routine makes a four-
+argument indirect call through `MEM32(MEM32(ebp + 0x10C))`, and the return path is:
+
+```asm
+loc_000DEEA3:
+    MEM32(ebp + 0x10C) = 0
+    MEM32(ebp + 4) = 3          ; state := 3
+    goto loc_000DEEC9            ; skips the flag setter entirely
+```
+
+So the path that *does* make progress ends by setting state 3 and jumping past the
+flag. The logged status at the stall is 3 or 4 -- the same numbers. That is
+suggestive: the routine may be parked in the state that the post-call path leaves
+behind, and re-entering it never routes back through the release.
+
+Stated as a hypothesis, not a finding, because it has not been measured: the stall
+leaves `ebp + 4` at 3 or 4, and nothing in the observed traffic resets it to a value
+that routes through `loc_000DEEC4`. The test is a counter on the `eax == 2` branch
+at `loc_000DEE7B` alongside a log of `MEM32(ebp + 4)` -- if the `== 2` branch stops
+being taken and the state stays at 3, that is the mechanism.
+
 Also recorded as a dead end: the two handler candidates were not the release.
 `sub_0019E980` is a struct copy (four fields into `this`) and `sub_000DC830` is a
 container accessor using the same index-times-five, stride-eight idiom seen
