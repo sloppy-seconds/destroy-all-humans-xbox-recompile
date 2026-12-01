@@ -6069,3 +6069,10 @@ Note the method point again, because it is the third time: the backtrace line fr
 watchpoint sent me to a generic routine and was useless; watching the *value* at the address
 that held it led directly to the code that produces it.
 
+> **CORRECTION, same day.** The capacity-cap reading above is also wrong, and it fell within
+> one turn. Instrumenting the call to `sub_000DA190` directly showed returns of **4..18 over
+> the first 40 calls, never 32**, and the `>= 32` bail-out was never taken. So the `32` in
+> `obj->[0xC]` did not come from that call. The `cmp eax, 0x20` near the store is real code,
+> but it is not the origin of this value. Fourth conclusion of the session overturned, this
+> one by a direct measurement of the thing it was about.
+
