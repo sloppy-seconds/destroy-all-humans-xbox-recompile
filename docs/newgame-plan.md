@@ -4946,6 +4946,30 @@ or to signal unconditionally when a buffer was freed.
 Probes are uncommitted and marked `THROWAWAY`; `git checkout src/recomp_manual.c`
 plus a rebuild clears them. `tools/run_farm.sh <dir> 170` reproduces the stall.
 
+## Reading the join point: hypothesis 1 is structurally real (2026-12-01)
+
+The three blocks after the two dequeue paths, read directly:
+
+```asm
+loc_000DEF63:  if (edi != ebx) goto loc_000DEEE7   ; still draining, loop
+loc_000DEF67:  if (MEM8(esp+0x13) == 0) goto DEF77 ; nothing moved, no signal
+loc_000DEF6F:  ecx = esi + 8                       ; -> SetEvent (release)
+```
+
+So the release is checked **only once the drain loop finishes** (`edi == ebx`), and
+only `loc_000DEF5C` sets the flag. The other dequeue path, `loc_000DEF18`, unlinks
+a node, decrements the pending count, sets `edi = eax` and jumps to the join point
+**without setting the flag**.
+
+A drain that finishes through that path therefore frees buffers and releases none
+of them. That is consistent with everything measured: the queue empties, the
+consumer looks healthy, the signal count is short, and the stream thread sleeps.
+
+**What is still not measured:** whether the failing drain actually exits through
+`loc_000DEF18` rather than `loc_000DEF5C`. The structure allows it; the counters
+in the experiment above would prove it. Given how many confident readings have
+been wrong on this bug, that check should run before anything is changed.
+
 So the practical option is a throwaway edit to the generated file at the
 `loc_000F0CE0` call site, printing `ecx` and `eax`, regenerated away afterwards.
 Generated output, so it is disposable -- but it is a deliberate edit to a
