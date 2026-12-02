@@ -71,3 +71,7 @@ references
 
 # runtime logs
 *.log
+
+# Frame dumps. RECOMP_FRAME_DUMP_DIR defaults to the cwd, so a run without it
+# set drops numbered BMPs in the repo root.
+/*.bmp

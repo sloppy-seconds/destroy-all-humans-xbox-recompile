@@ -67,9 +67,14 @@ static const char *ddg_vert_src =
     "layout(location = 0) in vec4 aPos;\n"
     "layout(location = 1) in vec4 aCol;\n"
     "layout(location = 2) in vec2 aUV;\n"
+    "layout(location = 3) in vec4 aSpec;\n"
+    "layout(location = 4) in vec4 aFog;\n"
     "layout(location = 0) out vec4 vCol;\n"
     "layout(location = 1) out vec2 vUV;\n"
-    "void main(void) { vCol = aCol; vUV = aUV; gl_Position = aPos; }\n";
+    "layout(location = 2) out vec4 vSpec;\n"
+    "layout(location = 3) out vec4 vFog;\n"
+    "void main(void) { vCol = aCol; vUV = aUV; vSpec = aSpec; vFog = aFog;"
+    " gl_Position = aPos; }\n";
 
 static const char *ddg_frag_plain_src =
     "#version 450\n"
@@ -220,13 +225,24 @@ static const char *ddg_frag_flat_src =
 
 /* ------------------------------------------------------------------- state */
 
-#define DDG_VB_STRIDE (10 * sizeof(float))
+/* pos(4) + diffuse(4) + uv(2) + specular(4) + fog(4). The last two are the
+ * combiner's v1 and fog registers; see nv2a_backend.h on why a back end needs
+ * them at all. */
+#define DDG_VB_STRIDE (18 * sizeof(float))
 
 typedef struct {
     float x, y, z, w;
     float r, g, b, a;
     float u, v;
+    /* Must stay in lockstep with DDG_VB_STRIDE: the writer walks this with d++
+     * while the GPU walks it with the stride, so any difference between the two
+     * silently interleaves the vertices instead of faulting. */
+    float sr, sg, sb, sa;
+    float fr, fg, fb, fa;
 } DdgVertex;
+
+_Static_assert(sizeof(DdgVertex) == DDG_VB_STRIDE,
+               "DdgVertex and DDG_VB_STRIDE must describe the same vertex");
 
 static SDL_GPUDevice *ddg_dev;
 static int            ddg_active;          /* the draw path is registered */
@@ -917,7 +933,9 @@ static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
     if (!(p = ddg_emit(p, end,
             "#version 450\n"
             "layout(location = 0) in vec4 vCol;\n"
-            "layout(location = 1) in vec2 vUV;\n")))
+            "layout(location = 1) in vec2 vUV;\n"
+            "layout(location = 2) in vec4 vSpec;\n"
+            "layout(location = 3) in vec4 vFog;\n")))
         return 0;
     for (k = 0; k < ntex && k < 4; k++)
         if (!(p = ddg_emit(p, end,
@@ -944,9 +962,10 @@ static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
             "void main(void){\n"
             "vec4 R[16];\n"
             "for (int i = 0; i < 16; i++) R[i] = vec4(0.0);\n"
+            "R[3] = vFog;\n"
             "R[4] = %s;\n"
             "R[5] = %s;\n", ddg_v0_white ? "vec4(1.0)" : "vCol",
-            ddg_v1_alias ? "vCol" : "vec4(0.0)")));
+            ddg_v1_alias ? "vCol" : "vSpec")));
     if (!p)
         return 0;
     for (k = 0; k < ntex && k < 4; k++)
@@ -1235,10 +1254,12 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
         .slot = 0, .pitch = DDG_VB_STRIDE,
         .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX, .instance_step_rate = 0,
     };
-    SDL_GPUVertexAttribute attrs[3] = {
+    SDL_GPUVertexAttribute attrs[5] = {
         { .location = 0, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 0 },
         { .location = 1, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 16 },
         { .location = 2, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = 32 },
+        { .location = 3, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 40 },
+        { .location = 4, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 56 },
     };
     SDL_GPUColorTargetDescription target;
     SDL_GPUGraphicsPipelineCreateInfo ci;
@@ -1405,7 +1426,7 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     ci.vertex_input_state.vertex_buffer_descriptions = &vbd;
     ci.vertex_input_state.num_vertex_buffers = 1;
     ci.vertex_input_state.vertex_attributes = attrs;
-    ci.vertex_input_state.num_vertex_attributes = 3;
+    ci.vertex_input_state.num_vertex_attributes = 5;
     ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     /* Culling and depth-write were both hardcoded and both vary on this title:
@@ -1767,6 +1788,18 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
         /* Texels -> 0..1, which is what the sampler wants. */
         f[8] = tex && tex->width  ? v->u / (float)tex->width  : 0.0f;
         f[9] = tex && tex->height ? v->v / (float)tex->height : 0.0f;
+        /* v1 and fog. The combiner's default final sum is v1 + r0, so a program
+         * that reads v1 and is handed zero loses its specular term outright. */
+        c = v->specular;
+        f[10] = ((c >> 16) & 0xFFu) / 255.0f;
+        f[11] = ((c >> 8) & 0xFFu) / 255.0f;
+        f[12] = (c & 0xFFu) / 255.0f;
+        f[13] = ((c >> 24) & 0xFFu) / 255.0f;
+        c = v->fog;
+        f[14] = ((c >> 16) & 0xFFu) / 255.0f;
+        f[15] = ((c >> 8) & 0xFFu) / 255.0f;
+        f[16] = (c & 0xFFu) / 255.0f;
+        f[17] = ((c >> 24) & 0xFFu) / 255.0f;
         d++;
     }
     ddg_n_verts += n;
