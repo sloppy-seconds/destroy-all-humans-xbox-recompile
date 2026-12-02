@@ -404,6 +404,43 @@ static int ddg_ring_slot(void)
 /* Vertex upload. */
 static SDL_GPUBuffer        *ddg_vb;
 static uint32_t              ddg_vb_bytes;
+
+/* ── Last-draw snapshot, for the fatal fault reporter ──────────────────
+ * When libnvidia-eglcore faults during a draw the backtrace gives a bare RIP in a
+ * library with no symbols, reached through SDL: nothing in it says WHICH batch was
+ * in flight. The parameters that choose the pipeline and the vertex fetch are the
+ * whole diagnosis, so record them per draw and let the fault handler print them.
+ * Declared weak in main.c so this file stays optional to the build.
+ */
+static unsigned long ddg_draw_seq;
+static uint32_t ddg_draw_count, ddg_draw_ntex, ddg_draw_blend, ddg_draw_depth;
+static uint32_t ddg_draw_tex, ddg_draw_w, ddg_draw_h, ddg_draw_vb;
+static int ddg_draw_slot;
+/* What was ACTUALLY bound, not what the batch asked for. A NULL here while the
+ * pipeline declares a sampler is a NULL image view handed to the driver, which
+ * is the shape of a fault at a small offset from zero inside libnvidia-eglcore.
+ */
+static void *ddg_draw_t0, *ddg_draw_s0;
+
+void dah_gpu_draw_describe(void);
+void dah_gpu_draw_describe(void)
+{
+    if (!ddg_draw_seq) { fprintf(stderr, "  [GPU] no draw submitted yet\n"); return; }
+    /* The vertex buffer that matters is the ring slot's, not the vestigial ddg_vb
+     * (declared, never assigned -- reading it here produced a bogus OVERRUN). */
+    fprintf(stderr, "  [GPU] draw #%lu verts=%u ntex=%u blend=%u depth=%u "
+            "tex=0x%08X rt=%ux%u slot=%d vb=%p vb_bytes=%u need=%u%s\n",
+            ddg_draw_seq, ddg_draw_count, ddg_draw_ntex, ddg_draw_blend,
+            ddg_draw_depth, ddg_draw_tex, ddg_draw_w, ddg_draw_h,
+            ddg_draw_slot, (void *)ddg_ring[ddg_draw_slot].vb, ddg_draw_vb,
+            ddg_draw_count * (uint32_t)DDG_VB_STRIDE,
+            ddg_draw_count * (uint32_t)DDG_VB_STRIDE > ddg_draw_vb ? "  <-- OVERRUN" : "");
+    fprintf(stderr, "  [GPU]   bound: texture=%p sampler=%p%s\n",
+            ddg_draw_t0, ddg_draw_s0,
+            (ddg_draw_ntex && (!ddg_draw_t0 || !ddg_draw_s0))
+                ? "  <-- NULL BIND with a textured pipeline" : "");
+    fflush(stderr);
+}
 static SDL_GPUTransferBuffer *ddg_vtb;
 static uint32_t              ddg_vtb_bytes;
 static DdgVertex            *ddg_stage;
@@ -1260,6 +1297,20 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
      * register block is a better key than anything derived from it. */
     if (ddg_rc_enable && rc) {
         rc_hash = ddg_rc_hash(rc);
+        /* The stage count is baked into the emitted program in exactly the way
+         * the alpha test is a few lines below: ddg_rc_emit is handed min(tex,4)
+         * and emits that many samplers, and ci.num_samplers is set from the same
+         * number. Keying without it means a combiner first seen with two stages
+         * caches a two-sampler pipeline, and a later batch with the same combiner
+         * but one stage is handed that pipeline back while binding a single
+         * sampler. SDL then finds a declared slot with no binding --
+         * SDL_GPU_CheckGraphicsBindings, "Missing fragment sampler binding" --
+         * and with asserts ignored it walks off the end of the binding table and
+         * faults inside libnvidia-eglcore at a fixed offset, at whatever draw
+         * number the first one-stage-after-two-stage collision happens to land
+         * on. Invisible unless DAH_GPU_DEBUG=1 turns SDL's asserts on.
+         */
+        rc_hash = rc_hash * 2654435761u ^ (uint32_t)(tex < 4 ? tex : 4) * 40503u;
         /* The alpha test is baked into the emitted program, so it has to be part
          * of what identifies that program: the same combiner with a different
          * reference value is a different shader. */
@@ -2986,6 +3037,10 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         for (i = 0; i < ntex; i++) {
             sb[i].texture = texs[i];
             sb[i].sampler = ddg_sampler_for(ddg_stage_tex[i], 1);
+            if (i == 0) {
+                ddg_draw_t0 = (void *)sb[i].texture;
+                ddg_draw_s0 = (void *)sb[i].sampler;
+            }
         }
         SDL_BindGPUFragmentSamplers(rp, 0, sb, (Uint32)ntex);
         /* One sampler bound while the shader declares several leaves the rest
@@ -3022,6 +3077,14 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 DDG_LOG("BATCH_OF drawn=%lu ntex=%d blend=%d depth=%d\n",
                         drawn, ntex, blend, depth);
         }
+        ddg_draw_seq++;
+        ddg_draw_count = b->count;        ddg_draw_ntex  = (uint32_t)ntex;
+        ddg_draw_blend = (uint32_t)blend; ddg_draw_depth = (uint32_t)depth;
+        ddg_draw_tex   = b->texture ? b->texture->offset : 0u;
+        ddg_draw_w     = s->width;        ddg_draw_h     = s->height;
+        ddg_draw_slot  = ddg_ring_i;
+        ddg_draw_vb    = ddg_ring[ddg_ring_i].vb_bytes;
+        if (!ntex) { ddg_draw_t0 = NULL; ddg_draw_s0 = NULL; }
         SDL_DrawGPUPrimitives(rp, b->count, 1, 0, 0);
     }
     SDL_EndGPURenderPass(rp);
