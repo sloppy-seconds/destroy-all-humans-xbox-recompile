@@ -43,6 +43,13 @@
  * <xbox/xboxrecomp.h> -> xbox_memory_layout.h -> platform/xbox_winnt.h, so
  * BOOL/LONG/HANDLE/WINAPI all exist without windows.h. */
 #include <signal.h>
+#include <execinfo.h>   /* backtrace: the fatal fault path needs a host stack walk */
+
+/* Optional hook from src/dah_gpu_draw.c. Weak so a build without the GPU draw
+ * path still links; the address is NULL when it is absent. The declaration is
+ * what makes the name visible -- #pragma weak on its own declares nothing. */
+extern void dah_gpu_draw_describe(void);
+#pragma weak dah_gpu_draw_describe
 #include <ucontext.h>
 #include <dlfcn.h>
 #include <sys/time.h>
@@ -466,6 +473,23 @@ static void report_fault(int sig, void *rip, uintptr_t fault, siginfo_t *si,
     fprintf(stderr, "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n",
             g_ebx, g_esi, g_edi);
     fprintf(stderr, "  Xbox VA of fault: 0x%08X\n", fva);
+    /* Host backtrace. The static recompiler has no guest EIP to print, so when
+     * the fault is in host code -- a library, the GPU path, an allocator --
+     * this is the only thing that says where we are. RIP alone is a bare address
+     * with no frame, which is useless for a fault at a small offset from NULL.
+     * This path is fatal either way, so the cost of unwinding is irrelevant. */
+    {
+        void *bt[64];
+        int n = backtrace(bt, (int)(sizeof bt / sizeof *bt));
+        if (n > 0) {
+            fprintf(stderr, "  host backtrace (%d frames):\n", n);
+            backtrace_symbols_fd(bt, n, 2);
+        }
+    }
+    /* The backtrace says "inside the NVIDIA driver"; only the GPU path knows
+     * which batch was in flight when it faulted. */
+    if (dah_gpu_draw_describe)
+        dah_gpu_draw_describe();
     fflush(stderr);
 }
 
