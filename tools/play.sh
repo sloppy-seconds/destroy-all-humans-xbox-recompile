@@ -11,10 +11,12 @@
 #                      frame cost and serves no purpose when someone is watching the window.
 #
 # NOTE ON THE NAMING, because it is genuinely confusing: RECOMP_HEADLESS=1 does NOT mean
-# "no window". It selects the audio dummy driver and skips the toolkit's SDL2 framebuffer
-# window. The visible window comes from the SDL3 back end (src/dah_gpu_sdl3.c) and appears
-# regardless. So RECOMP_HEADLESS=1 + DAH_GPU_SDL3=1 is the windowed, CPU-rasterized config
-# everything here was measured on.
+# "no window" -- the visible window comes from the SDL3 back end (src/dah_gpu_sdl3.c) and
+# appears regardless. What RECOMP_HEADLESS actually does is select SDL's DUMMY AUDIO DRIVER
+# and skip the toolkit's SDL2 framebuffer window. So it must NOT be set for interactive play:
+# silent, and the DirectSound deferred-command queue then has nothing consuming it, which
+# shows up as a fault in CMcpxAPU_ServiceDeferredCommandsLow a minute or two in.
+# The headless recipes in tools/ set it because they are measuring, not playing.
 #
 # Do NOT "fix" this by dropping DAH_GPU_SDL3: per docs/gpu-diagnostics.md that variable means
 # "use the SDL3 GPU device and window", not "render on the GPU" (that is DAH_GPU_DRAW). Without
@@ -40,6 +42,6 @@ echo "launching; log at $LOG"
 exec env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
   SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore \
   DAH_RAM_ACK=0x80774810:3 DAH_GPU_SDL3=1 \
-  RECOMP_HEADLESS=1 RECOMP_VBLANK=immediate \
+  RECOMP_VBLANK=immediate \
   ${EXTRA_ENV:-} \
   ./build/dah_recomp 2>&1 | tee "$LOG"
