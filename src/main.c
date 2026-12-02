@@ -455,6 +455,32 @@ static int mmio_site_gate(uint32_t va, uintptr_t rip)
     return 1;                       /* new site: report it in full */
 }
 
+/* Guest memory at a register that looks like a pointer.
+ *
+ * A fault at an address that is NOT valid guest RAM means a pointer was corrupted
+ * upstream, and the value it was loaded from is the thing worth seeing. By the
+ * time the handler runs the register that held it may be gone, so dump what the
+ * object registers still point at instead: the first dword of a C++ object is
+ * its vtable index or pointer, which is usually the whole answer.
+ *
+ * Range-checked on purpose. Reading outside the mapped windows would fault inside
+ * the fault handler, and a second crash while reporting the first is not
+ * debuggable -- so only addresses inside the two windows that are always mapped
+ * are touched. Low RAM covers the guest stack (~0x00F7xxxx), so the bound has to
+ * reach past 0x00400000 or the stack dumps silently never print.
+ */
+static void dump_guest_ptr(const char *name, uint32_t v)
+{
+    if (!g_xbox_mem_offset)
+        return;
+    if (!((v >= 0x00010000u && v <= 0x03FEF000u) ||
+          (v >= 0x80000000u && v <= 0x83FF0000u)))
+        return;
+    const uint32_t *p = (const uint32_t *)((const uint8_t *)g_xbox_mem_offset + v);
+    fprintf(stderr, "  [mem %s @0x%08X] %08X %08X %08X %08X\n",
+            name, v, p[0], p[1], p[2], p[3]);
+}
+
 /* The full per-fault report, factored out of posix_fault_handler so it can go
  * out either before the MMIO dispatch (first sight of a site) or after it (a
  * fault that turned out not to be MMIO, which is fatal either way). */
@@ -473,6 +499,12 @@ static void report_fault(int sig, void *rip, uintptr_t fault, siginfo_t *si,
     fprintf(stderr, "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n",
             g_ebx, g_esi, g_edi);
     fprintf(stderr, "  Xbox VA of fault: 0x%08X\n", fva);
+    /* The registers that plausibly name an object, not the ones that name a
+     * value: a corrupted index shows up as the first dword of whatever survived. */
+    dump_guest_ptr("esi", g_esi);
+    dump_guest_ptr("edi", g_edi);
+    dump_guest_ptr("ecx", g_ecx);
+    dump_guest_ptr("esp", g_esp);
     /* Host backtrace. The static recompiler has no guest EIP to print, so when
      * the fault is in host code -- a library, the GPU path, an allocator --
      * this is the only thing that says where we are. RIP alone is a bare address
