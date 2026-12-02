@@ -17,6 +17,20 @@ reading and were not invalidated.
 
 ---
 
+## Current open work (2026-12-02, later than everything above)
+
+The GPU path now renders the title correctly (specular and fog were missing from the vertex buffer;
+committed). Two failures remain and neither is a rendering bug:
+
+* **`docs/apu-list-corruption.md`** — the play-session crash and the intermittent freeze. Start here.
+  It has what is confirmed, nine retracted theories with the measurement that killed each, the
+  diagnostic probes currently uncommitted in the tree, and the one next step.
+* Read `§6` below before writing another theory. Nearly every wrong turn in that file, and in the new
+  one, came from the same habit: reasoning about a mechanism instead of reading its definition, or
+  trusting a counter whose semantics were never checked.
+
+---
+
 Written 2026-12-01 after a 66-commit investigation (`09e0fa2..486c270`). This file is
 self-contained: you do not need to read `newgame-plan.md` (7,400-line chronological audit
 trail, many retracted headings) to start. Read this, then grep `newgame-plan.md` only if you
