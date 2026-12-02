@@ -1906,8 +1906,14 @@ static int ddg_tex_upload(SDL_GPUCommandBuffer *cmd, DdgTex *sl,
 
     if (!cmd || !sl->bytes)
         return 0;
+    /* The capacity test has to be made against the ALIGNED offset, not the raw
+     * cursor: the copy below writes at align16(ttb_used), which is up to 15 bytes
+     * further on, so a slice that fits by the unaligned test can be written up to
+     * 15 bytes past the end of the transfer buffer. A small heap overflow in the
+     * path that runs on every texture upload, landing in whatever SDL allocated
+     * next -- which is the shape the audio-side faults kept showing. */
     if (!ddg_ring[ddg_ring_i].ttb ||
-        (uint64_t)ddg_ring[ddg_ring_i].ttb_used + sl->bytes >
+        (uint64_t)((ddg_ring[ddg_ring_i].ttb_used + 15u) & ~15u) + sl->bytes >
             ddg_ring[ddg_ring_i].ttb_bytes) {
         SDL_GPUTransferBufferCreateInfo tbi;
         memset(&tbi, 0, sizeof tbi);
