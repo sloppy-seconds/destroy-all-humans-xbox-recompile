@@ -3564,3 +3564,32 @@ That is the boundary of what this investigation can conclude without a new instr
 What it has established stands on its own: the freeze and the APU crash are one bug, the
 GPU side is exonerated, and the fault is a guest allocator handing out static image
 memory as if it were free heap.
+
+## The pool is sane at first allocation, which rules out "never initialised"
+
+`DAH_POOL=1` prints the pool object and its free-list head at the allocator's entry:
+
+    [POOL] #0 this=01111764 free=80DB5010
+    ... identical for the first 16 allocations
+
+`0x80DB5010` is a normal heap address. So the pool seen first in the run is correctly
+installed, and possibility (1) from the previous section -- a pool whose base was never
+set and points into `.data` -- is **ruled out for this instance**.
+
+That leaves two live options, and they are no longer the same question:
+
+- a *different* pool instance, seen later in the run, is the one that yields the block
+  at `0x1E9160`; the probe only sampled the first sixteen allocations, all from one
+  object; or
+- this pool's free list is corrupted later in the run, after the sampled window.
+
+The measurement that separates them is already written and needs one change: log the
+**returned block address**, not just the free-list head, and flag any return below the
+image ceiling (`0x0022597c`). That catches the bad allocation at the moment it happens
+instead of inferring it from a later list splice, and it names the pool instance that
+produced it.
+
+Recorded as the next action rather than performed, because the pattern of the last
+several turns has been that each answer opens exactly one more question of the same kind,
+and that is the point where continuing to generate measurements stops being the cheapest
+way to make progress.

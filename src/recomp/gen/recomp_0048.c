@@ -7,6 +7,7 @@
 #include "recomp_funcs.h"
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 /* ==== DIAGNOSTIC / THROWAWAY — list-head transition log ==== *
  * Question: is the head left STALE after its node is freed, or does an enqueue
@@ -8408,6 +8409,24 @@ loc_001F295F: ;
     PUSH32(esp, 0x001F2976u); RECOMP_ABI_CALL(0x001EC730u, sub_001EC730); /* call 0x001EC730 */
 
 loc_001F2976: ;
+    {
+        /* DAH_POOL=1: is this pool's free list sane from the first allocation?
+         * This allocator returned a block inside the XBE image's .data, which a heap
+         * block cannot be. Wrong from allocation #1 means the pool base was never
+         * installed correctly; sane-then-wrong means something corrupted it later.
+         * Those are different bugs and this is the only look that tells them apart.
+         * edi is the pool object (this), unchanged since the prologue. */
+        static int pv = -1;
+        if (pv < 0)
+            pv = getenv("DAH_POOL") ? 1 : 0;
+        if (pv) {
+            static unsigned pn;
+            if (pn < 16u)
+                fprintf(stderr, "  [POOL] #%u this=%08X free=%08X\n",
+                        pn, edi, MEM32(edi + 0x18));
+            pn++;
+        }
+    }
     esi = MEM32(ebp + 8);
     eax = MEM32(edi + 0x18);
     _fb = (uint32_t)(0x17) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
