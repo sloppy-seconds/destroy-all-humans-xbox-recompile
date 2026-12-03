@@ -3371,3 +3371,37 @@ pointer got there*. Settling it needs an instruction-level trace of the write to
 `0x1E9164` -- the register that supplied the destination address and where it came from
 -- not another watchpoint. That is a different and heavier instrument than anything used
 so far, and it is the honest next step rather than a guess at one.
+
+## Register-level trace: blocked by the build, not by the problem
+
+The watchpoint fired five times, but every guest register read back as `?` -- the
+recompiler's guest register globals are optimised out at `-O2`, so gdb cannot see the
+dataflow context that would say which register supplied the destination address.
+
+What the hits did show: the writers are not one function. This run's stack is
+
+    sub_001F6D16 (recomp_0048.c:23846)
+      <- sub_001F6F0C <- sub_001F0D51
+
+where the earlier run showed `sub_001F25EB`. The line in question is a pair of byte
+writes:
+
+```c
+MEM8(esi + 0x25) = LO8(ebx);
+MEM8(esi + 0x24) = LO8(eax);
+```
+
+so `esi` sits near `0x1E9140` -- inside the D3D device object, from an audio routine,
+repeatedly. Multiple distinct audio functions reaching the same D3D-owned field is not
+what a single bad pointer looks like; it looks like two subsystems were handed the same
+static region.
+
+**The blocker is concrete and small:** guest registers are invisible to the debugger.
+Making them visible (a `noinline`/`used` accessor, or building the recomp translation
+units with `-Og`/`-fno-optimise-globals-and-locals` under a debug flag) would let a
+watchpoint print the register that produced each write, which is the only way to answer
+"how did this pointer get here" without hand-tracing generated code.
+
+That is a build change with a clear payoff, and it is where this line of work now
+gently stops: every remaining question is answerable, but each needs a new instrument
+rather than another run of an existing one.
