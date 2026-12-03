@@ -3405,3 +3405,48 @@ watchpoint print the register that produced each write, which is the only way to
 That is a build change with a clear payoff, and it is where this line of work now
 gently stops: every remaining question is answerable, but each needs a new instrument
 rather than another run of an existing one.
+
+## The dataflow answer, obtained by reading the code instead of instrumenting it
+
+The build change turned out to be unnecessary, and the register probe was unnecessary
+too: `nm` shows no `eax` symbol at all -- the guest register globals are not emitted --
+but the generated source names the destination register outright. `sub_001F25EB` is a
+doubly-linked-list insert:
+
+```c
+eax = MEM32(esp + 4);        // arg0 = the node being inserted
+ecx = MEM32(esp + 0xC);      // arg2 = the list position
+edx = MEM32(ecx);
+MEM32(eax + 4) = ecx;        // <-- the watched write lands here
+MEM32(eax)     = edx;
+MEM32(ecx + 4) = eax;
+...
+MEM32(eax + 0xC) = 0;
+MEM32(eax + 8) = ecx;
+```
+
+The watched address is `eax + 4`, and the watchpoint said the written address is
+`0x1E9164`, so **the node being inserted is the static at guest `0x1E9160`** -- inside
+the region `D3D_g_pDevice` (`0x1E8970`) owns, and four bytes below the field D3D reads
+as its visibility report-table pointer.
+
+So the collision is exact and now fully described:
+
+- XDK audio inserts a list node at static `0x1E9160`, writing `Flink`/`Blink` at
+  `0x1E9160` and `0x1E9164`.
+- D3D reads a pointer from `D3D_g_pDevice + 0x7D4 + 8*4 = 0x1E9164` and uses it as the
+  base of its visibility report table.
+- Therefore D3D's "report table" is an audio list node, and the polled done field at
+  `0x80D8502C` is whatever the audio list put there.
+
+**The one remaining question, now genuinely narrow:** is `dev + 0x7F4` inside the XDK's
+D3D device object, or past the end of it? If the device object is smaller than `0x7F4`
+bytes, then `0x1E9160` legitimately belongs to audio and the fault is in how the
+recompiler lifted `MEM32(ecx + edx*4 + 0x7D4)` -- a wrong base or a wrong index scale.
+If it is larger, then two XDK statics really do overlap and the fault is in our memory
+image. That distinction needs the XDK device-object layout, which is a documentation or
+Ghidra-layout question, not another trace.
+
+**Method note:** I proposed a build change to expose guest registers to gdb. It was not
+needed -- the generated code already states which register holds the destination, and
+reading it was one command. Instrument what the source cannot tell you, not what it can.
