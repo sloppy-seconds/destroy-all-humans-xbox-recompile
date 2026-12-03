@@ -3174,3 +3174,42 @@ bound has anything to do with it.
 
 That is a testable claim about a specific call: find what writes `0x1E8968` itself. If
 nothing does, or only a stub does, the device global was never properly installed.
+
+## Where the watchpoint line of investigation runs out
+
+Watching `0x1E8968` itself:
+
+    value at attach = 0x1E8970          <- already this value before anything we can see
+    writers: sub_001F25EB (recomp_0048.c:7544-7546), a list splice,
+             called from sub_001F295F -> sub_001EFB1D -> sub_001EC71F  (XDK audio module)
+
+A routine that splices list nodes writing to an address means that address is behaving
+like a **list head**. So the premise I have been carrying -- that `0x1E8968` is the D3D
+device global -- is not established. It may be an audio list head that the title's D3D
+code is reading as a device pointer, or a D3D global that audio code is overwriting,
+and the watchpoint cannot tell those apart either: it reports who writes an address,
+never what the address is *for*.
+
+**What is solid, independent of any interpretation:**
+
+1. The freeze is a guest busy-wait at 99.6% CPU inside `D3DDevice_GetVisibilityTestResult`, ~390k iterations, on guest slot `0x80D85020`, done field `0x80D8502C`.
+2. Our `GET_REPORT` handler executes and writes that done field to 0 correctly.
+3. XDK audio list code (`CMcpxAPU_ServiceDeferredCommandsLow` -> `sub_001F09B8`) splices nodes through the same four bytes.
+4. The field D3D treats as a report-table pointer (`0x001E9164`) is written by that same audio list code, and starts at 0.
+5. Both the report page and the audio nodes sit inside one ~57 MB title arena.
+
+Points 2 and 3 on one address are the bug. Everything else is the question of *why two
+subsystems share an address*, and that is a static-analysis question about the title's
+global layout -- which of `0x1E8968`, `0x1E9164`, `0x80D85000` is legitimately whose --
+not something more dynamic probing will settle.
+
+**Two measurement errors made and corrected in this section**, recorded because both
+were confident: a watchpoint aimed with `arg & 0xFF` instead of `arg >> 8` (wrong field,
+same answer by luck), and a "GET_REPORT never executes" claim generalised from one run
+where a gated counter printed nothing. The rule this keeps re-enforcing: a counter that
+prints nothing is not a measurement of zero.
+
+**Next phase, different tool:** the repo already has `tools/ghidra_naming/`. The right
+move is to name the XDK globals around `0x1E8968`/`0x1E9164` statically and find which
+subsystem the linker placed there, rather than continuing to infer ownership from write
+traces.
