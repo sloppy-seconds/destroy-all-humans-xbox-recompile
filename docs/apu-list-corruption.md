@@ -1980,3 +1980,232 @@ against the active render target).
 
 Note the object address moves between runs (heap shifts ~4 KB): take it from the
 core's `rcx` at the faulting frame, not from a log.
+
+---
+
+# The walk past PUT, and the red square (later session)
+
+Started as a rendering bug: on the destination-select screen a flat red square
+appears where the reference shows an orange-and-green triangle marker, and a
+space-station graphic and a photoreal Earth appear elsewhere. It ended at the
+pushbuffer walk. The rendering bug is a symptom; the fault is the same family as
+the crash.
+
+## The causal chain, with the measurement for each link
+
+1. **The walk runs ahead of `DMA_PUT`.** `DAH_FUNCLOG=1` samples `get`/`put`
+   every 1024 method calls (`[LAG]`). In one run, 1,302 of 16,257 samples -- 8%
+   -- had `get` ahead of `put`. Median lag when healthy was 14,803 words.
+2. **Stale ring bytes are decoded as commands.** Every bad write below sat in
+   that 8%. The bytes at the header address read as zeros by the time the block
+   was mid-execution, i.e. the producer had already lapped and overwritten them.
+3. **A phantom block auto-increments into state registers.** Caught red-handed:
+   header at `0x013E00D8`, method `0x0194` (`SET_CONTEXT_DMA_COLOR`, a
+   single-word method), count 109. Word 106 lands on
+   `0x194 + 106*4 = 0x33C` = `SET_ALPHA_FUNC`. Other runs showed method `0x01B8`
+   count 118 and `0x01E8` count 130 -- same shape.
+4. **`SET_ALPHA_FUNC` is clobbered with a non-comparison value** that varies run
+   to run on a screen proven deterministic: `0x100B80`, `0x7B0217`, `0x23D0E0E`.
+   The title's only legitimate writes are `0x207` (ALWAYS) and `0x204` (GREATER),
+   twice per run.
+5. **The alpha test degenerates to always-pass**, so nothing rejects a texel that
+   should be rejected.
+6. **A transparent red plate draws opaquely.** The marker rectangle is a 32x32
+   quad at bbox 348,196 sampling `0x8394D800` (`fmt 0x12`, LIN_A8R8G8B8) with
+   **blending disabled**. The sampler returns `0x00FF3C00` -- **A=0, RGB =
+   255,60,0** -- which is the observed red, to within rounding of the measured
+   rgb(253,60,0). Alpha 0 with `ref=64` and a `GREATER` test would have rejected
+   every texel and the marker would have survived, which is what xemu shows.
+
+The marker art itself is intact: `0x8395E800` (64x64) holds the orange triangles,
+the green triangle cluster and the magenta alien head -- the last of which
+explains the "DAH graphic" artifact. Its UVs are correct. Nothing was missing or
+mis-decoded; the plate was simply painted over it.
+
+## Two real bugs found and fixed (committed)
+
+- **`alpha_test_pass()` never matched anything.** It switched on the raw
+  `NV097_SET_ALPHA_FUNC` parameter against GL enums `0x200..0x206`. xemu stores
+  `parameter & 0xF` into `NV_PGRAPH_CONTROL_0_ALPHAFUNC` (mask `0xF00`); the
+  field is the GL comparison minus `0x200`, so 0=NEVER .. 7=ALWAYS. No value the
+  guest writes could match, so the alpha test was ALWAYS for every title. Fixed
+  by masking first. Neutral here (this title writes 7), latent elsewhere.
+- **`raster_triangle()` flat-colour limitation documented.** It takes one colour
+  for the whole triangle and cannot render per-vertex colour. It is dead code for
+  this title (a one-shot print in `raster_indexed` produced zero output); the
+  vertex-program path interpolates `d0`/`d1`/fog/texcoords per pixel, as xemu's
+  pixel shader does (`v0 = pD0`). Commented so nobody chases it again.
+
+## Three attempted fixes for the walk, all rejected -- and what each ruled out
+
+1. **Bound by the learned ring extent** (`pb_in_ring`, min/max of observed PUTs
+   with 64 KB slack). Ineffective and slowing: the learned extent spans nearly
+   the whole ring, so it permitted the very overrun it was meant to catch.
+2. **xemu's rule verbatim** (`return get >= put`, no wrap exemption). Stalls at
+   flip 203 versus ~1300 healthy. xemu can afford it because its pusher *is* the
+   hardware pusher, reading live `DMA_GET`/`DMA_PUT` over a DMA region that
+   carries a length. Our walker reconstructs the stream by following
+   `CALL`/`JUMP`, and the toolkit's own docs note D3D "patches commands the
+   executor had already passed" and that the walker "publishes its position
+   before every command, and finishes on PUT". Mid-kick the walk legitimately
+   traverses regions PUT has not reached.
+3. **Reject blocks opening on a single-word method** (`0x0190..0x02BC`, count >
+   1). Catastrophic: 620,344 blocks flagged, zero frames. Multi-word blocks in
+   that region are routine traffic; the method table does not license the
+   inference.
+
+The common failure: every locally-constructible discriminator -- traffic
+statistics, producer position, method semantics -- is ambiguous between "the
+producer lapped us and the tail is still to run" and "we overran into stale
+ring". The only thing that separates them is the ring's true extent, which xemu
+gets for free from `dma_len`.
+
+## References to use, and the limit of copying xemu
+
+Both references are in-tree and should be consulted before any new probe or fix
+(the standing rule):
+
+- **`references/xemu-src/hw/xbox/nv2a/`** -- `pfifo.c` is the pusher loop
+  (`if (dma_get_v == dma_put_v) break;` and `num_words_available = put - get`);
+  `pgraph/pgraph.c` is the authoritative method handler for every NV097 method
+  (this is how `SET_ALPHA_FUNC` was found to be `parameter & 0xF`);
+  `nv2a_regs.h` gives method numbers and `pgraph/methods.h.inc` gives
+  `DEF_METHOD_RANGE` widths, which is the only trustworthy answer to "can this
+  method take a block?".
+- **`third_party/xboxrecomp/docs/technical/pushbuffer-executor.md`** -- the
+  toolkit's own contract for the walker, including why GET and PUT are not
+  simply ordered. `nv2a_pb_scan.c` is upstream toolkit code, so a defect here is
+  plausibly an upstream report, but our `46b65c5` rewrote the header decode on
+  top of it and we default the DMA walk on, so attribution is shared.
+
+**Why xemu's approach cannot be copied exactly.** xemu's pusher *is* the hardware
+pusher. It reads live `DMA_GET`/`DMA_PUT` registers over a DMA region that
+arrives with a length (`dma_len`), so GET structurally cannot pass PUT and the
+end of the ring is a fact about the channel. Our walker is an offline
+reconstruction: it follows `CALL`/`JUMP` rather than fetching sequentially, the
+title publishes `DMA_PUT` lazily at kick boundaries, and the toolkit docs record
+that D3D "patches commands the executor had already passed" while the walker
+"publishes its position before every command, and finishes on PUT". Mid-kick the
+walk is therefore legitimately ahead of PUT. Measured: applying xemu's rule
+verbatim stalls the game at flip 203 against ~1300 healthy.
+
+What *is* transferable is the principle rather than the code: **the bound must be
+a property of the channel, not a statistic about observed traffic.** Every
+traffic-derived discriminator tried above failed for that reason.
+
+## The plan: follow xemu's chain, and implement as much of it as we can
+
+xemu's pusher gets its ring bounds in three steps, and none of them are
+privileged:
+
+```c
+/* 1. one PFIFO register -- an offset into RAMIN */
+dma_instance = GET_MASK(pfifo.regs[NV_PFIFO_CACHE1_DMA_INSTANCE /*0x122C*/],
+                        NV_PFIFO_CACHE1_DMA_INSTANCE_ADDRESS /*0xFFFF*/) << 4;
+
+/* 2. load the DMA object the title built (3 words, in RAMIN) */
+flags = word0;   /* NV_DMA_CLASS, NV_DMA_TARGET, NV_DMA_ADJUST */
+limit = word1;
+frame = word2;   /* address = (frame & NV_DMA_ADDRESS) | adjust */
+
+/* 3. the region is [address, limit] -- that is dma_len */
+```
+
+`pfifo.c` then does `if (get == put) break;` and consumes at most `put - get`
+words, so GET structurally cannot pass PUT. That is the property our walker
+lacks.
+
+**The one input we do not have is RAMIN's base.** `nv_dma_load` indexes
+`ramin_ptr + dma_instance`, and xemu never has to locate RAMIN because it owns
+it -- `memory_region_init_ram(&d->ramin, "nv2a-ramin", 0x100000)` -- with the
+guest reaching it through the PRAMIN aperture. We have one flat guest-RAM buffer,
+so RAMIN is wherever the XDK reserved it, and `0x122C` gives an offset into a
+region whose base we do not know. That is exactly the wall the RAMIN/RAMHT
+investigation above hit.
+
+So the work, in order:
+
+1. **Establish RAMIN's base by a principled route** -- the PRAMIN aperture
+   register, or the Xbox memory map -- not by blind search. The earlier search
+   (16,383 aligned bases for a RAMHT producing handle `0x1D78`, zero fits) was
+   the wrong method, and given the game must have built these objects, the null
+   result most likely indicts the search rather than the absence of a channel.
+2. **Read `NV_PFIFO_CACHE1_DMA_INSTANCE` (`0x122C`)** and load the DMA object
+   with xemu's exact field extraction.
+3. **Validate against an external fact** (Rule 10): the object's
+   `[address, limit]` must contain every observed `DMA_PUT` and `DMA_GET`. That
+   is the check that says we found the right object, and it is not
+   self-consistency.
+4. **Then bound the walk by it.** With real bounds, `pb_at_put`'s wrap exemption
+   becomes safe -- "all the way round" means the ring's top instead of the
+   `0x0FFFFFFC` mask -- and GET past the top is an unambiguous error.
+
+One observation to confirm early: observed `DMA_PUT` values sit around
+`0x0133xxxx`-`0x014Cxxxx`, which is main RAM, so the pushbuffer itself is not
+inside a separate 1 MB RAMIN the way xemu models it. If the pushbuffer channel's
+DMA object describes a region in main RAM, the base question may be simpler than
+the PRAMIN aperture suggests.
+
+**What is transferable is the principle, not just the code: the bound must be a
+property of the channel, not a statistic about observed traffic.** Every
+traffic-derived discriminator tried above failed for that reason.
+
+## Where the next session should start
+
+Start at the plan above: establish RAMIN's base, read `0x122C`, load the DMA
+object, validate against observed PUT/GET, then bound the walk. Do not start by
+inventing another discriminator -- three were tried and each failed for the same
+structural reason.
+
+Also still open: the residual ~400 s crash. State corruption this broad -- blend
+enables, depth, alpha, DMA handles all overwritten with garbage -- is a credible
+route to it, so these may be one bug, not two.
+
+## Instruments added (committed, all env-gated)
+
+- `DAH_FUNCLOG=1` -- logs every `SET_ALPHA_FUNC`/`SET_ALPHA_REF` write; on a
+  non-comparison value it prints the delivering header (address, method, count,
+  word index), current `get`/`put`, the raw 12 words at the header address, the
+  preceding 24 calls and the 10 that follow. Plus `[LAG]` sampling.
+- `DAH_VTXPROBE=1|<file>` -- per-triangle state in the xf raster path: bbox,
+  texture offset/size/format, resolved texcoord attribute, per-vertex `d0`, UVs,
+  alpha-test/blend state, and the texel sampled at the centroid (this is what
+  identified the plate's colour as texture content). `DAH_VTXPROBE_BOX=x,y,r`
+  filters by screen position, `DAH_VTXPROBE_RED=1` by vertex colour. Sample
+  coordinates are clamped to the texture extent -- unclamped they read past the
+  allocation and fault for real.
+- `DAH_TEXDUMP_AT=0xADDR,...` -- dumps named texture addresses on bind. This is
+  what found the marker atlas: the first-use registration path never noticed it,
+  so a 264-texture dump across all four stages was blind to exactly the texture
+  that mattered. **Any conclusion of the form "no texture contains colour X" is
+  only as good as the dump's coverage.**
+- Texture dump widened to all four stages, cap 40 -> 400; framebuffer dumps now
+  carry the flip number so a frame and the draws that produced it line up.
+
+## Methodological notes
+
+- **A dump that composites alpha over grey cannot distinguish "grey texture" from
+  "fully transparent texture".** That single artifact cost most of a session:
+  the plate's red was in the texel the whole time, hidden by the dump's own
+  compositing.
+- **Report exit codes.** Several runs were described as "dying" when `timeout`
+  had killed a healthy process (exit 124). Frame counts alone cannot tell a
+  killed run from a crashed one.
+- **A bbox filter is a screen region, not a screen identity.** It matched
+  unrelated hanger triangles at the same coordinates and produced a confident
+  reading of the wrong frame.
+- **Wall-clock gating repeatedly missed the screen of interest**; position and
+  colour filters replaced it.
+
+## Reproducing the destination-select repro
+
+```
+RECOMP_HEADLESS=1 DAH_FUNCLOG=1 DAH_VTXPROBE=1 DAH_VTXPROBE_BOX="376,186,45" \
+  DAH_RAM_ACK=0x80774810:3 DAH_GPU_SDL3=1 RECOMP_VBLANK=immediate \
+  RECOMP_KEY_PRESS='0x0D:120:12000:6' ./build/dah_recomp
+```
+
+Six Enter presses at 12 s intervals reaches destination select via LOAD GAME on
+an existing save. The screen is deterministic across runs -- which is precisely
+why a register that varies between runs is evidence of a framing fault rather
+than a state difference.
