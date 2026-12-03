@@ -2672,3 +2672,46 @@ the destination plate verified absent from dumped frames. The original fault, wh
 was the headline of the first session, is gone at the durations tested. The residual
 clobbers remain, at an order of magnitude below the original rate, and no longer
 produce a crash at these durations.
+
+## 15 minutes, twice
+
+    marathon, 2 x 900 s:  2 OK, 0 freeze, flips 6004 and 5835, clobbers 11 and 14
+
+Twenty-three runs since the PUT bound became the default, longest at fifteen
+minutes and 6,004 flips, none crashed and none frozen. The residual clobbers scale
+roughly linearly with duration -- about one per 65 s -- which is what a steady
+background rate looks like and not what a run that is degrading looks like.
+
+## Two upstream patches prepared, and one fabricated number caught
+
+With the submodule rebased onto clean upstream ancestry, two fixes isolate onto
+branches off `v0.18.0` and both build standalone in a separate worktree:
+
+- **`upstream/ac97-reset-bit`** -- one commit, 29 lines. Cherry-picked with a
+  conflict resolved by *removing* a dependency: the original version stored through
+  `g_ac97_mem`, which comes from a different commit and does not exist at v0.18.0,
+  so the patch was rewritten to express the reset-bit masking with the plain store
+  upstream has. The fix does not need the `/proc/self/mem` path; that was an
+  entanglement, not a requirement.
+
+- **`upstream/pushbuffer-header-mask`** -- one commit. v0.18.0's code tests
+  `(w & 0x00030003) == 0` while its own header comment, lines 15-16, documents
+  `(w & 0xE0030003)`. The code and the comment disagree and the code runs. Note the
+  trap in fixing it: a bare narrowing to `0xE0030003 == 0` would newly *reject*
+  non-increasing headers, which the old over-wide mask accepted by accident, so both
+  patterns are matched explicitly.
+
+**A measurement in the mask patch's commit message was invented, and is corrected.**
+It claimed "bad targets 144 -> 0, crash 5/6 -> 0/6". The documented A/B says
+something different: with `RECOMP_DISPATCH_GATE=1` on both arms, baseline was 6/6
+crashed, and with the mask fixed 5 of 6 survive 200 s with the frame counter still
+advancing, bad targets settling at 10-17 per run. The numbers were reconstructed
+from a summary rather than read from the table, and the reconstruction was wrong.
+The commit was amended before it could be sent anywhere.
+
+The AC97 patch's numbers were checked the same way and do hold: 12 gate-off logs
+(`ac97b` + `ac97fix`) with zero stalled frame counters, against the 4-of-12 freeze
+rate recorded above for the same configuration without the fix.
+
+This is rule 11 pointed at my own output. A figure copied from a summary of
+measurements is not a measurement.
