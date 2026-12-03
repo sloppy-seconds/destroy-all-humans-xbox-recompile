@@ -2715,3 +2715,36 @@ rate recorded above for the same configuration without the fix.
 
 This is rule 11 pointed at my own output. A figure copied from a summary of
 measurements is not a measurement.
+
+## The oracle's premise, tested — and a rule that freezes runs for a reason I don't know
+
+The residual argument rests on those blocks being impossible. That had never been
+checked. The sequential parse now censuses the methods that actually clobber:
+
+    [ARITY] sequential parse says: 0194:- 0198:- 0x019C:- 01A4:- 01B4:- 01D0:-
+                                  01D4:- 01E0:- 01E8:- 0204:- 0244:- 0324:-
+
+`0x0198`, `0x01D4`, `0x01E8`, `0x0204`, `0x0244` appear nowhere in the title's
+committed pushbuffer, as a block or as a single word. They are not methods this title
+emits, so the walk really is mis-parsing and the alpha_func oracle is measuring a
+genuine clobber. Two methods — `0x020C`, `0x0210` — do show `BLK`, so a minority of
+clobber events are legitimate block writes and the raw count is somewhat inflated.
+Not most of them. Worth the test: had the census shown `BLK` across the board, the
+whole residual would have been an artefact of the oracle.
+
+That census implies a better rule than the single/block split, which only flags
+methods with positive evidence of single-word-ness and so treats "the title never
+emits this method at all" as innocent — precisely the case that matters.
+`DAH_PB_ARITY=unknown` inverts it and truncates instead of resyncing.
+
+**It freezes every run: 6 of 6, at 534–795 flips,** against 1 of 2 for control at the
+same duration and 0 of 3 for the pre-edit binary. It reports `arity=0` — the rule
+never fired — with `escape=1`, so the walk barely ran. The code path is inert when it
+does not fire, which is what makes this uncomfortable rather than merely negative:
+something about enabling the mode stops the walk, and it is not the rule I wrote.
+Rejected, gated off, and left on the record as an open question rather than a closed
+negative.
+
+Also corrected here: an earlier claim in this session that the walk running "67% ahead
+of PUT" was a regression. It is not — pre-edit runs show 58–74%. The walk legitimately
+runs past PUT most of the time; that is the ambiguity the modular bound cannot resolve.
