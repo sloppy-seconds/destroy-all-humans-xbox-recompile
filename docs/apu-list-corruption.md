@@ -3025,3 +3025,65 @@ is whatever the allocator left there.
 initiate a visibility query, if not `GET_REPORT`? Answering it means finding the write
 that initialises the table at `0x80D85000` -- a memory write-watch on that page, which
 is a different instrument again and the genuine next step.
+
+# The two bugs are one bug: the APU list and the D3D visibility report page overlap
+
+A hardware watchpoint on the polled done field (`xbox_GetMemoryOffset() + 0x80D8502C`,
+passed through the runtime's own SIGSEGV handling so gdb does not swallow the fault
+recovery) produced the answer immediately:
+
+```
+Old value = 4294967295   New value = 0
+#0 nv2a_pb_exec_method (param=30953504) at nv2a_pb_exec.c:5166     <- our GET_REPORT
+
+--- then, repeatedly ---
+#0 sub_001F09B8 at recomp_0048.c:767
+#1 CMcpxAPU_ServiceDeferredCommandsLow at recomp_0048.c:2087
+#2 CDirectSound_DoWork at recomp_0047.c:9313
+#3 DirectSoundDoWork at recomp_0047.c:14158
+```
+
+Two things fell out, and the first corrects something written above.
+
+**1. `GET_REPORT` does execute.** Our handler is hit 1: it writes `done = 0` over the
+sentinel, correctly, per xemu's layout. The earlier "zero GET_REPORT executions" was
+wrong -- the gated counter printed nothing in one run and I generalised from that. The
+watchpoint is the better instrument because it does not depend on a counter compiled
+into one specific path.
+
+**2. The APU writes the same four bytes.** `sub_001F09B8` is a doubly-linked-list
+insert -- the generated code is the textbook `Flink`/`Blink` splice:
+
+```c
+edx = MEM32(ecx + 4);  MEM32(eax + 4) = edx;   // line 767: node->next = next
+MEM32(ecx + 4) = eax;                          // line 768: next->prev = node
+```
+
+`CMcpxAPU_ServiceDeferredCommandsLow` is inserting deferred-command nodes into a list
+whose storage **overlaps the D3D visibility report table at `0x80D85000`**. Every
+insert clobbers a report slot's `done` field.
+
+That single overlap explains both symptoms this branch has been chasing, and they were
+never two bugs:
+
+| symptom | mechanism |
+|---|---|
+| the freeze | an APU list insert overwrites `done` back to `0xFFFFFFFF`; the title polls a report that was delivered and then erased |
+| the APU list corruption crash | the GPU's `GET_REPORT` write lands inside APU list nodes -- the same overlap, opposite direction |
+
+The crash signature `edx = edi = 0x80D71294` and the report table at `0x80D85000` are
+~70 KB apart in the same region, which is what an allocator handing overlapping ranges
+to two subsystems looks like.
+
+**What this does not yet establish:** *which* allocation is the trespasser. The fix is
+not in the pushbuffer, the walk, or the report handler -- all three behave correctly
+against each other. It is in how guest memory is handed out: either the APU's deferred
+command nodes are being allocated inside a range D3D reserved for visibility reports,
+or the report table was placed over memory the APU claimed first. `arena-double-booking.md`
+already describes exactly this class of problem for the contiguous allocator's low
+reserve, so the mechanism is known; what is new is a concrete colliding pair of
+addresses and a watchpoint that proves it.
+
+**Next step:** find the allocation that returned `0x80D85000` and the one that returned
+the APU node storage, and compare their ranges. That is a question for the allocator,
+not the GPU.
