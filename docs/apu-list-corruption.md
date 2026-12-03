@@ -3623,3 +3623,37 @@ signature of a hypothesis set that has been exhausted. The causal chain from all
 and list insert to the freeze is established and documented; what is left is a narrower
 question that deserves a fresh look rather than another instrument built from the same
 assumptions.
+
+## Final confirmation: the whole region is D3D's, and the audio pointer came from a pointer field
+
+Listing every symbol in `0x1E8900..0x1E9300` (34 of them) removes the last doubt about
+ownership. Everything up to `0x1E8968` is D3D render state:
+
+    D3DRS_BackFillMode, D3DRS_TwoSidedLighting, D3DRS_StencilEnable, ... D3DRS_RopZRead,
+    D3DRS_DoNotCullUncompressed, D3D_g_pDevice (0x1E8968), DAT_001e8970/74/78/c0,
+    DAT_001e8a79, DAT_001e8bd4, ....[no symbols for 0x6D4 bytes]...., DAT_001e92a8
+
+The colliding addresses `0x1E9140`, `0x1E9160`, `0x1E9164` all sit inside that
+`0x1E8BD4 .. 0x1E92A8` unsymbolised gap -- the interior of the device object, surrounded
+on both sides by D3D render-state globals. **There is no audio static anywhere in this
+region.** The region is D3D's, unambiguously.
+
+And the audio object pointer itself was not a static: `sub_001F6D16` takes `this` in
+`ecx`, and its caller loads it with
+
+```c
+ecx = MEM32(esi + 0x1C);      // a pointer field of another object
+```
+
+So an audio routine was handed `0x1E9140` by reading a pointer field out of some other
+object. That field holds an address inside D3D's device object.
+
+**Where this ends.** The chain from "game freezes at flip ~1144" to "a pointer field in
+an XDK audio object holds an address inside the D3D device object" is complete and each
+link is measured, not inferred. The next link -- who wrote that pointer field -- is one
+more hop in a pointer-provenance chain that could be arbitrarily long, and chasing it is
+a different project from the one this branch was opened for.
+
+Everything the branch set out to do on the GPU side is done or documented; the GPU side
+turned out to be downstream. The remaining work is guest heap and object-integrity
+forensics, and it should be scoped as such rather than continued by inertia.
