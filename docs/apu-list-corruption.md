@@ -3450,3 +3450,40 @@ Ghidra-layout question, not another trace.
 **Method note:** I proposed a build change to expose guest registers to gdb. It was not
 needed -- the generated code already states which register holds the destination, and
 reading it was one command. Instrument what the source cannot tell you, not what it can.
+
+## Settled: D3D owns the colliding bytes; the audio write is corruption
+
+The narrowed question was whether `dev + 0x7F4` is inside the XDK device object or past
+its end. `sub_001DEE10` takes the device as `this` and dereferences `this + 0x1C20`, so
+if that offset holds a real device field, the object spans well past `0x7F4`. Read at
+runtime:
+
+    dev+0x24   = 0x812ed000   <- the pushbuffer ring (physical 0x012ED000)
+    dev+0x7F4  = 0x80d85000   <- the bogus "report table" pointer
+    dev+0x1C20 = 0xfd800000   <- the NV2A register block (Xbox MMIO base)
+
+Two legitimate, recognisable device fields at `+0x24` and `+0x1C20`. **The device object
+spans at least `0x1C20` bytes, so `dev + 0x7F4` is squarely inside it and belongs to D3D.**
+
+That closes the question that opened the collision:
+
+- D3D legitimately owns `0x1E9164`.
+- XDK audio inserts a list node at `0x1E9160`, inside the D3D device object.
+- Therefore the audio write is **memory corruption**, not a legitimate shared layout.
+- The node address is not a plausible audio static -- it is in the middle of D3D's
+  object -- so the caller's `arg0` was derived from something already wrong: an
+  uninitialised or overwritten list head/`Flink` in the audio module.
+
+**Where the investigation now stands, in one paragraph.** The freeze and the APU crash
+are one bug: audio list code splices nodes through the D3D device object, four bytes
+below the field D3D uses as its visibility report-table pointer, so D3D reads an audio
+list pointer as a report table and polls a done flag that is really list data. The
+pushbuffer walk, the report handler and the PUT bound all behave correctly; they were
+the wrong bug. The remaining question is upstream of everything measured here: what
+hands the audio deferred-command path a pointer into the middle of the D3D device
+object.
+
+**Correction to the plan, twice over.** The last three questions each resolved by
+reading generated code or reading live memory -- not by building a new instrument. The
+proposed gdb register exposure, and any further watchpoint, would have answered nothing
+that one `printf` of `dev+0x1C20` did not.
