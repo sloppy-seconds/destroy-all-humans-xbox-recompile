@@ -5,6 +5,37 @@ the SIGSEGV that ends a play session after entering the hanger, what the core
 dump actually shows, and what has been ruled out. Everything below is a
 measurement; the inference is labelled as such.
 
+### How to read this document
+
+It is a working log, not a writeup: ~1,700 lines recording the order things were
+learned, including six conclusions that were later withdrawn. Sections that were
+superseded carry **SUPERSEDED** or **RETRACTED** in their heading and a note
+pointing at what replaced them — if you are reading linearly, trust the later
+section.
+
+If you only want the outcome:
+
+- **Root cause:** the pushbuffer header test used `(w & 0x00030003)` where hardware
+  uses `(w & 0xE0030003)`. Three bits. Guest pointers decoded as method headers,
+  each consuming `count` parameters and desyncing the walk. xemu's `pfifo.c:402`
+  had this right from the start.
+- **Crash mechanism:** a desynced walk produced a surface whose geometry asked
+  614,400 bytes of a 307,200-byte allocation ending exactly where the DSOUND
+  arena begins — so our rasteriser painted over the title's audio list.
+- **Fix:** five changes together (header mask, `count == 0`, exact-word `RETURN`,
+  allocation-extent bound, three guards). Within a 200 s window: 0/6 → 18/18 alive
+  with the dispatch gate on, 12/12 with it off.
+- **Not fully fixed:** at 400 s, 1/3 runs still crash with the *same* DSOUND-list
+  corruption. The guarded overflow is gone; a second route remains, most likely
+  `dma_resolve()`'s guessed DMA frame putting a legitimate-looking write inside
+  the audio arena. **Update:** that suspect was later argued against — no base in
+  system RAM validates the handle `dma_resolve()` was guessing about, so the
+  parameter was likely never a handle. The residual's cause is still open. See "The crash is not fully fixed".
+- **Still open:** the desync itself. Non-fatal now; characterised as multi-buffer
+  flow-following, with five explanations tested and rejected.
+- **Method rule:** cross-reference `references/xemu-src` *before* writing a probe.
+  Six in-band detectors failed because they graded this decoder's own parse.
+
 ## The crash
 
 Fatal `SIGSEGV`, re-raised by our own fault handler (so it appears in the log as
@@ -62,7 +93,7 @@ Every value is `0xFFrrggbb` and R, G, B step down together: a smooth grey-blue
 continues backwards at least 320 bytes without a break, and ends forward at
 `0x80D7140C`. The node address is in the middle of a large pixel buffer.
 
-## The inference — SUPERSEDED, see "Revised" below
+## The inference — SUPERSEDED, see "Root cause" below
 
 The value stored in the list head is a plausible guest RAM pointer, not pixel
 data. So the head was not scribbled over with garbage — it was handed a node
@@ -75,7 +106,87 @@ allocation. This is the shape `arena-double-booking.md` described — retracted
 there for the `0xDEBE9` lift bug, which was a different fault, but possibly
 correct for this one.
 
-## Revised: the head is stale, not the allocator double-booked
+## Root cause: our own CPU rasteriser paints over the APU list
+
+The writer was caught with a hardware watchpoint on the guest word, gdb attached
+to the live process (`tools/watch_clobber.gdb`, `tools/watch_run.sh`). One hit,
+full backtrace:
+
+```
+=== CLOBBER guest=0x80D580F4 value=0xFF000913 ===
+#0  put_pixel (bpp=4, x=381, y=239, argb=4278323476)  nv2a_pb_exec.c:1572
+#1  xf_rows                                        nv2a_pb_exec.c:2839
+#3  xf_rows_parallel                               nv2a_pb_exec.c:3056
+#5  raster_batch_program                           nv2a_pb_exec.c:3568
+#7  draw_primitive                                 nv2a_pb_exec.c:3744
+#9  nv2a_pb_exec_method                            nv2a_pb_exec.c:4539
+#11 pb_consume (put=20703540)                      nv2a_pb_scan.c:302
+#13 nv2a_ack_thread                        xbox_memory_layout.c:1845
+```
+
+`4278323476 = 0xFF000913` is ARGB: alpha `FF`, a dark blue. The bytes the core
+dumped were read as "16-bit PCM pairs" in one place and "gradient pixels" in
+another. They are pixels, and **we wrote them**. There is no allocator in this
+fault at all — no freed node, no recycled block, no double-booking. The
+"vtable" slot was overwritten with rendered pixels by our own software
+rasteriser, on the GPU executor thread, while the title was using the object.
+
+### How the rasteriser got that address
+
+Three links, each with evidence already in the ordinary log:
+
+1. **The pushbuffer scan desyncs and a pixel word is consumed as a method
+   parameter.** `NV097_SET_SURFACE_COLOR_OFFSET` is stored with no validation
+   whatsoever (`nv2a_pb_exec.c:4447`, `s_gpu.color_offset = param;`).
+   `pb_bad_target()` guards CALL/JUMP/RETURN *targets*; it never looks at
+   parameter values. The proof is in a normal run's log, no extra
+   instrumentation:
+
+   ```
+   [GPU] skipping clear on unusable surface va=0xFF040404 65289x65287 pitch=1542 bpp=4
+   [GPU]   of the rest: x -3271761..8039174 y -4876425..6683340 z 0..1.04857e+06
+   ```
+
+   `0xFF040404` is an ARGB pixel, not a surface address, and a 65289-pixel-wide
+   clip cannot live in a 1542-byte pitch. Surface state only gets that shape by
+   being read out of pixel data. The vertex ranges are the same desync showing
+   up in vertex parameters.
+
+2. **`dma_resolve()` then maps the garbage into guest RAM with confidence.**
+   Its first branch is `if (offset < xbox_ContiguousAllocatedBytes()) return
+   XBOX_CONTIG_BASE + offset;`, and the comment calls this "not a guess". It is
+   a guess for exactly this case: it proves *some* contiguous allocation covers
+   the offset, not that this draw targets it. The title's audio buffers are
+   contiguous allocations too, so the one window contains both the real
+   framebuffers (`0x81094000`, `0x811C0000`) and the DSOUND arena
+   (`0x80D58000`).
+
+3. **The raster path had no unusable-surface guard.** `surface_begin_batch()`
+   checked only `surface_hits_image()` — image, thread stacks, out-of-range.
+   `0x80D58000` is an ordinary in-range guest address, so it passed, and
+   `put_pixel()` painted over live list nodes. The clear path in
+   `src/dah_gpu_sdl3.c` already refused exactly this shape (`surface_ok()`,
+   `"skipping clear on unusable surface"`); the draw path never got the same
+   check.
+
+### Why the earlier retraction pointed the wrong way
+
+The retraction table said *"GPU-path corruption — the CPU rasteriser crashes
+identically"*, and that was read as exonerating the GPU path. It is the
+opposite: "the CPU rasteriser crashes identically" is precisely what our own
+rasteriser writing the bytes predicts. The observation was right and the
+inference from it was backwards, which is why this survived so long.
+
+### The DISPATCH gate result, re-read
+
+`RECOMP_DISPATCH_GATE=1` leaves the crash rate unchanged (gate off: 4 FREEZE + 2
+APUWALK in 6 runs; gate on: 6 APUWALK, 0 FREEZE). That is now explained rather
+than puzzling: the gate fixes the AC97 freeze and has nothing to do with the
+corruption, because the corruption was never a concurrency bug. It also removes
+the last support for the race theory, which is why the crash looked "deterministic
+under a serialising gate" — it was always deterministic.
+
+## Revised: the head is stale, not the allocator double-booked — ALSO SUPERSEDED
 
 A transition log on the three list heads (log only changes, at the walk entry)
 shows the head being set to `0x80D71348` — the same address that read as pixels
@@ -90,11 +201,10 @@ to the previous node. Across a longer run the head alternates between two nodes,
 both valid, and stays valid through call 60 while the process later dies
 elsewhere.
 
-So the enqueue is correct. The block was recycled **after** being linked, while
-the head still pointed at it. Node blocks come from a small reusable pool
-(`0x80D58xxx` and `0x80D71xxx` alternate), so finding unrelated data at a former
-node address is expected once the block is freed — it is not evidence of an
-overlapping allocation.
+So the enqueue is correct. What was wrong is not when the block was recycled but
+that anything wrote pixels into it at all — see "Root cause" above. The
+`obj@-4c = 0x00239530` vtable seen at link time is the object *before* our
+rasteriser reached it.
 
 ### A second crash, same shape
 
@@ -118,7 +228,9 @@ Recorded so this is not re-derived.
 
 | theory | what disproved it |
 |---|---|
-| GPU-path corruption | CPU rasteriser crashes identically |
+| ~~GPU-path corruption~~ | **RESTORED, and it is the root cause.** The row read "CPU rasteriser crashes identically" and was taken as an exoneration. It is the opposite: our own `put_pixel()` was caught writing the bytes. See "Root cause". |
+| ~~allocator recycled a block a live pointer still named~~ | **RETRACTED.** There is no allocator in this fault. The bytes are pixels our rasteriser wrote, not recycled memory that happened to look like pixels. |
+| ~~the head is stale, not the memory~~ | **RETRACTED.** The head and the node were both fine until we painted over the node. |
 | ~~AC97 RR livelock is a sampling artifact~~ | **RESTORED — it is real.** See "Confirmed livelock" below. The 300-sample probe capped at 300 and never reached the failing pass. |
 | list grows until overflow | breaks at call 19 with a one-node list |
 | invalid guest thread registers | `XBOX_WORKER_STACK_BASE 0x00780000`, `XBOX_HEAP_BASE 0x00F80000` — both addresses valid in the emulated layout |
@@ -155,26 +267,1628 @@ Points worth having:
   clears both the written offset and a sweep of `0x10B..0x180 step 0x10`, which
   includes `0x17B`. So the clear *should* have covered this write.
 
-**Not yet answered:** why that one write left RR set. The write-side probe
-(`[AC97RR]`, pre/post clear, RR-setting writes only) has been re-added for
-exactly this correlation and has not yet been run against a frozen capture.
+**Answered — it did not.** The write-side probe was mis-wired: it sampled the
+deposited byte *after* the clear, so it could only ever report "cleared". With
+it fixed, 3557 RR-setting writes in one run all cleared correctly (`post=00`).
+The clear never failed.
+
+What actually happens is that **two title threads run the channel reset
+concurrently**, inside the region the title raised to `DISPATCH_LEVEL` precisely
+to make it exclusive:
+
+```
+[AC97W] tid=3620507 off=0x17B ok=1 dep=02 post=00 RR
+[AC97W] tid=3620507 off=0x11B ok=1 dep=02 post=00 RR
+[AC97W] tid=3620516 off=0x11B ok=1 dep=02 post=00 RR
+[AC97W] tid=3620516 off=0x17B ok=1 dep=02 post=00 RR
+[RROVERLAP] tid=3620507 entered while tid=3620516 still inside
+```
+
+Both threads reset the same two channels (`0x11B`, `0x17B`). The overlap
+detector — an atomic exchange on a shared tid across the write→read window —
+fired **5 to 18 times in every one of 6 runs**. Thread A's single hoisted read
+lands inside thread B's deposit→clear window and captures `0x02`, and because
+MSVC hoisted the load, A spins forever on that byte.
+
+On hardware `KfRaiseIrql(DISPATCH_LEVEL)` means one CPU, so the region *is*
+exclusive. Here IRQL is a per-thread number and nothing enforces it, so two
+threads run the "exclusive" region at once. `RECOMP_DISPATCH_GATE=1` makes the
+raise actually exclusive: **0/6 freezes against 4/6**, and every gated run
+passed the freeze zone. The toolkit already ships this gate; nothing in `docs/`
+mentioned it.
+
+### Measurement: the guard does not fix it
+
+> **Note, added later:** "does not fix the crash" is not "inert". The
+> per-containment ablation near the end of this document shows that removing these
+> guards degrades runs. They contribute to stability; they do not address the root
+> cause.
+
+The guard was built and measured over 10 runs (`TAG=guard`,
+`/var/tmp/dah-guard/`):
+
+```
+7 APUWALK / 2 FREEZE / 1 OK
+refusals per run: 0 8 0 6 14 2 3 0 2 0
+```
+
+It fires, and it fires on real desync state — e.g.
+
+```
+[GPU] REFUSING to rasterise: unusable surface va=0x81C701C7 clip 0+0 640x480 pitch=454 bpp=4 format=0x01C501C4
+[GPU] REFUSING to rasterise: unusable surface va=0x80D0D000 clip 0+0 640x480 pitch=1280 bpp=4 format=0x00000124
+[GPU] REFUSING to rasterise: unusable surface va=0x82250205 clip 513+514 545x546 pitch=516 bpp=2
+```
+
+— the second of which is a real 320x240 texture (`pitch=1280`) being rasterised
+with a 640x480 clip, which would run `0x4B014` bytes past its end and reach
+exactly the word the watchpoint caught. But five of the ten runs logged **zero**
+refusals, several of them crashing anyway, and the crash also moved site: run 2
+and 4 died at `sub_001F6FCC+0x318` under `DirectSoundCreate`, not
+`+0x16d` under `ServiceDeferredCommandsLow`.
+
+So the hypothesis "the corrupting batch has self-inconsistent geometry" is
+**falsified** for most runs. A desync that leaves a plausible pitch and clip but
+a base inside the title's heap passes every geometry check. Containment has to
+be at address resolution, not at geometry.
+
+Also checked and cleared: the depth path is **not** a second writer into guest
+RAM. `T->zb` is a host-side float buffer (`s_zbufs`, `nv2a_pb_exec.c:2418`), one
+per zeta offset, not guest memory. `put_pixel()`'s colour store is the only
+raster write into the guest address space.
+
+**Status of the guard:** it refuses batches that cannot be valid, so it is not
+wrong to keep, but it drops rendering and does not stop the corruption. Recommend
+making it log-only until the desync is fixed, so it becomes a desync detector
+rather than a partial fix. Left in the tree either way pending that call.
+
+## The desync, localised: the scan walks through thread stacks
+
+The `[PB] bad target` lines are already in every run's log and they say exactly
+what is happening. The scan decodes a word as a CALL/JUMP, follows it somewhere
+it should not go, then walks linearly from there:
+
+```
+[PB] bad target #3 0x1F800000 from word 0x3F800000 at 0x00B71354 (PUT 0x01415408); resync
+[PB] bad target #5 0x43675998 from word 0x4367599A at 0x00BA9000 (PUT 0x0134B9B0); resync
+[PB] bad target #1 0x04220420 from word 0x04220421 at 0x0132AC08 (PUT 0x014D7420); resync
+```
+
+Two things to read off this:
+
+* **the words are data, not code.** `0x3F800000` is the IEEE-754 float `1.0f`;
+  `0x43675998` is `231.35f`; `0x04220421`, `0x070E070D` are ARGB-ish. The scan is
+  decoding floats and pixels as method headers.
+* **where it went wrong.** The `at` addresses cluster at `0x00AFA400`,
+  `0x00AFF000`, `0x00B70FF0/FF4/FF8/FFC/0x00B71000 … 0x00B71354`,
+  `0x00BA8FE4..0x00BA9000` — consecutive words, walked linearly. The XBE image
+  ends at `0x0029FC20`, so this is **not** the image. `XBOX_STACK_BASE =
+  0x00780000` and `XBOX_HEAP_BASE = 0x00F80000`, so the whole cluster is inside
+  the **thread-stack region**.
+
+So the scan follows a flow word into a thread stack and then reads stack
+contents — return addresses and floats, which is exactly why `1.0f` shows up — as
+a command stream. The garbage surface state (`va=0xFF040404`, `pitch=454`,
+`format=0x01C501C4`) is what falls out.
+
+Frequency, from the same 10 guard runs: 0 resyncs in the two FREEZE runs (they
+froze before the GPU-heavy section), 7–17 in every other run, crashing or not.
+
+### The gap
+
+`pb_bad_target()` (`nv2a_pb_scan.c:227`) rejects a target only when
+`target >= PB_RAM_BYTES`, i.e. outside guest RAM entirely. A target inside a
+thread stack passes. `surface_hits_image()` already refuses exactly this for
+surfaces, with the comment *"The thread stacks sit just above the image. No
+surface lives there"* — the same rule was simply never applied to flow control.
+
+**Proposed fix, not yet applied:** extend `pb_bad_target()` to reject CALL/JUMP
+targets in `[XBOX_STACK_BASE, XBOX_HEAP_BASE)`. A pushbuffer is never on a
+thread stack, so unlike an image-region rule (some titles do keep static
+pushbuffers in a data section) this one has no plausible false positive.
+
+This is a toolkit-wide mechanism change affecting other titles, so it is
+proposed rather than applied.
+
+## Second measured fix: reject flow targets inside a thread stack — also does not fix it
+
+> **Note, added later:** load-bearing despite not fixing the crash — see the
+> per-containment ablation below (removing it produced a 391-flip run against a
+> 2,247+ baseline).
+
+Applied to `pb_bad_target()`: a CALL/JUMP target in
+`[g_xbox_stack_base, g_xbox_stack_base + g_xbox_stack_size)` is now refused, and
+the log names the reason.
+
+```
+[PB] bad target #2 0x00C800C4 (inside a thread stack) from word 0x00C800C6 at 0x013FF984
+[PB] bad target #3 0x00DF00E8 (inside a thread stack) from word 0x00DF00E9 at 0x0146FE28
+```
+
+10 runs (`/var/tmp/dah-pbfix/`): **8 APUWALK / 2 FREEZE / 0 OK**, against the
+7/2/1 baseline with the surface guard alone. It fires (0–7 rejections per run)
+and it changes nothing.
+
+### What the header history actually shows
+
+The word that trips it is not a float — it is a pointer-shaped value, and it is
+sitting **inside the ring**:
+
+```
+bad target #1 0x07670764 (outside guest RAM) from word 0x07670766 at 0x01376B04
+  earlier header 0x07670766 at 0x01376B04
+  earlier header 0x000417FC  at 0x01376AFC
+  earlier header 0x00041808  at 0x01376AF4
+  earlier header 0x40101800  at 0x01376AE0
+  earlier header 0x45BC1800  at 0x01376520
+```
+
+Decoding the NV2A headers (`[31:29]` subchannel, `[28:18]` count, `[17:2]`
+method):
+
+| word | subch | method | count | next header expected |
+|---|---|---|---|---|
+| `0x45BC1800` | 2 | 0x0600 | 367 | `0x520 + 368*4 = 0xAE0` |
+| `0x40101800` | 2 | 0x0600 | 4 | `0xAE0 + 5*4 = 0xAF4` |
+| `0x00041808` | — | — | — | **not a header, it is an address** |
+
+The first two line up exactly — `0x45BC1800`'s 367 parameters land the next
+header precisely where the history says it is. So **parameter counting is
+correct** for the big vertex upload. The drift begins at `0x01376AF4`, where the
+scan starts reading data words (`0x00041808`, `0x000417FC` — plain guest
+addresses) as headers, and two words later hits `0x07670766`, whose low bits
+`10` make it a CALL to `0x07670764`.
+
+So the bug is **misalignment inside the ring**: a method at or near
+`0x01376AE0` consumes the wrong number of words. The scan's own ISA decode is
+correct (low bits 0 = header, 1 = jump, 2 = call, 3 = return), and the flow
+targets it was following were legitimate ring addresses — `0x012ED000` repeated,
+which is a real CALL subroutine.
+
+### Where that leaves it
+
+Both containment attempts are measured and both are insufficient, and for the
+same reason: they act *after* the scan is already reading data as commands. The
+bug is upstream, in how many words a method near `0x01376AE0` is assumed to
+carry. `0x40101800` is subchannel 2, method `0x0600`, count 4 — the same method
+appears with count 367 and count 3 elsewhere in the same frame, so a
+variable-length method is the prime suspect.
+
+The next step that would actually close this is a ring dump from the last
+verified header to the failure point, compared word-by-word against what the
+title's own GET progression says it consumed. That is a dedicated investigation,
+not another containment.
+
+**Both fixes left in the tree, uncommitted.** Each rejects a state that cannot be
+valid, so neither is wrong to keep, but neither is a fix and both change
+behaviour for other titles — they should not be committed as though they were.
+
+## Third measured fix: the walk can run past PUT
+
+Both scan loops stopped on **exact equality** with PUT:
+
+```c
+while (s_get != put) {          /* and the same test in pb_consume() */
+```
+
+A CALL, a JUMP or a parameter skip that lands GET past PUT therefore never
+matches, and the walk keeps reading stale ring bytes after the producer pointer
+as commands. A ring dump (`DAH_PB_DUMP=1`, which prints the ring words leading to
+a bad target) showed 6 of 17 desyncs in one run sitting past PUT, the worst by
+`0x3530F0` bytes — 3.5 MB of stale ring decoded as a command stream.
+
+`pb_at_put(get, put, start)` now stops on `>=` when the walk started below PUT,
+and keeps the equality test when the ring legitimately wrapped.
+
+10 runs (`/var/tmp/dah-putbound/`): **5 APUWALK / 4 FREEZE / 1 OK**, against 7/2/1
+with the surface guard and 8/2/0 with the stack-target rule too.
+
+Two honest caveats:
+
+* **the past-PUT metric cannot confirm the fix.** 31 of 88 remaining bad targets
+  are still past PUT — the same 35% as before. But "past PUT" is only
+  pathological when `walk_start <= put`, and the log does not record
+  `walk_start`, so the ratio is not measuring what it looked like it measured.
+* **the crash rate is confounded too.** The two faults compete for the same
+  window: APUWALK went 7 → 8 → 5 while FREEZE went 2 → 2 → 4. Fewer crashes
+  means more runs live long enough to hit the AC97 spin. The only clean read is
+  with the freeze removed, i.e. `RECOMP_DISPATCH_GATE=1` so APUWALK is the sole
+  outcome — that control run is what decides whether any of the three fixes did
+  anything.
+
+## Control run: none of the three fixes did anything
+
+The crash-rate numbers above are all confounded, because APUWALK and FREEZE
+compete for the same window. With `RECOMP_DISPATCH_GATE=1` the freeze is removed
+and APUWALK becomes the only outcome, so the rate is readable:
+
+| build | gate ON result |
+|---|---|
+| no fixes (baseline) | **6/6 APUWALK** |
+| surface guard + stack rule + PUT bound | **10/10 APUWALK** |
+
+So the drop from 7–8 to 5 APUWALK in the un-gated runs was entirely the freeze
+count rising 2 → 4 to fill the gap. **All three changes are containment that does
+not contain.** They are each individually defensible — a surface that cannot
+exist, a jump into a thread stack, a walk past the producer pointer are all
+real bugs — but none of them is on the path that corrupts the APU list.
+
+What is established and what is not:
+
+* **established**: our rasteriser writes the corrupting bytes (`put_pixel`,
+  caught by hardware watchpoint); the surface state feeding it is garbage that
+  only pixel/stack data explains; `dma_resolve()` maps that garbage into the
+  window that holds the title's audio objects.
+* **not established**: which desync produces the garbage surface state. Three
+  candidate desyncs were found and fixed and none of them is the one.
+
+The remaining lead is unchanged and is the hard one: a method near `0x01376AE0`
+(subchannel 2, method `0x0600`, seen with counts 3, 4 and 367) consuming the
+wrong number of words, which puts the walk one word out of phase so that
+parameters decode as headers. Proving that needs the ring compared word-by-word
+against the title's own GET progression, which is a dedicated session, not
+another containment.
+
+## What the ring dump could and could not show
+
+`DAH_PB_DUMP=1` forward-parses the ring from 0x100 bytes before a bad target,
+ eating each header's declared parameters and marking the first header whose
+count does not hand off to the next plausible header. Result across 18 desyncs:
+15 `hdr PHASE` markers, 71 `hdr ok`.
+
+Two things came out of it, one useful and one a dead end:
+
+* **the window starts too late to find the origin.** The words before the first
+  `PHASE` marker are a ramp — `06DA06D9, 06DC06DB, 06DE06DD, 06E006DF …`, both
+  16-bit halves stepping by 2. That is an index or gradient array, not a command
+  stream. By the time a bad target fires the walk has been inside data for
+  hundreds of words, so the phase error began upstream of anything this hook can
+  see. Finding it needs the walk anchored at the last header it *executed*, not
+  a fixed window.
+* **the header decode is not the bug.** It looked wrong against the NV2A layout
+  I expected (`subch = (w >> 13) & 7`, `method = w & 0x1FFC` rather than
+  `(w >> 2) & 0xFFFF`). Checked before claiming it: the toolkit's convention is
+  method in bits 12:2 (to `0x1FFC`), subchannel in 15:13, count in 28:18, flags
+  in 31:29 — and it is self-consistent, since `nv2a_pb_exec_method` matches
+  `method == 0x1D70` (back-end semaphore release) and `0x0210` (surface colour
+  offset) through the same path. Separately, the earlier hand-check already
+  proved `count` is decoded correctly: the `cnt=367` upload lands the next
+  header exactly where the history says it is.
+
+So the phase error is real, it is upstream of every marker currently available,
+and it is not in the header field decode. Closing it needs a run anchored at the
+last executed header, or the ring compared against the title's own GET
+progression — a dedicated session.
+
+## The phase-origin search is invalid, and why that matters
+
+Widening the search to find the start that parses furthest before breaking did
+not localise the phase break. Every result was the same word:
+
+```
+[PB] phase origin 0x00B71338 parses to 0x00B732BC (fail at 0x00B71354)
+[PB]   last header 00B71338 3F800000 cnt=2016 m=0x0000
+```
+
+`0x3F800000` is the float `1.0f`. Its count field decodes to 2016, so a parse
+starting there "succeeds" for 2016 words before it can break — which means it
+wins a furthest-reach contest against any real header by construction. The
+heuristic is not noisy, it is **unsalvageable**: any data word with a large count
+field reaches arbitrarily far, so the metric selects garbage deterministically.
+
+The general lesson, worth keeping: **a pushbuffer has no self-describing phase.**
+Nothing in the stream distinguishes a header with a plausible count from a float
+whose exponent bits happen to look like one. Every approach tried here — surface
+geometry, flow-target validity, PUT bounds, parse-reach — assumes the parser can
+tell it is in phase from the stream alone. It cannot.
+
+The only thing that can answer this is **ground truth about where the ring
+starts and ends**: the DMA object's base and length as the title bound them, so
+the walk is confined to the real buffer instead of inferring its edges from
+`PUT` and a 256 MB mask. That is a different piece of work from anything above
+and it is where this should be picked up.
+
+## Fifth check: bound the walk to the ring itself — and what it proved
+
+The toolkit models no NV2A DMA memory object (no `SET_OBJECT`, no
+`DMA_CONTEXT`), so the buffer's edges are not stated anywhere. The title states
+them by using them, though: every `DMA_PUT` it writes is inside the ring, so the
+span of observed PUTs is a lower bound on the ring. The walk is now confined to
+that span with 64 KB slack each way.
+
+It fired, and it caught a real out-of-buffer walk:
+
+```
+[PB] walk left the ring at 0x016B016C (PUT span 0x012ED000..0x014EC6C4); resync
+```
+
+**And the crash was unchanged, because every remaining bad target is already
+inside the ring** — `0x01370170`, `0x01399454`, `0x0139ED6C`, all within
+`0x012ED000..0x014EC6C4`.
+
+That is the finding worth keeping. The phase error is **in-ring**. The walk is
+reading the correct buffer; it is consuming the wrong number of words for some
+method, so it lands one field off and starts reading parameters as headers. No
+bound on *where* the walk may read can fix that, which is why all five checks
+failed: four tried to detect phase from the word (impossible — a pushbuffer has
+no phase marker) and the fifth tried to bound the address (correct, but the
+fault was never out-of-bounds).
+
+The ring bound is still worth keeping on its own merits: an out-of-ring walk at
+`0x016B016C` is unambiguously wrong and it is now caught.
+
+### What would actually close it
+
+A diff against a known-good decode of the same bytes. Capture the ring window
+once and decode it offline with a reference NV2A decoder (nouveau's nvtools
+pushbuffer decoder is the obvious one), then diff its method boundaries against
+this scan's. The first address where they disagree is the method whose length
+this scan gets wrong. That is a new workstream — capture, offline tooling, and a
+reference decoder — not another check inside the emulator.
+
+## Sixth check: anchor on recognised methods — also fallible, and now we know why
+
+The executor counts unrecognised methods (`note_unhandled` bumps
+`s_gpu.unhandled_total`), so "the unhandled count did not move across this
+header's parameters" looks like proof the header was real. It is better than
+parse-reach, and it still gives a false positive, in a way that explains the
+whole class:
+
+```
+[PB] from last recognised header 013B9DA8 (000417FC) to fail 013B9DB0
+[PB]   013B9DA8  08870886  flow
+[PB]   013B9DAC  08880887  flow
+[PB]   013B9DB0  088A0889  flow
+```
+
+The anchor word is `0x000417FC` in **every one of 14 dumps**, at different
+addresses, always exactly 8 bytes before the failure. Decoded it is
+`subch=0 cnt=1 m=0x17FC` — and `0x17FC` is a genuine NV097 method, so the
+executor recognises it. The words on either side are incrementing 16-bit pairs
+(`08870886, 08880887, 088A0889`): a vertex-data array.
+
+So the walk is inside a vertex array, one of the data words decodes to a method
+number the executor happens to implement, that word is "recognised", and the
+anchor lands there — eight bytes from where the walk then falls over. The
+heuristic is not broken; it is answering a question that has no in-band answer.
+
+**Six in-band detectors, six failures, one reason.** A pushbuffer is not
+self-describing. Headers, flow targets, PUT bounds, ring bounds and method
+recognition are all properties of a word, and a vertex coordinate or a float
+satisfies them by accident often enough to defeat every one. Nothing read from
+the stream can tell you where the stream's fields are.
+
+The only thing that can is **out-of-band ground truth**: decode the same ring
+bytes with an independent reference decoder (nouveau's nvtools pushbuffer
+decoder) and diff the method boundaries against this scan's. The first address
+where they disagree is the method whose length this scan gets wrong. That needs
+capture plus offline tooling and is a separate piece of work — it should not be
+attempted as a seventh in-emulator probe.
+
+## Cross-reference against `references/xemu-src` — the method that should have been used first
+
+**Process note, because it matters more than any single finding.** A reference
+NV2A implementation has been in the tree at `references/xemu-src` for the whole
+investigation. Six rounds were spent inventing in-band heuristics for questions
+that a hardware model answers directly, and the first cross-reference only
+happened after it was asked for. The rule going forward: **every NV2A behaviour
+question is answered against `references/xemu-src/hw/xbox/nv2a/` before any new
+probe is written.** Our scanner grading its own parse was the blind spot; an
+independent implementation is the only thing that closes it.
+
+Source of truth used: `hw/xbox/nv2a/pfifo.c` (the pusher loop, which is the
+framing hardware), `nv2a.c` (`nv_dma_load`, `nv_dma_map`), `nv2a_regs.h`.
+
+### Divergences found
+
+| # | behaviour | hardware (xemu) | ours | status |
+|---|---|---|---|---|
+| 1 | header mask | `(w & 0xE0030003) == 0` or `== 0x40000000` | `(w & 0x00030003) == 0` — bits 31:29 unchecked | **fixed** |
+| 2 | `count == 0` | legal header, zero params, next word is a new command | rejected as proof of misalignment | **fixed** |
+| 3 | old-style jump | `(w & 0xE0000003) == 0x20000000` | already handled (`nv2a_pb_scan.c:585`) | not a divergence |
+| 4 | RETURN | `word == 0x00020000` exactly | `(w & 0xFFFF0003) == 0x00020000` — accepts e.g. `0x00024000`, which hardware reads as an INC header | **open** |
+| 5 | `SET_OBJECT` / RAMHT | method 0 → `ramht_lookup` + context switch; methods `0x180–0x1FF` → parameter replaced by the DMA object's instance | not handled at all | **open** |
+| 6 | DMA bounds | `nv_dma_map()` returns pointer **and length**; every access is `assert(offset < len)` | `dma_resolve()` infers from contiguous high-water mark | **open** |
+| 7 | header field decode | `METHOD_COUNT 0x1FFC0000`, `SUBCHANNEL 0x0000E000`, `METHOD 0x00001FFC` | `(w>>18)&0x7FF`, `(w>>13)&7`, `w&0x1FFC` | **identical — confirmed correct** |
+
+### Divergence 1 is the strongest root-cause candidate found
+
+The old header test dropped bits 31:29 from the mask. So any 4-byte-aligned word
+with bits 17,16 clear and bits 31:29 set to anything other than `000` or `010`
+was a **method header to us and a plain data word to the hardware**.
+
+Guest pointers are exactly that shape. A pointer at `0x800417FC` has bits 1,0
+clear (aligned), bits 17,16 clear, and bits 31:29 = `100`. The title puts
+pointers in pushbuffers constantly — DMA object addresses, vertex buffer bases,
+texture offsets. Every one of them decoded as a command, ate `count` words as
+its parameters, and left the walk out of phase.
+
+That is the mechanism the whole investigation was circling: an **in-ring phase
+error** caused not by a subtle method-length bug but by the scanner accepting
+words as headers that the hardware never would.
+
+### Divergences 5 and 6 are the missing ground truth, and it needs no capture
+
+The DMA object is a structure in guest memory (RAMIN/instance memory), three
+dwords, per `nv_dma_load()`:
+
+```
+dword 0  flags    NV_DMA_CLASS 0x00000FFF, NV_DMA_TARGET 0x00030000, NV_DMA_ADJUST
+dword 1  limit
+dword 2  frame    address = (frame & 0xFFFFF000) | adjust ; then address &= 0x07FFFFFF
+```
+
+`nv_dma_map()` hands back `vram_ptr + address` **and** `limit`, and every
+consumer asserts `offset < limit`. So the real extent of every DMA-referenced
+buffer — the pushbuffer, colour surfaces, z, textures, the semaphore — is
+readable from guest RAM at runtime.
+
+This is the ground truth this document asked for in "what would actually close
+it", and it does not need the capture workstream at all:
+
+- **For `dma_resolve()`**: resolve through the DMA object the title bound, not
+  through "below the contiguous high-water mark". Divergence 5 is why we cannot
+  today — we never process `SET_OBJECT`, so we never learn which objects exist.
+- **For the fatal write**: hardware clips rasteriser writes to the DMA object's
+  `limit`. Reading the object gives the exact bound, which is a real invariant
+  rather than the `surface_state_usable()` guess.
+
+### The AC97 freeze: xemu leaves it open, but shows a better fix than ours
+
+`hw/audio/ac97.c` has a TODO exactly where our problem is:
+
+```c
+case GLOB_CNT:
+    /* TODO: Handle WR or CR being set (warm/cold reset requests) */
+    if (!(val & (GC_WR | GC_CR))) {
+        s->glob_cnt = val & GC_VALID_MASK;
+    }
+```
+
+The write is stored **only when the reset bits are absent**. So a driver write
+requesting warm or cold reset is dropped, the bit never appears set on readback,
+and a title spinning on "has reset finished" sees it finished immediately.
+
+Our freeze was a title spinning on exactly that. `RECOMP_DISPATCH_GATE=1` does
+fix it (0/6 vs 4/6) by serialising the two threads that were both inside the
+reset region — but xemu suggests the cause is one level down: if our MMIO layer
+latches the reset bit and nothing clears it, the spin never ends, and the two
+threads in a `DISPATCH_LEVEL` region are the symptom rather than the cause.
+
+**Worth testing as an alternative**: drop writes that set `GC_WR`/`GC_CR`, as
+xemu does. If that removes the freeze on its own, the dispatch gate is not
+needed for this and should not be paid for. That is a cheaper, more faithful fix
+and it came from the reference, not from another probe.
+
+## Measured: the header-mask fix (divergence 1) is a real improvement
+
+6 runs, `RECOMP_DISPATCH_GATE=1` throughout so the AC97 freeze cannot confound
+the comparison — the same control that showed the baseline at **6/6 APUWALK**.
+
+| run | rc | outcome | bad targets | flips at end |
+|---|---|---|---|---|
+| 1 | 124 | alive at 200 s | 17 | 2292 |
+| 2 | 124 | alive | 13 | 2349 |
+| 3 | 124 | alive | 17 | 2261 |
+| 4 | 124 | alive | 17 | 2317 |
+| 5 | 124 | alive | 10 | 2357 |
+| 6 | 139 | segfault | 0 | — |
+
+**Crash rate 6/6 → 1/6.**
+
+The confound that had to be ruled out is that a 200 s timeout can also mean
+*hung* — the AC97 freeze timed out too. It is ruled out by the frame counter.
+A baseline crashing run ends with the counter **frozen**:
+
+```
+[GPU] 0.00 fps (1129 flips)
+[GPU] 0.00 fps (1129 flips)
+[GPU] 0.00 fps (1129 flips)
+```
+
+These runs advance continuously instead:
+
+```
+[GPU] 0.76 fps (1897 flips)
+[GPU] 0.69 fps (2056 flips)
+[GPU] 0.61 fps (2292 flips)
+```
+
+So the title is rendering further than it ever did — roughly double the frames,
+and the counter no longer stalls before dying. The low absolute fps is this
+harness's speed under instrumentation, not a stall; the increasing counter is
+what matters.
+
+### Not a complete fix
+
+10–17 bad targets still occur per run, so phase is still being lost sometimes,
+and run 6 still crashed. Remaining known divergences: the RETURN test is too
+broad (divergence 4), and `SET_OBJECT` / DMA-object binding is still not
+implemented (divergences 5 and 6), which is also what leaves `dma_resolve()`
+guessing and the rasteriser unbounded.
+
+### The colour-surface parameter is a handle, not an address — and we treat it as an address
+
+The empirical check settled divergences 5 and 6. From the logs:
+
+```
+offset 0x00000370
+[GPU]   0x1D78 x1495     last=0x00000001
+```
+
+`NV097_SET_COLOR_ADDRESS_END` (`0x1D78`) is sent ~1500–2300 times with small
+values — `0x370`, `1`. Those are not addresses. They match xemu's model exactly:
+`pg->dma_color = parameter`, then `nv_dma_load(d, dma_address)` reads three
+dwords at `ramin + parameter` to get the real `address` and `limit`.
+
+Our `dma_resolve()` has no such indirection. Its first branch is
+`if (offset < xbox_ContiguousAllocatedBytes()) return XBOX_CONTIG_BASE + offset;`
+— so a handle of `0x370` becomes `XBOX_CONTIG_BASE + 0x370`, which is not the
+framebuffer. The function's own comment shows the reasoning that led there: it
+was reverse-engineering whether an offset was "physical" or "window-relative",
+when the actual answer is that it is neither — it is a RAMIN handle.
+
+This is the last large divergence, and it explains why the rasteriser has no
+real bounds: **there is no way to bound a write against a limit we never read.**
+
+### What blocks fixing it, stated honestly
+
+The RAMIN base. xemu does not actually know where it is either — it allocates
+its own 1 MB region and comments `RAMIN - should be in vram somewhere, but not
+quite sure where atm`. On hardware the base comes from the PGRAPH context, but
+xemu's `nv2a_regs.h` defines no RAMIN-base field in `NV_PGRAPH_CTX_USER` (only
+`CHANNEL_3D`, `SUBCH`, `CHID`, `SINGLE_STEP`), and our toolkit reads no PGRAPH
+context register at all.
+
+So the fix needs the RAMIN base established first — from the Xbox-specific
+context setup, not from xemu, which sidesteps the question. That is a focused
+piece of work and should be its own session, not bolted onto the end of this one.
+
+### The RETURN fix is correct but neutral
+
+Divergence 4 was fixed the same way (exact `w == 0x00020000`, matching hardware).
+6 runs, gate ON, same control:
+
+```
+run1 rc=124 ALIVE badtargets=17 (2274 flips)
+run2 rc=124 ALIVE badtargets=17 (2270 flips)
+run3 rc=124 ALIVE badtargets=12 (2356 flips)
+run4 rc=139 CRASH badtargets=17 (2204 flips)
+run5 rc=124 ALIVE badtargets=17 (2333 flips)
+run6 rc=124 ALIVE badtargets=17 (2269 flips)
+```
+
+**5/6 alive — identical to the header-mask fix alone.** Worth keeping because it
+is what the hardware does and a mis-read RETURN sends the walk to a stale return
+address, but it did not move the crash rate. Recording that plainly: not every
+divergence from the reference is a live bug in this title.
+
+### Where the crash rate stands
+
+| build | outcome (gate ON, 6 runs each) |
+|---|---|
+| before any cross-reference fix | **0/6 alive** |
+| header mask (divergence 1) | **5/6 alive** |
+| header mask + RETURN | **5/6 alive** |
+
+`bad targets` is still 12–17 per run, so phase is still being lost. The leading
+candidate for what is left is the RAMIN-handle misinterpretation above.
+
+### Correction: we are not blocked — our toolkit already has a RAMIN region
+
+The earlier claim that the RAMIN base is unknown was wrong, and a scan proved it.
+`DAH_RAMIN=<frame_phys>` was added to search guest RAM for a DMA object whose
+frame dword equals the known framebuffer physical address. Result:
+
+```
+[NV2A] Standalone GPU initialized: VRAM=64MB RAMIN=1024KB
+[NV2A] MMIO hook initialized: VRAM=0x7fd36ff00000 RAMIN=0x7fd373f00000
+[RAMIN] object@0x801EA3B0 (off 0x1EA3B0) flags=00000000 class=0x0 limit=0x1050002 frame=0x1094000
+[RAMIN] object@0x8027D900 (off 0x27D900) flags=00000000 class=0x0 limit=0x40001 frame=0x1094000
+```
+
+Two things came out of it:
+
+1. **The guest-RAM hits are false positives** — `class=0x0` is not a memory
+   class, so the title's DMA objects are not in guest RAM. The search premise
+   was wrong, but usefully so.
+2. **Our toolkit already allocates a 1 MB RAMIN region**, exactly as xemu does
+   (`nv2a_state.h`: `MemoryRegion ramin; uint8_t *ramin_ptr;`). So the objects
+   are reachable; there is no base to discover.
+
+And our own source already says this is the gap. `nv2a_pb_exec.c:67`:
+
+> `NV097_SET_SURFACE_COLOR_OFFSET` is an offset within the colour DMA object
+> ... Getting the address right needs the DMA object base ... So refuse, and say so.
+
+and the semaphore path carries an explicit TODO:
+
+> `ponytail:` the title supplies the address instead of the executor resolving
+> the semaphore context DMA object through RAMIN.
+
+So `dma_resolve()` guessing from a high-water mark is a known, documented
+placeholder, not a mystery.
+
+### The one thing still to determine: the handle encoding
+
+`0x1D78` (`SET_CONTEXT_DMA_COLOR`) is seen with parameter `1`, and the surface
+offset is `0x370`. A RAMIN byte offset of 1 is not plausible — DMA objects sit
+on 16- or 32-byte boundaries — so `1` is more likely a **RAMHT index** (an entry
+in the channel's address table) than a RAMIN byte offset, which is what
+`nv_dma_load()` expects. xemu does use `ramht_lookup()` for method 0 and for
+methods `0x180–0x1FF`, so both encodings exist on this hardware.
+
+**Next step, concrete and small**: dump the first ~1 KB of our `ramin_ptr` region
+after the title has initialised, and look at what it actually wrote there. That
+settles the encoding in one look, and then `dma_resolve()` can do what xemu does
+— read flags/limit/frame, return the real base, and hand back a `limit` the
+rasteriser can be bounded by. That last part is what finally replaces the
+`surface_state_usable()` guess with the hardware's real check.
+
+### RAMIN follow-up: what the scan actually found (inconclusive, and that matters)
+
+Three facts, in the order they turned up:
+
+**1. Our toolkit already implements the DMA-object loader.** `nv_dma_load()` and
+`nv_dma_map()` are in `third_party/xboxrecomp/src/nv2a/nv2a_core.c:64`, taken
+from xemu, with a better bounds check than upstream. `dma_resolve()` simply
+never calls them. So the fix is not "port the DMA object model" — it is "use the
+one already in the tree".
+
+**2. Our own RAMIN region is empty.** `DAH_RAMIN` now dumps it via
+`nv2a_diag_dump_ramin()`: no plausible DMA objects in 1024 KB, at 5 s and every
+5 s to 30 s. The title never writes our RAMIN — the RAMIN aperture is not wired
+to it. So the earlier "we are not blocked, RAMIN is right there" was too
+optimistic: the region exists but is unused.
+
+**3. Scanning guest RAM for the real shape finds candidates — but not the right
+ones.** The correct validity test is `flags & 0xFFF == NV_DMA_IN_MEMORY_CLASS`
+(**0x3d**), and the address must fold in `NV_DMA_ADJUST` from the flags —
+without that, real objects print as `addr=0x0` and look broken. With it:
+
+```
+[RAMIN] dmaobj @guest 0x8023076C  flags=0031003D target=1 limit=0xA000D  addr=0x300000
+[RAMIN] dmaobj @guest 0x802308F0  flags=0031003D target=1 limit=0xA000D  addr=0x300000
+[RAMIN] dmaobj @guest 0x80230AA0  flags=0031003D target=1 limit=0xA000D  addr=0x300000
+[RAMIN] dmaobj @guest 0x80230C78  flags=0031003D target=1 limit=0xA000D  addr=0x300000
+```
+
+Four objects, class 0x3d, target 1 (NVM_TILED), all identical, spaced
+`0x184/0x1B0/0x1D8` apart — not a fixed stride, so not obviously a table.
+**None has an address near the known framebuffer physical (`0x01094000`)**, so
+these are probably not the colour-surface objects. They may be DMA objects for
+something else, or coincidences that satisfy the mask.
+
+**What is still unknown:** where the XDK's RAMIN base is, and therefore what
+handle `0x1D78`'s parameter actually indexes. The scan proves the objects are in
+guest RAM and gives a working shape test, which is real progress, but it has not
+found the colour object or the base. Next step is to stop guessing at the shape
+and instead **trace the title's writes to the RAMIN aperture** — capture what it
+writes and where, which identifies the base directly instead of by search.
+
+### Correction: the method I cited for the colour DMA handle was the wrong one
+
+Earlier in this document `0x1D78` is described as `SET_CONTEXT_DMA_COLOR` with a
+handle of `1`. That is wrong. From `nv2a_regs.h`:
+
+```
+NV097_SET_CONTEXT_DMA_COLOR       0x00000194
+NV097_SET_CONTEXT_DMA_ZETA        0x00000198
+NV097_SET_SURFACE_COLOR_OFFSET    0x00000210
+```
+
+`0x1D78` is a different method entirely (the `0x1D7x` neighbourhood is the
+semaphore/flush end of NV097 — `0x1D70` is `BACK_END_WRITE_SEMAPHORE_RELEASE`,
+which the executor does handle).
+
+Checking the logs properly: **neither `0x0194` nor `0x0210` appears in the
+unhandled-method table.** `0x0210` is expected to be absent — the executor
+handles it (`nv2a_pb_exec.c:4495`, `s_gpu.color_offset = param`). `0x0194`
+being absent is the interesting one: it suggests the title never binds a colour
+DMA object through that method at all.
+
+**So the "colour handle indexes a DMA object" chain asserted above is not
+established.** It was built on a mis-read method number. What is solid:
+
+- `dma_resolve()` is a documented placeholder (the source says so) and
+  `nv_dma_load()`/`nv_dma_map()` are already in the tree unused.
+- The title's DMA objects are in guest RAM, class `0x3d`, and our own RAMIN
+  region is unused.
+- The rasteriser has no bound on its writes, which is the proximate cause of the
+  crash.
+
+What is **not** established: which method binds the colour surface's DMA object
+in this title, and therefore what `color_offset` is an offset into. Before
+implementing anything, that needs to be answered from a trace of `0x0194` and
+`0x0210` specifically — not inferred from a method table that only lists
+*unhandled* methods.
+
+### Why `surface_state_usable()` cannot catch this — settled
+
+The question was why a guard with the right-looking test fires on almost no runs.
+It has an answer, and it means the guard can never work for this case.
+
+The path is clean: `s_surface` is assigned in exactly one place
+(`nv2a_pb_exec.c:1513`), inside `surface_begin_batch`, and both callers check its
+return value. So every raster path does pass through the guard. The guard is not
+being bypassed.
+
+The guard tests `pitch >= clip_w * bpp`, and `bpp` comes from `surface_bpp()`,
+which derives it from `s_gpu.format & 0xF` — **the same desynced state**.
+For the crash geometry:
+
+```
+pitch = 1280, clip = 640x480
+if bpp decodes as 2:  1280 >= 640*2 = 1280   -> passes
+actual buffer:        153,600 bytes
+pitch * clip_h:       1280 * 480 = 614,400 bytes
+```
+
+The geometry is **internally consistent** — pitch, clip width and pixel size all
+agree with each other. What is wrong is that the *allocation* is a quarter of the
+size the geometry implies. Writes ran ~460 KB past the end.
+
+So the guard validates coherence between fields that were all corrupted together,
+and cannot see that the target buffer is too small. That is not a bug in the
+guard; it is a limit of what a self-consistency check can do — the same reason
+the six in-band pushbuffer detectors failed. **A check that reads only the
+corrupted state cannot detect that the state is corrupted.**
+
+This retires the "find why the guard doesn't fire" option: there is nothing to
+find, it is doing what it can and the class is out of its reach. It also explains
+the earlier observation that 5 runs logged zero refusals.
+
+### Which makes allocation-size tracking the actual fix
+
+The only bound that catches this is "how many bytes does this buffer actually
+have". The heap already has that (`g_heap_blocks[]`: `{addr, size, free, named}`,
+65536 entries, with coalescing). The **contiguous window does not** — it is
+bump-only with no size record, and the surface base `0x80D0D000` was in the
+contiguous window.
+
+So the fix is to give the contiguous allocator the same block table the heap has,
+then bound raster writes against the containing block. That is a real, external
+bound — not a read of the corrupted state — which is the property every previous
+attempt lacked.
+
+## The allocation bound is the fix — measured 6/6 alive
+
+`xbox_ContiguousBlockSize()` already existed and was already declared in
+`xbox_memory_layout.h:218`. It was simply never called from the raster path.
+`contig_take()` records each block's page count at its first page, so "how many
+bytes exist from this address" was known all along.
+
+Added to `surface_begin_batch()`: refuse when
+`(clip_y + clip_h) * pitch` exceeds the containing allocation.
+
+### It catches exactly the crash, to the byte
+
+```
+[GPU] REFUSING to rasterise: va=0x80D0D000 needs 614400 bytes,
+      its allocation holds 307200 (clip 0+0 320x240 pitch=2560 bpp=4)
+```
+
+That is the surface the hardware watchpoint caught, and the arithmetic closes the
+whole mechanism:
+
+- the allocation is **307,200 bytes** = 320 x 240 x 4 — a real texture;
+- the geometry asks for **614,400** = 240 rows x 2560 pitch — exactly twice as
+  much;
+- `0x80D0D000 + 307,200 = 0x80D58000`, **which is precisely where the DSOUND
+  arena begins.**
+
+So the overflow ran into the audio list not by coincidence but because the
+texture allocation ends exactly where the audio arena starts. One buffer twice
+its own size, written to the byte where its neighbour lives.
+
+Note `surface_state_usable()` passes this case: `pitch 2560 >= clip_w 320 * bpp 4
+= 1280`. The geometry is self-consistent. Only the external bound sees that the
+buffer is half the size the geometry needs — exactly as predicted above.
+
+### Measurement
+
+6 runs, `RECOMP_DISPATCH_GATE=1`, same control as every prior number:
+
+```
+run1 rc=124 ALIVE refusals=0 badtargets=17 (2335 flips)
+run2 rc=124 ALIVE refusals=0 badtargets=8  (2353 flips)
+run3 rc=124 ALIVE refusals=0 badtargets=17 (2301 flips)
+run4 rc=124 ALIVE refusals=1 badtargets=17 (2305 flips)
+run5 rc=124 ALIVE refusals=0 badtargets=16 (2360 flips)
+run6 rc=124 ALIVE refusals=1 badtargets=17 (2317 flips)
+```
+
+**6/6 alive**, up from 5/6, and from 0/6 before any of this. The guard fired in
+exactly the two runs that carried the bad geometry, and both survived.
+
+### What this does and does not mean
+
+It **stops the crash**: our rasteriser can no longer write outside an allocation.
+That was the proximate cause, and it is gone.
+
+It does **not** fix the desync. `bad targets` is still 8–17 per run — the walk
+still loses phase, still produces a surface whose pitch disagrees with its
+format, and now the draw is refused instead of fatal. The visible symptom moves
+from "segfault" to "that draw is missing". The remaining work is the original
+in-ring phase error, unchanged.
+
+## Where the remaining desync lives: immediately after `SET_BEGIN_END` — SUPERSEDED, see "The BEGIN→END pair trace" below
+
+> **This section's conclusion is wrong.** The anchor clustering on `0x17FC` looked
+> causal but was an artifact; the pair trace that follows accounts for a pair
+> byte-for-byte and finds nothing wrong with it. Read for the method, not the
+> finding.
+
+Re-running the anchored dump after the header-mask fix changed the reading of the
+anchor entirely. The anchor was always `0x000417FC`, which looked like a
+coincidence — but `0x17FC` is **`NV097_SET_BEGIN_END`** (`nv2a_regs.h:1159`).
+So it is not a false positive. It is a real, very frequent header, and it marks
+exactly the point where a primitive's vertex data starts.
+
+Every break in the run is eight bytes after a BEGIN_END — header at X, its one
+parameter at X+4, walk fails at X+8:
+
+```
+from last recognised header 01371464 (000417FC) to fail 01371470
+from last recognised header 013C8858 (000417FC) to fail 013C8860
+from last recognised header 0130C164 (000417FC) to fail 0130C16C
+from last recognised header 0135ADE0 (000417FC) to fail 0135ADE8
+from last recognised header 013903E0 (000417FC) to fail 013903F0
+```
+
+and the words at the failure are vertex-shaped throughout — `09090908`,
+`00E80009`, `32BBBD2E`, `3F800000`.
+
+**So the phase error is at the start of primitive vertex data**, not scattered
+through the ring. That is a far narrower place to look than anything earlier in
+this document, and it is consistent with everything: the corrupting surface state
+and the mid-array breaks are both downstream of a mis-consumed vertex batch.
+
+Checked and cleared: `NV097_INLINE_ARRAY` (`0x1818`) is handled per-parameter
+(`nv2a_pb_exec.c:4631` appends one dword per param), which matches how the scan
+eats `count` parameters per header. So the inline-array framing is not obviously
+wrong — the next thing to check is what sits between BEGIN and END when the
+header declaring the vertex payload is absent or its count disagrees.
+
+### Concrete next step
+
+Trace **one** BEGIN→END pair end to end: log every header the scan accepts between
+`SET_BEGIN_END` and the matching END, with its declared count, and compare the
+consumed word count against the title's own PUT progression over that span. One
+pair, fully accounted for, will show which method's count disagrees — which is
+the thing this document has been asking for since the start, and the anchor now
+tells us which pair to pick.
+
+## The BEGIN→END pair trace: the hypothesis does not survive it
+
+The pair accounting came back **exact, every byte**, in every run traced:
+
+```
+BEGIN at 0x014D08A0 type=0x6
+  hdr 0x014D08A8 m=0x1800 cnt=5   eats 24 bytes
+  hdr 0x014D08C0 m=0x1800 cnt=223 eats 896 bytes
+  hdr 0x014D0C40 m=0x1800 cnt=7   eats 32 bytes
+  hdr 0x014D0C60 m=0x1808 cnt=1   eats 8 bytes
+END   at 0x014D0C68: pair 0x014D08A0..0x014D0C68 = 968 bytes
+```
+
+`8 + 24 + 896 + 32 + 8 = 968`, matching the span exactly, and each header's
+address is precisely where the previous one's declared count puts it. Note the
+big 896-byte vertex block is delivered as an **increasing-method run** from
+`0x1800` with `cnt=223` — the run walks `0x1800, 0x1804, … 0x18BC`, which spans
+`0x1818` (`INLINE_ARRAY`). That is legitimate NV2A encoding and the scan handles
+it correctly.
+
+And the ring immediately after END is **well formed**:
+
+```
+after END 0x014D0C70 = 0004035C  INC header
+after END 0x014D0C74 = 00000001  (its parameter)
+after END 0x014D0C78 = 00041EA4  INC header
+after END 0x014D0C7C = 00041EA4  INC header
+```
+
+Proper headers with proper parameters.
+
+**So "the phase error is at the start of primitive vertex data" is wrong.** The
+clustering of the anchor on `0x17FC` was an artifact: `SET_BEGIN_END` is the most
+frequently *recognised* header in the stream, so an out-of-phase walk that
+happens to land on a word decoding as `0x17FC` gets anchored there. The anchor
+was real as a header but not causal — the same failure mode as the earlier
+recognition heuristic, one level down.
+
+That is the seventh in-band hypothesis about the desync to fall. The pattern
+across all seven is consistent with the structural conclusion in the section
+above: the desync cannot be localised by inspecting the stream with our own
+decoder, because the decoder is what is in question.
+
+### What would still answer it
+
+Unchanged, and now better scoped: decode the same ring bytes with an independent
+implementation and diff method boundaries. The pair trace makes that cheaper —
+the traced pairs give exact expected boundaries, so a reference decoder and this
+scan can be aligned on a known-good pair and walked forward from there until
+they disagree.
+
+## The independent decoder: framing rules are correct, so the fault is elsewhere
+
+`tools/pb_decode.c` implements xemu's pusher framing from `pfifo.c` and nothing
+else, and `DAH_PB_RAW` / `DAH_PB_HDRLOG` feed it the same bytes the emulator's
+scanner walks. This is the first comparison that is not the scanner grading its
+own parse.
+
+### The ring has no phase marker, but the title supplies one
+
+A linear sweep from an arbitrary offset cannot synchronise — it starts mid-data
+(`FFxxxxxx` words, ARGB vertex colours) and never recovers. The independent
+decoder hit exactly that, which is the same wall every earlier attempt hit.
+
+The title removes it: every lap it emits `0x012ED001` — a JUMP to `0x012ED000`
+— and hardware lands where a jump points. So `0x012ED000` is a command boundary
+**by construction, not by guess**.
+
+### Result: the whole lap frames cleanly
+
+Sweeping from that boundary to the lap jump at `0x014EC860` — the entire ~2 MB
+ring:
+
+```
+framing errors before lap jump: 0
+```
+
+**Zero.** Every word in the ring is either a valid header under xemu's rules or a
+parameter of one, with no leftovers, across a full lap. The last headers before
+the wrap are textbook:
+
+```
+014EC840 02A4 1 ... 014EC840 1720 1   (0371E200)
+014EC848 1724 1   (0371E214)
+014EC850 1728 1   (0371E20C)
+014EC858 172C 1   (0372AC00)
+014EC860 FLOW 812ED000      <- lap jump, correctly identified
+```
+
+The errors the sweep does report all begin at `0x014EC864` — four bytes *past*
+the lap jump, in stale data from the previous lap, because the sweep walks
+linearly instead of following the jump. They are an artifact of the tool, not a
+finding.
+
+### What that settles
+
+**Our framing rules are not the bug.** The header mask fix put them in agreement
+with xemu, and an independent implementation now confirms it over the whole ring.
+Every remaining bad target therefore comes from the **walk policy** — which words
+the scanner decides to treat as a command boundary once it starts following
+CALL/JUMP and resyncing — not from how a header is decoded.
+
+That redirects the remaining work away from the header/framing question, which
+this section closes, and onto the resync and flow-following policy in
+`pb_walk_segment`.
+
+### Confound to note before re-running this diff
+
+The per-address header diff is not yet trustworthy: the ring is a live buffer the
+title overwrites, `DAH_PB_HDRLOG` accumulates across the whole run, and
+`DAH_PB_RAW` is a single snapshot. So the same address legitimately held different
+words at different times — which is why 59,441 addresses "disagree" on count at
+one address (`012ED020 ref cnt=207 vs scan cnt=63` is two different moments, not
+two different decoders). The meaningful direction is unaffected: **`only in
+reference: 0`** — every header the independent decoder found, the scanner also
+found. Making the diff exact needs both sides captured in one pass.
+
+## Why the per-address diff cannot be fixed by logging less
+
+The single-pass version (log each address once, dump the ring after) still
+disagrees, and the disagreement is diagnostic in a different way than expected:
+
+```
+012ED000  ref m=0x17FC c=1 | scan m=0x0000 c=1
+012ED008  ref m=0x1800 c=2 | scan m=0x0000 c=1
+```
+
+Method is a pure mask of the word (`w & 0x1FFC`), and count is a pure mask
+(`(w>>18)&0x7FF`). **Two decoders reading the same word at the same address cannot
+report different methods.** So they are not reading the same bytes: the ring was
+overwritten between the scanner's first pass and the snapshot.
+
+Logging each address once does not fix that, because the skew is between *when a
+header was walked* and *when the bytes were snapshotted*, not between repeated
+log entries. Any pair of observations taken at different times over a buffer the
+title rewrites every lap has this problem.
+
+**An exact per-address diff needs a stop-the-world capture**: freeze the guest, dump
+the ring, and have the scanner emit only the headers it accepted during the lap
+that produced those exact bytes. That is a harness change, not another probe, and
+it is the only way this comparison becomes exact.
+
+### What still stands from this line of work
+
+The headline result does **not** depend on the header log at all: sweeping the
+snapshotted ring with xemu's rules from the jump-verified boundary produced
+**zero framing errors across the whole lap**. That used the bytes and an
+independent rule set only, so it is unaffected by the skew — our framing rules
+are correct, and the remaining fault is in walk policy.
+
+## The title does send `SET_CONTEXT_DMA_COLOR` — and the handles are impossible
+
+A probe on method `0x0194` settled a question the earlier notes left open (the
+summary had "neither `0x0194` nor `0x0210` appears in the unhandled-method table"
+and concluded the handle path was untestable). The title sends it; the executor
+was simply falling through to the unhandled path. Distinct handles observed:
+
+```
+0x9   0x1C02   0x15B013B   0x16C016B   0x16D014D
+0x1730153   0x1740182   0x1A60186      (16 distinct)
+```
+
+**These cannot be DMA handles.** xemu resolves the handle as a RAMIN byte offset
+(`nv_dma_map` → `nv_dma_load(d, handle)` → `ramin_ptr + handle`, with
+`assert(dma_obj_address < memory_region_size(&d->ramin))`). `0x1A60186` is 27 MB —
+beyond any RAMIN allocation that ever existed, and most of them are not even
+8-byte aligned, while a DMA object is three consecutive dwords.
+
+And they share a shape:
+
+```
+0x15B013B   ->  0x15B / 0x13B
+0x16C016B   ->  0x16C / 0x16B
+0x1730153   ->  0x173 / 0x153
+0x1A60186   ->  0x1A6 / 0x186
+```
+
+Every one is `0xNNN0MMM` with the two 16-bit halves close together — the
+signature of two adjacent 16-bit fields being read as one 32-bit word, not of a
+handle.
+
+### Why this is the first positive evidence about the desync — RETRACTED, see "Correction: the clean test" below
+
+> **Over-claimed.** Written before checking whether an independent framer produced
+> the same parameters; it does, under some conditions, and the intermediate
+> readings went both ways before the phase-clean sweep settled it. The conclusion
+> survives; the argument in this section does not.
+
+Every earlier attempt asked "is this word a header?" and got no usable answer.
+This one asks a different question and gets one: **a parameter our scanner
+attributed to `SET_CONTEXT_DMA_COLOR` is structurally impossible as that
+parameter.** That is not the scanner grading its own parse — it is the parse
+producing a value the domain says cannot occur.
+
+So the desync does not merely shift boundaries; it **attributes parameters to the
+wrong methods**. That is consistent with everything seen since the start: the
+corrupt surface state, the pitch-from-one-context/offset-from-another surface the
+allocation guard refuses, and the vertex-shaped words at every break.
+
+### The test this sets up, with tools already built
+
+The independent framer now gives a way to locate it. Extend `DAH_PB_HDRLOG` to
+record the **first parameter** alongside method and count, then for every address
+where our scan accepted a `0x0194` header, ask what the independent decoder says
+about that address. If it frames that word as a parameter of some other method —
+and the whole-lap clean sweep says it will — the two disagree at a specific,
+listable address, and the first such address is the desync origin.
+
+Unlike the earlier per-address diff, this one does not need the ring snapshot and
+the walk to be the same moment for the *first* disagreement: it only needs the
+first mismatch, which precedes any overwrite.
+
+### Also worth noting
+
+xemu carries its own TODO directly above these methods:
+`// TODO: these should be loading the dma objects from ramin here?`. So the
+reference implementation does not fully resolve these either — our `dma_resolve`
+placeholder is in company, and the honest bound on what "correct" means here is
+narrower than it looked.
+
+## Correction: the clean test, and what it actually showed
+
+The section above over-claimed. It said the impossible handles were "the first
+positive evidence about the desync" without checking whether an independent
+framer would produce the same thing. It was built on a contaminated snapshot and
+one intermediate reading was wrong in the other direction. The clean version:
+
+### Method
+
+`tools/pb_decode.c` now expands increasing-method runs, which the first version
+failed to do — so it only ever reported *header* methods, while most NV2A methods
+(including `0x0194`) arrive mid-run. Comparing a run-expanding scanner against a
+non-expanding tool was meaningless, and it briefly made the disagreement look like
+it did not exist. Both sides must expand runs.
+
+### Result, on the phase-clean snapshot
+
+The first ring snapshot sweeps with **zero framing errors across the whole lap**
+(69,605 headers). Over that same clean sweep:
+
+```
+0x0194 dispatched by the independent framer: 1
+  014ECBB0 RUN 0194 00D800B9     <- past the lap jump at 0x014EC860, i.e. stale data
+```
+
+**In the correctly framed lap, `SET_CONTEXT_DMA_COLOR` is never dispatched at
+all.** Our scanner dispatched it with 16 distinct handles, none of them
+plausible.
+
+### Why the robust argument is impossibility, not counts
+
+Our scanner's log spans a whole run — many laps and several buffers — while the
+snapshot is one lap, so raw counts are not comparable (`0x0210`: 428 vs 24 is
+that ratio, not a disagreement). What *is* comparable is plausibility: across
+every `0x0194` dispatch our scanner made, **not one handle is a legal RAMIN
+offset**. If the title sent the method at all, some would be sane. None are.
+
+The intermediate reading that seemed to explain them — an INC run at `0x00E0`
+with `count=56` sweeping through the whole `CONTEXT_DMA` block — does not
+exonerate anything. A run whose parameters are consecutive 16-bit indices
+(`00DD00DC`, `00DF00DE`) is an **index buffer being walked as headers**. A title
+that legitimately covered the DMA-context block with index data would be setting
+`dma_color` to garbage on real hardware too. That run is the mis-parse, not a
+release from it.
+
+### What survives
+
+The conclusion stands, now properly earned: **the desync attributes parameters to
+the wrong methods**, and an independent framer over a phase-clean snapshot agrees
+that `0x0194` should not appear. The evidence is the domain-impossibility of the
+parameters plus a second implementation that does not produce them — not the
+earlier, weaker shape argument.
+
+### And the standing caveat
+
+The phase-clean property belongs to *a* snapshot, not to every snapshot: the later
+`ring2.bin` sweep produced 128 framing errors before the lap jump, so it lost
+phase on its own. Any future use of this comparison must check the sweep is
+phase-clean before trusting a disagreement from it.
+
+## "The stream is purely linear" was over-extended — flows are load-bearing
+
+The phase-clean sweep found **zero flow words in the lap**, which suggested every
+transfer of control this scanner follows (~530 per run) was spurious. The fix
+that follows — treat flow-shaped words as data — was implemented
+(`DAH_PB_NOFLOW`) and measured against the real totals:
+
+```
+base1    163 bad targets, 528 flows followed   draw #115600
+base2    148 bad targets, 541 flows followed   draw #123800
+base3    167 bad targets, 542 flows followed   draw #117000
+
+noflow1    0 bad targets,   0 flows followed   draw #  6200   <-- collapsed
+noflow2    0 bad targets,   0 flows followed   draw #116800
+noflow3    0 bad targets,   0 flows followed   draw #  5000   <-- collapsed
+```
+
+It does exactly what it says: bad targets go to zero. And it **breaks rendering in
+2 of 3 runs**, taking draws from ~117,000 to ~5,000. The flows are not spurious —
+at least some are real and necessary.
+
+### Why the linear-lap finding was misread
+
+The independent sweep covered **one ring buffer**: the PUT span of one channel,
+one lap. This scanner walks **more than one buffer** — the title uses additional
+command buffers, and transfers of control between them are genuine. A sweep of
+one ring cannot see them, so "no flow words in the lap" was true of that ring and
+was silently generalised to "the stream is linear". It is not.
+
+That also means the ~150–185 bad targets are the cost of following real flows
+into regions the plausibility test cannot fully vet — not evidence of a framing
+bug. With the crash fixed, they are noise the emulator tolerates: 12/12 runs
+survive at that rate.
+
+### Measurement lesson, recorded because it cost two A/B rounds
+
+The first two A/B rounds compared `grep -c 'bad target'`, which is capped at 16
+lines by the logging — both arms read 17 and looked identical. The real totals
+(`[PB] totals:`) differ by an order of magnitude from the log count. **Any
+metric taken from a capped log is blind**, and looks like a null result rather
+than a broken measurement.
+
+### Status of the gated experiments
+
+`DAH_PB_LINEAR` (neutral) and `DAH_PB_NOFLOW` (harmful) are both env-gated and off
+by default. Neither is a fix; both are kept only so the negative result is
+reproducible. The default path is unchanged.
+
+## Gate OFF: the two fixes stand on their own
+
+Every measurement in this document up to now used `RECOMP_DISPATCH_GATE=1`. With
+the gate **off** — the default configuration — and only the header-mask and
+allocation-bound fixes in the tree:
+
+```
+run1  ALIVE  159 bad targets, 589 flows   2375 flips   draw #127800
+run2  ALIVE  166 bad targets, 553 flows   2339 flips   draw #119600
+run3  ALIVE  153 bad targets, 529 flows   2379 flips   draw #117600
+run4  ALIVE  184 bad targets, 586 flows   2315 flips   draw #124400
+run5  ALIVE  175 bad targets, 538 flows   2314 flips   draw #118400
+run6  ALIVE  163 bad targets, 555 flows   2381 flips   draw #116800
+```
+
+**6/6, and the flips column matters**: an `ALIVE` verdict is a timeout, and an
+AC97 freeze also times out. Flips of 2,300–2,400 prove these runs were rendering,
+not hung. Run1 logged 311 AC97 reset-bit writes and still did not freeze.
+
+Earlier, gate-off measured 4/6 crashing. The header-mask and allocation fixes
+appear to have removed that path too — which, if it holds, means
+`RECOMP_DISPATCH_GATE` may no longer be needed. That is worth confirming before
+making the gate a default, because the gate is a process-wide page-protection
+mechanism and not needing it is the better outcome. A second six-run sample was
+started to check it.
+
+### It holds: 12/12 gate-off
+
+Second sample, same configuration:
+
+```
+run7   180 bad targets, 577 flows   2325 flips
+run8   161 bad targets, 551 flows   2356 flips
+run9    23 bad targets, 170 flows   2360 flips
+run10  174 bad targets, 565 flows   2247 flips
+run11  176 bad targets, 575 flows   2383 flips
+run12   14 bad targets, 153 flows   2372 flips
+```
+
+**12 of 12 gate-off runs, every one rendering** (flips 2,247–2,381). Against the
+4/6-crash baseline this is a clean result.
+
+**`RECOMP_DISPATCH_GATE` is therefore probably no longer required.** It was
+introduced to stop an AC97 reset-bit freeze that the earlier crash was masking;
+with the crash gone the gate-off path is clean. Recommend leaving it opt-in and
+re-testing it separately before promoting it — it is a process-wide page
+protection with thread-local step state, and the least invasive configuration is
+the one that does not need it.
+
+Bad-target counts varied widely (14–184) with no effect on survival or flips,
+which is further evidence they are tolerable noise rather than a fault path.
+
+## Correction: the containments are load-bearing, not inert
+
+The section above calls the two behavioural changes "the fix" and the three other
+guards "containments, correct on their own merits, not on the crash path". That
+attribution was never tested, and it is **wrong**.
+
+All three containments (`surface_state_usable()`, the thread-stack target check,
+the ring bound) were gated off together with `DAH_PB_NO_CONTAIN=1`, leaving the
+header-mask fix and the allocation bound in place — gate off, same control as the
+12/12 baseline:
+
+```
+run1  ALIVE   10 bad targets,  165 flows   2344 flips
+run2  ALIVE    0 bad targets,    3 flows    542 flips   <-- degraded
+run3  ALIVE  396 bad targets,  837 flows   2222 flips
+run4  ALIVE    3 bad targets,   53 flows   1120 flips   <-- degraded
+run5  CRASH  154 bad targets,  580 flows   1664 flips   <-- SIGSEGV
+run6  ALIVE    0 bad targets,    3 flows    642 flips   <-- degraded
+```
+
+**1/6 crashed, and three more ran markedly degraded** (542, 642, 1,120 flips
+against a baseline of 2,247–2,381). With the containments in, the same
+configuration was 12/12 with consistent flips.
+
+So the guards added along the way are carrying real weight. The honest statement
+of the fix is **five changes, not two**: the header-mask fix, the allocation-extent
+bound, and the three guards — and the split between "root cause" and "containment"
+does not survive measurement.
+
+What remains true: the header mask was the actual bug (guest pointers decoded as
+method headers), and the allocation bound is what stopped the specific
+audio-list corruption. But "remove the extras and it still works" is false, and
+any commit that shipped only the first two would regress.
+
+Per-containment ablation was not run; this is the combined result.
+
+### Per-containment ablation (n=4 each, gate off)
+
+| arm | flips | bad targets | crashes |
+|---|---|---|---|
+| baseline (all on) | 2247–2381 | 14–184 | 0/12 |
+| `surface_state_usable` off | **631**, 2433, 2157, **1518** | 0, 142, 163, 39 | 0/4 |
+| stack-target check off | 2393, 2268, 2334, **391** | 90, 106, 104, 0 | 0/4 |
+| ring bound off | 2045, 2216, 2253, 2085 | **234–475** | 0/4 |
+
+What it says:
+
+- **No single guard is uniquely load-bearing.** No arm crashed at n=4, so the
+  combined ablation's single SIGSEGV was either interaction between them or
+  variance — n=4 cannot separate those, and this document will not pretend
+  otherwise.
+- **Each removal degrades occasionally.** `usable` produced 631 and 1,518 flips;
+  `stack` produced 391 — against a baseline that never went below 2,247. The
+  failures are probabilistic, which is exactly why a single combined run of six
+  was the wrong instrument for this question.
+- **The ring bound is doing measurable work**: bad targets rise roughly 3×
+  (14–184 → 234–475) when it is removed, while flips stay near normal. It is
+  suppressing mis-parses that would otherwise reach the executor.
+
+**Conclusion: collectively load-bearing, individually probabilistic.** Ship all
+five behavioural changes together. The correct reading of "containment" here is
+not "optional extra" but "guard whose contribution only shows up across many
+runs".
+
+## What is actually in the uncommitted diff
+
+683 insertions across four files, but only two of them change behaviour by
+default:
+
+**Real fixes (always on):**
+
+| change | file | effect |
+|---|---|---|
+| `pb_hdr_kind()` — `(w & 0xE0030003)` header test | `nv2a_pb_scan.c` | 0/6 → 5/6 |
+| `count == 0` is a legal header with no parameters | `nv2a_pb_scan.c` | correctness |
+| `RETURN` matched as an exact word | `nv2a_pb_scan.c` | correctness, neutral on rate |
+| allocation-extent bound in `surface_begin_batch` | `nv2a_pb_exec.c` | 5/6 → 6/6 |
+
+**Containments — measured load-bearing, see the correction above; ship them with
+the fixes:** `surface_state_usable()`, `pb_bad_target()` stack check,
+`pb_in_ring()` ring bound. (`pb_at_put()` was not part of the ablation.)
+With all three disabled: 1/6 crash and three degraded runs.
+
+**Diagnostics (env-gated, off by default):** `DAH_PB_DUMP`, `DAH_PB_TRACE`,
+`DAH_PB_HDRLOG`, `DAH_PB_RAW`, `DAH_PB_LINEAR`, `DAH_PB_NOFLOW`,
+`DAH_PB_NO_CONTAIN` / `DAH_NC_USABLE` / `DAH_NC_STACK` / `DAH_NC_RING`,
+`DAH_DMA_PROBE`, plus the `[AC97W]` probe in `xbox_memory_layout.c` and the
+RAMIN dump in `nv2a_core.c`.
+
+The `0x0194` probe was initially **ungated**, which silently moved that method out
+of the unhandled path and so perturbed the unhandled-method totals other
+measurements read — a probe changing the quantity it measures. It now falls back
+to `note_unhandled()` when `DAH_DMA_PROBE` is unset, reproducing the prior
+behaviour exactly. Verified: default-path run gives 2,234 flips, 133 bad targets,
+431 flows, and no probe output.
+
+(The `-Wcomment` warning at `kernel.h:504` is pre-existing — `kernel.h` is not in
+this diff.)
+
+`xbox_memory_layout.c` is **diagnostics only** — the `[AC97W]` probe. Its
+`ac97_clear_reset_bits()` is called only from the Windows VEH path; on Linux the
+non-Windows shim never fires, which is why `DISPATCH_GATE` was doing the AC97
+work there.
+
+`RECOMP_DISPATCH_GATE` itself is **pre-existing** in `kernel_hal.c` — not part of
+this diff.
+
+## The crash is not fully fixed: it is delayed past the measurement window
+
+Every measurement in this document used a ~200 s timeout. The original bug was
+described as ending *a play session*, so the window was checked: three runs at
+400 s, gate off, same control.
+
+```
+run1  ALIVE   15 bad targets,   70 flows   1180 flips
+run2  ALIVE  395 bad targets, 1282 flows   3980 flips
+run3  CRASH (SIGSEGV, core dumped)         2090 flips
+```
+
+**1/3 crashed beyond the 200 s window.** "Fixed" was overstated; the correct claim
+is that the specific overflow is fixed and a residual remains at longer horizons.
+
+### Rate, firmed up: 1 in 7 at 400 s
+
+Four more 400 s runs, same control:
+
+```
+run4  ALIVE  380 bad targets, 1249 flows   4036 flips
+run5  ALIVE  398 bad targets, 1308 flows   3974 flips
+run6  ALIVE  431 bad targets, 1315 flows   4046 flips
+run7  ALIVE    0 bad targets,    3 flows    471 flips
+```
+
+**1 crash in 7 runs at 400 s (~14%), against 0 in 30 runs at 200 s.** The residual
+is real but low-rate, and it is invisible at the window everything else in this
+document was measured over — which is itself the lesson: a clean 30-run sample at
+200 s was confidently wrong.
+
+### Watchpoint check on the list region
+
+`DAH_WATCH=0x80D58F08` over two 400 s runs caught 9 writes to that page. Every
+writer RIP was in the recompiled-guest range (`0x1c7d9xx`–`0x1d002xx`) and the
+`[DCLH]` transitions alongside them are ordinary list link/unlink. **No
+rasteriser writes.** Both runs survived, so this shows the guard is not leaking in
+healthy runs; it does not characterise the corrupting write, which needs to be
+caught in a run that actually fails.
+
+### It is the same corruption, not a new one
+
+The fatal fault is the title walking a corrupted list:
+
+```
+esi=0x80D58F04  edi=0x011106C4
+[mem esi @0x80D58F04] 011106C4 80D7140C 00000007 80D58DF4
+[mem edi @0x011106C4] 80D7140C 80D7140C 00000000 00000000
+Xbox VA of fault: 0x80D7140C
+```
+
+`esi` is inside the DSOUND arena (`0x80D58000`+). The list node's next pointer has
+been overwritten with `0x80D7140C`, the title dereferences it, and faults. That is
+the *same* signature as the bug this document is named after — an APU/DSOUND
+deferred-command list pointing into GPU-written memory — reached by a route the
+allocation guard does not cover.
+
+### Two readings that were wrong on the way here
+
+- **"945 distinct unhandled methods shows degradation"** — no: healthy 200 s runs
+  show 1,047–1,068. The long run is not worse by that measure.
+- **"492 `[CRASH]` lines"** — no: the recompiler uses SIGSEGV for MMIO emulation,
+  hundreds per second. Those faults are at `0xFE80xxxx`, the MMIO window, and are
+  routine. Only the process exit status distinguishes a real failure.
+
+### The likely remaining path
+
+The allocation-extent bound refuses writes that exceed *their own allocation*. It
+cannot catch a write whose base guess **lands inside the DSOUND arena as a
+legitimate allocation** — and `dma_resolve()` is still the documented placeholder
+that guesses the colour DMA frame, because `SET_CONTEXT_DMA_COLOR` is ignored.
+A wrong-but-plausible base inside the audio arena would pass every check the guard
+makes and still corrupt the list.
+
+That is the DMA-object resolution gap identified early in this investigation and
+never closed. It was the leading candidate for a while.
+
+**Later argued against.** The handle-anchored search in the next section found no
+base in all of system RAM that validates `0x1D78` as a DMA object — so the
+parameter `dma_resolve()` was guessing about was probably never a handle at all.
+
+## RAMIN base: what the title publishes, and why it still does not resolve
+
+The residual points at `dma_resolve()` guessing the colour DMA frame, so the base
+was chased to its source. On hardware the title publishes the RAMIN base in
+`NV_PFIFO_RAMHT` (0x210), and our PFIFO write handler's default case already
+stores every register write — so the value was available all along.
+
+**The title does publish it:** `pfifo.regs[0x210] = 0x03000000`.
+
+Three decodes were tried, and none yields usable DMA objects:
+
+| decode | base | result |
+|---|---|---|
+| NV20 mask `(v & 0x1F0) << 12` (xemu's `GET_MASK`) | `0x0` | no entries |
+| `v >> 4` (suggested by the shape scan) | `0x300000` | **all zeros** at base+handle |
+| shape scan of guest RAM | — | objects at `0x8023076C`…, `frame=0x300000` |
+
+The `>> 4` reading looked like the answer because the shape scan independently
+finds class-`0x3d` objects whose frame dword is `0x300000` — the same number.
+But reading `base + handle` for the handles this title actually sends
+(`0x1D78`, `0x370`, `0x9`, `0x1C02`) returns three zero dwords every time.
+
+So either the base is not `0x300000`, or RAMIN lives in system RAM rather than
+VRAM (the shape-scan objects are at guest `0x8023076C`, which is system RAM), or
+the objects are not populated at the probe time. The objects that *were* found
+carry `frame=0x300000`, i.e. they point **at** the candidate base rather than
+being the colour-surface object — which is consistent with them being audio or
+misc DMA buffers, not the Kelvin surface DMA.
+
+**Status: unresolved — and now argued against, not merely unproven.**
+
+The strongest available test was run: anchor on the handle itself. If `0x1D78` is
+a RAMIN handle, there must exist a 4K-aligned base B in system RAM where `B +
+0x1D78` holds a DMA object (class `0x3d` in bits 11:0, page-aligned non-zero
+frame). Every aligned base in the console's 64 MB was tried:
+
+```
+[RAMIN] aperture search: 16383 aligned bases tried, 0 fit handle 0x1D78
+```
+
+**No base anywhere in system RAM makes `0x1D78` a valid object.** The FB side was
+also scanned and came up empty. So `0x1D78` is not a RAMIN handle at all.
+
+That connects to the desync finding rather than sitting beside it. The handles
+recorded for `SET_CONTEXT_DMA_COLOR` were captured from a walk that the
+independent decoder showed to be mis-framed in places, and the independent sweep
+found `0x0194` is never dispatched in a phase-clean lap. A number that cannot be
+a handle under any base is exactly what a mis-attributed parameter looks like.
+
+The shape-scan "objects" are likewise false positives: their `limit` is
+`0xA000D`, which is not page-aligned, so they fail the object shape properly
+checked.
+
+**Consequence for the residual.** `dma_resolve()` guessing is no longer the
+leading suspect for the 400 s crash — the parameter it was guessing about was
+never a handle. The residual's cause is still open, and the watchpoint approach
+(catch the corrupting write in a run that actually fails) is the route that
+remains.
+
+What was ruled out, so the next attempt does not repeat it: the NV20 mask decode
+gives base 0 for this title; `>> 4` gives an empty region; no aligned base in
+system RAM validates handle `0x1D78`; the shape-scan hits are not objects.
+
+## A watchpoint false alarm, and what the real corrupted word is
+
+Pinning `DAH_WATCH` needed two harness fixes first: the startup arm in `main.c`
+runs before guest memory is mapped so it silently did nothing, and the list hook
+re-armed the single watch slot on every node it saw, evicting any fixed target.
+`DAH_WATCH_FIX` pins the watch and arms it lazily on the first hook call.
+
+With that working, six 400 s runs all survived, and every one of the 667 caught
+writes came from a single RIP. `addr2line` named it: **`put_pixel`** — our own
+rasteriser. That looked like the smoking gun.
+
+**It was not.** Checking the arithmetic:
+
+```
+0x01094000 + 199*2560 + 49*4 = 0x011106C4
+```
+
+`[PIXWATCH] write to 0x811106C4 from base=0x00000000 offset=0x01094000 x=49
+y=199 pitch=2560` — that is a normal framebuffer pixel. The framebuffer spans
+`0x01094000..0x011C0000`, so `0x811106C4` is inside it. The rasteriser was
+rendering.
+
+Re-reading the crash dump settles where the corruption actually is:
+
+```
+esi=0x80D58F04   [mem esi] 011106C4 80D7140C ...
+```
+
+The word at **`0x80D58F04`** holds `0x011106C4` — a framebuffer address sitting in
+a list node's pointer slot. The title follows it, reads pixel data as the next
+pointer (`0x80D7140C`), dereferences that, and faults. So the corrupted word is
+`0x80D58F04`, and the bad value is a framebuffer address; the write at the far end
+of that chain is ordinary rendering.
+
+The lesson is the same one this document keeps relearning: a single writer RIP
+looks conclusive until the address is checked against what actually lives there.
 
 ## Current state of the tree (diagnostics are UNCOMMITTED)
 
 This is a diagnostic state, not a clean one. To return to clean:
 
 ```
+# parent repo
 git checkout -- src/main.c src/recomp/gen/recomp_0048.c
-cd third_party/xboxrecomp && git checkout -- src/kernel/xbox_memory_layout.c
+# submodule (branch: local-diag-hooks)
+cd third_party/xboxrecomp
+git checkout -- src/kernel/xbox_memory_layout.c src/kernel/nv2a_pb_exec.c \
+                src/kernel/nv2a_pb_scan.c src/nv2a/nv2a_core.c
 ```
 
-What is in the tree right now, all marked `DIAGNOSTIC / THROWAWAY`:
+The revert list above was shorter earlier in this session and missed two files;
+the corrected list is all four submodule files plus the two in the parent. The
+untracked `tools/` scripts and `tools/pb_decode.c` are not removed by a checkout.
 
-| file | probe |
+### Accurate inventory (final)
+
+**Parent repo — modified:** `src/main.c` (throwaway: `DAH_WATCH`, `DAH_RAMIN`),
+`src/recomp/gen/recomp_0048.c` (throwaway: `[DCLH]`, `[RRRD]`, `[RROVERLAP]`).
+
+**Parent repo — untracked, all harness:** `tools/crashloop.sh`, `gate_ab.sh`,
+`crashclass.sh`, `watch_run.sh`, `watch_clobber.gdb`, `pb_decode.c`.
+
+**Submodule — modified, mixed:**
+
+| file | behavioural fixes in it | diagnostics in it |
+|---|---|---|
+| `nv2a_pb_scan.c` | header mask, `count == 0`, exact-word `RETURN`, ring bound, stack-target check | ring dump, pair trace, header log, raw dump, `NOFLOW`/`LINEAR`/ablation gates |
+| `nv2a_pb_exec.c` | allocation-extent bound, `surface_state_usable()` | `[PB] totals`, `DAH_DMA_PROBE` |
+| `xbox_memory_layout.c` | none | `[AC97W]` probe |
+| `nv2a_core.c` | none | RAMIN dump |
+
+The two files carrying the fixes are the same two carrying diagnostics, so a
+commit needs hunk-level staging, not `git add <file>`. The diagnostics are
+env-gated and inert by default, which makes committing the whole submodule diff
+safe even if hunk surgery is unwanted.
+
+### Superseded table
+
+The per-file table below was written mid-session and is **out of date** — it
+predates the header-mask fix, so it omits `nv2a_pb_scan.c` entirely (the largest
+change and the actual root-cause fix) and its "keep?" column reflects conclusions
+later withdrawn. Kept for the record; use the inventory above.
+
+| file | change | keep? |
+|---|---|---|
+| `third_party/xboxrecomp/.../nv2a_pb_exec.c` | **`surface_state_usable()`** — the raster path now refuses an unusable surface the way the clear path already did (`pitch >= clip_w * bpp`, non-zero clip). **Measured: does not fix the crash** (7/10 still APUWALK, zero refusals in 5 runs). Containment for one subclass only | recommend log-only |
+| `src/recomp/gen/recomp_0048.c` | `[DCLH]` list-head transition log; `[RRRD]` RR read-back log with `tid=`, plus `[RROVERLAP]` (atomic exchange on a shared tid across the write→read window) | throwaway |
+| `src/main.c` | `DAH_WATCH=<gva>` single-address write watchpoint: page made `PROT_READ`, writer's host RIP logged, store single-stepped via TF. Superseded by the gdb hardware watchpoint, which is what actually caught the writer | throwaway |
+| `third_party/xboxrecomp/.../xbox_memory_layout.c` | `[AC97W]` write log with `tid=` and the deposited byte captured **before** the clear (the earlier version sampled after the clear and so could only ever report "cleared") | throwaway |
+
+Harness scripts, all under `tools/`:
+
+| script | what it does |
 |---|---|
-| `src/recomp/gen/recomp_0048.c` | `[DCLH]` list-head transition log at the walk entry; `[RRRD]` RR read-back log (prints failures uncapped, first 20 for context) |
-| `src/main.c` | `DAH_WATCH=<gva>` single-address write watchpoint: page made `PROT_READ`, writer's host RIP logged, store single-stepped via TF, `SIGTRAP` re-arms. Wired to arm on each freshly linked node. x86 only |
-| `third_party/xboxrecomp/.../xbox_memory_layout.c` | `[AC97RR]` write log: every write that raises RR, before and after the clear, `STILL SET` if the clear failed |
+| `tools/crashloop.sh` | N runs, classifies each CRASH/APUWALK/FREEZE/OK/GONE, prints a tally. `MAXRUN=10 TAG=x OUTDIR=... tools/crashloop.sh` |
+| `tools/gate_ab.sh` | same runs with and without `RECOMP_DISPATCH_GATE=1` |
+| `tools/crashclass.sh` | groups crashes by backtrace signature |
+| `tools/watch_run.sh <gva>` | launches the game, waits for the flip counter, attaches gdb with the hardware watchpoint |
+| `tools/watch_clobber.gdb` | the watchpoint itself. Needs `handle SIGSEGV nostop noprint pass` — the recompiler *uses* SIGSEGV for MMIO, hundreds a second, and gdb otherwise stops on the first one and detaches |
 
 `tools/verify_lift.sh` will report the `gen/` edits as marked hand edits — that
 is expected while the probes are in.
@@ -197,41 +1911,54 @@ dies in early init under it.
 
 ## Suggested next step, in order
 
-1. Build with the `[AC97RR]` probe now in the tree and run `spinloop.sh` until a
-   freeze. If the failing write prints `STILL SET`, the clear is missing that
-   offset. If it prints nothing at all, the write never faulted — check whether
-   the channel used an offset outside the trap window (the `0x2000` entry).
-2. Only then decide about widening the trap window to cover `0xFEC02000`; that
-   changes a mechanism other titles use, so it should not be done unilaterally.
-3. The recycled-memory crashes are a separate thread and are still open: who
-   recycles a block that a live reference still points at. The write watchpoint
-   in `src/main.c` exists to answer that and has not yet produced a hit.
+1. **Bound the walk by the DMA object, not by inference.** Get the colour/DMA
+   object base and length the title actually bound, and confine the scan to it.
+   Every stream-internal heuristic for detecting desync has now been tried and
+   has failed, and the reason is structural: a pushbuffer carries no phase
+   marker, so a float and a header are indistinguishable without knowing the
+   buffer's real edges. This is the only approach not yet tried.
+2. **Reconsider `dma_resolve()`'s first branch.** "Below the contiguous
+   high-water mark" is treated as proof the offset is a window address, but the
+   window also holds audio and heap allocations. A draw target should be
+   matched against the ranges the title actually bound as colour DMA objects —
+   the same ground truth as step 1.
+3. **Decide the DISPATCH_LEVEL question.** `RECOMP_DISPATCH_GATE=1` fixes the
+   AC97 freeze (0/6 vs 4/6). Whether it should be on by default is a toolkit-wide
+   decision — it serialises DPCs and threads at `DISPATCH_LEVEL`, which is what
+   the hardware guarantees but costs concurrency. It is not a workaround; the
+   per-thread-IRQL model is genuinely wrong here.
 
 ## Still open
 
-Who recycles the block, and whether the title does it legitimately with our
-emulation having desynchronised something upstream, or illegitimately because
-something we feed it is wrong. The only step that names the recycler is a write
-trap on a known-live node address logging the writer's RIP.
+* where exactly the pushbuffer scan loses the method stream
+* whether the desync is ours (scan bounds, ring wrap, a method we mis-size) or a
+  title behaviour we mishandle — the `s_get = put` "lost sync, or runaway"
+  resets in `nv2a_pb_scan.c` show the authors expected this class of failure
 
 ## Ruled out, with the evidence
 
 | claim | why it is wrong |
 |---|---|
-| GPU-path corruption | the CPU rasteriser crashes identically; renderer never involved |
+| ~~GPU-path corruption~~ | **WRONG — this was the cause.** "The CPU rasteriser crashes identically" was read as an exoneration; it is the prediction of our own rasteriser writing the bytes. |
+| allocator double-booking / recycled node | no allocator involved; `put_pixel()` caught writing the word |
+| audio samples in the node | the values are ARGB pixels (`0xFF000913` = a=FF), written by us |
 | deferred-command list grows until it overflows | it breaks on the 19th call with a list of length 1 |
 | non-guest thread registers | `XBOX_WORKER_STACK_BASE = 0x00780000`, `XBOX_HEAP_BASE = 0x00F80000`; both addresses are valid in the emulated layout |
 | ulimit / allocation failure | limits all generous; zero allocation failures in the log |
 | lift drift | `tools/verify_lift.sh`: 55 files identical to a fresh lift, 0 unmarked edits |
 | `sub_001F0C3E` mistranslated | compared line by line against `DSOUND.asm`; faithful |
-| audio samples in the node | the values are `0xFFrrggbb` gradient pixels, not PCM pairs |
+| the AC97 freeze is a clear that missed an offset | every RR write clears correctly (`post=00`, 3557 checked); a second thread's write is what the read sees |
 
 ## Not yet established
 
-* which allocator handed out the range, and whether two owners can be named
-* whether the node was freed first (use-after-free) or never exclusively owned
-* the separate freeze (0 fps, no fatal fault) — never confirmed to be a real
-  hang rather than a sample of a hot function
+* the desync point in the pushbuffer scan
+* **the corrupting write has self-consistent geometry** — measured, so no
+  geometry check will contain it. The discriminator has to be "is this address
+  actually a colour DMA object the title bound", which means fixing
+  `dma_resolve()` rather than checking the state around it
+* the AC97 freeze is now explained (two threads inside a `DISPATCH_LEVEL`
+  region); what remains unproven is that the gate is the right fix rather than
+  masking one instance of a broader per-thread-IRQL problem
 
 ## Reproducing
 
