@@ -3732,3 +3732,103 @@ was a watchpoint, and it stands. But it corrupts `dev+0x7F4`, not the report tab
 the consequence of *that* write is now unaccounted for. The APU-list crash and the freeze
 may still be one bug, but the mechanism that joined them here was wrong and the join has
 to be rebuilt from the watchpoint evidence rather than from this chain.
+
+# The freeze caught live, in a real play session
+
+First time this reproduced while a human was driving, rather than a scripted run.
+Launched with `tools/play.sh`, driven into the mission, and it froze at **4043 flips
+(~3.4 minutes)**.
+
+Process state: **638% CPU, state R**, `0.00 fps`. Backtrace:
+
+```
+#0 D3DDevice_GetVisibilityTestResult   recomp_0046.c:7402
+#1 sub_000EA0D0  recomp_0023.c:5845
+#2 sub_000EAAE0  recomp_0023.c:8001
+#3 sub_000EBB40  recomp_0023.c:9510
+   ... the game's own frame loop
+```
+
+So the spin is entered from the title's render loop, not from anything we call. The
+spinning instruction at `loc_001DA8AB` is:
+
+```c
+eax = MEM32(eax);
+if (CMP_NE(eax, MEM32(ecx + 0x2C))) goto loc_001DA8B9;   /* exit */
+```
+
+## Live memory, read out of the frozen process
+
+`g_xbox_mem_offset = 0x7ffb42200000`; guest address maps as `offset + (0x80000000 | phys)`.
+
+| guest | value | reading |
+|---|---|---|
+| `0x1E8968` `D3D_g_pDevice` | `0x001E8970` | correct, as expected |
+| `0x1E9144` report-table field | `0x80D85000` | **identical to healthy runs** |
+| `0x80D85020` slot | `0x00171240` | |
+| `0x80D8502C` done field | **`0x00000000`** | **contradicts the probe** |
+
+Two things follow, and the second is unresolved.
+
+The table pointer being identical to healthy runs independently confirms the retraction:
+nothing has corrupted it. Whatever distinguishes a frozen run, it is not this pointer.
+
+But `DAH_VISIT` reported the frozen slot's done field as `0xFFFFFFFF`, and the live read
+says `0x00000000`. Both cannot be the same measurement. Either the probe samples a
+different slot than the one the spin is stuck on, or the field changed after the probe's
+last print, or the probe's own formatting is misleading. **This is the most interesting
+open fact about the freeze and it is not explained.** Resolving it needs a run with
+`DAH_VISIT=1` that actually freezes, so the probe and a live gdb read can be compared on
+the same process.
+
+## A working freeze detector
+
+Derived from the same data, and it is the first in-band signal this bug has had.
+
+Healthy runs poll the visibility slot in bursts with a **longest identical streak of
+~200-220**. A frozen run reaches **2168 and keeps going**. A threshold of **streak > 1000**
+separates them cleanly across every run measured.
+
+```python
+# longest run of consecutive identical (slot, done) pairs in DAH_VISIT output
+```
+
+This makes the freeze cheap to detect in batch runs instead of requiring a human to notice
+a dead window.
+
+## Partial A/B: does the PUT bound suppress the freeze?
+
+The retraction made this hypothesis *more* likely, not less: if the freeze is a visibility
+query that never completes, a **dropped command** from a desynced walk would cause exactly
+that -- which is what the modular PUT bound prevents.
+
+| `DAH_PB_MODPUT` | result |
+|---|---|
+| `0` (bound off) | **1 frozen in 4** (streak 2168) -- matches the historical ~1 in 3 |
+| `1` (bound on, default) | **not run** -- the experiment was interrupted |
+
+The off-side behaving as history predicts validates the detector. **The on-side is the
+missing half**, and it is the experiment that decides whether the freeze is a desync
+symptom after all.
+
+## Direct observation: mission-start graphics are correct
+
+Reported by Paul while driving. This is the only direct evidence we have on appearance
+rather than counters, and it says the residual clobber rate (~1 bad write per 65 s) is
+**not visually destructive at mission start**. It does not say the hanger is correct, and
+it does not say the graphics stay correct -- the run crashed shortly after.
+
+Everything else in this document infers appearance from counters, which has repeatedly
+been the wrong thing to do.
+
+## `tools/play.sh` is the sanctioned interactive launch
+
+Not `tools/run_newgame.sh`, and not a hand-rolled command. Its header explains why:
+`RECOMP_HEADLESS` must **not** be set for play (it selects the dummy audio driver and
+skips the toolkit window, and then nothing drains the DirectSound deferred-command queue,
+which faults in `CMcpxAPU_ServiceDeferredCommandsLow` a minute or two in), and the Enter
+pulse must be **counted** or the pause menu strobes.
+
+```sh
+tools/play.sh [logfile]        # KEY='' to suppress the injected Enter pulse
+```
