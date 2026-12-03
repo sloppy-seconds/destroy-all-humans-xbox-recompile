@@ -3687,8 +3687,11 @@ forensics, and it should be scoped as such rather than continued by inertia.
 ---
 
 The remaining work is written up as a scoped starting brief in
-`docs/heap-object-corruption-brief.md`: the measured chain, what is exonerated, the seven
-hypotheses already rejected, the instruments that work, and the one unexplained link.
+`docs/visibility-spin-brief.md`: what is established, the unexplained `done`-field
+discrepancy, the working streak detector, the nine hypotheses already rejected, the
+instruments that work, and the traps that cost the most time. Note that this brief
+supersedes an earlier file of the same purpose which was built on a causal link that has
+since been retracted.
 
 # RETRACTION: the report-table pointer is not the field audio overwrites
 
