@@ -75,3 +75,5 @@ references
 # Frame dumps. RECOMP_FRAME_DUMP_DIR defaults to the cwd, so a run without it
 # set drops numbered BMPs in the repo root.
 /*.bmp
+# archived submodule history from before the fresh-upstream rebase; contains DAH RE artifacts, never commit
+/third_party/xboxrecomp.pre-strip-archive/
