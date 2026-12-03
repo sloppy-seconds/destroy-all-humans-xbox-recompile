@@ -3530,3 +3530,37 @@ but the heap handing out a block inside a D3D static object.
 
 Everything measured on the GPU side during this investigation was downstream. The fix
 belongs in how guest heap regions are defined and reserved, not in the pushbuffer.
+
+## One step further: the "allocated" block is inside the XBE image's own data section
+
+The dispatch table gives the loaded image's guest range statically:
+
+    dispatch table guest range: 0x00011000 .. 0x0022597c
+
+    D3D device object        0x001e8970   INSIDE image range
+    colliding audio node     0x001e9160   INSIDE image range
+    report-table field       0x001e9164   INSIDE image range
+
+So `D3D_g_pDevice`'s object is a static in the image's `.data` -- expected and correct.
+But the colliding "allocation" is *also* in `.data`, and the allocator computed it as
+`block_base + rounded_size`. A heap allocation cannot land in the image's static data,
+which leaves exactly two possibilities:
+
+1. **The pool object was initialised to a wrong base.** The allocator reads its free list
+   from `this + 0x18` (`edi = ecx`, `eax = MEM32(edi + 0x18)`). If whatever sets up this
+   pool stored a base inside `.data` -- because an initialisation call we do not
+   implement, or implement wrongly, left the field at a stale value -- every "allocation"
+   it hands out is a slice of static image memory.
+2. **The free list is corrupted**, and a block inside `.data` was inserted into it at
+   some earlier point.
+
+These are distinguished by one look at the pool object: read `this` and `MEM32(this+0x18)`
+early in the run and check whether the free-list head is sane. If it is wrong from the
+first allocation, it is (1) -- a missing or wrong initialisation. If it starts sane and
+later points into `.data`, it is (2) -- corruption by something else, and the search
+continues.
+
+That is the boundary of what this investigation can conclude without a new instrument.
+What it has established stands on its own: the freeze and the APU crash are one bug, the
+GPU side is exonerated, and the fault is a guest allocator handing out static image
+memory as if it were free heap.
