@@ -3087,3 +3087,44 @@ addresses and a watchpoint that proves it.
 **Next step:** find the allocation that returned `0x80D85000` and the one that returned
 the APU node storage, and compare their ranges. That is a question for the allocator,
 not the GPU.
+
+## The overlap is inside the title's own heap, which makes one pointer suspect
+
+Asking which allocation owns `0x80D85000` did not produce a small owner. It produced
+the title's giant arenas:
+
+    COVERS: alloc 0x80BE0000 53248 KB   (end 0x83FE0000)
+    COVERS: alloc 0x807E0000 57344 KB   (end 0x83FE0000)
+    COVERS: alloc 0x807DF000 57348 KB   (end 0x83FE0000)     x many
+
+So both the visibility report table and the APU deferred-command nodes live inside one
+~57 MB block the title allocated for itself. A title does not normally double-book its
+own heap, which means the tidy story above is missing a step: **one of the two
+addresses is not a real, separately-owned object.**
+
+The likelier reading, and it reverses the direction of the blame:
+
+- The polled table address is not fixed. It is read through the device block:
+  `esi = MEM32(dev + 0x7D4 + idx*4)`. If whatever is supposed to install the
+  visibility report page never runs under our recompiler, that field holds whatever
+  was already in the device block -- and a stale or uninitialised value there would
+  point at unrelated memory that happens to be APU list storage.
+- Our `GET_REPORT` handler then writes 16 bytes at a *separately* resolved address
+  (`dma_resolve(param & 0xFFFFFF)`, with the comment "the report DMA object starts at
+  physical 0 here, as D3D sets it" -- an assumption, not a measurement). If that
+  assumption is wrong for this title, the handler is writing reports into live guest
+  data structures.
+
+Both readings predict exactly what the watchpoint saw: a GPU report write and an APU
+list splice landing on the same four bytes. They differ in who is trespassing, and the
+watchpoint cannot tell them apart.
+
+**The measurement that would settle it:** read `MEM32(dev + 0x7D4 + idx*4)` at the
+moment `D3DDevice_BeginVisibilityTest` runs, and compare it against what the APU
+allocator handed out. If the table pointer is installed by a call we do not implement,
+the bug is a missing setup path and the fix is to implement it -- not to guard the
+overlap. If it is installed correctly, then the report DMA resolution is the liar and
+the fix is in `dma_resolve`.
+
+Recorded so the next reader does not "fix" the overlap by fencing memory that one side
+never legitimately owned.
