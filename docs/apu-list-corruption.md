@@ -3213,3 +3213,43 @@ prints nothing is not a measurement of zero.
 move is to name the XDK globals around `0x1E8968`/`0x1E9164` statically and find which
 subsystem the linker placed there, rather than continuing to infer ownership from write
 traces.
+
+## The "incomplete D3D init" hypothesis is dead: CreateDevice does run
+
+The previous section ended with a hypothesis that the device global at `0x1E8968` was
+never properly installed. Two experiments settled it, and the first one was wrong.
+
+**Experiment 1 (misleading).** A gdb breakpoint on `Direct3D_CreateDevice`, attached 2 s
+after launch, recorded zero hits over 120 s. Reported as "never called".
+
+**Control.** A second breakpoint on `DirectSoundDoWork`, which certainly runs, fired 313
+times in the same session -- so breakpoints were working, but that said nothing about
+timing. Re-running under `tools/run_under_gdb.sh`, which starts gdb *before* the
+inferior:
+
+    === CREATE DEVICE CALLED ===
+    #0 Direct3D_CreateDevice () at recomp_0046.c:47
+    #1 sub_000E06F0 () at recomp_0022.c:250
+    #2 sub_000E0D40 () at recomp_0022.c:1256
+
+**One call, at startup, before a 2 s attach could happen.** So:
+
+- `Direct3D_CreateDevice` runs, and installs the device global legitimately.
+- `0x1E8970` is a statically allocated device block, not a list head. The "it behaves
+  like a list head" reading from the watchpoint was the generic list-insert helper
+  writing into the device block, and I mistook the symptom for the identity.
+- The hypothesis that D3D initialisation is incomplete is **not supported**.
+
+What survives from the watchpoint work, unchanged: our `GET_REPORT` writes the done
+field correctly, and a generic list-insert helper in the XDK reaches the same four
+bytes at `0x80D8502C` and the device-block field at `0x1E9164`. What does not survive:
+any claim about *why*, and the "audio module" attribution of those writes -- the
+backtrace frames are in the same generated files as the APU code, which is suggestive
+and not proof, and `sub_001F25EB` is a generic helper that writes whatever pointer it
+is handed.
+
+**Method note, because this is the third self-correction in this section:** a negative
+from an instrument attached after the event is not a negative. The control breakpoint
+proved the instrument worked; only running it from process start proved the event was
+missed. Attach-late + working-control is still not evidence of absence for anything that
+happens during boot.
