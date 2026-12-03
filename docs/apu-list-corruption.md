@@ -3689,3 +3689,46 @@ forensics, and it should be scoped as such rather than continued by inertia.
 The remaining work is written up as a scoped starting brief in
 `docs/heap-object-corruption-brief.md`: the measured chain, what is exonerated, the seven
 hypotheses already rejected, the instruments that work, and the one unexplained link.
+
+# RETRACTION: the report-table pointer is not the field audio overwrites
+
+The probe that settled it was already in the tree. `DAH_VISIT` prints the field it read
+the table pointer from, and across six runs it prints the same thing from the very first
+poll:
+
+    [VISITTBL] #0 dev=001E8970 tblidx=0 field_gva=001E9144 table=80D85000
+    [VISIT]    #0 slot=80D85020 done=FFFFFFFF dev=001E8970 tbl=80D85000 idx=2
+
+**The report-table pointer field is `0x1E9144` = `dev + 0x7D4`.** The chain above claimed
+it was `0x1E9164` = `dev + 0x7F4`. It is not, and the arithmetic in that link was wrong.
+
+The audio splice writes `MEM32(eax)`, `MEM32(eax+4)`, `MEM32(eax+0xC)` with
+`eax = 0x1E9160` -- that is `0x1E9160`, `0x1E9164`, `0x1E916C`. **None of those is
+`0x1E9144`.** The audio write and the report-table pointer are different fields, 32 bytes
+apart. Link 4 of the chain is false, and with it the claim that the audio splice corrupts
+the report table.
+
+Two further observations from the same six runs, both of which point the same way:
+
+- `table=0x80D85000` is present at poll `#0`, in **every** run, including runs that never
+  freeze. It is a plausible heap address inside the title's own arena
+  (`0x807DF000..0x83FE0000`). Nothing marks it as corruption.
+- `done=FFFFFFFF` is the **normal** not-ready value. Healthy runs poll it ~33,000 times
+  per run in bursts with a longest identical streak of ~200, then move on. It is not a
+  symptom of the freeze; it is what the field normally contains.
+
+So the freeze is not "D3D reads a corrupted table pointer". The table pointer is the same
+in healthy and frozen runs. What differs is whether a poll burst resolves -- and the
+retry budget appears to be around 200, which the earlier "390,444 iterations" figure does
+not fit and needs re-measuring.
+
+**Also recorded, because it matters for anyone reproducing this:** ten consecutive runs at
+200-210 s produced **no freeze at all**, against roughly 1 in 3 earlier. Either the rate
+has changed or the freeze is sensitive to something the probes perturb. A rate that
+vanishes under observation is not a rate.
+
+**What survives.** The audio splice really does write inside the D3D device object -- that
+was a watchpoint, and it stands. But it corrupts `dev+0x7F4`, not the report table, and
+the consequence of *that* write is now unaccounted for. The APU-list crash and the freeze
+may still be one bug, but the mechanism that joined them here was wrong and the join has
+to be rebuilt from the watchpoint evidence rather than from this chain.

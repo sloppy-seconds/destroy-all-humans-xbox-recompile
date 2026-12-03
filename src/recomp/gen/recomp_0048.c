@@ -24328,6 +24328,30 @@ loc_001F6F42: ;
 
 loc_001F6F46: ;
     ecx = MEM32(esi + 0x1C);
+    {
+        /* DAH_PTR=1: catch the moment the audio object pointer names static image
+         * memory. ecx here is the `this` handed to sub_001F6D16, read out of the
+         * field at esi+0x1C. A live audio object cannot live below the image ceiling
+         * (0x22597c), so a value in that range is the corruption itself, not a
+         * downstream symptom -- and esi names the object whose field holds it. */
+        static int qv = -1;
+        if (qv < 0)
+            qv = getenv("DAH_PTR") ? 1 : 0;
+        if (qv) {
+            static unsigned qn;
+            if (qn < 5u)
+                fprintf(stderr, "  [PTR] #%u owner=%08X field+1C -> %08X%s\n",
+                        qn, esi, ecx, (ecx < 0x22597cu) ? " (IN IMAGE)" : "");
+            qn++;
+        }
+        if (qv && ecx < 0x22597cu) {
+            static unsigned qh;
+            if (qh < 8u)
+                fprintf(stderr, "  [PTR] FLAG owner=%08X field+1C -> %08X (IN IMAGE)\n",
+                        esi, ecx);
+            qh++;
+        }
+    }
     MEM32(eax + -20971264) = ecx;
     _fa = (uint32_t)(MEM32(esi)) & 0xFFFFFFFFu; _fb = (uint32_t)(1) & 0xFFFFFFFFu;
     _fas = (int32_t)(int32_t)(_fa); _fbs = (int32_t)(int32_t)(_fb); /* cmp MEM32(esi), 1 (32-bit) */
