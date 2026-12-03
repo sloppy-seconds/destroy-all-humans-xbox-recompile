@@ -2790,3 +2790,47 @@ But the frozen runs report `arity=0` across all 980 LAG lines, and `escape=1` --
 walk barely ran, and the counter for the rule that supposedly fired never moved. Those
 two facts do not fit together, and I do not have a mechanism. Left as: the mode is
 rejected, the freeze is reproducible, and the explanation is missing.
+
+# The remaining freezes are not the pushbuffer, and they are not a race
+
+`DAH_PB_STALL` was built to catch the walk parking -- zero-word kick streaks, on the
+theory that the modular bound's blind spot could park the walk permanently and starve
+the GPU. **It never fired.** Not in healthy runs, not in frozen ones. The walk does not
+park.
+
+What the frozen runs actually do:
+
+    stall.4 (OK)     6656 kicks, 67 pb calls, 2201 flips, 481 MMIO lines
+    stall.5 (FREEZE) 1024 kicks, 11 pb calls, 1144 flips,  88 MMIO lines
+    stall.6 (FREEZE) 1024 kicks, 10 pb calls, 1145 flips,  88 MMIO lines
+
+The title stops submitting and stops polling the audio registers -- *fewer* MMIO lines,
+not more. Nothing is spinning. Everything halts. That is a deadlock, not a spin, and it
+is not the walk: the walk is being called 10 times instead of 67 because nobody is
+kicking it.
+
+**It is deterministic, and it is decided early.** Two frozen runs, side by side:
+
+    stall.5:  19.86 fps (496)   1.87 fps (666)   1.53 fps (820)   ... dead at 1144
+    stall.6:  19.85 fps (496)   1.84 fps (665)   1.53 fps (820)   ... dead at 1145
+    stall.4:  19.90 fps (497)   9.19 fps (748)   1.93 fps (919)   ... fine to 2201
+
+Identical to two decimal places between the two doomed runs, and already diverged from
+the healthy one by the second sample. The healthy run is at 9.19 fps where the doomed
+ones are at 1.87. So a run does not degrade into this freeze -- it is on the doomed
+path within about 170 flips of the divergence, roughly 20 seconds in, and then it
+halts at a predictable point.
+
+Every freeze this session landed in one narrow window: 1144, 1144, 1145, 1158, 1160,
+1183 flips. A race does not do that.
+
+**What this changes.** The freeze has been treated as the downstream consequence of the
+pushbuffer desync for most of this investigation. It is not: it is a separate,
+deterministic failure decided within the first 20 seconds, with a different signature
+(everything halts rather than the audio thread corrupting a list). The APUWALK crash and
+this freeze are two different bugs, and the second one has never been the one being
+worked on.
+
+The next instrument is therefore not another pushbuffer probe. It is a diff of the two
+branches of that early divergence -- healthy versus doomed from flip ~500 to ~670 --
+which is a comparison of two logs that are otherwise byte-identical, not a hunt.
