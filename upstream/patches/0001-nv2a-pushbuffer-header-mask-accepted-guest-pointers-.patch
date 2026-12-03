@@ -1,0 +1,79 @@
+From 4a7cda32a1c23b3424c1dfaacf098bd26b57ecce Mon Sep 17 00:00:00 2001
+From: paul <paul@czarkow.ski>
+Date: Fri, 4 Dec 2026 01:11:09 +1000
+Subject: [PATCH] nv2a: pushbuffer header mask accepted guest pointers as
+ method headers
+
+The walk tested `(w & 0x00030003) == 0`. The hardware mask is `0xE0030003`, and
+this file's own header comment already documents it that way -- lines 15-16 give
+`(w & 0xE0030003) == 0x00000000` for increasing and `== 0x40000000` for
+non-increasing. The code and the comment disagree, and the code is the one that
+runs.
+
+Bits 31:29 are not a detail. With them dropped, any 4-byte-aligned word whose bits
+17 and 16 are clear is a header regardless of its top three bits -- and guest
+pointers are exactly that shape: 0x800417FC, 0x80123456. Pushbuffers are full of
+them, because pushbuffers carry DMA object addresses, vertex buffer bases and
+texture offsets. Each one read as a header consumes `count` words as its
+parameters, and the walk is then out of phase for everything that follows.
+
+The visible consequence on Destroy All Humans, several minutes into a session: the
+walk, out of phase, decodes a data word as a header opening a 120-word block at
+method 0x0210 (SET_SURFACE_COLOR_OFFSET, a single-word method). Word 75 of that
+block is 0x0210 + 75*4 = 0x33C = SET_ALPHA_FUNC, so the block's 75th parameter
+becomes an alpha compare function of 0x023B0226. The alpha test degenerates to
+always-pass and a HUD element that should be transparent paints opaque. The same
+desync, aimed at a different address, writes into DirectSound's linked list and
+the title dies in its audio thread with a corrupted Flink.
+
+Non-increasing headers are handled explicitly rather than incidentally: the old
+wide mask accepted them by accident, so a bare narrowing to 0xE0030003 == 0 would
+have newly rejected them.
+
+Measured on Destroy All Humans, 6 runs of 200 s each side, with
+RECOMP_DISPATCH_GATE=1 on both so the AC97 freeze cannot confound it. Baseline was
+6/6 crashed; with the mask fixed, 5 of 6 survive to the 200 s timeout with the
+frame counter still advancing, and bad jump/call targets settle at 10-17 per run.
+
+Verified independently of the crash: a baseline run ends with the frame counter
+frozen (0.00 fps at 1129 flips, repeated), so the timeout there means crashed, not
+merely slow.
+---
+ src/kernel/nv2a_pb_scan.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
+index 5fab4c3..10640f7 100644
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -406,7 +406,16 @@ void nv2a_pb_scan(uint32_t put_phys)
+             }
+             continue;
+         }
+-        if ((w & 0x00030003u) == 0u) {
++        /* The mask is the hardware's, and it is the one this file's own header
++         * comment already documents. Dropping bits 31:29 makes any word with bits
++         * 17,16 clear and bits 31:29 set to anything else a header -- and guest
++         * pointers are exactly that shape (0x800417FC, 0x80123456). Pushbuffers
++         * are full of them: DMA object addresses, vertex buffer bases, texture
++         * offsets. Each one read as a header eats `count` words as parameters and
++         * leaves the walk out of phase. Non-increasing headers must stay accepted
++         * or the narrower mask would newly reject them. */
++        if ((w & 0xE0030003u) == 0x00000000u ||          /* increasing */
++            (w & 0xE0030003u) == 0x40000000u) {          /* non-increasing */
+             uint32_t count  = (w >> 18) & 0x7FFu;
+             uint32_t subch  = (w >> 13) & 7u;
+             uint32_t method =  w & 0x1FFCu;
+@@ -514,7 +523,8 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+             }
+             continue;
+         }
+-        if ((w & 0x00030003u) == 0u) {
++        if ((w & 0xE0030003u) == 0x00000000u ||          /* increasing */
++            (w & 0xE0030003u) == 0x40000000u) {          /* non-increasing */
+             uint32_t count  = (w >> 18) & 0x7FFu;
+             uint32_t subch  = (w >> 13) & 7u;
+             uint32_t method =  w & 0x1FFCu;
+-- 
+2.56.1
+

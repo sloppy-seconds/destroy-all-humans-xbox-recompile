@@ -1,0 +1,77 @@
+From 1a44b194c3c2bd70290b76ceeeeae017de59885a Mon Sep 17 00:00:00 2001
+From: paul <paul@czarkow.ski>
+Date: Thu, 3 Dec 2026 19:55:37 +1000
+Subject: [PATCH] ac97: never let a channel's reset bit become observable
+
+The deposit-then-clear sequence is correct single-threaded and racy in
+reality: the byte holds 0x02 for the length of the emulated store, and a
+title that raises a channel's RR bit reads it back exactly once -- MSVC
+hoists the load out of the wait loop -- so a read landing in that window
+captures 0x02 and spins on it for the rest of the run. Two DirectSound
+threads both inside the region the title raised to DISPATCH_LEVEL to make
+it exclusive, one thread's read inside the other's deposit-to-clear
+window.
+
+xemu closes this one level down: ac97.c stores GLOB_CNT only when the
+reset bits are absent, so a write requesting reset is dropped, the bit
+never appears set on readback, and no window exists for a reader to fall
+into. This is that, applied to the channel RR bit, and it is exactly
+equivalent to what already happened rather than a new behaviour --
+ac97_clear_reset_bits() clears AC97_RR from the offset just written, so
+the byte's steady state is RR-clear either way. Dropping the bit at
+deposit removes only the interval in which it was observable.
+
+Measured on Destroy All Humans, 12 runs of 200 s with RECOMP_DISPATCH_GATE
+off: 0 freezes, where the same build without this change froze in 4 of 12.
+That removes the dispatch gate's remaining justification on this path.
+
+POSIX only: this is ac97_posix_wr, which the Windows path never calls.
+Windows deposits with the real instruction and clears in the single-step
+handler, so its window is narrower but not obviously zero -- untested.
+---
+ src/kernel/xbox_memory_layout.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index 0f1c02e..7290010 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -675,6 +675,35 @@ static uint64_t ac97_posix_rd(void *dev, uint32_t off, int size)
+ 
+ static void ac97_posix_wr(void *dev, uint32_t off, uint64_t v, int size)
+ {
++    /* Never let the reset bit become visible at all.
++     *
++     * The deposit-then-clear sequence is correct in the single-threaded case and
++     * racy in the real one: the byte holds 0x02 for the length of the emulated
++     * store, and a title that raises a channel's RR bit reads it back exactly
++     * once -- MSVC hoists the load out of the wait loop -- so a read landing in
++     * that window captures 0x02 and spins on it forever. Measured on Destroy All
++     * Humans: two DirectSound threads both inside the region the title raised to
++     * DISPATCH_LEVEL to make it exclusive, one thread's read inside the other's
++     * deposit-to-clear window, in 5 to 18 places per run.
++     *
++     * xemu closes it one level down instead: ac97.c stores GLOB_CNT only when the
++     * reset bits are absent, so a write requesting reset is dropped, the bit
++     * never appears set on readback, and a title spinning on "has reset finished"
++     * sees it finished immediately. There is then no window for a reader to fall
++     * into, and no serialisation needed to close one.
++     *
++     * This is that, applied to the channel RR bit, and it is exactly equivalent
++     * to what already happens rather than a new behaviour:
++     * ac97_clear_reset_bits() clears AC97_RR from the offset that was just
++     * written, so the byte's steady state after a deposit is RR-clear either
++     * way. Dropping the bit at deposit removes the interval in which it was
++     * observable, and nothing else.
++     *
++     * Only the byte at the trapped offset, because that is the only byte the
++     * clear touched. The sweep over the other channel control bytes stays in
++     * ac97_clear_reset_bits() for stores that arrive while the page is open. */
++    if (size >= 1 && ((uint8_t)v & AC97_RR))
++        v = (v & ~0xFFull) | (uint64_t)((uint8_t)v & (uint8_t)~AC97_RR);
+     memcpy((char *)dev + off, &v, size > 8 ? 8 : size);
+ }
+ 
+-- 
+2.56.1
+
