@@ -2974,3 +2974,54 @@ the remaining pushbuffer work, and it is a different bug from the one this branc
 opened for. The right next move is a gated probe inside the title's own
 `D3DDevice_GetVisibilityTestResult` that prints the address and value it reads on each
 iteration, rather than reconstructing it from outside with gdb.
+
+# The visibility spin, measured from inside the title's own function
+
+`DAH_VISIT=1` prints from inside `D3DDevice_GetVisibilityTestResult` at the moment it
+reads the done field. In a run that froze at 417 flips:
+
+    VISIT lines: 390,444
+    [VISIT] #0 slot=80D85020 done=FFFFFFFF dev=001E8970 tbl=80D85000 idx=2
+    ... identical for every one of the 390,444 iterations
+
+So the poll is one slot, guest physical `0x80D85020`, done field `0x80D8502C`, and it
+never changes. The earlier gdb hand-walk that produced `slotbase=80D85000` was right;
+the run that produced `926895f0` was the fluke.
+
+The function's own logic, read from the generated code:
+
+    edx = MEM32(slot + 0xC)                 // done field
+    if (edx != 0xFFFFFFFF) {                // a report has landed
+        eax = MEM32(slot)                   // its timestamp
+        if (eax == MEM32(dev + 0x2C))       // matches the device's fence?
+            D3D_SetFence(0, 0)
+        return 0x88760828                   // D3DERR: not ready yet
+    }
+    ... else read the result out and return 0
+
+So there are two ways to spin forever: the done field stays `0xFFFFFFFF` (nothing ever
+wrote a report), or a report is present but its timestamp never matches the device
+fence at `dev + 0x2C`.
+
+**The discrepancy, kept on the record.** A later snapshot of the same table, in a
+different run, showed the slot *populated*:
+
+    0x80D85000: 00240e78 00000000 00000000 00000000     slot 0
+    0x80D85010: 000a1220 00000000 00000000 00000000     slot 1
+    0x80D85020: 000a1608 00000000 00000000 00000000     slot 2  <- the polled one
+    fence at dev+0x2C: 0000aedb
+
+Here done = 0 (not the sentinel) and the timestamp is `0x000a1608`, which does not
+equal the fence `0x0000aedb` -- the second spin path. Two runs, two different paths
+through the same poll.
+
+What both share, and what makes it a bug rather than a race: **nothing in this emulator
+ever writes that table deliberately.** The title never emits `GET_REPORT` (zero
+occurrences in 349,184 captured headers), so the report the title is waiting for is
+never requested through the path our handler implements. Whatever value the slot holds
+is whatever the allocator left there.
+
+**The open question, narrowed to one sentence:** what does this title's D3D use to
+initiate a visibility query, if not `GET_REPORT`? Answering it means finding the write
+that initialises the table at `0x80D85000` -- a memory write-watch on that page, which
+is a different instrument again and the genuine next step.

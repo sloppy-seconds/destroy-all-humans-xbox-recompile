@@ -6,6 +6,8 @@
 #define RECOMP_GENERATED_CODE
 #include "recomp_funcs.h"
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 /**
  * sub_001D8050
@@ -7351,6 +7353,23 @@ loc_001DA880: ;
     eax = (uint32_t)(eax) << ((4) & 31u);
     _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* shift result */
     edx = MEM32(eax + esi + 0xC);
+    {
+        /* DAH_VISIT=1: what the title's own visibility poll is looking at.
+         * +0xC is the done field; 0xFFFFFFFF means "still pending" and the
+         * caller loops. Printed from inside the title's function because every
+         * outside reconstruction of this table has disagreed with itself. */
+        static int v = -1;
+        if (v < 0)
+            v = getenv("DAH_VISIT") ? 1 : 0;
+        if (v) {
+            static unsigned n;
+            if (n < 24u || (n % 50000u) == 0u)
+                fprintf(stderr, "  [VISIT] #%u slot=%08X done=%08X dev=%08X"
+                                " tbl=%08X idx=%u\n",
+                        n, eax + esi, edx, ecx, esi, (unsigned)(eax >> 4));
+            n++;
+        }
+    }
     _fb = (uint32_t)(esi) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
     _cf = (int)((((uint64_t)(eax) + (uint64_t)(esi)) >> 32) & 1);
     eax = eax + esi;
