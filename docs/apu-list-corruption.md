@@ -2871,3 +2871,45 @@ the halt -- a different instrument again, and one that has to be built before it
 answer anything.
 
 Not established: any mechanism. Four probes in a row have now said "not this".
+
+# The freeze: a guest busy-wait on a visibility report
+
+Measured at the halt, not inferred:
+
+    PID  %CPU  STAT
+    main 99.6  Rl        <- running, not blocked
+    others      Sl  hrtimer_nanosleep / futex_do_wait / poll
+
+    #0  D3DDevice_GetVisibilityTestResult
+    #1  sub_000EA0D0 (recomp_0023.c:584)
+    ...
+    #6  sub_0005A3C0
+
+The title is spinning in its own polling loop waiting for a GPU visibility-test
+result. In the same run, `GET_REPORT` (0x17D0) executed **zero times** -- the handler
+exists, writes xemu's 16-byte report (timestamp, zpass count, done=0) and is simply
+never reached.
+
+That accounts for every odd signature from earlier in this investigation:
+
+| observation | explanation |
+|---|---|
+| doomed runs get 1024 kicks, healthy 6656 | the main thread is the one that submits, and it is spinning |
+| doomed runs have *fewer* MMIO lines (88 vs 481) | nothing is polling registers; the loop is a guest-memory read loop |
+| the doomed walk is *quieter* (7 bad targets vs 45) | less submitted means less to mis-parse |
+| everything halts rather than deadlocking | it is a spin, not a wait |
+| `waitgraph.py` finds no cycle | there was never a lock-ordering problem |
+
+**Still open: why GET_REPORT never executes.** Two candidates, and the measurement to
+separate them did not work. The walk's own state reads correctly under gdb
+(`s_ring[0] = {base=0x12ed000, end=0x14ed000}`, `s_get` inside it), but a capture of
+that region -- taken via `xbox_GetMemoryOffset()` plus the physical offset, and
+verified against `s_get` directly -- reads as **zeros**: 2,096,946 of 2,097,152 bytes,
+and `x/40xw` at `s_get` itself is all zeros. Either the ring is zeroed after
+consumption, or the walk's GET is pointing into untouched memory, and those have very
+different meanings. Settling it needs the ring captured by the walk itself (the
+`DAH_PB_RAW` dump exists but only flushes from `atexit`, which a SIGTERM-killed run
+never reaches).
+
+So: mechanism of the freeze, established. Cause of the missing report, not established.
+The next instrument is a ring dump that flushes on demand rather than at exit.
