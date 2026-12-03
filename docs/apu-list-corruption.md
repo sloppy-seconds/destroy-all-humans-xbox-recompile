@@ -2622,3 +2622,53 @@ range is not uniformly single-word. `0x01C0`-`0x01FC` is texture shader space an
 `0x0200`+ is NV20 vertex attributes, both of which legitimately take multi-word
 blocks. A correct version needs the per-method arity table that xemu's dispatch
 already encodes, not a range test.
+
+## Closing the residual: three detectors, none of them
+
+The residual after the PUT bound is 1-6 clobbers per 400 s. They are headers
+opening structurally impossible blocks, so three detectors were built for that
+signature. All three measured negative.
+
+**Flow bound** -- refuse a `JUMP`/`CALL` target past PUT. Principled (the producer
+advances PUT only over commands it has written) and inert: 14 refusals in one
+400 s run, zero in three others. Kept as an invariant.
+
+**Learned arity, resync** -- two bitmaps over the 2048 method slots recording
+which methods this title emits as blocks and which as single words, fed by the
+sequential parse from ring base (the authoritative one; feeding it from the walk
+itself is self-defeating, because the first garbage block on `0x0194` adds
+`0x0194` to the block-capable set and nothing there is ever caught again). A block
+opening on a known-single-word method is a phase error, so resync to PUT.
+
+    flow bound:       clobbers 6, 1, 6, 5   4 OK
+    arity, resync:    clobbers 2, 4, 5      3 OK, 1 FREEZE
+
+No reduction, and it froze a run: a false positive that resyncs starves the walk,
+and the frozen run's GPU histogram was flat at zero.
+
+**Learned arity, truncate** -- same detection, different action. Trust the method,
+refuse the span, keep walking. The clobber sits at word 75 of a 109-word block, so
+a block truncated to one parameter never reaches it.
+
+    arity, truncate:  clobbers 3, 8, 3, 1   4 OK, 0 freeze
+
+The freeze disappears, confirming the action was the problem. The clobbers do not,
+refuting the hypothesis: 8-9 firings per run and none of them on the blocks that
+actually clobber. The residual blocks open on methods the title has also emitted as
+blocks, so a learned single/block split cannot see them.
+
+What this rules out: phase detection by arity. A structurally impossible header is
+a *symptom* of being out of phase, and by the time it is visible the error is
+upstream of anything the header itself reports. A detector that pays for itself has
+to reject the block without stopping the walk *and* be right about the method --
+which needs true per-method arity, not a learned split, and xemu does not carry one
+(it accumulates multi-word methods inside their handlers).
+
+## Final state
+
+21 runs since the PUT bound became the default -- 6 x 200 s, 12 x 400 s, 3 x 600 s
+-- with no APUWALK and no AC97 freeze, longest at ten minutes and 4,487 flips, and
+the destination plate verified absent from dumped frames. The original fault, which
+was the headline of the first session, is gone at the durations tested. The residual
+clobbers remain, at an order of magnitude below the original rate, and no longer
+produce a crash at these durations.
