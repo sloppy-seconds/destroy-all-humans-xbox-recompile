@@ -2396,3 +2396,123 @@ geometry unless the recovery pass is scan-only and does not reach the executor.
 At ~150 recoveries per run that is the difference between a cheap change and a
 slow one. Measure the cost before the benefit.
 
+
+---
+
+# Fifth session: one real fix, and three instruments that all answer no
+
+## Fixed, properly: the AC97 RR spin, without the dispatch gate
+
+The deposit-then-clear sequence leaves the channel control byte holding `0x02`
+for the length of the emulated store. A title that raises a channel's RR bit
+reads it back exactly once -- MSVC hoists the load out of the wait loop -- so a
+read landing in that window captures `0x02` and spins on it forever. Two
+DirectSound threads were both inside the region the title raised to
+DISPATCH_LEVEL to make it exclusive, one reading inside the other's window.
+
+xemu closes this one level down: `ac97.c` stores GLOB_CNT only when the reset
+bits are absent, so the bit never appears set and there is no window to close.
+Applied to the channel RR bit this is exactly equivalent to what already
+happened -- `ac97_clear_reset_bits()` clears RR from the offset just written, so
+the steady state is RR-clear either way -- and it removes only the interval in
+which the bit was observable.
+
+**12 runs of 200 s with `RECOMP_DISPATCH_GATE` off: 0 freezes**, where the same
+build without the change froze in 4 of 12. The gate's remaining justification on
+this path is gone. POSIX only: this is `ac97_posix_wr`, which the Windows path
+never calls.
+
+## The RAMIN plan is not merely undiscoverable, it is inapplicable
+
+The aperture is already there. The whole 16 MB NV2A region at 0xFD000000 is
+backed as ordinary zeroed RAM, so PRAMIN was writable all along and the title
+simply never wrote to it. Programming RAMIN/RAMHT and creating the DMA object is
+boot-time kernel work, and this recompiler replaces the kernel rather than
+booting it -- the toolkit's own comment says the aperture has "no register
+semantics", and PFIFO appears in our kernel only as two inert status acks added
+for Halo. Nothing in this system has that job.
+
+This corrects an earlier claim in this document that the zeros found in the
+aperture were a fact about the Xbox. They are a fact about our model.
+
+## xemu has this bug, and names it: issue #3170
+
+Open, filed 2026-11-15. GTA Vice City aborts at random, "anywhere from minutes
+to hours in", on `pfifo_run_pusher: Assertion '!"Reserved pb command"'`. D3D
+fences by patching `NO_OPERATION 5` into the ring and sleeping on an event the
+PGRAPH ISR sets when it hits that NOP. In xemu the pusher executes the NOP but
+must take the BQL to raise the IRQ while the guest vCPU keeps running; a stale
+interrupt then wakes D3D early, D3D treats the ring up to the new fence as free,
+and **overwrites commands the pusher has not executed**. The pusher decodes
+recycled memory and dies. Their fix serialises guest `DMA_GET`/`DMA_PUT` access
+against in-flight trap interrupts.
+
+We have the same shape with none of the ordering: the walk publishes GET before
+every command and latches the fence at PGRAPH 0x400B10 when it reaches D3D's
+`0x0310` marker, and there is no lock anywhere in `nv2a_pb_scan.c` or
+`nv2a_pb_exec.c` between that and another guest thread polling both.
+
+## Three measurements, three negatives
+
+**Modular PUT bound** (`DAH_PB_MODPUT`). xemu's stop-at-PUT as a modular ring
+distance, now that the extent is known. Bad targets fell 4-15x, to 1-49 per run
+against 160-189 -- so the causal chain is real -- but the walk finishes past PUT
+on most kicks and the rule spends the run starving it: 1 FREEZE, 1 crash in 4.
+Confirms the mechanism, wrong instrument.
+
+**Stale-marker guard** (`DAH_PB_MARKGUARD`). Refuse to latch the fence for a
+`0x0310` reached by running past PUT. The mechanism exists -- up to 1025 stale
+markers suppressed in one run -- and suppressing them changed nothing: bad
+targets 150-189, unchanged, and 6 OK / 0 crash is not distinguishable from the
+11-of-12 baseline.
+
+**Is PUT a command boundary** (`DAH_PB_PUTBOUND`). Re-parse from the ring base, a
+boundary established from outside the walk, and ask where the sequential parse
+lands relative to PUT. **208 samples, 208 yes, 0 no, 0 unreachable.** PUT is a
+boundary every time. Resyncing to it is sound, so the re-anchor-at-ring-base idea
+has no rationale left: the anchor was never wrong, and the phase error happens
+*inside* a submission, not at recovery.
+
+## What the data actually says: bimodality
+
+Clean and dirty runs are byte-identical and error-free to the same log line, both
+go bad at the same deterministic point, and then a clean run stops at ~20 bad
+targets while a dirty one accumulates for the rest of the session.
+
+    clean run:  bad=8    resync moved=0  escape=1    nested=0
+    dirty runs: bad=99   resync moved=44 escape=179 nested=43
+                bad=108  resync moved=67 escape=201 nested=47
+                bad=112  resync moved=63 escape=269 nested=79
+
+Bad targets track resyncs, and `escape` dominates. But the run that crashed had
+**one escape and eight bad targets** -- so the counters measure how confused the
+walk is, not how much damage it does. The write that kills a title lands on a
+plausible address inside guest RAM, which is exactly the class this detector
+cannot see. Eighth confirmation that every in-band discriminator we can build
+grades plausibility, and the damage is plausible.
+
+## Why other titles do not show this
+
+Not unique to DAH, and not unique to us. Burnout 3 -- the title that "plays" --
+does not run on this toolkit's runtime at all: it has its own forked kernel with
+real Win32 threads and its own frame pump, and `docs/technical/
+burnout3-reunification.md` concludes "neither kernel is a superset of the other".
+Halo, Crimson Skies and Steel Battalion hardened the toolkit's boot and kernel,
+not the pushbuffer executor, and the DMA walk is opt-in upstream -- DAH is the
+title that force-enables it. The upstream DAH project
+(`Zippingrocks/Destroy-All-Humans-2005-Static-Recompilation`) lists the same
+three symptoms as open known issues: long-session stability, renderer differences
+in visibility and effects, and incomplete audio.
+
+## What would actually move this
+
+An oracle that does not grade plausibility. Two candidates:
+
+- **The red square as a pixel test.** `RECOMP_FB_DUMP` writes a bitmap per flip;
+  the plate is A=0, RGB about (253,60,0) at bbox 348,196. That measures the
+  *consequence* of one specific wrong write, in ~30 s instead of ~400 s, and it
+  is indifferent to whether the write looked plausible.
+- **A write-target audit.** Record every method the walk issues and ask whether
+  the title's own state should have changed at that moment -- e.g. that
+  `SET_ALPHA_FUNC` only ever receives 0x207 and 0x204, which is known from the
+  title's legitimate traffic.
