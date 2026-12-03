@@ -2516,3 +2516,69 @@ An oracle that does not grade plausibility. Two candidates:
   the title's own state should have changed at that moment -- e.g. that
   `SET_ALPHA_FUNC` only ever receives 0x207 and 0x204, which is known from the
   title's legitimate traffic.
+
+# The oracle, and the fix: stop the walk at PUT
+
+## The instrument that worked was the one that grades the write, not the address
+
+Every detector built so far asked whether a target was *plausible*. The answer to
+that question is useless here, because the damage is a plausible address. The
+alpha-func audit in `nv2a_pb_exec.c` asks a different question -- the title's only
+legitimate writes to `SET_ALPHA_FUNC` are `0x207` and `0x204`, so any other value
+is a clobber by definition -- and it grades the write itself. It had been sitting
+there behind `DAH_FUNCLOG` unused.
+
+Run against it, the clobber turned out not to be a rare race at all:
+
+    baseline, 6 x 150 s:  23, 25, 2, 23, 30, 28 clobbers per run
+
+Twenty-three to thirty per run, in every run, and roughly 93% of all
+`alpha_func` writes. What varies between sessions is not whether the clobber
+happens but whether a clobbered alpha test happens to be live when the destination
+plate is drawn -- which is the whole of the reason one session shows a red square
+and the next shows nothing.
+
+## The blocks, in the log
+
+    [FUNC] f=1202 033C alpha_func <- 0000002F  <-- NOT A COMPARISON
+    [FUNC]   walk get=014701FC put=013DA614 (header is 76 words behind get)
+    [FUNC]   from header @014700CC method 0210 count 120 (this is word 75)
+
+`0x210 + 75*4 = 0x33C`. A header opening a 120-word block at method `0x0210`
+auto-increments into `SET_ALPHA_FUNC` on word 75. `get` sits 614 KB *ahead* of
+`put`: the walk is deep in last lap's ring, and the header it is executing has
+already been overwritten -- `raw[0]` reads back as zeros.
+
+This is the phantom block from the first session, caught in the act, with the
+missing fact supplied: it is not a decode error in the sense of a bad mask. The
+walk is running ahead of the producer and executing bytes the producer has not
+written yet.
+
+## The fix is the bound that was rejected earlier
+
+`DAH_PB_MODPUT` -- xemu's stop-at-PUT made wrap-safe with the ring extent from the
+contiguous allocation -- reduces it by an order of magnitude:
+
+    bound on, 6 x 150 s:   1, 2, 4, 1        clobbers per run
+    bound on, 6 x 200 s:   1, 9, 1, 1, 3, 4  clobbers per run, 6 OK, 0 freeze
+    bound on, 4 x 400 s:   9, 19, 4, 3       clobbers per run, 4 OK, 0 freeze
+
+It was rejected in the previous session on bad-target counts and one freeze in
+four runs. Bad targets measure how confused the walk is, not what damage it does
+-- the run that crashed had one escape and eight bad targets -- so the metric that
+condemned it was blind to the thing it was meant to detect. Now default on;
+`DAH_PB_MODPUT=0` ablates it.
+
+## What is left
+
+At 400 s the residual clobbers still accumulate, and they no longer arrive by
+crossing PUT. Every one of them shows `get` with 396-657 KB apparently still to
+run -- which is not a walk behind the producer but a walk the producer lapped,
+because a ring buffer cannot distinguish "1.4 MB ahead" from "0.6 MB behind". They
+get there by `JUMP`/`CALL`: the target is assigned to `get` and the loop condition
+re-tests it, so a target past PUT lands the walk in stale ring and the modular rule
+misreads the position.
+
+The producer advances PUT only over commands it has written, so a legitimate target
+cannot live past it. `pb_flow_allowed()` therefore refuses flow targets outside the
+committed window, which closes the second half of the bound.
