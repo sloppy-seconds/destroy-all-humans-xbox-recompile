@@ -3487,3 +3487,46 @@ object.
 reading generated code or reading live memory -- not by building a new instrument. The
 proposed gdb register exposure, and any further watchpoint, would have answered nothing
 that one `printf` of `dev+0x1C20` did not.
+
+## Root traced to the guest heap allocator, which is a known problem area in this repo
+
+Following the node pointer back through the generated code, `sub_001F295F` is the
+guest's own pool allocator:
+
+```c
+esi = MEM32(ebp + 8);                 // requested size
+esi = ((esi + 0x17) >> 3) << 3;       // round up to a multiple of 8
+...
+eax = MEM32(eax);                     // walk the free list
+if (ecx < MEM32(ebx + 8))             // compare block sizes
+    ebx = eax;                        // keep the best fit
+...
+eax = ebx + esi;                      // block base + rounded size -> the "node"
+```
+
+So the pointer that lands inside the D3D device object is **a block the guest allocator
+handed out from its own free list**. The node is not a stray static and not a wild
+pointer from the audio code -- it is a legitimate allocation whose base happens to sit
+in the middle of D3D's device object.
+
+That makes the fault a heap-region problem: the free list contains, or comes to contain,
+a range that overlaps the static data region where `D3D_g_pDevice`'s object lives.
+
+**This is the class of bug `arena-double-booking.md` already documents** -- that file
+describes the contiguous allocator's low-memory reserve existing precisely to prevent
+"D3D visibility-report-page starvation", and measures what happens when the reserve is
+removed (524 arena-exhausted errors, flips down from ~540 to 393). The work in this
+branch found the other end of the same problem: not the GPU running out of low memory,
+but the heap handing out a block inside a D3D static object.
+
+**Full causal chain, end to end:**
+
+1. The guest pool allocator returns a block overlapping the D3D device object at `0x1E9160`.
+2. XDK audio splices a list node there, writing `Flink`/`Blink` at `0x1E9160`/`0x1E9164`.
+3. `0x1E9164` is `D3D_g_pDevice + 0x7F4`, the field D3D uses as its visibility report-table pointer.
+4. D3D reads the audio list pointer (`0x80D85000`) as a report table and polls `+0x2C` for a done flag that is really list data.
+5. The flag never clears, so `D3DDevice_GetVisibilityTestResult` spins at 100% CPU and the game halts.
+6. In the other direction, a real `GET_REPORT` write into that same region corrupts audio list nodes -- the original APU crash.
+
+Everything measured on the GPU side during this investigation was downstream. The fix
+belongs in how guest heap regions are defined and reserved, not in the pushbuffer.
