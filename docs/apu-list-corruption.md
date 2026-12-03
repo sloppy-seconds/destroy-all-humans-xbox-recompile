@@ -3128,3 +3128,49 @@ the fix is in `dma_resolve`.
 
 Recorded so the next reader does not "fix" the overlap by fencing memory that one side
 never legitimately owned.
+
+## Correcting the field watch, and what it actually shows
+
+The watchpoint reported above was aimed at the wrong field. `D3DDevice_GetVisibilityTestResult`
+uses two different indices from its argument and I used the wrong one:
+
+```c
+edx = arg >> 8;                 // index into the device block's table array
+eax = (arg & 0xFF) << 4;        // offset of the slot within that table
+```
+
+`DAH_VISIT` printed the second (`idx=2`), and the watchpoint was placed using it.
+Printing the field address itself gives the truth:
+
+    [VISITTBL] #0 dev=001E8970 tblidx=8 field_gva=001E9164 table=80D85000
+
+so the field is guest `0x001E9164`, not `0x1E914C`.
+
+**Re-watched at the correct address, the answer is the same.** The field starts at `0x0`
+at attach and is written by:
+
+```
+#0 sub_001F25EB (recomp_0048.c:7544-7546)     <- a list splice: writes 2-3 pointer fields
+#1 sub_001F295F (recomp_0048.c:8503)
+#2 sub_001EFB1D (recomp_0047.c:21752)
+#3 sub_001EC71F (recomp_0047.c:7861)
+```
+
+`recomp_0047`/`recomp_0048` are the XDK audio module -- the same module that owns
+`CMcpxAPU_ServiceDeferredCommandsLow`. So the device-block field that D3D reads as
+"the visibility report table" is memory the XDK audio code is actively splicing list
+nodes through, and the pointer it yields (`0x80D85000`) is an audio list pointer, not a
+report page.
+
+**Sharpened hypothesis, one step further back than the last one.** `MEM32(0x1E8968)`
+returns `0x001E8970` -- a pointer to just past itself, which is what a list head looks
+like, not what a D3D device pointer looks like. Combined with a device-block field at
+`+0x7F4` being used as audio list storage, the likely root is that **D3D device
+initialisation is incomplete under the recompiler**, leaving the global at `0x1E8968`
+pointing at a structure the audio subsystem also uses. Every downstream symptom then
+follows: visibility reports land in audio memory (crash), audio list splices erase the
+report's done flag (freeze), and neither the walk, the report handler, nor the PUT
+bound has anything to do with it.
+
+That is a testable claim about a specific call: find what writes `0x1E8968` itself. If
+nothing does, or only a stub does, the device global was never properly installed.

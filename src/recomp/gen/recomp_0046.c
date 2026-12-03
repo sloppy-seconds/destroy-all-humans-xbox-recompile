@@ -7349,6 +7349,24 @@ loc_001DA880: ;
     _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* and result */
     PUSH32(esp, esi);
     esi = MEM32(ecx + edx * 4 + 0x7D4);
+    {
+        /* DAH_VISIT=1, part 1: the table index is (arg >> 8), NOT (arg & 0xFF).
+         * A watchpoint aimed using the wrong one of these silently watches a
+         * field some other subsystem legitimately owns, which is exactly the
+         * kind of confident-but-wrong measurement this file already contains
+         * two of. Print the field address itself. */
+        static int v2 = -1;
+        if (v2 < 0)
+            v2 = getenv("DAH_VISIT") ? 1 : 0;
+        if (v2) {
+            static unsigned m;
+            if (m < 8u)
+                fprintf(stderr, "  [VISITTBL] #%u dev=%08X tblidx=%u"
+                                " field_gva=%08X table=%08X\n",
+                        m, ecx, (unsigned)edx, ecx + edx * 4 + 0x7D4u, esi);
+            m++;
+        }
+    }
     if (((4) & 31u)) _cf = (int)(((uint32_t)(eax) >> ((32 - (((4) & 31u))) & 31u)) & 1u);
     eax = (uint32_t)(eax) << ((4) & 31u);
     _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* shift result */
