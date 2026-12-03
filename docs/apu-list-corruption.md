@@ -3253,3 +3253,52 @@ from an instrument attached after the event is not a negative. The control break
 proved the instrument worked; only running it from process start proved the event was
 missed. Attach-late + working-control is still not evidence of absence for anything that
 happens during boot.
+
+## Current model of the freeze, with confidence levels
+
+The generated code settles the layout questions that watchpoints could not:
+
+```c
+/* Direct3D_CreateDevice, recomp_0046.c:78 */
+edi = 0x1E8970;
+MEM32(0x1E8968) = edi;        // device global -> static device block
+```
+
+So `0x1E8970` really is the D3D device block, installed by `Direct3D_CreateDevice`,
+which runs once at startup. And the unnamed frames from the watchpoint backtraces are
+identified by their named neighbours in the same generated file:
+
+| frame | neighbourhood | conclusion |
+|---|---|---|
+| `sub_001EFB1D` | `IDirectSound_SetPosition`, `IDirectSound_SetVelocity`, `DirectSoundCreate` | DirectSound module |
+| `sub_001F25EB` | `CMcpxStream_Pause`, `sub_001F24xx` cluster | Mcpx audio, generic list splice |
+| `sub_001F09B8` | `sub_001F07xx` cluster, reached from `CMcpxAPU_ServiceDeferredCommandsLow` | Mcpx deferred commands |
+
+So the audio attribution is now evidence rather than a guess from file adjacency.
+
+**The model.** The field D3D reads as its visibility report table pointer is
+`dev + 0x7D4 + 8*4 = 0x1E9164`. Over a whole run, the only writer ever observed at that
+address is DirectSound/Mcpx list-splice code, and the field is `0` at attach. Nothing
+installs a report table there. The title therefore reads whatever the audio list left in
+that word -- `0x80D85000` -- uses it as a table base, and polls `+0x20+0xC` for a done
+flag that belongs to an audio list node.
+
+| claim | confidence | basis |
+|---|---|---|
+| the freeze is a guest spin in `GetVisibilityTestResult` | high | 99.6% CPU, state R, backtrace, 390k iterations |
+| the polled address is `0x80D8502C` | high | printed from inside the function |
+| our `GET_REPORT` writes that address correctly | high | watchpoint hit 1 |
+| audio list code writes the same address | high | watchpoint hits, named-neighbour attribution |
+| the report table pointer at `0x1E9164` is never installed by D3D | medium-high | only writer observed is audio splice; field 0 at attach |
+| therefore a D3D init step that installs the report table is missing | **medium, inferred** | the only remaining explanation for an uninstalled field |
+
+**The one test that would raise the last row to high:** find, in the title's D3D, which
+function writes `dev + 0x7F4`. If it exists and is never called under the recompiler,
+that is the missing step and the fix is to make it run. If no such writer exists in the
+title at all, then the offset arithmetic is being misinterpreted by the recompiler and
+the bug is in the lift, not in a missing call.
+
+That is a Ghidra question -- a cross-reference from `0x1E9164` -- and it is the correct
+next action. It is also the first question in this whole investigation that has a
+definitive yes/no answer at the end of it, which makes it a better place to spend effort
+than another watchpoint.
