@@ -3338,3 +3338,36 @@ There is no cached analysis: `third_party/xboxrecomp/tools/ghidra_naming/work/` 
 exist, so this is a fresh import and auto-analysis of `game_files/default.xbe` (2.5 MB)
 via `scripts/run_ghidra_xbe.sh`, not a query against an existing project. That is a
 long-running job worth authorising explicitly rather than starting on a "continue".
+
+## Ghidra settles the ownership question (and re-breaks one of my "corrections")
+
+The XBE import (2m35s, 59,271 symbols via the XDK symbol database) names the globals
+directly:
+
+| address | Ghidra name | meaning |
+|---|---|---|
+| `0x1E8968` | **`D3D_g_pDevice`** | the XDK global device pointer |
+| `0x1E8970` | `DAT_001e8970` | the device object itself |
+| `0x1E9164` | inside the gap `DAT_001e8bd4` .. `DAT_001e92a8` | unnamed field inside the device object |
+| `0x1DB380` | **`D3DDevice_BeginVisibilityTest`** | so `sub_001DB3B0` is *inside Begin*, not End |
+
+So `0x1E8968` is unambiguously the D3D device global -- my original premise was right,
+the "it behaves like a list head" correction was itself wrong, and the generic
+list-insert helper was simply writing into a D3D-owned global. Two corrections in
+opposite directions from the same evidence; the watchpoint could report writers but never
+ownership, and ownership turned out to be sitting in a symbol table the whole time.
+
+Also corrected: the function that writes the `0xFFFFFFFF` sentinel is inside
+`D3DDevice_BeginVisibilityTest` (0x1DB380..0x1DB420), which is exactly what beginning a
+visibility test should do -- mark the slot pending. The recomp's function boundaries
+mislabelled it as being called from `EndVisibilityTest`.
+
+**What is now established:** the field at `dev + 0x7F4` is legitimately D3D-owned, and
+something hands a pointer into it to XDK audio list code, which splices nodes through
+D3D's visibility slot array.
+
+**What remains, and it is now precisely stated:** a call stack cannot show *how the
+pointer got there*. Settling it needs an instruction-level trace of the write to
+`0x1E9164` -- the register that supplied the destination address and where it came from
+-- not another watchpoint. That is a different and heavier instrument than anything used
+so far, and it is the honest next step rather than a guess at one.
