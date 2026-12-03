@@ -2093,7 +2093,14 @@ What *is* transferable is the principle rather than the code: **the bound must b
 a property of the channel, not a statistic about observed traffic.** Every
 traffic-derived discriminator tried above failed for that reason.
 
-## The plan: follow xemu's chain, and implement as much of it as we can
+## The plan: follow xemu's chain, and implement as much of it as we can — SUPERSEDED
+
+> **Step 1 is impossible and steps 2-3 with it.** A later session read the PRAMIN
+> aperture out of a live process (`tools/ramht_probe.gdb`): the XDK never
+> programs RAMIN, RAMHT or `CACHE1_DMA_INSTANCE`, and the 1 MB PRAMIN aperture is
+> entirely empty. There is no DMA object to load. The ring's real edges -- the
+> thing this plan was after -- turned out to be in the contiguous allocation table
+> instead. See "The ring's extent was knowable after all" at the end.
 
 xemu's pusher gets its ring bounds in three steps, and none of them are
 privileged:
@@ -2150,7 +2157,7 @@ the PRAMIN aperture suggests.
 property of the channel, not a statistic about observed traffic.** Every
 traffic-derived discriminator tried above failed for that reason.
 
-## Where the next session should start
+## Where the next session should start — SUPERSEDED, see the section after it
 
 Start at the plan above: establish RAMIN's base, read `0x122C`, load the DMA
 object, validate against observed PUT/GET, then bound the walk. Do not start by
@@ -2209,3 +2216,183 @@ Six Enter presses at 12 s intervals reaches destination select via LOAD GAME on
 an existing save. The screen is deterministic across runs -- which is precisely
 why a register that varies between runs is evidence of a framing fault rather
 than a state difference.
+
+---
+
+# The ring's extent was knowable after all, and the RAMIN plan is dead (later session)
+
+The plan above said: establish RAMIN's base, read `NV_PFIFO_CACHE1_DMA_INSTANCE`,
+load the DMA object, validate against observed PUT/GET, then bound the walk. All
+four steps were attempted and the first one turned out to be impossible for this
+title -- but the thing it was meant to produce, the ring's real edges, was
+available the whole time from a different source.
+
+## The RAMIN plan cannot work: there is no RAMIN
+
+`tools/ramht_probe.gdb` reads the NV2A register aperture out of a live process
+(`g_nv2a_memory`, no inferior calls, read-only). xemu says where RAMIN lives and
+our own `nv2a_core.c` block table has the matching hole -- index 19, `NV_PRAMIN`,
+left as `{ .name = NULL }` where xemu has the commented-out
+`ENTRY(PRAMIN, pramin, 0x700000, 0x100000)`. So RAMIN is BAR0+0x700000 = guest VA
+**0xFD700000**, 1 MB, and the toolkit never wired it.
+
+Measured, with the title rendering at flip ~500:
+
+```
+aperture host base = 0x7ff786c00000  (guest VA 0xFD000000)
+  PFIFO_RAMIN(0x204)             = 0x00000000
+  PFIFO_RAMHT(0x210)             = 0x00000000
+  CACHE1_DMA_INSTANCE(0x122C)    = 0x00000000
+  CACHE1_DMA_PUT(0x1240)         = 0x00000000
+  USER_DMA_PUT                   = 0x014944F0
+  USER_DMA_GET                   = 0x01470BFC
+  PRAMIN aperture 0x700000..0x800000: 0 non-zero dwords
+  DMA objects (class 0x3d) in PRAMIN: 0
+```
+
+Three things follow, and the third is the one that matters:
+
+* **The aperture is the right place to have looked.** `USER_DMA_PUT` and
+  `USER_DMA_GET` at BAR0+0x800040/44 are live and current, so the title's
+  register writes really do land in this buffer. A zero here means not written,
+  not "written somewhere we cannot see".
+* **The XDK never programs RAMIN, RAMHT or CACHE1.** Not the base, not the size,
+  not the pushbuffer's DMA instance. The whole 1 MB PRAMIN aperture is empty.
+  There is no DMA object to load, so `nv_dma_load()` has nothing to read and
+  xemu's `dma_len` has no counterpart to copy. This is why the earlier
+  16,383-base search found nothing, and why the shape scan found only false
+  positives: the objects do not exist.
+* **The document's claim that `pfifo.regs[0x210] = 0x03000000` was the title
+  publishing RAMHT is wrong.** The aperture word at 0x2210 (BAR0 offset 0x210
+  relative to the PFIFO block, which is how both xemu and our header number it)
+  reads zero. Whatever set `pfifo.regs[0x210]` was not the title.
+
+So steps 1-3 of the plan are closed as impossible, and step 4 needed a different
+source.
+
+## The ring's extent is in the allocation table, and it is exactly 2 MB
+
+`tools/contig_map.gdb` dumps the contiguous window's block table -- the same
+`contig_take()` record that `xbox_ContiguousBlockSize()` walks back through, and
+the same external-fact class AGENTS.md rule 10 asks for. Across the whole window:
+
+```
+#42 phys=0x01094000 va=0x81094000 size=2457600 (0x258000)   <- the framebuffer
+#43 phys=0x012EC000 va=0x812EC000 size=     4096 (0x1000)
+#44 phys=0x012ED000 va=0x812ED000 size=2097152 (0x200000)   <- THE RING
+#45 phys=0x014ED000 va=0x814ED000 size=     4096 (0x1000)
+#46 phys=0x014EE000 va=0x814EE000 size=     4096 (0x1000)
+#47 phys=0x014EF000 va=0x814EF000 size=45027328 (0x2AF1000) <- everything else
+```
+
+**Block #44 is 2 MB at physical 0x012ED000.** The independent framer had derived
+the ring's bottom from the title's end-of-lap `JUMP 0x012ED000` and put its top
+just past 0x014EC860. The allocation says `0x012ED000..0x014ED000`. Two
+independent routes, same bottom, same top to within the 0x7A0 bytes the title
+leaves unused before jumping. That is the validation the plan asked for, and it
+is not self-consistency: one number came from decoding the stream, the other from
+the allocator.
+
+It is also a power of two at a page-aligned address, which is what a ring buffer
+looks like, and it is a single block -- every observed PUT in every run falls
+inside it, so this title submits from one command buffer.
+
+Two incidental facts from the same dump, both worth having:
+
+* Block #6 is `phys=0x00D0D000 size=307200` -- the texture whose overflow caused
+  the original crash, ending at 0x00D58000 where the DSOUND arena begins. The
+  allocation-bound fix's arithmetic is visible in the table.
+* Block #47 is a **45 MB** allocation starting at 0x014EF000. The allocation-extent
+  bound is only as tight as the block, so for anything above 0x014EF000 it is
+  nearly no bound at all. That is a hole in the fix the table makes visible and
+  nothing in this document recorded before.
+
+## Implemented: the ring bound now comes from the allocator
+
+`xbox_ContiguousBlockFor(va, &base, &size)` (new, `xbox_memory_layout.c`) names
+the whole containing block, where `xbox_ContiguousBlockSize()` only named the
+bytes left below an address. `pb_in_ring()` now asks which allocation PUT lives
+in, once, and confines the walk to `[base, base+size)`. The learned PUT span with
+64 KB of slack each way is kept as the fallback for the ablation arm and for the
+window before the first PUT is seen.
+
+Every run discovers the same ring, once:
+
+```
+[PB] ring #1 = 0x012ED000..0x014ED000 (2097152 bytes: the contiguous allocation holding PUT 0x012ED000)
+```
+
+The per-event "walk left the ring" line prints once per process, which made the
+bound look inert in earlier logs; it is now counted and reported in
+`[PB] totals:` because a capped log reads 1 no matter how much work a guard is
+doing.
+
+## Measured: it does real work, and it is neutral against the learned bound
+
+6 runs each, 200 s, gate off, `tools/crashloop.sh` at its default key sequence.
+`DAH_NC_RING=1` is the ablation that removes the ring bound entirely.
+
+| arm | verdicts | bad targets (healthy runs) | flows | walks outside the ring |
+|---|---|---|---|---|
+| ring bound from the allocation | 3 FREEZE / 3 OK | 16, 145, 180 | 161, 559, 600 | 388 (one healthy run) |
+| no ring bound (`DAH_NC_RING=1`) | 1 FREEZE / 5 OK | 444, 447, 306, 17, 234 | 886, 856, 694, 187, 798 | -- |
+
+* **The bound is load-bearing, not decoration**: without it bad targets run
+  234-447 instead of 16-180, which matches the earlier per-containment ablation
+  ("ring bound off: 234-475") rather closely. 388 walks per healthy run leave the
+  ring and are cut short.
+* **Against the learned PUT span it is neutral.** The earlier baseline with the
+  learned bound was 14-184 bad targets and 529-586 flows; this is 16-180 and
+  161-600. Same place. The exact bound is *correct* where the learned one was
+  approximate -- it removes the 0x30000 bytes of slack the learned span allowed
+  past the ring's real top -- but on this title correctness did not buy a lower
+  bad-target rate.
+* **It does not fix the desync, and nothing about it should have been expected to.
+  ** Every remaining bad target is inside the ring. An address bound cannot touch
+  a phase error that happens in-buffer. This closes the plan without closing the
+  fault.
+
+### The AC97 freeze is still live at gate off, and the 12/12 does not reproduce
+
+The section "It holds: 12/12 gate-off" claimed every one of twelve runs was
+rendering. Today, at gate off, `tools/crashloop.sh` gives 3/6 and 1/6 freezes
+across the two arms above -- 4 of 12 runs, all of them the known AC97 RR spin:
+
+```
+[RRRD] tid=382104 ch=1 tbl_off=0x70 reg=0xFEC0017B read=0x02 <<< SPINS HERE
+```
+
+Every frozen run dies early -- 358, 396, 552, 570 flips, with 0-2 flows followed
+and 0 bad targets, i.e. before the GPU-heavy section that the ring bound acts on.
+So the freeze is not caused by this change and the 3/6-vs-1/6 difference is not
+separable at n=6. What it does say is that **the gate-off configuration is not the
+12/12 this document claimed**, and rule 11 applies in the other direction: a clean
+sample that does not reproduce is a sample to re-examine, not a result to quote.
+`RECOMP_DISPATCH_GATE=1` remains the thing that fixes it, and the question of
+whether it should be the default is still open.
+
+## Where that leaves the desync, and the one idea the new fact enables
+
+The ring is now known exactly, which does not fix the phase loss but does make one
+approach legitimate that was previously guesswork.
+
+The independent framer frames the entire ring cleanly **when started from
+0x012ED000**. That address is therefore a true command boundary, established from
+ground truth rather than inferred. Every recovery the walk currently does lands on
+`PUT`, which is an assumption of boundary-ness that nothing has ever checked -- and
+a resync to a non-boundary is exactly the shape of the observed fault: the walk
+re-enters the stream one field off and reads vertex and index data as headers.
+
+So: on recovery, re-anchor at the ring base and walk forward to PUT, instead of
+starting at PUT. Phase is then correct by construction, the way it is correct by
+construction in hardware, which never jumps into the middle of a buffer.
+
+Two honest caveats before anyone builds it. The earlier `DAH_PB_NOFLOW` experiment
+measured that treating flow words as data collapses rendering in 2 of 3 runs, and
+this proposal is adjacent to that -- though NOFLOW kept the walk starting wherever
+GET happened to be, so its failure does not condemn re-anchoring specifically.
+And a recovery walk re-executes up to 2 MB of commands, which would double-draw
+geometry unless the recovery pass is scan-only and does not reach the executor.
+At ~150 recoveries per run that is the difference between a cheap change and a
+slow one. Measure the cost before the benefit.
+
