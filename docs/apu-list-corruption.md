@@ -8,7 +8,7 @@ measurement; the inference is labelled as such.
 ### How to read this document
 
 It is a working log, not a writeup: ~1,700 lines recording the order things were
-learned, including six conclusions that were later withdrawn. Sections that were
+learned, including ten conclusions that were later withdrawn. Sections that were
 superseded carry **SUPERSEDED** or **RETRACTED** in their heading and a note
 pointing at what replaced them — if you are reading linearly, trust the later
 section.
@@ -2791,7 +2791,12 @@ walk barely ran, and the counter for the rule that supposedly fired never moved.
 two facts do not fit together, and I do not have a mechanism. Left as: the mode is
 rejected, the freeze is reproducible, and the explanation is missing.
 
-# The remaining freezes are not the pushbuffer, and they are not a race
+# The remaining freezes are not the pushbuffer, and they are not a race [SUPERSEDED]
+
+> **SUPERSEDED.** This section concluded the freeze was a deadlock -- "everything halts,
+> not a spin". That was wrong: the main thread was at 99.6% CPU in state R. See *The
+> freeze: a guest busy-wait on a visibility report* below. The kick/MMIO counts recorded
+> here are still correct; the interpretation of them is not.
 
 `DAH_PB_STALL` was built to catch the walk parking -- zero-word kick streaks, on the
 theory that the modular bound's blind spot could park the walk permanently and starve
@@ -2914,7 +2919,13 @@ never reaches).
 So: mechanism of the freeze, established. Cause of the missing report, not established.
 The next instrument is a ring dump that flushes on demand rather than at exit.
 
-## Settled: the title never emits GET_REPORT
+## Settled: the title never emits GET_REPORT [RETRACTED]
+
+> **RETRACTED.** `GET_REPORT` does execute -- a watchpoint caught our own handler
+> writing the done field correctly. The zero came from one run where a gated counter
+> printed nothing, generalised into a measurement of zero. See *The two bugs are one
+> bug* below. The ring capture itself (349,184 headers, correct `0x80000000` mapping)
+> stands.
 
 The earlier "the ring reads as zeros" was my error, not the runtime's: physical maps to
 host as `xbox_GetMemoryOffset() + (0x80000000 | phys)`, and I had omitted the
@@ -2940,7 +2951,12 @@ table reached through the global at guest `0x1E8968`, offset `+0x7D4`, indexed b
 `(arg & 0xFF) << 4`, with the done field at `+0xC`. Dumping that slot while the spin is
 running would say whether it is `0xFFFFFFFF` (never written) or something else.
 
-## Where the freeze investigation stops, and why
+## Where the freeze investigation stops, and why [SUPERSEDED]
+
+> **SUPERSEDED.** This section treated the `slotbase` readings as mutually inconsistent
+> and concluded the hand-walk was unreliable. The `0x80D85000` reading was correct; the
+> other sample was the outlier. See *The visibility spin, measured from inside the
+> title's own function*.
 
 Confirmed by catching the process in the act, twice:
 
@@ -3088,7 +3104,12 @@ addresses and a watchpoint that proves it.
 the APU node storage, and compare their ranges. That is a question for the allocator,
 not the GPU.
 
-## The overlap is inside the title's own heap, which makes one pointer suspect
+## The overlap is inside the title's own heap, which makes one pointer suspect [SUPERSEDED]
+
+> **SUPERSEDED.** Correct that both objects sit in one large title allocation, but the
+> conclusion drawn there -- that one side never legitimately owned the memory -- was
+> wrong in detail: the region is D3D's device object interior, surrounded by D3D render
+> state globals. See *Final confirmation: the whole region is D3D's*.
 
 Asking which allocation owns `0x80D85000` did not produce a small owner. It produced
 the title's giant arenas:
@@ -3175,7 +3196,12 @@ bound has anything to do with it.
 That is a testable claim about a specific call: find what writes `0x1E8968` itself. If
 nothing does, or only a stub does, the device global was never properly installed.
 
-## Where the watchpoint line of investigation runs out
+## Where the watchpoint line of investigation runs out [SUPERSEDED]
+
+> **SUPERSEDED.** This section inferred from a list-insert helper that `0x1E8968` was
+> "behaving like a list head" and that the device global might not be installed. Ghidra
+> names it `D3D_g_pDevice`, and `Direct3D_CreateDevice` installs it at startup. See
+> *Ghidra settles the ownership question*.
 
 Watching `0x1E8968` itself:
 
