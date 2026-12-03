@@ -58,8 +58,10 @@ extern void dah_gpu_draw_describe(void);
 #include <fcntl.h>
 #include <errno.h>
 #include <unistd.h>
+#include <pthread.h>   /* DAH_RAMIN diagnostic thread only */
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>   /* DIAGNOSTIC: SYS_gettid for the thread probes */
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -525,6 +527,200 @@ static void report_fault(int sig, void *rip, uintptr_t fault, siginfo_t *si,
     fflush(stderr);
 }
 
+/* ==== DIAGNOSTIC / THROWAWAY — single-address write watchpoint ==========
+ * Question: a live APU list node is found later holding recycled data. Who
+ * wrote over it? This watches four guest bytes: the page holding them is made
+ * read-only, so any store faults; the handler names the writer's host RIP
+ * (addr2line-able) when the store hit the watched address, then makes the page
+ * writable, single-steps the store, and re-arms.
+ *   DAH_WATCH=<guest VA>   arm at start on a fixed address
+ *   dah_watch_set(gva)     re-arm at runtime (used from the list probe)
+ * Known race, accepted: while the page is writable for the single step, a
+ * second thread storing to the watched word is not observed. The window is one
+ * instruction. x86 only. Remove once answered. */
+static uintptr_t s_watch_host;          /* host addr of the watched word */
+static uintptr_t s_watch_page;          /* page currently PROT_READ      */
+static __thread int s_watch_stepping;
+
+void dah_watch_set(uint32_t gva);
+
+void dah_watch_set(uint32_t gva)
+{
+    uintptr_t host, page;
+    size_t psz = (size_t)sysconf(_SC_PAGESIZE);
+
+    if (!g_xbox_mem_offset || !gva)
+        return;
+    host = (uintptr_t)g_xbox_mem_offset + gva;
+    page = host & ~(psz - 1);
+    if (page == s_watch_page)
+        return;
+    if (s_watch_page && mprotect((void *)s_watch_page, psz, PROT_READ | PROT_WRITE) != 0)
+        return;
+    if (mprotect((void *)page, psz, PROT_READ) != 0)
+        return;
+    s_watch_page = page;
+    s_watch_host = host;
+    fprintf(stderr, "[WATCH] armed on guest VA 0x%08X (host %p, page 0x%lX)\n",
+            gva, (void *)host, (unsigned long)page);
+    fflush(stderr);
+}
+
+/* Returns 1 if the fault was consumed by the watch. */
+static int dah_watch_fault(int sig, uintptr_t fault, ucontext_t *uc)
+{
+    size_t psz = (size_t)sysconf(_SC_PAGESIZE);
+
+    if (!s_watch_page)
+        return 0;
+
+#if defined(__x86_64__)
+    if (sig == SIGTRAP) {
+        if (!s_watch_stepping)
+            return 0;
+        s_watch_stepping = 0;
+        mprotect((void *)s_watch_page, psz, PROT_READ);
+        uc->uc_mcontext.gregs[REG_EFL] &= ~0x100u;   /* clear TF */
+        return 1;
+    }
+
+    if (fault < s_watch_page || fault >= s_watch_page + psz)
+        return 0;
+
+    if (fault >= s_watch_host && fault < s_watch_host + 4) {
+        fprintf(stderr,
+            "[WATCH] WRITE to watched word (fault %p) by RIP=%p\n",
+            (void *)fault, (void *)uc->uc_mcontext.gregs[REG_RIP]);
+        fflush(stderr);
+    }
+
+    if (mprotect((void *)s_watch_page, psz, PROT_READ | PROT_WRITE) != 0)
+        return 0;
+    s_watch_stepping = 1;
+    uc->uc_mcontext.gregs[REG_EFL] |= 0x100u;        /* TF: step the store */
+    return 1;
+#else
+    (void)sig; (void)fault; (void)uc;
+    return 0;
+#endif
+}
+
+static void dah_watch_init(void)
+{
+    const char *e = getenv("DAH_WATCH");
+
+    if (e && *e)
+        dah_watch_set((uint32_t)strtoul(e, NULL, 0));
+}
+
+struct dah_ramin_req { uint32_t frame; };
+
+extern void nv2a_diag_dump_ramin(void);
+
+static void *dah_ramin_scan_thread(void *arg)
+{
+    struct dah_ramin_req *req = arg;
+    const uint8_t *ram = (const uint8_t *)xbox_GetMemoryOffset();
+    const uint32_t ram_size = 0x04000000u;   /* the console's 64 MB */
+    int pass, hits = 0;
+
+    (void)req;
+    /* Our own RAMIN region turned out to be empty -- the title never writes it --
+     * so the XDK's DMA objects live in guest RAM wherever the XDK put them.
+     * Identify them by the one field that is not a guess: a DMA object's flags
+     * dword has NV_DMA_IN_MEMORY_CLASS (0x3d) in bits 11:0, and the two dwords
+     * after it are limit and a page-aligned frame. Scanning for that shape finds
+     * the objects and, from any object's offset, the RAMIN base. */
+    for (pass = 0; pass < 8 && !hits; pass++) {
+        uint32_t o;
+
+        sleep(4);
+        /* Also report what the title published in NV_PFIFO_RAMHT: if it wrote
+         * that register, the RAMIN base is stated rather than guessed, and the
+         * shape scan below becomes a cross-check instead of the only route. */
+        if (pass == 0)
+            nv2a_diag_dump_ramin();
+        /* The RAMIN aperture is in system RAM, not framebuffer memory, and
+         * NV_PFIFO_RAMHT only states an offset inside it (0x03000000 is exactly
+         * NV_PFIFO_RAMHT_SEARCH_128: search=128, base=0, size=4K). So the base
+         * has to come from the objects themselves. Anchor on the one handle
+         * known to be real: this title sends 0x1D78 for the colour surface, so
+         * the base B is the 4K-aligned address where B+0x1D78 holds a DMA object
+         * -- class 0x3d in bits 11:0, page-aligned frame dword, non-zero frame.
+         * Far stronger than the shape scan below, which matched entries whose
+         * limit was not page-aligned and so were almost certainly not objects. */
+        if (pass == 0) {
+            uint32_t B, fits = 0, tried = 0;
+
+            for (B = 0; B + 0x1D78u + 12u <= ram_size; B += 0x1000u) {
+                const uint8_t *p = ram + B + 0x1D78u;
+                uint32_t f0, f1, f2;
+
+                memcpy(&f0, p, 4);
+                memcpy(&f1, p + 4, 4);
+                memcpy(&f2, p + 8, 4);
+                tried++;
+                if ((f0 & 0xFFFu) == 0x3Du && f2 && (f2 & 0xFFFu) == 0u) {
+                    fprintf(stderr, "[RAMIN] aperture base 0x%08X: handle 0x1D78 "
+                                    "flags=%08X limit=%08X frame=%08X\n",
+                            B, f0, f1, f2);
+                    if (++fits >= 8u)
+                        break;
+                }
+            }
+            fprintf(stderr, "[RAMIN] aperture search: %u aligned bases tried, "
+                            "%u fit handle 0x1D78\n", tried, fits);
+        }
+        for (o = 0; o + 12 <= ram_size; o += 4) {
+            uint32_t flags = *(const uint32_t *)(ram + o);
+            uint32_t limit, frame;
+
+            if ((flags & 0xFFFu) != 0x3Du)
+                continue;
+            limit = *(const uint32_t *)(ram + o + 4);
+            frame = *(const uint32_t *)(ram + o + 8);
+            if (limit == 0u || limit >= ram_size)
+                continue;
+            if ((frame & 0xFFFu) != 0u)
+                continue;
+            /* nv_dma_load() folds the flags' NV_DMA_ADJUST bits into the
+             * address; printing the raw frame showed 0x0 for objects whose real
+             * address is 0x300000, which looked like a broken object. */
+            {
+                uint32_t addr = (frame & 0xFFFFF000u) | (flags & 0xFFF00000u);
+
+                if (addr >= ram_size)
+                    continue;
+                fprintf(stderr, "[RAMIN] dmaobj @guest 0x%08X  flags=%08X "
+                        "target=%u limit=0x%X  addr=0x%X\n",
+                        0x80000000u | o, flags, (flags >> 16) & 3u, limit, addr);
+                fflush(stderr);
+            }
+            fflush(stderr);
+            if (++hits >= 24)
+                break;
+        }
+        if (!hits && pass == 7)
+            fprintf(stderr, "[RAMIN] no class-0x3d DMA object in guest RAM\n");
+    }
+    fflush(stderr);
+    free(req);
+    return NULL;
+}
+/* ==== end DIAGNOSTIC ==== */
+
+/* ==== DIAGNOSTIC / THROWAWAY — host thread identity ======================
+ * The AC97 bus-master reset sits inside a region the title raises to
+ * DISPATCH_LEVEL, and the whole point of that raise is that nothing else runs
+ * on the console's one CPU while it is held. To find out whether two title
+ * threads are in that region at once, the probes have to say which thread they
+ * fired on. Remove once answered. */
+unsigned long dah_host_tid(void)
+{
+    return (unsigned long)syscall(SYS_gettid);
+}
+/* ==== end DIAGNOSTIC ==== */
+
 static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
@@ -550,6 +746,10 @@ static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
      *   - a worker overflowing its stack has no stack left to run a handler on;
      *     that is what the alternate stack in install_crash_handler and in the
      *     compat layer's thread trampoline is for. */
+    /* DIAGNOSTIC: write watchpoint gets first refusal on the fault. */
+    if (dah_watch_fault(sig, fault, uc))
+        return;
+
     /* Folded reporting: a site already reported prints only a running total.
      * A fault that is NOT MMIO is fatal, so it still gets the full report even
      * when its address has been seen a thousand times as noise -- which is why
@@ -626,6 +826,7 @@ static void install_crash_handler(void)
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS,  &sa, NULL);
     sigaction(SIGILL,  &sa, NULL);
+    sigaction(SIGTRAP, &sa, NULL);   /* DIAGNOSTIC: write-watch single step */
 
     signal(SIGTERM, posix_terminate_handler);
     signal(SIGINT,  posix_terminate_handler);
@@ -762,6 +963,39 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     g_xbox_mem_offset = xbox_GetMemoryOffset();
     printf("Xbox memory mapped. Offset: 0x%llX\n", (unsigned long long)g_xbox_mem_offset);
+
+    /* Diagnostic (DAH_RAMIN=<frame_phys>): find the title's RAMIN base.
+     *
+     * The colour-surface parameter the title sends to NV097_SET_COLOR_ADDRESS_END
+     * is a RAMIN DMA-object handle -- 0x370 was observed -- not an address, and
+     * dma_resolve() has been treating it as one. Reading the object needs the
+     * RAMIN base, which nothing states: xemu allocates its own 1 MB region and
+     * comments that it does not know where the real one is.
+     *
+     * It is findable anyway, because a DMA object is self-identifying. At
+     * ramin+handle sit three dwords -- flags, limit, frame -- and the frame
+     * dword must be the physical address of the buffer, which we already know
+     * for the framebuffers (0x01094000). So scan guest RAM for that value and
+     * check the two dwords before it for the object shape; the base falls out
+     * as (object - handle).
+     *
+     * Runs in a thread because the object does not exist at boot: D3D binds it
+     * during its own init, so the scan retries for a while. Throwaway. */
+    {
+        const char *rh = getenv("DAH_RAMIN");
+        if (rh && *rh) {
+            uint32_t frame = (uint32_t)strtoul(rh, NULL, 0);
+            pthread_t th;
+            struct dah_ramin_req *req = malloc(sizeof(*req));
+            if (req) {
+                req->frame = frame;
+                if (pthread_create(&th, NULL, dah_ramin_scan_thread, req) == 0)
+                    pthread_detach(th);
+                else
+                    free(req);
+            }
+        }
+    }
 
     /* Bring up the emulated APU.
      *

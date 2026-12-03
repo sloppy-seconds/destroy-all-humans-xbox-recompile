@@ -6,6 +6,74 @@
 #define RECOMP_GENERATED_CODE
 #include "recomp_funcs.h"
 #include <math.h>
+#include <stdio.h>
+
+/* ==== DIAGNOSTIC / THROWAWAY — list-head transition log ==== *
+ * Question: is the head left STALE after its node is freed, or does an enqueue
+ * write a graphics address into it? If the node blocks come from a reusable
+ * pool, graphics data at a freed node address is expected, so the interesting
+ * event is the head's transitions, not what the node contains.
+ * Logs only changes: prev -> new, and whether the new value is self-linked
+ * (empty). An enqueue shows as head -> node with the node's first dword
+ * looking like a link; a stale head shows head left pointing at a block that
+ * later reads as pixels, with no enqueue in between.
+ * Remove once answered. */
+static unsigned long long dclh_calls;
+static uint32_t dclh_prev[3];
+/* DIAGNOSTIC: tid currently inside its own AC97 RR write->read window. */
+static volatile unsigned long rr_window_tid;
+extern void dah_watch_set(uint32_t gva); /* DIAGNOSTIC: write watchpoint (main.c) */
+
+static void dclh_probe(uint32_t obj)
+{
+    unsigned long long n = ++dclh_calls;
+    int k;
+
+    if (!obj || (obj & 3u))
+        return;
+    for (k = 0; k < 3; k++) {
+        uint32_t head = obj + 0x488u + 8u * (uint32_t)k;
+        uint32_t v = MEM32(head);
+        uint32_t pv = dclh_prev[k];
+
+        if (v == pv)
+            continue;
+        dclh_prev[k] = v;
+        if (v == head)
+            fprintf(stderr, "[DCLH] call=%llu list=%d EMPTY (self-linked)\n", n, k);
+        else {
+            fprintf(stderr, "[DCLH] call=%llu list=%d 0x%08X -> 0x%08X  node[0]=%08X obj@-4c=%08X\n",
+                n, k, pv, v, MEM32(v), MEM32(v - 0x4cu));
+            /* DIAGNOSTIC: watch the freshly linked node so the store that
+             * recycles it names its writer. DAH_WATCH_FIX pins the watch to the
+             * address given in DAH_WATCH instead, for when one specific word is
+             * the target -- there is only one watch slot, so following the list
+             * would otherwise evict it. */
+            {
+                static int pin = -1;
+                static uint32_t pin_va;
+
+                if (pin < 0) {
+                    const char *w = getenv("DAH_WATCH");
+
+                    pin = getenv("DAH_WATCH_FIX") ? 1 : 0;
+                    pin_va = (pin && w && *w) ? (uint32_t)strtoul(w, NULL, 0) : 0u;
+                }
+                /* The startup arm in main.c runs before guest memory is mapped,
+                 * so it silently does nothing; arm here on the first hook call
+                 * instead. dah_watch_set is idempotent for the same page. */
+                if (pin) {
+                    if (pin_va)
+                        dah_watch_set(pin_va);
+                } else {
+                    dah_watch_set(v);
+                }
+            }
+        }
+    }
+    fflush(stderr);
+}
+/* ==== end DIAGNOSTIC ==== */
 
 /**
  * sub_001F0744
@@ -1246,6 +1314,7 @@ loc_001F0C3E: ;
     PUSH32(esp, 0x001F0C4Cu); RECOMP_ABI_CALL(0x001F0BDBu, sub_001F0BDB); /* call 0x001F0BDB */
 
 loc_001F0C4C: ;
+    dclh_probe(esi); /* DIAGNOSTIC: list-head transition log */
     ebx = esi + 0x488;
     MEM32(ebp + -4) = 3;
 
@@ -24176,10 +24245,47 @@ loc_001F6F0C: ;
 loc_001F6F20: ;
     eax = MEM32(esi);
     eax = MEM32(eax * 4 + 0x20A158);
+    /* ==== DIAGNOSTIC / THROWAWAY — overlap detector ==== *
+     * Log order only shows alternation. This shows OVERLAP: a thread marks the
+     * window between raising RR and reading it back, and reports if another
+     * thread was already inside its own window. On the console the DISPATCH_LEVEL
+     * raise makes that impossible; here it is only a number unless
+     * RECOMP_DISPATCH_GATE=1 turns it into a lock. Remove once answered. */
+    {
+        extern unsigned long dah_host_tid(void);
+        unsigned long rr_me = dah_host_tid();
+        unsigned long rr_other =
+            __atomic_exchange_n(&rr_window_tid, rr_me, __ATOMIC_ACQ_REL);
+        if (rr_other && rr_other != rr_me)
+            fprintf(stderr, "[RROVERLAP] tid=%lu entered while tid=%lu still inside\n",
+                    rr_me, rr_other);
+    }
+    /* ==== end DIAGNOSTIC ==== */
     MEM8(eax + -20971253) = 2;
     eax = MEM32(esi);
     eax = MEM32(eax * 4 + 0x20A158);
     SET_LO8(ecx, MEM8(eax + -20971253));
+    /* ==== DIAGNOSTIC / THROWAWAY ==== */
+    { extern unsigned long dah_host_tid(void);
+      __atomic_store_n(&rr_window_tid, 0UL, __ATOMIC_RELEASE); }
+    /* ==== end DIAGNOSTIC ==== */
+    /* ==== DIAGNOSTIC / THROWAWAY ==== *
+     * The title raises AC97 bus-master RR, reads it back exactly once (MSVC
+     * hoisted the load) and spins on that byte. Print every read that comes
+     * back with RR set, uncapped, plus the first 40 for context, each with the
+     * host thread. The overlap question is answered by [RROVERLAP], not by this.
+     * Remove once answered. */
+    {
+        extern unsigned long dah_host_tid(void);
+        static int rrrd_ctx = 40;
+        if ((LO8(ecx) & 2) || rrrd_ctx-- > 0)
+            fprintf(stderr, "[RRRD] tid=%lu ch=%u tbl_off=0x%X reg=0x%08X read=0x%02X %s\n",
+                dah_host_tid(), MEM32(esi), eax, (uint32_t)(eax - 20971253u),
+                (unsigned)LO8(ecx) & 0xFFu,
+                (LO8(ecx) & 2) ? "<<< SPINS HERE" : "ok");
+        fflush(stderr);
+    }
+    /* ==== end DIAGNOSTIC ==== */
     _cf = 0; /* logical op clears CF */
     SET_LO8(ecx, LO8(ecx) & ((2) & 0xFFu));
     _fa = (uint32_t)(LO8(ecx)) & 0xFFu; _fas = (int32_t)(int8_t)(_fa); /* and result */
