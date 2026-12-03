@@ -2748,3 +2748,45 @@ negative.
 Also corrected here: an earlier claim in this session that the walk running "67% ahead
 of PUT" was a regression. It is not — pre-edit runs show 58–74%. The walk legitimately
 runs past PUT most of the time; that is the ambiguity the modular bound cannot resolve.
+
+# Correction: the crash is reduced, not eliminated
+
+The section "Final state" claimed 23 runs since the PUT bound with no APUWALK. That
+sample does not reproduce. Re-running the same default configuration at 200 s:
+
+    base, 6 x 200 s:  5 OK, 1 APUWALK (base.5, 1158 flips)
+
+Combined across everything since the bound, that is **1 crash in 21 runs** -- against
+the pre-bound rate of roughly 1 in 12 at 200 s, and against the original 6/6 of the
+first session. So the bound is a large improvement and the right change, and it is
+**not a fix**. "23 runs, no crash" was fifteen-to-nineteen clean samples in a row and
+was quoted as though it were a rate. Rule 11 again, and this time against my own
+headline.
+
+## The correlate worth following
+
+Both runs that crashed after the bound -- `recov.6` and `base.5` -- share a signature
+that has nothing to do with confusion:
+
+    recov.6:  bad=8   moved=0  escape=1     crashed at 1183 flips
+    base.5:   moved=0  escape=1             crashed at 1158 flips
+
+Healthy runs at the same point show `moved` in the hundreds. In the crashing runs the
+walk had essentially stopped moving *before* the crash, and both died in the same
+place with the same registers (`edx=edi=0x80D71294`, the DirectSound list).
+
+So the crash may not be downstream of walk confusion at all. The detector that
+correlates with it is not "the walk decoded nonsense" but "the walk stopped". That is
+a different failure, and every instrument built so far is pointed at the other one.
+
+## The unknown-mode freeze, narrowed but not explained
+
+Bisected by disabling the rule's action while leaving the mode enabled
+(`DAH_PB_ARITY_NOOP`, temporary): 2 of 2 runs OK, with normal walk activity
+(`escape=69-102`). So enabling the mode is not what freezes; the rule's action is
+implicated.
+
+But the frozen runs report `arity=0` across all 980 LAG lines, and `escape=1` -- the
+walk barely ran, and the counter for the rule that supposedly fired never moved. Those
+two facts do not fit together, and I do not have a mechanism. Left as: the mode is
+rejected, the freeze is reproducible, and the explanation is missing.
