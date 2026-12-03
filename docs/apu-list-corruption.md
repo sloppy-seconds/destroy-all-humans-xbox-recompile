@@ -3683,3 +3683,9 @@ a different project from the one this branch was opened for.
 Everything the branch set out to do on the GPU side is done or documented; the GPU side
 turned out to be downstream. The remaining work is guest heap and object-integrity
 forensics, and it should be scoped as such rather than continued by inertia.
+
+---
+
+The remaining work is written up as a scoped starting brief in
+`docs/heap-object-corruption-brief.md`: the measured chain, what is exonerated, the seven
+hypotheses already rejected, the instruments that work, and the one unexplained link.
