@@ -3593,3 +3593,33 @@ Recorded as the next action rather than performed, because the pattern of the la
 several turns has been that each answer opens exactly one more question of the same kind,
 and that is the point where continuing to generate measurements stops being the cheapest
 way to make progress.
+
+## Negative: there is only one pool instance, and its free list is never inside the image
+
+Extending `DAH_POOL` to enumerate pool instances and flag a free-list head inside the
+loaded image:
+
+    [POOL] new instance #0 this=01111764 free=80DB5010
+    ... one instance for the whole run; "INSIDE IMAGE" occurrences: 0
+
+So the pool is not mis-initialised, and no second pool instance with a bad base appears.
+The block at `0x1E9160` therefore did not come from this pool's free-list head being
+wrong at entry.
+
+Two readings remain, and they are now narrow enough to state without hedging:
+
+- the bad block is a *later* entry in this pool's free list, not the head -- the probe
+  only reads the head, so a corrupted interior link would be invisible to it; or
+- the colliding insert came from the *other* caller seen in the watchpoint traces,
+  `sub_001F6F0C`, which may pass a node address directly rather than through this
+  allocator. The two callers produced different stacks, and only one of them is
+  allocation-shaped.
+
+Separating them means checking the second caller's argument, not this pool.
+
+**Stopping the probe chain here deliberately.** The last three measurements each returned
+a negative for the hypothesis they were built to test. That is not bad luck -- it is the
+signature of a hypothesis set that has been exhausted. The causal chain from allocator
+and list insert to the freeze is established and documented; what is left is a narrower
+question that deserves a fresh look rather than another instrument built from the same
+assumptions.

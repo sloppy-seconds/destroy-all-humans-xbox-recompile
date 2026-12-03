@@ -8421,9 +8421,20 @@ loc_001F2976: ;
             pv = getenv("DAH_POOL") ? 1 : 0;
         if (pv) {
             static unsigned pn;
-            if (pn < 16u)
+            static uint32_t last_this;
+            uint32_t fh = MEM32(edi + 0x18);
+
+            /* Enumerate pool instances and flag any whose free list points inside
+             * the loaded image (0x11000..0x22597c) -- a heap block cannot live there,
+             * so such a pool is the one handing out the colliding block. */
+            if (edi != last_this) {
+                fprintf(stderr, "  [POOL] new instance #%u this=%08X free=%08X%s\n",
+                        pn, edi, fh, (fh < 0x22597cu) ? "  <-- INSIDE IMAGE" : "");
+                last_this = edi;
+            } else if (pn < 4u) {
                 fprintf(stderr, "  [POOL] #%u this=%08X free=%08X\n",
-                        pn, edi, MEM32(edi + 0x18));
+                        pn, edi, fh);
+            }
             pn++;
         }
     }
