@@ -2913,3 +2913,29 @@ never reaches).
 
 So: mechanism of the freeze, established. Cause of the missing report, not established.
 The next instrument is a ring dump that flushes on demand rather than at exit.
+
+## Settled: the title never emits GET_REPORT
+
+The earlier "the ring reads as zeros" was my error, not the runtime's: physical maps to
+host as `xbox_GetMemoryOffset() + (0x80000000 | phys)`, and I had omitted the
+`0x80000000`. With that fixed, a live capture of the ring (`xbox_GetMemoryOffset() +
+0x80000000 + 0x12ed000`, 2 MB) contains real traffic:
+
+    zero bytes:            832,579 of 2,097,152
+    packet headers:        349,184   (73,835 incrementing, 275,349 non-increasing)
+    busiest methods:       0x2E0 x21426, 0xA9 x15385, 0x98 x15249, 0xA2 x15240,
+                           0x7A9 x14749, 0xA5 x14688, 0xAD x14680, 0xA3 x14640
+    GET_REPORT (0x17D0) targeted:  0
+    0x17D0 as a raw word anywhere: 0
+
+So the farm does not use the GET_REPORT path at all, and our handler -- correct, and
+added for Burnout 3 -- is irrelevant to this title. The spin is `D3D` waiting on a
+visibility result it expects from some other delivery mechanism, and nothing in the
+pushbuffer ever asks for one.
+
+That closes the "does the walk skip the query?" question with a clean no, and opens a
+narrower one: what does this title's D3D actually poll, and what was supposed to write
+it. From the disassembly of `D3DDevice_GetVisibilityTestResult` it is a slot in a
+table reached through the global at guest `0x1E8968`, offset `+0x7D4`, indexed by
+`(arg & 0xFF) << 4`, with the done field at `+0xC`. Dumping that slot while the spin is
+running would say whether it is `0xFFFFFFFF` (never written) or something else.
