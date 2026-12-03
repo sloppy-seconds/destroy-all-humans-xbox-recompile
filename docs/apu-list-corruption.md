@@ -3302,3 +3302,39 @@ That is a Ghidra question -- a cross-reference from `0x1E9164` -- and it is the 
 next action. It is also the first question in this whole investigation that has a
 definitive yes/no answer at the end of it, which makes it a better place to spend effort
 than another watchpoint.
+
+## Last static finding: the 0x7D4 array is 64 individually-allocated slots, and the function that touches it is teardown
+
+Only three functions in the whole title reference offset `0x7D4`:
+
+| function | role |
+|---|---|
+| `D3DDevice_GetVisibilityTestResult` | the reader (the spin) |
+| `sub_001DB3B0` | called by `D3DDevice_EndVisibilityTest`; writes the `0xFFFFFFFF` sentinel |
+| `sub_001DEE10` | `edi = esi + 0x7D4; ebx = 0x40;` then a 64-iteration loop |
+
+The loop body settles what `sub_001DEE10` is:
+
+```c
+eax = MEM32(edi);
+if (eax != 0)
+    sub_000B29C1(eax, 0xA1800000);      // free with pool tag
+edi += 4;  ebx--;
+```
+
+It **frees** each non-null entry. So this is device teardown, not installation, and the
+array at `dev + 0x7D4` is 64 slots each holding a separately allocated pointer -- which
+is consistent with the polled slot being a heap pointer (`0x80D85000`) rather than a
+static address.
+
+That leaves exactly one question open, and it is narrow: **who allocates a slot and
+stores it at `dev + 0x7D4 + idx*4`?** `EndVisibilityTest` writes the sentinel into a
+slot, which presumes the slot was already installed. If no installer runs under the
+recompiler, the slot holds whatever the allocator left -- an audio list pointer -- and
+every downstream symptom follows.
+
+Answering it needs a Ghidra cross-reference from `0x1E9164` and from the allocator.
+There is no cached analysis: `third_party/xboxrecomp/tools/ghidra_naming/work/` does not
+exist, so this is a fresh import and auto-analysis of `game_files/default.xbe` (2.5 MB)
+via `scripts/run_ghidra_xbe.sh`, not a query against an existing project. That is a
+long-running job worth authorising explicitly rather than starting on a "continue".
