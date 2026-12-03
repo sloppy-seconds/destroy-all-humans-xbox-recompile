@@ -2834,3 +2834,40 @@ worked on.
 The next instrument is therefore not another pushbuffer probe. It is a diff of the two
 branches of that early divergence -- healthy versus doomed from flip ~500 to ~670 --
 which is a comparison of two logs that are otherwise byte-identical, not a hunt.
+
+## Chasing the deterministic freeze: three more negatives
+
+The doomed runs are decided by flip ~660 and halt near 1144. Three attempts to find
+the discriminator, all negative.
+
+**Log diff, healthy vs doomed.** After normalising ASLR bases and numeric noise, the
+two logs differ only in the ordering of GPU-initialisation lines, in ASLR addresses,
+and in a `[CRASH]` backtrace the *healthy* run took and recovered from. There is no
+divergent event. The difference is timing, not content.
+
+**What the walk did.** Backwards from every expectation:
+
+    stall.4 (OK)      45 bad targets, 240 flows, 107 walks outside the ring
+    stall.5 (FREEZE)   7 bad targets,  53 flows,  17 walks outside the ring
+
+The doomed walk is *quieter*, not more confused. Same shape as `moved=0, escape=1`.
+A walk doing less while the title makes less progress is the signature of a title
+that is blocked, not of a walk that is wrong.
+
+**Waits.** Both arms wait for seconds -- healthy runs show 138-140 waits over 1 s and
+a maximum of 15-19 s; the doomed run shows 64, fewer only because it is shorter. Long
+waits are normal for a title running at 6-11 fps under emulation. Not the discriminator.
+
+**Crashes.** 494 vs 492 `[CRASH]` lines -- identical. Both arms take and recover from
+hundreds of MMIO-attributed faults. Not the discriminator.
+
+## Where that leaves the freeze
+
+Established: it is deterministic; it is decided within ~20 s; it halts everything
+rather than spinning; it is not the walk, not the waits, not the fault-recovery path,
+and not a log-visible event. The remaining hypothesis is a lock-ordering or
+event-pairing deadlock between two guest threads, which needs thread-state capture at
+the halt -- a different instrument again, and one that has to be built before it can
+answer anything.
+
+Not established: any mechanism. Four probes in a row have now said "not this".
