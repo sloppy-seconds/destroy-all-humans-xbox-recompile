@@ -2582,3 +2582,43 @@ misreads the position.
 The producer advances PUT only over commands it has written, so a legitimate target
 cannot live past it. `pb_flow_allowed()` therefore refuses flow targets outside the
 committed window, which closes the second half of the bound.
+
+## Verified: 17 runs, no crash, and the plate is gone
+
+With the bound on by default and the flow guard:
+
+    6 x 200 s   6 OK, 0 freeze    clobbers 1, 9, 1, 1, 3, 4
+    4 x 400 s   4 OK, 0 freeze    clobbers 9, 19, 4, 3   (bound only)
+    4 x 400 s   4 OK, 0 freeze    clobbers 6, 1, 6, 5   (flow guard added)
+    3 x 600 s   3 OK, 0 freeze    clobbers 5, 6, 13, flips 4066-4487
+
+Seventeen consecutive runs with no APUWALK and no AC97 freeze, the longest at ten
+minutes and 4,487 flips. Before this change the same harness produced a crash in
+roughly one run in twelve at 200 s, and the original fault rate at 400 s was the
+headline number of the first session.
+
+Visually confirmed rather than inferred: `tools/run_newgame.sh` dumps the GPU
+surface, and frame 951 is the Farm rendered complete -- character, trees, fence,
+trucks, sky -- with zero pixels matching the plate signature (A=0, RGB about
+(253,60,0)) anywhere in the 80x80 box at 330,170 where it used to appear, across
+all eight dumped frames.
+
+## Still open
+
+The residual is real and it grows slowly with session length: 1-6 clobbers per
+400 s, 5-13 per 600 s. They are no longer staleness. They are headers opening
+structurally impossible blocks -- `0x0194` (`SET_CONTEXT_DMA_COLOR`) with count
+109, `0x0210` (`SET_SURFACE_COLOR_OFFSET`) with count 120, `0x0324`
+(`SET_POLY_SMOOTH_ENABLE`) with count 201 -- all single-word methods, so no real
+producer emits a 100-word block opening on them. The walk is reading a data word
+as a header, which means phase was already wrong when it got there.
+
+The flow guard that looked like the answer to this measured inert: 14 refusals in
+one 400 s run and zero in three others. It is kept as an invariant, not as a fix.
+
+A "reject blocks opening on a single-word method" rule was tried in the first
+session and flagged 620,344 blocks, which is why it was abandoned -- but that
+range is not uniformly single-word. `0x01C0`-`0x01FC` is texture shader space and
+`0x0200`+ is NV20 vertex attributes, both of which legitimately take multi-word
+blocks. A correct version needs the per-method arity table that xemu's dispatch
+already encodes, not a range test.
