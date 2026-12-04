@@ -425,3 +425,12 @@ counts are 20 s counts.
   sizes them to the whole buffer, scissors to the clip (as the toolkit's SDL3 renderer).
 - Result (farm, 200 s): HUD bars, radar, beam reticle back, matching xemu; black square
   above the character gone. 6 targets instead of ~18. fps unchanged.
+
+### 38. Per-stage texture coordinates, stage modes, perspective: correct, no visible change
+
+- Executor passes per-stage (s,t,r,q); the combiner shader samples each stage by its
+  `stage_program` mode; positions now carry w. All per xemu / the CPU path.
+- **Negative:** the farm frame is essentially unchanged -- ground still flat violet,
+  character still black. So those two are not caused by stage coordinates. Cause still
+  unknown; next step is to stop guessing and isolate the batches that draw them.
+- Seen: stage 1 uses mode 3 (cube map) and mode 15 (dependent AR), not implemented.

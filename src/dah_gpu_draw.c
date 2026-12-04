@@ -69,11 +69,20 @@ static const char *ddg_vert_src =
     "layout(location = 2) in vec2 aUV;\n"
     "layout(location = 3) in vec4 aSpec;\n"
     "layout(location = 4) in vec4 aFog;\n"
+    "layout(location = 5) in vec4 aT0;\n"
+    "layout(location = 6) in vec4 aT1;\n"
+    "layout(location = 7) in vec4 aT2;\n"
+    "layout(location = 8) in vec4 aT3;\n"
     "layout(location = 0) out vec4 vCol;\n"
     "layout(location = 1) out vec2 vUV;\n"
     "layout(location = 2) out vec4 vSpec;\n"
     "layout(location = 3) out vec4 vFog;\n"
+    "layout(location = 4) out vec4 vT0;\n"
+    "layout(location = 5) out vec4 vT1;\n"
+    "layout(location = 6) out vec4 vT2;\n"
+    "layout(location = 7) out vec4 vT3;\n"
     "void main(void) { vCol = aCol; vUV = aUV; vSpec = aSpec; vFog = aFog;"
+    " vT0 = aT0; vT1 = aT1; vT2 = aT2; vT3 = aT3;"
     " gl_Position = aPos; }\n";
 
 static const char *ddg_frag_plain_src =
@@ -228,7 +237,7 @@ static const char *ddg_frag_flat_src =
 /* pos(4) + diffuse(4) + uv(2) + specular(4) + fog(4). The last two are the
  * combiner's v1 and fog registers; see nv2a_backend.h on why a back end needs
  * them at all. */
-#define DDG_VB_STRIDE (18 * sizeof(float))
+#define DDG_VB_STRIDE (34 * sizeof(float))
 
 typedef struct {
     float x, y, z, w;
@@ -239,6 +248,8 @@ typedef struct {
      * silently interleaves the vertices instead of faulting. */
     float sr, sg, sb, sa;
     float fr, fg, fb, fa;
+    /* Per-stage texture coordinates (s, t, r, q), normalised: Nv2aVertex.tc. */
+    float t[4][4];
 } DdgVertex;
 
 _Static_assert(sizeof(DdgVertex) == DDG_VB_STRIDE,
@@ -846,6 +857,9 @@ static int ddg_rc_n;
  * of static. DAH_GPU_COMBINE_RC=0 falls back to the guessed multi-stage shader
  * for comparison. */
 static int ddg_rc_enable = 1;
+/* Perspective-correct interpolation (see the vertex packing); DAH_GPU_PERSP=0
+ * restores w = 1 for comparison. */
+static int ddg_persp = 1;
 /* v1 (secondary vertex colour) is a vertex-shader output and never reaches a
  * back end. Zero is the default because the final combiner on this title is
  * clamp(v1 + r0): aliasing v1 to v0 adds the vertex colour twice and washes
@@ -934,6 +948,7 @@ static void rc_sum_expr(char *b, size_t cap, uint32_t ff, const char *c)
 }
 
 static int ddg_atest_emit(char **pp, char *end);
+static uint32_t ddg_stage_mode_seen;
 
 static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
 {
@@ -948,7 +963,11 @@ static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
             "layout(location = 0) in vec4 vCol;\n"
             "layout(location = 1) in vec2 vUV;\n"
             "layout(location = 2) in vec4 vSpec;\n"
-            "layout(location = 3) in vec4 vFog;\n")))
+            "layout(location = 3) in vec4 vFog;\n"
+            "layout(location = 4) in vec4 vT0;\n"
+            "layout(location = 5) in vec4 vT1;\n"
+            "layout(location = 6) in vec4 vT2;\n"
+            "layout(location = 7) in vec4 vT3;\n")))
         return 0;
     for (k = 0; k < ntex && k < 4; k++)
         if (!(p = ddg_emit(p, end,
@@ -981,9 +1000,30 @@ static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
             ddg_v1_alias ? "vCol" : "vSpec")));
     if (!p)
         return 0;
-    for (k = 0; k < ntex && k < 4; k++)
-        if (!(p = ddg_emit(p, end, "R[%d] = texture(s%d, vUV);\n", 8 + k, k)))
-            return 0;
+    /* Each stage by its SHADER_STAGE_PROGRAM mode, with its OWN coordinates
+     * (xemu psh.c; the CPU path's rc_stage_fetch). Until 12-04 every bound
+     * stage sampled with stage 0's UV and a disabled stage still sampled its
+     * stale texture (docs/gpu-audit.md finding 5). Modes not handled here
+     * (cube map, dot-product, bump-env, clip plane) keep projective 2D. */
+    for (k = 0; k < 4; k++) {
+        uint32_t mode = (rc->stage_program >> (k * 5)) & 0x1F;
+        if (mode == 0 || k >= ntex) {
+            if (!(p = ddg_emit(p, end, "R[%d] = vec4(0.0, 0.0, 0.0, 1.0);\n", 8 + k)))
+                return 0;
+        } else if (mode == 4) {
+            if (!(p = ddg_emit(p, end, "R[%d] = clamp(vT%d, 0.0, 1.0);\n", 8 + k, k)))
+                return 0;
+        } else {
+            if (mode != 1 && mode != 2 && ddg_stage_mode_seen != mode) {
+                ddg_stage_mode_seen = mode;
+                DDG_LOG("stage %d mode %u drawn as projective 2D\n", k, mode);
+            }
+            if (!(p = ddg_emit(p, end,
+                    "R[%d] = texture(s%d, vT%d.xy / (vT%d.w != 0.0 ? vT%d.w : 1.0));\n",
+                    8 + k, k, k, k, k)))
+                return 0;
+        }
+    }
     if (!(p = ddg_emit(p, end, "R[12].w = %s;\n",
             (rc->stage_program & 0x1F) ? "R[8].w" : "1.0")))
         return 0;
@@ -1267,12 +1307,16 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
         .slot = 0, .pitch = DDG_VB_STRIDE,
         .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX, .instance_step_rate = 0,
     };
-    SDL_GPUVertexAttribute attrs[5] = {
+    SDL_GPUVertexAttribute attrs[9] = {
         { .location = 0, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 0 },
         { .location = 1, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 16 },
         { .location = 2, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = 32 },
         { .location = 3, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 40 },
         { .location = 4, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 56 },
+        { .location = 5, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 72 },
+        { .location = 6, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 88 },
+        { .location = 7, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 104 },
+        { .location = 8, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 120 },
     };
     SDL_GPUColorTargetDescription target;
     SDL_GPUGraphicsPipelineCreateInfo ci;
@@ -1439,7 +1483,7 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     ci.vertex_input_state.vertex_buffer_descriptions = &vbd;
     ci.vertex_input_state.num_vertex_buffers = 1;
     ci.vertex_input_state.vertex_attributes = attrs;
-    ci.vertex_input_state.num_vertex_attributes = 5;
+    ci.vertex_input_state.num_vertex_attributes = 9;
     ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     /* Culling and depth-write were both hardcoded and both vary on this title:
@@ -1851,6 +1895,15 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
         f[1] = 1.0f - (v->y / (float)s->height) * 2.0f;
         f[2] = ddg_depth_norm(v->z, b);
         f[3] = 1.0f;
+        /* Perspective-correct interpolation: hand the GPU clip coordinates
+         * (ndc * w, w) instead of w = 1, which interpolated every attribute
+         * linearly in screen space and warped textures across big polygons
+         * (docs/gpu-audit.md finding 9). Pre-transformed batches have rhw 1. */
+        if (ddg_persp && v->rhw > 0.0f && v->rhw < 1e30f) {
+            float w = 1.0f / v->rhw;
+            f[0] *= w; f[1] *= w; f[2] *= w; f[3] = w;
+        }
+        memcpy(&f[18], v->tc, sizeof v->tc);
         f[4] = ((c >> 16) & 0xFFu) / 255.0f;
         f[5] = ((c >> 8) & 0xFFu) / 255.0f;
         f[6] = (c & 0xFFu) / 255.0f;
@@ -2554,6 +2607,8 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         ddg_bind_log = (bl && bl[0]) ? (int)strtoul(bl, NULL, 0) : 0; }
       { const char *bl = getenv("DAH_GPU_BLEND_STATE");
         if (bl && bl[0]) ddg_blend_state = (int)strtol(bl, NULL, 0); }
+      { const char *pe = getenv("DAH_GPU_PERSP");
+        if (pe && pe[0] == '0') ddg_persp = 0; }
       { const char *rc = getenv("DAH_GPU_COMBINE_RC");
         if (rc && rc[0]) ddg_rc_enable = (int)strtol(rc, NULL, 0);
         ddg_rc_log = (rc && rc[0]) ? 3 : 0; }
