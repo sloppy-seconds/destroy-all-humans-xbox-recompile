@@ -2288,8 +2288,19 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
                 return slot->tex;
             }
 
-            if (d3d8_format_dxt_block_bytes(t->color) && !ddg_bc_raw)
+            /* Compressed: hash the guest's block data first and decode only
+             * when it changed. Decoding every texel just to hash the result
+             * was ~10% of the executor thread in the farm (12-04 profile). */
+            if (d3d8_format_dxt_block_bytes(t->color) && !ddg_bc_raw) {
+                size_t cb = (size_t)((t->width + 3) / 4) * ((t->height + 3) / 4)
+                          * d3d8_format_dxt_block_bytes(t->color);
+                uint64_t gh = ddg_hash(guest, cb);
+                slot->frame = ddg_frame_no;
+                if (gh == slot->ghash)
+                    return slot->tex;
+                slot->ghash = gh;
                 dec = ddg_decode_bc(t, guest, &hn);
+            }
             if (dec)
                 hs = dec;
             else
@@ -2493,6 +2504,10 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
         if (decode)
             slot->ghash = ddg_hash((const uint8_t *)GUEST_PTR(t->offset),
                                    ddg_guest_bytes(t));
+        else if (d3d8_format_dxt_block_bytes(t->color) && !ddg_bc_raw)
+            slot->ghash = ddg_hash((const uint8_t *)GUEST_PTR(t->offset),
+                (size_t)((t->width + 3) / 4) * ((t->height + 3) / 4)
+                * d3d8_format_dxt_block_bytes(t->color));
         slot->bytes = bytes;
         slot->tex = tex;
         slot->hash = ddg_hash(src, bytes);
