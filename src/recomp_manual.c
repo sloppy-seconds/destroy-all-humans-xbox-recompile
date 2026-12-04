@@ -181,56 +181,6 @@ static void dah_XInputOpen(void)
     g_esp += 20;   /* lift: `ret 16` -- 4 + 16 */
 }
 
-/* ── D3D_BlockOnTime (0x001DF560) ────────────────────────────
- *
- * The title's menu freezes in a busy loop. D3D_BlockOnTime calls
- * KeWaitForSingleObject on a KEVENT the XDK built inside guest memory; that
- * address is not a host handle, so the wait returns STATUS_UNSUCCESSFUL
- * (eax=C0000001) at once and the caller retries -- 331,568 calls in one run,
- * one core at 100%, no frames. The toolkit documents this exact shape, down
- * to the register and the "the menu froze" outcome, and offers an opt-in fix
- * (RECOMP_TITLE_KEVENTS). That switch kills the title at boot here, because
- * what sets the event on hardware is the graphics interrupt and no interrupt
- * is ever delivered. The same documentation says to bridge the entry point
- * that owns the wait rather than synthesise interrupts, which is this.
- *
- * Returning immediately is honest, not a stub: there is nothing to wait for.
- * The watchdog dump taken during the freeze showed the pushbuffer fully
- * drained -- NV2A USER PUT == GET -- so the executor had already consumed
- * everything the title submitted. A caught-up device is exactly the case this
- * call is allowed to return for.
- *
- * SUPERSEDED (2026-12-04) -- OFF BY DEFAULT. Returning at once removed D3D's
- * only back-pressure: the title could lap the pushbuffer ring and reuse
- * buffers the executor had not consumed yet, which is the corruption behind
- * the artifacts/crashes. The real wait now works because dah_d3d_swmethod()
- * sets the KEVENT at dev+0x1DCC when the executor reaches NO_OPERATION(5),
- * as the GPU interrupt does on hardware. See docs/fresh-eyes-review.md and
- * docs/session-log-2026-12-04.md. DAH_BLOCK_ON_TIME=1 re-enables this
- * override for comparison only.
- */
-static void dah_D3D_BlockOnTime(void)
-{
-    static unsigned long calls;
-
-    if (calls++ == 0)
-        fprintf(stderr, "[DAH] D3D_BlockOnTime bridged: returning D3D_OK, "
-                        "the executor is already drained\n");
-    g_eax = 0;             /* D3D_OK */
-    g_esp += 12;           /* lift: `ret 8` -- 4 + 8 */
-}
-
-static int dah_block_on_time_enabled(void)
-{
-    static int v = -1;
-
-    if (v < 0) {
-        const char *e = getenv("DAH_BLOCK_ON_TIME");
-        v = (e && *e == '1');   /* default OFF: the real wait is used */
-    }
-    return v;
-}
-
 /* ── Manual function overrides ─────────────────────────────── */
 
 /*
@@ -275,8 +225,6 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     default: break;
     }
     if (xbox_va == DAH_XINPUT_GETSTATE_VA) return dah_XInputGetState;
-    if (xbox_va == 0x001DF560u && dah_block_on_time_enabled())
-        return dah_D3D_BlockOnTime;
     /*
      * TODO: Add your overrides here. Examples:
      *
@@ -495,8 +443,7 @@ static void *dah_sem_thread(void *arg)
              * can block for real. Only this one: D3D's other self-built
              * events (the vblank one at +0x1DBC) have no setter yet and
              * would hang instead of failing at once. */
-            if (fence_addr_mapped(dev) && dah_block_on_time_enabled() == 0
-                    && !getenv("DAH_NO_SWMETHOD"))
+            if (fence_addr_mapped(dev) && !getenv("DAH_NO_SWMETHOD"))
                 xbox_KeTitleEventAllow(dev + DAH_DEV_BLOCK_EVENT);
         }
         if (fence_addr_mapped(dev)) {

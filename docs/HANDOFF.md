@@ -1,3 +1,31 @@
+# Status (2026-12-04): artifacts/freezes fixed, farm playable on the CPU rasteriser
+
+**Read this section first; everything after the rule below is history.**
+
+- **The pushbuffer artifacts, freezes and crashes were our own workaround.** The
+  `D3D_BlockOnTime` override returned from D3D's fence wait at once, removing its only
+  back-pressure: the title lapped the 2 MB ring and reused buffers the executor had not
+  consumed. The real wait now works (the executor's `NO_OPERATION(5)` sets D3D's KEVENT at
+  `dev+0x1DCC`), and the walk's progress test no longer uses the half-lap rule, which froze
+  the farm once back-pressure was real. The override is off by default
+  (`DAH_BLOCK_ON_TIME=1` only to compare). Full account: `docs/fresh-eyes-review.md`,
+  `docs/session-log-2026-12-04.md`.
+- **The user played it: graphics correct, sound working.** Farm ~7.3-7.5 fps
+  (`tools/bench_farm.sh`, 150-270 s), up from 6.47 with the rasteriser changes.
+- **Cleanup in progress: `docs/cleanup-plan.md`.** Throwaway probes, a racy write-watchpoint
+  (it crashed 4/4 farm loads), `DAH_RAM_ACK` and dead submodule diagnostics have been
+  removed. The `DAH_SKIP*` / `DAH_FIXENTRY` table below and every `DAH_*` probe named in
+  older docs no longer exist.
+- **Baselines quoted further down (e.g. 11,611 flips) are stale**: they were measured with
+  the override on.
+- **Open:** crash rate at 400 s+ (step 7 of the cleanup plan); performance (the frame is not
+  bound by total pixel work -- next suspect is hand-off latency between the title and the
+  executor, unmeasured).
+- **Measure with `tools/bench_farm.sh`**, which reaches the farm via LOAD GAME and reports
+  `farm_refs` and crashes. `play.sh`'s 5 Enters stop at the hangar.
+
+---
+
 # Status: the first mission is reached and rendered
 
 **Resolved 2026-12-02.** The crash that this file was written about was a **spurious second

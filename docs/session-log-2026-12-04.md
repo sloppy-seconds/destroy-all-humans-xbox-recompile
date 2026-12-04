@@ -325,3 +325,23 @@ counts are 20 s counts.
   **retracted**: it describes loading, not the farm.
 - **Consequence for 12-03:** the watch went in after the 1-in-7 crash was measured, so it is
   not the original bug, but any crash in runs since `0ca2f3e` may be this instead.
+
+### 31. Cleanup (docs/cleanup-plan.md), run in order with a bench after each step
+
+- **Why:** the user asked whether the investigation had left time bombs. It had: the
+  watchpoint (entry 30) was one; the inventory found more always-on code in game paths.
+- **Done, each verified by `tools/bench_farm.sh` x2 (150-270 s), all farm reached, alive:**
+  - checkpoint `ce82c7d` (submodule work as three upstream-shaped commits).
+  - 1: generated code restored to the clean lift `f0725c2` (209 lines of probes): 7.30/7.33.
+  - 2+3: main.c and recomp_manual.c diagnostics (2257 -> 673 lines), incl. a constructor
+    that replaced SIGTERM/SIGINT on every run, input counters as live overrides, the fence
+    write-back mirror. Link failed first: submodule `051f998` called a project symbol;
+    reverted it. 7.34/7.36.
+  - 4: `DAH_RAM_ACK` never fired (0 clears); without it 7.31/7.61. Removed everywhere.
+  - 5: four dead submodule commits reverted. 7.43/7.46.
+  - 6: **decided against** ablating MODPUT / containments -- they are the correct ring
+    rule and real bounds (rule 10), not workarounds.
+- **Negative, mine:** a wait loop exited on a stale score file from an earlier failed
+  attempt, and I briefly read it as a result. Fixed by waiting on the process instead.
+- fps drifted up slightly through the cleanup (7.10-7.30 -> 7.31-7.61). n=2 per step; not
+  claimed as an improvement.
