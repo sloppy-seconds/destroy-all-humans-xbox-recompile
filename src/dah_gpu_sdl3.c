@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
@@ -586,8 +587,15 @@ static void pump_keys(void)
             if (vk) {
                 xbox_InputKeySet(vk, ev.type == SDL_EVENT_KEY_DOWN);
             }
-        } else if (ev.type == SDL_EVENT_QUIT) {
-            s_win_dead = 1;
+        } else if (ev.type == SDL_EVENT_QUIT ||
+                   ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+            /* The window's close button quits the game. Before 12-04 this
+             * only marked the window dead and the game kept running with no
+             * window. _exit, not exit: the guest's threads are still running
+             * and atexit teardown under them is not safe. */
+            fprintf(stderr, "[GPU] window closed: quitting\n");
+            fflush(NULL);
+            _exit(0);
         }
     }
 }
@@ -656,7 +664,7 @@ static int window_init(void)
 
     s_win = SDL_CreateWindow("Destroy All Humans! (static recomp)",
                              (int)(s_fb_w * scale), (int)(s_fb_h * scale),
-                             SDL_WINDOW_VULKAN);
+                             SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
     if (!s_win) {
         fprintf(stderr, "[GPU] SDL_CreateWindow failed (%s); no window\n",
                 SDL_GetError());
@@ -745,6 +753,7 @@ static void present_fb(void)
 {
     SDL_GPUCommandBuffer *cmd;
     SDL_GPUTexture *sc = NULL;
+    Uint32 sc_w = 0, sc_h = 0;
     uint8_t *dst;
     uint32_t w = s_snap_w ? s_snap_w : s_fb_w;
     uint32_t h = s_snap_h ? s_snap_h : s_fb_h;
@@ -766,7 +775,7 @@ static void present_fb(void)
      * the compositor, and the compositor needs events pumped -- which only
      * happens further down this same function. Measured: the title ran to 56
      * flips and froze. Skipping a frame when none is free costs nothing. */
-    if (!SDL_AcquireGPUSwapchainTexture(cmd, s_win, &sc, NULL, NULL) || !sc) {
+    if (!SDL_AcquireGPUSwapchainTexture(cmd, s_win, &sc, &sc_w, &sc_h) || !sc) {
         static int once = 0;
         static unsigned long s_nosc = 0;
         s_nosc++;
@@ -816,13 +825,26 @@ static void present_fb(void)
         }, false);
         SDL_EndGPUCopyPass(cp);
     }
-    SDL_BlitGPUTexture(cmd, &(SDL_GPUBlitInfo){
-        .source = { .texture = s_fb_tex, .w = w, .h = h },
-        .destination = { .texture = sc, .w = s_win_w, .h = s_win_h },
-        .load_op = SDL_GPU_LOADOP_DONT_CARE,
-        .filter = SDL_GPU_FILTER_NEAREST,
-        .cycle = false,
-    });
+    {
+        /* Fit the frame to the window as it is now (resizable), keeping the
+         * frame's shape; the bars are cleared to black. */
+        Uint32 dw = sc_w ? sc_w : s_win_w, dh = sc_h ? sc_h : s_win_h;
+        Uint32 fw = dw, fh = dh;
+        if ((uint64_t)dw * h > (uint64_t)dh * w)
+            fw = (Uint32)((uint64_t)dh * w / h);
+        else
+            fh = (Uint32)((uint64_t)dw * h / w);
+        SDL_BlitGPUTexture(cmd, &(SDL_GPUBlitInfo){
+            .source = { .texture = s_fb_tex, .w = w, .h = h },
+            .destination = { .texture = sc, .x = (dw - fw) / 2, .y = (dh - fh) / 2,
+                             .w = fw, .h = fh },
+            .load_op = SDL_GPU_LOADOP_CLEAR,
+            .clear_color = { 0, 0, 0, 1 },
+            .filter = (fw == w && fh == h) ? SDL_GPU_FILTER_NEAREST
+                                           : SDL_GPU_FILTER_LINEAR,
+            .cycle = false,
+        });
+    }
     if (!SDL_SubmitGPUCommandBuffer(cmd)) {
         fprintf(stderr, "[GPU] present submit failed (%s)\n", SDL_GetError());
         return;

@@ -470,3 +470,18 @@ counts are 20 s counts.
   writing the clear depth/stencil/colour: radar back. Clears now default on.
 - Remaining vs xemu: darker/cooler overall, a black band right of the beam reticle,
   fps 5.2 (each clear is its own submit -- to batch).
+
+### 42. Speed, keyboard, intro, window
+
+- Speed (flat perf; `-g`/attach not permitted): game thread spins in
+  `D3DDevice_GetVisibilityTestResult` waiting on the executor; executor ~60% in the
+  vertex-shader interpreter. DXT now hashed on compressed bytes, decoded on change.
+  Post-transform vertex cache (submodule `296e509`): ~90% of transforms skipped, fps
+  unchanged within noise (on 6.8/7.2/7.2, off 6.1/8.0/5.6). Scripted runs ~7 fps vs
+  ~18-20 fps in live play: suspect `RECOMP_VBLANK=immediate` (scripts only), untested.
+- Keyboard: only A/Z/Enter/Backspace reached the guest; `sdl_vk()` now maps all
+  letters, digits, F-keys and the keypad.
+- Intro: embedded MPEG-1 720p (`#embed`, pl_mpeg), played in a forked child so no GPU
+  driver mapping lands in the game's address space. `DAH_INTRO=0` skips it.
+- Window: resizable with aspect-preserving letterbox scaling; the close button quits
+  (previously only marked the window dead). User confirmed both.
