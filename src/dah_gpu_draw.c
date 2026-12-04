@@ -300,7 +300,7 @@ static SDL_GPUSampler *ddg_sampler_for(const Nv2aTexture *t, int linear)
 /* Pipeline cache, keyed by: textured | blend<<1 | depth<<2 | texonly<<3 | uv<<4. */
 #define DDG_PIPE_MAX 8192
 static SDL_GPUGraphicsPipeline *ddg_pipes[DDG_PIPE_MAX];
-static uint32_t ddg_pipe_keys[DDG_PIPE_MAX];   /* full key per slot; 0 = empty */
+static uint64_t ddg_pipe_keys[DDG_PIPE_MAX];   /* full key per slot; 0 = empty */
 
 /* The frame's render target and depth buffer, sized to the surface. */
 static SDL_GPUTexture *ddg_rt, *ddg_depth;
@@ -571,6 +571,8 @@ static uint32_t ddg_only_tex;
 /* DAH_GPU_HIDE_TEX=<va>: drop batches whose stage-0 texture is at va -- "is
  * this the batch that draws that?" answered by its absence. */
 static uint32_t ddg_hide_tex;
+/* DAH_GPU_FOG_DBG=1 forces the fog factor to 1 (no fog), 2 inverts it. */
+static int ddg_fog_dbg;
 static int ddg_feedback = 1;
 static int ddg_depth_map = 1;
 static float ddg_depth_clear = 1.0f;
@@ -1308,7 +1310,10 @@ static uint32_t ddg_color_mask = 0x01010101u;
 static int ddg_mask_code(void)
 {
     uint32_t m = ddg_color_mask;
-    if (m == 0 || m == 0x01010101u)
+    /* 0 is a real mask -- no colour at all, as a depth-only pre-pass sets it
+     * (the CPU path agrees, nv2a_pb_exec.c put_pixel). It used to map to 15,
+     * all channels, so those passes painted colour they were told not to. */
+    if (m == 0x01010101u)
         return 15;
     return ((m & 0x00010000u) ? 1 : 0) | ((m & 0x00000100u) ? 2 : 0)
          | ((m & 0x00000001u) ? 4 : 0) | ((m & 0x01000000u) ? 8 : 0);
@@ -1327,6 +1332,41 @@ static SDL_GPUCompareOp ddg_depth_op(uint32_t f)
     case 0x207: return SDL_GPU_COMPAREOP_ALWAYS;
     default:    return SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
     }
+}
+
+/* Stencil test, per batch. Until 12-04 no draw pipeline enabled it -- and the
+ * CPU rasteriser has none either -- so the farm's full-screen shadow overlay
+ * (50% dark blue, stencil-tested so it lands only where the title marked)
+ * darkened and blue-tinted the WHOLE frame on both paths. NV2A takes GL enums
+ * for the function and the operations. DAH_GPU_STENCIL=0 for comparison. */
+static int ddg_stencil_on = 1;
+/* Which colour surface last drew with each depth buffer, and whether the
+ * current batch is a stencil-as-colour write redirected to it (see
+ * dah_gpu_draw). */
+static struct { uint32_t zeta, color; } ddg_zown[4];
+static int ddg_zalias;
+static unsigned long ddg_n_zalias;
+static uint32_t ddg_st_en, ddg_st_func = 0x207, ddg_st_ref, ddg_st_fmask = 0xFF,
+                ddg_st_wmask = 0xFF, ddg_st_fail = 0x1E00, ddg_st_zfail = 0x1E00,
+                ddg_st_zpass = 0x1E00;
+
+static SDL_GPUStencilOp ddg_stencil_op(uint32_t op)
+{
+    switch (op) {
+    case 0x0000: return SDL_GPU_STENCILOP_ZERO;
+    case 0x1E01: return SDL_GPU_STENCILOP_REPLACE;
+    case 0x1E02: return SDL_GPU_STENCILOP_INCREMENT_AND_CLAMP;
+    case 0x1E03: return SDL_GPU_STENCILOP_DECREMENT_AND_CLAMP;
+    case 0x150A: return SDL_GPU_STENCILOP_INVERT;
+    case 0x8507: return SDL_GPU_STENCILOP_INCREMENT_AND_WRAP;
+    case 0x8508: return SDL_GPU_STENCILOP_DECREMENT_AND_WRAP;
+    default:     return SDL_GPU_STENCILOP_KEEP;           /* 0x1E00 */
+    }
+}
+
+static uint32_t ddg_stencil_op_code(uint32_t op)
+{
+    return (uint32_t)ddg_stencil_op(op) & 7u;
 }
 
 static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
@@ -1351,7 +1391,8 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     SDL_GPUGraphicsPipelineCreateInfo ci;
     SDL_GPUShader *rc_fs = NULL;
     static char rc_src[DDG_RC_SRC_MAX];
-    uint32_t rc_hash = 0, fullkey;
+    uint32_t rc_hash = 0;
+    uint64_t fullkey, stkey = 0;
     int key, i;
 
     /* A pass with no depth attachment cannot use a pipeline that declares one,
@@ -1382,9 +1423,18 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
      * ddg_pipes at all, so claiming early leaves a slot whose key is set and
      * whose pipeline is NULL -- and every later batch with that key is handed
      * the NULL back, which the caller treats as fatal. */
-    fullkey = (((uint32_t)key) & 0x7FFFFFFFu) + 1u;
+    /* Stencil state above bit 31: function, both masks and the three
+     * operations are all baked into an SDL pipeline. The reference is not
+     * (SDL_SetGPUStencilReference), so it stays out of the key. */
+    if (ddg_st_en && !ddg_skip_depth)
+        stkey = 1u | ((ddg_st_func & 7u) << 1) | ((ddg_st_fmask & 0xFFu) << 4)
+              | ((ddg_st_wmask & 0xFFu) << 12)
+              | (ddg_stencil_op_code(ddg_st_fail) << 20)
+              | (ddg_stencil_op_code(ddg_st_zfail) << 23)
+              | (ddg_stencil_op_code(ddg_st_zpass) << 26);
+    fullkey = ((((uint64_t)(uint32_t)key) & 0x7FFFFFFFu) + 1u) | (stkey << 32);
     {
-        uint32_t slot = (fullkey * 2654435761u) % DDG_PIPE_MAX;
+        uint32_t slot = (uint32_t)((fullkey ^ (fullkey >> 29)) * 2654435761u) % DDG_PIPE_MAX;
         int probe;
         key = ddg_pipe_nocache ? -1 : -2;
         if (key == -2) for (probe = 0; probe < DDG_PIPE_MAX; probe++) {
@@ -1408,7 +1458,8 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
          * was not: the first batch with a given combiner fixed the blend and
          * depth state of every later batch with that combiner
          * (docs/gpu-audit.md finding 13). */
-        rc_hash = ddg_rc_hash(rc) ^ (fullkey * 0x9E3779B1u);
+        rc_hash = ddg_rc_hash(rc) ^ ((uint32_t)fullkey * 0x9E3779B1u)
+                  ^ ((uint32_t)(fullkey >> 32) * 0x85EBCA6Bu);
         /* The stage count is baked into the emitted program in exactly the way
          * the alpha test is a few lines below: ddg_rc_emit is handed min(tex,4)
          * and emits that many samplers, and ci.num_samplers is set from the same
@@ -1533,6 +1584,19 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
         (depth && (!ddg_dw_on || ddg_depth_write)) ? true : false;
     ci.depth_stencil_state.compare_op = depth ? ddg_depth_op(ddg_depth_func)
                                               : SDL_GPU_COMPAREOP_ALWAYS;
+    if (stkey) {
+        SDL_GPUStencilOpState so = {
+            .fail_op = ddg_stencil_op(ddg_st_fail),
+            .pass_op = ddg_stencil_op(ddg_st_zpass),
+            .depth_fail_op = ddg_stencil_op(ddg_st_zfail),
+            .compare_op = ddg_depth_op(ddg_st_func),
+        };
+        ci.depth_stencil_state.enable_stencil_test = true;
+        ci.depth_stencil_state.front_stencil_state = so;
+        ci.depth_stencil_state.back_stencil_state = so;
+        ci.depth_stencil_state.compare_mask = (Uint8)ddg_st_fmask;
+        ci.depth_stencil_state.write_mask = (Uint8)ddg_st_wmask;
+    }
     ci.target_info.color_target_descriptions = &target;
     ci.target_info.num_color_targets = 1;
     ci.target_info.depth_stencil_format = ddg_skip_depth
@@ -1957,6 +2021,10 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
         f[15] = ((c >> 8) & 0xFFu) / 255.0f;
         f[16] = (c & 0xFFu) / 255.0f;
         f[17] = ((c >> 24) & 0xFFu) / 255.0f;
+        if (ddg_fog_dbg == 1)
+            f[17] = 1.0f;               /* diagnostic: no fog anywhere */
+        else if (ddg_fog_dbg == 2)
+            f[17] = 1.0f - f[17];       /* diagnostic: factor inverted */
         d++;
     }
     ddg_n_verts += n;
@@ -2751,6 +2819,10 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
        * draws the sphere at all". */
       { const char *ot = getenv("DAH_GPU_ONLY_TEX");
         if (ot && ot[0]) ddg_only_tex = (uint32_t)strtoul(ot, NULL, 0); }
+      { const char *se = getenv("DAH_GPU_STENCIL");
+        if (se && se[0] == '0') ddg_stencil_on = 0; }
+      { const char *fd = getenv("DAH_GPU_FOG_DBG");
+        if (fd && fd[0]) ddg_fog_dbg = (int)strtol(fd, NULL, 0); }
       { const char *ht = getenv("DAH_GPU_HIDE_TEX");
         if (ht && ht[0]) ddg_hide_tex = (uint32_t)strtoul(ht, NULL, 0); }
       { const char *fb = getenv("DAH_GPU_FEEDBACK");
@@ -3363,6 +3435,13 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
                 b->state ? b->state->depth_write : 0u,
                 b->state ? b->state->depth_func : 0u);
         ddg_batch_log--;
+        if (b->state && b->state->stencil_enable)
+            DDG_LOG("  stencil func=0x%X ref=%u fmask=0x%02X wmask=0x%02X "
+                    "fail=0x%X zfail=0x%X zpass=0x%X\n",
+                    b->state->stencil_func, b->state->stencil_ref,
+                    b->state->stencil_func_mask, b->state->stencil_write_mask,
+                    b->state->stencil_fail, b->state->stencil_zfail,
+                    b->state->stencil_zpass);
         if (b->count) {
             float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
             uint32_t vi;
@@ -3373,8 +3452,8 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
                 if (vv->y < y0) y0 = vv->y;
                 if (vv->y > y1) y1 = vv->y;
             }
-            DDG_LOG("  bbox x=%.0f..%.0f y=%.0f..%.0f surf=0x%08X\n",
-                    x0, x1, y0, y1, s->color_va);
+            DDG_LOG("  bbox x=%.0f..%.0f y=%.0f..%.0f surf=0x%08X zeta=0x%08X\n",
+                    x0, x1, y0, y1, s->color_va, b->state ? b->state->zeta_va : 0u);
         }
         if (b->count)
             DDG_LOG("  v0 diffuse=0x%08X specular=0x%08X fog=0x%08X rhw=%g"
@@ -3446,6 +3525,36 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
         uint32_t pw = sc->bytes_per_pixel ? sc->pitch / sc->bytes_per_pixel : 0;
         buf.width  = (pw >= reach_w && pw <= 4096) ? pw : reach_w;
         buf.height = reach_h;
+    }
+    /* Stencil written as colour. The farm marks its shadows by drawing into its
+     * own depth/stencil buffer AS A COLOUR SURFACE (colour va == zeta va),
+     * blue channel only and additive: in Z24S8 memory the blue byte is the
+     * stencil, so the marks raise the stencil above the cleared 128, and a
+     * full-screen overlay then darkens wherever stencil != 128. Our colour
+     * targets and depth/stencil textures are separate, so here the batch is
+     * redirected to the colour target that last used this zeta buffer -- its
+     * depth/stencil texture is the one the overlay will test -- with colour
+     * writes off and the blue write turned into a stencil write. */
+    ddg_zalias = 0;
+    if (b->state && b->state->zeta_va) {
+        uint32_t zva = b->state->zeta_va;
+        int zi;
+        if (s->color_va != zva) {
+            for (zi = 0; zi < 4 && ddg_zown[zi].zeta && ddg_zown[zi].zeta != zva; zi++)
+                ;
+            if (zi == 4)
+                zi = 3;
+            ddg_zown[zi].zeta = zva;
+            ddg_zown[zi].color = s->color_va;
+        } else if (ddg_stencil_on && b->state->color_mask == 0x00000001u) {
+            for (zi = 0; zi < 4 && ddg_zown[zi].zeta != zva; zi++)
+                ;
+            if (zi == 4 || !ddg_zown[zi].color)
+                return;         /* nothing has used this depth buffer yet */
+            buf.color_va = ddg_zown[zi].color;
+            ddg_zalias = 1;
+            ddg_n_zalias++;
+        }
     }
     if (!ddg_targets(s->color_va, s->width, s->height)) {
         static int r1 = 0;
@@ -3527,7 +3636,7 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
     }
     depth = b->state && b->state->depth_test_enable && !ddg_no_depth;
     ddg_depth_func = (b->state && b->state->depth_func) ? b->state->depth_func : 0x203;
-    ddg_color_mask = (b->state && b->state->color_mask) ? b->state->color_mask : 0x01010101u;
+    ddg_color_mask = b->state ? b->state->color_mask : 0x01010101u;
     if (b->state) {
         ddg_cull_enable = b->state->cull_enable;
         (void)0;
@@ -3538,12 +3647,36 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
         ddg_front_ccw   = ddg_face_on == 2 ? 0
             : ddg_face_on ? (b->state->front_face ? b->state->front_face == 0x0901u : 1) : 1;
         ddg_depth_write = b->state->depth_write;
+        ddg_st_en    = ddg_stencil_on && b->state->stencil_enable;
+        ddg_st_func  = b->state->stencil_func ? b->state->stencil_func : 0x207;
+        ddg_st_ref   = b->state->stencil_ref & 0xFFu;
+        ddg_st_fmask = b->state->stencil_func_mask & 0xFFu;
+        ddg_st_wmask = b->state->stencil_write_mask & 0xFFu;
+        ddg_st_fail  = b->state->stencil_fail;
+        ddg_st_zfail = b->state->stencil_zfail;
+        ddg_st_zpass = b->state->stencil_zpass;
         ddg_atest_enable = b->state->alpha_test_enable;
         ddg_atest_func   = b->state->alpha_func ? b->state->alpha_func : 0x207;
         ddg_atest_ref    = b->state->alpha_ref & 0xFFu;
         if (ddg_force_func) ddg_atest_func = ddg_force_func;
         if (ddg_force_ref || ddg_force_func) ddg_atest_ref = ddg_force_ref & 0xFFu;
         ddg_atest_enable = ddg_atest_enable || ddg_force_func;
+    }
+    if (ddg_zalias) {
+        /* Additive (ONE/ONE) of a lit fragment saturates the byte: 255. With
+         * blending off the byte becomes the fragment's blue, taken from the
+         * first vertex -- exact for the flat-coloured marks this title draws. */
+        int additive = b->state && b->state->blend_enable
+                       && b->state->blend_src == 1 && b->state->blend_dst == 1;
+        ddg_color_mask = 0;
+        ddg_depth_write = 0;
+        ddg_st_en = 1;
+        ddg_st_func = 0x207;
+        ddg_st_ref = additive ? 0xFFu : (b->vertices[0].diffuse & 0xFFu);
+        ddg_st_fmask = 0xFF;
+        ddg_st_wmask = 0xFF;
+        ddg_st_fail = ddg_st_zfail = 0x1E00;
+        ddg_st_zpass = 0x1E01;
     }
     pipe = ddg_pipeline(ntex, blend, depth, b->rc);
     if (!pipe) {
@@ -3608,6 +3741,8 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
     if (blend > 0 && ddg_blend[blend].uses_const)
         SDL_SetGPUBlendConstants(rp, blend_cc);
     SDL_BindGPUGraphicsPipeline(rp, pipe);
+    if (ddg_st_en)
+        SDL_SetGPUStencilReference(rp, (Uint8)ddg_st_ref);
     SDL_SetGPUViewport(rp, &(SDL_GPUViewport){ .x = 0, .y = 0, .w = (float)s->width,
                                                .h = (float)s->height, .min_depth = 0.0f,
                                                .max_depth = 1.0f });
@@ -3858,4 +3993,6 @@ void dah_gpu_draw_stats(void)
         if (used)
             DDG_LOG("      texture skips by format:%s\n", list);
     }
+    if (ddg_n_zalias)
+        DDG_LOG("      stencil-as-colour batches redirected: %lu\n", ddg_n_zalias);
 }

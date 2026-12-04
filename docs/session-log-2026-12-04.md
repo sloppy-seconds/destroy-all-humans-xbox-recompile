@@ -518,3 +518,22 @@ counts are 20 s counts.
   `0fa0d00`). GPU frame now matches the CPU path (RMSE 0.032).
 - Still open: both our renderers look darker/less warm than the user's xemu farm
   capture -- shared by the CPU path, so not in the GPU back end.
+
+### 45. Colour: stencil shadows and the gamma ramp
+
+- User: "fix the color". Both renderers were lower-contrast and bluer than the user's
+  xemu farm capture (median pixel ours 30/33/26, xemu 37/37/17).
+- Fog ruled out (`DAH_GPU_FOG_DBG=1`: no change). Glow chain decoded (bright pass,
+  2 blurs, add): working, weak only because the scene was dark.
+- Cause 1: a full-screen 50% dark-blue overlay with `stencil NOTEQUAL 128`, and no
+  stencil test anywhere (GPU pipelines; the CPU rasteriser has no stencil at all), so it
+  covered everything. Implemented the stencil test (finding 16).
+- Cause 2: the shadow marks are colour draws into the depth/stencil buffer itself
+  (`surf == zeta == 0x80F68000`, blue only = the stencil byte). Redirected into the real
+  stencil (finding 17). Also colour mask 0 was "all channels" (finding 18).
+- Cause 3: the title's gamma ramp (ramp 1 in play: 64->49, 128->117, 192->189), applied
+  by the DAC at scanout on the Xbox, applied nowhere here. Read from the D3D device and
+  applied to the presented frame (finding 19).
+- Result: median pixel 37/38/17 vs xemu 37/37/17; lit grass 53/48/14 vs 51/45/12.
+- Open: dark leaf-like streaks across the top of the jetpack frame at 162 s (seen twice,
+  GPU path); possibly the camera inside the tree canopy -- not verified.

@@ -961,6 +961,79 @@ static void present_fb(void)
     }
 }
 
+/* The title's gamma ramp (D3DDevice_SetGammaRamp). On the Xbox the ramp is
+ * loaded into the video DAC and applied at scanout, after everything the GPU
+ * drew, so neither rasteriser sees it -- and on this title it is no identity:
+ * it is the warm sunset grade (blue pulled down hardest). Found by its effect:
+ * our farm frame had xemu's brightest sky but lifted, blue midtones, the shape
+ * of a per-channel gamma curve.
+ *
+ * Where it lives, read off the recompiled D3DDevice_SetGammaRamp (0x001DA610,
+ * XDK 5849): the device pointer is the global at 0x1E8968; two 768-byte
+ * ramps (256 red, 256 green, 256 blue) start at device + 0x1E04, 0x300 apart,
+ * and device + 0x240C holds the index of the current one. DAH_GAMMA=0 turns it
+ * off. Returns 1 and fills lut[3][256] when a ramp is set. */
+static int gamma_lut(uint8_t lut[3][256])
+{
+    static int on = -1;
+    uint32_t dev, idx;
+    const uint8_t *r;
+    if (on < 0)
+        on = (int)env_u32("DAH_GAMMA", 1);
+    if (!on)
+        return 0;
+    dev = *(const uint32_t *)GUEST_PTR(0x1E8968u);
+    /* The device lives in guest RAM; anything else is not a device. Bounded by
+     * the 64 MB of RAM and its contiguous mirror, not by the pointer itself. */
+    if (!((dev >= 0x00010000u && dev + 0x2500u < 0x04000000u) ||
+          (dev >= 0x80000000u && dev + 0x2500u < 0x84000000u)))
+        return 0;
+    idx = *(const uint32_t *)GUEST_PTR(dev + 0x240Cu);
+    if (idx > 1)
+        return 0;
+    r = (const uint8_t *)GUEST_PTR(dev + 0x1E04u + idx * 0x300u);
+    memcpy(lut, r, 3 * 256);
+    {
+        static uint32_t last_sig;
+        uint32_t sig = 2166136261u;
+        int k;
+        for (k = 0; k < 768; k++)
+            sig = (sig ^ r[k]) * 16777619u;
+        if (sig != last_sig) {
+            last_sig = sig;
+            fprintf(stderr, "[GAMMA] ramp %u at dev 0x%08X: R 0,64,128,192,255 -> "
+                    "%u %u %u %u %u  G -> %u %u %u %u %u  B -> %u %u %u %u %u\n",
+                    idx, dev, r[0], r[64], r[128], r[192], r[255],
+                    r[256], r[320], r[384], r[448], r[511],
+                    r[512], r[576], r[640], r[704], r[767]);
+        }
+    }
+    return 1;
+}
+
+/* Apply the ramp to the snapshot, as the DAC would at scanout: what is
+ * presented and screenshotted, never what the guest reads back (writeback
+ * happens before this). Snapshot bytes are B, G, R, X. s_snap_mu held. */
+static void gamma_apply_locked(void)
+{
+    uint8_t lut[3][256];
+    size_t i, n;
+    int k, ident = 1;
+    if (!s_snap || !gamma_lut(lut))
+        return;
+    for (k = 0; k < 256 && ident; k++)
+        ident = lut[0][k] == k && lut[1][k] == k && lut[2][k] == k;
+    if (ident)
+        return;
+    n = (size_t)s_snap_w * s_snap_h;
+    for (i = 0; i < n; i++) {
+        uint8_t *p = s_snap + i * 4;
+        p[0] = lut[2][p[0]];
+        p[1] = lut[1][p[1]];
+        p[2] = lut[0][p[2]];
+    }
+}
+
 static void dah_flip(void)
 {
     /* The executor thread only raises a flag. Window, swapchain and event
@@ -1059,6 +1132,7 @@ static void dah_flip(void)
                 }
             }
             dah_gpu_draw_dump();
+            gamma_apply_locked();
             shot_maybe_locked();
             s_new_frame = 1;
         }
@@ -1080,6 +1154,7 @@ static void dah_flip(void)
         }
         s_snap_w = w;
         s_snap_h = h;
+        gamma_apply_locked();
         shot_maybe_locked();
         s_new_frame = 1;
     }
