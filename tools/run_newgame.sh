@@ -25,7 +25,7 @@ timeout "$SECS" env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
   RECOMP_HEADLESS=1 RECOMP_VBLANK=immediate \
   RECOMP_KEY_PRESS="0x0D:2:14" \
   RECOMP_FB_DUMP="$OUT/f" RECOMP_SELF_PROFILE=20000 ${EXTRA_ENV:-} \
-  ./build/dah_recomp >"$OUT/log" 2>&1 </dev/null
+  DAH_INTRO=0 ./build/dah_recomp >"$OUT/log" 2>&1 </dev/null
 echo "exit=$?"
 
 # PROGRESS METRIC: use the flip count below, NOT the number of .bmp dumps.

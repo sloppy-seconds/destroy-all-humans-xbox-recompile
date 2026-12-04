@@ -66,6 +66,7 @@ extern void dah_gpu_draw_describe(void);
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
+#include "dah_intro.h"
 #include <math.h>
 
 /* xboxrecomp runtime headers */
@@ -1177,6 +1178,10 @@ int main(int argc, char **argv)
     (void)argc;
     (void)argv;
 #ifndef _WIN32
+    /* Before anything else: the intro runs in a child, so the game process
+     * has not touched the GPU driver yet (src/dah_intro.c). */
+    if (dah_intro_run() == 2)
+        return 0;                   /* window closed during the intro */
     self_prof_init();
 #endif
 #ifdef _WIN32

@@ -28,7 +28,7 @@ setsid nohup env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
   SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore \
   DAH_GPU_SDL3=1 RECOMP_HEADLESS=1 RECOMP_VBLANK=paced \
   DAH_KEYS="$K" RECOMP_MISSING_FILES=1 RECOMP_FB_DUMP="$OUT/f" ${EXTRA_ENV:-} \
-  ./build/dah_recomp >"$OUT/log" 2>&1 </dev/null &
+  DAH_INTRO=0 ./build/dah_recomp >"$OUT/log" 2>&1 </dev/null &
 PID=$!
 echo "pid=$PID out=$OUT"
 

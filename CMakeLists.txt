@@ -107,6 +107,7 @@ set(GAME_SOURCES
     src/recomp_manual.c
     src/dah_gpu_sdl3.c
     src/dah_gpu_draw.c
+    src/dah_intro.c
     src/dah_fb_stub.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
@@ -162,6 +163,32 @@ if(GLSLANG_INCLUDE_DIR AND GLSLANG_LIBRARY AND GLSLANG_LIMITS_LIBRARY)
         ${GLSLANG_LIBRARY} ${GLSLANG_LIMITS_LIBRARY})
 else()
     message(WARNING "glslang not found - the GPU draw path cannot compile shaders")
+endif()
+
+# Vanity intro (src/dah_intro.c): assets/sloppy-seconds-intro.mp4 converted to
+# MPEG-1 video + MP2 audio, 720p, which pl_mpeg (third_party/pl_mpeg, MIT)
+# decodes, then embedded in the binary with C23 #embed. Without ffmpeg the
+# game builds with no intro.
+find_program(FFMPEG_EXE ffmpeg)
+set(DAH_INTRO_SRC ${CMAKE_CURRENT_SOURCE_DIR}/assets/sloppy-seconds-intro.mp4)
+set(DAH_INTRO_MPG ${CMAKE_CURRENT_BINARY_DIR}/intro.mpg)
+target_include_directories(${PROJECT_NAME} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pl_mpeg)
+if(FFMPEG_EXE AND EXISTS ${DAH_INTRO_SRC})
+    add_custom_command(OUTPUT ${DAH_INTRO_MPG}
+        COMMAND ${FFMPEG_EXE} -v error -y -i ${DAH_INTRO_SRC}
+                -c:v mpeg1video -q:v 4 -s 1280x720 -r 24
+                -c:a mp2 -b:a 192k -ar 48000 -ac 2 -f mpeg ${DAH_INTRO_MPG}
+        DEPENDS ${DAH_INTRO_SRC}
+        COMMENT "Converting the intro to MPEG-1")
+    add_custom_target(dah_intro_video DEPENDS ${DAH_INTRO_MPG})
+    add_dependencies(${PROJECT_NAME} dah_intro_video)
+    set_source_files_properties(src/dah_intro.c PROPERTIES
+        COMPILE_DEFINITIONS "DAH_INTRO_MPG=\"${DAH_INTRO_MPG}\""
+        COMPILE_OPTIONS "-std=gnu23"
+        OBJECT_DEPENDS ${DAH_INTRO_MPG})
+else()
+    message(STATUS "ffmpeg or the intro video missing: building without the intro")
 endif()
 
 # Include paths for generated recomp headers

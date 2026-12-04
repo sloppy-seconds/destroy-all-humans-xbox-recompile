@@ -27,7 +27,7 @@ env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
   SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore \
   DAH_GPU_SDL3=1 RECOMP_VBLANK=immediate \
   RECOMP_MISSING_FILES=1 DAH_KEYS="$K" ${EXTRA_ENV:-} \
-  ./build/dah_recomp >"$OUT/log" 2>&1 </dev/null &
+  DAH_INTRO=0 ./build/dah_recomp >"$OUT/log" 2>&1 </dev/null &
 PID=$!
 flips() { grep -oE 'fps \(([0-9]+) flips\)' "$OUT/log" | tail -1 | grep -oE '[0-9]+ flips' | cut -d' ' -f1; }
 start=$(date +%s)
