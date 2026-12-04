@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
@@ -521,6 +522,10 @@ static uint64_t ddg_n_tex_reup;
 
 /* Counters, for the periodic line. */
 static uint64_t ddg_n_draws, ddg_n_verts, ddg_n_tex, ddg_n_tex_skip, ddg_n_reject;
+/* Texture skips by NV097 colour format, so a run says WHICH format came out
+ * untextured (black smoke, say), not only how many. */
+static uint64_t ddg_skip_fmt[256];
+#define DDG_TEX_SKIP(t) (ddg_n_tex_skip++, ddg_skip_fmt[(t)->color & 0xFF]++)
 
 /* Phase-1 bisect switches (docs/gpu-device-loss-plan.md). Each one removes one
  * part of the pass but keeps the submit, so a run says which part takes the
@@ -536,6 +541,12 @@ static int ddg_tex_flat;
 static int ddg_col_flat;
 static int ddg_tex_log;
 static int ddg_batch_log;
+/* DAH_GPU_BATCH_AT=<seconds>: log every batch of the first whole frame that
+ * starts after that time (0 waiting, 1 logging, 2 done). The count-based
+ * DAH_GPU_BATCH_LOG cannot aim at "the frame with the jetpack smoke in it". */
+static double ddg_batch_at;
+static int ddg_batch_at_state;
+static double ddg_t0;
 /* Sampling was conflated into one number: DAH_GPU_BATCH_LOG was both the
  * interval and the budget, so 40000 meant "log one batch in 40000, at most
  * 40000 times" and yielded two lines from a hundred thousand batches. Now the
@@ -557,7 +568,10 @@ static int ddg_max_tex = 4;
  * available approximation, not a correct one. */
 static int ddg_skip_multi;
 static uint32_t ddg_only_tex;
-static int ddg_feedback;
+/* DAH_GPU_HIDE_TEX=<va>: drop batches whose stage-0 texture is at va -- "is
+ * this the batch that draws that?" answered by its absence. */
+static uint32_t ddg_hide_tex;
+static int ddg_feedback = 1;
 static int ddg_depth_map = 1;
 static float ddg_depth_clear = 1.0f;
 /* 1 = clear depth at the start of EVERY render pass. Every batch is its own
@@ -2200,13 +2214,14 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
      * Sampling the target we are currently drawing into is a feedback loop and
      * undefined, so that case falls through to the normal path.
      *
-     * Off by default. It does fire -- 176,848 binds over a title-screen run, since
-     * 0x80799000:320x240 is both a target we rasterise into and a texture the
-     * composite samples -- but the frame it produces is darker, mean 0.010 against
-     * 0.153 with the path disabled. So the surface content being handed back is
-     * not right yet, and binding it makes the composite multiply against the wrong
-     * thing instead of the stale-but-plausible guest memory. Needs the offscreen
-     * target's contents checked before this can be turned on. */
+     * On by default since 12-04. It was off because the frame it produced was
+     * darker (mean 0.010 against 0.153 on the title); that was before the
+     * pipeline cache key and clip-rectangle clears were fixed (gpu-audit
+     * findings 12, 13). Measured again 12-04: title mean 0.450 on / 0.428 off,
+     * with the sun bloom and Earth glare present only with it on, and in the
+     * farm the jetpack heat haze samples the 640x480 scene copy at 0x80DBE000
+     * -- without feedback it read the guest's never-written copy, A=FF RGB=0,
+     * and drew opaque black squares. DAH_GPU_FEEDBACK=0 for comparison. */
     if (ddg_feedback) {
         for (i = 0; i < ddg_rt_n; i++) {
             if (!ddg_rts[i].rt)
@@ -2238,7 +2253,7 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
         }
     }
     if (ddg_tex_max && (t->width > ddg_tex_max || t->height > ddg_tex_max)) {
-        ddg_n_tex_skip++;
+        DDG_TEX_SKIP(t);
         return NULL;            /* drawn untextured instead */
     }
     for (i = 0; i < DDG_TEX_SLOTS; i++)
@@ -2327,7 +2342,7 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
             DDG_LOG("no conversion for texture format 0x%02X (%ux%u) -- drawing "
                     "untextured\n", t->color, t->width, t->height);
         }
-        ddg_n_tex_skip++;
+        DDG_TEX_SKIP(t);
         return NULL;
     }
 
@@ -2397,7 +2412,7 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
             bpp = 4; stride = t->width * 4; pprow = t->width;
             bytes = (size_t)stride * t->height;
             pat = (uint8_t *)malloc(bytes);
-            if (!pat) { ddg_n_tex_skip++; return NULL; }
+            if (!pat) { DDG_TEX_SKIP(t); return NULL; }
             for (yy = 0; yy < t->height; yy++)
                 for (xx = 0; xx < t->width; xx++) {
                     uint8_t *q = pat + ((size_t)yy * pprow + xx) * 4;
@@ -2462,7 +2477,7 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
             uint32_t *d = (uint32_t *)malloc((size_t)t->width * t->height * 4);
             if (!d || !nv2a_backend_decode_texture(t, d)) {
                 free(d);
-                ddg_n_tex_skip++;
+                DDG_TEX_SKIP(t);
                 return NULL;
             }
             pat = (uint8_t *)d;
@@ -2487,7 +2502,7 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
         ti.layer_count_or_depth = 1; ti.num_levels = 1;
         ti.sample_count = SDL_GPU_SAMPLECOUNT_1;
         tex = SDL_CreateGPUTexture(ddg_dev, &ti);
-        if (!tex) { free(pat); ddg_n_tex_skip++; return NULL; }
+        if (!tex) { free(pat); DDG_TEX_SKIP(t); return NULL; }
 
         for (i = 0; i < DDG_TEX_SLOTS; i++)
             if (!ddg_tex[i].tex) { slot = &ddg_tex[i]; break; }
@@ -2707,6 +2722,11 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         { const char *be = getenv("DAH_GPU_BATCH_EVERY");
           if (be && be[0]) { ddg_batch_every = (int)strtoul(be, NULL, 0);
                              if (ddg_batch_every < 1) ddg_batch_every = 1; } } }
+      { const char *ba = getenv("DAH_GPU_BATCH_AT");
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        ddg_t0 = (double)ts.tv_sec + ts.tv_nsec / 1e9;
+        if (ba && ba[0]) ddg_batch_at = strtod(ba, NULL); }
       { const char *bl = getenv("DAH_GPU_BIND_LOG");
         ddg_bind_log = (bl && bl[0]) ? (int)strtoul(bl, NULL, 0) : 0; }
       { const char *bl = getenv("DAH_GPU_BLEND_STATE");
@@ -2731,6 +2751,8 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
        * draws the sphere at all". */
       { const char *ot = getenv("DAH_GPU_ONLY_TEX");
         if (ot && ot[0]) ddg_only_tex = (uint32_t)strtoul(ot, NULL, 0); }
+      { const char *ht = getenv("DAH_GPU_HIDE_TEX");
+        if (ht && ht[0]) ddg_hide_tex = (uint32_t)strtoul(ht, NULL, 0); }
       { const char *fb = getenv("DAH_GPU_FEEDBACK");
         if (fb && fb[0]) ddg_feedback = (int)strtol(fb, NULL, 0); }
       { const char *vl = getenv("DAH_GPU_VERT_LOG");
@@ -3031,6 +3053,23 @@ void dah_gpu_draw_set_clear(uint32_t argb) { ddg_clear_rgba = argb; }
 void dah_gpu_draw_frame_end(void)
 {
     ddg_frame_no++;
+    if (ddg_batch_at > 0 && ddg_batch_at_state < 2) {
+        struct timespec ts;
+        double t;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        t = (double)ts.tv_sec + ts.tv_nsec / 1e9 - ddg_t0;
+        if (ddg_batch_at_state == 0 && t >= ddg_batch_at) {
+            ddg_batch_at_state = 1;
+            ddg_batch_log = 1 << 30;
+            ddg_batch_every = 1;
+            DDG_LOG("=== batch log: frame %lu at %.2fs ===\n",
+                    (unsigned long)ddg_frame_no, t);
+        } else if (ddg_batch_at_state == 1) {
+            ddg_batch_at_state = 2;
+            ddg_batch_log = 0;
+            DDG_LOG("=== batch log end ===\n");
+        }
+    }
     if (ddg_frame_no % 600 == 0) {
         char list[512];
         size_t used = 0;
@@ -3324,6 +3363,26 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
                 b->state ? b->state->depth_write : 0u,
                 b->state ? b->state->depth_func : 0u);
         ddg_batch_log--;
+        if (b->count) {
+            float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+            uint32_t vi;
+            for (vi = 0; vi < b->count; vi++) {
+                const Nv2aVertex *vv = &b->vertices[vi];
+                if (vv->x < x0) x0 = vv->x;
+                if (vv->x > x1) x1 = vv->x;
+                if (vv->y < y0) y0 = vv->y;
+                if (vv->y > y1) y1 = vv->y;
+            }
+            DDG_LOG("  bbox x=%.0f..%.0f y=%.0f..%.0f surf=0x%08X\n",
+                    x0, x1, y0, y1, s->color_va);
+        }
+        if (b->count)
+            DDG_LOG("  v0 diffuse=0x%08X specular=0x%08X fog=0x%08X rhw=%g"
+                    " tc0=(%g,%g,%g,%g)\n",
+                    b->vertices[0].diffuse, b->vertices[0].specular,
+                    b->vertices[0].fog, b->vertices[0].rhw,
+                    b->vertices[0].tc[0][0], b->vertices[0].tc[0][1],
+                    b->vertices[0].tc[0][2], b->vertices[0].tc[0][3]);
         /* The other stages' identities, not just whether they exist: the Earth
          * renders its continents but not its ocean, which says a stage carrying
          * the ocean colour is arriving empty, and the only way to tell "absent
@@ -3347,8 +3406,10 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
         if (b->rc) {
             const Nv2aCombiner *rc = b->rc;
             int ns = (int)(rc->control & 0xFF), st;
-            DDG_LOG("  rc control=0x%08X stages=%d final0=0x%08X final1=0x%08X\n",
-                    rc->control, ns, rc->final0, rc->final1);
+            DDG_LOG("  rc control=0x%08X stages=%d final0=0x%08X final1=0x%08X"
+                    " fc0=0x%08X fc1=0x%08X stage_prog=0x%05X\n",
+                    rc->control, ns, rc->final0, rc->final1,
+                    rc->final_c0, rc->final_c1, rc->stage_program);
             for (st = 0; st < ns && st < 8; st++)
                 DDG_LOG("    s%d cicw=0x%08X cocw=0x%08X aicw=0x%08X aocw=0x%08X"
                         " f0=0x%08X f1=0x%08X\n", st,
@@ -3414,6 +3475,8 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
         for (int i = 0; i < 4; i++)
             ddg_stage_tex[i] = stages[i];
         if (ddg_only_tex && (!b->texture || b->texture->offset != ddg_only_tex))
+            return;
+        if (ddg_hide_tex && b->texture && b->texture->offset == ddg_hide_tex)
             return;
         for (int i = 0; i < 4; i++) {
             SDL_GPUTexture *g;
@@ -3782,4 +3845,17 @@ void dah_gpu_draw_stats(void)
             ddg_rt_w, ddg_rt_h,
             (unsigned long long)ddg_n_feedback,
             ddg_n_batch, ddg_n_t1, ddg_n_t2, ddg_n_t3);
+    {
+        char list[512];
+        size_t used = 0;
+        int f;
+        list[0] = 0;
+        for (f = 0; f < 256 && used < sizeof list - 32; f++)
+            if (ddg_skip_fmt[f])
+                used += (size_t)snprintf(list + used, sizeof list - used,
+                                         " 0x%02X:%llu", f,
+                                         (unsigned long long)ddg_skip_fmt[f]);
+        if (used)
+            DDG_LOG("      texture skips by format:%s\n", list);
+    }
 }

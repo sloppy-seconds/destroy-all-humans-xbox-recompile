@@ -495,3 +495,26 @@ counts are 20 s counts.
   master commit finds no `third_party/xemu-psh` or `src/dah_xemu_psh.c`.
 - Branch `xemu-psh-port` (`7790677`) still holds the port. Tag
   `backup/master-before-xemu-rewrite` points at the old master (`85b1f70`).
+
+### 44. Headless screenshots; scripted-run speed; fog; jetpack smoke
+
+- In-game screenshots: `DAH_SHOT_DIR` + `DAH_SHOT_AT` (PNG from the presented frame),
+  F12 in the window, `DAH_SHOT_VA` for a guest surface. Headless works with no display
+  (SDL `offscreen` driver keeps Vulkan; scripted keys get their own thread when
+  `DAH_GPU_NOWIN=1`). `tools/gpu_shots.sh` and `bench_farm.sh` now run headless.
+- Speed: `RECOMP_VBLANK=immediate` vs default, headless, two runs each: identical (13.4
+  on the log's fps line). Not the cause. The windowed scripted runs were throttled by
+  the compositor: `bench_farm.sh` (flips/s) 7.3 windowed vs ~25.5 headless. Careful:
+  the log's `N fps` line is about half the flips/s, so my first comparison (7 vs 13.4)
+  mixed units. With fog + feedback: 25.19 flips/s on `bench_farm.sh` (150-270 s),
+  log line 14.2 vs 13.4 before -- no slowdown.
+- Jetpack smoke (black squares): batch log + `DAH_GPU_HIDE_TEX` + CPU-path reference.
+  The heat-haze quads sample `0x80DBE000`, a scene copy the title renders; render-target
+  feedback was off, so they read guest memory (A=FF, RGB=0). Feedback on by default now
+  (audit finding 15). Title gains its sun bloom too.
+- Black wedge above the hills, and part of the darkness: the executor handed back-ends
+  the raw fog coordinate as the fog register; the combiner mixed toward black instead of
+  the fog colour. Executor now passes fog colour + factor (finding 14, submodule
+  `0fa0d00`). GPU frame now matches the CPU path (RMSE 0.032).
+- Still open: both our renderers look darker/less warm than the user's xemu farm
+  capture -- shared by the CPU path, so not in the GPU back end.

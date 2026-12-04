@@ -34,7 +34,9 @@ title correctly.
 | 11 | **depth** | depth buffer **cleared at the start of every render pass = every batch**, so depth only worked within a batch | `ddg_depth_clear_each` default 1; comments say "per frame" | **fixed** (default 0). Title: purple band inside the saucer gone, saucer matches CPU. Farm: **character, big tree, fence, grass now drawn** |
 | 12 | **clears** | title's depth/stencil (and mid-frame colour) clears never reached the GPU target; once in, more than half (5.7k of 10.8k per farm run) were clip-rectangle clears, which a render-pass clear cannot do | `dah_clear` only stored the colour; hardware clears the clip rectangle | **fixed, default on**: whole-target clears via render-pass load op, clip rectangles by a scissored triangle writing the clear values (`ddg_clear_rect`). With finding 13: **HUD bars, radar, sky, saucer and beam back** (`docs/img/gpu-farm-clears-2026-12-04.png`, xemu / clears without rectangles / with). The HUD depends on the title's small depth clears. `DAH_GPU_DRAW_CLEARS=0` turns them off |
 | 13 | **pipeline cache** | combiner pipelines cached on the combiner program **only**; an SDL pipeline also fixes blend, depth test/write, cull and write mask, so the first batch with a program fixed those for every later batch with it | `ddg_pipeline` rc branch | **fixed**: fixed-function key mixed into the hash. **This, not the shader generator, was most of the visible gain** (below) |
-| 4 | frame dumps | `DAH_GPU_DUMP` writes all-black frames while the window shows a picture | gpu1 run | open: blocks pixel comparison |
+| 14 | **fog** | the back-end vertex's `fog` was the raw fog coordinate in all four channels. The combiner's fog register is rgb = `SET_FOG_COLOR`, alpha = fog factor (fog mode + params); final combiner `fog.a*(v1+r0) + (1-fog.a)*fog.rgb` then pulled fogged pixels to **black** | batch log at 150 s: the black band above the hills is 32x32 DXT1 hill batches with `fog=0x00000000`; CPU rasteriser builds `fogc` + `vfog` (`nv2a_pb_exec.c` rasterize_triangle) | **fixed** in the executor (`backend_fog`, submodule `0fa0d00`): band gone, far hills drawn, GPU frame matches the CPU path (RMSE 0.032 vs 0.041; mean colour within 0.002). `docs/img/gpu-farm-fog-2026-12-04.png` (before / after / CPU) |
+| 15 | **render-target feedback** | a texture that is also one of our render targets was read from **guest memory** (never written on the GPU path) instead of the target: off by default since an early, pre-finding-13 run made the title darker | jetpack smoke drew opaque black squares; batch log: heat-haze quads sample `0x80DBE000` 640x480 (a scene copy the title renders); `DAH_SHOT_VA` dump: GPU path A=FF RGB=0 everywhere, CPU path holds the scene + a 320x240 glow | **fixed, default on** (`DAH_GPU_FEEDBACK=0` reverts): smoke/haze correct, title gains its sun bloom and Earth glare (mean 0.450 vs 0.428). `docs/img/gpu-farm-jetpack-feedback-2026-12-04.png`, `gpu-title-feedback-2026-12-04.png` |
+| 4 | frame dumps | `DAH_GPU_DUMP` writes all-black frames while the window shows a picture | gpu1 run | worked around 12-04: `DAH_SHOT_DIR`/`DAH_SHOT_AT` save PNGs of the presented frame, headless (`tools/gpu_shots.sh`) |
 
 ## Result after fixes 1, 2, 3, 7 (one build, so not separable)
 
@@ -98,7 +100,7 @@ comparison (run it, compare pictures), its source is not transcribed.
 
 - [x] combiner input mapping (m0..m7 match xemu), output mapping, mux, final combiner
       sum/EF/flags -- match apart from finding 1
-- [ ] combiner: v1 (specular) and fog really populated by the executor?
+- [x] combiner: v1 (specular) and fog really populated by the executor? -- fog was not (finding 14)
 - [ ] texture stage program (`stage_program`): which stages sample, dot-product /
       bump-env modes, projective textures
 - [ ] texture formats and swizzle (finding 3), linear vs swizzled, palette (P8)
