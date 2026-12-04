@@ -57,9 +57,21 @@ static void dclh_probe(uint32_t obj)
                 if (pin < 0) {
                     const char *w = getenv("DAH_WATCH");
 
-                    pin = getenv("DAH_WATCH_FIX") ? 1 : 0;
-                    pin_va = (pin && w && *w) ? (uint32_t)strtoul(w, NULL, 0) : 0u;
+                    /* Opt-in only (2026-12-04). This used to arm on every run:
+                     * it write-protects a page of live DirectSound memory and
+                     * single-steps each store, and when it moves to a new page
+                     * while another thread is mid-fault on the old one, that
+                     * fault is no longer recognised and the process dies. Four
+                     * of four farm loads crashed that way, every fault on the
+                     * watched page (docs/session-log-2026-12-04.md). Set
+                     * DAH_WATCH (any value; an address with DAH_WATCH_FIX) to
+                     * follow the list again. */
+                    pin = !(w && *w) ? 2 : getenv("DAH_WATCH_FIX") ? 1 : 0;
+                    pin_va = (pin == 1) ? (uint32_t)strtoul(w, NULL, 0) : 0u;
                 }
+                if (pin == 2)
+                    ; /* watch not requested */
+                else
                 /* The startup arm in main.c runs before guest memory is mapped,
                  * so it silently does nothing; arm here on the first hook call
                  * instead. dah_watch_set is idempotent for the same page. */

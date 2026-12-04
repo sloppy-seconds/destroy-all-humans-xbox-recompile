@@ -1707,7 +1707,14 @@ static void dah_XInputOpen(void)
  * everything the title submitted. A caught-up device is exactly the case this
  * call is allowed to return for.
  *
- * Disable with DAH_BLOCK_ON_TIME=0 to measure against the original.
+ * SUPERSEDED (2026-12-04) -- OFF BY DEFAULT. Returning at once removed D3D's
+ * only back-pressure: the title could lap the pushbuffer ring and reuse
+ * buffers the executor had not consumed yet, which is the corruption behind
+ * the artifacts/crashes. The real wait now works because dah_d3d_swmethod()
+ * sets the KEVENT at dev+0x1DCC when the executor reaches NO_OPERATION(5),
+ * as the GPU interrupt does on hardware. See docs/fresh-eyes-review.md and
+ * docs/session-log-2026-12-04.md. DAH_BLOCK_ON_TIME=1 re-enables this
+ * override for comparison only.
  */
 static void dah_D3D_BlockOnTime(void)
 {
@@ -1726,7 +1733,7 @@ static int dah_block_on_time_enabled(void)
 
     if (v < 0) {
         const char *e = getenv("DAH_BLOCK_ON_TIME");
-        v = !(e && *e == '0');
+        v = (e && *e == '1');   /* default OFF: the real wait is used */
     }
     return v;
 }
@@ -2047,6 +2054,13 @@ static volatile int g_sem_run;
 
 void dah_nv2a_ram_ack_start(void);
 
+extern int xbox_KeSetGuestEvent(uint32_t guest_va);
+extern void xbox_KeTitleEventAllow(uint32_t guest_va);
+typedef void (*dah_swmethod_fn)(uint32_t, uint32_t);
+extern void nv2a_pb_set_swmethod_hook(dah_swmethod_fn fn);
+
+#define DAH_DEV_BLOCK_EVENT 0x1DCCu   /* device field: BlockOnTime's KEVENT */
+
 static void *dah_sem_thread(void *arg)
 {
     uint32_t published = 0;
@@ -2064,6 +2078,13 @@ static void *dah_sem_thread(void *arg)
             fprintf(stderr, "  [NV2A] D3D_g_pDevice = 0x%08X\n", dev);
             fflush(stderr);
             last_dev = dev;
+            /* BlockOnTime's event is set by dah_d3d_swmethod, so its wait
+             * can block for real. Only this one: D3D's other self-built
+             * events (the vblank one at +0x1DBC) have no setter yet and
+             * would hang instead of failing at once. */
+            if (fence_addr_mapped(dev) && dah_block_on_time_enabled() == 0
+                    && !getenv("DAH_NO_SWMETHOD"))
+                xbox_KeTitleEventAllow(dev + DAH_DEV_BLOCK_EVENT);
         }
         if (fence_addr_mapped(dev)) {
             uint32_t sem = FENCE_MEM32(dev + DAH_DEV_SEM_PTR);
@@ -2080,11 +2101,56 @@ static void *dah_sem_thread(void *arg)
     return NULL;
 }
 
+/* D3D software method 5: wake D3D_BlockOnTime's far-path sleep.
+ *
+ * D3D_BlockOnTime (0x001DF560), finding the GPU more than 8 KB behind the fence
+ * it wants, patches NO_OPERATION(5) into the pushbuffer at that fence and sleeps
+ * in KeWaitForSingleObject(device+0x1DCC) (loc_001DF6B4: `esi += 0x1DCC`, then
+ * the wait, retried while it fails). On the console the GPU traps that NOP and
+ * D3D's interrupt handler sets the event. Nothing raised it here, so the title
+ * retried a failing wait forever -- the 11-30 menu freeze, and the reason the
+ * D3D_BlockOnTime override existed (docs/fresh-eyes-review.md).
+ *
+ * The executor calls this when it reaches the NOP, after every command and
+ * semaphore release before it, which is when the console's trap fires. The
+ * wait only blocks for real with RECOMP_TITLE_KEVENTS=1 (the event is one D3D
+ * built itself); without it the wait still fails at once, as before. After it
+ * wakes, D3D_BlockOnTime still spins on the semaphore reaching the fence
+ * (loc_001DF697), so waking it early cannot let it run ahead. */
+static volatile unsigned long g_swm5_set, g_swm5_miss;
+
+static void dah_d3d_swmethod(uint32_t subch, uint32_t param)
+{
+    uint32_t dev;
+
+    (void)subch;
+    if ((param & 0x1Fu) != 5u)
+        return;                       /* 1 is the swap: the flip hold's */
+    dev = FENCE_MEM32(DAH_D3D_G_PDEVICE);
+    if (!fence_addr_mapped(dev))
+        return;
+    if (xbox_KeSetGuestEvent(dev + DAH_DEV_BLOCK_EVENT)) {
+        if (g_swm5_set++ < 3) {
+            fprintf(stderr, "  [NV2A] software method 5 (param 0x%08X): set"
+                    " BlockOnTime event 0x%08X\n", param,
+                    dev + DAH_DEV_BLOCK_EVENT);
+            fflush(stderr);
+        }
+    } else if (g_swm5_miss++ < 3) {
+        fprintf(stderr, "  [NV2A] software method 5: event 0x%08X not a known"
+                " event (RECOMP_TITLE_KEVENTS=1?)\n", dev + DAH_DEV_BLOCK_EVENT);
+        fflush(stderr);
+    }
+}
+
 void dah_nv2a_sem_start(void)
 {
     pthread_t t;
 
     if (g_sem_run) return;
+    /* DAH_NO_SWMETHOD=1 leaves software methods inert, as before, for A/B. */
+    if (!getenv("DAH_NO_SWMETHOD"))
+        nv2a_pb_set_swmethod_hook(dah_d3d_swmethod);
     g_sem_run = 1;
     if (pthread_create(&t, NULL, dah_sem_thread, NULL) != 0) {
         g_sem_run = 0;

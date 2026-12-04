@@ -108,8 +108,8 @@ wrong answers; one session produced two (a `rep movsd` read as "16 GB", and a
 
 **List what the toolkit already provides.** A facility can exist without being easy
 to find in the docs — `RECOMP_WATCHDOG_SECS` dumps guest registers, the guest
-stack, the ICALL ring and NV2A `PUT`/`GET` at a hang, and was reinvented twice by
-hand before anyone looked:
+stack, the ICALL ring and NV2A `PUT`/`GET`, and was reinvented twice by hand before
+anyone looked:
 ```bash
 grep -rhoE '"RECOMP_[A-Z0-9_]+"' third_party/xboxrecomp/src/ | sort -u
 ```
@@ -119,6 +119,10 @@ One command, the whole inventory. Read the ones you have never used.
 ```bash
 RECOMP_WATCHDOG_SECS=20 ./build/dah_recomp
 ```
+**It is a timer, not a hang detector:** it fires N seconds after start whether or not
+anything is stuck, then `_exit(3)`s the process. Its dump is a snapshot at N s, and
+any run with it set ends at N s, so set it longer than the hang takes to appear and
+never leave it on a measurement run (one session read three 20 s snapshots as hangs).
 One run names the register being spun on. A whole session spent ~50 retractions
 histogramming an aperture offset this would have named immediately, then built
 three fixes at the wrong layer for it.

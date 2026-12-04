@@ -75,6 +75,21 @@ set(RECOMP_NO_SDL2_WINDOW ON)
 
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 
+# CPU rasteriser tuning: the per-pixel pipeline (register combiners, texture sampling,
+# the row loop) is ~78% of all CPU in the farm (perf, 2026-12-04). Only these two files
+# get -march=native: on the recompiled game code it would enable FMA contraction and
+# change the guest's float results. -ffp-contract=off keeps it off here too, so the
+# rasteriser's edge tests and colours stay bit-identical; the gain is vectorisation.
+# The binary then needs this CPU's ISA: turn off for a portable build.
+option(DAH_NATIVE_RASTER "Build the CPU rasteriser with -march=native" ON)
+if(DAH_NATIVE_RASTER AND NOT MSVC)
+    set_source_files_properties(
+        ${XBOXRECOMP_DIR}/src/kernel/nv2a_pb_exec.c
+        ${XBOXRECOMP_DIR}/src/kernel/nv2a_combiner.c
+        DIRECTORY ${XBOXRECOMP_DIR}/src/kernel
+        PROPERTIES COMPILE_OPTIONS "-march=native;-ffp-contract=off")
+endif()
+
 # ── Recompiled game executable ──────────────────────────────────
 
 # Collect generated recompiled code.
