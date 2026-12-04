@@ -554,3 +554,20 @@ counts are 20 s counts.
   slices 0%; host starves 364 (4.8 s) before, 502 (6.9 s) with the hold alone, 5
   (68 ms) with both. User confirmed by ear: "sounds much better".
 - Open: why the restart takes 5-20 ms (likely interrupt/DPC delivery latency).
+
+### 47. The slow sequencer: DirectSound rebooting the EP (2026-12-05)
+
+- User: "take a look at the slow sequencer". Timestamps: the SSL interrupt is delivered
+  within ~1 us and runs ~100 us; the off->on gap is 10.02 ms every time, on the game's
+  main thread (DirectSoundDoWork -> CMcpxAPU::ServiceDeferredCommandsLow ->
+  sub_001F0D51), not in the ISR.
+- sub_001F0D51 stops the sequencer, rewrites EP registers, calls
+  KeStallExecutionProcessor(10000) (import slot 0x225B84), restarts. Its caller runs it
+  whenever the word at EP P:6 (0xFE85A018, pointer at 0x20A7B0) is not 0xCCCCCC.
+- EP program memory was all zero (6 non-zero words in the whole GP/EP window): the EP
+  loads its program by DMA on hardware, here it is a stub, so the check failed every
+  pass -- ~22 reboots/s, ~220 ms/s of main-thread busy-wait.
+- Fix: toolkit `ad141c0`, the frame thread writes the marker (RECOMP_APU_EP_ALIVE=0
+  off). 150 s headless: frames by 150 s 6843 -> 9046-9334 (menus/loading ~35% faster),
+  host starves 5 -> 0; farm rate 150-270 s unchanged (27.42 off; 27.36 and 24.99 on).
+  The 50 ms hold and 85 ms queue stay as margin.
