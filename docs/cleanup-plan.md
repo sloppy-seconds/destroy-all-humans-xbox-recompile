@@ -60,6 +60,15 @@ the keyboard/input init, `dah_d3d_swmethod` + `dah_nv2a_sem_start`, `DAH_KEYS`.
 
 **Action:** delete the dead functions and the counter overrides.
 
+Found while doing it, also removed:
+- `dah_diag_dump()` and everything only it kept alive (DQ / gate / cursor / table scans),
+  called from main.c's fatal-signal and SIGTERM handlers.
+- `dah_input_init`: a constructor that **replaced the process's SIGTERM/SIGINT handlers**
+  with one that `_exit(0)`s, on every run, to print input counters.
+- `dah_fence_emu_start` / `RECOMP_FENCE_EMU`: superseded write-back mirror that poked guest
+  RAM (opt-in). Its address helpers moved up, since the semaphore thread uses them.
+- `recomp_manual.c` 2257 -> ~700 lines; `main.c` -234 lines.
+
 ### D. `D3D_BlockOnTime` override
 
 Off by default since 12-04 (`DAH_BLOCK_ON_TIME=1` re-enables it for comparison). It is the
@@ -105,10 +114,9 @@ and fix live instructions (history docs stay as they are).
 
 | # | step | verify | status |
 |---|---|---|---|
-| 0 | checkpoint commit (submodule branch + parent) | build | |
-| 1 | A: restore generated code to `f0725c2` | build + bench x2 | |
-| 2 | B: delete `main.c` diagnostics | build + bench x2 | |
-| 3 | C: delete dead probes and counter overrides | build + bench x2 | |
+| 0 | checkpoint commit (submodule branch + parent) | build | **done** -- parent `ce82c7d`; submodule `e62162d`, `dfe545d`, `71dda5d` |
+| 1 | A: restore generated code to `f0725c2` | build + bench x2 | **done** -- 7.30 / 7.33 fps, alive |
+| 2+3 | B + C together (main.c called into the recomp_manual.c code C removes, so neither builds alone) | build + bench x2 | **done** -- 7.34 / 7.36 fps, alive. Needed submodule revert `c9c2469` of `051f998` (its AC97 probe called the removed `dah_host_tid`) |
 | 4 | E: `DAH_RAM_ACK` A/B, remove if inert | bench x2 without it | |
 | 5 | G: submodule dead commits and walk probes | build + bench x2 | |
 | 6 | G: A/B `DAH_PB_MODPUT`, `DAH_NC_*` | bench x2 each | |
