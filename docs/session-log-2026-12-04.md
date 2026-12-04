@@ -459,8 +459,8 @@ counts are 20 s counts.
   blend/depth/cull/mask (audit finding 13).
 - A/B with our own combiner plus that fix: same picture. The cache bug was most of the
   win. Master: xemu code reverted (forward commit), cache fix kept.
-- History note: `f41899c` on master still contains the unlinked xemu copy. Rewriting
-  history to remove it was blocked by the permission classifier; the user decides.
+- History: master was later rewritten with the user's go-ahead (entry 43) so no
+  master commit contains xemu source.
 
 ### 41. Clears: the HUD was behind the scene
 
@@ -485,3 +485,13 @@ counts are 20 s counts.
   driver mapping lands in the game's address space. `DAH_INTRO=0` skips it.
 - Window: resizable with aspect-preserving letterbox scaling; the close button quits
   (previously only marked the window dead). User confirmed both.
+
+### 43. xemu source taken out of master's history
+
+- User asked for it. No remote, so local only. The old `f41899c` (depth fix plus an
+  unlinked xemu copy) became `c94e01a` without `third_party/xemu-psh/`; `7790677` and
+  `379eeac` (port in, port out) became one commit, `8698b15`, with just the cache-key
+  fix; the later commits were replayed on top. The final tree is byte-identical, and a scan of every
+  master commit finds no `third_party/xemu-psh` or `src/dah_xemu_psh.c`.
+- Branch `xemu-psh-port` (`7790677`) still holds the port. Tag
+  `backup/master-before-xemu-rewrite` points at the old master (`85b1f70`).
