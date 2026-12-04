@@ -664,6 +664,9 @@ static void ddg_submit_fail(const char *where)
 
 /* --------------------------------------------------------------- shader build */
 
+/* Uniform buffers the next ddg_compile() declares (SDL wants the count). */
+static int ddg_compile_ubos;
+
 static int ddg_compile(SDL_GPUShaderStage stage, const char *src, int samplers,
                        SDL_GPUShader **out)
 {
@@ -723,6 +726,7 @@ static int ddg_compile(SDL_GPUShaderStage stage, const char *src, int samplers,
              * the binding table and segfaults. Declaring a sampler the stage
              * never uses is enough to trip it. */
             ci.num_samplers = (Uint32)samplers;
+            ci.num_uniform_buffers = (Uint32)ddg_compile_ubos;
             shader = SDL_CreateGPUShader(ddg_dev, &ci);
             free(spv);
         }
@@ -3045,10 +3049,85 @@ void dah_gpu_draw_frame_end(void)
  * clear colour was remembered and depth/stencil clears were dropped; wiping
  * depth before every batch hid that (finding 11), and once depth persisted
  * the HUD failed its depth test against the scene (docs/gpu-audit.md
- * finding 12). A render-pass clear covers the whole attachment, so only a
- * clip that covers the target is cleared here; partial clears are counted
- * in ddg_n_clear_partial and skipped. */
+ * finding 12). The hardware clears the clip rectangle only. A render-pass
+ * clear covers the whole attachment, so a clip that covers the target uses
+ * one; any smaller clip -- more than half of them in the farm, the HUD's
+ * among them -- draws a scissored full-screen triangle that writes the clear
+ * values instead (ddg_clear_rect). */
 static unsigned long ddg_n_clear, ddg_n_clear_partial;
+
+/* Clear-by-drawing: z from a vertex uniform, colour from a fragment uniform,
+ * depth test ALWAYS, stencil REPLACE with the reference set to the clear
+ * value. One pipeline per (colour mask, depth, stencil) = 64 at most. */
+static const char *ddg_clear_vs_src =
+    "#version 450\n"
+    "layout(set = 1, binding = 0) uniform U { vec4 z; } u;\n"
+    "void main(void) {\n"
+    "  vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);\n"
+    "  gl_Position = vec4(p * 2.0 - 1.0, u.z.x, 1.0);\n"
+    "}\n";
+static const char *ddg_clear_fs_src =
+    "#version 450\n"
+    "layout(set = 3, binding = 0) uniform U { vec4 c; } u;\n"
+    "layout(location = 0) out vec4 oCol;\n"
+    "void main(void) { oCol = u.c; }\n";
+static SDL_GPUShader *ddg_clear_vs, *ddg_clear_fs;
+static SDL_GPUGraphicsPipeline *ddg_clear_pipes[64];
+
+static SDL_GPUGraphicsPipeline *ddg_clear_pipe(int cmask, int cz, int cs)
+{
+    int k = (cmask & 15) | (cz ? 16 : 0) | (cs ? 32 : 0);
+    SDL_GPUGraphicsPipelineCreateInfo ci;
+    SDL_GPUColorTargetDescription target;
+    SDL_GPUStencilOpState so;
+
+    if (ddg_clear_pipes[k])
+        return ddg_clear_pipes[k];
+    if (!ddg_clear_vs) {
+        ddg_compile_ubos = 1;
+        if (!ddg_compile(SDL_GPU_SHADERSTAGE_VERTEX, ddg_clear_vs_src, 0, &ddg_clear_vs))
+            ddg_clear_vs = NULL;
+        if (!ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_clear_fs_src, 0, &ddg_clear_fs))
+            ddg_clear_fs = NULL;
+        ddg_compile_ubos = 0;
+    }
+    if (!ddg_clear_vs || !ddg_clear_fs)
+        return NULL;
+    memset(&target, 0, sizeof target);
+    target.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    target.blend_state.enable_color_write_mask = true;
+    target.blend_state.color_write_mask =
+        ((cmask & 1) ? SDL_GPU_COLORCOMPONENT_R : 0) | ((cmask & 2) ? SDL_GPU_COLORCOMPONENT_G : 0) |
+        ((cmask & 4) ? SDL_GPU_COLORCOMPONENT_B : 0) | ((cmask & 8) ? SDL_GPU_COLORCOMPONENT_A : 0);
+    memset(&so, 0, sizeof so);
+    so.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
+    so.fail_op = SDL_GPU_STENCILOP_KEEP;
+    so.depth_fail_op = SDL_GPU_STENCILOP_KEEP;
+    so.pass_op = cs ? SDL_GPU_STENCILOP_REPLACE : SDL_GPU_STENCILOP_KEEP;
+    memset(&ci, 0, sizeof ci);
+    ci.vertex_shader = ddg_clear_vs;
+    ci.fragment_shader = ddg_clear_fs;
+    ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    ci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    ci.rasterizer_state.enable_depth_clip = false;
+    ci.depth_stencil_state.enable_depth_test = cz ? true : false;
+    ci.depth_stencil_state.enable_depth_write = cz ? true : false;
+    ci.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
+    ci.depth_stencil_state.enable_stencil_test = cs ? true : false;
+    ci.depth_stencil_state.front_stencil_state = so;
+    ci.depth_stencil_state.back_stencil_state = so;
+    ci.depth_stencil_state.compare_mask = 0xFF;
+    ci.depth_stencil_state.write_mask = 0xFF;
+    ci.target_info.color_target_descriptions = &target;
+    ci.target_info.num_color_targets = 1;
+    ci.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
+    ci.target_info.has_depth_stencil_target = true;
+    ddg_clear_pipes[k] = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
+    if (!ddg_clear_pipes[k])
+        DDG_LOG("clear pipeline %d failed: %s\n", k, SDL_GetError());
+    return ddg_clear_pipes[k];
+}
 
 void dah_gpu_draw_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs,
                         uint32_t flags, uint32_t argb, uint32_t zstencil)
@@ -3057,7 +3136,7 @@ void dah_gpu_draw_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs,
     SDL_GPURenderPass *rp;
     uint32_t reach_w, reach_h, pw, w, h, zraw;
     float lo = 0.0f, hi = 1.0f, zc;
-    int ccol, cz, cs;
+    int ccol, cz, cs, partial;
     SDL_FColor cc;
 
     if (!ddg_active || ddg_failed || !sc || !sc->color_va || sc->bytes_per_pixel != 4
@@ -3069,10 +3148,7 @@ void dah_gpu_draw_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs,
     h = reach_h;
     if (!w || !h || !ddg_targets(sc->color_va, w, h))
         return;
-    if (sc->clip_x || sc->clip_y || reach_w < ddg_rt_w || reach_h < ddg_rt_h) {
-        ddg_n_clear_partial++;
-        return;
-    }
+    partial = sc->clip_x || sc->clip_y || reach_w < ddg_rt_w || reach_h < ddg_rt_h;
     ccol = (flags & 0xF0u) == 0xF0u;
     cz = (flags & 0x1u) && ddg_depth;
     cs = (flags & 0x2u) && ddg_depth;
@@ -3092,6 +3168,62 @@ void dah_gpu_draw_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs,
         uint32_t c0 = ddg_clear_rgba;
         cc.r = ((c0 >> 16) & 0xFFu) / 255.0f; cc.g = ((c0 >> 8) & 0xFFu) / 255.0f;
         cc.b = (c0 & 0xFFu) / 255.0f;         cc.a = ((c0 >> 24) & 0xFFu) / 255.0f;
+    }
+
+    if (partial) {
+        /* NV097 colour bits: R 0x10, G 0x20, B 0x40, A 0x80. */
+        int cmask = (int)((flags >> 4) & 0xFu);
+        SDL_GPUGraphicsPipeline *cp;
+        float zu[4] = { zc, 0, 0, 0 }, cu[4];
+        cz = (flags & 0x1u) && ddg_depth;
+        cs = (flags & 0x2u) && ddg_depth;
+        if (!ddg_depth || !(cp = ddg_clear_pipe(cmask, cz, cs)))
+            return;
+        cc.r = ((argb >> 16) & 0xFFu) / 255.0f; cc.g = ((argb >> 8) & 0xFFu) / 255.0f;
+        cc.b = (argb & 0xFFu) / 255.0f;         cc.a = ((argb >> 24) & 0xFFu) / 255.0f;
+        cu[0] = cc.r; cu[1] = cc.g; cu[2] = cc.b; cu[3] = cc.a;
+        ddg_ring_slot();
+        cmd = SDL_AcquireGPUCommandBuffer(ddg_dev);
+        if (!cmd)
+            return;
+        {
+            SDL_GPULoadOp ld = (*ddg_open_cur || ddg_rt_persist) ? SDL_GPU_LOADOP_LOAD
+                                                                 : SDL_GPU_LOADOP_CLEAR;
+            SDL_GPULoadOp dld = *ddg_open_cur ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
+            uint32_t x0 = sc->clip_x, y0 = sc->clip_y;
+            uint32_t x1 = reach_w < ddg_rt_w ? reach_w : ddg_rt_w;
+            uint32_t y1 = reach_h < ddg_rt_h ? reach_h : ddg_rt_h;
+            rp = SDL_BeginGPURenderPass(cmd,
+                &(SDL_GPUColorTargetInfo){ .texture = ddg_rt, .load_op = ld,
+                    .store_op = SDL_GPU_STOREOP_STORE },
+                1,
+                &(SDL_GPUDepthStencilTargetInfo){ .texture = ddg_depth,
+                    .clear_depth = ddg_depth_clear, .load_op = dld,
+                    .store_op = SDL_GPU_STOREOP_STORE,
+                    .stencil_load_op = dld, .stencil_store_op = SDL_GPU_STOREOP_STORE });
+            if (rp) {
+                SDL_BindGPUGraphicsPipeline(rp, cp);
+                SDL_SetGPUViewport(rp, &(SDL_GPUViewport){ .w = (float)ddg_rt_w,
+                    .h = (float)ddg_rt_h, .min_depth = 0.0f, .max_depth = 1.0f });
+                if (x1 > x0 && y1 > y0)
+                    SDL_SetGPUScissor(rp, &(SDL_Rect){ .x = (int)x0, .y = (int)y0,
+                        .w = (int)(x1 - x0), .h = (int)(y1 - y0) });
+                SDL_SetGPUStencilReference(rp, (Uint8)(zstencil & 0xFFu));
+                SDL_PushGPUVertexUniformData(cmd, 0, zu, sizeof zu);
+                SDL_PushGPUFragmentUniformData(cmd, 0, cu, sizeof cu);
+                if (x1 > x0 && y1 > y0)
+                    SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+                SDL_EndGPURenderPass(rp);
+            }
+        }
+        ddg_ring[ddg_ring_i].fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        if (!ddg_ring[ddg_ring_i].fence)
+            ddg_submit_fail("clear");
+        *ddg_open_cur = 1;
+        if (ddg_n_clear_partial++ < 4)
+            DDG_LOG("partial clear 0x%08X flags=0x%02X rect %u,%u-%u,%u z=%.6f\n",
+                    sc->color_va, flags, sc->clip_x, sc->clip_y, reach_w, reach_h, zc);
+        return;
     }
 
     ddg_ring_slot();
@@ -3608,6 +3740,7 @@ void dah_gpu_draw_consume(void)
 
 void dah_gpu_draw_stats(void)
 {
+    DDG_LOG("clears: %lu whole-target, %lu clip-rectangle\n", ddg_n_clear, ddg_n_clear_partial);
     /* Which surfaces we actually rasterise into. The Earth batches produce no
      * pixels in the front buffer, and the obvious explanation is that they draw
      * into an offscreen surface that is then composited -- if so, the surface

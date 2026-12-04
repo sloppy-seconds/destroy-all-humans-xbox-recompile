@@ -461,3 +461,12 @@ counts are 20 s counts.
   win. Master: xemu code reverted (forward commit), cache fix kept.
 - History note: `f41899c` on master still contains the unlinked xemu copy. Rewriting
   history to remove it was blocked by the permission classifier; the user decides.
+
+### 41. Clears: the HUD was behind the scene
+
+- User: the radar is drawn, only behind things (visible when jetpacking into the sky).
+- GPU clears on: top bars, sky, saucer, beam back; radar not. Counter: 5.7k of 10.8k
+  clears were clip-rectangle clears, skipped. Implemented them as a scissored triangle
+  writing the clear depth/stencil/colour: radar back. Clears now default on.
+- Remaining vs xemu: darker/cooler overall, a black band right of the beam reticle,
+  fps 5.2 (each clear is its own submit -- to batch).

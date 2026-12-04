@@ -370,10 +370,11 @@ static void dah_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
     }
     /* GPU draw path: perform the clear on the GPU target, depth and stencil
      * included (docs/gpu-audit.md finding 12). */
-    /* Opt-in (DAH_GPU_DRAW_CLEARS=1): correct per xemu, but on its own it did
-     * not restore the radar or the ground shadows, and the one farm run with it
-     * on was slower (4.95 vs ~6.8 fps). Revisit with the xemu shader port. */
-    if (dah_gpu_draw_enabled() && env_u32("DAH_GPU_DRAW_CLEARS", 0))
+    /* On by default since 12-04: with the pipeline cache fixed (gpu-audit
+     * finding 13) and clip-rectangle clears drawn (finding 12), these bring
+     * back the HUD bars, radar, sky and beam -- the HUD relies on the title's
+     * depth clears. DAH_GPU_DRAW_CLEARS=0 drops them for comparison. */
+    if (dah_gpu_draw_enabled() && env_u32("DAH_GPU_DRAW_CLEARS", 1))
         dah_gpu_draw_clear(s, rs, flags, argb, zstencil);
     if (!env_u32("DAH_GPU_CLEARS", 0) && (flags & 0xF0u)) {
         /* Off by default. A GPU clear has to be waited on and read back before
