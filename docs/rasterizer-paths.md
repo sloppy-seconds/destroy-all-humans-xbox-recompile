@@ -27,7 +27,7 @@ already produced a false "regression" report here.
 ```bash
 cd /var/home/paul/Projects/agents/dah/my_xbox_game
 env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 SDL_VIDEODRIVER=wayland \
-  SDL_ASSERT=ignore DAH_RAM_ACK=0x80774810:3 DAH_GPU_SDL3=1 \
+  SDL_ASSERT=ignore DAH_GPU_SDL3=1 \
   RECOMP_VBLANK=immediate ./build/dah_recomp
 ```
 

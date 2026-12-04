@@ -10,7 +10,7 @@ mark=$(date '+%Y-%m-%d %H:%M:%S')
 cd "$proj" || exit 1
 nohup env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
   SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore \
-  DAH_RAM_ACK=0x80774810:3 DAH_GPU_SDL3=1 DAH_GPU_DRAW=1 \
+  DAH_GPU_SDL3=1 DAH_GPU_DRAW=1 \
   RECOMP_HEADLESS=1 RECOMP_VBLANK=paced \
   "$@" \
   ./build/dah_recomp >"$log" 2>&1 &

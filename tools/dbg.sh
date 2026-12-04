@@ -4,7 +4,6 @@ export XDG_RUNTIME_DIR=/run/user/1000
 export WAYLAND_DISPLAY=wayland-1
 export SDL_VIDEODRIVER=wayland
 export SDL_ASSERT=ignore
-export DAH_RAM_ACK=0x80774810:3
 export DAH_GPU_SDL3=1
 export DAH_GPU_DRAW=1
 export RECOMP_HEADLESS=1

@@ -468,7 +468,6 @@ extern void nv2a_pb_set_semaphore_target(uint32_t guest_va);
 
 static volatile int g_sem_run;
 
-void dah_nv2a_ram_ack_start(void);
 
 extern int xbox_KeSetGuestEvent(uint32_t guest_va);
 extern void xbox_KeTitleEventAllow(uint32_t guest_va);
@@ -484,8 +483,6 @@ static void *dah_sem_thread(void *arg)
 
     (void)arg;
     while (g_sem_run) {
-        static int ack_started;
-        if (!ack_started) { ack_started = 1; dah_nv2a_ram_ack_start(); }
         uint32_t dev = FENCE_MEM32(DAH_D3D_G_PDEVICE);
         if (dev != last_dev) {
             /* Worth a line: a device that appears and then disappears is
@@ -572,101 +569,6 @@ void dah_nv2a_sem_start(void)
         g_sem_run = 0;
         fprintf(stderr, "  [NV2A] could not start the semaphore publisher;"
                 " D3D fence waits will hang\n");
-        return;
-    }
-    pthread_detach(t);
-}
-
-/*
- * RAM-resident GPU handshake, opt-in via DAH_RAM_ACK=<guest_va>[:expect].
- *
- * The toolkit's NV2A_ACK table clears busy bits in NV2A aperture registers from a
- * thread, on the grounds that on hardware the GPU clears them asynchronously and
- * the emulation layer really does the work. Destroy All Humans! has the same
- * handshake in contiguous RAM: the D3D runtime stores a state marker at
- * struct+0x810 and spins for 0 (post site 0x001F0734). NV2A_ACK is keyed by
- * aperture offset, so it cannot express a RAM address.
- *
- * Off unless named, and deliberately not clever: clearing a handshake word is only
- * honest when the work it stands for is actually completed, so this exists to test
- * that, not to assume it. Point it at an address the watchdog named and watch
- * whether the title advances or corrupts.
- */
-#define DAH_RAM_ACK_MAX 4
-static struct {
-    uint32_t va;
-    uint32_t expect;   /* clear when the word equals this */
-} g_ram_ack[DAH_RAM_ACK_MAX];
-static int g_ram_ack_n;
-static volatile int g_ram_ack_run;
-
-static void *dah_ram_ack_thread(void *arg)
-{
-    unsigned long hits = 0;
-    int i;
-
-    (void)arg;
-    while (g_ram_ack_run) {
-        /* Same guard the fence thread uses. Without it this thread can run before
-         * g_xbox_mem_offset is set, and then (uint32_t)va + 0 dereferences the raw
-         * guest address as a host pointer and faults -- which is exactly the
-         * SIGSEGV at this line, in a thread whose whole job is watching. */
-        if (!g_xbox_mem_offset) {
-            usleep(200);
-            continue;
-        }
-        for (i = 0; i < g_ram_ack_n; i++) {
-            if (!fence_addr_mapped(g_ram_ack[i].va))
-                continue;
-            if (FENCE_MEM32(g_ram_ack[i].va) == g_ram_ack[i].expect) {
-                FENCE_MEM32(g_ram_ack[i].va) = 0;
-                if (++hits <= 8)
-                    fprintf(stderr, "  [RAMACK] cleared 0x%08X (hit %lu)\n",
-                            g_ram_ack[i].va, hits);
-                fflush(stderr);
-            }
-        }
-        usleep(200);
-    }
-    return NULL;
-}
-
-void dah_nv2a_ram_ack_start(void)
-{
-    const char *e = getenv("DAH_RAM_ACK");
-    pthread_t t;
-
-    if (!e || !*e) return;
-    /* "0x80774810:3,0xdeadbeef" -- comma separated, expect defaults to any
-     * non-zero value the first time it is seen if omitted. */
-    while (*e && g_ram_ack_n < DAH_RAM_ACK_MAX) {
-        uint32_t va, expect = 0;
-        char *end;
-        int have;
-
-        va = (uint32_t)strtoul(e, &end, 0);
-        have = (end != e);
-        e = end;
-        if (*e == ':') {
-            e++;
-            expect = (uint32_t)strtoul(e, &end, 0);
-            e = end;
-        } else {
-            expect = 1;
-        }
-        if (!have || !va) break;
-        g_ram_ack[g_ram_ack_n].va = va;
-        g_ram_ack[g_ram_ack_n].expect = expect;
-        fprintf(stderr, "  [RAMACK] watching 0x%08X for %u -> 0\n", va, expect);
-        g_ram_ack_n++;
-        if (*e == ',') e++;
-        else break;
-    }
-    if (!g_ram_ack_n) return;
-    g_ram_ack_run = 1;
-    if (pthread_create(&t, NULL, dah_ram_ack_thread, NULL) != 0) {
-        g_ram_ack_run = 0;
-        fprintf(stderr, "  [RAMACK] could not start the ack thread\n");
         return;
     }
     pthread_detach(t);

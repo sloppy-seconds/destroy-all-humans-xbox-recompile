@@ -89,7 +89,7 @@ Invocation (CPU rasterizer, headless so gdb owns the process):
 
 ```sh
 timeout 500 env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
-  SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore DAH_RAM_ACK=0x80774810:3 DAH_GPU_SDL3=1 \
+  SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore DAH_GPU_SDL3=1 \
   RECOMP_HEADLESS=1 RECOMP_VBLANK=immediate RECOMP_KEY_PRESS="0x0D:2:14" \
   gdb -batch -x tools/gdb/order.gdb --args ./build/dah_recomp
 ```

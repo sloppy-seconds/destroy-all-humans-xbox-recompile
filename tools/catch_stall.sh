@@ -17,7 +17,7 @@ for t in 45 50 55 60 65 70 75 80 85 90; do K="$K,z@${t}000-${t}300"; done
 cd "$PROJ" || exit 1
 setsid nohup env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
   SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore \
-  DAH_RAM_ACK=0x80774810:3 DAH_GPU_SDL3=1 RECOMP_HEADLESS=1 RECOMP_VBLANK=paced \
+  DAH_GPU_SDL3=1 RECOMP_HEADLESS=1 RECOMP_VBLANK=paced \
   DAH_KEYS="$K" ${EXTRA_ENV:-} \
   ./build/dah_recomp >"$OUT/log" 2>&1 </dev/null &
 PID=$!

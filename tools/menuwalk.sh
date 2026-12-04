@@ -26,7 +26,7 @@ pkill -x dah_recomp 2>/dev/null; sleep 1
 rm -rf "$OUT"; mkdir -p "$OUT/frames" "$OUT/sec"
 
 RECOMP_HEADLESS=1 RECOMP_FB_DUMP="$OUT/frames/f" RECOMP_FB_DUMP_FLIPS=1 \
-DAH_RAM_ACK=0x80774810:3 DAH_GPU_SDL3=1 RECOMP_VBLANK=immediate \
+DAH_GPU_SDL3=1 RECOMP_VBLANK=immediate \
 RECOMP_KEY_PRESS="$KEY" \
     timeout "$SECS" ./build/dah_recomp >"$OUT/log" 2>&1 </dev/null
 

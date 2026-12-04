@@ -35,7 +35,7 @@ for w in dma segment; do
 
         RECOMP_HEADLESS=1 RECOMP_PB_WALK="$w" \
         RECOMP_FB_DUMP="$out/f" RECOMP_FB_DUMP_FLIPS="$flag" \
-        DAH_RAM_ACK=0x80774810:3 DAH_GPU_SDL3=1 RECOMP_VBLANK=immediate \
+        DAH_GPU_SDL3=1 RECOMP_VBLANK=immediate \
         RECOMP_KEY_PRESS='0x0D:120:12000:5' \
             timeout "$SECS" ./build/dah_recomp >"$out/log" 2>&1 </dev/null
 

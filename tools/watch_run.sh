@@ -26,7 +26,7 @@ sed "s/0x80D580F4/$GVA/" "$PROJ/tools/watch_clobber.gdb" > "$OUT/watch.gdb"
 
 nohup env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
     SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore \
-    DAH_RAM_ACK=0x80774810:3 DAH_GPU_SDL3=1 RECOMP_VBLANK=immediate \
+    DAH_GPU_SDL3=1 RECOMP_VBLANK=immediate \
     RECOMP_KEY_PRESS='0x0D:120:12000:5' \
     ${EXTRA_ENV:-} \
     ./build/dah_recomp >"$OUT/game.log" 2>&1 &
