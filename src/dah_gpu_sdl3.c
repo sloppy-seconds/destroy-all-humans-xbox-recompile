@@ -46,6 +46,8 @@ int  dah_gpu_draw_accepts(const Nv2aSurface *s, const Nv2aRenderState *rs,
 void dah_gpu_draw_frame_end(void);
 void dah_gpu_draw_dump(void);
 void dah_gpu_draw_set_clear(uint32_t argb);
+void dah_gpu_draw_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
+                        uint32_t flags, uint32_t argb, uint32_t zstencil);
 int  dah_gpu_draw_download(uint32_t va, uint8_t **buf, size_t *cap,
                            uint32_t *w, uint32_t *h);
 void dah_gpu_draw_consume(void);
@@ -366,6 +368,13 @@ static void dah_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
          * clear colour the title asked for, not whatever is in RAM. */
         dah_gpu_draw_set_clear(argb);
     }
+    /* GPU draw path: perform the clear on the GPU target, depth and stencil
+     * included (docs/gpu-audit.md finding 12). */
+    /* Opt-in (DAH_GPU_DRAW_CLEARS=1): correct per xemu, but on its own it did
+     * not restore the radar or the ground shadows, and the one farm run with it
+     * on was slower (4.95 vs ~6.8 fps). Revisit with the xemu shader port. */
+    if (dah_gpu_draw_enabled() && env_u32("DAH_GPU_DRAW_CLEARS", 0))
+        dah_gpu_draw_clear(s, rs, flags, argb, zstencil);
     if (!env_u32("DAH_GPU_CLEARS", 0) && (flags & 0xF0u)) {
         /* Off by default. A GPU clear has to be waited on and read back before
          * the CPU rasteriser can draw into the surface, so it costs a full GPU

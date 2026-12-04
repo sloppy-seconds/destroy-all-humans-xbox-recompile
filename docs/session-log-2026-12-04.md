@@ -434,3 +434,18 @@ counts are 20 s counts.
   character still black. So those two are not caused by stage coordinates. Cause still
   unknown; next step is to stop guessing and isolate the batches that draw them.
 - Seen: stage 1 uses mode 3 (cube map) and mode 15 (dependent AR), not implemented.
+
+### 39. Title screen as test case; depth was cleared before every batch
+
+- User: even PRESS START is wrong. Switched to it (static, 20 s in), CPU vs GPU capture
+  pair via `GPU_DRAW=0 tools/gpu_shots.sh`.
+- Experiment A (combiner off) showed geometry our combiner hid. Texture decode via the
+  executor sampler: correct per toolkit, no visible change.
+- **Found: depth cleared at the start of every render pass, i.e. every batch.** Fixed.
+  Title: the purple band through the saucer is gone. Farm: character, tree, fence and
+  grass drawn for the first time. Remaining: black ground patches, radar missing again,
+  logo washed out with a light ghost.
+- GPU-side clears (depth/stencil) implemented, opt-in: no visible gain alone.
+- `DAH_GPU_SKIP_DEPTH=1` crashed SDL (NULL-texture depth description): fixed.
+- User's direction: port xemu's psh.c directly (GPL-2) instead of hand-writing.
+  `third_party/xemu-psh/` set up and compiling standalone; integration next.

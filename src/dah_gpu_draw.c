@@ -503,6 +503,10 @@ typedef struct {
      * every upload. Set only for uncompressed swizzled formats read straight
      * from guest memory; a CPU-decoded source (DXT, test pattern) is linear. */
     uint8_t swz;
+    /* Decoded on the CPU by nv2a_backend_decode_texture; `ghash` is over the
+     * raw guest bytes, so the decode reruns only when they change. */
+    uint8_t decode;
+    uint64_t ghash;
     size_t bytes;
     uint64_t hash;          /* of the bytes currently on the GPU */
     uint64_t frame;         /* last frame the source was checked */
@@ -556,7 +560,14 @@ static uint32_t ddg_only_tex;
 static int ddg_feedback;
 static int ddg_depth_map = 1;
 static float ddg_depth_clear = 1.0f;
-static int ddg_depth_clear_each = 1;
+/* 1 = clear depth at the start of EVERY render pass. Every batch is its own
+ * pass, so that wiped depth between batches and only depth-tested a batch
+ * against itself: a band inside the title-screen saucer drew over the hull,
+ * the logo's side faces over its front (docs/gpu-audit.md finding 11). The
+ * once-per-frame clear its comments describe already happens without it --
+ * `open` resets at every flip, so the frame's first pass clears and the rest
+ * load. Off by default; DAH_GPU_DEPTH_CLEAR_EACH=1 restores it. */
+static int ddg_depth_clear_each = 0;
 static int ddg_probe_on;
 static float ddg_probe_x, ddg_probe_y;
 static int ddg_probe_hits;
@@ -1951,6 +1962,35 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
 
 /* ------------------------------------------------------------------ textures */
 
+/* Bytes per texel in guest memory, per NV2A colour format (xemu texture.c's
+ * table). Used to hash exactly the guest bytes a decoded texture occupies, so
+ * the decode only reruns when they change. 0 = unknown format. */
+static uint32_t ddg_guest_bpp(uint32_t color)
+{
+    switch (color) {
+    case 0x00: case 0x01: case 0x0B: case 0x13: case 0x19: case 0x1B: case 0x1F:
+        return 1;
+    case 0x02: case 0x03: case 0x04: case 0x05: case 0x10: case 0x11: case 0x17:
+    case 0x1A: case 0x1C: case 0x1D: case 0x20: case 0x24: case 0x25: case 0x27:
+    case 0x28: case 0x29: case 0x2C: case 0x30: case 0x31: case 0x32: case 0x35:
+        return 2;
+    case 0x06: case 0x07: case 0x12: case 0x1E: case 0x2E: case 0x2F: case 0x3A:
+    case 0x3B:
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+/* Guest bytes of level 0: pitch rows for linear textures, packed otherwise. */
+static size_t ddg_guest_bytes(const Nv2aTexture *t)
+{
+    uint32_t b = ddg_guest_bpp(t->color);
+    if (t->pitch && t->pitch >= t->width * b)
+        return (size_t)t->pitch * t->height;
+    return (size_t)t->width * t->height * b;
+}
+
 /* NV2A's texture format codes, the subset this path converts. The block
  * compressed ones copy straight across: NV2A DXT1/3/5 are BC1/BC2/BC3. */
 static int ddg_tex_format(uint32_t color, SDL_GPUTextureFormat *fmt, uint32_t *bpp)
@@ -1960,10 +2000,6 @@ static int ddg_tex_format(uint32_t color, SDL_GPUTextureFormat *fmt, uint32_t *b
         *fmt = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM; *bpp = 4; return 1;
     case 0x3A:                            /* SZ_A8B8G8R8: R,G,B,A bytes */
         *fmt = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM; *bpp = 4; return 1;
-    case 0x04: case 0x1D:                 /* A4R4G4B4 (swizzled and linear) */
-        *fmt = SDL_GPU_TEXTUREFORMAT_B4G4R4A4_UNORM; *bpp = 2; return 1;
-    case 0x19:                            /* A8 */
-        *fmt = SDL_GPU_TEXTUREFORMAT_A8_UNORM; *bpp = 1; return 1;
     case 0x0C:                            /* DXT1 */
         *fmt = SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM; *bpp = 0; return 1;
     case 0x0E:                            /* DXT23 */
@@ -1971,7 +2007,16 @@ static int ddg_tex_format(uint32_t color, SDL_GPUTextureFormat *fmt, uint32_t *b
     case 0x0F:                            /* DXT45 */
         *fmt = SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM; *bpp = 0; return 1;
     default:
-        return 0;
+        /* Everything else is decoded to ARGB8 by the executor's own sampler
+         * (nv2a_backend_decode_texture), as the toolkit's SDL3 renderer does.
+         * The 16-bit formats used to be mapped straight onto SDL formats --
+         * A4R4G4B4 onto B4G4R4A4, whose packed nibble order is not the Xbox's,
+         * so alpha came from another channel (docs/gpu-audit.md finding 10).
+         * Decoding makes the GPU path read exactly what the CPU path samples,
+         * for every format the executor knows; it returns 0 for the rest. */
+        if (!ddg_guest_bpp(color))
+            return 0;
+        *fmt = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM; *bpp = 4; return 2;
     }
 }
 
@@ -2131,7 +2176,7 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
     uint32_t bpp, stride, pprow;
     size_t bytes;
     DdgTex *slot = NULL;
-    int i;
+    int i, fr, decode;
 
     if (!t || !t->width || !t->height)
         return NULL;
@@ -2218,6 +2263,22 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
             uint8_t *dec = NULL;
             uint64_t h;
 
+            if (slot->decode) {
+                uint64_t gh = ddg_hash(guest, ddg_guest_bytes(t));
+                slot->frame = ddg_frame_no;
+                if (gh != slot->ghash) {
+                    uint32_t *d = (uint32_t *)malloc(slot->bytes);
+                    slot->ghash = gh;
+                    if (d && nv2a_backend_decode_texture(t, d)) {
+                        ddg_n_tex_reup++;
+                        if (!ddg_tex_noupload)
+                            ddg_tex_upload(cmd, slot, (const uint8_t *)d);
+                    }
+                    free(d);
+                }
+                return slot->tex;
+            }
+
             if (d3d8_format_dxt_block_bytes(t->color) && !ddg_bc_raw)
                 dec = ddg_decode_bc(t, guest, &hn);
             if (dec)
@@ -2238,7 +2299,9 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
         return slot->tex;
     }
 
-    if (!ddg_tex_format(t->color, &fmt, &bpp)) {
+    fr = ddg_tex_format(t->color, &fmt, &bpp);
+    decode = fr == 2;
+    if (!fr) {
         if (t->color != ddg_tex_unsupported) {
             ddg_tex_unsupported = t->color;
             DDG_LOG("no conversion for texture format 0x%02X (%ux%u) -- drawing "
@@ -2375,6 +2438,19 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
                 src = pat;
             }
         }
+        if (!pat && decode) {
+            uint32_t *d = (uint32_t *)malloc((size_t)t->width * t->height * 4);
+            if (!d || !nv2a_backend_decode_texture(t, d)) {
+                free(d);
+                ddg_n_tex_skip++;
+                return NULL;
+            }
+            pat = (uint8_t *)d;
+            fmt = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+            bpp = 4; stride = t->width * 4; pprow = t->width;
+            bytes = (size_t)stride * t->height;
+            src = pat;
+        }
         /* Swizzled: no pitch (NV2A swizzled textures are packed, power-of-two
          * sided), so the size is the natural one and the upload unswizzles. */
         swz = !pat && bpp && d3d8_format_is_swizzled(t->color)
@@ -2404,6 +2480,10 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
         slot->fmt = fmt; slot->bpp = bpp; slot->stride = stride; slot->pprow = pprow;
         slot->opaque = (t->color == 0x07 || t->color == 0x1E) ? 1 : 0;
         slot->swz = (uint8_t)swz;
+        slot->decode = (uint8_t)decode;
+        if (decode)
+            slot->ghash = ddg_hash((const uint8_t *)GUEST_PTR(t->offset),
+                                   ddg_guest_bytes(t));
         slot->bytes = bytes;
         slot->tex = tex;
         slot->hash = ddg_hash(src, bytes);
@@ -2611,7 +2691,9 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         if (pe && pe[0] == '0') ddg_persp = 0; }
       { const char *rc = getenv("DAH_GPU_COMBINE_RC");
         if (rc && rc[0]) ddg_rc_enable = (int)strtol(rc, NULL, 0);
-        ddg_rc_log = (rc && rc[0]) ? 3 : 0; }
+        ddg_rc_log = (rc && rc[0]) ? 3 : 0;
+        { const char *rl = getenv("DAH_GPU_RC_LOG");   /* dump N compiled programs */
+          if (rl && rl[0]) ddg_rc_log = (int)strtol(rl, NULL, 0); } }
       { const char *v1 = getenv("DAH_GPU_V1");
         if (v1 && v1[0]) ddg_v1_alias = (int)strtol(v1, NULL, 0); }
       ddg_v0_white = ddg_env("DAH_GPU_V0_WHITE");
@@ -2953,6 +3035,93 @@ void dah_gpu_draw_frame_end(void)
         ddg_rts[i].open = 0;
 }
 
+/* NV097_CLEAR_SURFACE on the GPU target: depth, stencil and colour, with the
+ * title's own clear values (xemu pgraph clear_surface). Until 12-04 only the
+ * clear colour was remembered and depth/stencil clears were dropped; wiping
+ * depth before every batch hid that (finding 11), and once depth persisted
+ * the HUD failed its depth test against the scene (docs/gpu-audit.md
+ * finding 12). A render-pass clear covers the whole attachment, so only a
+ * clip that covers the target is cleared here; partial clears are counted
+ * in ddg_n_clear_partial and skipped. */
+static unsigned long ddg_n_clear, ddg_n_clear_partial;
+
+void dah_gpu_draw_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs,
+                        uint32_t flags, uint32_t argb, uint32_t zstencil)
+{
+    SDL_GPUCommandBuffer *cmd;
+    SDL_GPURenderPass *rp;
+    uint32_t reach_w, reach_h, pw, w, h, zraw;
+    float lo = 0.0f, hi = 1.0f, zc;
+    int ccol, cz, cs;
+    SDL_FColor cc;
+
+    if (!ddg_active || ddg_failed || !sc || !sc->color_va || sc->bytes_per_pixel != 4
+        || !(flags & 0xF3u))
+        return;
+    reach_w = sc->clip_x + sc->width; reach_h = sc->clip_y + sc->height;
+    pw = sc->pitch / 4;
+    w = (pw >= reach_w && pw <= 4096) ? pw : reach_w;
+    h = reach_h;
+    if (!w || !h || !ddg_targets(sc->color_va, w, h))
+        return;
+    if (sc->clip_x || sc->clip_y || reach_w < ddg_rt_w || reach_h < ddg_rt_h) {
+        ddg_n_clear_partial++;
+        return;
+    }
+    ccol = (flags & 0xF0u) == 0xF0u;
+    cz = (flags & 0x1u) && ddg_depth;
+    cs = (flags & 0x2u) && ddg_depth;
+
+    if (rs && rs->depth_max > rs->depth_min && ddg_depth_map) {
+        lo = rs->depth_min; hi = rs->depth_max;
+    }
+    /* Z24S8: depth in the top 24 bits, stencil in the low byte. A 16-bit
+     * depth buffer (clip max 0xFFFF) keeps depth in the low 16. */
+    zraw = hi <= 65535.5f ? (zstencil & 0xFFFFu) : (zstencil >> 8);
+    zc = ((float)zraw - lo) / (hi - lo);
+    zc = zc < 0.0f ? 0.0f : (zc > 1.0f ? 1.0f : zc);
+
+    cc.r = ((argb >> 16) & 0xFFu) / 255.0f; cc.g = ((argb >> 8) & 0xFFu) / 255.0f;
+    cc.b = (argb & 0xFFu) / 255.0f;         cc.a = ((argb >> 24) & 0xFFu) / 255.0f;
+    if (!ccol) {
+        uint32_t c0 = ddg_clear_rgba;
+        cc.r = ((c0 >> 16) & 0xFFu) / 255.0f; cc.g = ((c0 >> 8) & 0xFFu) / 255.0f;
+        cc.b = (c0 & 0xFFu) / 255.0f;         cc.a = ((c0 >> 24) & 0xFFu) / 255.0f;
+    }
+
+    ddg_ring_slot();
+    cmd = SDL_AcquireGPUCommandBuffer(ddg_dev);
+    if (!cmd)
+        return;
+    rp = SDL_BeginGPURenderPass(cmd,
+        &(SDL_GPUColorTargetInfo){ .texture = ddg_rt, .clear_color = cc,
+            .load_op = ccol ? SDL_GPU_LOADOP_CLEAR
+                     : (*ddg_open_cur || ddg_rt_persist) ? SDL_GPU_LOADOP_LOAD
+                                                         : SDL_GPU_LOADOP_CLEAR,
+            .store_op = SDL_GPU_STOREOP_STORE },
+        1,
+        ddg_depth
+        ? &(SDL_GPUDepthStencilTargetInfo){ .texture = ddg_depth,
+            .clear_depth = cz ? zc : ddg_depth_clear,
+            .load_op = cz ? SDL_GPU_LOADOP_CLEAR
+                     : *ddg_open_cur ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR,
+            .store_op = SDL_GPU_STOREOP_STORE,
+            .stencil_load_op = cs ? SDL_GPU_LOADOP_CLEAR
+                             : *ddg_open_cur ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR,
+            .stencil_store_op = SDL_GPU_STOREOP_STORE,
+            .clear_stencil = (Uint8)(cs ? (zstencil & 0xFFu) : 0) }
+        : NULL);
+    if (rp)
+        SDL_EndGPURenderPass(rp);
+    ddg_ring[ddg_ring_i].fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    if (!ddg_ring[ddg_ring_i].fence)
+        ddg_submit_fail("clear");
+    *ddg_open_cur = 1;
+    if (ddg_n_clear++ < 4)
+        DDG_LOG("clear 0x%08X flags=0x%02X z=%.6f stencil=%u colour=%d\n",
+                sc->color_va, flags, cz ? zc : -1.0f, cs ? (zstencil & 0xFFu) : 0u, ccol);
+}
+
 void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
 {
     /* `sc` describes the CLIP rectangle (nv2a_backend.h); vertices are in
@@ -3206,14 +3375,10 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
                                    .cycle_resolve_texture = false, .padding1 = 0,
                                    .padding2 = 0 },
         1,
+        /* No depth target: pass no description at all. A description with a
+         * NULL texture crashed SDL on the first draw (DAH_GPU_SKIP_DEPTH=1). */
         ddg_skip_depth
-        ? &(SDL_GPUDepthStencilTargetInfo){ .texture = NULL, .clear_depth = 1.0f,
-                                            .load_op = SDL_GPU_LOADOP_DONT_CARE,
-                                            .store_op = SDL_GPU_STOREOP_STORE,
-                                            .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE,
-                                            .stencil_store_op = SDL_GPU_STOREOP_STORE,
-                                            .cycle = false, .clear_stencil = 0,
-                                            .mip_level = 0, .layer = 0 }
+        ? NULL
         : &(SDL_GPUDepthStencilTargetInfo){ .texture = ddg_depth, .clear_depth = ddg_depth_clear,
                                           .load_op = (*ddg_open_cur && !ddg_depth_clear_each)
                                                        ? SDL_GPU_LOADOP_LOAD

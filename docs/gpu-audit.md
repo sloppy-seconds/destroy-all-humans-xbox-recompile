@@ -30,6 +30,9 @@ title correctly.
 | 6 | surface aliasing | the title draws a 640x480 back buffer and a 55x32 surface **at the same address** every frame. On hardware the small one writes the corner of the same memory; we keep two textures. (Evicting by address alone recreated the back buffer several times a frame: 6.9 fps, contents lost; reverted) | gpufix2 run log | resolved by finding 8: the 55x32 was a HUD clip of the back buffer |
 | 7 | texture upload | **swizzled textures were uploaded raw**, as if linear: every SZ_ format (0x06, 0x07, 0x04...) reached the GPU scrambled -- average colour kept, detail lost | no unswizzle anywhere in `dah_gpu_draw.c`; CPU `sample_tex` unswizzles (`d3d8_format_is_swizzled` -> `swizzle_offset`); xemu `texture.c` unswizzles on upload | fixed: `xbox_unswizzle_rect` into the transfer buffer in `ddg_tex_upload` (both first upload and re-upload) |
 | 9 | interpolation | positions sent with w = 1, so every attribute interpolated linearly in screen space (affine texture warp) | xemu/Vulkan: clip-space w | done: (ndc*w, w) from rhw; `DAH_GPU_PERSP=0` reverts. No visible change in the farm frame |
+| 10 | texture formats | 16-bit formats mapped straight onto SDL formats (A4R4G4B4 -> B4G4R4A4, likely different nibble order) | toolkit decodes every format to BGRA8 with the CPU sampler | done: all but 32-bit/DXT decoded via `nv2a_backend_decode_texture`. No visible change on the title screen |
+| 11 | **depth** | depth buffer **cleared at the start of every render pass = every batch**, so depth only worked within a batch | `ddg_depth_clear_each` default 1; comments say "per frame" | **fixed** (default 0). Title: purple band inside the saucer gone, saucer matches CPU. Farm: **character, big tree, fence, grass now drawn** |
+| 12 | clears | title's depth/stencil (and mid-frame colour) clears never reached the GPU target | `dah_clear` only stored the colour; xemu clears | implemented, **opt-in** (`DAH_GPU_DRAW_CLEARS=1`): no visible gain alone, one slower run |
 | 4 | frame dumps | `DAH_GPU_DUMP` writes all-black frames while the window shows a picture | gpu1 run | open: blocks pixel comparison |
 
 ## Result after fixes 1, 2, 3, 7 (one build, so not separable)
@@ -62,6 +65,15 @@ have textures on stages 1-3** (`texs[i].valid` = ever set, not stage enabled). A
 finding 8 (`docs/img/gpu-farm-xemu-before-after-hud-2026-12-04.png`, xemu / before /
 after): HUD bars, radar and beam reticle match xemu. Still wrong: ground, character,
 lighting, beam glow, tree on the left -- the multi-texture / per-stage work (finding 5).
+
+## Decision 12-04: port xemu's pixel-shader generator
+
+User's call, after the above: stop hand-writing the renderer; port xemu's `psh.c` directly
+(GPL-2, `third_party/xemu-psh/`, compiles standalone) and see whether it works. What the
+generated shader needs from us: vertex outputs (vtxD0/D1/B0/B1/Fog/T0-3), per-triangle
+depth data (vtxPos0-2, triMZ -- xemu's geom.c, to be computed on the CPU), a uniform
+block (consts[18] = c0/c1 per stage + final, alphaRef, fogColor, clipRange,
+surfaceScale, texScale, depthFactor/Offset...), samplers in SDL's set 2 / UBO in set 3.
 
 ## Areas still to compare
 
