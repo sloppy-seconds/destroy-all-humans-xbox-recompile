@@ -293,9 +293,18 @@ static uint32_t ddg_pipe_keys[DDG_PIPE_MAX];   /* full key per slot; 0 = empty *
 /* The frame's render target and depth buffer, sized to the surface. */
 static SDL_GPUTexture *ddg_rt, *ddg_depth;
 static SDL_GPUFence *ddg_fence;   /* last frame's submit, waited by the window thread */
-#define DDG_RT_MAX 8
-static struct { uint32_t va, w, h; int open; unsigned long draws; SDL_GPUTexture *rt, *depth; }
+/* Surface cache size. Eviction is least recently used (ddg_targets), so this is a
+ * working-set size, not a hard ceiling on how many surfaces a title may use. */
+#define DDG_RT_MAX 32
+static struct { uint32_t va, w, h; int open; unsigned long draws, last_use;
+                SDL_GPUTexture *rt, *depth; }
     ddg_rts[DDG_RT_MAX];
+static unsigned long ddg_rt_tick;      /* bumped per ddg_targets call: LRU clock */
+static unsigned long ddg_n_rt_evict;
+/* Draws refused because their texture format has no conversion, per NV2A format
+ * code, so the formats worth adding first are measured rather than guessed
+ * (docs/gpu-audit.md finding 3). Printed every 600 flips while nonzero. */
+static unsigned long ddg_fmt_reject[256];   /* slots recycled (LRU) */
 static int ddg_rt_n;
 static uint32_t ddg_rt_va;
 /* The target a batch draws into has to carry its own "already cleared this
@@ -479,6 +488,10 @@ typedef struct {
     SDL_GPUTextureFormat fmt;
     uint32_t bpp, stride, pprow;
     uint8_t opaque;         /* X8R8G8B8 & co: the alpha byte is not real alpha */
+    /* Guest bytes are in NV2A's swizzled (Morton) layout and are unswizzled on
+     * every upload. Set only for uncompressed swizzled formats read straight
+     * from guest memory; a CPU-decoded source (DXT, test pattern) is linear. */
+    uint8_t swz;
     size_t bytes;
     uint64_t hash;          /* of the bytes currently on the GPU */
     uint64_t frame;         /* last frame the source was checked */
@@ -887,7 +900,7 @@ static char *ddg_rc_const(char *p, char *end, const char *lhs, uint32_t c)
 static void rc_rgb_expr(char *b, size_t cap, uint32_t byte)
 {
     snprintf(b, cap, "m%u(R[%u].%s)", (byte >> 5) & 7, byte & 0xF,
-             (byte & 0x10) ? "xxx" : "xyz");
+             (byte & 0x10) ? "www" : "xyz");
 }
 
 static void rc_alpha_expr(char *b, size_t cap, uint32_t byte)
@@ -1511,24 +1524,65 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
     int i;
 
     if (ddg_rt && ddg_rt_va == va && ddg_rt_w == w && ddg_rt_h == h
-        && (ddg_skip_depth || ddg_depth))
+        && (ddg_skip_depth || ddg_depth)) {
+        if (ddg_cur_idx >= 0)
+            ddg_rts[ddg_cur_idx].last_use = ++ddg_rt_tick;
         return 1;
-    /* Old targets are kept, not released. The window thread may still be
-     * blitting one, and a cross-thread release of an in-flight texture is what
-     * took the device out last time. Distinct surface sizes are few (640x480,
-     * 320x240) and cached below, so this is bounded. */
+    }
+    ddg_rt_tick++;
     for (i = 0; i < ddg_rt_n; i++)
         if (ddg_rts[i].va == va && ddg_rts[i].w == w && ddg_rts[i].h == h) {
             ddg_rt = ddg_rts[i].rt; ddg_depth = ddg_rts[i].depth;
             ddg_rt_va = va; ddg_rt_w = w; ddg_rt_h = h;
             ddg_open_cur = &ddg_rts[i].open;
             ddg_rts[i].draws++;
+            ddg_rts[i].last_use = ddg_rt_tick;
             ddg_cur_idx = i;
             return 1;
         }
-    if (ddg_rt_n >= DDG_RT_MAX) {
-        DDG_LOG("out of render target slots (%d)\n", DDG_RT_MAX);
-        return 0;
+    /* No slot for this surface: take a free slot, else the least recently used.
+     * Keyed by (address, size), like the toolkit. NOT evicted by address alone:
+     * this title draws a 640x480 back buffer and a 55x32 surface at the same
+     * address every frame, and dropping one when the other appears recreated
+     * the back buffer several times a frame and lost its contents (6.9 fps,
+     * session log 36). On hardware the small surface writes the corner of the
+     * same memory; we keep them as two textures (docs/gpu-audit.md finding 6).
+     * This used to refuse instead once 8 slots were taken, and every draw to the
+     * new surface was dropped -- 299,534 refusals in one farm session
+     * (docs/gpu-audit.md finding 2). The SDL3 toolkit evicts LRU the same way
+     * (sdlgpu_surface.inc.c).
+     *
+     * Releasing is safe here: this runs on the executor thread, the only one
+     * that touches these textures (the window thread blits its own copy,
+     * s_fb_tex, filled from the CPU snapshot), and ddg_retire_texture defers
+     * the release until the GPU has finished the frames that used them.
+     *
+     * What is lost: an evicted surface's contents. Unlike the toolkit we do not
+     * download it to guest RAM first, so a later read of that surface as a
+     * texture sees guest memory. Counted in ddg_n_rt_evict. */
+    {
+        int slot = -1;
+        if (ddg_rt_n < DDG_RT_MAX)
+            slot = ddg_rt_n++;
+        if (slot < 0) {
+            slot = 0;
+            for (i = 1; i < ddg_rt_n; i++)
+                if (ddg_rts[i].last_use < ddg_rts[slot].last_use)
+                    slot = i;
+        }
+        if (ddg_rts[slot].rt) {
+            if (ddg_n_rt_evict++ < 16)
+                DDG_LOG("surface slot %d: 0x%08X %ux%u (last used %lu calls ago) "
+                        "-> 0x%08X %ux%u\n", slot, ddg_rts[slot].va,
+                        ddg_rts[slot].w, ddg_rts[slot].h,
+                        ddg_rt_tick - ddg_rts[slot].last_use, va, w, h);
+            if (ddg_rts[slot].rt == ddg_rt) ddg_rt = NULL;
+            if (ddg_rts[slot].depth == ddg_depth) ddg_depth = NULL;
+            ddg_retire_texture(ddg_rts[slot].rt);
+            ddg_retire_texture(ddg_rts[slot].depth);
+        }
+        memset(&ddg_rts[slot], 0, sizeof ddg_rts[slot]);
+        ddg_cur_idx = slot;
     }
     ddg_rt = NULL; ddg_depth = NULL;
 
@@ -1554,12 +1608,12 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
             return 0;
         }
     }
-    ddg_rts[ddg_rt_n].va = va; ddg_rts[ddg_rt_n].w = w; ddg_rts[ddg_rt_n].h = h;
-    ddg_rts[ddg_rt_n].rt = ddg_rt; ddg_rts[ddg_rt_n].depth = ddg_depth;
-    ddg_open_cur = &ddg_rts[ddg_rt_n].open;
-    ddg_rts[ddg_rt_n].draws++;
-    ddg_cur_idx = ddg_rt_n;
-    ddg_rt_n++;
+    ddg_rts[ddg_cur_idx].va = va; ddg_rts[ddg_cur_idx].w = w;
+    ddg_rts[ddg_cur_idx].h = h;
+    ddg_rts[ddg_cur_idx].rt = ddg_rt; ddg_rts[ddg_cur_idx].depth = ddg_depth;
+    ddg_rts[ddg_cur_idx].draws = 1;
+    ddg_rts[ddg_cur_idx].last_use = ddg_rt_tick;
+    ddg_open_cur = &ddg_rts[ddg_cur_idx].open;
     ddg_rt_va = va;
     ddg_rt_w = w; ddg_rt_h = h;
     return 1;
@@ -1835,6 +1889,8 @@ static int ddg_tex_format(uint32_t color, SDL_GPUTextureFormat *fmt, uint32_t *b
     switch (color) {
     case 0x06: case 0x07: case 0x12: case 0x1E:  /* A8R8G8B8, X8R8G8B8 (linear too) */
         *fmt = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM; *bpp = 4; return 1;
+    case 0x3A:                            /* SZ_A8B8G8R8: R,G,B,A bytes */
+        *fmt = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM; *bpp = 4; return 1;
     case 0x04: case 0x1D:                 /* A4R4G4B4 (swizzled and linear) */
         *fmt = SDL_GPU_TEXTUREFORMAT_B4G4R4A4_UNORM; *bpp = 2; return 1;
     case 0x19:                            /* A8 */
@@ -1944,7 +2000,16 @@ static int ddg_tex_upload(SDL_GPUCommandBuffer *cmd, DdgTex *sl,
      * command buffer would point at the wrong bytes. */
     map = (uint8_t *)SDL_MapGPUTransferBuffer(ddg_dev, ddg_ring[ddg_ring_i].ttb, false);
     if (!map) return 0;
-    memcpy(map + off, src, sl->bytes);
+    /* Swizzled textures were uploaded raw until 12-04, as if they were linear:
+     * every SZ_ format (A8R8G8B8 0x06, X8R8G8B8 0x07, A4R4G4B4 0x04, ...) reached
+     * the GPU scrambled at fine scale, which keeps the average colour and loses
+     * the detail -- the washed-out look (docs/gpu-audit.md finding 7). The CPU
+     * sampler has always unswizzled (sample_tex: d3d8_format_is_swizzled ->
+     * swizzle_offset). */
+    if (sl->swz)
+        xbox_unswizzle_rect(map + off, src, sl->width, sl->height, sl->bpp);
+    else
+        memcpy(map + off, src, sl->bytes);
     if (sl->opaque)
         ddg_tex_opaque_alpha(map + off, sl->bytes);
     SDL_UnmapGPUTransferBuffer(ddg_dev, ddg_ring[ddg_ring_i].ttb);
@@ -2147,6 +2212,7 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
         SDL_GPUTexture *tex;
         const uint8_t *src = (const uint8_t *)GUEST_PTR(t->offset);
         uint8_t *pat = NULL;
+        int swz;
 
         /* Diagnostic: is the guest memory we are copying actually populated? A
          * texture that samples black is either zeros at this address (wrong
@@ -2240,6 +2306,14 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
                 src = pat;
             }
         }
+        /* Swizzled: no pitch (NV2A swizzled textures are packed, power-of-two
+         * sided), so the size is the natural one and the upload unswizzles. */
+        swz = !pat && bpp && d3d8_format_is_swizzled(t->color)
+              && !(t->width & (t->width - 1)) && !(t->height & (t->height - 1));
+        if (swz) {
+            stride = bpp * t->width; pprow = t->width;
+            bytes = (size_t)stride * t->height;
+        }
         memset(&ti, 0, sizeof ti);
         ti.type = SDL_GPU_TEXTURETYPE_2D;
         ti.format = fmt;
@@ -2260,6 +2334,7 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
         slot->width  = t->width;  slot->height = t->height; slot->pitch = t->pitch;
         slot->fmt = fmt; slot->bpp = bpp; slot->stride = stride; slot->pprow = pprow;
         slot->opaque = (t->color == 0x07 || t->color == 0x1E) ? 1 : 0;
+        slot->swz = (uint8_t)swz;
         slot->bytes = bytes;
         slot->tex = tex;
         slot->hash = ddg_hash(src, bytes);
@@ -2765,6 +2840,7 @@ int dah_gpu_draw_accepts(const Nv2aSurface *s, const Nv2aRenderState *rs,
         if (nt && nt[0] != '0') { ddg_n_reject++; return 0; }
         if (!tex->width || !tex->height || !ddg_tex_format(tex->color, &f, &bpp)) {
             ddg_n_reject++;
+            ddg_fmt_reject[tex->color & 0xFF]++;
             return 0;           /* a format we cannot upload yet */
         }
     }
@@ -2778,6 +2854,18 @@ void dah_gpu_draw_set_clear(uint32_t argb) { ddg_clear_rgba = argb; }
 void dah_gpu_draw_frame_end(void)
 {
     ddg_frame_no++;
+    if (ddg_frame_no % 600 == 0) {
+        char list[512];
+        size_t used = 0;
+        int k;
+        list[0] = 0;
+        for (k = 0; k < 256 && used < sizeof list - 32; k++)
+            if (ddg_fmt_reject[k])
+                used += (size_t)snprintf(list + used, sizeof list - used,
+                                         " 0x%02X:%lu", k, ddg_fmt_reject[k]);
+        if (used)
+            DDG_LOG("draws refused by texture format (cumulative):%s\n", list);
+    }
     /* No SDL_WaitForGPUIdle here. It waits for the *whole device*, which
      * includes swapchain images the window thread has acquired but not yet
      * presented -- so the poll thread waits for the window thread, which is

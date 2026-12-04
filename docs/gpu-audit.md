@@ -1,0 +1,56 @@
+# GPU draw path audit: ours vs the SDL3 toolkit vs xemu
+
+Started 2026-12-04, after the first GPU-path run since the pushbuffer fix
+(`docs/session-log-2026-12-04.md` entry 33): the farm loads at ~14 fps, but colour is
+washed out everywhere and much geometry is missing. The pushbuffer fix did not cure it,
+so the defects are in our renderer.
+
+## The three implementations
+
+| | where | size | role |
+|---|---|---|---|
+| ours | `src/dah_gpu_draw.c`, `src/dah_gpu_sdl3.c` | ~4,300 lines | what runs (`DAH_GPU_DRAW=1`) |
+| SDL3 toolkit | `references/sdl3-xboxrecomp/src/kernel/sdlgpu/` (+ `docs/sdl-gpu-renderer.md`) | ~4,500 lines | same API, same executor contract, newer: LRU surfaces, ownership model, GPU vertex programs |
+| xemu | `references/xemu-src/hw/xbox/nv2a/pgraph/` (`glsl/psh.c`, `vk/`, `texture.c`, `surface.h`) | large | **gold standard** for NV2A semantics; not usable directly |
+
+Rule for disagreements: xemu decides *what the hardware does*; the toolkit is a guide
+to *how to do it in SDL3 within the executor contract*. The CPU rasteriser
+(`nv2a_combiner.c`, `sample_tex`) is a third, runnable, reference: it renders this
+title correctly.
+
+## Findings
+
+| # | area | finding | evidence | status |
+|---|---|---|---|---|
+| 1 | combiner GLSL | the alpha-replicate input (`0x10` channel bit, RGB portion) read **red** (`.xxx`), not alpha | xemu `psh.c:get_input_var` `.aaa`; CPU `nv2a_combiner.c:82` `in.alpha ? r[3]` | fixed (`.www`) |
+| 2 | render targets | 8 slots, never released; a 9th distinct surface **drops every draw to it** (`out of render target slots`, 299,534 times in one farm session) | `dah_gpu_draw.c:ddg_targets`; toolkit `sdlgpu_surface.inc.c` evicts LRU and downloads first; xemu keeps a surface list | fixed: 32 slots, LRU eviction keyed by (address, size) like the toolkit, released through the fence-deferred retire queue. Farm: 0 refusals, 0 evictions (it uses 9-32 surfaces). No download before eviction yet |
+| 3 | texture formats | 6 NV2A formats mapped (A8R8G8B8/X8R8G8B8, A4R4G4B4, A8, DXT1/3/5); any other draws **untextured** (seen: 0x3A). R5G6B5, X1R5G5B5, A1R5G5B5, L8, AL8, etc. absent | `ddg_tex_format`; CPU `sample_tex` covers more; xemu `texture.c` format table | measured: **0** stage-0 draws refused in the farm; the one format seen, 0x3A SZ_A8B8G8R8 on a later stage, added. Not a farm problem |
+| 5 | texcoords | the back-end vertex carries **one** `u,v`; all four stages sample with stage 0's coordinates, normalised by stage 0's size. Lightmaps, detail and environment maps on stages 1-3 land wrong | `nv2a_backend.h` `Nv2aVertex`; our shader `texture(sK, vUV)`; the CPU path and xemu use per-stage texcoords; the toolkit's newer `sdlgpu_xf`/`sdlgpu_vp` run the vertex stage itself | open: contract change (executor + back end) |
+| 6 | surface aliasing | the title draws a 640x480 back buffer and a 55x32 surface **at the same address** every frame. On hardware the small one writes the corner of the same memory; we keep two textures. (Evicting by address alone recreated the back buffer several times a frame: 6.9 fps, contents lost; reverted) | gpufix2 run log | open |
+| 7 | texture upload | **swizzled textures were uploaded raw**, as if linear: every SZ_ format (0x06, 0x07, 0x04...) reached the GPU scrambled -- average colour kept, detail lost | no unswizzle anywhere in `dah_gpu_draw.c`; CPU `sample_tex` unswizzles (`d3d8_format_is_swizzled` -> `swizzle_offset`); xemu `texture.c` unswizzles on upload | fixed: `xbox_unswizzle_rect` into the transfer buffer in `ddg_tex_upload` (both first upload and re-upload) |
+| 4 | frame dumps | `DAH_GPU_DUMP` writes all-black frames while the window shows a picture | gpu1 run | open: blocks pixel comparison |
+
+## Result after fixes 1, 2, 3, 7 (one build, so not separable)
+
+`docs/img/gpu-farm-before-after-2026-12-04.png` (left: before, right: after, farm at
+~200 s): the rainbow-noise patch is gone (sky and trees draw there), the health bar
+appears, the ground lost its pink cast. Still wrong: the player character (black shapes
+only), a black vertical bar, a black square above the character. fps unchanged (log
+counter ~6.5-7; the window title's 13.9 counts differently).
+
+## Areas still to compare
+
+- [x] combiner input mapping (m0..m7 match xemu), output mapping, mux, final combiner
+      sum/EF/flags -- match apart from finding 1
+- [ ] combiner: v1 (specular) and fog really populated by the executor?
+- [ ] texture stage program (`stage_program`): which stages sample, dot-product /
+      bump-env modes, projective textures
+- [ ] texture formats and swizzle (finding 3), linear vs swizzled, palette (P8)
+- [ ] sampler: wrap/clamp/border modes, filtering, LOD/mipmaps (we upload 1 level)
+- [x] UVs: per-stage texcoords -- finding 5
+- [ ] render targets: eviction + ownership (finding 2), 16-bit targets, swizzled targets
+- [ ] blend: factors, equations, constant colour
+- [ ] depth/stencil: depth mapping, stencil ops, compare funcs, polygon offset
+- [ ] alpha test, colour write mask, cull/front face
+- [ ] present: which surface is presented at flip
+- [ ] clears: colour/depth/stencil, scissor

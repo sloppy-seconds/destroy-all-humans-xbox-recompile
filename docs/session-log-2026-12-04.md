@@ -357,3 +357,60 @@ counts are 20 s counts.
   disassembler wipes the 409 applied names). Its question is answered anyway: gen is
   byte-identical to `f0725c2`, the clean-lift commit. Also noted: the script only fails on
   *unmarked* edits, so it would have passed the always-on watch probe, which was marked.
+
+### 33. Switching to the real-GPU path (`DAH_GPU_DRAW=1`)
+
+- **Why:** user's call. The CPU rasteriser ended at ~7.45 fps (from 6.47) and its ceiling
+  is plausibly the teens; the GPU path is the only route to full speed. Hypothesis worth
+  testing first: some of its known defects (desaturated Earth, missing title-screen saucer,
+  docs/rasterizer-paths.md) were the same pushbuffer corruption that the back-pressure fix
+  removed, since stale commands reach both renderers.
+- **First run:** farm bench with `DAH_GPU_DRAW=1`, render-target dumps every 300 flips
+  (`DAH_GPU_DUMP`), desktop capture at 200 s.
+- **Result (user watched, plus a desktop capture in the farm):** washed-out colour is
+  still there, from the main menu on, so it was **not** the pushbuffer corruption. The
+  farm loads and runs at **~14 fps** (CPU path ~7.5). Visible defects in the farm frame:
+  terrain, trees, sky and HUD icons draw; the player character is almost entirely
+  missing (a few black shapes); a black vertical bar stands in mid-screen; a patch of
+  rainbow noise at top right (garbage texture or an uninitialised target); ground tinted
+  grey-pink. The earlier benchmark run froze right after farm load; this run did not.
+  Render-target dumps (`DAH_GPU_DUMP`) were all black, so they are not dumping the
+  presented target -- don't use them as evidence until that is understood.
+
+### 34. GPU path audit started (docs/gpu-audit.md)
+
+- **Why:** user's direction -- compare our SDL3 renderer with the toolkit's SDL3 renderer
+  (`references/sdl3-xboxrecomp`) and xemu (gold standard), instead of patching symptoms.
+- **Found in the first pass** (details in the audit doc):
+  1. combiner alpha-replicate read red, not alpha -- fixed, unmeasured;
+  2. a 9th render surface drops all its draws (299,534 refusals in one farm session);
+     toolkit evicts LRU after downloading;
+  3. only 6 texture formats, others draw untextured;
+  5. one UV set for all four texture stages.
+- Game closed at the user's request.
+
+### 35. Fix 1 test attempt: no evidence yet (setup errors, mine)
+
+- First launch ran from `build/` (binary needs the project root) and the screenshot timer
+  read the output folder's mtime, which each screenshot resets. Nothing captured.
+- `tools/gpu_shots.sh` written to do it properly (fixed launch time, project root). Its
+  first run lacked `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` (play.sh sets them): the game had
+  no window, ran ~1.7 fps offscreen and never reached the farm. Fixed in the script.
+- Every desktop capture, including one with no game running, is solid black (10,927
+  bytes): the monitor is asleep. The gpu1 benchmark's "freeze" at 2,161 flips may be the
+  same thing -- a present blocked while the output is off -- not a game bug. Unverified.
+
+### 36. GPU fixes 1-3 + unswizzle: first visible improvement
+
+- Fix 2 (render targets): LRU, 32 slots. A first version also evicted by address alone;
+  the title uses one address at 640x480 and 55x32 every frame, so that recreated the back
+  buffer several times a frame (6.9 fps, contents lost). Reverted to (address, size) keys
+  as in the toolkit. Farm: 0 refusals, 0 evictions.
+- Fix 3 (formats): measured, not a farm problem -- 0 stage-0 refusals. 0x3A added.
+- **Found while checking the upload: swizzled textures were never unswizzled.** Fixed
+  with `xbox_unswizzle_rect` (audit finding 7).
+- Screen awake again (user): farm capture shows the noise patch gone, health bar back,
+  ground colour corrected. Character, a black bar and a black square still wrong.
+  `docs/img/gpu-farm-before-after-2026-12-04.png`.
+- **Negative, mine:** I let several runs go by with the monitor asleep instead of asking
+  the user to wake it.
