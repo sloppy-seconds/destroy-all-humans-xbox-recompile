@@ -449,3 +449,15 @@ counts are 20 s counts.
 - `DAH_GPU_SKIP_DEPTH=1` crashed SDL (NULL-texture depth description): fixed.
 - User's direction: port xemu's psh.c directly (GPL-2) instead of hand-writing.
   `third_party/xemu-psh/` set up and compiling standalone; integration next.
+
+### 40. xemu's generator ported, then moved to a branch; pipeline cache bug
+
+- Ported xemu's pixel-shader generator directly (GPL-2.0) at the user's request to see if
+  it worked. Title "looks great", farm "mostly recognisable". Kept on branch
+  `xemu-psh-port` (`7790677`).
+- Found while wiring it: combiner pipelines were cached on the program alone, ignoring
+  blend/depth/cull/mask (audit finding 13).
+- A/B with our own combiner plus that fix: same picture. The cache bug was most of the
+  win. Master: xemu code reverted (forward commit), cache fix kept.
+- History note: `f41899c` on master still contains the unlinked xemu copy. Rewriting
+  history to remove it was blocked by the permission classifier; the user decides.

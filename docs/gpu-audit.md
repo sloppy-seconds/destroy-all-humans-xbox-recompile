@@ -33,6 +33,7 @@ title correctly.
 | 10 | texture formats | 16-bit formats mapped straight onto SDL formats (A4R4G4B4 -> B4G4R4A4, likely different nibble order) | toolkit decodes every format to BGRA8 with the CPU sampler | done: all but 32-bit/DXT decoded via `nv2a_backend_decode_texture`. No visible change on the title screen |
 | 11 | **depth** | depth buffer **cleared at the start of every render pass = every batch**, so depth only worked within a batch | `ddg_depth_clear_each` default 1; comments say "per frame" | **fixed** (default 0). Title: purple band inside the saucer gone, saucer matches CPU. Farm: **character, big tree, fence, grass now drawn** |
 | 12 | clears | title's depth/stencil (and mid-frame colour) clears never reached the GPU target | `dah_clear` only stored the colour; xemu clears | implemented, **opt-in** (`DAH_GPU_DRAW_CLEARS=1`): no visible gain alone, one slower run |
+| 13 | **pipeline cache** | combiner pipelines cached on the combiner program **only**; an SDL pipeline also fixes blend, depth test/write, cull and write mask, so the first batch with a program fixed those for every later batch with it | `ddg_pipeline` rc branch | **fixed**: fixed-function key mixed into the hash. **This, not the shader generator, was most of the visible gain** (below) |
 | 4 | frame dumps | `DAH_GPU_DUMP` writes all-black frames while the window shows a picture | gpu1 run | open: blocks pixel comparison |
 
 ## Result after fixes 1, 2, 3, 7 (one build, so not separable)
@@ -74,6 +75,24 @@ generated shader needs from us: vertex outputs (vtxD0/D1/B0/B1/Fog/T0-3), per-tr
 depth data (vtxPos0-2, triMZ -- xemu's geom.c, to be computed on the CPU), a uniform
 block (consts[18] = c0/c1 per stage + final, alphaRef, fogColor, clipRange,
 surfaceScale, texScale, depthFactor/Offset...), samplers in SDL's set 2 / UBO in set 3.
+
+## xemu port: tried, kept on a branch, not on master (12-04)
+
+xemu's pixel-shader generator (GPL-2.0) was ported directly to test it; it lives on
+branch **`xemu-psh-port`** (commit `7790677`) and is not on master. The test landed
+together with finding 13, and the A/B afterwards shows finding 13 did most of the work:
+
+- `docs/img/gpu-title-cpu-xemu-ours-2026-12-04.png` -- CPU / xemu port / our combiner,
+  both GPU paths with finding 13: the title screen is indistinguishable between them.
+- `docs/img/gpu-farm-xemu-port-ours-2026-12-04.png` -- xemu (real) / xemu port / ours:
+  same textured ground, character and lighting; both miss the radar circle and the top
+  bars (ours shows the red bar).
+
+So the re-implementation starts from our own combiner (written against the toolkit's
+MIT CPU combiner, `nv2a_combiner.c`, which renders this title correctly), not from
+scratch. Remaining work is the features neither GPU path draws yet. Reference rule for
+it: the MIT CPU combiner and the hardware docs are the source; xemu stays a black-box
+comparison (run it, compare pictures), its source is not transcribed.
 
 ## Areas still to compare
 

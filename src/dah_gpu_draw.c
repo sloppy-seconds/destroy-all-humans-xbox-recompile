@@ -1385,7 +1385,12 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
      * program want the same pipeline however they differ elsewhere, and the
      * register block is a better key than anything derived from it. */
     if (ddg_rc_enable && rc) {
-        rc_hash = ddg_rc_hash(rc);
+        /* An SDL pipeline bakes in blend, depth, cull and write mask, so the
+         * fixed-function key has to be part of the cache key. Until 12-04 it
+         * was not: the first batch with a given combiner fixed the blend and
+         * depth state of every later batch with that combiner
+         * (docs/gpu-audit.md finding 13). */
+        rc_hash = ddg_rc_hash(rc) ^ (fullkey * 0x9E3779B1u);
         /* The stage count is baked into the emitted program in exactly the way
          * the alpha test is a few lines below: ddg_rc_emit is handed min(tex,4)
          * and emits that many samplers, and ci.num_samplers is set from the same
