@@ -460,20 +460,29 @@ static int sdl_vk(SDL_Keycode k)
     case SDLK_UP:        return 0x26;
     case SDLK_RIGHT:     return 0x27;
     case SDLK_DOWN:      return 0x28;
-    case SDLK_Z:         return 0x5A;
-    case SDLK_X:         return 0x58;
-    case SDLK_C:         return 0x43;
-    case SDLK_V:         return 0x56;
-    case SDLK_A:         return 0x41;
-    case SDLK_B:         return 0x42;
-    case SDLK_Y:         return 0x59;
+    case SDLK_KP_2:      return XBOX_VK_NUMPAD2;
+    case SDLK_KP_4:      return XBOX_VK_NUMPAD4;
+    case SDLK_KP_6:      return XBOX_VK_NUMPAD6;
+    case SDLK_KP_8:      return XBOX_VK_NUMPAD8;
+    case SDLK_KP_ENTER:  return XBOX_VK_RETURN;
     case SDLK_LSHIFT:    return XBOX_VK_SHIFT;
     case SDLK_RSHIFT:    return XBOX_VK_SHIFT;
     case SDLK_LCTRL:     return XBOX_VK_CONTROL;
     case SDLK_RCTRL:     return XBOX_VK_CONTROL;
     default:
+        /* Every letter, not a hand-picked few: the toolkit's key map
+         * (keyboard.c xbox_key_map) uses W/S/D, Q/E and I/J/K/L too, and with
+         * only Z X C V A B Y listed here the player could turn left and
+         * nothing else. SDL3 letter keycodes are lowercase ASCII; Win32 VKs
+         * are uppercase. */
+        if (k >= SDLK_A && k <= SDLK_Z) {
+            return 'A' + (int)(k - SDLK_A);
+        }
         if (k >= SDLK_0 && k <= SDLK_9) {
             return 0x30 + (int)(k - SDLK_0);
+        }
+        if (k >= SDLK_F1 && k <= SDLK_F12) {
+            return XBOX_VK_F1 + (int)(k - SDLK_F1);
         }
         return 0;
     }
