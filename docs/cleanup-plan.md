@@ -117,8 +117,9 @@ and fix live instructions (history docs stay as they are).
 | 0 | checkpoint commit (submodule branch + parent) | build | **done** -- parent `ce82c7d`; submodule `e62162d`, `dfe545d`, `71dda5d` |
 | 1 | A: restore generated code to `f0725c2` | build + bench x2 | **done** -- 7.30 / 7.33 fps, alive |
 | 2+3 | B + C together (main.c called into the recomp_manual.c code C removes, so neither builds alone) | build + bench x2 | **done** -- 7.34 / 7.36 fps, alive. Needed submodule revert `c9c2469` of `051f998` (its AC97 probe called the removed `dah_host_tid`) |
-| 4 | E: `DAH_RAM_ACK` A/B, remove if inert | bench x2 without it | |
-| 5 | G: submodule dead commits and walk probes | build + bench x2 | |
-| 6 | G: A/B `DAH_PB_MODPUT`, `DAH_NC_*` | bench x2 each | |
+| 4 | E: `DAH_RAM_ACK` A/B, remove if inert | bench x2 without it | **done** -- never fired (0 clears); without it 7.31 / 7.61 fps, alive. Removed from scripts and code |
+| 5 | G: submodule dead commits | build + bench x2 | **done** -- reverted `cbf6967`, `47329ee`, `87bc028`, `e18451a` (+ `051f998` in step 2+3); 7.43 / 7.46 fps, alive. `cf55c78` conflicts (layered under the walk probes): goes with step 5b. `60e23be`/`f63c7c3` kept: `RECOMP_WAIT_LOG` instrument |
+| 5b | G: strip the off-by-default `DAH_PB_*` walk probes (+ `cf55c78`) and `DAH_*` probes in `nv2a_pb_exec.c` | build + bench x2 | |
+| 6 | G: A/B `DAH_PB_MODPUT`, `DAH_NC_*` | -- | **not done, by decision**: on reading them, MODPUT is the standard ring rule (forward distance mod ring size, as xemu computes it), correct now that the half-lap fix is in; the containments are bounds against the ring's real allocation (hard rule 10). Ablating correct bounds proves nothing. Kept |
 | 7 | crash-rate runs (n>=5, 400 s+), then D: delete override | | |
 | 8 | H: docs sweep | grep | |
