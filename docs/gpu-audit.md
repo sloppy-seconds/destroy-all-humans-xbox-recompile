@@ -26,7 +26,8 @@ title correctly.
 | 2 | render targets | 8 slots, never released; a 9th distinct surface **drops every draw to it** (`out of render target slots`, 299,534 times in one farm session) | `dah_gpu_draw.c:ddg_targets`; toolkit `sdlgpu_surface.inc.c` evicts LRU and downloads first; xemu keeps a surface list | fixed: 32 slots, LRU eviction keyed by (address, size) like the toolkit, released through the fence-deferred retire queue. Farm: 0 refusals, 0 evictions (it uses 9-32 surfaces). No download before eviction yet |
 | 3 | texture formats | 6 NV2A formats mapped (A8R8G8B8/X8R8G8B8, A4R4G4B4, A8, DXT1/3/5); any other draws **untextured** (seen: 0x3A). R5G6B5, X1R5G5B5, A1R5G5B5, L8, AL8, etc. absent | `ddg_tex_format`; CPU `sample_tex` covers more; xemu `texture.c` format table | measured: **0** stage-0 draws refused in the farm; the one format seen, 0x3A SZ_A8B8G8R8 on a later stage, added. Not a farm problem |
 | 5 | texcoords | the back-end vertex carries **one** `u,v`; all four stages sample with stage 0's coordinates, normalised by stage 0's size. Lightmaps, detail and environment maps on stages 1-3 land wrong | `nv2a_backend.h` `Nv2aVertex`; our shader `texture(sK, vUV)`; the CPU path and xemu use per-stage texcoords; the toolkit's newer `sdlgpu_xf`/`sdlgpu_vp` run the vertex stage itself | open: contract change (executor + back end) |
-| 6 | surface aliasing | the title draws a 640x480 back buffer and a 55x32 surface **at the same address** every frame. On hardware the small one writes the corner of the same memory; we keep two textures. (Evicting by address alone recreated the back buffer several times a frame: 6.9 fps, contents lost; reverted) | gpufix2 run log | open |
+| 8 | surface size / clip | the back end got only the **clip** size, no origin, and sized its target from it: every HUD element drawn with a narrowed clip became a private tiny texture (120x107, 574x25, 135x54, 68x36, 150x18, 55x32 at the back-buffer addresses), never presented and drawn off its edge | stats run `render targets:` list; toolkit sizes `clip_x + clip_w` and scissors to the clip (`sdlgpu_surface.inc.c:181`, `sdlgpu_draw.inc.c:267`); xemu `surface_shape.clip_x` | fixed: executor passes `clip_x/clip_y`; one target per address sized to the whole buffer (pitch width, largest clip height), scissor = clip. Farm: 6 targets instead of ~18; HUD bars, radar, beam reticle back |
+| 6 | surface aliasing | the title draws a 640x480 back buffer and a 55x32 surface **at the same address** every frame. On hardware the small one writes the corner of the same memory; we keep two textures. (Evicting by address alone recreated the back buffer several times a frame: 6.9 fps, contents lost; reverted) | gpufix2 run log | resolved by finding 8: the 55x32 was a HUD clip of the back buffer |
 | 7 | texture upload | **swizzled textures were uploaded raw**, as if linear: every SZ_ format (0x06, 0x07, 0x04...) reached the GPU scrambled -- average colour kept, detail lost | no unswizzle anywhere in `dah_gpu_draw.c`; CPU `sample_tex` unswizzles (`d3d8_format_is_swizzled` -> `swizzle_offset`); xemu `texture.c` unswizzles on upload | fixed: `xbox_unswizzle_rect` into the transfer buffer in `ddg_tex_upload` (both first upload and re-upload) |
 | 4 | frame dumps | `DAH_GPU_DUMP` writes all-black frames while the window shows a picture | gpu1 run | open: blocks pixel comparison |
 
@@ -37,6 +38,29 @@ title correctly.
 appears, the ground lost its pink cast. Still wrong: the player character (black shapes
 only), a black vertical bar, a black square above the character. fps unchanged (log
 counter ~6.5-7; the window title's 13.9 counts differently).
+
+## Against xemu, same spot in the farm (user's xemu capture, 12-04)
+
+`docs/img/gpu-farm-xemu-vs-ours-2026-12-04.png` (left xemu, right ours, after fixes 1-3, 7):
+
+| element | xemu | ours | suspect |
+|---|---|---|---|
+| ground | dirt texture, grass patches, shadows | flat grey-violet, one noise-like layer | multi-texture terrain: stages 1-3 (finding 5) |
+| player character | fully textured | black fragments only | skinned mesh; textures/stage setup |
+| lighting | warm sunset tint | cool, desaturated | vertex colour / v1 / combiner constants / fog |
+| HUD bars (health, top-right) | framed, green bar | frame missing, red bar only | texture missing on HUD quads |
+| HUD icons | dim, translucent | bright, opaque | alpha / blend on those quads |
+| radar circle | drawn | missing (only diamond + arrow) | texture missing |
+| tractor beam | translucent purple glow | opaque dark-purple bar | blend mode or texture (additive) |
+| large tree, left | present | missing | -- |
+
+Common thread: textured things come out untextured, black or opaque.
+
+Measured (DAH_GPU_STAT=1, farm): 0 texture skips, 0 batches rejected; **99.5% of batches
+have textures on stages 1-3** (`texs[i].valid` = ever set, not stage enabled). After
+finding 8 (`docs/img/gpu-farm-xemu-before-after-hud-2026-12-04.png`, xemu / before /
+after): HUD bars, radar and beam reticle match xemu. Still wrong: ground, character,
+lighting, beam glow, tree on the left -- the multi-texture / per-stage work (finding 5).
 
 ## Areas still to compare
 

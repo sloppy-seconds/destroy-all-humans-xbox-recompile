@@ -1523,7 +1523,7 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
     SDL_GPUTextureCreateInfo ti;
     int i;
 
-    if (ddg_rt && ddg_rt_va == va && ddg_rt_w == w && ddg_rt_h == h
+    if (ddg_rt && ddg_rt_va == va && ddg_rt_w >= w && ddg_rt_h >= h
         && (ddg_skip_depth || ddg_depth)) {
         if (ddg_cur_idx >= 0)
             ddg_rts[ddg_cur_idx].last_use = ++ddg_rt_tick;
@@ -1531,22 +1531,21 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
     }
     ddg_rt_tick++;
     for (i = 0; i < ddg_rt_n; i++)
-        if (ddg_rts[i].va == va && ddg_rts[i].w == w && ddg_rts[i].h == h) {
+        if (ddg_rts[i].va == va && ddg_rts[i].rt && ddg_rts[i].w >= w && ddg_rts[i].h >= h) {
             ddg_rt = ddg_rts[i].rt; ddg_depth = ddg_rts[i].depth;
-            ddg_rt_va = va; ddg_rt_w = w; ddg_rt_h = h;
+            ddg_rt_va = va; ddg_rt_w = ddg_rts[i].w; ddg_rt_h = ddg_rts[i].h;
             ddg_open_cur = &ddg_rts[i].open;
             ddg_rts[i].draws++;
             ddg_rts[i].last_use = ddg_rt_tick;
             ddg_cur_idx = i;
             return 1;
         }
-    /* No slot for this surface: take a free slot, else the least recently used.
-     * Keyed by (address, size), like the toolkit. NOT evicted by address alone:
-     * this title draws a 640x480 back buffer and a 55x32 surface at the same
-     * address every frame, and dropping one when the other appears recreated
-     * the back buffer several times a frame and lost its contents (6.9 fps,
-     * session log 36). On hardware the small surface writes the corner of the
-     * same memory; we keep them as two textures (docs/gpu-audit.md finding 6).
+    /* No slot holds this surface at this size. One target per ADDRESS: the
+     * caller passes the whole-buffer size (clip origin + clip size), so the
+     * 55x32, 120x107, 574x25... "surfaces" this title used to produce at its
+     * back-buffer addresses were HUD clips of the back buffer itself
+     * (docs/gpu-audit.md findings 6 and 8). Order: regrow the slot already at
+     * this address, else a free slot, else the least recently used.
      * This used to refuse instead once 8 slots were taken, and every draw to the
      * new surface was dropped -- 299,534 refusals in one farm session
      * (docs/gpu-audit.md finding 2). The SDL3 toolkit evicts LRU the same way
@@ -1562,7 +1561,17 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
      * texture sees guest memory. Counted in ddg_n_rt_evict. */
     {
         int slot = -1;
-        if (ddg_rt_n < DDG_RT_MAX)
+        /* Same address, but the clip now reaches further than the target:
+         * regrow it in place to the union. Contents are lost once, on growth;
+         * sizes settle in the first frames. */
+        for (i = 0; i < ddg_rt_n; i++)
+            if (ddg_rts[i].va == va && ddg_rts[i].rt) {
+                slot = i;
+                if (ddg_rts[i].w > w) w = ddg_rts[i].w;
+                if (ddg_rts[i].h > h) h = ddg_rts[i].h;
+                break;
+            }
+        if (slot < 0 && ddg_rt_n < DDG_RT_MAX)
             slot = ddg_rt_n++;
         if (slot < 0) {
             slot = 0;
@@ -1570,7 +1579,14 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
                 if (ddg_rts[i].last_use < ddg_rts[slot].last_use)
                     slot = i;
         }
-        if (ddg_rts[slot].rt) {
+        if (ddg_rts[slot].rt && ddg_rts[slot].va == va) {
+            DDG_LOG("surface 0x%08X grows %ux%u -> %ux%u\n", va,
+                    ddg_rts[slot].w, ddg_rts[slot].h, w, h);
+            if (ddg_rts[slot].rt == ddg_rt) ddg_rt = NULL;
+            if (ddg_rts[slot].depth == ddg_depth) ddg_depth = NULL;
+            ddg_retire_texture(ddg_rts[slot].rt);
+            ddg_retire_texture(ddg_rts[slot].depth);
+        } else if (ddg_rts[slot].rt) {
             if (ddg_n_rt_evict++ < 16)
                 DDG_LOG("surface slot %d: 0x%08X %ux%u (last used %lu calls ago) "
                         "-> 0x%08X %ux%u\n", slot, ddg_rts[slot].va,
@@ -2882,8 +2898,15 @@ void dah_gpu_draw_frame_end(void)
         ddg_rts[i].open = 0;
 }
 
-void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
+void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
 {
+    /* `sc` describes the CLIP rectangle (nv2a_backend.h); vertices are in
+     * whole-buffer pixels. Everything below works on `s`, the same surface
+     * sized to the whole buffer, and only the scissor uses the clip. Sizing
+     * the target from the clip gave every HUD element its own tiny texture
+     * that was never presented (docs/gpu-audit.md finding 8). */
+    Nv2aSurface buf = *sc;
+    const Nv2aSurface *s = &buf;
     SDL_GPUCommandBuffer *cmd;
     SDL_GPURenderPass *rp;
     SDL_GPUGraphicsPipeline *pipe;
@@ -2978,12 +3001,22 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                     ddg_failed, b->count, s->width, s->height); }
         return;
     }
+    {
+        /* Buffer width from the pitch when it is plausible, else as far as the
+         * clip reaches; height as far as the clip reaches (ddg_targets keeps
+         * the largest seen for the address). */
+        uint32_t reach_w = sc->clip_x + sc->width, reach_h = sc->clip_y + sc->height;
+        uint32_t pw = sc->bytes_per_pixel ? sc->pitch / sc->bytes_per_pixel : 0;
+        buf.width  = (pw >= reach_w && pw <= 4096) ? pw : reach_w;
+        buf.height = reach_h;
+    }
     if (!ddg_targets(s->color_va, s->width, s->height)) {
         static int r1 = 0;
         if (!r1) { r1 = 1; DDG_LOG("exit 1: ddg_targets(0x%08X,%u,%u) failed\n",
                                    s->color_va, s->width, s->height); }
         return;                 /* skip this batch; do NOT latch the path off */
     }
+    buf.width = ddg_rt_w; buf.height = ddg_rt_h;   /* the target as it really is */
 
     /* Take this batch's upload slot before anything is staged into it. Blocks
      * only if the GPU has not finished with the slot DDG_RING batches ago. */
@@ -3143,8 +3176,16 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     SDL_SetGPUViewport(rp, &(SDL_GPUViewport){ .x = 0, .y = 0, .w = (float)s->width,
                                                .h = (float)s->height, .min_depth = 0.0f,
                                                .max_depth = 1.0f });
-    SDL_SetGPUScissor(rp, &(SDL_Rect){ .x = 0, .y = 0, .w = (int)s->width,
-                                       .h = (int)s->height });
+    {
+        /* Scissor = the title's clip rectangle, inside the target. */
+        int x0 = (int)sc->clip_x, y0 = (int)sc->clip_y;
+        int x1 = x0 + (int)sc->width, y1 = y0 + (int)sc->height;
+        if (x1 > (int)s->width)  x1 = (int)s->width;
+        if (y1 > (int)s->height) y1 = (int)s->height;
+        if (x0 > x1) x0 = x1;
+        if (y0 > y1) y0 = y1;
+        SDL_SetGPUScissor(rp, &(SDL_Rect){ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });
+    }
     SDL_BindGPUVertexBuffers(rp, 0,
         &(SDL_GPUBufferBinding){ .buffer = ddg_ring[ddg_ring_i].vb, .offset = 0 }, 1);
     if (!ntex && b->texture) {

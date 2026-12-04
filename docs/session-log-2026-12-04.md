@@ -414,3 +414,14 @@ counts are 20 s counts.
   `docs/img/gpu-farm-before-after-2026-12-04.png`.
 - **Negative, mine:** I let several runs go by with the monitor asleep instead of asking
   the user to wake it.
+
+### 37. HUD restored: the back end was sizing targets from the clip rectangle
+
+- User compared against xemu at the same spot: many textures missing.
+- Stats run: 0 texture skips, 0 rejected batches; 99.5% of batches carry stage 1-3
+  textures; and the render-target list showed the back buffers at 120x107, 574x25,
+  135x54... -- HUD clips, each turned into its own never-presented texture.
+- Fix: executor passes `clip_x/clip_y` (submodule); back end keys targets by address,
+  sizes them to the whole buffer, scissors to the clip (as the toolkit's SDL3 renderer).
+- Result (farm, 200 s): HUD bars, radar, beam reticle back, matching xemu; black square
+  above the character gone. 6 targets instead of ~18. fps unchanged.
