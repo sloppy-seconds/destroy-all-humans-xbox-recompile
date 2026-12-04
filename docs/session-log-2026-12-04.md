@@ -345,3 +345,15 @@ counts are 20 s counts.
   attempt, and I briefly read it as a result. Fixed by waiting on the process instead.
 - fps drifted up slightly through the cleanup (7.10-7.30 -> 7.31-7.61). n=2 per step; not
   claimed as an improvement.
+
+### 32. Cleanup finished
+
+- 5b (pushbuffer probes stripped) + override deleted: 7.49 / 7.50 fps, alive.
+- Step 7: 5/5 alive at 420 s. **Not conclusive**: at the old 1-in-7 rate, five clean runs
+  happen ~46% of the time by chance; ~20 are needed for p<0.05.
+- `tools/verify_lift.sh` could not run: the disasm outputs it re-lifts from
+  (`third_party/xboxrecomp/tools/disasm/output/*.json`) are absent; copies exist only in
+  `third_party/xboxrecomp.pre-strip-archive/`. Not regenerated (hard rule 4: re-running the
+  disassembler wipes the 409 applied names). Its question is answered anyway: gen is
+  byte-identical to `f0725c2`, the clean-lift commit. Also noted: the script only fails on
+  *unmarked* edits, so it would have passed the always-on watch probe, which was marked.
