@@ -77,3 +77,6 @@ references
 /*.bmp
 # archived submodule history from before the fresh-upstream rebase; contains DAH RE artifacts, never commit
 /third_party/xboxrecomp.pre-strip-archive/
+
+# In-game screenshots (F12, DAH_SHOT_DIR default)
+screenshots/

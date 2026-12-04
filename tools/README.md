@@ -15,6 +15,18 @@ untracked and unfindable.
 
 These two use **different key sequences**. The farm script will not start a new game.
 
+## GPU renderer: pictures and frame rate (headless)
+
+| Script | What it does |
+|---|---|
+| `gpu_shots.sh <out> [secs...]` | Farm path on the GPU renderer, headless; the game saves `shot<secs>.png` itself. `GPU_DRAW=0` CPU rasteriser, `EXTRA_KEYS` extra input (jetpack: `z@160000-160150,z@160350-164000`), `EXTRA_ENV`, `WINDOW=1`. |
+| `bench_farm.sh <out> [T0] [T1]` | Farm frame rate, flips between T0 and T1, headless (`WINDOW=1` for the old windowed number, which the compositor throttles). |
+
+GPU diagnostics worth knowing (in `src/dah_gpu_draw.c`): `DAH_GPU_BATCH_AT=<secs>` logs
+every batch of one frame (state, combiner, stages, screen bbox, first vertex);
+`DAH_GPU_HIDE_TEX=<va>` drops batches using that texture; `DAH_GPU_STAT=1` adds
+texture skips by format.
+
 ## Level-load / stall diagnosis
 
 | Script | What it does |

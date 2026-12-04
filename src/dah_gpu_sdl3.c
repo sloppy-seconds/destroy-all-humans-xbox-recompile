@@ -26,6 +26,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <SDL3/SDL.h>
@@ -85,6 +87,19 @@ static size_t s_snap_sz;
 static uint32_t s_snap_w, s_snap_h;
 static pthread_mutex_t s_snap_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/* Screenshots from the game itself, as PNG, out of the snapshot above -- the
+ * frame exactly as it is about to be presented, with no compositor, focus or
+ * desktop involved, and with or without a window.
+ *   DAH_SHOT_DIR=<dir> DAH_SHOT_AT=40,150,200   seconds after start-up: the
+ *       first flip at or after each time is saved as <dir>/shot<secs>.png
+ *   F12 in the window saves <dir or "screenshots">/f12-<n>.png */
+#define SHOT_MAX 32
+static double s_shot_at[SHOT_MAX];
+static int s_nshots, s_shot_next;
+static volatile int s_shot_req;
+static char s_shot_dir[256];
+static double s_t0;
+
 /* ---- device ---------------------------------------------------------- */
 
 static int gpu_init_inner(void)
@@ -96,10 +111,15 @@ static int gpu_init_inner(void)
         return 1;
     }
     if (!SDL_Init(SDL_INIT_VIDEO)) {
-        fprintf(stderr, "[GPU] SDL_Init(VIDEO) failed (%s); trying dummy driver\n",
+        /* No display (headless). "offscreen" still offers Vulkan, which the
+         * GPU device needs; "dummy" does not, so it is the last resort. */
+        fprintf(stderr, "[GPU] SDL_Init(VIDEO) failed (%s); trying offscreen driver\n",
                 SDL_GetError());
-        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
         if (!SDL_Init(SDL_INIT_VIDEO)) {
+            SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+        }
+        if (!SDL_WasInit(SDL_INIT_VIDEO) && !SDL_Init(SDL_INIT_VIDEO)) {
             fprintf(stderr, "[GPU] SDL_Init failed again (%s); back end disabled\n",
                     SDL_GetError());
             s_dead = 1;
@@ -444,6 +464,89 @@ static uint32_t env_u32(const char *name, uint32_t dflt)
     return (uint32_t)strtoul(e, NULL, 0);
 }
 
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static void shots_load(void)
+{
+    const char *d = getenv("DAH_SHOT_DIR");
+    const char *at = getenv("DAH_SHOT_AT");
+    snprintf(s_shot_dir, sizeof s_shot_dir, "%s", d && *d ? d : "screenshots");
+    while (at && *at && s_nshots < SHOT_MAX) {
+        char *end;
+        double t = strtod(at, &end);
+        if (end == at)
+            break;
+        s_shot_at[s_nshots++] = t;
+        at = (*end == ',') ? end + 1 : end;
+    }
+    if (s_nshots)
+        fprintf(stderr, "[SHOT] %d timed screenshots armed into %s/\n",
+                s_nshots, s_shot_dir);
+}
+
+/* Called with s_snap_mu held, right after the snapshot was refreshed. */
+static void shot_save_locked(const char *name)
+{
+    char path[512];
+    SDL_Surface *sf;
+    if (!s_snap || !s_snap_w || !s_snap_h)
+        return;
+    mkdir(s_shot_dir, 0755);
+    snprintf(path, sizeof path, "%s/%s.png", s_shot_dir, name);
+    /* The snapshot is B,G,R,X in memory (B8G8R8A8 on the GPU path, X8R8G8B8
+     * guest surfaces on the CPU path); alpha is not meaningful, so XRGB. */
+    sf = SDL_CreateSurfaceFrom((int)s_snap_w, (int)s_snap_h,
+                               SDL_PIXELFORMAT_XRGB8888, s_snap,
+                               (int)s_snap_w * 4);
+    if (sf && SDL_SavePNG(sf, path))
+        fprintf(stderr, "[SHOT] %s (%ux%u) at %.1fs\n", path, s_snap_w,
+                s_snap_h, now_s() - s_t0);
+    else
+        fprintf(stderr, "[SHOT] %s failed: %s\n", path, SDL_GetError());
+    SDL_DestroySurface(sf);
+    /* DAH_SHOT_VA=0x80DBE000[:w:h:pitch] also saves that guest surface as it is
+     * in guest memory right now (A8R8G8B8, alpha kept), to see what a texture
+     * the title copied for itself actually contains. Default 640x480. */
+    {
+        const char *va_s = getenv("DAH_SHOT_VA");
+        if (va_s && *va_s) {
+            unsigned va = 0, w = 640, h = 480, pitch = 0;
+            sscanf(va_s, "%x:%u:%u:%u", &va, &w, &h, &pitch);
+            if (!pitch)
+                pitch = w * 4;
+            snprintf(path, sizeof path, "%s/%s-va%08X.png", s_shot_dir, name, va);
+            sf = SDL_CreateSurfaceFrom((int)w, (int)h, SDL_PIXELFORMAT_ARGB8888,
+                                       GUEST_PTR(va), (int)pitch);
+            if (sf && SDL_SavePNG(sf, path))
+                fprintf(stderr, "[SHOT] %s (guest 0x%08X %ux%u)\n", path, va, w, h);
+            SDL_DestroySurface(sf);
+        }
+    }
+}
+
+static void shot_maybe_locked(void)
+{
+    double t = now_s() - s_t0;
+    while (s_shot_next < s_nshots && t >= s_shot_at[s_shot_next]) {
+        char name[64];
+        snprintf(name, sizeof name, "shot%g", s_shot_at[s_shot_next]);
+        s_shot_next++;
+        shot_save_locked(name);
+    }
+    if (s_shot_req) {
+        static int n;
+        char name[64];
+        s_shot_req = 0;
+        snprintf(name, sizeof name, "f12-%d-%ld", ++n, (long)time(NULL));
+        shot_save_locked(name);
+    }
+}
+
 /* Live keyboard. The toolkit maps Win32 virtual-key codes to Xbox buttons
  * (RECOMP_KEYBOARD=1) but nothing feeds it on POSIX -- the note in
  * win32_compat.c:1878 says it is waiting on the window port. This is that
@@ -584,7 +687,10 @@ static void pump_keys(void)
                         (unsigned)ev.key.key, vk,
                         ev.type == SDL_EVENT_KEY_DOWN ? "down" : "up");
             }
-            if (vk) {
+            if (ev.key.key == SDLK_F12) {
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat)
+                    s_shot_req = 1;     /* saved at the next flip */
+            } else if (vk) {
                 xbox_InputKeySet(vk, ev.type == SDL_EVENT_KEY_DOWN);
             }
         } else if (ev.type == SDL_EVENT_QUIT ||
@@ -953,6 +1059,7 @@ static void dah_flip(void)
                 }
             }
             dah_gpu_draw_dump();
+            shot_maybe_locked();
             s_new_frame = 1;
         }
         pthread_mutex_unlock(&s_snap_mu);
@@ -973,9 +1080,25 @@ static void dah_flip(void)
         }
         s_snap_w = w;
         s_snap_h = h;
+        shot_maybe_locked();
         s_new_frame = 1;
     }
     pthread_mutex_unlock(&s_snap_mu);
+}
+
+/* No window (DAH_GPU_NOWIN=1, headless runs): scripted keys still need
+ * applying, and the window thread is what normally does it. */
+static void *keys_thread(void *arg)
+{
+    (void)arg;
+    keys_load();
+    if (!s_nkeys)
+        return NULL;
+    for (;;) {
+        keys_apply((unsigned long)SDL_GetTicks());
+        SDL_Delay(8);
+    }
+    return NULL;
 }
 
 static const Nv2aBackend dah_backend = {
@@ -1001,6 +1124,8 @@ void dah_gpu_sdl3_start(void)
         return;
     }
     s_enabled = 1;
+    s_t0 = now_s();
+    shots_load();
     if (env_u32("DAH_GPU_DRAW", 0) && gpu_init() && dah_gpu_draw_init(s_dev)) {
         s_writeback = env_u32("DAH_GPU_WRITEBACK", 0);
         nv2a_backend_register(&dah_backend_gpu);
@@ -1012,6 +1137,12 @@ void dah_gpu_sdl3_start(void)
     if (!env_u32("DAH_GPU_NOWIN", 0)) {
         pthread_t th;
         if (pthread_create(&th, NULL, win_thread, NULL) == 0) {
+            pthread_detach(th);
+        }
+    } else {
+        pthread_t th;
+        gpu_init();     /* SDL's clock for the key times, as in the window */
+        if (pthread_create(&th, NULL, keys_thread, NULL) == 0) {
             pthread_detach(th);
         }
     }

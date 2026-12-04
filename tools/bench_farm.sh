@@ -23,9 +23,20 @@ pkill -x dah_recomp 2>/dev/null; sleep 1
 K="enter@15000-15200,enter@25000-25200,enter@35000-35200"
 for t in $(seq 45 5 120); do K="$K,z@${t}000-${t}300"; done
 
-env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
-  SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore \
-  DAH_GPU_SDL3=1 RECOMP_VBLANK=immediate \
+# Headless, GPU-drawn, no window. Measured 12-04, in this script's unit (flips/s):
+# ~7.3 in a desktop window against ~25.5 headless -- the compositor throttles a
+# window nobody is looking at. RECOMP_VBLANK=immediate vs default made no
+# difference headless. NB the log's own "N fps" line is a different measure
+# (about half this number); compare like with like. WINDOW=1 for the old
+# windowed measurement.
+if [ "${WINDOW:-0}" = 1 ]; then
+  DISP="XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 SDL_VIDEODRIVER=wayland"
+else
+  DISP="-u WAYLAND_DISPLAY -u DISPLAY RECOMP_HEADLESS=1 DAH_GPU_NOWIN=1"
+fi
+# shellcheck disable=SC2086
+env $DISP SDL_ASSERT=ignore \
+  DAH_GPU_SDL3=1 DAH_GPU_DRAW=${GPU_DRAW:-1} \
   RECOMP_MISSING_FILES=1 DAH_KEYS="$K" ${EXTRA_ENV:-} \
   DAH_INTRO=0 ./build/dah_recomp >"$OUT/log" 2>&1 </dev/null &
 PID=$!

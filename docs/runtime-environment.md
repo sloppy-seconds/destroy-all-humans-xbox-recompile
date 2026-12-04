@@ -55,6 +55,29 @@ The pattern, every time:
 
 ## Screenshots on this runtime
 
+**Prefer the game's own screenshots (since 12-04).** The SDL3 back end writes PNGs
+of the frame it is about to present, with or without a window and with no
+display at all:
+
+```bash
+DAH_SHOT_DIR=/var/tmp/<dir> DAH_SHOT_AT=40,150,200   # seconds after start-up
+DAH_SHOT_VA=0x80DBE000[:w:h:pitch]   # also save that guest surface, alpha kept
+```
+
+`tools/gpu_shots.sh` runs the farm path headless with these (`GPU_DRAW=0` for the
+CPU rasteriser, `EXTRA_KEYS` for extra input, `WINDOW=1` for a desktop window).
+F12 in the game window saves a shot to `screenshots/` (or `DAH_SHOT_DIR`).
+Headless means `-u WAYLAND_DISPLAY -u DISPLAY RECOMP_HEADLESS=1
+DAH_GPU_NOWIN=1`: SDL falls back to its `offscreen` driver, which still has
+Vulkan, and scripted `DAH_KEYS` run on their own thread. Everything below is
+the desktop route, still needed only for things outside the game's frame.
+
+Frame rates: on the farm a desktop window scored ~7.3 flips/s against ~25.5
+headless (12-04, `bench_farm.sh`'s unit; the compositor throttles a window nobody
+is looking at), so benchmark headless -- `tools/bench_farm.sh` does. The log's
+`[GPU] N fps` line is a different measure, about half the flips/s: never compare
+it with a `bench_farm.sh` score.
+
 The `capture_screenshot` tool **does not work in this session** -- it returns
 `Could not determine a supported screenshot backend for this session Backend:
 unknown`, because the agent shell has no `WAYLAND_DISPLAY` and no
