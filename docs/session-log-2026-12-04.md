@@ -537,3 +537,20 @@ counts are 20 s counts.
 - Result: median pixel 37/38/17 vs xemu 37/37/17; lit grass 53/48/14 vs 51/45/12.
 - Open: dark leaf-like streaks across the top of the jetpack frame at 162 s (seen twice,
   GPU path); possibly the camera inside the tree canopy -- not verified.
+
+### 46. Crackly game audio (2026-12-05)
+
+- User: game audio crackles; the intro movie is fine. A WAV of exactly what the APU
+  hands the device (`RECOMP_AUDIO_WAV`) crackled too, so the mix itself was damaged.
+- Per-voice dumps (`RECOMP_APU_VOICE_DUMP=all`) were clean, and the mixbins were
+  non-zero on every rendered frame, but `ep_frame_div` ran ahead of the rendered
+  frames: lightweight (silent) frames. 11-89% of the 32-sample slices in the mix were
+  digital zero (100 s / 150 s headless farm runs).
+- Cause: DirectSound's SSL routine stops the sequencer (SECTL 0x07) and restarts it
+  (0x0F) every 43 ms; ours takes 5-20 ms (histogram: none under 5 ms), and the APU
+  frame thread held only 5 ms before playing silence.
+- Fix: hold 50 ms (submodule `ffef4b8`, `RECOMP_APU_SEQ_HOLD_MS`), and an 85 ms device
+  queue (`src/main.c`: `RECOMP_AUDIO_BUF_COUNT=8` default). 150 s headless: silent
+  slices 0%; host starves 364 (4.8 s) before, 502 (6.9 s) with the hold alone, 5
+  (68 ms) with both. User confirmed by ear: "sounds much better".
+- Open: why the restart takes 5-20 ms (likely interrupt/DPC delivery latency).

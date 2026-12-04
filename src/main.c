@@ -719,6 +719,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         else if (!strcmp(kb, "0")) unsetenv("RECOMP_KEYBOARD");
     }
 
+    /* Audio queue: 8 x 512 samples (85 ms) rather than the toolkit's 4 (43 ms).
+     * DirectSound's sample-limit routine stops the APU sequencer every 43 ms
+     * and the recompiled routine takes 5-20 ms to start it again; the APU
+     * frame thread now waits for it (third_party apu_core.c, seq hold)
+     * instead of playing silence, and the queue has to cover the wait. 150 s
+     * farm run, headless: 502 host starves (6.9 s of silence) at 4 buffers,
+     * 5 (68 ms) at 8. Set RECOMP_AUDIO_BUF_COUNT to override. */
+    setenv("RECOMP_AUDIO_BUF_COUNT", "8", 0);
+
     /* Unbuffered output for immediate visibility during debugging */
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
