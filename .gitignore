@@ -80,3 +80,6 @@ references
 
 # In-game screenshots (F12, DAH_SHOT_DIR default)
 screenshots/
+
+# Render-target / frame dumps written to the working directory by debug runs
+/*.ppm

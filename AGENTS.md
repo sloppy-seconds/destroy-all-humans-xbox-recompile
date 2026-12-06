@@ -165,8 +165,8 @@ still has data; positive and climbing means it is running dry.
 
 ## Running the game
 
-`DAH_GPU_SDL3=1` **without** `DAH_GPU_DRAW=1`. Full command, the two rasterizer
-traps, and the `RECOMP_VBLANK=paced` warning: **`docs/rasterizer-paths.md`**.
+`tools/play.sh` (`DAH_GPU_SDL3=1 DAH_GPU_DRAW=1`, flip pacing on by default). Full
+command, the two rasterizer traps, and the vblank-pacing notes: **`docs/rasterizer-paths.md`**.
 
 Repro drivers: `tools/run_newgame.sh` (PRESS START → NEW GAME) and
 `tools/run_farm.sh` (LOAD GAME → Turnipseed Farm). They use **different key
@@ -183,4 +183,8 @@ sequences**.
 | `docs/apu-list-corruption.md` | the pushbuffer header-mask investigation, in full |
 | `docs/gpu-diagnostics.md`, `docs/gpu-device-loss-plan.md`, `docs/posix-nv2a-port.md` | GPU work |
 | `docs/boot-freeze-bink-audio.md`, `docs/level-load-stall.md`, `docs/newgame-plan.md`, `docs/arena-double-booking.md`, `docs/unresolved-icall-0013F420.md` | specific investigations |
+| `docs/routines/README.md` | readable-C work plan: procedure, per-routine checklists, shadow harness (`src/readable/`) |
+| `docs/release-builds-plan.md` | self-contained Linux/Windows/macOS releases: only the OS, a GPU driver and the player's disc |
+| `docs/graphics-improvement-plan.md` | mipmaps, anisotropic filtering, internal resolution, MSAA, post, LOD: each a switch, off = today's output |
+| `docs/macos-build-plan.md` | Apple Silicon build: what already works, phases with checklists |
 | `docs/HANDOFF.md` | where things stand when a session ends |
