@@ -1,0 +1,937 @@
+/*
+ * Small methods on game objects: accessors, constructors, flag updates.
+ * Struct layouts below are partial -- only the fields these routines touch,
+ * named for what they do here; unknown neighbours are padding. Names are ours.
+ */
+#include "readable.h"
+#include <string.h>
+
+/* ---------------------------------------------------------------- a stack of
+ * "current" values, ten deep, kept in the object the global at 0x00250A9C
+ * points to: entries at +0xD0, the top index at +0xF8 (-1 = empty), and a
+ * copy of the top value at +0xFC. */
+#define CONTEXT_OWNER_VA 0x00250A9Cu
+
+typedef struct {
+    uint8_t  unknown_0x00[0xD0];
+    uint32_t entries[10];        /* +0xD0 */
+    int32_t  top;                /* +0xF8 */
+    uint32_t current;            /* +0xFC */
+} ContextStack;
+
+static uint32_t context_owner(void) { return GUEST_U32(CONTEXT_OWNER_VA); }
+
+/* 0x000D8120: push `value` (ecx). When the stack is full the value replaces
+ * nothing but still becomes current. Returns (eax) the owner object. */
+static uint32_t context_push(uint32_t value)
+{
+    ContextStack *s = GUEST(ContextStack, context_owner());
+    if (s->top < 9) {
+        s->top++;
+        s->entries[s->top] = value;
+    }
+    s->current = value;
+    return context_owner();
+}
+
+/* 0x000D8160: pop; current becomes the new top, or 0 when the stack empties.
+ * Popping an empty stack does nothing. Returns (eax) the owner object. */
+static uint32_t context_pop(void)
+{
+    ContextStack *s = GUEST(ContextStack, context_owner());
+    if (s->top >= 0) {
+        s->top--;
+        s->current = (s->top < 0) ? 0 : s->entries[s->top];
+    }
+    return context_owner();
+}
+
+void objects_glue_context_push(void) { g_eax = context_push(g_ecx); guest_return(0); }
+void objects_glue_context_pop(void)  { g_eax = context_pop(); guest_return(0); }
+
+int objects_writes_context(GuestRange *out, int max)
+{
+    if (max < 1) return 0;
+    out[0].va = context_owner() + 0xD0; out[0].len = 0x30;
+    return 1;
+}
+
+/* ---------------------------------------------------------------- globals */
+
+/* 0x00089840 / 0x00132020 / 0x00132050 / 0x000D8330: values reached through
+ * globals; what the objects are is not yet known. */
+void objects_glue_global_249ae4(void)         { g_eax = GUEST_U32(0x00249AE4u); guest_return(0); }
+void objects_glue_global_286884_field_0(void) { g_eax = GUEST_U32(GUEST_U32(0x00286884u)); guest_return(0); }
+void objects_glue_global_286884_field_c(void) { g_eax = GUEST_U32(GUEST_U32(0x00286884u) + 0x0Cu); guest_return(0); }
+void objects_glue_global_250aa0_field_28(void){ g_eax = GUEST_U32(GUEST_U32(0x00250AA0u) + 0x28u); guest_return(0); }
+
+/* ---------------------------------------------------------------- accessors */
+
+/* 0x000BAF50: copy the byte at +0x29 of the attached object (+0x44) into
+ * *out, or 0 when nothing is attached. Returns out. */
+void objects_glue_attached_byte_29(void)
+{
+    uint32_t attached = GUEST_U32(g_ecx + 0x44u);
+    uint32_t out = guest_arg(0);
+    *GUEST(uint8_t, out) = attached ? *GUEST(uint8_t, attached + 0x29u) : 0;
+    g_eax = out;
+    guest_return(4);
+}
+
+int objects_writes_arg0_byte(GuestRange *out, int max)
+{
+    if (max < 1) return 0;
+    out[0].va = guest_arg(0); out[0].len = 1;
+    return 1;
+}
+
+/* 0x000817C0: this->+0x130->+0x48. */
+void objects_glue_field_130_48(void) { g_eax = GUEST_U32(GUEST_U32(g_ecx + 0x130u) + 0x48u); guest_return(0); }
+
+/* 0x00082550: 1 when the dwords at +0x30 and +0x34 are equal, else 0. */
+void objects_glue_fields_30_34_equal(void)
+{
+    g_eax = GUEST_U32(g_ecx + 0x30u) == GUEST_U32(g_ecx + 0x34u);
+    guest_return(0);
+}
+
+/* 0x000CE640: index of `value` among the 256 dwords at +0x2C04, or -1. */
+void objects_glue_find_in_table_2c04(void)
+{
+    uint32_t value = guest_arg(0);
+    const uint32_t *table = GUEST(const uint32_t, g_ecx + 0x2C04u);
+    int32_t i;
+    for (i = 0; i < 256; i++)
+        if (table[i] == value)
+            break;
+    g_eax = (i < 256) ? (uint32_t)i : 0xFFFFFFFFu;
+    guest_return(4);
+}
+
+/* ---------------------------------------------------------------- setters */
+
+/* 0x00035020: store two values at +0x74 and +0x78. eax is left = the first. */
+void objects_glue_set_74_78(void)
+{
+    uint32_t a = guest_arg(0), b = guest_arg(1);
+    GUEST_U32(g_ecx + 0x74u) = a;
+    GUEST_U32(g_ecx + 0x78u) = b;
+    g_eax = a;
+    guest_return(8);
+}
+int objects_writes_74_78(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx + 0x74; out[0].len = 8; return 1; }
+
+/* 0x000CFCE0: on the object at +4: in the 16-bit flags at +0x46, clear bit 8
+ * and set bit 2. Returns that object. */
+void objects_glue_flags_46_update(void)
+{
+    uint32_t target = GUEST_U32(g_ecx + 4u);
+    uint16_t *flags = GUEST(uint16_t, target + 0x46u);
+    *flags = (uint16_t)((*flags & 0xFEFFu) | 4u);
+    g_eax = target;
+    guest_return(0);
+}
+int objects_writes_flags_46(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = GUEST_U32(g_ecx + 4) + 0x46; out[0].len = 2; return 1; }
+
+/* 0x000CFD00: on the object at +4: kind (16 bits at +0x44) = 3, and the
+ * 3-float vector at +4 = *v. eax is left pointing at that vector. */
+void objects_glue_set_kind3_vector(void)
+{
+    uint32_t target = GUEST_U32(g_ecx + 4u);
+    const uint32_t *v = GUEST(const uint32_t, guest_arg(0));
+    uint32_t *dst = GUEST(uint32_t, target + 4u);
+    *GUEST(uint16_t, target + 0x44u) = 3;
+    dst[0] = v[0];
+    dst[1] = v[1];
+    dst[2] = v[2];
+    g_eax = target + 4u;
+    guest_return(4);
+}
+int objects_writes_kind3_vector(GuestRange *out, int max)
+{
+    uint32_t t = GUEST_U32(g_ecx + 4);
+    if (max < 2) return 0;
+    out[0].va = t + 4; out[0].len = 12;
+    out[1].va = t + 0x44; out[1].len = 2;
+    return 2;
+}
+
+/* 0x000E27D0: OR `mask` into the flags at +0x2C of this node, then walk up
+ * the parent links (+8) OR-ing in bit 0, stopping at the root or at the first
+ * parent that already has bit 0 -- the usual "mark dirty up to the first
+ * already-dirty ancestor". Returns the last value OR-ed in. */
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t parent;             /* +0x08 */
+    uint8_t  unknown_0x0c[0x20];
+    uint32_t flags;              /* +0x2C */
+} TreeNode;
+
+void objects_glue_mark_up_tree(void)
+{
+    uint32_t mask = guest_arg(0);
+    uint32_t node = g_ecx;
+    for (;;) {
+        TreeNode *n = GUEST(TreeNode, node);
+        n->flags |= mask;
+        node = n->parent;
+        if (!node || (GUEST(TreeNode, node)->flags & 1u))
+            break;
+        mask = 1;
+    }
+    g_eax = mask;
+    guest_return(4);
+}
+
+int objects_writes_mark_up_tree(GuestRange *out, int max)
+{
+    uint32_t node = g_ecx;
+    int n = 0;
+    while (node && n < max) {                /* this node and its ancestors */
+        out[n].va = node + 0x2C; out[n].len = 4; n++;
+        node = GUEST(TreeNode, node)->parent;
+    }
+    return n;
+}
+
+/* ---------------------------------------------------------------- constructors */
+
+/* 0x000CFB50: vtable 0x00232A14, field +4 = 0. Returns the object. */
+void objects_glue_construct_232a14(void)
+{
+    GUEST_U32(g_ecx) = 0x00232A14u;
+    GUEST_U32(g_ecx + 4u) = 0;
+    g_eax = g_ecx;
+    guest_return(0);
+}
+
+/* 0x0003A510: set the vtable to 0x00228A60 (the base-class step of a
+ * destructor, or a trivial constructor). */
+void objects_glue_set_vtable_228a60(void)
+{
+    GUEST_U32(g_ecx) = 0x00228A60u;
+    guest_return(0);
+}
+
+/* 0x000B8320: vtable 0x00230F20, 16-bit +6 = 1, +8 = 0, +0x0C = argument.
+ * Returns the object. */
+void objects_glue_construct_230f20(void)
+{
+    uint32_t arg = guest_arg(0);
+    *GUEST(uint16_t, g_ecx + 6u) = 1;
+    GUEST_U32(g_ecx + 8u) = 0;
+    GUEST_U32(g_ecx + 0x0Cu) = arg;
+    GUEST_U32(g_ecx) = 0x00230F20u;
+    g_eax = g_ecx;
+    guest_return(4);
+}
+
+/* 0x000C7E80: an empty method taking one stack argument. */
+void objects_glue_nothing_1arg(void) { guest_return(4); }
+
+/* 0x00055CF0: a message handler (this = ecx, message = edx, reply = arg):
+ * messages 0x2C4F6A80 and 0x768FCBA6 answer by setting the two reply bytes to
+ * 1; message 0xC530488B clears the byte at +0x28F; anything else is ignored.
+ * eax is left = the message id, or the reply pointer on the first path. */
+void objects_glue_message_55cf0(void)
+{
+    uint32_t id = GUEST_U32(g_edx + 4u);
+    uint32_t reply = guest_arg(0);
+    g_eax = id;
+    if (id == 0x2C4F6A80u || id == 0x768FCBA6u) {
+        GUEST(uint8_t, reply)[0] = 1;
+        GUEST(uint8_t, reply)[1] = 1;
+        g_eax = reply;
+    } else if (id == 0xC530488Bu) {
+        *GUEST(uint8_t, g_ecx + 0x28Fu) = 0;
+    }
+    guest_return(4);
+}
+
+int objects_writes_message_55cf0(GuestRange *out, int max)
+{
+    uint32_t id = GUEST_U32(g_edx + 4u);
+    if (max < 1) return 0;
+    if (id == 0xC530488Bu) { out[0].va = g_ecx + 0x28F; out[0].len = 1; return 1; }
+    if (id == 0x2C4F6A80u || id == 0x768FCBA6u) { out[0].va = guest_arg(0); out[0].len = 2; return 1; }
+    return 0;
+}
+
+int objects_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
+int objects_writes_ecx_4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 4; return 1; }
+int objects_writes_ecx_8(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 8; return 1; }
+int objects_writes_ecx_16(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 16; return 1; }
+
+/* 0x00052ED0: in the record array at this->+0x28->+8 (0x70-byte records),
+ * field +4 of record `index` when the array exists and the record's first
+ * dword is non-zero; else 0. */
+void objects_glue_record_70_field_4(void)
+{
+    uint32_t records = GUEST_U32(GUEST_U32(g_ecx + 0x28u) + 8u);
+    uint32_t r = 0;
+    if (records) {
+        uint32_t rec = records + guest_arg(0) * 0x70u;
+        if (GUEST_U32(rec))
+            r = GUEST_U32(rec + 4u);
+    }
+    g_eax = r;
+    guest_return(4);
+}
+
+/* 0x00080740: true when the dword at +0x2FC is 0 and the object at
+ * this->+0x138->+0x4C exists with a non-zero +0x2C. The result is in al;
+ * the upper bytes of eax are that object pointer's. */
+void objects_glue_linked_flag_2c(void)
+{
+    uint32_t linked = GUEST_U32(GUEST_U32(g_ecx + 0x138u) + 0x4Cu);
+    uint32_t yes = 0;
+    if (GUEST_U32(g_ecx + 0x2FCu) == 0 && linked)
+        yes = GUEST_U32(linked + 0x2Cu) != 0;
+    g_eax = (linked & ~0xFFu) | yes;
+    guest_return(0);
+}
+
+/* ---------------------------------------------------------------- Lua stack
+ * Type tests on a Lua 4.0 stack slot, written as functions by the title:
+ * each asks the interpreter's type query (0x00190BD0: -1 none, 1 nil, 4
+ * table, ... in Lua 4.0's numbering) and compares. this = lua_State,
+ * the argument = stack index. */
+#define LUA_TYPE_VA      0x00190BD0u
+#define LUA_ISSTRING_VA  0x00190C70u
+#define LUA_UNREF_VA     0x001913F0u
+
+static int32_t lua_type_of(uint32_t L, int32_t index)
+{
+    return (int32_t)guest_call(LUA_TYPE_VA, L, (uint32_t)index, 0, NULL);
+}
+
+void objects_glue_lua_is_nil(void)   { g_eax = lua_type_of(g_ecx, (int32_t)guest_arg(0)) == 1;  guest_return(4); }
+void objects_glue_lua_is_none(void)  { g_eax = lua_type_of(g_ecx, (int32_t)guest_arg(0)) == -1; guest_return(4); }
+void objects_glue_lua_is_table(void) { g_eax = lua_type_of(g_ecx, (int32_t)guest_arg(0)) == 4;  guest_return(4); }
+
+/* 0x00139410: the interpreter's "is string" test (a string or a number),
+ * normalised to 0/1. */
+void objects_glue_lua_is_string(void)
+{
+    g_eax = guest_call(LUA_ISSTRING_VA, g_ecx, guest_arg(0), 0, NULL) != 0;
+    guest_return(4);
+}
+
+/* 0x00139270: release reference `ref` when it is not negative (Lua 4.0
+ * lua_unref): its slot in the reference array (+0x50, 12-byte entries)
+ * joins the free chain whose head is +0x58. eax is unchanged for a
+ * negative ref. */
+void objects_glue_lua_unref(void)
+{
+    int32_t ref = (int32_t)guest_arg(0);
+    if (ref >= 0)
+        guest_call(LUA_UNREF_VA, g_ecx, (uint32_t)ref, 0, NULL);
+    guest_return(4);
+}
+
+int objects_writes_lua_unref(GuestRange *out, int max)
+{
+    int32_t ref = (int32_t)guest_arg(0);
+    if (max < 2 || ref < 0) return 0;
+    out[0].va = g_ecx + 0x58; out[0].len = 4;
+    out[1].va = GUEST_U32(g_ecx + 0x50) + 12u * (uint32_t)ref + 8u; out[1].len = 4;
+    return 2;
+}
+
+/* ---------------------------------------------------------------- Spring */
+
+/* A damped spring pulling `position` toward `target`. */
+typedef struct {
+    float position;              /* +0x00 */
+    float target;                /* +0x04 */
+    float velocity;              /* +0x08 */
+    float acceleration;          /* +0x0C */
+    float stiffness;             /* +0x10 */
+    float damping;               /* +0x14 */
+} Spring;
+
+/* 0x0005BEB0: one step of length dt (x87). With `pulling` the spring force
+ * is stiffness * (target - position), else none; damping is subtracted.
+ * Then velocity += a dt and position += (v + a dt / 2) dt -- where v is the
+ * new velocity at x87 precision (the original keeps it in a register),
+ * while a is read back as the stored float. */
+static void spring_step(Spring *s, float dt, int pulling)
+{
+    double a, v, p;
+    if (pulling)
+        s->acceleration = (float)x87_round(x87_round((double)s->target - (double)s->position)
+                                           * (double)s->stiffness);
+    else
+        s->acceleration = 0.0f;
+    a = x87_round((double)s->acceleration - x87_round((double)s->damping * (double)s->velocity));
+    s->acceleration = (float)a;
+    v = x87_round(x87_round(a * (double)dt) + (double)s->velocity);
+    s->velocity = (float)v;
+    p = x87_round(x87_round((double)dt * (double)s->acceleration) * 0.5);
+    p = x87_round(x87_round(p + v) * (double)dt);
+    s->position = (float)x87_round(p + (double)s->position);
+}
+
+void objects_glue_spring_step(void)
+{
+    spring_step(GUEST(Spring, g_ecx), *GUEST(float, g_esp + 4), *GUEST(uint8_t, g_esp + 8) != 0);
+    guest_return(8);
+}
+
+int objects_writes_spring(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 0x10; return 1; }
+
+/* ------------------------------------------------- batch 11: small methods */
+
+/* 0x0004A330: the byte at +0x5C. Only al is loaded; the rest of eax is
+ * whatever the caller left there. */
+void objects_glue_byte_5c(void)
+{
+    g_eax = (g_eax & ~0xFFu) | *GUEST(uint8_t, g_ecx + 0x5C);
+    guest_return(0);
+}
+
+/* 0x00047260: copy a 0x38-byte record field by field. The field at +0x24
+ * is a 16-bit value: bytes +0x26/+0x27 (padding) are not copied. Returns
+ * this (the destination). */
+typedef struct {
+    uint32_t words_00[9];        /* +0x00 .. +0x20 */
+    uint16_t short_24;           /* +0x24 */
+    uint16_t pad_26;             /* +0x26: left alone */
+    uint32_t words_28[4];        /* +0x28 .. +0x34 */
+} Record38;
+
+static void record38_copy(Record38 *dst, const Record38 *src)
+{
+    for (int i = 0; i < 9; i++) dst->words_00[i] = src->words_00[i];
+    dst->short_24 = src->short_24;
+    for (int i = 0; i < 4; i++) dst->words_28[i] = src->words_28[i];
+}
+
+void objects_glue_record38_copy(void)
+{
+    record38_copy(GUEST(Record38, g_ecx), GUEST(Record38, guest_arg(0)));
+    g_eax = g_ecx;
+    guest_return(4);
+}
+
+int objects_writes_ecx_38(GuestRange *out, int max)
+{
+    if (max < 1) return 0;
+    out[0].va = g_ecx; out[0].len = 0x38;
+    return 1;
+}
+
+/* 0x000E2300: constructor of a class with vtable 0x00234308. Zeroes the
+ * header, copies three floats from globals 0x00278BEC.. (runtime data, so
+ * copied as bits, not as constants), sets two scales to 1 and an index to
+ * -1. Fields +0x34/+0x38 and +0x50..+0xCF are not touched. Returns this. */
+#define CONSTRUCT_E2300_VTABLE 0x00234308u
+#define CONSTRUCT_E2300_DEFAULTS 0x00278BECu
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t zero_04[7];         /* +0x04 .. +0x1C */
+    uint32_t defaults_20[3];     /* +0x20: from the globals, float bits */
+    uint32_t kind_2c;            /* +0x2C: 2 */
+    float    scale_30;           /* +0x30: 1.0 */
+    uint32_t unknown_0x34[2];
+    int32_t  index_3c;           /* +0x3C: -1 */
+    float    zero_40, zero_44;   /* +0x40, +0x44 */
+    float    scale_48;           /* +0x48: 1.0 */
+    float    zero_4c;            /* +0x4C */
+    uint8_t  unknown_0x50[0x80];
+    float    zero_d0;            /* +0xD0 */
+    uint16_t id_d4;              /* +0xD4: 0xFFFF */
+    uint8_t  unknown_0xd6[6];
+    uint32_t zero_dc, zero_e0;   /* +0xDC, +0xE0 */
+} ObjectE2300;
+
+static void construct_e2300(ObjectE2300 *o)
+{
+    const uint32_t *defaults = GUEST(uint32_t, CONSTRUCT_E2300_DEFAULTS);
+    o->zero_04[0] = 0;
+    o->vtable = CONSTRUCT_E2300_VTABLE;
+    for (int i = 1; i < 7; i++) o->zero_04[i] = 0;
+    for (int i = 0; i < 3; i++) o->defaults_20[i] = defaults[i];
+    o->kind_2c = 2;
+    o->scale_30 = 1.0f;
+    o->index_3c = -1;
+    o->zero_40 = 0.0f;
+    o->zero_44 = 0.0f;
+    o->scale_48 = 1.0f;
+    o->zero_4c = 0.0f;
+    o->zero_d0 = 0.0f;
+    o->id_d4 = 0xFFFF;
+    o->zero_dc = 0;
+    o->zero_e0 = 0;
+}
+
+void objects_glue_construct_e2300(void)
+{
+    construct_e2300(GUEST(ObjectE2300, g_ecx));
+    g_eax = g_ecx;
+    g_ecx = 0;
+    guest_return(0);
+}
+
+int objects_writes_construct_e2300(GuestRange *out, int max)
+{
+    if (max < 2) return 0;
+    out[0].va = g_ecx;        out[0].len = 0x50;
+    out[1].va = g_ecx + 0xD0; out[1].len = 0x14;
+    return 2;
+}
+
+/* --------------------------------------- batch 12: an entity kind table */
+
+/* The kind table at 0x0027E740: 20-byte entries whose first field points at
+ * a record with its kind at +0x10. An id is a signed 16-bit index; negative
+ * ids and ids with bit 0x4000 set are not in the table. */
+#define KIND_TABLE 0x0027E740u
+
+/* 0x000E62E0 (kind 3) and 0x000E6310 (kind 2): does id name a table entry
+ * of that kind? Returned in al; the "not in the table" path clears only al
+ * and leaves the rest of eax as the caller had it, so this takes eax and
+ * returns the whole register. */
+static uint32_t kind_is(uint16_t id, uint32_t kind, uint32_t eax)
+{
+    if ((int16_t)id < 0 || (id & 0x4000))
+        return eax & ~0xFFu;
+    {
+        uint32_t record = GUEST_U32(KIND_TABLE + 20u * (uint32_t)(int32_t)(int16_t)id);
+        return GUEST_U32(record + 0x10) == kind;
+    }
+}
+
+void objects_glue_kind_is_3(void) { g_eax = kind_is((uint16_t)g_ecx, 3, g_eax); guest_return(0); }
+void objects_glue_kind_is_2(void) { g_eax = kind_is((uint16_t)g_ecx, 2, g_eax); guest_return(0); }
+
+/* 0x000EA010: register `item` with a manager and choose the manager's mode
+ * byte (+0x40) from the item's flags. An item not yet registered (slot
+ * index 0xFFFF at +0x88) gets the next slot: its pointer goes into the
+ * manager's slot table and the slot count grows. The manager remembers the
+ * item's slot (+0x3C). Then, by the item's flags (+0x7C):
+ *   0x80000            -> mode 8
+ *   otherwise the requested mode, unless one of these holds:
+ *     the item's id is of kind 3 and flag 0x40000 is clear, or
+ *     flag 0x700 is set, or its value at +0x68 is below 1.0;
+ *   then 0x800 -> mode 0, 0x700 -> mode 6, an id not of kind 2 -> mode 6,
+ *   else the requested mode.
+ * eax is left as the original leaves it (see the returns). */
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint16_t current_slot;       /* +0x3C */
+    uint8_t  unknown_0x3e[2];
+    uint8_t  mode;               /* +0x40 */
+    uint8_t  unknown_0x41[0x23];
+    uint32_t slots;              /* +0x64: Item*[] */
+    uint8_t  unknown_0x68[0x1C];
+    uint16_t slot_count;         /* +0x84 */
+} ItemManager;
+
+typedef struct {
+    uint8_t  unknown_0x00[0x68];
+    float    level;              /* +0x68 */
+    uint32_t id;                 /* +0x6C: the low 16 bits are the kind-table id */
+    uint8_t  unknown_0x70[0x0C];
+    uint32_t flags;              /* +0x7C */
+    uint8_t  unknown_0x80[8];
+    uint16_t slot;               /* +0x88: 0xFFFF until registered */
+} Item;
+
+enum { ITEM_FORCE_8 = 0x80000, ITEM_KIND3_OK = 0x40000, ITEM_ZERO = 0x800, ITEM_SIX = 0x700 };
+
+static uint32_t item_register(ItemManager *m, uint32_t item_va, uint8_t requested, uint32_t eax)
+{
+    Item *item = GUEST(Item, item_va);
+    if (item->slot == 0xFFFF) {
+        eax = (eax & 0xFFFF0000u) | m->slot_count;
+        item->slot = m->slot_count;
+        GUEST_U32(m->slots + 4u * m->slot_count) = item_va;
+        m->slot_count++;
+    }
+    eax = (eax & 0xFFFF0000u) | item->slot;
+    m->current_slot = item->slot;
+    if (item->flags & ITEM_FORCE_8) {
+        m->mode = 8;
+        return eax;
+    }
+    eax = kind_is((uint16_t)item->id, 3, eax);
+    if ((eax & 0xFF) && !(item->flags & ITEM_KIND3_OK)) {
+        eax = item->flags;
+    } else {
+        eax = item->flags;
+        if (!(eax & ITEM_SIX) && !(1.0f > item->level)) {
+            m->mode = requested;         /* includes an unordered (NaN) level */
+            return eax;
+        }
+    }
+    if (eax & ITEM_ZERO) { m->mode = 0; return eax; }
+    if (eax & ITEM_SIX)  { m->mode = 6; return eax; }
+    eax = kind_is((uint16_t)item->id, 2, eax);
+    m->mode = (eax & 0xFF) ? requested : 6;
+    return eax;
+}
+
+void objects_glue_item_register(void)
+{
+    g_eax = item_register(GUEST(ItemManager, g_ecx), guest_arg(0), (uint8_t)guest_arg(1), g_eax);
+    guest_return(8);
+}
+
+int objects_writes_item_register(GuestRange *out, int max)
+{
+    uint32_t item = guest_arg(0);
+    ItemManager *m = GUEST(ItemManager, g_ecx);
+    int n = 0;
+    if (max < 3) return -1;
+    out[n].va = g_ecx + 0x3C; out[n].len = 0x84 + 2 - 0x3C; n++;
+    out[n].va = item + 0x88;  out[n].len = 2; n++;
+    if (GUEST(Item, item)->slot == 0xFFFF) {
+        out[n].va = m->slots + 4u * m->slot_count; out[n].len = 4; n++;
+    }
+    return n;
+}
+
+/* ------------------------------------------- batch 13: a pool of entries */
+
+/* A 0x4C-byte entry; the pool manager (below) carries the same fields at
+ * the same offsets as its "current" template. Field names are positional
+ * where the meaning is not known. */
+typedef struct {
+    uint32_t arg_00, arg_04;     /* +0x00, +0x04 */
+    uint16_t word_08[6];         /* +0x08 .. +0x12: from the caller */
+    uint16_t word_14, word_16;   /* +0x14, +0x16: template */
+    float    level;              /* +0x18: template */
+    uint8_t  state;              /* +0x1C: 0 or 2, set from the mode */
+    uint8_t  unknown_0x1d[3];
+    uint32_t tmpl_20[3];         /* +0x20 .. +0x28 */
+    uint32_t tmpl_2c[4];         /* +0x2C .. +0x38 */
+    uint16_t word_3c;            /* +0x3C: template */
+    uint16_t word_3e;            /* +0x3E: from the caller */
+    uint8_t  mode;               /* +0x40: template, 0..9 */
+    uint8_t  packed_41;          /* +0x41: (a << 2) + b */
+    uint8_t  unknown_0x42[2];
+    uint32_t value_44;           /* +0x44: template; cleared for some modes */
+    uint32_t tmpl_48;            /* +0x48 */
+} PoolEntry;
+
+#define POOL_FLAG_HOLDER 0x00251D6Cu     /* pointer; byte +0x68 = keep the template's state */
+
+/* 0x000E9ED0: fill an entry from twelve arguments and a template record.
+ * Modes 1 and 4 with a level below 1.0 become mode 6. Then by mode (the
+ * table at 0x000EA000/0x000E9FF0): mode 0 -> state 0; 1, 4 -> state 0 and
+ * value cleared; 2, 3, 5, 6, 7 -> state 2; 8, 9 -> state 2 and value
+ * cleared; other modes (including negative ones, compared unsigned) leave
+ * both. Finally, if a global flag is set, the template's state wins.
+ * Returns the template, with its state byte in al if that last step ran. */
+static uint32_t pool_entry_init(PoolEntry *e, const uint32_t args[12])
+{
+    uint32_t tmpl_va = args[2];
+    const PoolEntry *t = GUEST(PoolEntry, tmpl_va);
+    uint32_t eax = tmpl_va;
+
+    e->arg_00 = args[0];
+    e->arg_04 = args[1];
+    for (int i = 0; i < 6; i++) e->word_08[i] = (uint16_t)args[3 + i];
+    e->word_3e = (uint16_t)args[11];
+    e->packed_41 = (uint8_t)(((uint8_t)args[9] << 2) + (uint8_t)args[10]);
+    e->word_14 = t->word_14;
+    e->word_16 = t->word_16;
+    for (int i = 0; i < 3; i++) e->tmpl_20[i] = t->tmpl_20[i];
+    e->tmpl_48 = t->tmpl_48;
+    e->level = t->level;                 /* copied as bits (a dword move) */
+    e->word_3c = t->word_3c;
+    e->mode = t->mode;
+    e->value_44 = t->value_44;
+    for (int i = 0; i < 4; i++) e->tmpl_2c[i] = t->tmpl_2c[i];
+
+    if ((e->mode == 1 || e->mode == 4) && 1.0f > e->level)
+        e->mode = 6;
+    switch ((int8_t)e->mode) {
+    case 0:                                  e->state = 0; break;
+    case 1: case 4:          e->value_44 = 0; e->state = 0; break;
+    case 2: case 3: case 5: case 6: case 7:  e->state = 2; break;
+    case 8: case 9:          e->value_44 = 0; e->state = 2; break;
+    default: break;
+    }
+    if (*GUEST(uint8_t, GUEST_U32(POOL_FLAG_HOLDER) + 0x68)) {
+        eax = (eax & ~0xFFu) | t->state;
+        e->state = t->state;
+    }
+    return eax;
+}
+
+void objects_glue_pool_entry_init(void)
+{
+    uint32_t args[12];
+    for (int i = 0; i < 12; i++) args[i] = guest_arg(i);
+    g_eax = pool_entry_init(GUEST(PoolEntry, g_ecx), args);
+    guest_return(0x30);
+}
+
+int objects_writes_pool_entry(GuestRange *out, int max)
+{
+    if (max < 1) return 0;
+    out[0].va = g_ecx; out[0].len = sizeof(PoolEntry);
+    return 1;
+}
+
+/* 0x000E7000: append an entry to the manager's pool (0x800 entries of 0x4C
+ * bytes at +0x60, count at +0x82) and fill it from the manager's own
+ * current fields as the template, plus six arguments. A full pool ignores
+ * the call. Returns what pool_entry_init returns, or the manager. */
+typedef struct {
+    PoolEntry current;           /* +0x00: the template (only some fields used) */
+    uint8_t  unknown_0x4c[0x14];
+    uint32_t entries;            /* +0x60: PoolEntry[0x800] */
+    uint8_t  unknown_0x64[0x1E];
+    uint16_t count;              /* +0x82 */
+    uint8_t  unknown_0x84[2];
+    uint8_t  byte_86;            /* +0x86 */
+    uint8_t  unknown_0x87[5];
+    uint16_t word_8c, word_8e;   /* +0x8C, +0x8E */
+    uint8_t  unknown_0x90[2];
+    uint8_t  byte_92;            /* +0x92 */
+} EntryPool;
+
+#define POOL_CAPACITY 0x800u
+
+static uint32_t entry_pool_add(uint32_t pool_va, const uint32_t a[6])
+{
+    EntryPool *p = GUEST(EntryPool, pool_va);
+    uint16_t index = p->count;
+    uint32_t args[12];
+    if (index >= POOL_CAPACITY)
+        return pool_va;
+    p->count = (uint16_t)(index + 1);
+    args[0] = a[0];
+    args[1] = a[1];
+    args[2] = pool_va;
+    args[3] = p->word_8e;
+    args[4] = p->word_8c;
+    args[5] = a[2]; args[6] = a[3]; args[7] = a[4]; args[8] = a[5];
+    args[9] = p->byte_92;
+    args[10] = p->byte_86;
+    args[11] = p->current.word_3c;
+    return pool_entry_init(GUEST(PoolEntry, p->entries + 0x4Cu * index), args);
+}
+
+void objects_glue_entry_pool_add(void)
+{
+    uint32_t a[6];
+    for (int i = 0; i < 6; i++) a[i] = guest_arg(i);
+    g_eax = entry_pool_add(g_ecx, a);
+    guest_return(0x18);
+}
+
+int objects_writes_entry_pool_add(GuestRange *out, int max)
+{
+    EntryPool *p = GUEST(EntryPool, g_ecx);
+    if (max < 2) return -1;
+    out[0].va = g_ecx + 0x82; out[0].len = 2;
+    if (p->count >= POOL_CAPACITY) return 1;
+    out[1].va = p->entries + 0x4Cu * p->count; out[1].len = sizeof(PoolEntry);
+    return 2;
+}
+_Static_assert(sizeof(PoolEntry) == 0x4C, "PoolEntry layout");
+_Static_assert(offsetof(EntryPool, entries) == 0x60 && offsetof(EntryPool, count) == 0x82
+               && offsetof(EntryPool, byte_92) == 0x92, "EntryPool layout");
+_Static_assert(offsetof(Item, slot) == 0x88 && offsetof(ItemManager, slot_count) == 0x84, "Item layout");
+_Static_assert(offsetof(ObjectE2300, zero_e0) == 0xE0, "ObjectE2300 layout");
+
+/* 0x000E9E40: does an item need the special handling of item_register's
+ * second half? 1 if its id is of kind 3 without flag 0x40000, or flag 0x700
+ * is set, or its level is below 1.0 (ordered); else 0. */
+void objects_glue_item_is_special(void)
+{
+    Item *item = GUEST(Item, g_ecx);
+    uint32_t r = kind_is((uint16_t)item->id, 3, g_eax);
+    if ((r & 0xFF) && !(item->flags & ITEM_KIND3_OK))
+        g_eax = 1;
+    else
+        g_eax = ((item->flags & ITEM_SIX) || 1.0f > item->level) ? 1 : 0;
+    guest_return(0);
+}
+
+/* 0x0005A280: the game clock in seconds: the millisecond counter at
+ * (*0x00250AA0)->+0x28 (read through the getter 0x000D8330), converted as
+ * unsigned (fild, plus 2^32 when the sign bit is set) and times 0.001, on
+ * the x87. Returned in ST0. */
+void objects_glue_clock_seconds(void)
+{
+    int32_t ms = (int32_t)GUEST_U32(GUEST_U32(0x00250AA0u) + 0x28u);
+    double t = (double)ms;
+    if (ms < 0)
+        t = x87_round(t + 4294967296.0);
+    t = x87_round(t * (double)0.001f);
+    guest_return(0);
+    guest_return_st0(t);
+}
+
+/* ------------------------------------------- batch 20: a quad buffer */
+
+/* A global buffer of 40-byte vertices (base *0x00270904, count *0x0027090C)
+ * that quads are appended to, four vertices at a time. A vertex holds a
+ * position, a texture coordinate, a colour as three words plus a scaled
+ * fourth (alpha times *0x0024B070), and a byte flag (1 for the first two
+ * vertices of a quad, 0 for the others). Without texture coordinates a
+ * static default set is used: {0,0}, {1,0}, {0,1}, {1,1} in the order the
+ * table holds them, filled in on first use (guard bit 1 of 0x00270930). */
+#define QUAD_BUFFER_BASE   0x00270904u
+#define QUAD_BUFFER_COUNT  0x0027090Cu
+#define QUAD_DEFAULT_UV    0x00270910u
+#define QUAD_DEFAULT_GUARD 0x00270930u
+#define QUAD_ALPHA_SCALE   0x0024B070u
+
+typedef struct {
+    uint32_t pos[3];             /* +0x00 */
+    uint32_t uv[2];              /* +0x0C */
+    uint32_t colour[3];          /* +0x14 */
+    float    alpha;              /* +0x20: scaled */
+    uint8_t  first_pair;         /* +0x24 */
+    uint8_t  pad[3];
+} QuadVertex;
+
+static const uint32_t k_default_uv[8] = {
+    0, 0, 0x3F800000u, 0, 0, 0x3F800000u, 0x3F800000u, 0x3F800000u,
+};
+
+/* 0x000B0DD0: append the quad p0..p3 (ecx, edx, then two arguments) with
+ * colours c0..c3 and texture coordinates uv (8 floats, or 0 for the
+ * default). Returns the first vertex written. */
+static uint32_t quad_buffer_add(uint32_t p0, uint32_t p1, uint32_t p2, uint32_t p3,
+                                const uint32_t c[4], uint32_t uv)
+{
+    uint32_t index, first;
+    if (!uv) {
+        if (!(*GUEST(uint8_t, QUAD_DEFAULT_GUARD) & 1)) {
+            GUEST_U32(QUAD_DEFAULT_GUARD) |= 1;
+            for (int i = 0; i < 8; i++) GUEST_U32(QUAD_DEFAULT_UV + 4u * i) = k_default_uv[i];
+        }
+        uv = QUAD_DEFAULT_UV;
+    }
+    index = GUEST_U32(QUAD_BUFFER_COUNT);
+    first = GUEST_U32(QUAD_BUFFER_BASE) + 40u * index;
+    {
+        const uint32_t pos[4] = { p0, p1, p2, p3 };
+        float scale = *GUEST(float, QUAD_ALPHA_SCALE);
+        for (int k = 0; k < 4; k++) {
+            QuadVertex *v = GUEST(QuadVertex, first + 40u * k);
+            const uint32_t *col = GUEST(uint32_t, c[k]);
+            for (int i = 0; i < 3; i++) v->colour[i] = col[i];
+            v->first_pair = k < 2;
+            v->alpha = (float)x87_round((double)scale * *GUEST(float, c[k] + 12));
+            v->uv[0] = GUEST_U32(uv + 8u * k);
+            v->uv[1] = GUEST_U32(uv + 8u * k + 4);
+            for (int i = 0; i < 3; i++) v->pos[i] = GUEST_U32(pos[k] + 4u * i);
+        }
+    }
+    GUEST_U32(QUAD_BUFFER_COUNT) = index + 4;
+    return first;
+}
+
+void objects_glue_quad_buffer_add(void)
+{
+    uint32_t c[4] = { guest_arg(2), guest_arg(3), guest_arg(4), guest_arg(5) };
+    g_eax = quad_buffer_add(g_ecx, g_edx, guest_arg(0), guest_arg(1), c, guest_arg(6));
+    guest_return(0x1C);
+}
+
+int objects_writes_quad_buffer(GuestRange *out, int max)
+{
+    if (max < 3) return -1;
+    out[0].va = GUEST_U32(QUAD_BUFFER_BASE) + 40u * GUEST_U32(QUAD_BUFFER_COUNT); out[0].len = 160;
+    out[1].va = QUAD_BUFFER_COUNT; out[1].len = 4;
+    out[2].va = QUAD_DEFAULT_UV;   out[2].len = 0x24;     /* the table and its guard */
+    return 3;
+}
+
+/* 0x000B1020: the same with one colour for all four vertices. Arguments
+ * p2, p3, colour, uv. */
+void objects_glue_quad_buffer_add_1colour(void)
+{
+    uint32_t c[4] = { guest_arg(2), guest_arg(2), guest_arg(2), guest_arg(2) };
+    g_eax = quad_buffer_add(g_ecx, g_edx, guest_arg(0), guest_arg(1), c, guest_arg(3));
+    guest_return(0x10);
+}
+
+/* ------------------------------------------- batch 20: keyframe curves */
+
+/* A curve: 8-byte keys {int16 time, pad, float value} (+0x00 pointer,
+ * +0x04 count). Key times are in ticks of *0x00232960 seconds. */
+#define CURVE_TICK 0x00232960u
+
+typedef struct { int16_t time; uint16_t pad; float value; } CurveKey;
+
+/* 0x000CE130: the curve's value at time t, searching from key `start`:
+ * the first key j >= start with T(j-1) <= t < T(j) (both compares false
+ * for a NaN), then linear interpolation between keys j-1 and j:
+ *   ((t - T0) / (T1 - T0)) * (v1 - v0) + v0      (single precision)
+ * When no key qualifies (j reaches the count), the last key's value is
+ * copied as is. The original unrolls the search four keys at a time; it
+ * visits the same keys in the same order. *out = the value; eax = j. */
+static int32_t curve_sample(uint32_t curve, float t, int32_t start, float *out)
+{
+    const CurveKey *k = GUEST(CurveKey, GUEST_U32(curve));
+    int32_t n = (int32_t)GUEST_U32(curve + 4), j;
+    float tick = *GUEST(float, CURVE_TICK);
+    for (j = start; j < n; j++)
+        if (t >= (float)k[j - 1].time * tick && (float)k[j].time * tick > t)
+            break;
+    if (j == n) {
+        memcpy(out, &k[n - 1].value, 4);
+    } else {
+        float v0 = k[j - 1].value, t0 = (float)k[j - 1].time * tick;
+        float t1 = (float)k[j].time * tick;
+        *out = ((t - t0) / (t1 - t0)) * (k[j].value - v0) + v0;
+    }
+    return j;
+}
+
+void objects_glue_curve_sample(void)
+{
+    g_eax = (uint32_t)curve_sample(g_ecx, *GUEST(float, g_esp + 4), (int32_t)guest_arg(2),
+                                   GUEST(float, guest_arg(1)));
+    guest_return(12);
+}
+
+int objects_writes_arg1_4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(1); out[0].len = 4; return 1; }
+
+/* 0x00121140: integrate a velocity v (argument 2) by dt (argument 1) with
+ * the body's acceleration (+0x04 -> +0x10): v += a dt; then, if |v|^2 is
+ * above the square of the body's speed cap (+0x0C), damp it: v += v *
+ * -(dt * drag) (drag +0x08). Both steps are vec3_add_scaled, the length
+ * vec3_length_sq, called the original's way, so eax ends as theirs does,
+ * with the x87 status word of the compare and al = 1. Pops four
+ * arguments. */
+void objects_glue_velocity_step(void)
+{
+    uint32_t body = GUEST_U32(g_ecx + 4), dt_bits = guest_arg(0), v = guest_arg(1);
+    float cap = *GUEST(float, body + 0x0C);
+    float cap2 = (float)x87_round((double)cap * cap);
+    uint32_t eax;
+    double len2;
+    uint32_t a1[1] = { dt_bits };
+    g_eax = dt_bits;                                          /* mov eax, [esp + 8] */
+    guest_call(0x000D4B10u, v, body + 0x10, 1, a1);           /* v += a * dt */
+    eax = guest_call(0x000D4EA0u, v, g_edx, 0, NULL);         /* |v|^2 in ST0 */
+    len2 = guest_pop_st0();
+    x87_compare(len2, cap2);
+    eax = (eax & 0xFFFF0000u) | x87_status_word();            /* fnstsw ax */
+    g_eax = eax;                                              /* the callee below keeps it */
+    if (!(eax & ((X87_C0 | X87_C3)))) {                       /* |v|^2 > cap^2 */
+        float dt, drag = *GUEST(float, body + 8), s;
+        memcpy(&dt, &dt_bits, 4);
+        s = (float)-x87_round((double)dt * drag);
+        {
+            uint32_t a2[1];
+            memcpy(&a2[0], &s, 4);
+            eax = guest_call(0x000D4B10u, v, v, 1, a2);
+        }
+    }
+    g_eax = (eax & ~0xFFu) | 1;
+    guest_return(16);
+}
+
+int objects_writes_arg1_vec3(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(1); out[0].len = 12; return 1; }

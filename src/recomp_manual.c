@@ -90,6 +90,8 @@ static uint32_t g_dah_input_calls;
 static uint32_t g_dah_input_packet;
 static uint32_t g_dah_input_prev;
 
+int dah_route_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4]);
+
 static void dah_XInputGetState(void)
 {
     uint32_t a0 = DAH_MEM32(g_esp + 4);
@@ -108,7 +110,21 @@ static void dah_XInputGetState(void)
 
     XBOX_INPUT_STATE st;
     memset(&st, 0, sizeof st);
-    if (!xbox_InputKeyboardPoll(&st)) {
+    int16_t route_sticks[4];
+    if (dah_route_pad(&st.Gamepad.wButtons, st.Gamepad.bAnalogButtons, route_sticks)) {
+        st.Gamepad.sThumbLX = route_sticks[0];
+        st.Gamepad.sThumbLY = route_sticks[1];
+        st.Gamepad.sThumbRX = route_sticks[2];
+        st.Gamepad.sThumbRY = route_sticks[3];
+        /* DAH_ROUTE (src/dah_route.c): scripted, timed by the frame counter.
+         * Bump the packet on any change, analog buttons included. */
+        static XBOX_GAMEPAD prev;
+        if (memcmp(&prev, &st.Gamepad, sizeof prev) != 0) {
+            prev = st.Gamepad;
+            g_dah_input_packet++;
+        }
+        g_dah_input_prev = st.Gamepad.wButtons;
+    } else if (!xbox_InputKeyboardPoll(&st)) {
         g_eax = 0x48F;                    /* ERROR_DEVICE_NOT_CONNECTED */
         return;
     }
@@ -217,8 +233,18 @@ static void dah_XInputOpen(void)
  *       g_eax = result;
  *   }
  */
+recomp_func_t dah_readable_lookup(uint32_t va);   /* src/readable/registry.c */
+
+void dah_coverage_hit(uint32_t va);
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
+    dah_coverage_hit(xbox_va);   /* DAH_COVERAGE=<file>; one branch when off */
+    /* Readable C versions of routines (DAH_READABLE=shadow|on); off by default. */
+    {
+        recomp_func_t r = dah_readable_lookup(xbox_va);
+        if (r) return r;
+    }
     switch (xbox_va) {
     case 0x00221584u: return dah_XGetDeviceChanges;
     case 0x00221653u: return dah_XInputOpen;

@@ -1,0 +1,127 @@
+/*
+ * The title's own memory and string routines (fastcall versions it uses
+ * internally; the C runtime's are elsewhere and are not these).
+ *
+ * The copies run forward, four bytes at a time and then the remaining
+ * bytes, exactly like `rep movsd` + `rep movsb`. For overlapping buffers that
+ * is not memmove and not necessarily what libc's memcpy does, so the loops
+ * here are written out rather than calling libc.
+ */
+#include "readable.h"
+
+#include <string.h>
+
+/* rep movsd + rep movsb: forward, dword by dword, then the tail bytes. Each
+ * dword is read before it is written, as the hardware does. */
+static void copy_forward(uint32_t dst, uint32_t src, uint32_t n)
+{
+    uint32_t i;
+    for (i = 0; i + 4 <= (n & ~3u); i += 4) {
+        uint32_t w;
+        memcpy(&w, GUEST(uint8_t, src + i), 4);
+        memcpy(GUEST(uint8_t, dst + i), &w, 4);
+    }
+    for (; i < n; i++)
+        *GUEST(uint8_t, dst + i) = *GUEST(uint8_t, src + i);
+}
+
+/* 0x000D51D0: fill n bytes at dst with one byte value; returns dst. */
+static uint32_t mem_fill(uint32_t dst, uint8_t value, uint32_t n)
+{
+    memset(GUEST(uint8_t, dst), value, n);
+    return dst;
+}
+
+/* 0x000D5200: copy n bytes; returns dst. */
+static uint32_t mem_copy(uint32_t dst, uint32_t src, uint32_t n)
+{
+    copy_forward(dst, src, n);
+    return dst;
+}
+
+/* 0x000D5220: length of a NUL-terminated string. */
+static uint32_t str_length(uint32_t s)
+{
+    return (uint32_t)strlen(GUEST(const char, s));
+}
+
+/* 0x000D5280: copy a string including its terminator, byte by byte;
+ * returns dst. */
+static uint32_t str_copy(uint32_t dst, uint32_t src)
+{
+    uint32_t i = 0;
+    uint8_t c;
+    do {
+        c = *GUEST(uint8_t, src + i);
+        *GUEST(uint8_t, dst + i) = c;
+        i++;
+    } while (c);
+    return dst;
+}
+
+/* 0x000D52C0: append src (with its terminator) to the string at dst, like
+ * strcat; returns dst. (A first reading took the result for the end of the
+ * old string -- the `lea edx,[edi+1]` sits before the scan loop, so edx keeps
+ * dst; the shadow harness flagged every call.) */
+static uint32_t str_append(uint32_t dst, uint32_t src)
+{
+    uint32_t len_src = str_length(src) + 1;          /* with the terminator */
+    copy_forward(dst + str_length(dst), src, len_src);
+    return dst;
+}
+
+void memstr_glue_fill(void)   { g_eax = mem_fill(g_ecx, (uint8_t)g_edx, guest_arg(0)); guest_return(4); }
+void memstr_glue_copy(void)   { g_eax = mem_copy(g_ecx, g_edx, guest_arg(0)); guest_return(4); }
+void memstr_glue_length(void) { g_eax = str_length(g_ecx); guest_return(0); }
+void memstr_glue_str_copy(void)   { g_eax = str_copy(g_ecx, g_edx); guest_return(0); }
+void memstr_glue_str_append(void) { g_eax = str_append(g_ecx, g_edx); guest_return(0); }
+
+/* 0x000D6100: copy one 4x4 float matrix (64 bytes); returns dst. */
+void memstr_glue_copy64(void) { g_eax = mem_copy(g_ecx, g_edx, 64); guest_return(0); }
+
+/* ---- what each may write, from the entry registers ---- */
+static int one_range(GuestRange *out, int max, uint32_t va, uint32_t len)
+{
+    if (max < 1 || !len) return 0;
+    out[0].va = va; out[0].len = len;
+    return 1;
+}
+int memstr_writes_fill_copy(GuestRange *out, int max) { return one_range(out, max, g_ecx, guest_arg(0)); }
+int memstr_writes_copy64(GuestRange *out, int max)    { return one_range(out, max, g_ecx, 64); }
+int memstr_writes_none(GuestRange *out, int max)      { (void)out; (void)max; return 0; }
+int memstr_writes_str_copy(GuestRange *out, int max)  { return one_range(out, max, g_ecx, str_length(g_edx) + 1); }
+int memstr_writes_str_append(GuestRange *out, int max)
+{
+    return one_range(out, max, g_ecx + str_length(g_ecx), str_length(g_edx) + 1);
+}
+
+/* 0x000D52A0: strncpy into a buffer of `size` bytes, then force the last
+ * byte to NUL, so the result is always terminated (and possibly truncated).
+ * strncpy pads the rest of the buffer with NULs, so all `size` bytes are
+ * written. Returns dst. (The original calls the C runtime's strncpy; its
+ * effect is written out here.) size 0 would write dst[-1], as the original. */
+static uint32_t str_copy_bounded(uint32_t dst, uint32_t src, uint32_t size)
+{
+    uint32_t i = 0;
+    for (; i < size; i++) {
+        uint8_t c = *GUEST(uint8_t, src + i);
+        *GUEST(uint8_t, dst + i) = c;
+        if (!c)
+            break;
+    }
+    for (; i < size; i++)
+        *GUEST(uint8_t, dst + i) = 0;
+    *GUEST(uint8_t, dst + size - 1) = 0;
+    return dst;
+}
+
+void memstr_glue_str_copy_bounded(void)
+{
+    g_eax = str_copy_bounded(g_ecx, g_edx, guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x000D78B0: copy 48 bytes (a 3x4 matrix) from edx to ecx with mem_copy;
+ * returns dst. */
+void memstr_glue_copy48(void) { g_eax = mem_copy(g_ecx, g_edx, 0x30); guest_return(0); }
+int memstr_writes_copy48(GuestRange *out, int max) { return one_range(out, max, g_ecx, 0x30); }

@@ -1,0 +1,104 @@
+/*
+ * 0x0010E290 -- find a key in one of the title's open-addressing hash tables
+ * (32-bit keys, 32-bit values, the key itself used as the hash).
+ *
+ * Layout (all guest addresses as u32):
+ *   +0  mask     capacity - 1 (capacity is a power of two); negative = no storage
+ *   +4  entries  array of { key, value } pairs, `capacity` long
+ *   +8  states   array of u32 per slot: 0 = in use, 1 = deleted, 2 = never used
+ *
+ * Linear probing from `key & mask`: a never-used slot ends the search (the key
+ * would have been placed there), a deleted slot is stepped over, and at most
+ * capacity slots are visited.
+ *
+ * Convention: thiscall (ecx = table), and the result -- an iterator, one pointer
+ * wide -- is returned through a hidden pointer, the first stack argument; the
+ * key is passed by reference as the second. eax returns the hidden pointer, as
+ * MSVC does for a struct returned this way. "Not found" is the iterator value
+ * 0xA00FA00F, the table's end marker.
+ *
+ * Evidence: src/recomp/gen/recomp_0026.c, sub_0010E290.
+ */
+#include "readable.h"
+
+enum { SLOT_IN_USE = 0, SLOT_DELETED = 1, SLOT_NEVER_USED = 2 };
+#define HASH_NOT_FOUND 0xA00FA00Fu
+
+typedef struct {
+    int32_t  mask;
+    uint32_t entries;           /* -> HashEntry[mask + 1] */
+    uint32_t states;            /* -> uint32_t[mask + 1] */
+} HashTable;
+
+typedef struct {
+    uint32_t key;
+    uint32_t value;
+} HashEntry;
+
+/* Returns the guest address of the matching entry, or HASH_NOT_FOUND. */
+static uint32_t hash_find(const HashTable *table, uint32_t key)
+{
+    const uint32_t *states = GUEST(const uint32_t, table->states);
+    const HashEntry *entries = GUEST(const HashEntry, table->entries);
+    uint32_t slot = key & (uint32_t)table->mask;
+    int32_t probes;
+
+    for (probes = 0; probes <= table->mask; probes++) {
+        if (states[slot] == SLOT_NEVER_USED)
+            break;
+        if (states[slot] == SLOT_IN_USE && entries[slot].key == key)
+            return table->entries + slot * (uint32_t)sizeof(HashEntry);
+        slot = (slot + 1) & (uint32_t)table->mask;
+    }
+    return HASH_NOT_FOUND;
+}
+
+void hash_find_glue(void)
+{
+    uint32_t result_ptr = guest_arg(0);
+    uint32_t key = GUEST_U32(guest_arg(1));
+
+    GUEST_U32(result_ptr) = hash_find(GUEST(const HashTable, g_ecx), key);
+    g_eax = result_ptr;
+    guest_return(8);
+}
+
+/* Writes the iterator, and nothing else. */
+int hash_find_writes(GuestRange *out, int max)
+{
+    if (max < 1) return 0;
+    out[0].va = guest_arg(0); out[0].len = 4;
+    return 1;
+}
+
+/* The value stored under `key`, or 0 when there is none -- the usual way the
+ * game reads one of these tables (0 doubles as "absent", so a stored 0 and a
+ * missing key look the same to the caller). */
+static uint32_t hash_get_value(const HashTable *table, uint32_t key)
+{
+    uint32_t entry = hash_find(table, key);
+    if (entry == HASH_NOT_FOUND)
+        return 0;
+    return GUEST(const HashEntry, entry)->value;
+}
+
+/* 0x0010E3F0: thiscall (ecx = table), key by value on the stack, ret 4. */
+void hash_get_value_glue(void)
+{
+    g_eax = hash_get_value(GUEST(const HashTable, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x00109F70: the same lookup in one particular table, the one whose address
+ * the global at 0x002867A8 holds. fastcall: ecx points at the key; no stack
+ * arguments. */
+#define GLOBAL_TABLE_PTR_VA 0x002867A8u
+
+void global_table_get_value_glue(void)
+{
+    const HashTable *table = GUEST(const HashTable, GUEST_U32(GLOBAL_TABLE_PTR_VA));
+    g_eax = hash_get_value(table, GUEST_U32(g_ecx));
+    guest_return(0);
+}
+
+int hash_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }

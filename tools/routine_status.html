@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Destroy All Humans! recomp: routine status</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-0: #f6f6f4; --surface-1: #ffffff; --line: #e2e2de;
+  --text-primary: #191919; --text-secondary: #666666;
+  --st-lifted: #c9c9c4;      /* neutral: generated code only */
+  --st-readable: #f47230;    /* slot 2: readable, not yet verified */
+  --st-verified: #257de0;    /* slot 1: shadow-verified */
+  --st-mismatch: #ec4647;    /* critical status, always with a label */
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --surface-0: #111111; --surface-1: #191919; --line: #2c2c2c;
+    --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --st-lifted: #4a4a47; --st-readable: #e76624; --st-verified: #338ced; --st-mismatch: #eb6263;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --surface-0: #111111; --surface-1: #191919; --line: #2c2c2c;
+  --text-primary: #efefef; --text-secondary: #9c9c9c;
+  --st-lifted: #4a4a47; --st-readable: #e76624; --st-verified: #338ced; --st-mismatch: #eb6263;
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.viz-root { background: var(--surface-0); color: var(--text-primary); min-height: 100vh; padding: 24px 32px 48px; }
+h1 { font-size: 20px; margin: 0 0 4px; font-weight: 600; }
+.sub { color: var(--text-secondary); margin: 0 0 20px; max-width: 900px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 24px; }
+.tile { background: var(--surface-1); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+.tile .k { color: var(--text-secondary); font-size: 12px; }
+.tile .v { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile .n { color: var(--text-secondary); font-size: 12px; }
+.panel { background: var(--surface-1); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 24px; }
+.panel h2 { font-size: 14px; margin: 0 0 12px; font-weight: 600; }
+.legend { display: flex; gap: 16px; flex-wrap: wrap; color: var(--text-secondary); font-size: 12px; margin-bottom: 10px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+.librow { display: grid; grid-template-columns: 210px 1fr 170px; gap: 12px; align-items: center; padding: 4px 0; }
+.librow .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.librow .cnt { color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+.bar { display: flex; gap: 2px; height: 14px; }
+.bar span { height: 100%; border-radius: 3px; min-width: 0; }
+.bar span.min { min-width: 4px; }
+.filters { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; align-items: center; }
+.filters input, .filters select { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); color: var(--text-primary); }
+.filters input { width: 320px; }
+.filters .count { color: var(--text-secondary); font-size: 12px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
+td .clip { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+th { text-align: left; color: var(--text-secondary); font-weight: 500; border-bottom: 1px solid var(--line); padding: 6px 8px; position: sticky; top: 0; background: var(--surface-1); cursor: pointer; }
+td { padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+td.mono, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+.state { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.state i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.muted { color: var(--text-secondary); }
+tr.detail td { background: var(--surface-0); }
+#tip { position: fixed; pointer-events: none; background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 12px; display: none; box-shadow: 0 2px 8px rgba(0,0,0,.15); }
+.themebtn { float: right; font: inherit; font-size: 12px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); color: var(--text-primary); cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <button class="themebtn" id="theme">Theme</button>
+  <h1>Destroy All Humans! (Xbox, 2005): routine status</h1>
+  <p class="sub" id="sub"></p>
+  <div class="tiles" id="tiles"></div>
+  <div class="panel">
+    <h2>Routines by library</h2>
+    <div class="legend" id="legend"></div>
+    <div id="libs"></div>
+  </div>
+  <div class="panel">
+    <h2>All routines</h2>
+    <div class="filters">
+      <input id="q" placeholder="Search address, name, file…" autocomplete="off">
+      <select id="flib"><option value="">All libraries</option></select>
+      <select id="fstate"><option value="">All states</option></select>
+      <span class="count" id="count"></span>
+    </div>
+    <table>
+      <colgroup><col style="width:105px"><col><col style="width:150px"><col style="width:70px"><col style="width:60px"><col style="width:220px"><col style="width:190px"><col style="width:130px"></colgroup>
+      <thead><tr>
+        <th data-k="va">Address</th><th data-k="name">Name</th><th data-k="lib">Library</th>
+        <th data-k="bytes">Bytes</th><th data-k="insns">Insns</th><th data-k="cc">Convention</th>
+        <th data-k="state">State</th><th data-k="calls">Calls compared</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+</div>
+<div id="tip"></div>
+<script>
+const DATA = /*DATA*/null, LIBS = /*LIBS*/null, META = /*META*/null;
+const STATES = [
+  ["shadow-verified", "Shadow-verified", "--st-verified"],
+  ["mismatch", "Mismatch found", "--st-mismatch"],
+  ["readable", "Readable C, not verified", "--st-readable"],
+  ["lifted", "Generated C only", "--st-lifted"],
+];
+const fmt = n => n.toLocaleString("en-US");
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const $ = id => document.getElementById(id);
+
+$("sub").textContent =
+  `Every routine the recompiler lifted from the retail XBE, and whether it has a readable C ` +
+  `version proven equivalent by the shadow harness (DAH_READABLE=shadow). Generated ${META.generated}` +
+  (META.logs.length ? `; shadow runs: ${META.logs.join(", ")}` : "; no shadow run logs given") +
+  (META.dev_names ? "; includes names from the 2004 dev build (local only)." : ".");
+
+const tiles = [
+  ["Routines lifted", fmt(META.total), "generated C, all running"],
+  ["Readable C", fmt(META.readable), "hand-written, in src/readable/"],
+  ["Shadow-verified", fmt(META.verified), "0 mismatches on every call"],
+  ["Calls compared", fmt(META.calls), "readable vs generated, same inputs"],
+];
+$("tiles").innerHTML = tiles.map(t =>
+  `<div class="tile"><div class="k">${t[0]}</div><div class="v">${t[1]}</div><div class="n">${t[2]}</div></div>`).join("");
+
+$("legend").innerHTML = STATES.map(s => `<span><i style="background:var(${s[2]})"></i>${s[1]}</span>`).join("");
+
+const libNames = Object.keys(LIBS).sort((a, b) => LIBS[b].n - LIBS[a].n);
+$("libs").innerHTML = libNames.map(name => {
+  const L = LIBS[name];
+  const segs = STATES.filter(s => L[s[0]]).map(s => {
+    const pct = 100 * L[s[0]] / L.n;
+    return `<span class="${pct < 0.6 ? "min" : ""}" style="flex:${Math.max(pct, 0.01)} 1 0;background:var(${s[2]})"
+             data-tip="${esc(name)}: ${fmt(L[s[0]])} ${s[1].toLowerCase()} of ${fmt(L.n)}"></span>`;
+  }).join("");
+  const done = L["shadow-verified"];
+  return `<div class="librow"><div class="name" title="${esc(name)}">${esc(name)}</div>
+          <div class="bar">${segs}</div>
+          <div class="cnt">${fmt(L.n)} routines · ${fmt(done)} verified</div></div>`;
+}).join("");
+
+const tip = $("tip");
+document.addEventListener("mousemove", e => {
+  const t = e.target.closest("[data-tip]");
+  if (!t) { tip.style.display = "none"; return; }
+  tip.textContent = t.dataset.tip;
+  tip.style.display = "block";
+  tip.style.left = Math.min(e.clientX + 12, innerWidth - tip.offsetWidth - 8) + "px";
+  tip.style.top = (e.clientY + 14) + "px";
+});
+
+for (const n of libNames) $("flib").insertAdjacentHTML("beforeend", `<option>${esc(n)}</option>`);
+for (const s of STATES) $("fstate").insertAdjacentHTML("beforeend", `<option value="${s[0]}">${s[1]}</option>`);
+
+const nameOf = r => r.ours || r.dev || r.ghidra || r.sym;
+let sortKey = "state", sortDir = 1, open = null;
+const stateRank = Object.fromEntries(STATES.map((s, i) => [s[0], i]));
+const LIMIT = 800;
+
+function render() {
+  const q = $("q").value.trim().toLowerCase(), fl = $("flib").value, fs = $("fstate").value;
+  let rows = DATA.filter(r => (!fl || r.lib === fl) && (!fs || r.state === fs) &&
+    (!q || (r.va + " " + nameOf(r) + " " + r.ghidra + " " + r.dev + " " + r.src + " " + r.rfile).toLowerCase().includes(q)));
+  const key = r => sortKey === "name" ? nameOf(r).toLowerCase() : sortKey === "state" ? stateRank[r.state] : r[sortKey];
+  rows.sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : a.va < b.va ? -1 : 1) * sortDir; });
+  $("count").textContent = `${fmt(rows.length)} routines` + (rows.length > LIMIT ? ` (showing first ${LIMIT}; narrow the search)` : "");
+  const st = Object.fromEntries(STATES.map(s => [s[0], s]));
+  $("rows").innerHTML = rows.slice(0, LIMIT).map(r => {
+    const s = st[r.state];
+    const alt = [r.ours && r.dev ? r.dev : "", r.ghidra && r.ghidra !== nameOf(r) ? r.ghidra : ""].filter(Boolean).join(" · ");
+    let html = `<tr data-va="${r.va}"><td class="mono">0x${r.va}</td>
+      <td><span class="clip ${r.ours ? "" : "mono"}" title="${esc(nameOf(r))}">${esc(nameOf(r))}</span>${alt ? `<span class="clip muted mono" title="${esc(alt)}">${esc(alt)}</span>` : ""}</td>
+      <td><span class="clip" title="${esc(r.lib)}">${esc(r.lib)}</span></td><td class="num">${fmt(r.bytes)}</td><td class="num">${fmt(r.insns)}</td>
+      <td class="muted"><span class="clip" title="${esc(r.cc)}">${esc(r.cc)}</span></td>
+      <td><span class="state"><i style="background:var(${s[2]})"></i>${s[1]}</span></td>
+      <td class="num">${r.calls ? fmt(r.calls) + (r.mism ? ` (${fmt(r.mism)} differ)` : "") : ""}</td></tr>`;
+    if (open === r.va)
+      html += `<tr class="detail"><td></td><td colspan="7">
+        ${r.summary ? `<div>${esc(r.summary)}</div>` : ""}
+        <div class="muted mono">generated: ${esc(r.src)}${r.rfile ? ` · readable: ${esc(r.rfile)}` : ""} · section ${esc(r.sec)}${r.cat ? " · lifter tag " + esc(r.cat) : ""}${r.dev ? " · dev-build match: " + esc(r.devm) : ""}</div></td></tr>`;
+    return html;
+  }).join("");
+}
+$("rows").addEventListener("click", e => { const tr = e.target.closest("tr[data-va]"); if (!tr) return; open = open === tr.dataset.va ? null : tr.dataset.va; render(); });
+document.querySelectorAll("th").forEach(th => th.addEventListener("click", () => {
+  const k = th.dataset.k; sortDir = sortKey === k ? -sortDir : 1; sortKey = k; render(); }));
+["q", "flib", "fstate"].forEach(id => $(id).addEventListener("input", render));
+$("theme").addEventListener("click", () => {
+  const r = document.documentElement, dark = r.dataset.theme ? r.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  r.dataset.theme = dark ? "light" : "dark"; });
+render();
+</script>
+</body>
+</html>

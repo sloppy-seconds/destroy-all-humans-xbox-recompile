@@ -1,0 +1,610 @@
+/*
+ * 4x4 matrices and quaternions (all SSE single precision).
+ *
+ * Matrices are 16 floats, row-major: m[row][col] at byte 16*row + 4*col.
+ * Points are transformed as row vectors (p' = p * M), so row 3 holds the
+ * translation. Quaternions are {x, y, z, w}.
+ *
+ * Every routine here stores its results one float at a time while still
+ * reading its inputs through pointers, so when the output overlaps an input
+ * the original's result depends on that order. The readable versions read and
+ * write in the same order rather than computing into temporaries, which is
+ * what makes them match for in-place calls too.
+ */
+#include "readable.h"
+
+typedef struct { float x, y, z; } Vec3;
+typedef struct { float x, y, z, w; } Quat;
+typedef struct { float m[4][4]; } Mat4;
+
+/* 0x000D6830: out = v * M, rotation/scale part only (rows 0-2). The terms
+ * are summed in a different order for x than for y and z -- kept. */
+static void vec3_transform_direction(Vec3 *out, const Vec3 *v, const Mat4 *M)
+{
+    out->x = (M->m[2][0] * v->z + M->m[1][0] * v->y) + v->x * M->m[0][0];
+    out->y = (M->m[2][1] * v->z + M->m[0][1] * v->x) + M->m[1][1] * v->y;
+    out->z = (M->m[2][2] * v->z + M->m[0][2] * v->x) + M->m[1][2] * v->y;
+}
+
+/* 0x000D68C0: out = v * M including the translation row. */
+static void vec3_transform_point(Vec3 *out, const Vec3 *v, const Mat4 *M)
+{
+    out->x = ((M->m[2][0] * v->z + M->m[1][0] * v->y) + v->x * M->m[0][0]) + M->m[3][0];
+    out->y = ((M->m[2][1] * v->z + M->m[0][1] * v->x) + M->m[1][1] * v->y) + M->m[3][1];
+    out->z = ((M->m[2][2] * v->z + M->m[0][2] * v->x) + M->m[1][2] * v->y) + M->m[3][2];
+}
+
+/* 0x000D58C0: the rotation matrix of unit quaternion q (translation zero,
+ * m[3][3] = 1). Doubled products first (x2 = 2x and so on), as the original
+ * forms them; every input is read before the first output is written. */
+static void quat_to_mat4(Mat4 *out, const Quat *q)
+{
+    float x2 = q->x * 2.0f, y2 = q->y * 2.0f, z2 = q->z * 2.0f;
+    float xx = x2 * q->x, yy = y2 * q->y, zz = z2 * q->z;
+    float xy = y2 * q->x, xz = z2 * q->x, yz = z2 * q->y;
+    float wx = x2 * q->w, wy = y2 * q->w, wz = z2 * q->w;
+
+    out->m[0][0] = 1.0f - (zz + yy);
+    out->m[0][1] = xy + wz;
+    out->m[0][2] = xz - wy;
+    out->m[0][3] = 0.0f;
+    out->m[1][0] = xy - wz;
+    out->m[1][1] = 1.0f - (zz + xx);
+    out->m[1][2] = yz + wx;
+    out->m[1][3] = 0.0f;
+    out->m[2][0] = xz + wy;
+    out->m[2][1] = yz - wx;
+    out->m[2][2] = 1.0f - (yy + xx);
+    out->m[2][3] = 0.0f;
+    out->m[3][0] = 0.0f;
+    out->m[3][1] = 0.0f;
+    out->m[3][2] = 0.0f;
+    out->m[3][3] = 1.0f;
+}
+
+/* 0x000D5D30: rotate v by unit quaternion q (q * v * q^-1), in two steps:
+ * t = q^-1 * v as a quaternion, then the vector part of t * q. The first step
+ * parks t.x and t.y in out (the original's spare storage) and reads them back;
+ * v and q are fully read before that, so in-place calls are safe. The q
+ * argument's stack slot is scratch too and is left holding t.x -- the shadow
+ * harness compares argument slots, and caught this on the first run. */
+static void vec3_rotate_by_quat(Vec3 *out, const Vec3 *v, const Quat *qp, float *arg_slot)
+{
+    const Quat q_copy = *qp, *q = &q_copy;   /* held in registers throughout */
+    float vx = v->x, vy = v->y, vz = v->z;
+    float tw = ((0.0f - vx * q->x) - vy * q->y) - vz * q->z;
+    float tx = (vz * q->y + vx * q->w) - vy * q->z;
+    float ty = (vx * q->z + vy * q->w) - vz * q->x;
+    float tz = (vy * q->x + vz * q->w) - vx * q->y;
+
+    out->x = tx;                 /* parked, then read back below */
+    out->y = ty;
+    tx = out->x;
+    ty = out->y;
+    *arg_slot = tx;              /* the original reuses its q argument as scratch */
+    out->x = ((tx * q->w - tw * q->x) - ty * q->z) + tz * q->y;
+    out->y = ((ty * q->w - tw * q->y) - tz * q->x) + tx * q->z;
+    out->z = ((tz * q->w - tw * q->z) - tx * q->y) + ty * q->x;
+}
+
+/* 0x000D64A0: out = transpose(a x b). Each output element is a 4-term dot
+ * product of a row of a and a column of b; the original writes the elements
+ * column by column of out and sums each one's terms in its own order. Both
+ * orders are in this table, read from the disassembly by a script and checked
+ * against the row/column structure (docs/routines: matrix multiply). */
+static const struct { uint8_t out; uint8_t k[4]; } k_mul_order[16] = {
+    {  0, { 0, 3, 2, 1 } }, {  4, { 1, 2, 0, 3 } }, {  8, { 3, 2, 0, 1 } }, { 12, { 2, 0, 3, 1 } },
+    {  1, { 0, 2, 1, 3 } }, {  5, { 2, 0, 1, 3 } }, {  9, { 2, 1, 0, 3 } }, { 13, { 1, 3, 2, 0 } },
+    {  2, { 0, 2, 1, 3 } }, {  6, { 2, 0, 1, 3 } }, { 10, { 2, 1, 0, 3 } }, { 14, { 1, 3, 2, 0 } },
+    {  3, { 3, 0, 2, 1 } }, {  7, { 3, 2, 0, 1 } }, { 11, { 2, 1, 0, 3 } }, { 15, { 3, 1, 2, 0 } },
+};
+
+static void mat4_multiply_transposed(float *out, const float *a, const float *b)
+{
+    for (int e = 0; e < 16; e++) {
+        int o = k_mul_order[e].out;
+        int row = o % 4, col = o / 4;    /* out element o = 4*i + j holds (a x b)[j][i] */
+        float sum = a[4 * row + k_mul_order[e].k[0]] * b[4 * k_mul_order[e].k[0] + col];
+        for (int t = 1; t < 4; t++) {
+            int k = k_mul_order[e].k[t];
+            sum = sum + a[4 * row + k] * b[4 * k + col];
+        }
+        out[o] = sum;
+    }
+}
+
+/* ---------------------------------------------------------------- glue */
+
+void matrix_glue_transform_direction(void)
+{
+    vec3_transform_direction(GUEST(Vec3, g_ecx), GUEST(Vec3, g_edx), GUEST(Mat4, guest_arg(0)));
+    g_eax = guest_arg(0);
+    guest_return(4);
+}
+
+void matrix_glue_transform_point(void)
+{
+    vec3_transform_point(GUEST(Vec3, g_ecx), GUEST(Vec3, g_edx), GUEST(Mat4, guest_arg(0)));
+    g_eax = guest_arg(0);
+    guest_return(4);
+}
+
+void matrix_glue_quat_to_mat4(void)
+{
+    quat_to_mat4(GUEST(Mat4, g_ecx), GUEST(Quat, g_edx));
+    guest_return(0);
+}
+
+void matrix_glue_rotate_by_quat(void)
+{
+    uint32_t q = guest_arg(0);
+    vec3_rotate_by_quat(GUEST(Vec3, g_ecx), GUEST(Vec3, g_edx), GUEST(Quat, q),
+                        GUEST(float, g_esp + 4));
+    g_eax = q;
+    guest_return(4);
+}
+
+void matrix_glue_multiply_transposed(void)
+{
+    mat4_multiply_transposed(GUEST(float, g_ecx), GUEST(float, g_edx), GUEST(float, guest_arg(0)));
+    g_eax = guest_arg(0);
+    guest_return(4);
+}
+
+int matrix_writes_vec3(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 12; return 1; }
+int matrix_writes_mat4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 64; return 1; }
+
+/* 0x000D69B0: the inverse of a rigid transform (orthonormal rotation plus
+ * translation): the 3x3 part transposed, the translation -(t . column),
+ * the last column (0, 0, 0, 1). Built in an aligned temporary and copied
+ * out with mem_copy (0x000D5200), so out may be m; returns out. Each
+ * translation term is "0 - sum", which gives +0 for a zero sum, not -0. */
+static void mat4_inverse_rigid(Mat4 *out, const Mat4 *m)
+{
+    Mat4 t;
+    const float (*a)[4] = m->m;
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++)
+            t.m[r][c] = a[c][r];
+        t.m[r][3] = 0.0f;
+    }
+    t.m[3][0] = 0.0f - ((a[0][2] * a[3][2] + a[0][1] * a[3][1]) + a[3][0] * a[0][0]);
+    t.m[3][1] = 0.0f - ((a[1][2] * a[3][2] + a[3][0] * a[1][0]) + a[1][1] * a[3][1]);
+    t.m[3][2] = 0.0f - ((a[3][1] * a[2][1] + a[3][0] * a[2][0]) + a[3][2] * a[2][2]);
+    t.m[3][3] = 1.0f;
+    *out = t;
+}
+
+void matrix_glue_inverse_rigid(void)
+{
+    mat4_inverse_rigid(GUEST(Mat4, g_ecx), GUEST(Mat4, g_edx));
+    g_eax = g_ecx;
+    guest_return(0);
+}
+
+/* 0x000B87B0: normalise an aligned 4-vector in place with the SSE
+ * reciprocal-square-root estimate and one Newton step:
+ *   s = (x^2 + z^2) + (y^2 + w^2), r = rsqrt(s), k = (0.5 r)(3 - (s r) r).
+ * rsqrtss is an estimate whose bits depend on the CPU; the toolkit's model
+ * is used, as the generated code does. */
+static void vec4_normalize_fast(Quat *v)
+{
+    float s = (v->x * v->x + v->z * v->z) + (v->y * v->y + v->w * v->w);
+    float r = sse_rsqrtss(s);
+    float k = (0.5f * r) * (3.0f - (s * r) * r);
+    v->x = k * v->x;
+    v->y = k * v->y;
+    v->z = k * v->z;
+    v->w = k * v->w;
+}
+
+void matrix_glue_vec4_normalize_fast(void) { vec4_normalize_fast(GUEST(Quat, g_ecx)); guest_return(0); }
+int matrix_writes_vec4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 16; return 1; }
+
+/* 0x000B8B30: out = (x, y, z, 1) * M with SSE, all aligned: per lane
+ *   (row0 x + row1 y) + (row2 z + row3).
+ * this = out, arguments M then v. eax is left = M. */
+static void vec4_transform_point_sse(Quat *out, const Mat4 *M, const Quat *v)
+{
+    float vx = v->x, vy = v->y, vz = v->z;
+    float r[4];
+    for (int c = 0; c < 4; c++)
+        r[c] = (M->m[0][c] * vx + M->m[1][c] * vy) + (M->m[2][c] * vz + M->m[3][c]);
+    out->x = r[0]; out->y = r[1]; out->z = r[2]; out->w = r[3];
+}
+
+void matrix_glue_vec4_transform_point_sse(void)
+{
+    uint32_t m = guest_arg(0);
+    vec4_transform_point_sse(GUEST(Quat, g_ecx), GUEST(Mat4, m), GUEST(Quat, guest_arg(1)));
+    g_eax = m;
+    guest_return(8);
+}
+
+/* 0x000C7F70: out = b * a for affine matrices, with SSE, all aligned.
+ * Rows 0-3 of out are each (b.x a0 + b.y a1) + b.z a2 for the matching row
+ * of b (b's fourth column is never read), then row 3 gets a's translation row
+ * added: out3 += a3. this = out, arguments a then b. Each row of a is
+ * reloaded from memory on every row, and each row of out is stored before the
+ * next row of b is read, so in-place calls (out == a or out == b) depend on
+ * that order -- kept by reading through the pointers inside the loop.
+ * eax is left = b + 64 (the loop's walking pointer). */
+static void mat4_multiply_affine_sse(Mat4 *out, const Mat4 *a, const Mat4 *b)
+{
+    for (int r = 0; r < 4; r++) {
+        float bx = b->m[r][0], by = b->m[r][1], bz = b->m[r][2];
+        float row[4];
+        for (int c = 0; c < 4; c++)
+            row[c] = (a->m[0][c] * bx + a->m[1][c] * by) + a->m[2][c] * bz;
+        for (int c = 0; c < 4; c++)
+            out->m[r][c] = row[c];
+    }
+    {
+        float t[4];
+        for (int c = 0; c < 4; c++)
+            t[c] = out->m[3][c] + a->m[3][c];
+        for (int c = 0; c < 4; c++)
+            out->m[3][c] = t[c];
+    }
+}
+
+void matrix_glue_multiply_affine_sse(void)
+{
+    uint32_t b = guest_arg(1);
+    mat4_multiply_affine_sse(GUEST(Mat4, g_ecx), GUEST(Mat4, guest_arg(0)), GUEST(Mat4, b));
+    g_eax = b + 64;
+    guest_return(8);
+}
+
+/* 0x000B8690: the 3x4 rotation part of unit quaternion q (x87). The same
+ * terms as quat_to_mat4 but computed on the x87: doubled components first,
+ * the nine products stored as floats, w products kept on the FPU stack; the
+ * fourth column is written as integer zero. The q argument's stack slot is
+ * scratch and is left holding 2z (the shadow harness compares it). eax = 0. */
+static void quat_to_mat3x4(float *out, const Quat *q, float *arg_slot)
+{
+    double x2 = x87_round((double)q->x + q->x);
+    double y2 = x87_round((double)q->y + q->y);
+    double z2;
+    float xx, xy, xz, yy, yz, zz, wx;
+    double wy, wz;
+
+    *arg_slot = (float)x87_round((double)q->z + q->z);
+    z2 = *arg_slot;
+    xx = (float)x87_round(x2 * q->x);
+    xy = (float)x87_round(y2 * q->x);
+    xz = (float)x87_round(z2 * q->x);
+    yy = (float)x87_round(y2 * q->y);
+    yz = (float)x87_round(z2 * q->y);
+    zz = (float)x87_round(z2 * q->z);
+    wx = (float)x87_round(x2 * q->w);
+    wy = x87_round(y2 * q->w);
+    wz = x87_round(z2 * q->w);
+
+    out[0]  = (float)x87_round(1.0 - x87_round((double)zz + yy));
+    out[1]  = (float)x87_round(xy + wz);
+    out[2]  = (float)x87_round(xz - wy);
+    out[3]  = 0.0f;
+    out[4]  = (float)x87_round(xy - wz);
+    out[5]  = (float)x87_round(1.0 - x87_round((double)zz + xx));
+    out[6]  = (float)x87_round((double)wx + yz);
+    out[7]  = 0.0f;
+    out[8]  = (float)x87_round(wy + xz);
+    out[9]  = (float)x87_round((double)yz - wx);
+    out[10] = (float)x87_round(1.0 - x87_round((double)yy + xx));
+    out[11] = 0.0f;
+}
+
+void matrix_glue_quat_to_mat3x4(void)
+{
+    quat_to_mat3x4(GUEST(float, g_ecx), GUEST(Quat, guest_arg(0)), GUEST(float, g_esp + 4));
+    g_eax = 0;
+    guest_return(4);
+}
+
+int matrix_writes_mat3x4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 48; return 1; }
+
+/* Store all four lanes, as a movaps does. */
+static void store4(Quat *o, const float v[4]) { o->x = v[0]; o->y = v[1]; o->z = v[2]; o->w = v[3]; }
+
+/* 0x000C0BF0: out = a (x) b, the Hamilton product, aligned SSE plus one x87
+ * step for w:
+ *   out.xyz = (a x b + a.w b) + b.w a,   out.w = a.w b.w - a.xyz . b.xyz
+ * out receives the vector sum after each of its three terms (all four lanes,
+ * the w lane holding a scratch value), and every later term re-reads a and b
+ * from memory, so in-place calls see the partial results -- kept. this = out,
+ * arguments a then b; eax is left = b. */
+static void quat_multiply_sse(Quat *out, const Quat *a, const Quat *b)
+{
+    float v[4], s;
+    {
+        float av[4] = { a->x, a->y, a->z, a->w }, bv[4] = { b->x, b->y, b->z, b->w };
+        /* a.yzxw * b.zxyw - a.zxyw * b.yzxw; lane 3 is a.w b.w - a.w b.w */
+        v[0] = av[1] * bv[2] - av[2] * bv[1];
+        v[1] = av[2] * bv[0] - av[0] * bv[2];
+        v[2] = av[0] * bv[1] - av[1] * bv[0];
+        v[3] = av[3] * bv[3] - av[3] * bv[3];
+    }
+    store4(out, v);
+    {
+        float bv[4] = { b->x, b->y, b->z, b->w };
+        s = a->w;
+        for (int i = 0; i < 4; i++) v[i] = v[i] + s * bv[i];
+    }
+    store4(out, v);
+    {
+        float av[4];
+        s = b->w;
+        av[0] = a->x; av[1] = a->y; av[2] = a->z; av[3] = a->w;
+        for (int i = 0; i < 4; i++) v[i] = v[i] + s * av[i];
+    }
+    store4(out, v);
+    {
+        double ww = x87_round((double)a->w * b->w);
+        float bx = b->x, by = b->y, bz = b->z, ax = a->x, ay = a->y, az = a->z;
+        float dot = (ay * by + ax * bx) + az * bz;
+        out->w = (float)x87_round(ww - dot);
+    }
+}
+
+void matrix_glue_quat_multiply_sse(void)
+{
+    uint32_t b = guest_arg(1);
+    quat_multiply_sse(GUEST(Quat, g_ecx), GUEST(Quat, guest_arg(0)), GUEST(Quat, b));
+    g_eax = b;
+    guest_return(8);
+}
+
+/* 0x000C0DB0: rotate v by unit quaternion q, aligned SSE with x87 scalars:
+ *   out = (2w^2 - 1) v + 2 (q.v) q + 2w (q x v)
+ * all four lanes (out.w = (2w^2 - 1) v.w + 2w * 0). v and q.w are read
+ * first; out receives the first term before q is read again, so out == q
+ * sees it -- kept. this = out, arguments q then v; eax is left = q. */
+static void vec3_rotate_by_quat_sse(Quat *out, const Quat *q, const Quat *vp)
+{
+    float v[4] = { vp->x, vp->y, vp->z, vp->w };
+    double w = q->w;
+    float k = (float)x87_round(x87_round(x87_round(w * w) * 2.0) - 1.0);
+    float t[4], qv[4], dot, dot2, w2;
+
+    for (int i = 0; i < 4; i++) t[i] = k * v[i];
+    store4(out, t);
+
+    qv[0] = q->x; qv[1] = q->y; qv[2] = q->z; qv[3] = 0.0f;
+    dot = (qv[1] * v[1] + qv[0] * v[0]) + qv[2] * v[2];
+    dot2 = (float)x87_round((double)dot * 2.0);
+    w2 = (float)x87_round(w * 2.0);
+    {
+        float c[4];
+        /* q.yzxw * v.zxyw - q.zxyw * v.yzxw (q.w lane is 0 here) */
+        c[0] = qv[1] * v[2] - qv[2] * v[1];
+        c[1] = qv[2] * v[0] - qv[0] * v[2];
+        c[2] = qv[0] * v[1] - qv[1] * v[0];
+        c[3] = qv[3] * v[3] - qv[3] * v[3];
+        for (int i = 0; i < 4; i++)
+            t[i] = (t[i] + dot2 * qv[i]) + w2 * c[i];
+    }
+    store4(out, t);
+}
+
+void matrix_glue_rotate_by_quat_sse(void)
+{
+    uint32_t q = guest_arg(0);
+    vec3_rotate_by_quat_sse(GUEST(Quat, g_ecx), GUEST(Quat, q), GUEST(Quat, guest_arg(1)));
+    g_eax = q;
+    guest_return(8);
+}
+
+/* 0x000C7FF0: out = b * inverse(a) for a rigid a (orthonormal 3x3 plus a
+ * translation row), aligned SSE. The 3x3 part of a is transposed into
+ * registers first, as columns C0..C2 whose fourth lane repeats row 2
+ * (C_c = {a0[c], a1[c], a2[c], a2[c]}); every row of out is then
+ * (C0 b.x + C1 b.y) + C2 b.z for the matching row of b. Afterwards a is read
+ * AGAIN from memory -- out == a sees the new rows -- and row 3 of out has the
+ * translation rotated the same way subtracted. this = out, arguments a then
+ * b; eax is left = b + 64. */
+static void columns3(float c[3][4], const Mat4 *a)
+{
+    for (int k = 0; k < 3; k++) {
+        c[k][0] = a->m[0][k];
+        c[k][1] = a->m[1][k];
+        c[k][2] = a->m[2][k];
+        c[k][3] = a->m[2][k];
+    }
+}
+
+static void mat4_multiply_inverse_rigid_sse(Mat4 *out, const Mat4 *a, const Mat4 *b)
+{
+    float col[3][4], row[4], t[3];
+    columns3(col, a);
+    for (int r = 0; r < 4; r++) {
+        float bx = b->m[r][0], by = b->m[r][1], bz = b->m[r][2];
+        for (int c = 0; c < 4; c++)
+            row[c] = (col[0][c] * bx + col[1][c] * by) + col[2][c] * bz;
+        for (int c = 0; c < 4; c++)
+            out->m[r][c] = row[c];
+    }
+    columns3(col, a);                    /* reloaded */
+    t[0] = a->m[3][0]; t[1] = a->m[3][1]; t[2] = a->m[3][2];
+    for (int c = 0; c < 4; c++)
+        row[c] = out->m[3][c] - ((col[0][c] * t[0] + col[1][c] * t[1]) + col[2][c] * t[2]);
+    for (int c = 0; c < 4; c++)
+        out->m[3][c] = row[c];
+}
+
+void matrix_glue_multiply_inverse_rigid_sse(void)
+{
+    uint32_t b = guest_arg(1);
+    mat4_multiply_inverse_rigid_sse(GUEST(Mat4, g_ecx), GUEST(Mat4, guest_arg(0)), GUEST(Mat4, b));
+    g_eax = b + 64;
+    guest_return(8);
+}
+
+/* 0x000C0A60: the velocity of a point on a rigid body, aligned SSE:
+ *   out = v + w x (p - c)
+ * (centre c at +0x70, angular velocity w at +0x50, linear velocity v at
+ * +0x40; all four lanes). out receives w x d first, then the sum; v is read
+ * after that first store. Arguments p then out; returns out. */
+static void point_velocity(uint32_t body, const Quat *p, Quat *out)
+{
+    const Quat *c = GUEST(Quat, body + 0x70), *w = GUEST(Quat, body + 0x50), *v;
+    float d[4] = { p->x - c->x, p->y - c->y, p->z - c->z, p->w - c->w };
+    float wv[4] = { w->x, w->y, w->z, w->w }, r[4];
+    r[0] = wv[1] * d[2] - wv[2] * d[1];
+    r[1] = wv[2] * d[0] - wv[0] * d[2];
+    r[2] = wv[0] * d[1] - wv[1] * d[0];
+    r[3] = wv[3] * d[3] - wv[3] * d[3];
+    store4(out, r);
+    v = GUEST(Quat, body + 0x40);
+    r[0] = r[0] + v->x; r[1] = r[1] + v->y; r[2] = r[2] + v->z; r[3] = r[3] + v->w;
+    store4(out, r);
+}
+
+void matrix_glue_point_velocity(void)
+{
+    uint32_t out = guest_arg(1);
+    point_velocity(g_ecx, GUEST(Quat, guest_arg(0)), GUEST(Quat, out));
+    g_eax = out;
+    guest_return(8);
+}
+
+int matrix_writes_arg1_vec4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(1); out[0].len = 16; return 1; }
+
+/* 0x000B7870: the point of segment [a, b] closest to p, aligned SSE with x87
+ * compares:  t = (p - a).(b - a), clamped: t <= 0 gives a, t >= |b - a|^2
+ * gives b, otherwise a + (t / |b - a|^2)(b - a) (all four lanes). A NaN t
+ * takes the interpolating path. Arguments p, a, b, out (stdcall).
+ *
+ * eax is what the original leaves: out when the result is b, otherwise the
+ * x87 status word (fnstsw ax) over the upper half of a stack address; the
+ * x87 condition codes are left as its last compare set them. */
+static uint32_t closest_point_on_segment(const Quat *pp, const Quat *ap, const Quat *bp,
+                                         uint32_t out_va, uint32_t frame_hi)
+{
+    Quat *out = GUEST(Quat, out_va);
+    float p[4] = { pp->x, pp->y, pp->z, pp->w }, a[4] = { ap->x, ap->y, ap->z, ap->w };
+    float b[4] = { bp->x, bp->y, bp->z, bp->w }, d[4], e[4], r[4], neg_t, len2;
+    for (int i = 0; i < 4; i++) { d[i] = b[i] - a[i]; e[i] = a[i] - p[i]; }
+    neg_t = -((d[1] * e[1] + d[0] * e[0]) + d[2] * e[2]);   /* -(a - p).d = (p - a).d */
+    len2 = (d[1] * d[1] + d[0] * d[0]) + d[2] * d[2];
+
+    {
+        uint16_t cc = x87_compare(neg_t, 0.0);
+        if ((cc & (X87_C0 | X87_C3)) && !(cc & X87_C2)) {   /* less or equal: not past a */
+            store4(out, a);
+            return frame_hi | x87_status_word();
+        }
+    }
+    if (!(x87_compare(neg_t, len2) & X87_C0)) {  /* t >= |d|^2 */
+        store4(out, b);
+        return out_va;
+    }
+    {
+        float s = (float)x87_round((double)neg_t / len2);
+        for (int i = 0; i < 4; i++) r[i] = a[i] + s * d[i];
+        store4(out, r);
+        return frame_hi | x87_status_word();
+    }
+}
+
+void matrix_glue_closest_point_on_segment(void)
+{
+    /* push ebp; and esp, -16; sub esp, 16; lea eax, [esp + 8] */
+    uint32_t frame = (((g_esp - 4) & ~15u) - 16 + 8) & 0xFFFF0000u;
+    g_eax = closest_point_on_segment(GUEST(Quat, guest_arg(0)), GUEST(Quat, guest_arg(1)),
+                                     GUEST(Quat, guest_arg(2)), guest_arg(3), frame);
+    guest_return(16);
+}
+
+int matrix_writes_arg3_vec4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(3); out[0].len = 16; return 1; }
+
+/* SSE maxps / minps per lane: the first operand when the comparison holds,
+ * else the second (so a NaN in either gives the second). */
+static float sse_max(float a, float b) { return a > b ? a : b; }
+static float sse_min(float a, float b) { return a < b ? a : b; }
+
+/* 0x000B79A0: the world-space box around a capsule: its two end points
+ * (+0x10, +0x20) through matrix M, each lane (row0 x + row1 y) + (row2 z +
+ * row3); then min - r and max + r with r = extra + radius (+0x0C, one x87
+ * add). out = {min, max}; max is stored, then min, then max is read back and
+ * widened. Arguments M, extra, out; returns out. */
+static void capsule_world_bounds(uint32_t self, const Mat4 *M, float extra, uint32_t out_va)
+{
+    float r = (float)x87_round((double)extra + *GUEST(float, self + 0x0C));
+    float pt[2][4], lo[4], hi[4];
+    Quat *out = GUEST(Quat, out_va), *out_hi = GUEST(Quat, out_va + 16);
+    for (int k = 0; k < 2; k++) {
+        const Quat *e = GUEST(Quat, self + 0x10 + 16u * k);
+        float x = e->x, y = e->y, z = e->z;
+        for (int c = 0; c < 4; c++)
+            pt[k][c] = (M->m[0][c] * x + M->m[1][c] * y) + (M->m[2][c] * z + M->m[3][c]);
+    }
+    for (int c = 0; c < 4; c++) {
+        hi[c] = sse_max(pt[0][c], pt[1][c]);
+        lo[c] = sse_min(pt[0][c], pt[1][c]) - r;
+    }
+    store4(out_hi, hi);
+    store4(out, lo);
+    hi[0] = out_hi->x + r; hi[1] = out_hi->y + r; hi[2] = out_hi->z + r; hi[3] = out_hi->w + r;
+    store4(out_hi, hi);
+}
+
+void matrix_glue_capsule_world_bounds(void)
+{
+    uint32_t out = guest_arg(2);
+    capsule_world_bounds(g_ecx, GUEST(Mat4, guest_arg(0)), *GUEST(float, g_esp + 8), out);
+    g_eax = out;
+    guest_return(12);
+}
+
+int matrix_writes_arg2_box(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(2); out[0].len = 32; return 1; }
+
+/* 0x000B70E0: a box's support vertex in direction v: the half extents
+ * (+0x10) with the sign of each of v's lanes (sign bits xor-ed in), and the
+ * fourth word replaced by the vertex index -- the resulting sign bits of
+ * x, y, z -- or-ed with 0x3F000000. out first receives the plain half
+ * extents. Arguments v, out; returns out. */
+static void box_support_vertex(uint32_t self, const uint32_t *v, uint32_t *out)
+{
+    const uint32_t *h = GUEST(uint32_t, self + 0x10);
+    uint32_t r[4], mask = 0;
+    for (int i = 0; i < 4; i++) out[i] = h[i];
+    for (int i = 0; i < 4; i++) {
+        r[i] = out[i] ^ (v[i] & 0x80000000u);   /* andps with the sign mask, xorps */
+        mask |= (r[i] >> 31) << i;               /* movmskps */
+    }
+    r[3] = (mask & 7) | 0x3F000000u;
+    for (int i = 0; i < 4; i++) out[i] = r[i];
+}
+
+void matrix_glue_box_support_vertex(void)
+{
+    uint32_t out = guest_arg(1);
+    box_support_vertex(g_ecx, GUEST(uint32_t, guest_arg(0)), GUEST(uint32_t, out));
+    g_eax = out;
+    guest_return(8);
+}
+
+/* 0x00093310: a bounding sphere {centre, radius} through matrix M: the
+ * centre with vec3_transform_point, the radius times the length of M's
+ * first row, sqrt((m00^2 + m01^2) + m02^2) on the x87 (the scale of a
+ * uniformly scaled rotation). Built in a temporary and copied to out
+ * (ecx); sphere in edx, M as the argument; returns out. */
+static void sphere_transform(float *out, const float *sphere, const Mat4 *M)
+{
+    double x = M->m[0][0], y = M->m[0][1], z = M->m[0][2];
+    float len2 = (float)x87_round(x87_round(x87_round(x * x) + x87_round(y * y)) + x87_round(z * z));
+    double s = x87_round(sqrt((double)len2));                 /* scalar_sqrt */
+    Vec3 c;
+    float r = (float)x87_round(s * sphere[3]);
+    vec3_transform_point(&c, (const Vec3 *)sphere, M);
+    out[0] = c.x; out[3] = r; out[1] = c.y; out[2] = c.z;
+}
+
+void matrix_glue_sphere_transform(void)
+{
+    sphere_transform(GUEST(float, g_ecx), GUEST(float, g_edx), GUEST(Mat4, guest_arg(0)));
+    g_eax = g_ecx;
+    guest_return(4);
+}
+

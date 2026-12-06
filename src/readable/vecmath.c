@@ -1,0 +1,891 @@
+/*
+ * Scalar and 3-vector maths: the small helpers the whole game leans on
+ * (each is called from 40-130 places).
+ *
+ * Two kinds of floating point live side by side here, and a faithful version
+ * must keep each one's rounding:
+ *   - SSE (movss/addss/mulss): IEEE single precision, every result a float.
+ *     Plain C float arithmetic reproduces it exactly (this file is built
+ *     without FMA contraction, like the generated code).
+ *   - x87 (fld/fmul/faddp): the value lives in an 80-bit register, but the
+ *     title runs with the precision control set to single (D3D does that), so
+ *     each operation rounds to a 24-bit mantissa. x87_round() does exactly what
+ *     the generated code's RECOMP_FP_PC does, so the readable code rounds after
+ *     every operation the original performs, in the original's order.
+ *
+ * Conventions: the vector routines are __fastcall -- ecx and edx carry the
+ * first two (pointer) arguments, anything else is on the stack and popped by
+ * the callee. The scalar ones are __stdcall. Float results come back in ST0.
+ */
+#include "readable.h"
+
+#include <math.h>
+#include <string.h>
+
+typedef struct { float x, y, z; } Vec3;
+
+/* ---------------------------------------------------------------- scalars */
+
+/* 0x000D4160: sqrt of a float, at the x87's working precision. */
+static double scalar_sqrt(float v)
+{
+    return x87_round(sqrt((double)v));
+}
+
+/* 0x000D4170: numerator / sqrt(v) -- in practice 1/sqrt for normalising.
+ * v == 0 returns 1048576.0 (2^20) instead of dividing by zero. NaN is not
+ * "equal to zero", so it takes the division path, as in the original
+ * (ucomiss + lahf + test ah,0x44 + jp: only an ordered equal skips it). */
+static double scalar_div_sqrt(float numerator, float v)
+{
+    if (v == 0.0f)
+        return 1048576.0;
+    return x87_round((double)numerator / scalar_sqrt(v));
+}
+
+/* 0x000D41A0: |v|. fabs is exact, so no rounding step. */
+static double scalar_abs(float v)
+{
+    return fabs((double)v);
+}
+
+/* The cosine table: 33 floats, cos(k * pi/64) for k = 0..32 (a quarter
+ * wave), in the title's data section. Read in place, never copied, so the
+ * readable version sees exactly the table the game filled in. */
+#define COS_TABLE_VA 0x00278B60u
+#define STEPS_PER_RADIAN 20.3718318939209f     /* 64/pi as stored, 0x41A2F983 */
+#define HALF_PI 1.5707963705062866f            /* pi/2 as stored, 0x3FC90FDB */
+
+/* cvttss2si: truncate toward zero; out of range (and NaN) gives INT32_MIN. */
+static int32_t truncate_to_int(float v)
+{
+    if (!(v > -2147483648.0f && v < 2147483648.0f))
+        return INT32_MIN;
+    return (int32_t)v;
+}
+
+/* 0x000D4420: cos(angle) by linear interpolation in a 128-step-per-turn
+ * table. The angle is measured in steps of pi/64; bits 0-4 of the step pick
+ * the place in a quarter wave, bit 5 says the quarter runs backwards through
+ * the table, and the result is negative when bits 5 and 6 differ (the second
+ * and third quarters, where cosine is negative). Single precision throughout.
+ *
+ * The original keeps the result in its own stack argument before loading it
+ * onto the x87 stack; *arg_slot receives it the same way. */
+static float fast_cos(float angle, float *arg_slot)
+{
+    const float *table = GUEST(const float, COS_TABLE_VA);
+    float steps = angle * STEPS_PER_RADIAN;
+    float magnitude = (0.0f > steps) ? 0.0f - steps : steps;
+    int32_t step = truncate_to_int(magnitude);
+    float frac = magnitude - (float)step;
+    float rest = 1.0f - frac;
+    uint32_t within = (uint32_t)step & 31u;
+    float a, b, value;
+
+    if (step & 32) {                         /* this quarter mirrors the table */
+        uint32_t k = 32u - within;           /* 1..32 */
+        a = table[k - 1] * frac;
+        b = rest * table[k];
+    } else {
+        a = table[within] * rest;
+        b = table[within + 1] * frac;
+    }
+    value = a + b;
+    if (((step >> 1) ^ step) & 32)           /* bit 5 != bit 6 */
+        value = 0.0f - value;
+    *arg_slot = value;
+    return value;
+}
+
+/* 0x000D44D0: sin(angle) = cos(angle - pi/2), the subtraction in single
+ * precision. */
+static float fast_sin(float angle)
+{
+    float scratch;
+    return fast_cos(angle - HALF_PI, &scratch);
+}
+
+/* ---------------------------------------------------------------- vectors */
+
+/* 0x000D4770: out = a + b (SSE). */
+static void vec3_add(Vec3 *out, const Vec3 *a, const Vec3 *b)
+{
+    out->x = a->x + b->x;
+    out->y = a->y + b->y;
+    out->z = a->z + b->z;
+}
+
+/* 0x000D4820: out = a - b (SSE). */
+static void vec3_sub(Vec3 *out, const Vec3 *a, const Vec3 *b)
+{
+    out->x = a->x - b->x;
+    out->y = a->y - b->y;
+    out->z = a->z - b->z;
+}
+
+/* 0x000D4A10: out = v * s (SSE). */
+static void vec3_scale(Vec3 *out, const Vec3 *v, float s)
+{
+    out->x = v->x * s;
+    out->y = v->y * s;
+    out->z = v->z * s;
+}
+
+/* 0x000D4B10: acc += v * s (SSE). All three products are formed before acc
+ * is written, so acc == v works as it does in the original. */
+static void vec3_add_scaled(Vec3 *acc, const Vec3 *v, float s)
+{
+    float px = v->x * s, py = v->y * s, pz = v->z * s;
+    acc->x = acc->x + px;
+    acc->y = acc->y + py;
+    acc->z = acc->z + pz;
+}
+
+/* SSE x*x + y*y + z*z, summed left to right. */
+static float vec3_length_sq_sse(const Vec3 *v)
+{
+    float xx = v->x * v->x, yy = v->y * v->y, zz = v->z * v->z;
+    return (xx + yy) + zz;
+}
+
+/* 0x000D4DD0: a . b on the x87, summed z, y, x. */
+static double vec3_dot(const Vec3 *a, const Vec3 *b)
+{
+    double sum = x87_round((double)a->z * b->z);
+    sum = x87_round(sum + x87_round((double)a->y * b->y));
+    sum = x87_round(sum + x87_round((double)a->x * b->x));
+    return sum;
+}
+
+/* 0x000D4E40: |v|: the square in SSE, the root on the x87. */
+static double vec3_length(const Vec3 *v)
+{
+    return scalar_sqrt(vec3_length_sq_sse(v));
+}
+
+/* 0x000D4EA0: |v|^2 on the x87: (x*x + y*y) + z*z. */
+static double vec3_length_sq(const Vec3 *v)
+{
+    double sum = x87_round(x87_round((double)v->x * v->x) +
+                           x87_round((double)v->y * v->y));
+    return x87_round(sum + x87_round((double)v->z * v->z));
+}
+
+/* 0x000D4F40: |a - b|^2 on the x87, summed dz, dx, dy. */
+static double vec3_distance_sq(const Vec3 *a, const Vec3 *b)
+{
+    double dx = x87_round((double)a->x - b->x);
+    double dy = x87_round((double)a->y - b->y);
+    double dz = x87_round((double)a->z - b->z);
+    double sum = x87_round(x87_round(dz * dz) + x87_round(dx * dx));
+    return x87_round(sum + x87_round(dy * dy));
+}
+
+/* 0x000D5010: scale v to unit length in place. A zero vector is scaled by
+ * 2^20 (see scalar_div_sqrt), i.e. stays zero. Each component is stored as a
+ * float as soon as it is done. */
+static void vec3_normalize(Vec3 *v)
+{
+    double k = scalar_div_sqrt(1.0f, vec3_length_sq_sse(v));
+    v->x = (float)x87_round(k * v->x);
+    v->y = (float)x87_round(k * v->y);
+    v->z = (float)x87_round(k * v->z);
+}
+
+/* ---------------------------------------------------------------- glue */
+
+#define VEC(va) GUEST(Vec3, (va))
+#define STACK_FLOAT(i) (*GUEST(float, g_esp + 4u + 4u * (i)))
+
+void vecmath_glue_sqrt(void)     { double r = scalar_sqrt(STACK_FLOAT(0)); guest_return(4); guest_return_st0(r); }
+void vecmath_glue_div_sqrt(void) { double r = scalar_div_sqrt(STACK_FLOAT(0), STACK_FLOAT(1)); guest_return(8); guest_return_st0(r); }
+void vecmath_glue_abs(void)      { double r = scalar_abs(STACK_FLOAT(0)); guest_return(4); guest_return_st0(r); }
+
+void vecmath_glue_cos(void)
+{
+    float r = fast_cos(STACK_FLOAT(0), &STACK_FLOAT(0));
+    guest_return(4);
+    guest_return_st0((double)r);
+}
+
+void vecmath_glue_sin(void)
+{
+    float r = fast_sin(STACK_FLOAT(0));
+    guest_return(4);
+    guest_return_st0((double)r);
+}
+
+/* The add/sub routines leave eax holding the address of b (they load it
+ * from the stack into eax); kept, though no caller is known to use it. */
+void vecmath_glue_add(void)
+{
+    uint32_t b = guest_arg(0);
+    vec3_add(VEC(g_ecx), VEC(g_edx), VEC(b));
+    g_eax = b;
+    guest_return(4);
+}
+
+void vecmath_glue_sub(void)
+{
+    uint32_t b = guest_arg(0);
+    vec3_sub(VEC(g_ecx), VEC(g_edx), VEC(b));
+    g_eax = b;
+    guest_return(4);
+}
+
+void vecmath_glue_scale(void)      { vec3_scale(VEC(g_ecx), VEC(g_edx), STACK_FLOAT(0)); guest_return(4); }
+void vecmath_glue_add_scaled(void) { vec3_add_scaled(VEC(g_ecx), VEC(g_edx), STACK_FLOAT(0)); guest_return(4); }
+void vecmath_glue_dot(void)        { double r = vec3_dot(VEC(g_ecx), VEC(g_edx)); guest_return(0); guest_return_st0(r); }
+void vecmath_glue_length(void)     { double r = vec3_length(VEC(g_ecx)); guest_return(0); guest_return_st0(r); }
+void vecmath_glue_length_sq(void)  { double r = vec3_length_sq(VEC(g_ecx)); guest_return(0); guest_return_st0(r); }
+void vecmath_glue_distance_sq(void){ double r = vec3_distance_sq(VEC(g_ecx), VEC(g_edx)); guest_return(0); guest_return_st0(r); }
+void vecmath_glue_normalize(void)  { vec3_normalize(VEC(g_ecx)); guest_return(0); }
+
+/* ---------------------------------------------------------------- writes */
+
+int vecmath_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
+
+/* The result vector at ecx. */
+int vecmath_writes_ecx_vec(GuestRange *out, int max)
+{
+    if (max < 1) return 0;
+    out[0].va = g_ecx; out[0].len = sizeof(Vec3);
+    return 1;
+}
+
+/* ================================================================ batch 2 */
+
+typedef struct { float x, y; } Vec2;
+typedef struct { float x, y, z, w; } Vec4;
+
+/* Out-of-place: out = a (op) b, b on the stack, eax left = b (see above). */
+static void vec2_add(Vec2 *o, const Vec2 *a, const Vec2 *b) { o->x = a->x + b->x; o->y = a->y + b->y; }
+static void vec4_sub(Vec4 *o, const Vec4 *a, const Vec4 *b)
+{
+    o->x = a->x - b->x; o->y = a->y - b->y; o->z = a->z - b->z; o->w = a->w - b->w;
+}
+
+/* In place: acc (op)= v. Component by component, in memory order, as the
+ * original loads and stores them. */
+static void vec3_add_to(Vec3 *acc, const Vec3 *v) { acc->x = acc->x + v->x; acc->y = v->y + acc->y; acc->z = v->z + acc->z; }
+static void vec4_add_to(Vec4 *acc, const Vec4 *v)
+{
+    acc->x = acc->x + v->x; acc->y = v->y + acc->y; acc->z = v->z + acc->z; acc->w = v->w + acc->w;
+}
+static void vec2_sub_from(Vec2 *acc, const Vec2 *v) { acc->x = acc->x - v->x; acc->y = acc->y - v->y; }
+static void vec3_sub_from(Vec3 *acc, const Vec3 *v)
+{
+    acc->x = acc->x - v->x; acc->y = acc->y - v->y; acc->z = acc->z - v->z;
+}
+
+/* Scaling by a float on the stack. */
+static void vec2_scale(Vec2 *o, const Vec2 *v, float s) { o->x = v->x * s; o->y = v->y * s; }
+static void vec4_scale(Vec4 *o, const Vec4 *v, float s)
+{
+    o->x = v->x * s; o->y = v->y * s; o->z = v->z * s; o->w = v->w * s;
+}
+static void vec3_scale_by(Vec3 *v, float s) { v->x = v->x * s; v->y = v->y * s; v->z = v->z * s; }
+static void vec4_scale_by(Vec4 *v, float s)
+{
+    v->x = v->x * s; v->y = v->y * s; v->z = v->z * s; v->w = v->w * s;
+}
+
+/* 0x000D4080 / 0x000D4110: float to int with an explicit rounding mode --
+ * truncation (the C cast) and round-to-nearest-even. Both save the control
+ * word in the global scratch word at 0x00278A54, switch the rounding bits,
+ * store the integer into their own stack argument, and restore the control
+ * word, so the scratch word ends up holding the unchanged control word. */
+#define CONTROL_WORD_SCRATCH_VA 0x00278A54u
+
+static int32_t float_to_int(float v, uint16_t rounding, int32_t *arg_slot)
+{
+    uint16_t control = g_fp_control_word;
+    int32_t r = x87_store_int32((double)v,
+                                (uint16_t)((control & ~X87_RC_MASK) | rounding));
+    *arg_slot = r;
+    *GUEST(uint16_t, CONTROL_WORD_SCRATCH_VA) = control;
+    return r;
+}
+
+/* 0x000D4150: cos on the x87 (fcos: the hardware's reduction, no rounding to
+ * the precision control -- transcendentals always deliver full precision). */
+static double x87_cos_of_float(float v) { return x87_fcos((double)v); }
+
+#define VEC2(va) GUEST(Vec2, (va))
+#define VEC4(va) GUEST(Vec4, (va))
+
+void vecmath_glue_vec2_add(void) { uint32_t b = guest_arg(0); vec2_add(VEC2(g_ecx), VEC2(g_edx), VEC2(b)); g_eax = b; guest_return(4); }
+void vecmath_glue_vec4_sub(void) { uint32_t b = guest_arg(0); vec4_sub(VEC4(g_ecx), VEC4(g_edx), VEC4(b)); g_eax = b; guest_return(4); }
+void vecmath_glue_vec3_add_to(void)   { vec3_add_to(VEC(g_ecx), VEC(g_edx)); guest_return(0); }
+void vecmath_glue_vec4_add_to(void)   { vec4_add_to(VEC4(g_ecx), VEC4(g_edx)); guest_return(0); }
+void vecmath_glue_vec2_sub_from(void) { vec2_sub_from(VEC2(g_ecx), VEC2(g_edx)); guest_return(0); }
+void vecmath_glue_vec3_sub_from(void) { vec3_sub_from(VEC(g_ecx), VEC(g_edx)); guest_return(0); }
+void vecmath_glue_vec2_scale(void)    { vec2_scale(VEC2(g_ecx), VEC2(g_edx), STACK_FLOAT(0)); guest_return(4); }
+void vecmath_glue_vec4_scale(void)    { vec4_scale(VEC4(g_ecx), VEC4(g_edx), STACK_FLOAT(0)); guest_return(4); }
+void vecmath_glue_vec3_scale_by(void) { vec3_scale_by(VEC(g_ecx), STACK_FLOAT(0)); guest_return(4); }
+void vecmath_glue_vec4_scale_by(void) { vec4_scale_by(VEC4(g_ecx), STACK_FLOAT(0)); guest_return(4); }
+
+void vecmath_glue_float_to_int_chop(void)
+{
+    g_eax = (uint32_t)float_to_int(STACK_FLOAT(0), X87_RC_CHOP, GUEST(int32_t, g_esp + 4));
+    guest_return(4);
+}
+
+void vecmath_glue_float_to_int_nearest(void)
+{
+    g_eax = (uint32_t)float_to_int(STACK_FLOAT(0), X87_RC_NEAREST, GUEST(int32_t, g_esp + 4));
+    guest_return(4);
+}
+
+void vecmath_glue_fcos(void) { double r = x87_cos_of_float(STACK_FLOAT(0)); guest_return(4); guest_return_st0(r); }
+
+int vecmath_writes_ecx_vec2(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 8; return 1; }
+int vecmath_writes_ecx_vec4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 16; return 1; }
+int vecmath_writes_control_scratch(GuestRange *out, int max)
+{
+    if (max < 1) return 0;
+    out[0].va = CONTROL_WORD_SCRATCH_VA; out[0].len = 2;
+    return 1;
+}
+
+/* ================================================================ batch 3 */
+
+/* 0x000D4B60: acc += v * s, four components, one at a time. */
+static void vec4_add_scaled(Vec4 *acc, const Vec4 *v, float s)
+{
+    acc->x = v->x * s + acc->x;
+    acc->y = v->y * s + acc->y;
+    acc->z = v->z * s + acc->z;
+    acc->w = v->w * s + acc->w;
+}
+
+/* 0x000D4BC0 / 0x000D4C10 / 0x000D4C70: out = a + (b - a) * t.
+ * Every difference is formed before out is written, except the 4-component
+ * version reads a.w only after writing out.x..z (harmless even when out == a:
+ * different fields). eax is left = b. */
+static void vec2_lerp(Vec2 *out, const Vec2 *a, const Vec2 *b, float t)
+{
+    float dx = (b->x - a->x) * t, dy = (b->y - a->y) * t;
+    out->x = a->x + dx;
+    out->y = a->y + dy;
+}
+
+static void vec3_lerp(Vec3 *out, const Vec3 *a, const Vec3 *b, float t)
+{
+    float dx = (b->x - a->x) * t, dy = (b->y - a->y) * t, dz = (b->z - a->z) * t;
+    out->x = a->x + dx;
+    out->y = a->y + dy;
+    out->z = a->z + dz;
+}
+
+static void vec4_lerp(Vec4 *out, const Vec4 *a, const Vec4 *b, float t)
+{
+    float dx = (b->x - a->x) * t, dy = (b->y - a->y) * t;
+    float dz = (b->z - a->z) * t, dw = (b->w - a->w) * t;
+    out->x = a->x + dx;
+    out->y = a->y + dy;
+    out->z = a->z + dz;
+    out->w = dw + a->w;
+}
+
+/* 0x000D4E80: x*x + y*y on the x87. */
+static double vec2_length_sq(const Vec2 *v)
+{
+    return x87_round(x87_round((double)v->x * v->x) + x87_round((double)v->y * v->y));
+}
+
+/* 0x000D5070: out = a x b. Each component is stored before the next one's
+ * inputs are read, so out == a or out == b gives the original's (partially
+ * overwritten) result, not a textbook cross product. eax is left = b. */
+static void vec3_cross(Vec3 *out, const Vec3 *a, const Vec3 *b)
+{
+    out->x = b->z * a->y - a->z * b->y;
+    out->y = a->z * b->x - b->z * a->x;
+    out->z = a->x * b->y - b->x * a->y;
+}
+
+/* 0x000D50D0 / 0x000D5120: component-wise min and max. With a NaN in either
+ * input the comparison is false and the component from a is taken. */
+static float pick_min(float a, float b) { return (a > b) ? b : a; }
+static float pick_max(float a, float b) { return (b > a) ? b : a; }
+
+static void vec3_min(Vec3 *out, const Vec3 *a, const Vec3 *b)
+{
+    out->x = pick_min(a->x, b->x);
+    out->y = pick_min(a->y, b->y);
+    out->z = pick_min(a->z, b->z);
+}
+
+static void vec3_max(Vec3 *out, const Vec3 *a, const Vec3 *b)
+{
+    out->x = pick_max(a->x, b->x);
+    out->y = pick_max(a->y, b->y);
+    out->z = pick_max(a->z, b->z);
+}
+
+/* 0x000D5170: clamp each component of v into [low, high], in place. Raised to
+ * low first (a NaN becomes low), then lowered to high. */
+static float clamp_component(float v, float low, float high)
+{
+    v = (v > low) ? v : low;
+    return (v > high) ? high : v;
+}
+
+static void vec3_clamp(Vec3 *v, float low, float high)
+{
+    v->x = clamp_component(v->x, low, high);
+    v->y = clamp_component(v->y, low, high);
+    v->z = clamp_component(v->z, low, high);
+}
+
+/* ---- 4x4 matrices: 16 floats, row by row ---- */
+typedef struct { float m[4][4]; } Mat4;
+
+/* 0x000D60A0: m = identity. */
+static void mat4_set_identity(Mat4 *m)
+{
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            m->m[r][c] = (r == c) ? 1.0f : 0.0f;
+}
+
+void vecmath_glue_vec4_add_scaled(void) { vec4_add_scaled(VEC4(g_ecx), VEC4(g_edx), STACK_FLOAT(0)); guest_return(4); }
+void vecmath_glue_vec2_lerp(void) { uint32_t b = guest_arg(0); vec2_lerp(VEC2(g_ecx), VEC2(g_edx), VEC2(b), STACK_FLOAT(1)); g_eax = b; guest_return(8); }
+void vecmath_glue_vec3_lerp(void) { uint32_t b = guest_arg(0); vec3_lerp(VEC(g_ecx), VEC(g_edx), VEC(b), STACK_FLOAT(1)); g_eax = b; guest_return(8); }
+void vecmath_glue_vec4_lerp(void) { uint32_t b = guest_arg(0); vec4_lerp(VEC4(g_ecx), VEC4(g_edx), VEC4(b), STACK_FLOAT(1)); g_eax = b; guest_return(8); }
+void vecmath_glue_vec2_length_sq(void) { double r = vec2_length_sq(VEC2(g_ecx)); guest_return(0); guest_return_st0(r); }
+void vecmath_glue_vec3_cross(void) { uint32_t b = guest_arg(0); vec3_cross(VEC(g_ecx), VEC(g_edx), VEC(b)); g_eax = b; guest_return(4); }
+void vecmath_glue_vec3_min(void)   { uint32_t b = guest_arg(0); vec3_min(VEC(g_ecx), VEC(g_edx), VEC(b)); g_eax = b; guest_return(4); }
+void vecmath_glue_vec3_max(void)   { uint32_t b = guest_arg(0); vec3_max(VEC(g_ecx), VEC(g_edx), VEC(b)); g_eax = b; guest_return(4); }
+void vecmath_glue_vec3_clamp(void) { vec3_clamp(VEC(g_ecx), STACK_FLOAT(0), STACK_FLOAT(1)); guest_return(8); }
+void vecmath_glue_mat4_set_identity(void) { mat4_set_identity(GUEST(Mat4, g_ecx)); guest_return(0); }
+
+int vecmath_writes_ecx_mat4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 64; return 1; }
+
+/* ================================================================ batch 5 */
+
+#define PI_F 3.1415927410125732f                 /* pi as stored, 0x40490FDB */
+#define ACOS_TABLE_VA 0x00278A60u                /* 64 floats, filled in by the game */
+
+static uint32_t float_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static float bits_float(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+
+/* One Newton step on an approximate 1/sqrt(w): r * (1 + (1 - r*r*w) / 2). */
+static float refine_rsqrt(float r, float w)
+{
+    return ((1.0f - (r * r) * w) * 0.5f + 1.0f) * r;
+}
+
+/* 0x000D4520: arccos, in single precision.
+ *   - The input is clamped to [-1, 1] (a NaN becomes -1), and the clamped
+ *     value is written back into the routine's own stack argument.
+ *   - With m = |v| and u = 1 - m, it evaluates acos(m) as a correction on
+ *     sqrt-like terms: w = 2u - u^2 (= 1 - m^2) and an approximate 1/sqrt(w).
+ *     For tiny u (below 2^-15) the 1/sqrt gets one Newton step and the
+ *     interpolation runs from 0; otherwise a 64-entry table indexed by u's
+ *     exponent and top mantissa bits supplies the base value and the point
+ *     the step is measured from.
+ *   - Negative inputs use acos(-m) = pi - acos(m). */
+static float fast_acos(float x, float *arg_slot)
+{
+    const float *table = GUEST(const float, ACOS_TABLE_VA);
+    float v, m, u, w, r, g, base, from, result;
+    uint32_t ubits;
+
+    if (x > -1.0f)
+        v = (x > 1.0f) ? 1.0f : x;
+    else
+        v = -1.0f;
+    *arg_slot = v;
+
+    m = (0.0f > v) ? 0.0f - v : v;
+    u = 1.0f - m;
+    w = u * 2.0f - u * u;
+    r = (float)scalar_div_sqrt(1.0f, w);
+
+    ubits = float_bits(u) & 0x7FFFFFFFu;
+    if (ubits < 0x38000000u) {                   /* |u| < 2^-15 */
+        g = refine_rsqrt(r, w);
+        base = 0.0f;
+        from = 0.0f;
+    } else {
+        uint32_t index = (ubits >> 21) & 0x3Fu;
+        g = r;
+        base = table[index];
+        from = bits_float((index | 0x1C0u) << 21);
+    }
+    result = (u - from) * g + base;
+    if (0.0f > v)
+        result = PI_F - result;
+    return result;
+}
+
+/* 0x000D4660: arcsin(x) = acos(-x) - pi/2, the subtraction on the x87. */
+static double fast_asin(float x)
+{
+    float scratch;
+    return x87_round((double)fast_acos(0.0f - x, &scratch) - (double)HALF_PI);
+}
+
+/* 0x000D4680: the angle of the vector (x, y), in (-pi, pi]: acos of x over
+ * the length (the 1/length refined by one Newton step), negated when y is
+ * negative. Like fast_acos, it leaves its result in its first stack argument. */
+static float vec2_angle(float x, float y, float *arg_slot)
+{
+    float q = x * x + y * y;
+    float g = refine_rsqrt((float)scalar_div_sqrt(1.0f, q), q);
+    float scratch;
+    float angle = fast_acos(g * x, &scratch);
+    if (0.0f > g * y)
+        angle = 0.0f - angle;
+    *arg_slot = angle;
+    return angle;
+}
+
+/* 0x000D44F0: tan(x) = sin(x) / cos(x) from the table cosine, divided on the
+ * x87. */
+static double fast_tan(float x)
+{
+    float scratch;
+    float s = fast_cos(x - HALF_PI, &scratch);
+    float c = fast_cos(x, &scratch);
+    return x87_round((double)s / (double)c);
+}
+
+/* 0x000D4E10: |v| of a 2-vector. */
+static double vec2_length(const Vec2 *v)
+{
+    return scalar_sqrt(v->x * v->x + v->y * v->y);
+}
+
+/* 0x000D4EF0: |a - b|, summed dz, dx, dy (SSE), root on the x87. */
+static double vec3_distance(const Vec3 *a, const Vec3 *b)
+{
+    float dz = a->z - b->z, dx = a->x - b->x, dy = a->y - b->y;
+    return scalar_sqrt((dz * dz + dx * dx) + dy * dy);
+}
+
+/* 0x000D4FD0: normalise a 2-vector in place (see vec3_normalize). */
+static void vec2_normalize(Vec2 *v)
+{
+    double k = scalar_div_sqrt(1.0f, v->x * v->x + v->y * v->y);
+    v->x = (float)x87_round(k * v->x);
+    v->y = (float)x87_round(k * v->y);
+}
+
+/* 0x000D5CC0: normalise a quaternion in place. The factor is stored as a
+ * float first; x, y, z go through vec3_scale_by (0x000D4A90, SSE) and w is
+ * scaled on the x87. */
+static void quat_normalize(Vec4 *q)
+{
+    float lensq = ((q->x * q->x + q->y * q->y) + q->z * q->z) + q->w * q->w;
+    float k = (float)scalar_div_sqrt(1.0f, lensq);
+    vec3_scale_by((Vec3 *)q, k);
+    q->w = (float)x87_round((double)k * q->w);
+}
+
+/* 0x000D6960: out = transpose(m), through a temporary, so out == m works.
+ * Returns out (the copy routine's result). */
+static uint32_t mat4_transpose(uint32_t out_va, const Mat4 *m)
+{
+    Mat4 t;
+    Mat4 *out = GUEST(Mat4, out_va);
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            t.m[c][r] = m->m[r][c];
+    *out = t;
+    return out_va;
+}
+
+void vecmath_glue_acos(void)
+{
+    float r = fast_acos(STACK_FLOAT(0), &STACK_FLOAT(0));
+    guest_return(4);
+    guest_return_st0((double)r);
+}
+
+void vecmath_glue_asin(void)  { double r = fast_asin(STACK_FLOAT(0)); guest_return(4); guest_return_st0(r); }
+void vecmath_glue_tan(void)   { double r = fast_tan(STACK_FLOAT(0)); guest_return(4); guest_return_st0(r); }
+
+void vecmath_glue_vec2_angle(void)
+{
+    float r = vec2_angle(STACK_FLOAT(0), STACK_FLOAT(1), &STACK_FLOAT(0));
+    guest_return(8);
+    guest_return_st0((double)r);
+}
+
+void vecmath_glue_vec2_length(void)   { double r = vec2_length(VEC2(g_ecx)); guest_return(0); guest_return_st0(r); }
+void vecmath_glue_vec3_distance(void) { double r = vec3_distance(VEC(g_ecx), VEC(g_edx)); guest_return(0); guest_return_st0(r); }
+void vecmath_glue_vec2_normalize(void){ vec2_normalize(VEC2(g_ecx)); guest_return(0); }
+void vecmath_glue_quat_normalize(void){ quat_normalize(VEC4(g_ecx)); guest_return(0); }
+void vecmath_glue_mat4_transpose(void){ g_eax = mat4_transpose(g_ecx, GUEST(Mat4, g_edx)); guest_return(0); }
+
+/* ================================================================ batch 6 */
+
+/* 0x000D41C0 / 0x000D41E0: ceil and floor of a float, through the C
+ * runtime's double versions. Both results are integers, exact in any
+ * correct implementation, so the host's ceil/floor give the same doubles. */
+static double float_ceil(float v)  { return ceil((double)v); }
+static double float_floor(float v) { return floor((double)v); }
+
+/* 0x000D4210: acos(v) by the C runtime, for v clamped to [-1, 1] (a NaN
+ * becomes -1); the clamped value is written back into the stack argument.
+ * The runtime's acos is called through the normal dispatch, argument and
+ * result in ST0, so the result is the shipped runtime's to the last bit
+ * (the host libm's acos need not be). */
+#define CRT_ACOS_ST0_VA 0x0013ACB4u
+
+static double crt_acos(double v)
+{
+    g_fp_top = (g_fp_top + 7) & 7;
+    g_fp_stack[g_fp_top] = v;
+    guest_call(CRT_ACOS_ST0_VA, g_ecx, g_edx, 0, NULL);
+    return guest_pop_st0();
+}
+
+static double acos_clamped(float x, float *arg_slot)
+{
+    float v;
+    if (x > -1.0f)
+        v = (x > 1.0f) ? 1.0f : x;
+    else
+        v = -1.0f;
+    *arg_slot = v;
+    return crt_acos((double)v);
+}
+
+/* 0x000D4390: fill the two lookup tables the fast trig routines read.
+ *   cosine table (0x00278B60): cos(k * pi/64), k = 0..32. The angle is built
+ *     as (pi/2 * 1/32) * k on the x87 and rounded to a float, and the cosine
+ *     is the x87's fcos (0x000D4150).
+ *   arccos table (0x00278A60): for k = 0..63, acos(1 - f) where f is the float
+ *     with bits ((k | 0x1C0) << 21) -- 2^-15 up to just under 1, eight steps
+ *     per octave -- via 0x000D4210. fast_acos uses entry k for the same f. */
+static void build_trig_tables(void)
+{
+    float *cos_table = GUEST(float, COS_TABLE_VA);
+    float *acos_table = GUEST(float, ACOS_TABLE_VA);
+    double step = x87_round((double)HALF_PI * 0.03125);
+
+    for (int k = 0; k <= 32; k++) {
+        float angle = (float)x87_round(step * (double)k);
+        cos_table[k] = (float)x87_fcos((double)angle);
+    }
+    for (uint32_t k = 0; k < 64; k++) {
+        float scratch;
+        float x = 1.0f - bits_float((k | 0x1C0u) << 21);
+        acos_table[k] = (float)acos_clamped(x, &scratch);
+    }
+}
+
+void vecmath_glue_ceil(void)  { double r = float_ceil(STACK_FLOAT(0)); guest_return(4); guest_return_st0(r); }
+void vecmath_glue_floor(void) { double r = float_floor(STACK_FLOAT(0)); guest_return(4); guest_return_st0(r); }
+
+void vecmath_glue_acos_clamped(void)
+{
+    double r = acos_clamped(STACK_FLOAT(0), &STACK_FLOAT(0));
+    guest_return(4);
+    guest_return_st0(r);
+}
+
+void vecmath_glue_build_trig_tables(void) { build_trig_tables(); guest_return(0); }
+
+int vecmath_writes_trig_tables(GuestRange *out, int max)
+{
+    if (max < 2) return 0;
+    out[0].va = COS_TABLE_VA;  out[0].len = 33 * 4;
+    out[1].va = ACOS_TABLE_VA; out[1].len = 64 * 4;
+    return 2;
+}
+
+/* ================================================================ batch 8 */
+
+/* 0x00013F60: the difference a - b brought into (-pi, pi], on the x87. The
+ * loops are the original's: below pi it adds 2 pi until it is not below pi
+ * any more, then subtracts 2 pi while above pi. So a difference already in
+ * range is moved up and back down, and each step rounds -- the result is
+ * not always bit-equal to a - b even when no wrap was needed. A NaN passes
+ * through. */
+#define TWO_PI_F 6.2831854820251465f              /* as stored, 0x40C90FDB */
+
+static double angle_difference(float a, float b)
+{
+    double d = x87_round((double)a - (double)b);
+    if (d < (double)PI_F) {
+        do
+            d = x87_round(d + (double)TWO_PI_F);
+        while (d < (double)PI_F);
+    }
+    while (d > (double)PI_F)
+        d = x87_round(d - (double)TWO_PI_F);
+    return d;
+}
+
+/* 0x000D41B0: fmod(a, b) by the C runtime (the two-argument x87 intrinsic
+ * dispatcher, its table names "fmod"), a in ST1 and b in ST0. Called
+ * through the guest so its special cases are the shipped runtime's. */
+#define CRT_FMOD_ST_VA 0x0013B596u
+
+static double float_fmod(float a, float b)
+{
+    g_fp_top = (g_fp_top + 7) & 7;
+    g_fp_stack[g_fp_top] = (double)a;
+    g_fp_top = (g_fp_top + 7) & 7;
+    g_fp_stack[g_fp_top] = (double)b;
+    guest_call(CRT_FMOD_ST_VA, g_ecx, g_edx, 0, NULL);
+    return guest_pop_st0();
+}
+
+/* 0x000D5A00: quaternion product, out = b (x) a in Hamilton's convention:
+ *   w = a.w b.w - a.v . b.v
+ *   v = b.v a.w + a.v b.w + b.v x a.v
+ * built with the vector routines above, into temporaries, so out may be a
+ * or b. The product a.w * b.w is stored into the b argument's stack slot
+ * (the original's scratch) -- the slot holds a float, not the pointer, on
+ * return. */
+static void quat_multiply(Vec4 *out, const Vec4 *a, const Vec4 *b, float *arg_slot)
+{
+    Vec3 sum, cross;
+    float ww = (float)x87_round((double)b->w * (double)a->w);
+    float w;
+
+    *arg_slot = ww;
+    w = (float)x87_round((double)ww - vec3_dot((const Vec3 *)a, (const Vec3 *)b));
+    vec3_scale(&sum, (const Vec3 *)b, a->w);
+    vec3_add_scaled(&sum, (const Vec3 *)a, b->w);
+    vec3_cross(&cross, (const Vec3 *)b, (const Vec3 *)a);
+    vec3_add_to(&sum, &cross);
+    out->x = sum.x;
+    out->y = sum.y;
+    out->z = sum.z;
+    out->w = w;
+}
+
+void vecmath_glue_angle_difference(void)
+{
+    double r = angle_difference(STACK_FLOAT(0), STACK_FLOAT(1));
+    guest_return(8);
+    guest_return_st0(r);
+}
+
+void vecmath_glue_fmod(void)
+{
+    double r = float_fmod(STACK_FLOAT(0), STACK_FLOAT(1));
+    guest_return(8);
+    guest_return_st0(r);
+}
+
+void vecmath_glue_quat_multiply(void)
+{
+    quat_multiply(VEC4(g_ecx), VEC4(g_edx), VEC4(guest_arg(0)), &STACK_FLOAT(0));
+    guest_return(4);
+}
+
+/* 0x000D5710: the unit quaternion {x, y, z, w} of a rotation matrix (rows
+ * 16 bytes apart; only the 3x3 part is read), the classic trace method:
+ * a positive trace takes w from sqrt(trace + 1) / 2; otherwise the largest
+ * diagonal element i picks the component computed by sqrt, with j and k
+ * following it cyclically (table 0x002509A8 = {1, 2, 0}). Single-precision
+ * SSE arithmetic around one x87 sqrt and one x87 halving. A zero root in the
+ * second case is used as is instead of being inverted (ordered compare, so a
+ * NaN root is inverted). eax is left alone in the first case and = k + 4i in
+ * the second (an index the original computes last). */
+static const int k_next_axis[3] = { 1, 2, 0 };
+
+static int mat3_to_quat(float out[4], const float *m)
+{
+#define M(r, c) m[4 * (r) + (c)]
+    float trace = (M(1, 1) + M(0, 0)) + M(2, 2);
+    if (trace > 0.0f) {
+        double s = scalar_sqrt(trace + 1.0f);
+        float sf = (float)s;
+        float w = (float)x87_round(s * 0.5);
+        float r = 0.5f / sf;
+        out[0] = (M(1, 2) - M(2, 1)) * r;
+        out[1] = (M(2, 0) - M(0, 2)) * r;
+        out[2] = (M(0, 1) - M(1, 0)) * r;
+        out[3] = w;
+        return -1;                      /* eax untouched */
+    } else {
+        int i = 0, j, k;
+        float q[3], sf, r, w;
+        double s;
+        if (M(1, 1) > M(0, 0)) i = 1;
+        if (M(2, 2) > M(i, i)) i = 2;
+        j = k_next_axis[i];
+        k = k_next_axis[j];
+        s = scalar_sqrt(((M(i, i) - M(j, j)) - M(k, k)) + 1.0f);
+        sf = (float)s;
+        q[i] = (float)x87_round(s * 0.5);
+        r = (sf == 0.0f) ? sf : 0.5f / sf;
+        w    = M(j, k) - M(k, j);
+        q[j] = (M(j, i) + M(i, j)) * r;
+        q[k] = (M(k, i) + M(i, k)) * r;
+        out[0] = q[0]; out[1] = q[1]; out[2] = q[2];
+        out[3] = w * r;
+        return k + 4 * i;
+    }
+#undef M
+}
+
+void vecmath_glue_mat3_to_quat(void)
+{
+    int eax = mat3_to_quat(GUEST(float, g_ecx), GUEST(float, g_edx));
+    if (eax >= 0) g_eax = (uint32_t)eax;
+    guest_return(0);
+}
+
+/* 0x000CCFF0: unpack a quaternion stored as four signed 12-bit fields in
+ * the six bytes at +2: x, z and w are the low 12 bits of the 16-bit words at
+ * +2, +4 and +6; y is put together from the three top nibbles left over
+ * (+7's high nibble, +5's high nibble, +3's high nibble, from high to low).
+ * Each is scaled by 0.0005 (0x00230288). The original builds y with a dance
+ * of partial registers that also mixes in bits of the out pointer and of
+ * the caller's eax; those cancel out. eax is left = w's raw field, sign
+ * extended. */
+static int32_t sext12(uint32_t v) { return (int32_t)(int16_t)(uint16_t)(v << 4) >> 4; }
+
+static int32_t unpack_quat48(const uint8_t *packed, float out[4])
+{
+    uint16_t w2, w4, w6;
+    float scale = bits_float(0x3A03126Fu);       /* 0.0005f */
+    memcpy(&w2, packed + 2, 2);
+    memcpy(&w4, packed + 4, 2);
+    memcpy(&w6, packed + 6, 2);
+    out[0] = (float)sext12(w2) * scale;
+    out[1] = (float)sext12((uint32_t)(w6 >> 12) << 8 | (packed[5] & 0xF0u) | (w2 >> 12)) * scale;
+    out[2] = (float)sext12(w4) * scale;
+    out[3] = (float)sext12(w6) * scale;
+    return sext12(w6);
+}
+
+void vecmath_glue_unpack_quat48(void)
+{
+    g_eax = (uint32_t)unpack_quat48(GUEST(uint8_t, g_ecx), GUEST(float, guest_arg(0)));
+    guest_return(4);
+}
+
+int vecmath_writes_arg0_vec4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(0); out[0].len = 16; return 1; }
+
+/* 0x000B8B00: *out = 1 when none of the three floats is a NaN, else 0
+ * (each is compared with itself: fucompp + fnstsw, an unordered result
+ * stops). The x87 condition codes are left from the last compare. Returns
+ * out. */
+static int vec3_no_nan(const float *v)
+{
+    for (int i = 0; i < 3; i++)
+        if ((x87_compare(v[i], v[i]) & (X87_C3 | X87_C2)) == (X87_C3 | X87_C2))
+            return 0;
+    return 1;
+}
+
+void vecmath_glue_vec3_no_nan(void)
+{
+    uint32_t out = guest_arg(0);
+    *GUEST(uint8_t, out) = (uint8_t)vec3_no_nan(GUEST(float, g_ecx));
+    g_eax = out;
+    guest_return(4);
+}
+
+int vecmath_writes_arg0_byte(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(0); out[0].len = 1; return 1; }

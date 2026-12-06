@@ -105,6 +105,20 @@ file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
 set(GAME_SOURCES
     src/main.c
     src/recomp_manual.c
+    src/dah_route.c
+    src/dah_coverage.c
+    src/readable/registry.c
+    src/readable/strcrc.c
+    src/readable/rng.c
+    src/readable/hashtable.c
+    src/readable/vecmath.c
+    src/readable/small.c
+    src/readable/x87.c
+    src/readable/memstr.c
+    src/readable/matrix.c
+    src/readable/objects.c
+    src/readable/containers.c
+    src/readable/leaves.c
     src/dah_gpu_sdl3.c
     src/dah_gpu_draw.c
     src/dah_intro.c

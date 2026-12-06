@@ -1,0 +1,49 @@
+/*
+ * The x87 hardware model the generated code uses, offered to readable code
+ * as plain functions, so readable files never include the generated header
+ * (and its register/memory macros). These model the Pentium III, not libm:
+ * integer stores honour the guest's rounding-control bits, and fsin/fcos
+ * reduce the argument with the x87's 66-bit pi.
+ */
+#include "../recomp/gen/recomp_types.h"
+#include "readable.h"
+
+/* fistp to 32 bits under `control`'s RC bits; out of range or NaN gives
+ * INT32_MIN (the "integer indefinite" a masked invalid stores). */
+int32_t x87_store_int32(double value, uint16_t control)
+{
+    return (int32_t)recomp_fist(value, control, 32);
+}
+
+/* fcos: an operand of magnitude 2^63 or more is left unchanged (C2 set). */
+double x87_fcos(double value)
+{
+    return recomp_fp_trig_in_range(value) ? recomp_x87_cos(value) : value;
+}
+
+double x87_fsin(double value)
+{
+    return recomp_fp_trig_in_range(value) ? recomp_x87_sin(value) : value;
+}
+
+/* SSE rsqrtss, the toolkit's model (the host instruction's approximation). */
+float sse_rsqrtss(float x)
+{
+    return recomp_rsqrtss(x);
+}
+
+/* fcom/fcomp against b: sets the condition codes exactly as the generated
+ * code does (C0 less, C3 equal, C3|C2|C0 unordered), so a later fnstsw in
+ * any code reads the same; returns them. */
+uint16_t x87_compare(double a, double b)
+{
+    g_fp_cmp = RECOMP_FCMP(a, b);
+    g_fp_cc = RECOMP_FCMP_CC(g_fp_cmp);
+    return g_fp_cc;
+}
+
+/* What fnstsw ax reads now: the stack top in bits 11-13 and the codes. */
+uint16_t x87_status_word(void)
+{
+    return (uint16_t)(((g_fp_top & 7u) << 11) | g_fp_cc);
+}

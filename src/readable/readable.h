@@ -1,0 +1,162 @@
+/*
+ * Readable C for routines of the title, beside the lifted code.
+ *
+ * Each routine here is written as ordinary C over typed structs, and reached
+ * through a *glue* function that translates the guest calling convention (guest
+ * registers and the guest stack) into a plain C call and back. The lifted
+ * version in src/recomp/gen/ stays the reference: src/readable/registry.c can
+ * run both on the same inputs and compare them (DAH_READABLE=shadow), and only
+ * then switch to the readable one (DAH_READABLE=on). See docs/readable-c-plan.md.
+ *
+ * Naming: functions carry the retail VA and a descriptive name of our own.
+ */
+#ifndef DAH_READABLE_H
+#define DAH_READABLE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <math.h>
+
+/* ---- the guest state the lifted code works on (src/recomp/gen/recomp_types.h) */
+extern __thread uint32_t g_eax, g_ecx, g_edx, g_esp;
+extern __thread uint32_t g_ebx, g_esi, g_edi, g_ebp, g_seh_ebp;
+extern __thread uint32_t g_eflags;
+extern __thread double g_fp_stack[8];
+extern __thread int g_fp_top;
+extern __thread uint16_t g_fp_control_word;
+extern ptrdiff_t g_xbox_mem_offset;
+
+/* A guest (32-bit Xbox) address as a host pointer. Guest structs therefore
+ * hold guest addresses as uint32_t, never as host pointers. */
+#define GUEST(type, va) \
+    ((type *)(uintptr_t)((uintptr_t)(uint32_t)(va) + (uintptr_t)g_xbox_mem_offset))
+#define GUEST_U32(va) (*GUEST(volatile uint32_t, (va)))
+
+/* ---- glue helpers: what a guest call looks like on entry ----
+ * On entry [esp] is the return address and the stack arguments follow it. */
+static inline uint32_t guest_arg(unsigned i)       /* i-th stack argument */
+{
+    return GUEST_U32(g_esp + 4u + 4u * i);
+}
+
+/* Return to the caller, popping the return address and `arg_bytes` of stack
+ * arguments (callee-pops conventions: stdcall, thiscall, fastcall). */
+static inline void guest_return(unsigned arg_bytes)
+{
+    g_esp += 4u + arg_bytes;
+}
+
+/* The x87's precision control. The title runs with it set to single precision
+ * (D3D sets it), so every arithmetic result is rounded to a 24-bit mantissa;
+ * with double or extended precision selected the lifted code keeps a double.
+ *
+ * Precision control narrows the mantissa only, not the exponent: a result
+ * below float's normal range (or above it) keeps 24 significant bits where a
+ * cast to float would make it a subnormal (or inf). Same model as the
+ * toolkit's recomp_fp_round24. The plain cast was wrong for tiny values --
+ * found by spring_step (0x0005BEB0), whose velocity decays toward zero: 3
+ * mismatches in 46,382 calls. */
+static inline double x87_round24(double x)
+{
+    double ax = fabs(x);
+    int e;
+    if ((ax <= 3.4028234663852886e38 && ax >= 1.1754943508222875e-38) || ax == 0.0
+        || x != x || ax == INFINITY)
+        return (double)(float)x;
+    x = frexp(x, &e);                    /* |x| in [0.5, 1): float-exact range */
+    return ldexp((double)(float)x, e);
+}
+
+static inline double x87_round(double v)
+{
+    return (g_fp_control_word & 0x300u) ? v : x87_round24(v);
+}
+
+/* Return a floating-point value the x87 way: pushed onto the FPU stack (ST0). */
+static inline void guest_return_st0(double v)
+{
+    g_fp_top = (g_fp_top + 7) & 7;
+    g_fp_stack[g_fp_top] = v;
+}
+
+/* ---- calling other guest routines from a readable one ----
+ * guest_call() makes a call the way the title's code does: arguments pushed
+ * right to left, a return address, ecx/edx as given, then the routine through
+ * the normal dispatch (manual overrides and readable versions first, then the
+ * generated code). esp is put back afterwards, so it serves callee-pops and
+ * caller-pops conventions alike. Returns eax; a float result is on the x87
+ * stack (pop it with guest_pop_st0()).
+ *
+ * In shadow mode the routine runs twice (readable, then generated), so a callee
+ * runs twice too: its writes must fall inside the caller's declared ranges (the
+ * harness restores them between the runs), or the callee must be free of side
+ * effects. */
+extern void (*recomp_lookup(uint32_t))(void);
+extern void (*recomp_lookup_manual(uint32_t))(void);
+
+#define GUEST_CALL_RETURN_MARK 0xCA11BAC0u   /* stands in for the return address */
+
+static inline uint32_t guest_call(uint32_t va, uint32_t ecx, uint32_t edx,
+                                  unsigned nargs, const uint32_t *args)
+{
+    uint32_t esp0 = g_esp;
+    void (*fn)(void);
+    for (unsigned i = nargs; i-- > 0;) {
+        g_esp -= 4;
+        GUEST_U32(g_esp) = args[i];
+    }
+    g_esp -= 4;
+    GUEST_U32(g_esp) = GUEST_CALL_RETURN_MARK;
+    g_ecx = ecx;
+    g_edx = edx;
+    fn = recomp_lookup_manual(va);
+    if (!fn)
+        fn = recomp_lookup(va);
+    fn();
+    g_esp = esp0;
+    return g_eax;
+}
+
+static inline double guest_pop_st0(void)
+{
+    double v = g_fp_stack[g_fp_top];
+    g_fp_top = (g_fp_top + 1) & 7;
+    return v;
+}
+
+/* ---- the x87 hardware model (x87.c) ---- */
+int32_t x87_store_int32(double value, uint16_t control);
+double x87_fcos(double value);
+float sse_rsqrtss(float x);          /* the toolkit's rsqrtss model */
+uint16_t x87_compare(double a, double b);   /* fcom: sets the condition codes */
+uint16_t x87_status_word(void);              /* what fnstsw ax reads */
+#define X87_C0 0x0100u
+#define X87_C2 0x0400u
+#define X87_C3 0x4000u
+double x87_fsin(double value);
+#define X87_RC_MASK     0x0C00u       /* rounding-control bits of the control word */
+#define X87_RC_NEAREST  0x0000u
+#define X87_RC_CHOP     0x0C00u
+
+/* ---- registry (registry.c) ---- */
+typedef void (*guest_fn)(void);
+
+/* A guest memory range a routine may write, for the shadow comparison. */
+typedef struct { uint32_t va, len; } GuestRange;
+
+typedef enum { RET_INT, RET_ST0, RET_VOID } ReturnKind;
+
+typedef struct {
+    uint32_t va;                /* retail address */
+    const char *name;           /* our descriptive name */
+    guest_fn lifted;            /* the reference: src/recomp/gen */
+    guest_fn glue;              /* readable version behind the guest ABI */
+    ReturnKind ret;
+    /* Fill up to `max` ranges the routine may write, from the entry state
+     * (registers and stack as the caller left them). Returns the count. */
+    int (*writes)(GuestRange *out, int max);   /* -1: too large to compare, run the original only */
+} ReadableRoutine;
+
+guest_fn dah_readable_lookup(uint32_t va);
+
+#endif
