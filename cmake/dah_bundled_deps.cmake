@@ -1,0 +1,126 @@
+# Bundled third-party libraries, linked statically (DAH_BUNDLED_DEPS=ON).
+#
+# The game links two outside libraries: SDL3 (window, input, audio, GPU) and
+# glslang (compiles the GPU draw path's GLSL to SPIR-V at start-up, through its C
+# interface). Both are downloaded as pinned release tarballs, checked against a
+# SHA-256, and built here as static libraries, so the binary needs neither at run
+# time and the same steps work on Linux and macOS.
+#
+# What is deliberately not built:
+# - SPIRV-Tools: glslang only needs it for its optimiser (ENABLE_OPT), which
+#   dah_gpu_draw.c does not use.
+# - OpenSSL: the toolkit's kernel links OpenSSL::Crypto, but its SHA-1, HMAC and
+#   RC4 are its own software implementations and the binary references no
+#   OpenSSL symbol (checked with nm against the shared build). cmake/shims holds
+#   a FindOpenSSL that answers the toolkit's find_package with an empty target.
+#   The real fix is to drop the dependency in the toolkit itself.
+#
+# Licences: SDL3 is zlib, glslang is BSD-3-Clause / Apache-2.0 (with some files
+# under other permissive licences). Both allow static linking; ship their licence
+# texts with any binary (_deps/*-src/LICENSE*).
+#
+# Run-time libraries that stay dynamic on purpose. On Linux, SDL loads X11,
+# Wayland, xkbcommon, PipeWire, PulseAudio and ALSA with dlopen when the machine
+# has them (SDL_*_SHARED, SDL's default), so none of them is a link dependency.
+# Their headers are needed to build those back ends: on this machine they come
+# from Homebrew (libxkbcommon, pipewire, pulseaudio, libx11 ...); a back end
+# whose headers are missing is left out of SDL, and SDL says so in its configure
+# summary. glibc stays dynamic as usual; libstdc++ and libgcc (from glslang's
+# C++) are linked statically. On macOS the system frameworks and libc++ are
+# always dynamic, which is normal: every Mac has them.
+
+include(FetchContent)
+
+set(DAH_SDL3_VERSION 3.4.22)
+set(DAH_GLSLANG_VERSION 16.7.0)
+
+FetchContent_Declare(dah_sdl3
+    URL https://github.com/libsdl-org/SDL/releases/download/release-${DAH_SDL3_VERSION}/SDL3-${DAH_SDL3_VERSION}.tar.gz
+    URL_HASH SHA256=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_Declare(dah_glslang
+    URL https://github.com/KhronosGroup/glslang/archive/refs/tags/${DAH_GLSLANG_VERSION}.tar.gz
+    URL_HASH SHA256=68b6beb0d4575fdac61b0530a46a427993543124f751fd08954048b4bf6ec04e
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+
+# A function, so the settings below (optimisation, PIC, the libraries' own
+# options) stay in its scope: the game and the toolkit keep their own flags.
+# glslang is C++. At file scope, not in the function: CMake's C++ rules
+# (CMAKE_CXX_LINK_EXECUTABLE ...) are variables, and set inside a function they
+# vanish with it -- the game's link step then becomes an empty command.
+enable_language(CXX)
+
+function(dah_make_bundled_deps)
+
+    # The project builds with no CMAKE_BUILD_TYPE (-O0 -g, for the debugger on
+    # the generated code). The libraries do not need that: SDL's audio resampler
+    # and glslang's start-up shader compiles run at -O2.
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2")
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    set(BUILD_SHARED_LIBS OFF)
+
+    set(SDL_SHARED OFF)
+    set(SDL_STATIC ON)
+    set(SDL_TEST_LIBRARY OFF)
+    set(SDL_TESTS OFF)
+    set(SDL_EXAMPLES OFF)
+    set(SDL_INSTALL OFF)
+    set(SDL_DISABLE_INSTALL ON)
+    # libdecor draws window borders on Wayland desktops that do not (GNOME,
+    # Weston). Its headers are not installed here and Homebrew's only libdecor
+    # pulls in GTK, so it is off explicitly -- as it was in Homebrew's own SDL3
+    # build. KDE draws the borders itself; on GNOME under Wayland the window has
+    # none. Turn it on (and install libdecor's headers) for builds shipped to
+    # other people.
+    set(SDL_WAYLAND_LIBDECOR OFF)
+
+    set(ENABLE_OPT OFF)                 # no SPIRV-Tools
+    set(ENABLE_GLSLANG_BINARIES OFF)
+    set(ENABLE_HLSL OFF)
+    set(ENABLE_SPVREMAPPER OFF)
+    set(GLSLANG_TESTS OFF)
+    set(GLSLANG_ENABLE_INSTALL OFF)
+    set(BUILD_EXTERNAL OFF)
+
+    FetchContent_MakeAvailable(dah_sdl3 dah_glslang)
+endfunction()
+
+# Included before the toolkit is added: its audio library (src/apu) looks for
+# SDL3 itself, and must find this one. With find_package(SDL3) disabled it sees
+# the SDL3::SDL3 target defined here (SDL's alias for SDL3-static) and links
+# that, instead of an installed shared SDL3 -- two SDLs in one binary is the
+# failure its own CMakeLists warns about.
+set(CMAKE_DISABLE_FIND_PACKAGE_SDL3 TRUE)
+dah_make_bundled_deps()
+
+# Called after add_executable.
+function(dah_link_bundled_deps target)
+    target_link_libraries(${target} PRIVATE
+        SDL3::SDL3-static
+        glslang::glslang
+        glslang::glslang-default-resource-limits)
+    # The C++ runtime glslang needs, statically where the toolchain has it.
+    # Fedora ships libstdc++.a only in libstdc++-static, which this machine's
+    # image lacks; the binary then needs libstdc++.so.6, which every Linux
+    # system has. A release build for other machines is built on an older base
+    # anyway (glibc sets the floor), and there the static runtime is available.
+    if(NOT APPLE)
+        include(CheckCXXSourceCompiles)
+        set(CMAKE_REQUIRED_LINK_OPTIONS -static-libstdc++ -static-libgcc)
+        check_cxx_source_compiles("#include <string>\nint main(){std::string s(\"x\");return (int)s.size()-1;}"
+            DAH_HAVE_STATIC_LIBSTDCXX)
+        unset(CMAKE_REQUIRED_LINK_OPTIONS)
+        if(DAH_HAVE_STATIC_LIBSTDCXX)
+            target_link_options(${target} PRIVATE -static-libstdc++ -static-libgcc)
+        else()
+            message(STATUS "No static libstdc++ (install libstdc++-static): the C++ runtime stays dynamic")
+        endif()
+    endif()
+    # Nothing is loaded from Homebrew's lib directory at run time any more;
+    # without this, a leftover RUNPATH there would make SDL's dlopen of PipeWire
+    # or xkbcommon pick Homebrew's copies over the system's.
+    # glslang is C++: link with the C++ driver so its runtime comes along (the
+    # project itself is C, and the C driver leaves libstdc++ out).
+    set_target_properties(${target} PROPERTIES SKIP_BUILD_RPATH ON LINKER_LANGUAGE CXX)
+endfunction()

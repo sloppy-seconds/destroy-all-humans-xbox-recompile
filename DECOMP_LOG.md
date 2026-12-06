@@ -464,6 +464,26 @@ in practice only `CMAKE_PREFIX_PATH` is required.
 sdl2-compat `dlopen`s `libSDL3.so.0` at runtime, so `ldd` on `libSDL2-2.0.so`
 shows no SDL3 dependency. That is normal, not a broken link.
 
+**Since 2026-12-06, SDL3 and glslang are bundled and linked statically**
+(`DAH_BUNDLED_DEPS`, default ON, `cmake/dah_bundled_deps.cmake`). Pinned tarballs
+(SDL3 3.4.22, glslang 16.7.0), SHA-256 checked, built at -O2. `ldd build/dah_recomp`
+now lists only libc, libm, libstdc++ and libgcc_s, with no RUNPATH. Notes:
+- The binary no longer links SDL2 at all (it hasn't since the SDL3 window), so the
+  sdl2-compat workaround above matters only to `-DDAH_BUNDLED_DEPS=OFF`.
+- `CMAKE_PREFIX_PATH="$(brew --prefix)"` is still needed: CMake adds it to
+  pkg-config's search, and that's where SDL finds the headers for its Wayland,
+  X11, PipeWire and PulseAudio back ends (loaded with dlopen at run time, so not
+  link dependencies). `brew install libxkbcommon pipewire` was added for this;
+  without them SDL silently builds without Wayland and PipeWire.
+- OpenSSL is answered by `cmake/shims/FindOpenSSL.cmake` (an empty target): the
+  toolkit's kernel links it but uses software SHA-1/HMAC/RC4 and calls no
+  OpenSSL symbol.
+- No static libstdc++ on this image (`libstdc++-static` isn't layered), so the C++
+  runtime stays dynamic; CMake prints a status line saying so.
+- libdecor is off (as in Homebrew's SDL3): Wayland windows on GNOME get no title
+  bar. KDE is unaffected.
+- The macOS plan that this prepares for: `docs/macos-build-plan.md`.
+
 Everything else the toolkit requires is system-side and already present:
 `find_package(OpenSSL)` → openssl-devel 4.0.3, `pkg_check_modules(EPOXY)` →
 libepoxy-devel 1.5.10, `find_package(Threads)` → always, GL headers →

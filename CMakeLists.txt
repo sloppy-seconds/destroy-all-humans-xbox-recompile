@@ -73,6 +73,16 @@ set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xboxrecomp" CACHE PA
 set(RECOMP_NO_SDL2 ON)
 set(RECOMP_NO_SDL2_WINDOW ON)
 
+# SDL3 and glslang built from pinned sources and linked statically, so the binary
+# carries them (cmake/dah_bundled_deps.cmake). OFF links the installed shared
+# libraries instead (Homebrew's, as before).
+option(DAH_BUNDLED_DEPS "Build SDL3 and glslang from pinned sources and link them statically" ON)
+if(DAH_BUNDLED_DEPS)
+    # Answers the toolkit's find_package(OpenSSL) with an empty target: see the shim.
+    list(PREPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake/shims)
+    include(cmake/dah_bundled_deps.cmake)
+endif()
+
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 
 # CPU rasteriser tuning: the per-pixel pipeline (register combiners, texture sampling,
@@ -149,6 +159,9 @@ target_link_libraries(${PROJECT_NAME} PRIVATE xbox_nv2a)
 
 # SDL3 GPU (Vulkan) back end for the NV2A pushbuffer executor, src/dah_gpu_sdl3.c.
 # Optional: the file no-ops unless DAH_GPU_SDL3=1, but it must compile.
+if(DAH_BUNDLED_DEPS)
+    dah_link_bundled_deps(${PROJECT_NAME})
+else()
 find_package(SDL3 CONFIG QUIET)
 if(NOT SDL3_FOUND)
     find_package(PkgConfig QUIET)
@@ -179,6 +192,7 @@ if(GLSLANG_INCLUDE_DIR AND GLSLANG_LIBRARY AND GLSLANG_LIMITS_LIBRARY)
 else()
     message(WARNING "glslang not found - the GPU draw path cannot compile shaders")
 endif()
+endif()  # DAH_BUNDLED_DEPS
 
 # Vanity intro (src/dah_intro.c): assets/sloppy-seconds-intro.mp4 converted to
 # MPEG-1 video + MP2 audio, 720p, which pl_mpeg (third_party/pl_mpeg, MIT)
