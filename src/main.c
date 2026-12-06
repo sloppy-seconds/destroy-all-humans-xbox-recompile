@@ -75,6 +75,12 @@ extern void dah_gpu_draw_describe(void);
 
 /* Generated register model + dispatch API (recomp_dispatch_init lives here). */
 #include "recomp_types.h"
+/* recomp_types.h pulls in the feedback header (and its macros) only when
+ * RECOMP_ICALL_FEEDBACK is defined; a Release build leaves it out. */
+#ifndef RECOMP_ICALL_FEEDBACK_INIT
+#define RECOMP_ICALL_FEEDBACK_INIT() ((void)0)
+#define RECOMP_ICALL_FEEDBACK_DUMP() ((void)0)
+#endif
 
 /*
  * If xboxrecomp.h is not an umbrella header in your setup, include

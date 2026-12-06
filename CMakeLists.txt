@@ -25,6 +25,19 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 # kernel bridges are where the interesting arguments are.
 add_compile_options(-g)
 
+# Release build (-DCMAKE_BUILD_TYPE=Release): the binary that ships to players.
+# Optimised (CMake's -O3 -DNDEBUG becomes -O2 here), no developer-only checks
+# below, and no -march=native, so it runs on any x86-64. The dev build stays
+# -O0 -g for the debugger. FMA contraction off everywhere: contracting a*b+c
+# changes the guest's float results (docs/macos-build-plan.md, phase 0).
+set(DAH_RELEASE OFF)
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(DAH_RELEASE ON)
+    set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
+    set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
+endif()
+add_compile_options(-ffp-contract=off)
+
 # Common definitions
 add_compile_definitions(
     WIN32_LEAN_AND_MEAN
@@ -36,8 +49,8 @@ add_compile_definitions(
     # Dump is written by atexit and by the crash handler; merge it with
     # `python -m tools.recomp.icall_feedback merge <dump>` and feed it back to
     # tools.disasm via --seed-functions.
-    RECOMP_ICALL_FEEDBACK
-    RECOMP_ICALL_FEEDBACK_PATH="analysis/icall_targets.dump"
+    $<$<NOT:$<BOOL:${DAH_RELEASE}>>:RECOMP_ICALL_FEEDBACK>
+    $<$<NOT:$<BOOL:${DAH_RELEASE}>>:RECOMP_ICALL_FEEDBACK_PATH="analysis/icall_targets.dump">
 
     # Verify the callee-saved/esp ABI invariant on every lifted call and name the
     # first offenders ([ABI] sub_XXXXXXXX:...). The invariant that matters here is
@@ -47,7 +60,8 @@ add_compile_definitions(
     # up ~15 MB outside the stack region, and this names the callee that did it
     # without needing a codegen change or a regenerate.
     # Costs three compares per call; drop it once the offender is identified.
-    RECOMP_ABI_CHECK
+    # Release builds leave both of these out.
+    $<$<NOT:$<BOOL:${DAH_RELEASE}>>:RECOMP_ABI_CHECK>
 )
 
 # ── xboxrecomp toolkit ──────────────────────────────────────────
@@ -90,9 +104,9 @@ add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 # get -march=native: on the recompiled game code it would enable FMA contraction and
 # change the guest's float results. -ffp-contract=off keeps it off here too, so the
 # rasteriser's edge tests and colours stay bit-identical; the gain is vectorisation.
-# The binary then needs this CPU's ISA: turn off for a portable build.
+# The binary then needs this CPU's ISA, so a Release or cross build never gets it.
 option(DAH_NATIVE_RASTER "Build the CPU rasteriser with -march=native" ON)
-if(DAH_NATIVE_RASTER AND NOT MSVC)
+if(DAH_NATIVE_RASTER AND NOT MSVC AND NOT DAH_RELEASE AND NOT CMAKE_CROSSCOMPILING)
     set_source_files_properties(
         ${XBOXRECOMP_DIR}/src/kernel/nv2a_pb_exec.c
         ${XBOXRECOMP_DIR}/src/kernel/nv2a_combiner.c
