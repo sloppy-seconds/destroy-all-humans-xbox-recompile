@@ -148,9 +148,22 @@ static int gpu_init_inner(void)
             return 0;
         }
     }
-    /* All formats: SDL masks this against what the chosen driver offers, and a
-     * clear-only back end compiles no shaders at all. */
-    s_dev = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV |
+    /* The draw path (dah_gpu_draw.c) hands SDL SPIR-V only. Asking for every
+     * format let SDL choose Direct3D 12 on Windows (it did under Wine), where
+     * the draw path has no shaders it can load. So ask for SPIR-V first, which
+     * selects Vulkan; only if there is no Vulkan, take any driver: SDL masks
+     * the request against what it offers, and a clear-only back end compiles
+     * no shaders at all. macOS has no SPIR-V driver; it keeps the all-formats
+     * request (docs/macos-build-plan.md). */
+#if !defined(__APPLE__)
+    s_dev = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV,
+                                env_u32("DAH_GPU_DEBUG", 0) ? true : false, NULL);
+    if (!s_dev)
+        fprintf(stderr, "[GPU] no SPIR-V (Vulkan) device (%s); trying any driver,"
+                " the draw path will be unavailable\n", SDL_GetError());
+#endif
+    if (!s_dev)
+        s_dev = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV |
                                 SDL_GPU_SHADERFORMAT_PRIVATE |
                                 SDL_GPU_SHADERFORMAT_DXBC |
                                 SDL_GPU_SHADERFORMAT_DXIL |
