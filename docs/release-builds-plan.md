@@ -42,10 +42,9 @@ covers what all three platforms share, then Linux and Windows.
       does, so it didn't need the window restructure.
 - [ ] **Other paths that still depend on the working directory**: the ICALL feedback
       dump (`RECOMP_ICALL_FEEDBACK_PATH`, a dev-only definition) and logs.
-- [ ] **Release configuration**: `CMAKE_BUILD_TYPE=Release` for the shipped binary
-      (the dev build is `-O0 -g` on purpose). Drop the dev-only definitions
-      (`RECOMP_ABI_CHECK`, `RECOMP_ICALL_FEEDBACK`) or make them run-time options.
-      `-ffp-contract=off` stays on in every configuration (see the macOS plan, phase 0).
+- [x] **Release configuration** (2026-12-07): `-DCMAKE_BUILD_TYPE=Release` gives
+      `-O2` without `RECOMP_ABI_CHECK` / `RECOMP_ICALL_FEEDBACK` or `-march=native`;
+      `-ffp-contract=off` in every configuration. Built for Windows so far.
 - [ ] **Licence notices** in the download: SDL3 (zlib), glslang (BSD-3/Apache-2.0),
       SPIRV-Cross (Apache-2.0, macOS), pl_mpeg (MIT), the toolkit, and the toolkit's
       xemu-derived APU/NV2A code (LGPL-2.1+). LGPL with static linking means letting
@@ -181,39 +180,71 @@ distros at least that new. A release is built on an older base.
 
 ## Windows
 
-The toolkit is Windows-first (its own D3D11 renderer, MSVC), but our renderer is
-the SDL3 GPU back end, and our own files (`main.c`, `dah_gpu_sdl3.c`,
-`dah_gpu_draw.c`, `recomp_manual.c`, `src/readable/registry.c`) use POSIX:
-pthreads, `mmap`, signals. `main.c` keeps the template's `_WIN32` branches (the
-vectored exception handler), but nobody has built them since.
+Built and smoke-tested under Wine on 2026-12-07 (not committed yet when written).
+Build: `tools/windows/build.sh` (dev, `-O0 -g`, into `build-win/`) or
+`tools/windows/build.sh --release` (into `build-win-rel/`), inside the podman image
+from `tools/windows/Containerfile`. Run under Wine: `tools/windows/wine_run.sh
+[secs]`, with `EXE=build-win-rel/dah_recomp.exe` for the Release binary.
 
-- [ ] **Toolchain: MinGW-w64 (llvm-mingw), cross-compiled from Linux.** It keeps the
-      GCC/Clang extensions our code and the generated code use (`__thread`, GNU C,
-      C23 `#embed`), and links everything statically (`-static`: the C runtime,
-      libc++, winpthreads), so the output is one `.exe` with no DLLs. MSVC is the
-      alternative, at the cost of porting every GNU extension.
-- [ ] **POSIX in our files**: threads through winpthreads (static) or SDL's thread
-      API, `mmap` through the toolkit's memory layer, and the crash handler through
-      the template's vectored-exception branch in `main.c`. The toolkit's own Windows
-      path (`CreateFileMapping`/`MapViewOfFileEx`, VEH, the x86-64 trap decoder) is
-      its primary platform and needs no work.
+**Architecture.** The toolkit's native Windows kernel, XAudio2 audio
+(`apu_xaudio2.c`) and the shared key table stay. Our SDL3 window and GPU renderer
+replace the toolkit's D3D11 layer and its Win32 framebuffer window: the toolkit now
+honours `RECOMP_NO_SDL2` / `RECOMP_NO_SDL2_WINDOW` on WIN32 (`src/d3d`,
+`src/video`, `XBOXRECOMP_CLIENT_WINDOW`). Audio and input stay native because the
+toolkit picks them with `#if defined(_WIN32)` throughout; moving them to SDL3
+would mean reworking those guards.
+
+### Done
+
+- [x] **Toolchain: llvm-mingw 20261202** (UCRT, Clang plus LLD) in an Ubuntu 24.04
+      podman image; `cmake/toolchains/x86_64-w64-mingw32.cmake`, `-static`. The
+      `.exe` imports only system DLLs (kernel32, user32, the api-ms-win-crt set,
+      XAudio2_8, XINPUT1_4, ...). glslang's Windows `d` debug postfix is cleared in
+      `cmake/dah_bundled_deps.cmake`.
+- [x] **Compile fixes**: `setenv`/`unsetenv` (`src/dah_compat.h`), `SDL_CreateDirectory`
+      for screenshots, the intro left out on WIN32 (it forks ffmpeg), Threads linked;
+      generated names `fpclass`/`flushall` clash with the MinGW CRT and are now
+      suffixed (toolkit `merge_names.py` reserved list).
+- [x] **NV2A register trap on Windows**, ported from POSIX: the 16 MB aperture
+      read-only, the PFIFO user page writable, a VEH (`nv2a_win_veh`) decoding the
+      store. `main.c`'s VEH no longer passes NV2A faults on unhandled.
+- [x] **Opaque register stores** (`ac97_poke8`, `xbox_Nv2aRegWriteOpaque`) use
+      `WriteProcessMemory`; Wine refuses that on a read-only page (error 998), so
+      they fall back to `VirtualProtect` around the store. Without it the fence
+      latch never moved and `D3D_BlockOnTime` froze the game after 61 flips.
+- [x] **GPU driver**: the device is created for SPIR-V first, which makes SDL choose
+      Vulkan; asking for every format let it choose D3D12 (it did under Wine), where
+      the draw path has no shaders. Any driver only if there is no Vulkan.
+- [x] **Release configuration** (`-DCMAKE_BUILD_TYPE=Release`, every platform):
+      `-O2`, no `RECOMP_ABI_CHECK` / `RECOMP_ICALL_FEEDBACK`, no `-march=native`
+      (also never when cross-compiling), `-ffp-contract=off` in every configuration.
+- [x] **Smoke test under Wine** (WineZGUI flatpak, Wine 11.0, Release build): title
+      at 60 fps, scripted keys through NEW GAME and the hangar to Turnipseed Farm at
+      30 fps, no crash in 200 s; XAudio2 stream running in PipeWire. Wine must use
+      its Wayland driver: through XWayland, Vulkan offers only FIFO and KWin holds
+      that to ~21 fps (the same cap the native build saw with vsync, 12-05). The
+      Release build is no faster than the dev build on the title, so that number
+      was the swapchain, not the code.
+
+### To do
+
 - [ ] **Disc images in the Win32 file backend**: `kernel_disc.c` is hooked into the
       POSIX half of `kernel_file.c` only. The Win32 half needs the same hooks
       (NtCreateFile, NtReadFile, the information classes, directory listing), keyed
-      by HANDLE, with `ReadFile` at an offset in place of `pread`.
-- [ ] **GPU**: SDL3's GPU API on Windows prefers D3D12, which takes DXIL, not SPIR-V.
-      First step: ask for the Vulkan driver (`SDL_HINT_GPU_DRIVER=vulkan`), which
-      keeps today's SPIR-V path unchanged; current NVIDIA, AMD and Intel drivers ship
-      Vulkan. Later, for machines without it: SPIR-V to HLSL (SPIRV-Cross) to DXIL
-      (DXC). That's the same translation step as the macOS Metal work, aimed at a
-      different language.
-- [ ] **Smoke test under Wine** on this machine. Wine passes Vulkan through
-      (`winevulkan`), so a headless route run can catch a broken build before anyone
-      touches real Windows. Real Windows (or a VM with GPU passthrough) is the
-      release check.
-- [ ] **Package**: a `.zip` with the `.exe`, the licences and a README. Unsigned
-      `.exe`s trip SmartScreen ("unknown publisher"); code signing is optional and
-      costs money.
+      by HANDLE, with `ReadFile` at an offset in place of `pread`. Until then the
+      Windows build plays from an extracted folder.
+- [ ] **Intro on Windows**: `dah_intro.c` forks ffmpeg; needs `CreateProcess` or an
+      in-process decoder.
+- [ ] **Gamepads**: `dah_XInputGetState` (`recomp_manual.c`) reads the scripted route
+      and the key table only; a real controller via the toolkit's XInput path is
+      untested.
+- [ ] **D3D12 for machines without Vulkan**: SPIR-V to HLSL (SPIRV-Cross) to DXIL
+      (DXC), the same translation step as the macOS Metal work.
+- [ ] **Real Windows** (or a VM with GPU passthrough) is the release check; Wine is
+      only the smoke test.
+- [ ] **Package**: a `.zip` with the stripped `.exe`, the licences and a README.
+      Unsigned `.exe`s trip SmartScreen ("unknown publisher"); code signing is
+      optional and costs money.
 
 ## Suggested order
 
