@@ -801,6 +801,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     g_xbox_mem_offset = xbox_GetMemoryOffset();
     printf("Xbox memory mapped. Offset: 0x%llX\n", (unsigned long long)g_xbox_mem_offset);
+#ifndef _WIN32
+    /* With the SDL3 window on the main thread, SDL's audio and gamepads are
+     * started there now: after the layout, before anything here uses them. */
+    {
+        extern void dah_gpu_sdl3_after_layout(void);
+        dah_gpu_sdl3_after_layout();
+    }
+#endif
 
     /* Bring up the emulated APU.
      *
@@ -1257,6 +1265,12 @@ int main(int argc, char **argv)
         if (!getenv("RECOMP_EXT_VMA")) setenv("RECOMP_EXT_VMA", "1", 1);
         return xbox_HostWindowMain(dah_guest_main);
     }
-    return WinMain(NULL, NULL, NULL, 0);
+    /* With the SDL3 window, the main thread keeps the window and the guest
+     * moves to a thread (src/dah_gpu_sdl3.c; required on macOS). Without one
+     * this calls WinMain right here, as before. */
+    {
+        extern int dah_gpu_sdl3_run_main(int (*guest_main)(void));
+        return dah_gpu_sdl3_run_main(dah_guest_main);
+    }
 #endif
 }

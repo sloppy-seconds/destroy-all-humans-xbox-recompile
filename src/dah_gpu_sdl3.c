@@ -29,6 +29,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
@@ -842,6 +845,8 @@ static void present_fb(void);
  * the poll thread raced the main thread and the title froze at 56 flips in
  * D3D_BlockOnTime. One thread owns the window and its events; the poll thread
  * only submits GPU work, which SDL GPU documents as thread-safe. */
+void xbox_InputSetMainPump(int on);   /* toolkit input: we pump, it only reads */
+
 static void *win_thread(void *arg)
 {
     (void)arg;
@@ -851,6 +856,10 @@ static void *win_thread(void *arg)
     if (!window_init()) {
         return NULL;
     }
+    /* This loop pumps SDL's events, which also updates the gamepads; the
+     * toolkit's XInput side must then only read them, never pump itself from
+     * the guest's thread (on macOS events belong to the main thread). */
+    xbox_InputSetMainPump(1);
     keys_load();
     for (;;) {
         uint64_t now;
@@ -1394,6 +1403,148 @@ static const Nv2aBackend dah_backend_gpu = {
     .flip    = dah_flip,
 };
 
+/* ---- the main thread ------------------------------------------------
+ *
+ * macOS lets only the process's main thread create windows, initialise SDL's
+ * video and pump events (docs/macos-build-plan.md, phase 3). So with a window
+ * the shape is the toolkit's xbox_HostWindowMain, for SDL3:
+ *
+ *   main thread        SDL init, the window, the event loop, the presents
+ *   guest-main thread  the boot sequence (WinMain) and the recompiled code
+ *
+ * The order of events is kept as it was, only the thread changes. The guest
+ * boots as before; once the memory layout is mapped it asks the main thread
+ * to start SDL's audio and gamepad subsystems (steps 1 -> 2,
+ * dah_gpu_sdl3_after_layout); in dah_gpu_sdl3_start it asks for the GPU
+ * device (3 -> 4), then hands over the window loop (5). Nothing SDL loads
+ * may arrive before the layout: a library mapped first took the host range
+ * the contiguous window needs, and the guest's first touch of 0x8001003C
+ * faulted (it did, in the first try of this, which started audio up front).
+ * Steps only go up, so a skipped one cannot leave either side waiting.
+ *
+ * Linux and macOS take the same path, so Linux exercises it every run. */
+static int s_main_owned;
+static pthread_mutex_t s_mt_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_mt_cv = PTHREAD_COND_INITIALIZER;
+static int s_mt_step;
+static int (*s_guest_main)(void);
+
+static void mt_set(int step)
+{
+    pthread_mutex_lock(&s_mt_mu);
+    if (step > s_mt_step)
+        s_mt_step = step;
+    pthread_cond_broadcast(&s_mt_cv);
+    pthread_mutex_unlock(&s_mt_mu);
+}
+
+static void mt_wait(int step)
+{
+    pthread_mutex_lock(&s_mt_mu);
+    while (s_mt_step < step)
+        pthread_cond_wait(&s_mt_cv, &s_mt_mu);
+    pthread_mutex_unlock(&s_mt_mu);
+}
+
+/* The window path, decided exactly as dah_gpu_sdl3_start decides it. */
+static int window_wanted(void)
+{
+    const char *e = getenv("DAH_GPU_SDL3");
+    return e && e[0] && e[0] != '0' && !env_u32("DAH_GPU_NOWIN", 0);
+}
+
+#if !defined(_WIN32)
+static void *guest_main_thread(void *arg)
+{
+    (void)arg;
+    exit(s_guest_main());     /* the guest returning ends the process, as before */
+    return NULL;
+}
+#endif
+
+int dah_gpu_sdl3_run_main(int (*guest_main)(void))
+{
+#if defined(_WIN32)
+    /* A Win32 window may live on any thread: nothing to move. */
+    return guest_main();
+#else
+    pthread_attr_t attr;
+    pthread_t th;
+    struct rlimit rl;
+    size_t stack = (size_t)64 << 20;
+    int rc;
+
+    if (!window_wanted())
+        return guest_main();
+    /* The guest's stack is now a mapping made before the memory layout, and
+     * Linux places it top-down -- in the host range the contiguous window
+     * (guest 0x80000000) needs: "WARNING: contiguous window ... failed", then a
+     * fault on 0x8001003C. The main thread's stack never sat there. Holding the
+     * whole 4 GB guest window first (RECOMP_EXT_VMA) leaves nothing in the
+     * way; the toolkit's own window path, which has this same shape, does
+     * the same (main.c, the RECOMP_FB_WINDOW note). An explicit setting wins. */
+    if (!getenv("RECOMP_EXT_VMA"))
+        setenv("RECOMP_EXT_VMA", "1", 1);
+
+    /* At least the main thread's stack, which the guest had until now. */
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+        rl.rlim_cur > stack)
+        stack = (size_t)rl.rlim_cur;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, stack);
+#if defined(__APPLE__)
+    {   /* Same scheduling class as the main thread: not the efficiency cores. */
+        qos_class_t qos;
+        int rel;
+        if (pthread_get_qos_class_np(pthread_self(), &qos, &rel) == 0 &&
+            qos != QOS_CLASS_UNSPECIFIED)
+            pthread_attr_set_qos_class_np(&attr, qos, rel);
+    }
+#endif
+    s_guest_main = guest_main;
+    s_main_owned = 1;
+    rc = pthread_create(&th, &attr, guest_main_thread, NULL);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        s_main_owned = 0;
+        fprintf(stderr, "[GPU] could not start the guest thread; window on its own thread\n");
+        return guest_main();
+    }
+    pthread_detach(th);
+    fprintf(stderr, "[GPU] main thread owns the window; the guest runs on a thread"
+            " (%zu MB stack)\n", stack >> 20);
+
+    mt_wait(1);
+    /* Audio and gamepads here, so the toolkit's own init calls on the guest
+     * thread find them running instead of starting a subsystem off the main
+     * thread. SDL's signal handlers stay off, as the toolkit's input asks. */
+    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO | SDL_INIT_GAMEPAD))
+        fprintf(stderr, "[GPU] SDL audio/gamepad init on the main thread failed (%s)\n",
+                SDL_GetError());
+    mt_set(2);
+    mt_wait(3);
+    gpu_init();               /* the result is cached; the guest reads it */
+    mt_set(4);
+    mt_wait(5);
+    win_thread(NULL);
+    /* Only reached if the window could not be made: the guest keeps running
+     * (as it did when the window thread gave up), and returning from main
+     * would end the process. */
+    for (;;)
+        SDL_Delay(1000);
+#endif
+}
+
+/* From WinMain, right after the memory layout is mapped. */
+void dah_gpu_sdl3_after_layout(void)
+{
+    if (s_main_owned) {
+        mt_set(1);
+        mt_wait(2);
+    }
+}
+
 void dah_gpu_sdl3_start(void)
 {
     const char *e = getenv("DAH_GPU_SDL3");
@@ -1403,6 +1554,10 @@ void dah_gpu_sdl3_start(void)
     s_enabled = 1;
     s_t0 = now_s();
     shots_load();
+    if (s_main_owned) {
+        mt_set(3);            /* the main thread creates the GPU device */
+        mt_wait(4);
+    }
     if (env_u32("DAH_GPU_DRAW", 0) && gpu_init() && dah_gpu_draw_init(s_dev)) {
         s_writeback = env_u32("DAH_GPU_WRITEBACK", 0);
         s_gpu_present = !env_u32("DAH_GPU_NOWIN", 0) && env_u32("DAH_GPU_PRESENT", 1);
@@ -1416,7 +1571,9 @@ void dah_gpu_sdl3_start(void)
     }
     if (!env_u32("DAH_GPU_NOWIN", 0)) {
         pthread_t th;
-        if (pthread_create(&th, NULL, win_thread, NULL) == 0) {
+        if (s_main_owned)
+            mt_set(5);        /* the main thread runs the window loop */
+        else if (pthread_create(&th, NULL, win_thread, NULL) == 0) {
             pthread_detach(th);
         }
     } else {
