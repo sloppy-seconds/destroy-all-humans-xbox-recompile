@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
@@ -40,6 +41,7 @@
 #include <glslang/Public/resource_limits_c.h>
 
 #include "nv2a_backend.h"
+#include "nv2a_vsh_glsl.h"
 /* d3d8_dxt_decode_texel: the same DXT1/3/5 decoder the software rasteriser uses,
  * so both back ends turn compressed texels into the same ARGB. */
 #include "d3d/d3d8_swizzle.h"
@@ -289,11 +291,98 @@ static int ddg_wrap_index(uint32_t a)
     }
 }
 
+/* Texture filtering (docs/graphics-improvement-plan.md, phases 0 and 1).
+ *
+ * DAH_GPU_MIPS (default on): textures carry the title's own mip chain, and the
+ * sampler follows the title's SET_TEXTURE_FILTER word -- min and mag filter,
+ * mip mode, LOD bias -- as xemu does (pgraph/vk/texture.c). Off, every texture
+ * has one level and every sampler filters linearly: the path before 12-06.
+ *
+ * DAH_GPU_ANISO = 2..16: anisotropic filtering on every sampler that filters
+ * linearly. An enhancement, not console behaviour: off by default, on in
+ * tools/play.sh. */
+static int ddg_mips = 1;
+static int ddg_aniso;
+/* DAH_GPU_TRILINEAR=1: trilinear filtering everywhere, with mip chains
+ * GENERATED on the GPU from level 0 for textures the title gave none -- which
+ * is nearly all of DAH's (measured 12-06: 527 of 529 textures have one level,
+ * though the title asks for trilinear on many). An enhancement: on the console
+ * those shimmer at a distance. */
+static int ddg_trilinear;
+/* What the title asks for, for the periodic line: [min filter][mag filter]. */
+static unsigned long ddg_filter_seen[8][8];
+/* Textures created, and how many of those the title gave mip levels
+ * (format word MIPMAP_LEVELS > 1, swizzled) and how many got them on the GPU. */
+static unsigned long ddg_n_tex_made, ddg_n_tex_guest_mips, ddg_n_tex_gpu_mips;
+static unsigned long ddg_levels_seen[16];
+
+#define DDG_SAMP_CACHE 256
+static struct { uint32_t key; SDL_GPUSampler *s; } ddg_samp_cache[DDG_SAMP_CACHE];
+static int ddg_samp_cache_n;
+
 static SDL_GPUSampler *ddg_sampler_for(const Nv2aTexture *t, int linear)
 {
     int u = t ? ddg_wrap_index(t->addr_u) : 0;
     int v = t ? ddg_wrap_index(t->addr_v) : 0;
-    SDL_GPUSampler *s = ddg_samps[linear ? 1 : 0][u][v];
+    SDL_GPUSampler *s;
+
+    if (t && (ddg_mips || ddg_aniso > 1)) {
+        static const SDL_GPUSamplerAddressMode modes[3] = {
+            SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+            SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT,
+        };
+        uint32_t minf = (t->filter >> 16) & 0x3F, magf = (t->filter >> 24) & 0xF;
+        uint32_t bias = ddg_mips ? (t->filter & 0x1FFF) : 0;
+        /* NV2A: BOX is point sampling, TENT and the convolution are linear.
+         * A filter of 0 (never set) keeps the old linear default. Mip mode:
+         * the *_LOD0 filters (1, 2, 7) sample level 0 only, *_NEARESTLOD
+         * (3, 4) pick the nearest level, *_TENT_LOD (5, 6) blend two. */
+        int min_lin = !ddg_mips || minf == 0 || minf == 2 || minf == 4 || minf == 6 || minf == 7;
+        int mag_lin = !ddg_mips || magf != 1;
+        int mip = !ddg_mips ? 0 : (minf == 3 || minf == 4) ? 1 : (minf == 5 || minf == 6) ? 2 : 0;
+        if (ddg_mips && ddg_trilinear)
+            mip = 2;
+        int aniso = ddg_aniso > 1 && min_lin ? ddg_aniso : 0;
+        uint32_t key = (uint32_t)min_lin | (uint32_t)mag_lin << 1 | (uint32_t)mip << 2
+                     | (uint32_t)u << 4 | (uint32_t)v << 6 | bias << 8 | (aniso ? 1u << 21 : 0);
+        int i;
+
+        if (ddg_mips)
+            ddg_filter_seen[minf & 7][magf & 7]++;
+        for (i = 0; i < ddg_samp_cache_n; i++)
+            if (ddg_samp_cache[i].key == key)
+                return ddg_samp_cache[i].s;
+        if (ddg_samp_cache_n < DDG_SAMP_CACHE) {
+            SDL_GPUSamplerCreateInfo si;
+            float b;
+            memset(&si, 0, sizeof si);
+            si.min_filter = min_lin ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+            si.mag_filter = mag_lin ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+            si.mipmap_mode = mip == 2 ? SDL_GPU_SAMPLERMIPMAPMODE_LINEAR
+                                      : SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+            si.address_mode_u = modes[u];
+            si.address_mode_v = modes[v];
+            si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+            /* 13-bit signed, 1/256ths (xemu pgraph_convert_lod_bias_to_float),
+             * clamped to the 2.0 every Vulkan device must accept. */
+            b = (float)((bias & 0x1000) ? (int)(bias | ~0x1FFFu) : (int)bias) / 256.0f;
+            si.mip_lod_bias = b > 2.0f ? 2.0f : b < -2.0f ? -2.0f : b;
+            si.min_lod = 0.0f;
+            si.max_lod = mip ? 1000.0f : 0.0f;    /* the texture's level count clamps it */
+            si.enable_anisotropy = aniso > 0;
+            si.max_anisotropy = (float)aniso;
+            s = SDL_CreateGPUSampler(ddg_dev, &si);
+            if (s) {
+                ddg_samp_cache[ddg_samp_cache_n].key = key;
+                ddg_samp_cache[ddg_samp_cache_n].s = s;
+                ddg_samp_cache_n++;
+                return s;
+            }
+        }
+        /* cache full or creation failed: the old samplers below */
+    }
+    s = ddg_samps[linear ? 1 : 0][u][v];
     return s ? s : (linear ? ddg_samp_lin : ddg_samp_near);
 }
 
@@ -309,8 +398,33 @@ static SDL_GPUFence *ddg_fence;   /* last frame's submit, waited by the window t
  * working-set size, not a hard ceiling on how many surfaces a title may use. */
 #define DDG_RT_MAX 32
 static struct { uint32_t va, w, h; int open; unsigned long draws, last_use;
-                SDL_GPUTexture *rt, *depth; }
+                SDL_GPUTexture *rt, *depth, *ms; }
     ddg_rts[DDG_RT_MAX];
+/* MSAA (docs/graphics-improvement-plan.md, phase 3): DAH_GPU_MSAA = 2, 4 or 8.
+ * The target the rest of this file knows (ddg_rt: sampled, presented,
+ * downloaded) stays single-sampled. Draws go into a multisampled twin,
+ * ddg_ms, resolved into ddg_rt at the end of every pass, so ddg_rt is always
+ * current when something reads it. The depth target is multisampled too. */
+static SDL_GPUTexture *ddg_ms;
+static SDL_GPUSampleCount ddg_samples = SDL_GPU_SAMPLECOUNT_1;
+
+/* The colour attachment for a pass into the current target. */
+static SDL_GPUColorTargetInfo ddg_color_target(SDL_GPULoadOp ld, SDL_FColor cc)
+{
+    SDL_GPUColorTargetInfo t;
+    memset(&t, 0, sizeof t);
+    t.clear_color = cc;
+    t.load_op = ld;
+    if (ddg_ms) {
+        t.texture = ddg_ms;
+        t.store_op = SDL_GPU_STOREOP_RESOLVE_AND_STORE;
+        t.resolve_texture = ddg_rt;
+    } else {
+        t.texture = ddg_rt;
+        t.store_op = SDL_GPU_STOREOP_STORE;
+    }
+    return t;
+}
 static unsigned long ddg_rt_tick;      /* bumped per ddg_targets call: LRU clock */
 static unsigned long ddg_n_rt_evict;
 /* Draws refused because their texture format has no conversion, per NV2A format
@@ -325,6 +439,15 @@ static uint32_t ddg_rt_va;
 static int ddg_open_dummy;
 static int *ddg_open_cur = &ddg_open_dummy;
 static uint32_t ddg_rt_w, ddg_rt_h;
+/* Internal resolution (docs/graphics-improvement-plan.md, phase 2):
+ * DAH_GPU_RES_SCALE = 1..4. Render targets are this many times the guest's
+ * size in each direction. Everything the guest or a tool can observe stays at
+ * the guest's size: ddg_rt_w/h, ddg_rts[].w/h and the cache keys are guest
+ * pixels, and dah_gpu_draw_download box-filters back down. Positions and
+ * texture coordinates reach the GPU normalised to the guest's sizes, so they
+ * scale by themselves; only pixel rectangles (viewport, scissor) and texture
+ * sizes are multiplied, at the point they are handed to SDL. */
+static uint32_t ddg_scale = 1;
 static uint32_t ddg_clear_rgba;           /* last clear colour the title asked for */
 static int      ddg_frame_open;           /* a batch has been drawn this frame */
 static int      ddg_frame_ready;          /* a completed frame is ready to show */
@@ -350,6 +473,21 @@ static struct {
     SDL_GPUFence *fence;             /* the submit that last used this slot */
 } ddg_ring[DDG_RING];
 static int ddg_ring_i;
+
+/* Vertex programs on the GPU (dah_gpu_draw_program). While a program batch is
+ * being drawn, ddg_prog points at it and ddg_prog_vs is its vertex shader;
+ * every other batch sees both NULL and takes the pass-through shader. */
+static const Nv2aProgramBatch *ddg_prog;
+/* Present pass, defined with dah_gpu_draw_publish; compiled at init. */
+static const char *ddg_p_vs_src, *ddg_p_fs_src;
+static SDL_GPUShader *ddg_p_vs, *ddg_p_fs;
+static SDL_GPUShader *ddg_prog_vs;
+static int ddg_prog_refused;
+static struct {
+    SDL_GPUBuffer *ib;
+    SDL_GPUTransferBuffer *itb;
+    uint32_t bytes;
+} ddg_pring[DDG_RING];
 
 /* Blocks until the slot's previous submit is finished and drops its fence. */
 /* Textures evicted from the cache, kept alive until the submit that could still
@@ -513,6 +651,11 @@ typedef struct {
     uint64_t frame;         /* last frame the source was checked */
     SDL_GPUTexture *tex;
     uint8_t *saved;       /* diagnostic copy of what was last uploaded */
+    /* Mip levels on the GPU (1 = level 0 only) and the texture as the title
+     * described it, from which levels 1.. are re-read on every upload. */
+    uint32_t levels;
+    Nv2aTexture src;
+    uint8_t gen_mips;     /* levels 1.. are generated from level 0, not read */
 } DdgTex;
 static DdgTex ddg_tex[DDG_TEX_SLOTS];
 static int    ddg_tex_next;
@@ -872,7 +1015,7 @@ static int ddg_blend_index(const Nv2aRenderState *st)
  * ---------------------------------------------------------------------- */
 
 #define DDG_RC_SRC_MAX 24576
-#define DDG_RC_PIPE_MAX 512
+#define DDG_RC_PIPE_MAX 4096
 
 typedef struct {
     uint32_t hash;
@@ -881,6 +1024,27 @@ typedef struct {
 } DdgRcPipe;
 
 static DdgRcPipe ddg_rc_pipes[DDG_RC_PIPE_MAX];
+/* Open-addressed index over ddg_rc_pipes by hash: slot holds entry + 1. */
+#define DDG_RC_SLOTS (DDG_RC_PIPE_MAX * 2)
+static int ddg_rc_slot[DDG_RC_SLOTS];
+static int ddg_rc_find(uint32_t h)
+{
+    uint32_t k = (h * 2654435761u) % DDG_RC_SLOTS;
+    for (;; k = (k + 1) % DDG_RC_SLOTS) {
+        int e = ddg_rc_slot[k] - 1;
+        if (e < 0)
+            return -1;
+        if (ddg_rc_pipes[e].hash == h)
+            return e;
+    }
+}
+static void ddg_rc_index(uint32_t h, int e)
+{
+    uint32_t k = (h * 2654435761u) % DDG_RC_SLOTS;
+    while (ddg_rc_slot[k])
+        k = (k + 1) % DDG_RC_SLOTS;
+    ddg_rc_slot[k] = e + 1;
+}
 static int ddg_rc_n;
 /* The register combiner, emitted as GLSL. On by default: it is what the CPU
  * rasteriser does, and on the title screen it is measurably better than the
@@ -1345,6 +1509,16 @@ static int ddg_stencil_on = 1;
  * dah_gpu_draw). */
 static struct { uint32_t zeta, color; } ddg_zown[4];
 static int ddg_zalias;
+/* Key 8 in the window: stencil-as-colour batches redirected into the stencil
+ * (finding 17) or skipped, live, for comparison with xemu. Skipped by default;
+ * DAH_GPU_ZALIAS=1 starts with them redirected. */
+static volatile int ddg_zalias_on = -1;
+void dah_gpu_draw_zalias_toggle(void)
+{
+    ddg_zalias_on = ddg_zalias_on == 0 ? 1 : 0;
+    fprintf(stderr, "[GPU] key 8: stencil-as-colour shadow marks %s\n",
+            ddg_zalias_on ? "redirected into the stencil" : "skipped");
+}
 static unsigned long ddg_n_zalias;
 static uint32_t ddg_st_en, ddg_st_func = 0x207, ddg_st_ref, ddg_st_fmask = 0xFF,
                 ddg_st_wmask = 0xFF, ddg_st_fail = 0x1E00, ddg_st_zfail = 0x1E00,
@@ -1387,6 +1561,11 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
         { .location = 7, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 104 },
         { .location = 8, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 120 },
     };
+    SDL_GPUVertexBufferDescription pvbd = {
+        .slot = 0, .pitch = 16 * 16,
+        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX, .instance_step_rate = 0,
+    };
+    SDL_GPUVertexAttribute pattrs[16];
     SDL_GPUColorTargetDescription target;
     SDL_GPUGraphicsPipelineCreateInfo ci;
     SDL_GPUShader *rc_fs = NULL;
@@ -1433,6 +1612,12 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
               | (ddg_stencil_op_code(ddg_st_zfail) << 23)
               | (ddg_stencil_op_code(ddg_st_zpass) << 26);
     fullkey = ((((uint64_t)(uint32_t)key) & 0x7FFFFFFFu) + 1u) | (stkey << 32);
+    /* A program batch's pipeline differs in its vertex shader and input layout. */
+    if (ddg_prog_vs) {
+        fullkey ^= (ddg_prog->program_hash | 1u) * 0x9E3779B97F4A7C15ull;
+        if (!fullkey)
+            fullkey = 1;
+    }
     {
         uint32_t slot = (uint32_t)((fullkey ^ (fullkey >> 29)) * 2654435761u) % DDG_PIPE_MAX;
         int probe;
@@ -1474,16 +1659,22 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
          * on. Invisible unless DAH_GPU_DEBUG=1 turns SDL's asserts on.
          */
         rc_hash = rc_hash * 2654435761u ^ (uint32_t)(tex < 4 ? tex : 4) * 40503u;
+        if (ddg_prog_vs)
+            rc_hash ^= (uint32_t)(ddg_prog->program_hash ^ (ddg_prog->program_hash >> 32))
+                       * 0x27D4EB2Fu + 0x165667B1u;
+        if (!rc_hash)
+            rc_hash = 1;
         /* The alpha test is baked into the emitted program, so it has to be part
          * of what identifies that program: the same combiner with a different
          * reference value is a different shader. */
         if (ddg_atest_enable && ddg_atest_on && ddg_atest_func != 0x207)
             rc_hash = rc_hash * 16777619u ^ (ddg_atest_func * 2654435761u)
                     ^ (ddg_atest_ref * 40503u);
-        for (i = 0; i < ddg_rc_n; i++)
-            if (ddg_rc_pipes[i].hash == rc_hash &&
-                ddg_rc_pipes[i].pipe)
-                return ddg_rc_pipes[i].pipe;
+        {
+            int hit = ddg_rc_find(rc_hash);
+            if (hit >= 0 && ddg_rc_pipes[hit].pipe)
+                return ddg_rc_pipes[hit].pipe;
+        }
         if (!ddg_rc_emit(rc, tex < 4 ? tex : 4, rc_src, sizeof rc_src)) {
             if (ddg_rc_log > 0) {
                 ddg_rc_log--;
@@ -1536,7 +1727,7 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     }
 
     memset(&ci, 0, sizeof ci);
-    ci.vertex_shader = ddg_vs;
+    ci.vertex_shader = ddg_prog_vs ? ddg_prog_vs : ddg_vs;
     if (rc_hash) {
         if (!ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, rc_src,
                          tex < 4 ? tex : 4, &rc_fs) || !rc_fs) {
@@ -1569,6 +1760,17 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     ci.vertex_input_state.num_vertex_buffers = 1;
     ci.vertex_input_state.vertex_attributes = attrs;
     ci.vertex_input_state.num_vertex_attributes = 9;
+    if (ddg_prog_vs) {
+        for (i = 0; i < 16; i++) {
+            pattrs[i].location = (Uint32)i;
+            pattrs[i].buffer_slot = 0;
+            pattrs[i].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+            pattrs[i].offset = (Uint32)(16 * i);
+        }
+        ci.vertex_input_state.vertex_buffer_descriptions = &pvbd;
+        ci.vertex_input_state.vertex_attributes = pattrs;
+        ci.vertex_input_state.num_vertex_attributes = 16;
+    }
     ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     /* Culling and depth-write were both hardcoded and both vary on this title:
@@ -1602,12 +1804,14 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     ci.target_info.depth_stencil_format = ddg_skip_depth
         ? SDL_GPU_TEXTUREFORMAT_INVALID : SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
     ci.target_info.has_depth_stencil_target = ddg_skip_depth ? false : true;
+    ci.multisample_state.sample_count = ddg_samples;
 
     if (rc_hash) {
         if (ddg_rc_n < DDG_RC_PIPE_MAX) {
             ddg_rc_pipes[ddg_rc_n].hash = rc_hash;
             ddg_rc_pipes[ddg_rc_n].fs = rc_fs;
             ddg_rc_pipes[ddg_rc_n].pipe = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
+            ddg_rc_index(rc_hash, ddg_rc_n);
             ddg_rc_n++;
             if (!ddg_rc_pipes[ddg_rc_n - 1].pipe)
                 DDG_LOG("rc pipeline failed (tex=%d blend=%d depth=%d cull=%d dw=%u "
@@ -1674,7 +1878,7 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
     ddg_rt_tick++;
     for (i = 0; i < ddg_rt_n; i++)
         if (ddg_rts[i].va == va && ddg_rts[i].rt && ddg_rts[i].w >= w && ddg_rts[i].h >= h) {
-            ddg_rt = ddg_rts[i].rt; ddg_depth = ddg_rts[i].depth;
+            ddg_rt = ddg_rts[i].rt; ddg_depth = ddg_rts[i].depth; ddg_ms = ddg_rts[i].ms;
             ddg_rt_va = va; ddg_rt_w = ddg_rts[i].w; ddg_rt_h = ddg_rts[i].h;
             ddg_open_cur = &ddg_rts[i].open;
             ddg_rts[i].draws++;
@@ -1726,8 +1930,10 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
                     ddg_rts[slot].w, ddg_rts[slot].h, w, h);
             if (ddg_rts[slot].rt == ddg_rt) ddg_rt = NULL;
             if (ddg_rts[slot].depth == ddg_depth) ddg_depth = NULL;
+            if (ddg_rts[slot].ms == ddg_ms) ddg_ms = NULL;
             ddg_retire_texture(ddg_rts[slot].rt);
             ddg_retire_texture(ddg_rts[slot].depth);
+            if (ddg_rts[slot].ms) ddg_retire_texture(ddg_rts[slot].ms);
         } else if (ddg_rts[slot].rt) {
             if (ddg_n_rt_evict++ < 16)
                 DDG_LOG("surface slot %d: 0x%08X %ux%u (last used %lu calls ago) "
@@ -1736,30 +1942,43 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
                         ddg_rt_tick - ddg_rts[slot].last_use, va, w, h);
             if (ddg_rts[slot].rt == ddg_rt) ddg_rt = NULL;
             if (ddg_rts[slot].depth == ddg_depth) ddg_depth = NULL;
+            if (ddg_rts[slot].ms == ddg_ms) ddg_ms = NULL;
             ddg_retire_texture(ddg_rts[slot].rt);
             ddg_retire_texture(ddg_rts[slot].depth);
+            if (ddg_rts[slot].ms) ddg_retire_texture(ddg_rts[slot].ms);
         }
         memset(&ddg_rts[slot], 0, sizeof ddg_rts[slot]);
         ddg_cur_idx = slot;
     }
-    ddg_rt = NULL; ddg_depth = NULL;
+    ddg_rt = NULL; ddg_depth = NULL; ddg_ms = NULL;
 
     memset(&ti, 0, sizeof ti);
     ti.type = SDL_GPU_TEXTURETYPE_2D;
     ti.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
     ti.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    ti.width = w; ti.height = h; ti.layer_count_or_depth = 1; ti.num_levels = 1;
+    ti.width = w * ddg_scale; ti.height = h * ddg_scale;
+    ti.layer_count_or_depth = 1; ti.num_levels = 1;
     ti.sample_count = SDL_GPU_SAMPLECOUNT_1;
     ddg_rt = SDL_CreateGPUTexture(ddg_dev, &ti);
     if (!ddg_rt) {
         DDG_LOG("render target %ux%u failed: %s\n", w, h, SDL_GetError());
         return 0;
     }
+    if (ddg_samples != SDL_GPU_SAMPLECOUNT_1) {
+        ti.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        ti.sample_count = ddg_samples;
+        ddg_ms = SDL_CreateGPUTexture(ddg_dev, &ti);
+        if (!ddg_ms) {
+            DDG_LOG("multisampled target %ux%u failed: %s\n", w, h, SDL_GetError());
+            return 0;
+        }
+    }
     if (ddg_skip_depth) {
         ddg_depth = NULL;
     } else {
         ti.format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
         ti.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+        ti.sample_count = ddg_samples;
         ddg_depth = SDL_CreateGPUTexture(ddg_dev, &ti);
         if (!ddg_depth) {
             DDG_LOG("depth target %ux%u failed: %s\n", w, h, SDL_GetError());
@@ -1769,6 +1988,7 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
     ddg_rts[ddg_cur_idx].va = va; ddg_rts[ddg_cur_idx].w = w;
     ddg_rts[ddg_cur_idx].h = h;
     ddg_rts[ddg_cur_idx].rt = ddg_rt; ddg_rts[ddg_cur_idx].depth = ddg_depth;
+    ddg_rts[ddg_cur_idx].ms = ddg_ms;
     ddg_rts[ddg_cur_idx].draws = 1;
     ddg_rts[ddg_cur_idx].last_use = ddg_rt_tick;
     ddg_open_cur = &ddg_rts[ddg_cur_idx].open;
@@ -2051,6 +2271,273 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
     return 1;
 }
 
+
+/* ------------------------------------------------- vertex programs on the GPU
+ *
+ * On by default (DAH_GPU_VSH=0: off): the executor hands over vertex-program batches untransformed
+ * (Nv2aProgramBatch) and the program runs here, translated to GLSL by the
+ * toolkit's nv2a_vsh_glsl.c (checked against the interpreter by
+ * tools/vsh_gpu_check.c). The shader's epilogue repeats, per vertex, what the
+ * CPU route does after the program: transform_vertex's w fix-up and AA scale,
+ * raster_xf_clipped's two clip planes (as clip distances, in the same clip
+ * space), backend_from_xf's colour packing, fog factor and texcoord scales,
+ * and ddg_vertices' pixels -> NDC, depth mapping and ndc * w. It writes the
+ * varyings the fragment shaders already read. */
+static volatile int ddg_vsh_on = -1;
+
+/* 9 or F10 in the window: flip vertex programs between the GPU and the CPU route
+ * live, for A/B comparisons in the same spot. Read by the executor thread at
+ * every program batch; a refused batch takes the CPU route unchanged. */
+void dah_gpu_draw_vsh_toggle(void)
+{
+    ddg_vsh_on = ddg_vsh_on > 0 ? 0 : 1;
+    fprintf(stderr, "[GPU] F10: vertex programs now on the %s (key 9 / F10)\n", ddg_vsh_on ? "GPU" : "CPU");
+}
+static unsigned long long ddg_n_prog, ddg_n_prog_refused;
+
+typedef struct {
+    float c[192][4];
+    float aa[4];      /* aa_sx, aa_sy, clip_w, clip_z */
+    float surf[4];    /* W, H, depth lo, depth hi */
+    float uv[4];      /* uv_scale.xy, texture width, height (0: no texture) */
+    float fog[4];     /* enable, mode, param0, param1 */
+    float fogc[4];    /* rgb, debug mode */
+    float tcs[2][4];  /* stage scales: s0.xy s1.xy | s2.xy s3.xy */
+    float misc[4];    /* near-z plane on */
+} DdgProgUniforms;
+
+static const char *ddg_prog_head =
+    "#version 450\n"
+    "layout(location = 0) in vec4 aV[16];\n"
+    "layout(location = 0) out vec4 vCol;\n"
+    "layout(location = 1) out vec2 vUV;\n"
+    "layout(location = 2) out vec4 vSpec;\n"
+    "layout(location = 3) out vec4 vFog;\n"
+    "layout(location = 4) out vec4 vT0;\n"
+    "layout(location = 5) out vec4 vT1;\n"
+    "layout(location = 6) out vec4 vT2;\n"
+    "layout(location = 7) out vec4 vT3;\n"
+    "out float gl_ClipDistance[2];\n"
+    "layout(std140, set = 1, binding = 0) uniform U {\n"
+    "    vec4 c[192]; vec4 u_aa; vec4 u_surf; vec4 u_uv; vec4 u_fog; vec4 u_fogc;\n"
+    "    vec4 u_tcs[2]; vec4 u_misc;\n"
+    "};\n"
+    "#define NV2A_C(i) c[i]\n";
+
+static const char *ddg_prog_tail =
+    "float ddg_fogf(float d) {\n"
+    "    if (u_fog.x == 0.0) return 1.0;\n"
+    "    int mode = int(u_fog.y);\n"
+    "    float px = u_fog.z, py = u_fog.w, f;\n"
+    "    if (isinf(d)) return (mode == 0x801 || mode == 0x802 || mode == 0x803) ? 0.0 : 1.0;\n"
+    "    if (mode == 0x800 || mode == 0x802) f = px + exp2(d * py * 16.0) - 1.5;\n"
+    "    else if (mode == 0x801 || mode == 0x803) f = px + exp2(-d * d * py * py * 32.0) - 1.5;\n"
+    "    else f = px + d * py - 1.0;\n"
+    "    if (mode == 0x802 || mode == 0x803 || mode == 0x804) f = abs(f);\n"
+    "    if (isnan(f)) f = 1.0;\n"
+    "    return clamp(f, 0.0, 1.0);\n"
+    "}\n"
+    "vec4 ddg_q8(vec4 c) { return floor(clamp(c, 0.0, 1.0) * 255.0 + 0.5) / 255.0; }\n"
+    "void main() {\n"
+    "    vec4 p, d0, d1, fg, t0, t1, t2, t3;\n"
+    "    nv2a_vsh(aV, p, d0, d1, fg, t0, t1, t2, t3);\n"
+    "    precise float w = p.w;\n"
+    /* transform_vertex: +0 and +inf draw at w = 1; -0 and -inf stay and clip */
+    "    if ((w == 0.0 || isinf(w)) && (floatBitsToUint(w) >> 31) == 0u) w = 1.0;\n"
+    "    precise float x = p.x * u_aa.x;\n"
+    "    precise float y = p.y * u_aa.y;\n"
+    /* raster_xf_clipped: w >= NV_CLIP_W, z*w - clip_z*w >= 0 */
+    "    precise float zw = p.z * w;\n"
+    "    gl_ClipDistance[0] = w - u_aa.z;\n"
+    "    gl_ClipDistance[1] = u_misc.x != 0.0 ? zw - u_aa.w * w : 1.0;\n"
+    /* ddg_vertices */
+    "    float nx = (x / u_surf.x) * 2.0 - 1.0;\n"
+    "    float ny = 1.0 - (y / u_surf.y) * 2.0;\n"
+    "    float nz = clamp((p.z - u_surf.z) / (u_surf.w - u_surf.z), 0.0, 1.0);\n"
+    "    gl_Position = vec4(nx * w, ny * w, nz * w, w);\n"
+    /* backend_from_xf + ddg_vertices' unpacking */
+    "    vCol = ddg_q8(d0);\n"
+    "    vSpec = ddg_q8(d1);\n"
+    "    float fa = floor(ddg_fogf(fg.x) * 255.0 + 0.5) / 255.0;\n"
+    "    if (u_fogc.w == 1.0) fa = 1.0; else if (u_fogc.w == 2.0) fa = 1.0 - fa;\n"
+    "    vFog = vec4(u_fogc.rgb, fa);\n"
+    "    vUV = vec2(u_uv.z > 0.0 ? (t0.x * u_uv.x) / u_uv.z : 0.0,\n"
+    "               u_uv.w > 0.0 ? (t0.y * u_uv.y) / u_uv.w : 0.0);\n"
+    "    vT0 = vec4(t0.xy * u_tcs[0].xy, t0.zw);\n"
+    "    vT1 = vec4(t1.xy * u_tcs[0].zw, t1.zw);\n"
+    "    vT2 = vec4(t2.xy * u_tcs[1].xy, t2.zw);\n"
+    "    vT3 = vec4(t3.xy * u_tcs[1].zw, t3.zw);\n"
+    "}\n";
+
+#define DDG_VSH_SLOTS 1024            /* open-addressed by program hash */
+static struct { uint64_t hash; SDL_GPUShader *vs; int failed; } ddg_vsh[DDG_VSH_SLOTS];
+static int ddg_vsh_n;
+
+/* The vertex shader for a program, compiled on first sight. NULL: this program
+ * cannot be run here (translation or compile failed, or the table is full);
+ * its batches stay on the CPU. */
+static SDL_GPUShader *ddg_prog_shader(const Nv2aProgramBatch *pb)
+{
+    static char body[1 << 18], src[(1 << 18) + 8192];
+    uint32_t k = (uint32_t)(pb->program_hash % DDG_VSH_SLOTS);
+    int len, ubos;
+
+    for (;; k = (k + 1) % DDG_VSH_SLOTS) {
+        if (ddg_vsh[k].hash == pb->program_hash)
+            return ddg_vsh[k].failed ? NULL : ddg_vsh[k].vs;
+        if (!ddg_vsh[k].hash)
+            break;
+    }
+    if (ddg_vsh_n >= DDG_VSH_SLOTS * 3 / 4)
+        return NULL;
+    ddg_vsh_n++;
+    ddg_vsh[k].hash = pb->program_hash;
+    ddg_vsh[k].failed = 1;
+    len = nv2a_vsh_glsl(pb->program, pb->program_start, body, sizeof body);
+    if (len <= 0) {
+        DDG_LOG("vsh: program %016llx did not translate (%d)\n",
+                (unsigned long long)pb->program_hash, len);
+        return NULL;
+    }
+    snprintf(src, sizeof src, "%s%s%s", ddg_prog_head, body, ddg_prog_tail);
+    ubos = ddg_compile_ubos;
+    ddg_compile_ubos = 1;
+    if (ddg_compile(SDL_GPU_SHADERSTAGE_VERTEX, src, 0, &ddg_vsh[k].vs) && ddg_vsh[k].vs)
+        ddg_vsh[k].failed = 0;
+    ddg_compile_ubos = ubos;
+    DDG_LOG("vsh: program %016llx %s (%d programs)\n",
+            (unsigned long long)pb->program_hash,
+            ddg_vsh[k].failed ? "FAILED to compile" : "compiled", ddg_vsh_n);
+    return ddg_vsh[k].failed ? NULL : ddg_vsh[k].vs;
+}
+
+/* Grow a ring slot's GPU buffer and its staging buffer to hold `bytes`. Safe
+ * for the same reason as in ddg_vertices: the slot's last submit has finished. */
+static int ddg_grow(SDL_GPUBuffer **buf, SDL_GPUTransferBuffer **tb, uint32_t *have,
+                    size_t bytes, SDL_GPUBufferUsageFlags usage)
+{
+    uint32_t nb;
+
+    if (bytes <= *have)
+        return 1;
+    nb = (uint32_t)bytes + 65536;
+    if (*buf) SDL_ReleaseGPUBuffer(ddg_dev, *buf);
+    if (*tb) SDL_ReleaseGPUTransferBuffer(ddg_dev, *tb);
+    *buf = SDL_CreateGPUBuffer(ddg_dev, &(SDL_GPUBufferCreateInfo){
+        .usage = usage, .size = nb, .props = 0 });
+    *tb = SDL_CreateGPUTransferBuffer(ddg_dev, &(SDL_GPUTransferBufferCreateInfo){
+        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = nb, .props = 0 });
+    if (!*buf || !*tb) {
+        DDG_LOG("program batch buffer alloc failed (%u bytes)\n", nb);
+        *have = 0;
+        return 0;
+    }
+    *have = nb;
+    return 1;
+}
+
+static int ddg_upload(SDL_GPUCommandBuffer *cmd, SDL_GPUTransferBuffer *tb,
+                      SDL_GPUBuffer *buf, const void *data, size_t bytes)
+{
+    void *map = SDL_MapGPUTransferBuffer(ddg_dev, tb, true);
+    SDL_GPUCopyPass *cp;
+
+    if (!map)
+        return 0;
+    memcpy(map, data, bytes);
+    SDL_UnmapGPUTransferBuffer(ddg_dev, tb);
+    cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_UploadToGPUBuffer(cp,
+        &(SDL_GPUTransferBufferLocation){ .transfer_buffer = tb, .offset = 0 },
+        &(SDL_GPUBufferRegion){ .buffer = buf, .offset = 0, .size = (Uint32)bytes },
+        true);
+    SDL_EndGPUCopyPass(cp);
+    return 1;
+}
+
+/* ddg_vertices' counterpart for a program batch: inputs into the slot's vertex
+ * buffer, indices into its index buffer, constants and epilogue parameters
+ * into the vertex uniform block. */
+static int ddg_prog_upload(SDL_GPUCommandBuffer *cmd, const Nv2aProgramBatch *pb,
+                           const Nv2aSurface *s, const Nv2aTexture *tex)
+{
+    static DdgProgUniforms u;
+    size_t vbytes = (size_t)pb->input_count * sizeof pb->inputs[0];
+    size_t ibytes = (size_t)pb->index_count * sizeof pb->indices[0];
+    const Nv2aRenderState *rs = pb->base.state;
+    int st;
+
+    if (!ddg_grow(&ddg_ring[ddg_ring_i].vb, &ddg_ring[ddg_ring_i].vtb,
+                  &ddg_ring[ddg_ring_i].vb_bytes, vbytes, SDL_GPU_BUFFERUSAGE_VERTEX))
+        return 0;
+    ddg_ring[ddg_ring_i].vtb_bytes = ddg_ring[ddg_ring_i].vb_bytes;
+    if (!ddg_grow(&ddg_pring[ddg_ring_i].ib, &ddg_pring[ddg_ring_i].itb,
+                  &ddg_pring[ddg_ring_i].bytes, ibytes, SDL_GPU_BUFFERUSAGE_INDEX))
+        return 0;
+    if (!ddg_upload(cmd, ddg_ring[ddg_ring_i].vtb, ddg_ring[ddg_ring_i].vb,
+                    pb->inputs, vbytes) ||
+        !ddg_upload(cmd, ddg_pring[ddg_ring_i].itb, ddg_pring[ddg_ring_i].ib,
+                    pb->indices, ibytes))
+        return 0;
+
+    memcpy(u.c, pb->constants, sizeof u.c);
+    u.aa[0] = pb->aa_sx; u.aa[1] = pb->aa_sy;
+    u.aa[2] = pb->clip_w; u.aa[3] = pb->clip_z;
+    u.surf[0] = (float)s->width; u.surf[1] = (float)s->height;
+    u.surf[2] = 0.0f; u.surf[3] = 1.0f;                     /* ddg_depth_norm */
+    if (rs && rs->depth_max > rs->depth_min && ddg_depth_map) {
+        u.surf[2] = rs->depth_min;
+        u.surf[3] = rs->depth_max;
+    }
+    u.uv[0] = pb->uv_scale[0]; u.uv[1] = pb->uv_scale[1];
+    u.uv[2] = tex ? (float)tex->width : 0.0f;
+    u.uv[3] = tex ? (float)tex->height : 0.0f;
+    u.fog[0] = pb->fog_enable ? 1.0f : 0.0f;
+    u.fog[1] = (float)pb->fog_mode;
+    u.fog[2] = pb->fog_param[0]; u.fog[3] = pb->fog_param[1];
+    u.fogc[0] = pb->fog_rgb[0]; u.fogc[1] = pb->fog_rgb[1]; u.fogc[2] = pb->fog_rgb[2];
+    u.fogc[3] = (float)ddg_fog_dbg;
+    for (st = 0; st < 4; st++) {
+        u.tcs[st / 2][(st & 1) * 2 + 0] = pb->tc_scale[st][0];
+        u.tcs[st / 2][(st & 1) * 2 + 1] = pb->tc_scale[st][1];
+    }
+    u.misc[0] = pb->clip_near_z ? 1.0f : 0.0f;
+    SDL_PushGPUVertexUniformData(cmd, 0, &u, sizeof u);
+    ddg_n_verts += pb->index_count;
+    return 1;
+}
+
+int dah_gpu_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
+{
+    SDL_GPUShader *vs;
+
+    if (ddg_vsh_on < 0) {
+        const char *e = getenv("DAH_GPU_VSH");
+        ddg_vsh_on = !(e && e[0] == '0');      /* default on since 12-05 */
+        DDG_LOG("vertex programs on the %s (DAH_GPU_VSH)\n", ddg_vsh_on ? "GPU" : "CPU");
+    }
+    if (!ddg_vsh_on || !ddg_active || ddg_failed || !pb->index_count || !pb->input_count)
+        return 0;
+    if (!(vs = ddg_prog_shader(pb))) {
+        ddg_n_prog_refused++;
+        return 0;
+    }
+    ddg_prog = pb;
+    ddg_prog_vs = vs;
+    ddg_prog_refused = 0;
+    dah_gpu_draw(s, &pb->base);
+    ddg_prog = NULL;
+    ddg_prog_vs = NULL;
+    if (ddg_prog_refused) {
+        ddg_n_prog_refused++;
+        return 0;
+    }
+    if ((++ddg_n_prog & ((1ull << 20) - 1)) == 0)
+        DDG_LOG("vsh: %llu program batches on the GPU, %llu refused, %d programs\n",
+                ddg_n_prog, ddg_n_prog_refused, ddg_vsh_n);
+    return 1;
+}
+
 /* ------------------------------------------------------------------ textures */
 
 /* Bytes per texel in guest memory, per NV2A colour format (xemu texture.c's
@@ -2158,14 +2645,19 @@ static unsigned ddg_dump_n;
 /* Texture staging lives in the ring slot (see ddg_ring), so several uploads can
  * be staged before one submit, each in its own slice of one long-lived buffer,
  * and the buffer is only recycled once the submit that used it has finished. */
-static int ddg_tex_upload(SDL_GPUCommandBuffer *cmd, DdgTex *sl,
-                          const uint8_t *src)
+/* Stage `bytes` of pixel data for one mip level of `tex` and record the copy.
+ * `swz`: the source is NV2A-swizzled `bpp`-byte texels, unswizzled into the
+ * staging slice. `opaque`: force the alpha byte to 0xFF (X8R8G8B8). */
+static int ddg_stage_upload(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *tex,
+                            uint32_t level, uint32_t w, uint32_t h, uint32_t pprow,
+                            const uint8_t *src, size_t bytes, int swz, uint32_t bpp,
+                            int opaque)
 {
     SDL_GPUCopyPass *cp;
     uint32_t off;
     uint8_t *map;
 
-    if (!cmd || !sl->bytes)
+    if (!cmd || !bytes)
         return 0;
     /* The capacity test has to be made against the ALIGNED offset, not the raw
      * cursor: the copy below writes at align16(ttb_used), which is up to 15 bytes
@@ -2174,7 +2666,7 @@ static int ddg_tex_upload(SDL_GPUCommandBuffer *cmd, DdgTex *sl,
      * path that runs on every texture upload, landing in whatever SDL allocated
      * next -- which is the shape the audio-side faults kept showing. */
     if (!ddg_ring[ddg_ring_i].ttb ||
-        (uint64_t)((ddg_ring[ddg_ring_i].ttb_used + 15u) & ~15u) + sl->bytes >
+        (uint64_t)((ddg_ring[ddg_ring_i].ttb_used + 15u) & ~15u) + bytes >
             ddg_ring[ddg_ring_i].ttb_bytes) {
         SDL_GPUTransferBufferCreateInfo tbi;
         memset(&tbi, 0, sizeof tbi);
@@ -2182,7 +2674,7 @@ static int ddg_tex_upload(SDL_GPUCommandBuffer *cmd, DdgTex *sl,
         /* Headroom so a frame's worth of textures fits in one buffer: growing
          * mid-frame would drop the slice an earlier copy in this same command
          * buffer already recorded. */
-        tbi.size = (Uint32)(sl->bytes + (8u << 20));
+        tbi.size = (Uint32)(bytes + (8u << 20));
         if (ddg_ring[ddg_ring_i].ttb)
             ddg_retire_transfer_buffer(ddg_ring[ddg_ring_i].ttb);
         ddg_ring[ddg_ring_i].ttb = SDL_CreateGPUTransferBuffer(ddg_dev, &tbi);
@@ -2193,14 +2685,6 @@ static int ddg_tex_upload(SDL_GPUCommandBuffer *cmd, DdgTex *sl,
             return 0;
     }
     off = (ddg_ring[ddg_ring_i].ttb_used + 15u) & ~15u;
-    /* Diagnostic twin of the GPU readback: keep the exact bytes handed to the
-     * copy, so a garbled GPU texture can be told apart from a garbled source.
-     * Only while dumping, only 32-bit, and capped by size. */
-    if (ddg_dump_path[0] && sl->bpp == 4 && sl->bytes <= (2u << 20)) {
-        free(sl->saved);
-        sl->saved = (uint8_t *)malloc(sl->bytes);
-        if (sl->saved) memcpy(sl->saved, src, sl->bytes);
-    }
     /* cycle=false: the base must stay put, or offsets recorded earlier in this
      * command buffer would point at the wrong bytes. */
     map = (uint8_t *)SDL_MapGPUTransferBuffer(ddg_dev, ddg_ring[ddg_ring_i].ttb, false);
@@ -2211,28 +2695,142 @@ static int ddg_tex_upload(SDL_GPUCommandBuffer *cmd, DdgTex *sl,
      * the detail -- the washed-out look (docs/gpu-audit.md finding 7). The CPU
      * sampler has always unswizzled (sample_tex: d3d8_format_is_swizzled ->
      * swizzle_offset). */
-    if (sl->swz)
-        xbox_unswizzle_rect(map + off, src, sl->width, sl->height, sl->bpp);
+    if (swz)
+        xbox_unswizzle_rect(map + off, src, w, h, bpp);
     else
-        memcpy(map + off, src, sl->bytes);
-    if (sl->opaque)
-        ddg_tex_opaque_alpha(map + off, sl->bytes);
+        memcpy(map + off, src, bytes);
+    if (opaque)
+        ddg_tex_opaque_alpha(map + off, bytes);
     SDL_UnmapGPUTransferBuffer(ddg_dev, ddg_ring[ddg_ring_i].ttb);
-    ddg_ring[ddg_ring_i].ttb_used = off + (uint32_t)sl->bytes;
+    ddg_ring[ddg_ring_i].ttb_used = off + (uint32_t)bytes;
 
     cp = SDL_BeginGPUCopyPass(cmd);
     SDL_UploadToGPUTexture(
         cp,
         &(SDL_GPUTextureTransferInfo){ .transfer_buffer = ddg_ring[ddg_ring_i].ttb,
                                        .offset = off,
-                                       .pixels_per_row = sl->pprow,
+                                       .pixels_per_row = pprow,
                                        .rows_per_layer = 0 },
-        &(SDL_GPUTextureRegion){ .texture = sl->tex, .layer = 0, .mip_level = 0,
+        &(SDL_GPUTextureRegion){ .texture = tex, .layer = 0, .mip_level = level,
                                  .x = 0, .y = 0, .z = 0,
-                                 .w = sl->width, .h = sl->height, .d = 1 },
+                                 .w = w, .h = h, .d = 1 },
         false);
     SDL_EndGPUCopyPass(cp);
     return 1;
+}
+
+static uint8_t *ddg_decode_bc(const Nv2aTexture *t, const uint8_t *src,
+                              size_t *out_len);
+
+/* ---- mip levels ----
+ *
+ * NV2A keeps a swizzled or compressed texture's levels one after another, each
+ * half the size of the last (at least 1x1; a compressed level at least one 4x4
+ * block), with no padding between them (xemu pgraph_get_texture_length, and
+ * tex_face_stride in the executor). Linear textures have one level. */
+static uint32_t ddg_ilog2(uint32_t v)
+{
+    uint32_t r = 0;
+    while (v > 1) { v >>= 1; r++; }
+    return r;
+}
+
+static size_t ddg_level_bytes(uint32_t color, uint32_t w, uint32_t h)
+{
+    uint32_t block = d3d8_format_dxt_block_bytes(color);
+    if (block)
+        return (size_t)((w + 3) / 4) * ((h + 3) / 4) * block;
+    return (size_t)w * h * ddg_guest_bpp(color);
+}
+
+/* How many levels the GPU texture gets: the title's count, less any that would
+ * be smaller than 1x1 (xemu does the same), or 1 when mips are off or the
+ * texture is linear, not a power of two, or of a format we cannot size. */
+static uint32_t ddg_mip_levels(const Nv2aTexture *t)
+{
+    uint32_t n, lw, lh;
+    if (!ddg_mips || t->pitch || t->levels <= 1)
+        return 1;
+    if ((t->width & (t->width - 1)) || (t->height & (t->height - 1)))
+        return 1;
+    if (!ddg_guest_bpp(t->color) && !d3d8_format_dxt_block_bytes(t->color))
+        return 1;
+    lw = ddg_ilog2(t->width);
+    lh = ddg_ilog2(t->height);
+    n = t->levels;
+    if (n > (lw > lh ? lw : lh) + 1)
+        n = (lw > lh ? lw : lh) + 1;
+    return n ? n : 1;
+}
+
+/* Upload levels 1.. of a slot's texture from guest memory, each decoded the
+ * same way as its level 0. */
+static void ddg_upload_mips(SDL_GPUCommandBuffer *cmd, DdgTex *sl)
+{
+    Nv2aTexture tl = sl->src;
+    uint32_t lv, w = sl->src.width, h = sl->src.height;
+
+    for (lv = 1; lv < sl->levels; lv++) {
+        uint32_t *px;
+        size_t n;
+        int ok = 0;
+
+        tl.offset += (uint32_t)ddg_level_bytes(sl->src.color, w, h);
+        w = w > 1 ? w / 2 : 1;
+        h = h > 1 ? h / 2 : 1;
+        tl.width = w;
+        tl.height = h;
+        tl.levels = 1;
+        n = (size_t)w * h * 4;
+        if (d3d8_format_dxt_block_bytes(tl.color)) {
+            size_t got = 0;
+            px = (uint32_t *)ddg_decode_bc(&tl, (const uint8_t *)GUEST_PTR(tl.offset), &got);
+            ok = px != NULL;
+        } else {
+            px = (uint32_t *)malloc(n);
+            if (px && sl->decode)
+                ok = nv2a_backend_decode_texture(&tl, px);
+            else if (px && sl->swz) {
+                xbox_unswizzle_rect((uint8_t *)px, (const uint8_t *)GUEST_PTR(tl.offset),
+                                    w, h, 4);
+                if (sl->opaque)
+                    ddg_tex_opaque_alpha((uint8_t *)px, n);
+                ok = 1;
+            }
+        }
+        if (ok)
+            ddg_stage_upload(cmd, sl->tex, lv, w, h, w, (const uint8_t *)px, n, 0, 4, 0);
+        free(px);
+        if (!ok)
+            break;
+    }
+}
+
+/* Texture staging lives in the ring slot (see ddg_ring), so several uploads can
+ * be staged before one submit, each in its own slice of one long-lived buffer,
+ * and the buffer is only recycled once the submit that used it has finished.
+ * Level 0 comes from `src`; the other levels are re-read from guest memory. */
+static int ddg_tex_upload(SDL_GPUCommandBuffer *cmd, DdgTex *sl,
+                          const uint8_t *src)
+{
+    int ok;
+    if (!cmd || !sl->bytes)
+        return 0;
+    /* Diagnostic twin of the GPU readback: keep the exact bytes handed to the
+     * copy, so a garbled GPU texture can be told apart from a garbled source.
+     * Only while dumping, only 32-bit, and capped by size. */
+    if (ddg_dump_path[0] && sl->bpp == 4 && sl->bytes <= (2u << 20)) {
+        free(sl->saved);
+        sl->saved = (uint8_t *)malloc(sl->bytes);
+        if (sl->saved) memcpy(sl->saved, src, sl->bytes);
+    }
+    ok = ddg_stage_upload(cmd, sl->tex, 0, sl->width, sl->height, sl->pprow, src,
+                          sl->bytes, sl->swz, sl->bpp, sl->opaque);
+    if (ok && sl->gen_mips)
+        SDL_GenerateMipmapsForGPUTexture(cmd, sl->tex);   /* outside any pass */
+    else if (ok && sl->levels > 1)
+        ddg_upload_mips(cmd, sl);
+    return ok;
 }
 
 /* Decode a block-compressed texture into freshly allocated RGBA8.
@@ -2315,7 +2913,8 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
             if (ddg_feedback_dump && (ddg_n_feedback % 40000) == 0) {
                 char fl[40];
                 snprintf(fl, sizeof fl, "fb-%08X", ddg_rts[i].va);
-                ddg_download_ppm(ddg_rts[i].rt, ddg_rts[i].w, ddg_rts[i].h, 4, fl);
+                ddg_download_ppm(ddg_rts[i].rt, ddg_rts[i].w * ddg_scale,
+                                 ddg_rts[i].h * ddg_scale, 4, fl);
             }
             return ddg_rts[i].rt;
         }
@@ -2447,7 +3046,8 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
         SDL_GPUTexture *tex;
         const uint8_t *src = (const uint8_t *)GUEST_PTR(t->offset);
         uint8_t *pat = NULL;
-        int swz;
+        int swz, gen;
+        uint32_t nlev;
 
         /* Diagnostic: is the guest memory we are copying actually populated? A
          * texture that samples black is either zeros at this address (wrong
@@ -2562,12 +3162,32 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
             stride = bpp * t->width; pprow = t->width;
             bytes = (size_t)stride * t->height;
         }
+        /* Levels: the raw path only for swizzled sources (a linear one has a
+         * single level), the decoded paths always -- each level decodes alone. */
+        nlev = ddg_tex_pattern ? 1 : ddg_mip_levels(t);
+        if (!swz && !decode && !(d3d8_format_dxt_block_bytes(t->color) && !ddg_bc_raw))
+            nlev = 1;
+        gen = 0;
+        /* Packed sources only (swizzled, or DXT decoded here): a linear one may
+         * be a render target or video frame, rewritten every frame. */
+        if (ddg_trilinear && ddg_mips && nlev == 1 && !ddg_tex_pattern
+                && (swz || (d3d8_format_dxt_block_bytes(t->color) && !ddg_bc_raw))
+                && (t->width > 1 || t->height > 1)
+                && !(t->width & (t->width - 1)) && !(t->height & (t->height - 1))
+                && fmt != SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM
+                && fmt != SDL_GPU_TEXTUREFORMAT_BC2_RGBA_UNORM
+                && fmt != SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM) {
+            uint32_t lw = ddg_ilog2(t->width), lh = ddg_ilog2(t->height);
+            nlev = (lw > lh ? lw : lh) + 1;
+            gen = 1;
+        }
         memset(&ti, 0, sizeof ti);
         ti.type = SDL_GPU_TEXTURETYPE_2D;
         ti.format = fmt;
-        ti.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        ti.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER
+                 | (gen ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0);
         ti.width = t->width; ti.height = t->height;
-        ti.layer_count_or_depth = 1; ti.num_levels = 1;
+        ti.layer_count_or_depth = 1; ti.num_levels = nlev;
         ti.sample_count = SDL_GPU_SAMPLECOUNT_1;
         tex = SDL_CreateGPUTexture(ddg_dev, &ti);
         if (!tex) { free(pat); DDG_TEX_SKIP(t); return NULL; }
@@ -2584,6 +3204,13 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
         slot->opaque = (t->color == 0x07 || t->color == 0x1E) ? 1 : 0;
         slot->swz = (uint8_t)swz;
         slot->decode = (uint8_t)decode;
+        slot->levels = nlev;
+        slot->src = *t;
+        slot->gen_mips = (uint8_t)gen;
+        ddg_n_tex_made++;
+        ddg_levels_seen[t->levels & 15]++;
+        if (t->levels > 1 && !t->pitch) ddg_n_tex_guest_mips++;
+        if (nlev > 1) ddg_n_tex_gpu_mips++;
         if (decode)
             slot->ghash = ddg_hash((const uint8_t *)GUEST_PTR(t->offset),
                                    ddg_guest_bytes(t));
@@ -2691,7 +3318,7 @@ void dah_gpu_draw_dump(void)
         return;
     if ((ddg_dump_n++ % ddg_dump_every) != 0)
         return;
-    ddg_download_ppm(ddg_rt, ddg_rt_w, ddg_rt_h, 4, "rt");
+    ddg_download_ppm(ddg_rt, ddg_rt_w * ddg_scale, ddg_rt_h * ddg_scale, 4, "rt");
     /* Every target, not just the current one. The Earth draws into an offscreen
      * 320x240 surface and the composite samples it, so the question "what is in
      * that surface?" can only be answered by reading that surface back. */
@@ -2703,7 +3330,8 @@ void dah_gpu_draw_dump(void)
                 continue;
             snprintf(lab, sizeof lab, "rt-%08X-%ux%u", ddg_rts[i].va,
                      ddg_rts[i].w, ddg_rts[i].h);
-            ddg_download_ppm(ddg_rts[i].rt, ddg_rts[i].w, ddg_rts[i].h, 4, lab);
+            ddg_download_ppm(ddg_rts[i].rt, ddg_rts[i].w * ddg_scale,
+                             ddg_rts[i].h * ddg_scale, 4, lab);
         }
     }
     /* Read the big scene maps back off the GPU. The guest bytes for these decode
@@ -2871,6 +3499,29 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
       ddg_pipe_nocache = ddg_env("DAH_GPU_PIPE_NOCACHE");
       ddg_stat = ddg_env("DAH_GPU_STAT");
       ddg_surface_nocache = ddg_env("DAH_GPU_SURFACE_NOCACHE");
+      { const char *r = getenv("DAH_GPU_RES_SCALE");
+        if (r && r[0]) ddg_scale = (uint32_t)strtoul(r, NULL, 0);
+        if (ddg_scale < 1) ddg_scale = 1;
+        if (ddg_scale > 4) ddg_scale = 4; }
+      ddg_trilinear = ddg_env("DAH_GPU_TRILINEAR");
+      { const char *ms = getenv("DAH_GPU_MSAA");
+        int n = ms && ms[0] ? (int)strtol(ms, NULL, 0) : 1;
+        SDL_GPUSampleCount c = n >= 8 ? SDL_GPU_SAMPLECOUNT_8 : n >= 4 ? SDL_GPU_SAMPLECOUNT_4
+                             : n >= 2 ? SDL_GPU_SAMPLECOUNT_2 : SDL_GPU_SAMPLECOUNT_1;
+        /* Fall back a step at a time to what the device offers for both the
+         * colour and the depth format. */
+        while (c != SDL_GPU_SAMPLECOUNT_1 &&
+               !(SDL_GPUTextureSupportsSampleCount(ddg_dev, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, c) &&
+                 SDL_GPUTextureSupportsSampleCount(ddg_dev, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT, c)))
+            c = (SDL_GPUSampleCount)(c - 1);
+        ddg_samples = c;
+        if (n > 1)
+            DDG_LOG("MSAA: asked for %d, using %d samples\n", n, 1 << (int)c); }
+      { const char *m = getenv("DAH_GPU_MIPS");
+        if (m && m[0]) ddg_mips = m[0] != '0'; }
+      { const char *a = getenv("DAH_GPU_ANISO");
+        if (a && a[0]) ddg_aniso = (int)strtol(a, NULL, 0);
+        if (ddg_aniso > 16) ddg_aniso = 16; }
       ddg_feedback_dump = ddg_env("DAH_GPU_FEEDBACK_DUMP");
       ddg_rt_persist = ddg_env("DAH_GPU_RT_PERSIST");
       ddg_skip_additive = ddg_env("DAH_GPU_SKIP_ADDITIVE");
@@ -2936,6 +3587,17 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
                      &ddg_fs_tex4)) {
         ddg_failed = 1;
         return 0;
+    }
+    /* The window's present pass (dah_gpu_draw_present). Not fatal: without it
+     * the window shows the CPU snapshot as before. */
+    {
+        int ubos = ddg_compile_ubos;
+        if (!ddg_compile(SDL_GPU_SHADERSTAGE_VERTEX, ddg_p_vs_src, 0, &ddg_p_vs))
+            ddg_p_vs = NULL;
+        ddg_compile_ubos = 1;
+        if (!ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_p_fs_src, 1, &ddg_p_fs))
+            ddg_p_fs = NULL;
+        ddg_compile_ubos = ubos;
     }
     {
         SDL_GPUSamplerCreateInfo si;
@@ -3153,6 +3815,35 @@ void dah_gpu_draw_frame_end(void)
                                          " 0x%02X:%lu", k, ddg_fmt_reject[k]);
         if (used)
             DDG_LOG("draws refused by texture format (cumulative):%s\n", list);
+        /* Texture filters the title asked for (docs/graphics-improvement-plan.md):
+         * min/mag codes, 1 BOX (point) 2 TENT (linear) 3-4 nearest mip 5-6
+         * blended mips 7 convolution. Every 3000 flips. */
+        if (ddg_mips && ddg_frame_no % 3000 == 0) {
+            int mi, ma;
+            list[0] = 0;
+            used = 0;
+            for (mi = 0; mi < 8; mi++)
+                for (ma = 0; ma < 8 && used < sizeof list - 32; ma++)
+                    if (ddg_filter_seen[mi][ma])
+                        used += (size_t)snprintf(list + used, sizeof list - used,
+                                                 " min%d/mag%d:%lu", mi, ma,
+                                                 ddg_filter_seen[mi][ma]);
+            {
+                int k, multi = 0, live = 0;
+                for (k = 0; k < DDG_TEX_SLOTS; k++)
+                    if (ddg_tex[k].tex) {
+                        live++;
+                        multi += ddg_tex[k].src.levels > 1 && ddg_tex[k].src.pitch == 0;
+                    }
+                DDG_LOG("texture filters (cumulative):%s; samplers %d; cached textures "
+                        "%d, %d with mip levels in guest memory\n", list,
+                        ddg_samp_cache_n, live, multi);
+                DDG_LOG("textures made %lu: %lu with guest mip levels, %lu with GPU mip "
+                        "levels; levels field 0:%lu 1:%lu 2+:%lu\n", ddg_n_tex_made,
+                        ddg_n_tex_guest_mips, ddg_n_tex_gpu_mips, ddg_levels_seen[0],
+                        ddg_levels_seen[1], ddg_n_tex_made - ddg_levels_seen[0] - ddg_levels_seen[1]);
+            }
+        }
     }
     /* No SDL_WaitForGPUIdle here. It waits for the *whole device*, which
      * includes swapchain images the window thread has acquired but not yet
@@ -3249,6 +3940,7 @@ static SDL_GPUGraphicsPipeline *ddg_clear_pipe(int cmask, int cz, int cs)
     ci.target_info.num_color_targets = 1;
     ci.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
     ci.target_info.has_depth_stencil_target = true;
+    ci.multisample_state.sample_count = ddg_samples;
     ddg_clear_pipes[k] = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
     if (!ddg_clear_pipes[k])
         DDG_LOG("clear pipeline %d failed: %s\n", k, SDL_GetError());
@@ -3319,9 +4011,8 @@ void dah_gpu_draw_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs,
             uint32_t x0 = sc->clip_x, y0 = sc->clip_y;
             uint32_t x1 = reach_w < ddg_rt_w ? reach_w : ddg_rt_w;
             uint32_t y1 = reach_h < ddg_rt_h ? reach_h : ddg_rt_h;
-            rp = SDL_BeginGPURenderPass(cmd,
-                &(SDL_GPUColorTargetInfo){ .texture = ddg_rt, .load_op = ld,
-                    .store_op = SDL_GPU_STOREOP_STORE },
+            SDL_GPUColorTargetInfo ct = ddg_color_target(ld, (SDL_FColor){ 0, 0, 0, 0 });
+            rp = SDL_BeginGPURenderPass(cmd, &ct,
                 1,
                 &(SDL_GPUDepthStencilTargetInfo){ .texture = ddg_depth,
                     .clear_depth = ddg_depth_clear, .load_op = dld,
@@ -3329,11 +4020,13 @@ void dah_gpu_draw_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs,
                     .stencil_load_op = dld, .stencil_store_op = SDL_GPU_STOREOP_STORE });
             if (rp) {
                 SDL_BindGPUGraphicsPipeline(rp, cp);
-                SDL_SetGPUViewport(rp, &(SDL_GPUViewport){ .w = (float)ddg_rt_w,
-                    .h = (float)ddg_rt_h, .min_depth = 0.0f, .max_depth = 1.0f });
+                SDL_SetGPUViewport(rp, &(SDL_GPUViewport){
+                    .w = (float)(ddg_rt_w * ddg_scale), .h = (float)(ddg_rt_h * ddg_scale),
+                    .min_depth = 0.0f, .max_depth = 1.0f });
                 if (x1 > x0 && y1 > y0)
-                    SDL_SetGPUScissor(rp, &(SDL_Rect){ .x = (int)x0, .y = (int)y0,
-                        .w = (int)(x1 - x0), .h = (int)(y1 - y0) });
+                    SDL_SetGPUScissor(rp, &(SDL_Rect){
+                        .x = (int)(x0 * ddg_scale), .y = (int)(y0 * ddg_scale),
+                        .w = (int)((x1 - x0) * ddg_scale), .h = (int)((y1 - y0) * ddg_scale) });
                 SDL_SetGPUStencilReference(rp, (Uint8)(zstencil & 0xFFu));
                 SDL_PushGPUVertexUniformData(cmd, 0, zu, sizeof zu);
                 SDL_PushGPUFragmentUniformData(cmd, 0, cu, sizeof cu);
@@ -3356,12 +4049,11 @@ void dah_gpu_draw_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs,
     cmd = SDL_AcquireGPUCommandBuffer(ddg_dev);
     if (!cmd)
         return;
-    rp = SDL_BeginGPURenderPass(cmd,
-        &(SDL_GPUColorTargetInfo){ .texture = ddg_rt, .clear_color = cc,
-            .load_op = ccol ? SDL_GPU_LOADOP_CLEAR
-                     : (*ddg_open_cur || ddg_rt_persist) ? SDL_GPU_LOADOP_LOAD
-                                                         : SDL_GPU_LOADOP_CLEAR,
-            .store_op = SDL_GPU_STOREOP_STORE },
+    SDL_GPUColorTargetInfo cct = ddg_color_target(
+            ccol ? SDL_GPU_LOADOP_CLEAR
+                 : (*ddg_open_cur || ddg_rt_persist) ? SDL_GPU_LOADOP_LOAD
+                                                     : SDL_GPU_LOADOP_CLEAR, cc);
+    rp = SDL_BeginGPURenderPass(cmd, &cct,
         1,
         ddg_depth
         ? &(SDL_GPUDepthStencilTargetInfo){ .texture = ddg_depth,
@@ -3442,7 +4134,7 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
                     b->state->stencil_func_mask, b->state->stencil_write_mask,
                     b->state->stencil_fail, b->state->stencil_zfail,
                     b->state->stencil_zpass);
-        if (b->count) {
+        if (b->count && b->vertices) {
             float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
             uint32_t vi;
             for (vi = 0; vi < b->count; vi++) {
@@ -3455,7 +4147,7 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
             DDG_LOG("  bbox x=%.0f..%.0f y=%.0f..%.0f surf=0x%08X zeta=0x%08X\n",
                     x0, x1, y0, y1, s->color_va, b->state ? b->state->zeta_va : 0u);
         }
-        if (b->count)
+        if (b->count && b->vertices)
             DDG_LOG("  v0 diffuse=0x%08X specular=0x%08X fog=0x%08X rhw=%g"
                     " tc0=(%g,%g,%g,%g)\n",
                     b->vertices[0].diffuse, b->vertices[0].specular,
@@ -3551,9 +4243,33 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
                 ;
             if (zi == 4 || !ddg_zown[zi].color)
                 return;         /* nothing has used this depth buffer yet */
+            if (ddg_zalias_on < 0) {
+                /* Off by default since 12-05: the redirect made every shadow
+                 * volume face a full 255 mark, so long dark bands ran from
+                 * every fence post where xemu (which keeps colour and
+                 * depth/stencil apart) shows none. DAH_GPU_ZALIAS=1 restores. */
+                const char *e = getenv("DAH_GPU_ZALIAS");
+                ddg_zalias_on = e && e[0] == '1';
+            }
+            if (!ddg_zalias_on) {
+                if (ddg_prog)
+                    ddg_prog_refused = 1;   /* CPU route then skips it here too */
+                return;
+            }
+            if (ddg_prog) {     /* takes its stencil value from vertex 0's colour */
+                ddg_prog_refused = 1;
+                return;
+            }
             buf.color_va = ddg_zown[zi].color;
             ddg_zalias = 1;
             ddg_n_zalias++;
+            if (getenv("DAH_GPU_ZALIAS_LOG") && ddg_n_zalias < 400)
+                DDG_LOG("zalias #%lu: n=%u blend en=%u src=%X dst=%X eq=%X cull en=%u face=%X front=%X"
+                        " v0=%08X depth func=%X\n", ddg_n_zalias, b->count,
+                        b->state->blend_enable, b->state->blend_src, b->state->blend_dst,
+                        b->state->blend_eq, b->state->cull_enable, b->state->cull_face,
+                        b->state->front_face, b->count ? b->vertices[0].diffuse : 0,
+                        b->state->depth_func);
         }
     }
     if (!ddg_targets(s->color_va, s->width, s->height)) {
@@ -3686,7 +4402,8 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
         ddg_failed = 1; return;
     }
 
-    if (!ddg_vertices(cmd, b, s, b->texture)) {
+    if (ddg_prog ? !ddg_prog_upload(cmd, ddg_prog, s, b->texture)
+                 : !ddg_vertices(cmd, b, s, b->texture)) {
         static int r3 = 0;
         if (!r3) { r3 = 1; DDG_LOG("exit 3: ddg_vertices(%u verts) failed\n", b->count); }
         SDL_CancelGPUCommandBuffer(cmd); return;
@@ -3703,25 +4420,16 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
         cc.a = ((ddg_force_clear >> 24) & 0xFFu) / 255.0f;
     }
 
+    /* A forced clear per frame is our choice, not the title's. The title blits
+     * the front buffer early in a frame and expects the PREVIOUS frame's pixels
+     * there -- which is what guest RAM holds in CPU mode. Clearing on first use
+     * each frame hands that blit an empty surface. DAH_GPU_RT_PERSIST keeps the
+     * target's contents across frames. */
+    SDL_GPUColorTargetInfo dct = ddg_color_target(
+        (*ddg_open_cur || ddg_rt_persist) ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR, cc);
     rp = SDL_BeginGPURenderPass(
         cmd,
-        &(SDL_GPUColorTargetInfo){ .texture = ddg_rt, .mip_level = 0,
-                                   .layer_or_depth_plane = 0, .clear_color = cc,
-                                   /* A forced clear per frame is our choice, not the
-                                    * title's. The title blits the front buffer early
-                                    * in a frame and expects the PREVIOUS frame's
-                                    * pixels there -- which is what guest RAM holds in
-                                    * CPU mode. Clearing on first use each frame hands
-                                    * that blit an empty surface. DAH_GPU_RT_PERSIST
-                                    * keeps the target's contents across frames. */
-                                   .load_op = (*ddg_open_cur || ddg_rt_persist)
-                                                ? SDL_GPU_LOADOP_LOAD
-                                                : SDL_GPU_LOADOP_CLEAR,
-                                   .store_op = SDL_GPU_STOREOP_STORE,
-                                   .resolve_texture = NULL, .resolve_mip_level = 0,
-                                   .resolve_layer = 0, .cycle = false,
-                                   .cycle_resolve_texture = false, .padding1 = 0,
-                                   .padding2 = 0 },
+        &dct,
         1,
         /* No depth target: pass no description at all. A description with a
          * NULL texture crashed SDL on the first draw (DAH_GPU_SKIP_DEPTH=1). */
@@ -3743,9 +4451,10 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
     SDL_BindGPUGraphicsPipeline(rp, pipe);
     if (ddg_st_en)
         SDL_SetGPUStencilReference(rp, (Uint8)ddg_st_ref);
-    SDL_SetGPUViewport(rp, &(SDL_GPUViewport){ .x = 0, .y = 0, .w = (float)s->width,
-                                               .h = (float)s->height, .min_depth = 0.0f,
-                                               .max_depth = 1.0f });
+    SDL_SetGPUViewport(rp, &(SDL_GPUViewport){ .x = 0, .y = 0,
+                                               .w = (float)(s->width * ddg_scale),
+                                               .h = (float)(s->height * ddg_scale),
+                                               .min_depth = 0.0f, .max_depth = 1.0f });
     {
         /* Scissor = the title's clip rectangle, inside the target. */
         int x0 = (int)sc->clip_x, y0 = (int)sc->clip_y;
@@ -3754,10 +4463,16 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
         if (y1 > (int)s->height) y1 = (int)s->height;
         if (x0 > x1) x0 = x1;
         if (y0 > y1) y0 = y1;
-        SDL_SetGPUScissor(rp, &(SDL_Rect){ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });
+        SDL_SetGPUScissor(rp, &(SDL_Rect){ .x = x0 * (int)ddg_scale, .y = y0 * (int)ddg_scale,
+                                           .w = (x1 - x0) * (int)ddg_scale,
+                                           .h = (y1 - y0) * (int)ddg_scale });
     }
     SDL_BindGPUVertexBuffers(rp, 0,
         &(SDL_GPUBufferBinding){ .buffer = ddg_ring[ddg_ring_i].vb, .offset = 0 }, 1);
+    if (ddg_prog)
+        SDL_BindGPUIndexBuffer(rp, &(SDL_GPUBufferBinding){
+                                   .buffer = ddg_pring[ddg_ring_i].ib, .offset = 0 },
+                               SDL_GPU_INDEXELEMENTSIZE_32BIT);
     if (!ntex && b->texture) {
         /* A batch that had textures but ended up with none: ddg_texture returned
          * NULL for every stage. These draw untextured and come out bright, which
@@ -3823,7 +4538,10 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
         ddg_draw_slot  = ddg_ring_i;
         ddg_draw_vb    = ddg_ring[ddg_ring_i].vb_bytes;
         if (!ntex) { ddg_draw_t0 = NULL; ddg_draw_s0 = NULL; }
-        SDL_DrawGPUPrimitives(rp, b->count, 1, 0, 0);
+        if (ddg_prog)
+            SDL_DrawGPUIndexedPrimitives(rp, ddg_prog->index_count, 1, 0, 0, 0);
+        else
+            SDL_DrawGPUPrimitives(rp, b->count, 1, 0, 0);
     }
     SDL_EndGPURenderPass(rp);
     /* Read a chosen target back right after a draw into it, rather than at flip.
@@ -3834,7 +4552,7 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
         (ddg_dump_tgt_n++ % 400) == 0) {
         char tl[32];
         snprintf(tl, sizeof tl, "tgt-%08X", ddg_dump_target);
-        ddg_download_ppm(ddg_rt, s->width, s->height, 4, tl);
+        ddg_download_ppm(ddg_rt, s->width * ddg_scale, s->height * ddg_scale, 4, tl);
     }
     /* The fence is what makes the ring honest: the slot's buffers may not be
      * written again until this submit is done reading them. */
@@ -3877,6 +4595,303 @@ static uint32_t ddg_dtb_size;
  * target for that address is the one that holds the finished frame. Falls back
  * to whatever was drawn most recently if the title names a surface we never
  * drew into. `*buf` is grown as needed; the caller holds the snapshot lock. */
+
+/* ------------------------------------------------ presenting from the GPU
+ *
+ * The window used to show a CPU copy of the frame: every flip, the executor
+ * downloaded the render target and waited for the GPU to drain (a full
+ * CPU-GPU sync per frame, holding s_snap_mu), and the window thread uploaded
+ * it again. Measured 12-05 after vertex programs moved to the GPU: the game
+ * flipped 50 times a second and the window showed 20.
+ *
+ * Now the executor copies the finished target into one of DDG_PRESENT_N
+ * textures on the GPU (dah_gpu_draw_publish, no wait) and the window thread
+ * draws the newest one to the swapchain (dah_gpu_draw_present), applying the
+ * title's gamma ramp in the shader as gamma_apply_locked did on the CPU. A
+ * slot is never written while it is the newest or being drawn; once the
+ * window has submitted its draw, queue order keeps a later copy behind it. */
+#define DDG_PRESENT_N 3
+static SDL_GPUTexture *ddg_ptex[DDG_PRESENT_N];
+static uint32_t ddg_pw[DDG_PRESENT_N], ddg_ph[DDG_PRESENT_N];
+static int ddg_p_latest = -1, ddg_p_reading = -1;
+static float ddg_p_lut[DDG_PRESENT_N][256][4];
+static int ddg_p_lut_on[DDG_PRESENT_N];
+static pthread_mutex_t ddg_p_mu = PTHREAD_MUTEX_INITIALIZER;
+static SDL_GPUShader *ddg_p_vs, *ddg_p_fs;
+static SDL_GPUGraphicsPipeline *ddg_p_pipe;
+static SDL_GPUTextureFormat ddg_p_fmt = SDL_GPU_TEXTUREFORMAT_INVALID;
+static SDL_GPUSampler *ddg_p_samp[2];          /* nearest, linear */
+
+static const char *ddg_p_vs_src =
+    "#version 450\n"
+    "layout(location = 0) out vec2 vUV;\n"
+    "void main() {\n"
+    "    vec2 p = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));\n"
+    "    vUV = vec2(p.x, 1.0 - p.y);   /* surface rows are stored bottom-up (see ddg_vertices) */\n"
+    "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+static const char *ddg_p_fs_src =
+    "#version 450\n"
+    "layout(location = 0) in vec2 vUV;\n"
+    "layout(location = 0) out vec4 oCol;\n"
+    "layout(set = 2, binding = 0) uniform sampler2D t;\n"
+    /* on.x: the title's gamma ramp. on.y: FXAA. on.z: CAS sharpening strength
+     * (0 = off). Post-processing (docs/graphics-improvement-plan.md, phase 4)
+     * works on the frame before the ramp, at the frame's own resolution. */
+    "layout(std140, set = 3, binding = 0) uniform G { vec4 lut[256]; vec4 on; };\n"
+    "vec3 px(vec2 uv) { return texture(t, uv).rgb; }\n"
+    "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+    /* FXAA, the compact 'console' form (Lottes): blend along the edge
+     * direction the local luma gradient gives, and keep the wider blend only
+     * when it stays within the neighbourhood's luma range. */
+    "vec3 fxaa(vec2 uv, vec2 d) {\n"
+    "    vec3 nw = px(uv + vec2(-1.0, -1.0) * d), ne = px(uv + vec2(1.0, -1.0) * d);\n"
+    "    vec3 sw = px(uv + vec2(-1.0, 1.0) * d),  se = px(uv + vec2(1.0, 1.0) * d);\n"
+    "    vec3 m = px(uv);\n"
+    "    float lnw = luma(nw), lne = luma(ne), lsw = luma(sw), lse = luma(se), lm = luma(m);\n"
+    "    float lmin = min(lm, min(min(lnw, lne), min(lsw, lse)));\n"
+    "    float lmax = max(lm, max(max(lnw, lne), max(lsw, lse)));\n"
+    "    vec2 dir = vec2(-((lnw + lne) - (lsw + lse)), (lnw + lsw) - (lne + lse));\n"
+    "    float red = max((lnw + lne + lsw + lse) * (0.25 / 8.0), 1.0 / 128.0);\n"
+    "    float rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + red);\n"
+    "    dir = clamp(dir * rcp, vec2(-8.0), vec2(8.0)) * d;\n"
+    "    vec3 a = 0.5 * (px(uv + dir * (1.0 / 3.0 - 0.5)) + px(uv + dir * (2.0 / 3.0 - 0.5)));\n"
+    "    vec3 b = a * 0.5 + 0.25 * (px(uv - dir * 0.5) + px(uv + dir * 0.5));\n"
+    "    float lb = luma(b);\n"
+    "    return (lb < lmin || lb > lmax) ? a : b;\n"
+    "}\n"
+    /* Contrast-adaptive sharpening (AMD FidelityFX CAS, the plain form):
+     * sharpen less where the neighbourhood is already contrasty. */
+    "vec3 cas(vec2 uv, vec2 d, vec3 e, float sharp) {\n"
+    "    vec3 a = px(uv + vec2(-1.0, -1.0) * d), b = px(uv + vec2(0.0, -1.0) * d);\n"
+    "    vec3 c = px(uv + vec2(1.0, -1.0) * d),  dd = px(uv + vec2(-1.0, 0.0) * d);\n"
+    "    vec3 f = px(uv + vec2(1.0, 0.0) * d),   g = px(uv + vec2(-1.0, 1.0) * d);\n"
+    "    vec3 h = px(uv + vec2(0.0, 1.0) * d),   i = px(uv + vec2(1.0, 1.0) * d);\n"
+    "    vec3 mn = min(min(min(dd, e), min(f, b)), h);\n"
+    "    vec3 mx = max(max(max(dd, e), max(f, b)), h);\n"
+    "    mn += min(mn, min(min(a, c), min(g, i)));\n"
+    "    mx += max(mx, max(max(a, c), max(g, i)));\n"
+    "    vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0));\n"
+    "    vec3 w = amp * (-1.0 / mix(8.0, 5.0, sharp));\n"
+    "    return clamp((b * w + dd * w + f * w + h * w + e) / (1.0 + 4.0 * w), 0.0, 1.0);\n"
+    "}\n"
+    "void main() {\n"
+    "    vec2 d = 1.0 / vec2(textureSize(t, 0));\n"
+    "    vec4 c = texture(t, vUV);\n"
+    "    if (on.y != 0.0) c.rgb = fxaa(vUV, d);\n"
+    "    if (on.z > 0.0) c.rgb = cas(vUV, d, c.rgb, on.z);\n"
+    "    if (on.x != 0.0) {\n"
+    "        ivec3 i = ivec3(clamp(c.rgb, 0.0, 1.0) * 255.0 + 0.5);\n"
+    "        c.rgb = vec3(lut[i.r].r, lut[i.g].g, lut[i.b].b);\n"
+    "    }\n"
+    "    oCol = vec4(c.rgb, 1.0);\n"
+    "}\n";
+
+/* Shape of the picture on screen, as aw:ah (0:0 = stretch to the window).
+ * DAH_GPU_ASPECT = "16:9", "4:3", any "W:H", or "fill". Default: 16:9 when the
+ * console reports a widescreen TV (RECOMP_VIDEO_WIDESCREEN=1), because the title
+ * then renders anamorphic -- a 16:9 view squeezed into its 640x480 frame
+ * (sub_000E06F0 stores 4:3 and 16:9) -- and expects the TV to stretch it back.
+ * Otherwise the frame's own shape. */
+static void ddg_p_aspect(uint32_t w, uint32_t h, uint32_t *aw, uint32_t *ah)
+{
+    static int done; static uint32_t ew, eh; static int fill;
+    if (!done) {
+        const char *e = getenv("DAH_GPU_ASPECT"), *ws = getenv("RECOMP_VIDEO_WIDESCREEN");
+        unsigned a = 0, b = 0;
+        if (e && !strcmp(e, "fill"))
+            fill = 1;
+        else if (e && sscanf(e, "%u:%u", &a, &b) == 2 && a && b)
+            ew = a, eh = b;
+        else if (ws && !strcmp(ws, "1"))
+            ew = 16, eh = 9;
+        SDL_Log("[GPU] picture shape %s", fill ? "fills the window" :
+                ew ? (ew == 16 && eh == 9 ? "16:9" : "custom (DAH_GPU_ASPECT)") : "the frame's own");
+        done = 1;
+    }
+    if (fill) { *aw = *ah = 0; return; }
+    *aw = ew ? ew : w; *ah = ew ? eh : h;
+}
+
+/* Executor thread, at a flip: copy the target for `va` into a present slot.
+ * lut: the title's ramp, 3 x 256 (R, G, B), or NULL for none. */
+int dah_gpu_draw_publish(uint32_t va, const uint8_t *lut)
+{
+    SDL_GPUTexture *src = ddg_rt;
+    uint32_t sw = ddg_rt_w, sh = ddg_rt_h;
+    SDL_GPUCommandBuffer *cmd;
+    SDL_GPUCopyPass *cp;
+    int i, k;
+
+    if (!ddg_p_vs || !ddg_p_fs)
+        return 0;
+    for (k = 0; k < ddg_rt_n; k++)
+        if (ddg_rts[k].va == va && ddg_rts[k].rt) {
+            src = ddg_rts[k].rt; sw = ddg_rts[k].w; sh = ddg_rts[k].h;
+            break;
+        }
+    if (!src || !sw || !sh)
+        return 0;
+    sw *= ddg_scale;                    /* the target's real size */
+    sh *= ddg_scale;
+    pthread_mutex_lock(&ddg_p_mu);
+    for (i = 0; i < DDG_PRESENT_N && (i == ddg_p_latest || i == ddg_p_reading); i++)
+        ;
+    pthread_mutex_unlock(&ddg_p_mu);
+    if (i == DDG_PRESENT_N)
+        return 0;
+    if (!ddg_ptex[i] || ddg_pw[i] != sw || ddg_ph[i] != sh) {
+        SDL_GPUTextureCreateInfo ti;
+        if (ddg_ptex[i])
+            SDL_ReleaseGPUTexture(ddg_dev, ddg_ptex[i]);   /* deferred by SDL */
+        memset(&ti, 0, sizeof ti);
+        ti.type = SDL_GPU_TEXTURETYPE_2D;
+        ti.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+        ti.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        ti.width = sw; ti.height = sh;
+        ti.layer_count_or_depth = 1; ti.num_levels = 1;
+        ddg_ptex[i] = SDL_CreateGPUTexture(ddg_dev, &ti);
+        ddg_pw[i] = ddg_ptex[i] ? sw : 0;
+        ddg_ph[i] = ddg_ptex[i] ? sh : 0;
+        if (!ddg_ptex[i])
+            return 0;
+    }
+    if (!(cmd = SDL_AcquireGPUCommandBuffer(ddg_dev)))
+        return 0;
+    cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_CopyGPUTextureToTexture(cp,
+        &(SDL_GPUTextureLocation){ .texture = src },
+        &(SDL_GPUTextureLocation){ .texture = ddg_ptex[i] }, sw, sh, 1, false);
+    SDL_EndGPUCopyPass(cp);
+    if (!SDL_SubmitGPUCommandBuffer(cmd))
+        return 0;
+    ddg_p_lut_on[i] = lut != NULL;
+    if (lut)
+        for (k = 0; k < 256; k++) {
+            ddg_p_lut[i][k][0] = lut[k] / 255.0f;
+            ddg_p_lut[i][k][1] = lut[256 + k] / 255.0f;
+            ddg_p_lut[i][k][2] = lut[512 + k] / 255.0f;
+            ddg_p_lut[i][k][3] = 1.0f;
+        }
+    pthread_mutex_lock(&ddg_p_mu);
+    ddg_p_latest = i;
+    pthread_mutex_unlock(&ddg_p_mu);
+    return 1;
+}
+
+int dah_gpu_draw_present_ready(void)
+{
+    int r;
+    pthread_mutex_lock(&ddg_p_mu);
+    r = ddg_p_latest >= 0;
+    pthread_mutex_unlock(&ddg_p_mu);
+    return r;
+}
+
+/* Window thread: draw the newest published frame into the swapchain image,
+ * letterboxed to dw x dh. The caller submits `cmd` and then calls
+ * dah_gpu_draw_present_done. Returns 0 if nothing was drawn (the pass still
+ * cleared the image to black, so the submit is valid either way). */
+int dah_gpu_draw_present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swap,
+                         SDL_GPUTextureFormat fmt, uint32_t dw, uint32_t dh)
+{
+    static struct { float lut[256][4]; float on[4]; } u;
+    SDL_GPURenderPass *rp;
+    SDL_GPUColorTargetInfo ct;
+    uint32_t w, h, fw = dw, fh = dh;
+    int i;
+
+    pthread_mutex_lock(&ddg_p_mu);
+    i = ddg_p_latest;
+    ddg_p_reading = i;
+    pthread_mutex_unlock(&ddg_p_mu);
+    if (i >= 0 && (!ddg_p_pipe || ddg_p_fmt != fmt)) {
+        SDL_GPUGraphicsPipelineCreateInfo ci;
+        SDL_GPUColorTargetDescription td;
+        if (ddg_p_pipe)
+            SDL_ReleaseGPUGraphicsPipeline(ddg_dev, ddg_p_pipe);
+        memset(&ci, 0, sizeof ci);
+        memset(&td, 0, sizeof td);
+        td.format = fmt;
+        ci.vertex_shader = ddg_p_vs;
+        ci.fragment_shader = ddg_p_fs;
+        ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+        ci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+        ci.target_info.color_target_descriptions = &td;
+        ci.target_info.num_color_targets = 1;
+        ddg_p_pipe = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
+        ddg_p_fmt = ddg_p_pipe ? fmt : SDL_GPU_TEXTUREFORMAT_INVALID;
+        if (!ddg_p_pipe)
+            DDG_LOG("present pipeline failed: %s\n", SDL_GetError());
+        if (!ddg_p_samp[0]) {
+            SDL_GPUSamplerCreateInfo si;
+            memset(&si, 0, sizeof si);
+            si.address_mode_u = si.address_mode_v = si.address_mode_w =
+                SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+            si.min_filter = si.mag_filter = SDL_GPU_FILTER_NEAREST;
+            ddg_p_samp[0] = SDL_CreateGPUSampler(ddg_dev, &si);
+            si.min_filter = si.mag_filter = SDL_GPU_FILTER_LINEAR;
+            ddg_p_samp[1] = SDL_CreateGPUSampler(ddg_dev, &si);
+        }
+    }
+    if (i >= 0 && ddg_p_pipe && ddg_p_samp[0] && ddg_p_samp[1]) {
+        memcpy(u.lut, ddg_p_lut[i], sizeof u.lut);
+        u.on[0] = ddg_p_lut_on[i] ? 1.0f : 0.0f;
+        {
+            /* DAH_GPU_FXAA=1, DAH_GPU_CAS=0..1 (sharpening strength). Off by
+             * default; tools/play.sh turns them on. */
+            static int read; static float fx, cs;
+            if (!read) {
+                const char *e = getenv("DAH_GPU_FXAA"), *c = getenv("DAH_GPU_CAS");
+                fx = e && e[0] && e[0] != '0' ? 1.0f : 0.0f;
+                cs = c && c[0] ? (float)atof(c) : 0.0f;
+                cs = cs < 0.0f ? 0.0f : cs > 1.0f ? 1.0f : cs;
+                read = 1;
+            }
+            u.on[1] = fx;
+            u.on[2] = cs;
+        }
+        SDL_PushGPUFragmentUniformData(cmd, 0, &u, sizeof u);
+    } else
+        i = -1;
+    memset(&ct, 0, sizeof ct);
+    ct.texture = swap;
+    ct.load_op = SDL_GPU_LOADOP_CLEAR;
+    ct.store_op = SDL_GPU_STOREOP_STORE;
+    ct.clear_color = (SDL_FColor){ 0, 0, 0, 1 };
+    rp = SDL_BeginGPURenderPass(cmd, &ct, 1, NULL);
+    if (rp && i >= 0) {
+        uint32_t aw, ah;
+        w = ddg_pw[i]; h = ddg_ph[i];
+        ddg_p_aspect(w, h, &aw, &ah);
+        if (aw && ah) {         /* 0:0 = fill the whole window */
+            if ((uint64_t)dw * ah > (uint64_t)dh * aw)
+                fw = (uint32_t)((uint64_t)dh * aw / ah);
+            else
+                fh = (uint32_t)((uint64_t)dw * ah / aw);
+        }
+        SDL_SetGPUViewport(rp, &(SDL_GPUViewport){
+            .x = (float)((dw - fw) / 2), .y = (float)((dh - fh) / 2),
+            .w = (float)fw, .h = (float)fh, .min_depth = 0.0f, .max_depth = 1.0f });
+        SDL_BindGPUGraphicsPipeline(rp, ddg_p_pipe);
+        SDL_BindGPUFragmentSamplers(rp, 0, &(SDL_GPUTextureSamplerBinding){
+            .texture = ddg_ptex[i],
+            .sampler = ddg_p_samp[(fw == w && fh == h) ? 0 : 1] }, 1);
+        SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+    }
+    if (rp)
+        SDL_EndGPURenderPass(rp);
+    return i >= 0;
+}
+
+void dah_gpu_draw_present_done(void)
+{
+    pthread_mutex_lock(&ddg_p_mu);
+    ddg_p_reading = -1;
+    pthread_mutex_unlock(&ddg_p_mu);
+}
+
 int dah_gpu_draw_download(uint32_t va, uint8_t **buf, size_t *cap,
                           uint32_t *out_w, uint32_t *out_h)
 {
@@ -3888,7 +4903,7 @@ int dah_gpu_draw_download(uint32_t va, uint8_t **buf, size_t *cap,
     SDL_GPUFence *f;
     const uint8_t *px;
     SDL_GPUTexture *src = ddg_rt;
-    uint32_t sw = ddg_rt_w, sh = ddg_rt_h;
+    uint32_t sw = ddg_rt_w, sh = ddg_rt_h, gw, gh;
     size_t need;
 
     for (int i = 0; i < ddg_rt_n; i++)
@@ -3898,8 +4913,19 @@ int dah_gpu_draw_download(uint32_t va, uint8_t **buf, size_t *cap,
         }
     if (!src || !sw || !sh)
         return 0;
+    {
+        /* The caller gets the guest's size; the target is ddg_scale times it. */
+        size_t gneed = (size_t)sw * sh * 4;
+        if (*cap < gneed) {
+            uint8_t *b = (uint8_t *)realloc(*buf, gneed);
+            if (!b) return 0;
+            *buf = b; *cap = gneed;
+        }
+        gw = sw; gh = sh;
+        sw *= ddg_scale; sh *= ddg_scale;
+    }
     need = (size_t)sw * sh * 4;
-    if (*cap < need) {
+    if (ddg_scale == 1 && *cap < need) {
         uint8_t *b = (uint8_t *)realloc(*buf, need);
         if (!b) return 0;
         *buf = b; *cap = need;
@@ -3940,9 +4966,24 @@ int dah_gpu_draw_download(uint32_t va, uint8_t **buf, size_t *cap,
     px = (const uint8_t *)SDL_MapGPUTransferBuffer(ddg_dev, ddg_dtb, false);
     if (!px)
         return 0;
-    memcpy(*buf, px, need);
+    if (ddg_scale == 1) {
+        memcpy(*buf, px, need);
+    } else {
+        /* Exact box average of each scale x scale block: what the guest would
+         * have drawn at its own size, as nearly as one picture can say. */
+        uint32_t S = ddg_scale, x, y, c, i, j;
+        for (y = 0; y < gh; y++)
+            for (x = 0; x < gw; x++)
+                for (c = 0; c < 4; c++) {
+                    uint32_t sum = 0;
+                    for (j = 0; j < S; j++)
+                        for (i = 0; i < S; i++)
+                            sum += px[(((size_t)(y * S + j) * sw) + x * S + i) * 4 + c];
+                    (*buf)[((size_t)y * gw + x) * 4 + c] = (uint8_t)((sum + S * S / 2) / (S * S));
+                }
+    }
     SDL_UnmapGPUTransferBuffer(ddg_dev, ddg_dtb);
-    *out_w = sw; *out_h = sh;
+    *out_w = gw; *out_h = gh;
     return 1;
 }
 

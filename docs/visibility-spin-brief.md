@@ -1,5 +1,25 @@
 # Brief: the visibility-test spin (and what became of the "one bug" theory)
 
+> **RESOLVED 2026-12-05 (the objectives-menu freeze).** The pushbuffer walk refused
+> D3D's legitimate ring-wrap JUMP: `pb_flow_allowed()` (`third_party/xboxrecomp/src/
+> kernel/nv2a_pb_scan.c`) measured the jump target against PUT with a half-lap rule, so a
+> wrap back to the ring start read as "past PUT" and the walk parked for good. Fences
+> stopped advancing, the report slot stayed pending, and `GetVisibilityTestResult` spun.
+> Fix: a jump/call inside the ring is allowed when the target is no further ahead of the
+> current position than PUT is, `(target - at) % ring <= (put - at) % ring`. Confirmed
+> live by the user (menu opened, play continued); headless 150 s and 230 s runs clean.
+> Why the stencil-as-colour redirect seemed to hide it is **not verified**; the likely
+> reason is that its extra batches shifted the pushbuffer layout so the wrap landed where
+> the old check happened to allow it. `DAH_PB_DROPLOG=1` logs every walk resync. Committed in the
+> submodule as `9d0b868`, on its own branch `fix/pb-ring-wrap` (AGENTS.md rule 3).
+>
+> **SUPERSEDED 2026-12-04 by `docs/gpu-progress-plan.md`.** This brief is still the
+> right description of the freeze and its instruments are still the ones to use, but it
+> proposes a next experiment (the `DAH_PB_MODPUT` on-side A/B) that has since been
+> overtaken. The forward plan is the new file. The unresolved discrepancy below —
+> probe says `FFFFFFFF`, live gdb says `00000000` — is carried into it as Phase 2 and
+> is still undone.
+
 Status: **root cause NOT located.** An earlier version of this brief presented a complete
 causal chain. **One link in that chain was wrong**, the chain collapsed, and what follows is
 the honest state after the collapse. Full evidence trail:

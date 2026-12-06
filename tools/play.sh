@@ -28,17 +28,33 @@
 #   Enter           START                  Backspace BACK
 #   Shift           left stick click       Ctrl     right stick click
 #
-# Menu navigation is automated with a COUNTED Enter pulse, which is the whole
-# point of the :count field in RECOMP_KEY_PRESS:
-#   VK:hold_ms:period_ms:count
-# Five presses spread over ~48 s clears PRESS START and selects NEW GAME, then
-# the key stays up and the game is yours. An uncounted pulse keeps firing START
-# forever, which strobes the pause menu and makes the game unplayable -- that is
-# what the first interactive attempts were doing. Override or disable with:
-#   KEY='' tools/play.sh                 no injected keys at all
-#   KEY='0x0D:120:8000:3' tools/play.sh  a different schedule
+# No keys are injected by default: the game is yours from the first frame.
+# Automated menu navigation is opt-in, with a COUNTED Enter pulse (the :count
+# field of RECOMP_KEY_PRESS, VK:hold_ms:period_ms:count). An uncounted pulse
+# keeps firing START forever and strobes the pause menu. For example:
+#   KEY='0x0D:120:12000:5' tools/play.sh  five presses over ~48 s: PRESS START,
+#                                         then NEW GAME
 #
-KEY=${KEY-'0x0D:120:12000:5'}
+# Widescreen: RECOMP_VIDEO_WIDESCREEN=1 sets the console's "widescreen TV" bit, so the
+# title renders anamorphic 16:9 into its 640x480 frame (sub_000E06F0 stores 4:3 / 16:9).
+# The frame must be stretched to 16:9 to look right. WIDESCREEN=0 turns it off.
+#
+KEY=${KEY-}
+#
+# Graphics enhancements (docs/graphics-improvement-plan.md). Each is off in every
+# other script, so verification runs and xemu comparisons see the console's output.
+# ENHANCE=0 turns them all off; any one can be overridden in the environment.
+#   DAH_GPU_RES_SCALE  internal resolution, 1-4 x 640x480     DAH_GPU_MSAA  2/4/8 samples
+#   DAH_GPU_ANISO      anisotropic filtering, up to 16        DAH_GPU_TRILINEAR  mip chains
+#   DAH_GPU_FXAA       edge smoothing at present              DAH_GPU_CAS   sharpening 0-1
+#   DAH_LOD_BIAS       detail levels: 2 = high-detail models one octave further out.
+#                      Experimental, off: it also thins the objective beam (the plan, phase 5)
+if [ "${ENHANCE:-1}" = 1 ]; then
+  : "${DAH_GPU_RES_SCALE:=2}" "${DAH_GPU_MSAA:=4}" "${DAH_GPU_ANISO:=16}"
+  : "${DAH_GPU_TRILINEAR:=1}" "${DAH_GPU_FXAA:=0}" "${DAH_GPU_CAS:=0.4}" "${DAH_LOD_BIAS:=1}"
+  export DAH_GPU_RES_SCALE DAH_GPU_MSAA DAH_GPU_ANISO DAH_GPU_TRILINEAR DAH_GPU_FXAA \
+         DAH_GPU_CAS DAH_LOD_BIAS
+fi
 #
 # Never set RECOMP_VBLANK=paced: it freezes flips at 0.00 fps through Wayland occlusion.
 #
@@ -53,7 +69,8 @@ pkill -x dah_recomp 2>/dev/null; sleep 1
 echo "launching; log at $LOG"
 exec env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
   SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore \
-  DAH_GPU_SDL3=1 \
+  DAH_GPU_SDL3=1 DAH_GPU_DRAW=${GPU_DRAW:-1} \
+  RECOMP_VIDEO_WIDESCREEN=${WIDESCREEN:-1} \
   RECOMP_VBLANK=immediate RECOMP_KEY_PRESS="$KEY" \
   ${EXTRA_ENV:-} \
   DAH_INTRO=0 ./build/dah_recomp 2>&1 | tee "$LOG"

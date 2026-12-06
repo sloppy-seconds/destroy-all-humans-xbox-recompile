@@ -22,21 +22,25 @@ already produced a false "regression" report here.
 
 ## The run command
 
-`DAH_GPU_SDL3=1` **without** `DAH_GPU_DRAW=1`:
+Since 12-05 the normal way to play is the Vulkan path (`DAH_GPU_DRAW=1`). It is where vertex
+programs run on the GPU (`docs/gpu-vertex-shaders-plan.md`), and where the window presents
+straight from the GPU at the game's own 30 fps (`docs/frame-pacing-and-present.md`).
+`tools/play.sh` does this (`GPU_DRAW=0` for the CPU rasteriser):
 
 ```bash
 cd /var/home/paul/Projects/agents/dah/my_xbox_game
 env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 SDL_VIDEODRIVER=wayland \
-  SDL_ASSERT=ignore DAH_GPU_SDL3=1 \
+  SDL_ASSERT=ignore DAH_GPU_SDL3=1 DAH_GPU_DRAW=1 \
   RECOMP_VBLANK=immediate ./build/dah_recomp
 ```
 
-Add `DAH_GPU_DRAW=1` only when deliberately working on the Vulkan back end.
+The CPU rasteriser (no `DAH_GPU_DRAW`) is still the reference for `RECOMP_FB_DUMP` and the
+two traps above. The section above calls the GPU path deprioritised; that predates the
+12-04/12-05 colour, fog, stencil and gamma work, which matched the farm to xemu.
 
-**Never** use `RECOMP_VBLANK=paced` unless Paul asks: it freezes flips at 0.00 fps
-through Wayland occlusion and looks exactly like a frozen guest.
-`tools/run_farm.sh` is the one exception and passes
-`EXTRA_ENV="RECOMP_VBLANK=immediate"`.
+Flip pacing is on by default (`src/main.c`). It uses the paced vblank schedule that once froze
+under Wayland occlusion. That did not reproduce on 12-05 with the window minimised: see
+`docs/frame-pacing-and-present.md` before reaching for `RECOMP_VBLANK=paced` notes elsewhere.
 
 ## Open latent defect on the GPU path: the BINK intro freeze
 

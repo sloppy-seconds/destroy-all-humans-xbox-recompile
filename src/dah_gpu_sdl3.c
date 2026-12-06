@@ -44,6 +44,15 @@ void dah_fb_flip_get(uint32_t *va, uint32_t *pitch, uint32_t *aa);
 int  dah_gpu_draw_init(SDL_GPUDevice *dev);
 int  dah_gpu_draw_enabled(void);
 void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b);
+int  dah_gpu_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *b);
+void dah_gpu_draw_vsh_toggle(void);
+void dah_readable_summary(void);
+void dah_gpu_draw_zalias_toggle(void);
+int  dah_gpu_draw_publish(uint32_t va, const uint8_t *lut);
+int  dah_gpu_draw_present_ready(void);
+int  dah_gpu_draw_present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swap,
+                          SDL_GPUTextureFormat fmt, uint32_t dw, uint32_t dh);
+void dah_gpu_draw_present_done(void);
 int  dah_gpu_draw_accepts(const Nv2aSurface *s, const Nv2aRenderState *rs,
                           const Nv2aTexture *tex);
 void dah_gpu_draw_frame_end(void);
@@ -83,6 +92,11 @@ static uint32_t env_u32(const char *name, uint32_t dflt);
  * moment a frame is complete, so that is where the copy belongs. */
 static uint8_t *s_snap;
 static int s_writeback;   /* DAH_GPU_WRITEBACK: see the flip path */
+/* The window draws the frame from the GPU (dah_gpu_draw_present) instead of
+ * a CPU snapshot. On with a window and the GPU draw path; DAH_GPU_PRESENT=0
+ * restores the snapshot route. */
+static int s_gpu_present;
+static volatile unsigned long s_published;   /* frames handed to the window */
 static size_t s_snap_sz;
 static uint32_t s_snap_w, s_snap_h;
 static pthread_mutex_t s_snap_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -92,10 +106,15 @@ static pthread_mutex_t s_snap_mu = PTHREAD_MUTEX_INITIALIZER;
  * desktop involved, and with or without a window.
  *   DAH_SHOT_DIR=<dir> DAH_SHOT_AT=40,150,200   seconds after start-up: the
  *       first flip at or after each time is saved as <dir>/shot<secs>.png
+ *   DAH_SHOT_LOOP=2988,3571   frame-counter loops since the first pad poll (the
+ *       DAH_ROUTE / tools/xemu_lab.py clock): saved as <dir>/loop<n>.png
  *   F12 in the window saves <dir or "screenshots">/f12-<n>.png */
 #define SHOT_MAX 32
 static double s_shot_at[SHOT_MAX];
 static int s_nshots, s_shot_next;
+static long s_shot_loop[SHOT_MAX];
+static int s_nloops, s_loop_next;
+long dah_route_loop(void);
 static volatile int s_shot_req;
 static char s_shot_dir[256];
 static double s_t0;
@@ -484,9 +503,18 @@ static void shots_load(void)
         s_shot_at[s_nshots++] = t;
         at = (*end == ',') ? end + 1 : end;
     }
-    if (s_nshots)
-        fprintf(stderr, "[SHOT] %d timed screenshots armed into %s/\n",
-                s_nshots, s_shot_dir);
+    at = getenv("DAH_SHOT_LOOP");
+    while (at && *at && s_nloops < SHOT_MAX) {
+        char *end;
+        long l = strtol(at, &end, 0);
+        if (end == at)
+            break;
+        s_shot_loop[s_nloops++] = l;
+        at = (*end == ',') ? end + 1 : end;
+    }
+    if (s_nshots || s_nloops)
+        fprintf(stderr, "[SHOT] %d timed + %d loop-count screenshots armed into %s/\n",
+                s_nshots, s_nloops, s_shot_dir);
 }
 
 /* Called with s_snap_mu held, right after the snapshot was refreshed. */
@@ -538,6 +566,14 @@ static void shot_maybe_locked(void)
         s_shot_next++;
         shot_save_locked(name);
     }
+    while (s_loop_next < s_nloops && dah_route_loop() >= s_shot_loop[s_loop_next]) {
+        char name[64];
+        snprintf(name, sizeof name, "loop%ld", s_shot_loop[s_loop_next]);
+        fprintf(stderr, "[SHOT] loop %ld reached (counter now +%ld)\n",
+                s_shot_loop[s_loop_next], dah_route_loop());
+        s_loop_next++;
+        shot_save_locked(name);
+    }
     if (s_shot_req) {
         static int n;
         char name[64];
@@ -545,6 +581,14 @@ static void shot_maybe_locked(void)
         snprintf(name, sizeof name, "f12-%d-%ld", ++n, (long)time(NULL));
         shot_save_locked(name);
     }
+}
+
+/* Whether shot_maybe_locked would save something now: the GPU path downloads
+ * the frame to the CPU only then (or for write-back). */
+static int shot_due(void)
+{
+    return s_shot_req || (s_shot_next < s_nshots && now_s() - s_t0 >= s_shot_at[s_shot_next])
+        || (s_loop_next < s_nloops && dah_route_loop() >= s_shot_loop[s_loop_next]);
 }
 
 /* Live keyboard. The toolkit maps Win32 virtual-key codes to Xbox buttons
@@ -602,6 +646,7 @@ static int vk_from_name(const char *name)
         { "up", 0x26 }, { "down", 0x28 }, { "left", 0x25 }, { "right", 0x27 },
         { "z", 0x5A }, { "x", 0x58 }, { "a", 0x41 }, { "b", 0x42 },
         { "y", 0x59 }, { "c", 0x43 }, { "v", 0x56 }, { "start", XBOX_VK_RETURN },
+        { "backspace", 0x08 }, { "back", 0x08 },        /* BACK: objectives menu */
     };
     size_t i;
     for (i = 0; i < sizeof t / sizeof t[0]; i++)
@@ -690,6 +735,12 @@ static void pump_keys(void)
             if (ev.key.key == SDLK_F12) {
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat)
                     s_shot_req = 1;     /* saved at the next flip */
+            } else if (ev.key.key == SDLK_8) {
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat)
+                    dah_gpu_draw_zalias_toggle();  /* shadow marks on/off */
+            } else if (ev.key.key == SDLK_F10 || ev.key.key == SDLK_9) {
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat)
+                    dah_gpu_draw_vsh_toggle();  /* GPU <-> CPU vertex programs */
             } else if (vk) {
                 xbox_InputKeySet(vk, ev.type == SDL_EVENT_KEY_DOWN);
             }
@@ -700,6 +751,7 @@ static void pump_keys(void)
              * window. _exit, not exit: the guest's threads are still running
              * and atexit teardown under them is not safe. */
             fprintf(stderr, "[GPU] window closed: quitting\n");
+            dah_readable_summary();
             fflush(NULL);
             _exit(0);
         }
@@ -787,6 +839,29 @@ static int window_init(void)
         s_win_dead = 1;
         return 0;
     }
+    {
+        /* DAH_GPU_PRESENT_MODE=mailbox (default)|vsync|immediate. With VSYNC
+         * (FIFO) on KWin the window waited 42.35 ms for every swapchain image
+         * (12-05), capping it at ~23 fps while the game flipped 30; MAILBOX
+         * waits 0.08 ms and shows every flip, still on the display's vblank. */
+        const char *pm = getenv("DAH_GPU_PRESENT_MODE");
+        SDL_GPUPresentMode mode = SDL_GPU_PRESENTMODE_MAILBOX;   /* default */
+        if (!pm || !*pm)
+            pm = "mailbox";
+        if (!strcmp(pm, "vsync"))
+            mode = SDL_GPU_PRESENTMODE_VSYNC;
+        else if (!strcmp(pm, "immediate"))
+            mode = SDL_GPU_PRESENTMODE_IMMEDIATE;
+        if (mode != SDL_GPU_PRESENTMODE_VSYNC) {
+            if (SDL_WindowSupportsGPUPresentMode(s_dev, s_win, mode) &&
+                SDL_SetGPUSwapchainParameters(s_dev, s_win,
+                                              SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode))
+                fprintf(stderr, "[GPU] present mode %s\n", pm);
+            else
+                fprintf(stderr, "[GPU] present mode %s not available (%s); vsync\n",
+                        pm, SDL_GetError());
+        }
+    }
     s_fb_tex = SDL_CreateGPUTexture(s_dev, &(SDL_GPUTextureCreateInfo){
         .type = SDL_GPU_TEXTURETYPE_2D,
         .format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
@@ -866,6 +941,41 @@ static void present_fb(void)
 
     if (!s_win) {
         return;     /* window thread has not made it yet; skip this frame */
+    }
+    if (s_gpu_present) {
+        /* The frame is on the GPU already (dah_gpu_draw_publish): draw it
+         * straight to the swapchain, gamma in the shader. */
+        if (!dah_gpu_draw_present_ready())
+            return;
+        static double acq_ms, sub_ms;
+        static unsigned long noimg;
+        uint64_t t0 = SDL_GetTicksNS(), t1;
+        cmd = SDL_AcquireGPUCommandBuffer(s_dev);
+        if (!cmd)
+            return;
+        if (!SDL_AcquireGPUSwapchainTexture(cmd, s_win, &sc, &sc_w, &sc_h) || !sc) {
+            SDL_CancelGPUCommandBuffer(cmd);
+            noimg++;
+            return;
+        }
+        t1 = SDL_GetTicksNS();
+        acq_ms += (double)(t1 - t0) / 1e6;
+        dah_gpu_draw_present(cmd, sc, SDL_GetGPUSwapchainTextureFormat(s_dev, s_win),
+                             sc_w ? sc_w : (uint32_t)s_win_w,
+                             sc_h ? sc_h : (uint32_t)s_win_h);
+        if (!SDL_SubmitGPUCommandBuffer(cmd))
+            fprintf(stderr, "[GPU] present submit failed (%s)\n", SDL_GetError());
+        sub_ms += (double)(SDL_GetTicksNS() - t1) / 1e6;
+        dah_gpu_draw_present_done();
+        s_presents++;
+        if (s_presents == 1 || (s_presents % 300) == 0) {
+            fprintf(stderr, "[GPU] presented %lu frames (from the GPU): per present "
+                    "%.2f ms acquiring the swapchain image, %.2f ms recording+submit; "
+                    "%lu with no image; %lu flips published\n", s_presents,
+                    acq_ms / 300.0, sub_ms / 300.0, noimg, s_published);
+            acq_ms = sub_ms = 0;
+        }
+        return;
     }
     /* One presentation path for both rasterisers: the frame arrives in the
      * snapshot, so the framebuffer texture and upload buffer are always needed. */
@@ -1083,6 +1193,22 @@ static void dah_flip(void)
          * rasteriser may own that surface. */
         uint32_t gw = 0, gh = 0;
         dah_gpu_draw_frame_end();
+        if (s_gpu_present) {
+            uint8_t lut[3][256];
+            int k, ident = 1;
+            if (gamma_lut(lut))
+                for (k = 0; k < 256 && ident; k++)
+                    ident = lut[0][k] == k && lut[1][k] == k && lut[2][k] == k;
+            if (dah_gpu_draw_publish(va, ident ? NULL : &lut[0][0])) {
+                s_published++;
+                s_new_frame = 1;
+            }
+            if (!s_writeback && !shot_due()) {
+                dah_gpu_draw_dump();
+                dah_gpu_draw_consume();
+                return;             /* nothing needs the frame on the CPU */
+            }
+        }
         pthread_mutex_lock(&s_snap_mu);
         dah_gpu_draw_consume();
         if (dah_gpu_draw_download(va, &s_snap, &s_snap_sz, &gw, &gh)) {
@@ -1189,6 +1315,7 @@ static const Nv2aBackend dah_backend_gpu = {
     .clear   = dah_clear,
     .accepts = dah_gpu_draw_accepts,
     .draw    = dah_gpu_draw,
+    .draw_program = dah_gpu_draw_program,
     .flip    = dah_flip,
 };
 
@@ -1203,6 +1330,9 @@ void dah_gpu_sdl3_start(void)
     shots_load();
     if (env_u32("DAH_GPU_DRAW", 0) && gpu_init() && dah_gpu_draw_init(s_dev)) {
         s_writeback = env_u32("DAH_GPU_WRITEBACK", 0);
+        s_gpu_present = !env_u32("DAH_GPU_NOWIN", 0) && env_u32("DAH_GPU_PRESENT", 1);
+        fprintf(stderr, "[GPU] window shows frames %s (DAH_GPU_PRESENT)\n",
+                s_gpu_present ? "straight from the GPU" : "from a CPU snapshot");
         nv2a_backend_register(&dah_backend_gpu);
         fprintf(stderr, "[GPU] SDL3 back end registered (GPU rasterisation)\n");
     } else {

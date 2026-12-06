@@ -719,6 +719,22 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         else if (!strcmp(kb, "0")) unsetenv("RECOMP_KEYBOARD");
     }
 
+    /* Game speed. The title swaps with presentation interval 2 (every swap,
+     * measured 12-05: the flip hold's iv2 count) and advances its simulation
+     * a fixed step per frame, so it is a 30 fps game that runs fast when
+     * flips are not held: at 50 flips/s, once vertex programs moved to the
+     * GPU, the character ran visibly fast. RECOMP_FLIP_PACING holds each flip
+     * to last + interval vblanks; it needs a running vblank clock, so
+     * RECOMP_VBLANK defaults to the tick here too (unset means no vblanks).
+     * Measured: 30.08 flips/s headless and windowed, no hold timeouts.
+     * RECOMP_FLIP_PACING=0 for throughput measurements (tools/bench_farm.sh). */
+    {
+        const char *fp = getenv("RECOMP_FLIP_PACING");
+        if (!fp) setenv("RECOMP_FLIP_PACING", "1", 1);
+        if ((!fp || strcmp(fp, "0")) && !getenv("RECOMP_VBLANK"))
+            setenv("RECOMP_VBLANK", "immediate", 1);
+    }
+
     /* Audio queue: 8 x 512 samples (85 ms) rather than the toolkit's 4 (43 ms).
      * DirectSound stopped the APU sequencer for 5-20 ms every ~45 ms (an EP
      * reboot with a 10 ms stall, now stopped by the toolkit's EP boot marker,

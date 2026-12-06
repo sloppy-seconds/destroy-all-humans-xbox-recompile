@@ -14,6 +14,9 @@
 # level load are excluded by T0. Compare builds only at the same T0/T1, and repeat: one run
 # is not a measurement.
 #
+# Throughput, not game speed: flip pacing (on by default in main.c since 12-05, which
+# holds the game to its 30 fps) is off here unless PACING=1.
+#
 # Usage: tools/bench_farm.sh outdir [T0=150] [T1=270]
 set -u
 OUT=${1:?outdir}; T0=${2:-150}; T1=${3:-270}
@@ -36,7 +39,7 @@ else
 fi
 # shellcheck disable=SC2086
 env $DISP SDL_ASSERT=ignore \
-  DAH_GPU_SDL3=1 DAH_GPU_DRAW=${GPU_DRAW:-1} \
+  DAH_GPU_SDL3=1 DAH_GPU_DRAW=${GPU_DRAW:-1} RECOMP_FLIP_PACING=${PACING:-0} \
   RECOMP_MISSING_FILES=1 DAH_KEYS="$K" ${EXTRA_ENV:-} \
   DAH_INTRO=0 ./build/dah_recomp >"$OUT/log" 2>&1 </dev/null &
 PID=$!
