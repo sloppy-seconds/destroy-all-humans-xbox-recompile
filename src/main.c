@@ -67,6 +67,7 @@ extern void dah_gpu_draw_describe(void);
 #include <stdbool.h>
 #include <string.h>
 #include "dah_intro.h"
+#include "dah_compat.h"
 #include <math.h>
 
 /* xboxrecomp runtime headers */
@@ -284,16 +285,9 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
         uintptr_t fault_addr = ep->ExceptionRecord->ExceptionInformation[1];
 
-        /*
-         * GPU register probe at 0xFD000000 range.
-         * Some games probe NV2A registers directly. On real hardware this
-         * returns GPU state; here we just skip the instruction.
-         * TODO: Implement mini x86-64 decoder for instruction skipping,
-         * or connect to the xbox_nv2a library for proper handling.
-         */
-        if (fault_addr >= 0xFD000000 && fault_addr < 0xFE000000) {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
+        /* GPU register stores are the toolkit's own handler's
+         * (nv2a_win_veh, registered after this one so it runs first); a fault
+         * that reaches here unhandled is reported like any other. */
 
         /* Trapped hardware registers (APU, USB OHCI) -> their models.
          *

@@ -527,7 +527,7 @@ static void shot_save_locked(const char *name)
     SDL_Surface *sf;
     if (!s_snap || !s_snap_w || !s_snap_h)
         return;
-    mkdir(s_shot_dir, 0755);
+    SDL_CreateDirectory(s_shot_dir);
     snprintf(path, sizeof path, "%s/%s.png", s_shot_dir, name);
     /* The snapshot is B,G,R,X in memory (B8G8R8A8 on the GPU path, X8R8G8B8
      * guest surfaces on the CPU path); alpha is not meaningful, so XRGB. */

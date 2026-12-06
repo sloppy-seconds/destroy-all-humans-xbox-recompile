@@ -8,12 +8,12 @@
 #include <math.h>
 
 /**
- * flushall
+ * flushall_00142783
  * Original: 0x00142783 - 0x0014278C (9 bytes, 4 insns)
  * CC: cdecl, 0 params, returns int_or_void
  * Frame: fpo_leaf
  */
-void flushall(void)
+void flushall_00142783(void)
 {
     uint32_t ebp = 0;
     ebp = g_ebp;  /* frameless: caller's frame */

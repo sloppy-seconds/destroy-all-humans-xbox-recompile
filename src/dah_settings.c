@@ -23,6 +23,7 @@
  * says so next to a changed value.
  */
 #include "dah_paths.h"
+#include "dah_compat.h"
 #include "dah_font8x8.h"
 
 #include <stdint.h>

@@ -1,0 +1,25 @@
+# Windows cross-build environment: llvm-mingw (Clang + LLD + mingw-w64, UCRT),
+# CMake, Ninja, ffmpeg (the intro), on Ubuntu 24.04. Build with
+# tools/windows/build.sh, which creates this image on first use.
+#
+# llvm-mingw is pinned by release and checked against the SHA-256 GitHub
+# publishes for the asset. It links the C runtime, libc++ and winpthreads
+# statically when asked (-static), so the game is one .exe with no DLLs.
+FROM docker.io/library/ubuntu:24.04
+
+ARG LLVM_MINGW=20261202
+ARG LLVM_MINGW_SHA256=a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates curl xz-utils cmake ninja-build python3 git ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL -o /tmp/llvm-mingw.tar.xz \
+        https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW}/llvm-mingw-${LLVM_MINGW}-ucrt-ubuntu-22.04-x86_64.tar.xz \
+    && echo "${LLVM_MINGW_SHA256}  /tmp/llvm-mingw.tar.xz" | sha256sum -c - \
+    && mkdir -p /opt/llvm-mingw \
+    && tar -xJf /tmp/llvm-mingw.tar.xz -C /opt/llvm-mingw --strip-components=1 \
+    && rm /tmp/llvm-mingw.tar.xz
+
+ENV PATH=/opt/llvm-mingw/bin:$PATH
+WORKDIR /src

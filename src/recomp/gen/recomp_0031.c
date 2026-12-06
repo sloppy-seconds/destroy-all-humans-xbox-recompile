@@ -10729,12 +10729,12 @@ loc_00139CA3: ;
 }
 
 /**
- * fpclass
+ * fpclass_00139CA6
  * Original: 0x00139CA6 - 0x00139D42 (156 bytes, 68 insns)
  * CC: cdecl, 0 params, returns int_or_void
  * Frame: standard_frame
  */
-void fpclass(void)
+void fpclass_00139CA6(void)
 {
     uint32_t ebp = 0;
     ebp = g_ebp;  /* prologue saves caller's frame */

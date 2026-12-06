@@ -16476,7 +16476,7 @@ loc_0013FCD3: ;
     MEMD(esp) = fp_top(); fp_pop(); /* fstp */
     g_ebp = ebp; /* frame stays current across calls */
     g_seh_ebp = ebp;
-    PUSH32(esp, 0x0013FCE5u); RECOMP_ABI_CALL(0x00139CA6u, fpclass); /* call 0x00139CA6 */
+    PUSH32(esp, 0x0013FCE5u); RECOMP_ABI_CALL(0x00139CA6u, fpclass_00139CA6); /* call 0x00139CA6 */
 
 loc_0013FCE5: ;
     _fa = (uint32_t)(LO8(eax)) & 0xFFu; _fb = (uint32_t)(0x90) & 0xFFu;
@@ -21981,7 +21981,7 @@ void sub_001411B4(void)
 loc_001411B4: ;
     g_ebp = ebp; /* frame stays current across calls */
     g_seh_ebp = ebp;
-    PUSH32(esp, 0x001411B9u); RECOMP_ABI_CALL(0x00142783u, flushall); /* call 0x00142783 */
+    PUSH32(esp, 0x001411B9u); RECOMP_ABI_CALL(0x00142783u, flushall_00142783); /* call 0x00142783 */
 
 loc_001411B9: ;
     _fa = (uint32_t)(MEM8(0x2868A8)) & 0xFFu; _fb = (uint32_t)(0) & 0xFFu;

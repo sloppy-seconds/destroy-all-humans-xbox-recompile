@@ -1,5 +1,7 @@
 # Build artifacts
 build/
+build-win/
+build-win-rel/
 out/
 bin/
 .venv/

@@ -146,6 +146,12 @@ set(GAME_SOURCES
 #   src/recomp/recomp_dispatch.h     - binary search dispatch table
 #   src/recomp/recomp_types.h        - register model, ICALL macros, MEM helpers
 
+# The intro runs in a forked child before the game touches the GPU driver
+# (src/dah_intro.c): POSIX only for now; Windows starts without it.
+if(WIN32)
+    list(REMOVE_ITEM GAME_SOURCES src/dah_intro.c)
+endif()
+
 add_executable(${PROJECT_NAME} WIN32
     ${GAME_SOURCES}
     ${RECOMP_GEN_SOURCES}
@@ -204,7 +210,7 @@ set(DAH_INTRO_SRC ${CMAKE_CURRENT_SOURCE_DIR}/assets/sloppy-seconds-intro.mp4)
 set(DAH_INTRO_MPG ${CMAKE_CURRENT_BINARY_DIR}/intro.mpg)
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pl_mpeg)
-if(FFMPEG_EXE AND EXISTS ${DAH_INTRO_SRC})
+if(FFMPEG_EXE AND EXISTS ${DAH_INTRO_SRC} AND NOT WIN32)
     add_custom_command(OUTPUT ${DAH_INTRO_MPG}
         COMMAND ${FFMPEG_EXE} -v error -y -i ${DAH_INTRO_SRC}
                 -c:v mpeg1video -q:v 4 -s 1280x720 -r 24
@@ -251,6 +257,9 @@ if(WIN32)
         # function's symbol, i.e. to the guest function that faulted.
         dbghelp
     )
+    # Our own files use pthreads: winpthreads, linked statically (-static).
+    find_package(Threads REQUIRED)
+    target_link_libraries(${PROJECT_NAME} PRIVATE Threads::Threads)
 else()
     # dladdr() resolves through the dynamic symbol table, and the generated
     # functions are only in .symtab by default -- so without this the crash

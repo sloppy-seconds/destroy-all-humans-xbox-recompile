@@ -84,6 +84,17 @@ function(dah_make_bundled_deps)
     set(BUILD_EXTERNAL OFF)
 
     FetchContent_MakeAvailable(dah_sdl3 dah_glslang)
+
+    # On Windows glslang names its Debug libraries with a "d" suffix
+    # (CMAKE_DEBUG_POSTFIX), and it sets CMAKE_BUILD_TYPE to Debug in its own
+    # scope when none is given, while the game's link line asks for the
+    # unsuffixed names. One name everywhere.
+    foreach(t glslang glslang-default-resource-limits MachineIndependent
+              GenericCodeGen OSDependent SPIRV)
+        if(TARGET ${t})
+            set_target_properties(${t} PROPERTIES DEBUG_POSTFIX "")
+        endif()
+    endforeach()
 endfunction()
 
 # Included before the toolkit is added: its audio library (src/apu) looks for
