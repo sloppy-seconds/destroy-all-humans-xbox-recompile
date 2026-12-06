@@ -38,6 +38,9 @@
 #include <SDL3/SDL_gpu.h>
 
 #include <glslang/Include/glslang_c_interface.h>
+#if defined(DAH_HAVE_SPIRV_CROSS)
+#include <spirv_cross_c.h>
+#endif
 #include <glslang/Public/resource_limits_c.h>
 
 #include "nv2a_backend.h"
@@ -259,6 +262,12 @@ _Static_assert(sizeof(DdgVertex) == DDG_VB_STRIDE,
                "DdgVertex and DDG_VB_STRIDE must describe the same vertex");
 
 static SDL_GPUDevice *ddg_dev;
+/* The depth/stencil format, chosen once in dah_gpu_draw_init: D24S8 matches the
+ * NV2A's 24-bit depth, but Apple GPUs have no D24_UNORM_S8_UINT at all, so a
+ * device without it gets D32_FLOAT_S8_UINT. DAH_GPU_DEPTH32=1 forces that, so
+ * the wider format's depth compares and polygon offset can be checked on Linux
+ * before there is a Mac (docs/macos-build-plan.md, phase 4). */
+static SDL_GPUTextureFormat ddg_depth_fmt = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
 static int            ddg_active;          /* the draw path is registered */
 static int            ddg_failed;
 
@@ -857,6 +866,117 @@ static void ddg_submit_fail(const char *where)
 /* Uniform buffers the next ddg_compile() declares (SDL wants the count). */
 static int ddg_compile_ubos;
 
+#if defined(DAH_HAVE_SPIRV_CROSS)
+/* SPIR-V to MSL for SDL's Metal driver (docs/macos-build-plan.md, phase 4).
+ *
+ * Our GLSL follows SDL's Vulkan layout: samplers in set 0 (vertex) or 2
+ * (fragment), uniform buffers in set 1 or 3, bindings from 0 in order. SDL's
+ * Metal driver numbers each kind per stage from 0 instead -- sampler n is
+ * [[texture(n)]] and [[sampler(n)]], uniform buffer n is [[buffer(n)]] -- so
+ * binding n maps to index n and only the set is dropped. Vertex inputs stay
+ * [[stage_in]] attributes; SDL's vertex descriptor supplies them.
+ *
+ * Returns malloc'd MSL source and the entry point SPIRV-Cross renamed main to
+ * (MSL reserves "main"), or NULL with the reason logged. */
+static char *ddg_spirv_to_msl(const uint32_t *spv, size_t words,
+                              SDL_GPUShaderStage stage, int samplers, int ubos,
+                              char *entry, size_t entry_size)
+{
+    spvc_context ctx = NULL;
+    spvc_parsed_ir ir = NULL;
+    spvc_compiler comp = NULL;
+    spvc_compiler_options opts = NULL;
+    const char *msl = NULL, *ep;
+    SpvExecutionModel model = stage == SDL_GPU_SHADERSTAGE_VERTEX
+        ? SpvExecutionModelVertex : SpvExecutionModelFragment;
+    unsigned set_tex = stage == SDL_GPU_SHADERSTAGE_VERTEX ? 0u : 2u;
+    char *out = NULL;
+    int i;
+
+    if (spvc_context_create(&ctx) != SPVC_SUCCESS)
+        return NULL;
+    if (spvc_context_parse_spirv(ctx, spv, words, &ir) != SPVC_SUCCESS ||
+        spvc_context_create_compiler(ctx, SPVC_BACKEND_MSL, ir,
+                                     SPVC_CAPTURE_MODE_TAKE_OWNERSHIP, &comp) != SPVC_SUCCESS ||
+        spvc_compiler_create_compiler_options(comp, &opts) != SPVC_SUCCESS)
+        goto fail;
+    /* MSL 2.1: macOS 10.14 and later, every Apple Silicon Mac. */
+    spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_MSL_VERSION,
+                                   SPVC_MAKE_MSL_VERSION(2, 1, 0));
+    spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_MSL_PLATFORM,
+                                   SPVC_MSL_PLATFORM_MACOS);
+    if (spvc_compiler_install_compiler_options(comp, opts) != SPVC_SUCCESS)
+        goto fail;
+    for (i = 0; i < samplers; i++) {
+        spvc_msl_resource_binding b;
+        spvc_msl_resource_binding_init(&b);
+        b.stage = model;
+        b.desc_set = set_tex;
+        b.binding = (unsigned)i;
+        b.msl_texture = b.msl_sampler = (unsigned)i;
+        spvc_compiler_msl_add_resource_binding(comp, &b);
+    }
+    for (i = 0; i < ubos; i++) {
+        spvc_msl_resource_binding b;
+        spvc_msl_resource_binding_init(&b);
+        b.stage = model;
+        b.desc_set = set_tex + 1u;
+        b.binding = (unsigned)i;
+        b.msl_buffer = (unsigned)i;
+        spvc_compiler_msl_add_resource_binding(comp, &b);
+    }
+    if (spvc_compiler_compile(comp, &msl) != SPVC_SUCCESS)
+        goto fail;
+    ep = spvc_compiler_get_cleansed_entry_point_name(comp, "main", model);
+    snprintf(entry, entry_size, "%s", ep ? ep : "main0");
+    out = (char *)malloc(strlen(msl) + 1);
+    if (out)
+        strcpy(out, msl);
+    spvc_context_destroy(ctx);
+    return out;
+fail:
+    DDG_LOG("SPIR-V to MSL failed: %s\n", ctx ? spvc_context_get_last_error_string(ctx) : "no context");
+    if (ctx)
+        spvc_context_destroy(ctx);
+    return NULL;
+}
+
+/* DAH_GPU_MSL_CHECK=1: translate every shader to MSL even on a SPIR-V device
+ * and count failures, so the translation is checked on Linux before there is
+ * a Mac. DAH_GPU_MSL_DUMP=<dir> also writes each one there as NNN.metal. */
+static unsigned ddg_msl_checked, ddg_msl_failed;
+static void ddg_msl_check(const uint32_t *spv, size_t words, SDL_GPUShaderStage stage,
+                          int samplers, int ubos)
+{
+    static int on = -1;
+    const char *dir;
+    char entry[64], *msl;
+    if (on < 0)
+        on = ddg_env("DAH_GPU_MSL_CHECK") || getenv("DAH_GPU_MSL_DUMP");
+    if (!on)
+        return;
+    msl = ddg_spirv_to_msl(spv, words, stage, samplers, ubos, entry, sizeof entry);
+    ddg_msl_checked++;
+    if (!msl)
+        ddg_msl_failed++;
+    dir = getenv("DAH_GPU_MSL_DUMP");
+    if (msl && dir && *dir) {
+        char path[512];
+        FILE *f;
+        snprintf(path, sizeof path, "%s/%03u_%s.metal", dir, ddg_msl_checked,
+                 stage == SDL_GPU_SHADERSTAGE_VERTEX ? "vert" : "frag");
+        if ((f = fopen(path, "w"))) {
+            fputs(msl, f);
+            fclose(f);
+        }
+    }
+    if (ddg_msl_checked <= 3 || (ddg_msl_checked & (ddg_msl_checked - 1)) == 0 || !msl)
+        DDG_LOG("MSL check: %u shaders translated, %u failed\n",
+                ddg_msl_checked, ddg_msl_failed);
+    free(msl);
+}
+#endif
+
 static int ddg_compile(SDL_GPUShaderStage stage, const char *src, int samplers,
                        SDL_GPUShader **out)
 {
@@ -917,6 +1037,27 @@ static int ddg_compile(SDL_GPUShaderStage stage, const char *src, int samplers,
              * never uses is enough to trip it. */
             ci.num_samplers = (Uint32)samplers;
             ci.num_uniform_buffers = (Uint32)ddg_compile_ubos;
+#if defined(DAH_HAVE_SPIRV_CROSS)
+            ddg_msl_check(spv, words, stage, samplers, ddg_compile_ubos);
+            if (!(SDL_GetGPUShaderFormats(ddg_dev) & SDL_GPU_SHADERFORMAT_SPIRV) &&
+                (SDL_GetGPUShaderFormats(ddg_dev) & SDL_GPU_SHADERFORMAT_MSL)) {
+                /* Metal: the same shader, translated. */
+                static char entry[64];
+                char *msl = ddg_spirv_to_msl(spv, words, stage, samplers,
+                                             ddg_compile_ubos, entry, sizeof entry);
+                if (msl) {
+                    ci.code = (const Uint8 *)msl;
+                    ci.code_size = strlen(msl);
+                    ci.entrypoint = entry;
+                    ci.format = SDL_GPU_SHADERFORMAT_MSL;
+                    shader = SDL_CreateGPUShader(ddg_dev, &ci);
+                    free(msl);
+                }
+                free(spv);
+                spv = NULL;
+            }
+            if (spv)
+#endif
             shader = SDL_CreateGPUShader(ddg_dev, &ci);
             free(spv);
         }
@@ -1833,7 +1974,7 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     ci.target_info.color_target_descriptions = &target;
     ci.target_info.num_color_targets = 1;
     ci.target_info.depth_stencil_format = ddg_skip_depth
-        ? SDL_GPU_TEXTUREFORMAT_INVALID : SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
+        ? SDL_GPU_TEXTUREFORMAT_INVALID : ddg_depth_fmt;
     ci.target_info.has_depth_stencil_target = ddg_skip_depth ? false : true;
     ci.multisample_state.sample_count = ddg_samples;
 
@@ -2007,7 +2148,7 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
     if (ddg_skip_depth) {
         ddg_depth = NULL;
     } else {
-        ti.format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
+        ti.format = ddg_depth_fmt;
         ti.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
         ti.sample_count = ddg_samples;
         ddg_depth = SDL_CreateGPUTexture(ddg_dev, &ti);
@@ -3414,6 +3555,14 @@ void dah_gpu_draw_dump(void)
 int dah_gpu_draw_init(SDL_GPUDevice *dev)
 {
     ddg_dev = dev;
+    if (ddg_env("DAH_GPU_DEPTH32") ||
+        !SDL_GPUTextureSupportsFormat(dev, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT,
+                                      SDL_GPU_TEXTURETYPE_2D,
+                                      SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) {
+        ddg_depth_fmt = SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
+        DDG_LOG("depth format: D32_FLOAT_S8_UINT%s\n",
+                ddg_env("DAH_GPU_DEPTH32") ? " (DAH_GPU_DEPTH32)" : " (no D24S8 on this device)");
+    }
     ddg_skip_depth = ddg_env("DAH_GPU_SKIP_DEPTH");
     ddg_skip_tex   = ddg_env("DAH_GPU_SKIP_TEX");
     ddg_skip_draw  = ddg_env("DAH_GPU_SKIP_DRAW");
@@ -3543,7 +3692,7 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
          * colour and the depth format. */
         while (c != SDL_GPU_SAMPLECOUNT_1 &&
                !(SDL_GPUTextureSupportsSampleCount(ddg_dev, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, c) &&
-                 SDL_GPUTextureSupportsSampleCount(ddg_dev, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT, c)))
+                 SDL_GPUTextureSupportsSampleCount(ddg_dev, ddg_depth_fmt, c)))
             c = (SDL_GPUSampleCount)(c - 1);
         ddg_samples = c;
         if (n > 1)
@@ -3969,7 +4118,7 @@ static SDL_GPUGraphicsPipeline *ddg_clear_pipe(int cmask, int cz, int cs)
     ci.depth_stencil_state.write_mask = 0xFF;
     ci.target_info.color_target_descriptions = &target;
     ci.target_info.num_color_targets = 1;
-    ci.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
+    ci.target_info.depth_stencil_format = ddg_depth_fmt;
     ci.target_info.has_depth_stencil_target = true;
     ci.multisample_state.sample_count = ddg_samples;
     ddg_clear_pipes[k] = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);

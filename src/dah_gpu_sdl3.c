@@ -904,9 +904,16 @@ static int window_init(void)
     s_fb_h = env_u32("DAH_GPU_FB_H", s_fb_h);
     s_fb_pitch = env_u32("DAH_GPU_FB_PITCH", s_fb_pitch);
 
+    /* The window's surface type follows the GPU driver: Metal on macOS
+     * (there is no Vulkan there), Vulkan everywhere else. */
+#if defined(__APPLE__)
+#define DAH_WINDOW_SURFACE SDL_WINDOW_METAL
+#else
+#define DAH_WINDOW_SURFACE SDL_WINDOW_VULKAN
+#endif
     s_win = SDL_CreateWindow("Destroy All Humans! (static recomp)",
                              (int)(s_fb_w * scale), (int)(s_fb_h * scale),
-                             SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+                             DAH_WINDOW_SURFACE | SDL_WINDOW_RESIZABLE);
     if (!s_win) {
         fprintf(stderr, "[GPU] SDL_CreateWindow failed (%s); no window\n",
                 SDL_GetError());

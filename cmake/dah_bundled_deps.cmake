@@ -16,7 +16,7 @@
 #   The real fix is to drop the dependency in the toolkit itself.
 #
 # Licences: SDL3 is zlib, glslang is BSD-3-Clause / Apache-2.0 (with some files
-# under other permissive licences). Both allow static linking; ship their licence
+# under other permissive licences), SPIRV-Cross (Apple builds) is Apache-2.0. Both allow static linking; ship their licence
 # texts with any binary (_deps/*-src/LICENSE*).
 #
 # Run-time libraries that stay dynamic on purpose. On Linux, SDL loads X11,
@@ -37,6 +37,21 @@ set(DAH_GLSLANG_VERSION 16.7.0)
 FetchContent_Declare(dah_sdl3
     URL https://github.com/libsdl-org/SDL/releases/download/release-${DAH_SDL3_VERSION}/SDL3-${DAH_SDL3_VERSION}.tar.gz
     URL_HASH SHA256=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+# SPIRV-Cross translates our SPIR-V to MSL for SDL's Metal driver (macOS has no
+# SPIR-V driver; docs/macos-build-plan.md, phase 4). On by default only on
+# Apple. Turn it on elsewhere to check the translation with DAH_GPU_MSL_CHECK=1.
+# Apache-2.0.
+if(APPLE)
+    set(DAH_SPIRV_CROSS_DEFAULT ON)
+else()
+    set(DAH_SPIRV_CROSS_DEFAULT OFF)
+endif()
+option(DAH_SPIRV_CROSS "Bundle SPIRV-Cross to translate shaders to MSL" ${DAH_SPIRV_CROSS_DEFAULT})
+set(DAH_SPIRV_CROSS_VERSION vulkan-sdk-1.4.363.0)
+FetchContent_Declare(dah_spirv_cross
+    URL https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/${DAH_SPIRV_CROSS_VERSION}.tar.gz
+    URL_HASH SHA256=f708982e88b763ef5b0394ed468fc2c3628f68cdab89f2e7a946cd628c04e721
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_Declare(dah_glslang
     URL https://github.com/KhronosGroup/glslang/archive/refs/tags/${DAH_GLSLANG_VERSION}.tar.gz
@@ -85,6 +100,26 @@ function(dah_make_bundled_deps)
 
     FetchContent_MakeAvailable(dah_sdl3 dah_glslang)
 
+    if(DAH_SPIRV_CROSS)
+        # The C API with the MSL back end only: no CLI, tests, HLSL, C++ or
+        # JSON reflection. GLSL stays on: the MSL back end derives from it.
+        set(SPIRV_CROSS_STATIC ON)
+        set(SPIRV_CROSS_SHARED OFF)
+        set(SPIRV_CROSS_CLI OFF)
+        set(SPIRV_CROSS_ENABLE_TESTS OFF)
+        set(SPIRV_CROSS_ENABLE_HLSL OFF)
+        set(SPIRV_CROSS_ENABLE_CPP OFF)
+        set(SPIRV_CROSS_ENABLE_REFLECT OFF)
+        set(SPIRV_CROSS_ENABLE_UTIL OFF)
+        set(SPIRV_CROSS_ENABLE_C_API ON)
+        set(SPIRV_CROSS_SKIP_INSTALL ON)
+        # SPIRV-Cross asks for an old CMake, under which option() clears a
+        # variable set here instead of honouring it (policy CMP0077, which
+        # configure warned about while every setting above was being ignored).
+        set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+        FetchContent_MakeAvailable(dah_spirv_cross)
+    endif()
+
     # On Windows glslang names its Debug libraries with a "d" suffix
     # (CMAKE_DEBUG_POSTFIX), and it sets CMAKE_BUILD_TYPE to Debug in its own
     # scope when none is given, while the game's link line asks for the
@@ -111,6 +146,10 @@ function(dah_link_bundled_deps target)
         SDL3::SDL3-static
         glslang::glslang
         glslang::glslang-default-resource-limits)
+    if(DAH_SPIRV_CROSS)
+        target_link_libraries(${target} PRIVATE spirv-cross-c)
+        target_compile_definitions(${target} PRIVATE DAH_HAVE_SPIRV_CROSS=1)
+    endif()
     # The C++ runtime glslang needs, statically where the toolchain has it.
     # Fedora ships libstdc++.a only in libstdc++-static, which this machine's
     # image lacks; the binary then needs libstdc++.so.6, which every Linux
