@@ -104,9 +104,10 @@ add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 # get -march=native: on the recompiled game code it would enable FMA contraction and
 # change the guest's float results. -ffp-contract=off keeps it off here too, so the
 # rasteriser's edge tests and colours stay bit-identical; the gain is vectorisation.
-# The binary then needs this CPU's ISA, so a Release or cross build never gets it.
+# The binary then needs this CPU's ISA, so a Release or cross build never gets it,
+# nor macOS (clang's arm64 default already targets every Apple Silicon chip).
 option(DAH_NATIVE_RASTER "Build the CPU rasteriser with -march=native" ON)
-if(DAH_NATIVE_RASTER AND NOT MSVC AND NOT DAH_RELEASE AND NOT CMAKE_CROSSCOMPILING)
+if(DAH_NATIVE_RASTER AND NOT MSVC AND NOT APPLE AND NOT DAH_RELEASE AND NOT CMAKE_CROSSCOMPILING)
     set_source_files_properties(
         ${XBOXRECOMP_DIR}/src/kernel/nv2a_pb_exec.c
         ${XBOXRECOMP_DIR}/src/kernel/nv2a_combiner.c
@@ -279,7 +280,11 @@ else()
     # functions are only in .symtab by default -- so without this the crash
     # handler and RECOMP_SELF_PROFILE both report every guest block as
     # "(unsymbolicated)" instead of naming sub_XXXXXXXX.
-    target_link_options(${PROJECT_NAME} PRIVATE -Wl,--export-dynamic)
+    if(APPLE)
+        target_link_options(${PROJECT_NAME} PRIVATE -Wl,-export_dynamic)
+    else()
+        target_link_options(${PROJECT_NAME} PRIVATE -Wl,--export-dynamic)
+    endif()
 endif()
 
 # MSVC-specific: large address aware, increase section limit for big generated files

@@ -530,16 +530,28 @@ static void report_fault(int sig, void *rip, uintptr_t fault, siginfo_t *si,
     fflush(stderr);
 }
 
+/* The interrupted instruction's address, from a signal's ucontext. */
+static inline void *uc_pc(const ucontext_t *uc)
+{
+#if defined(__APPLE__) && defined(__aarch64__)
+    return (void *)uc->uc_mcontext->__ss.__pc;
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return (void *)uc->uc_mcontext->__ss.__rip;
+#elif defined(__x86_64__)
+    return (void *)uc->uc_mcontext.gregs[REG_RIP];
+#elif defined(__aarch64__)
+    return (void *)uc->uc_mcontext.pc;
+#else
+    (void)uc;
+    return NULL;
+#endif
+}
+
 static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
     uintptr_t fault = (uintptr_t)si->si_addr;
-    void *rip = NULL;
-#if defined(__x86_64__)
-    rip = (void *)uc->uc_mcontext.gregs[REG_RIP];
-#elif defined(__aarch64__)
-    rip = (void *)uc->uc_mcontext.pc;
-#endif
+    void *rip = uc_pc(uc);
 
     /* The report is the first thing, before anything that can block, fault or
      * decide the fault was not a crash at all. Three separate ways this used to
@@ -1093,8 +1105,7 @@ static void self_prof_sample(int sig, siginfo_t *info, void *uc)
     (void)sig;
     (void)info;
     if (i < SELF_PROF_MAX) {
-        s_prof_pc[i] = (unsigned long long)
-            ((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+        s_prof_pc[i] = (unsigned long long)(uintptr_t)uc_pc((ucontext_t *)uc);
         s_prof_n = i + 1;
     }
 }

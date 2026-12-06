@@ -1,0 +1,12 @@
+# arm64 Linux cross-build image: the stand-in for Apple Silicon until there is a
+# Mac (docs/macos-build-plan.md, phase 0). Clang, as on macOS, targeting
+# aarch64-linux-gnu against Ubuntu's arm64 cross sysroot (/usr/aarch64-linux-gnu).
+# The binary runs on an x86-64 host through qemu-aarch64 (tools/arm64/run.sh).
+FROM docker.io/library/ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl xz-utils git cmake ninja-build python3 \
+        clang lld llvm \
+        gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+        libc6-dev-arm64-cross libstdc++-13-dev-arm64-cross \
+    && rm -rf /var/lib/apt/lists/*
