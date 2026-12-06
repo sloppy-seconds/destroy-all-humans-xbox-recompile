@@ -8,6 +8,15 @@ Part of `docs/release-builds-plan.md` (shared work: disc reading, per-user paths
 licences). Written 2026-12-06. Nothing here has been tried on a Mac yet: every phase below is
 a checklist, and the "done" evidence goes next to the box when it's ticked.
 
+**arm64 without a Mac (2026-12-07).** `tools/arm64/build.sh [--release]` cross-builds
+an arm64 *Linux* binary with clang in podman (`tools/arm64/Containerfile`,
+`cmake/toolchains/aarch64-linux-gnu-clang.cmake`), and `tools/arm64/run.sh` runs it
+on this machine through qemu-aarch64, headless (SDL console build: no window, no
+audio, no GPU). Same compiler, same arm64 code generation as macOS; different OS,
+4 KB pages, and many times slower than hardware. It answers the code-generation
+questions of phases 0 and 2 (FMA, float-to-int, the SSE fallbacks, the arm64 trap
+decoder) before there is a Mac. It can't answer the Metal, page-size or timing ones.
+
 ## Where we start
 
 Already in place, from the toolkit or from us:
@@ -39,25 +48,37 @@ Already in place, from the toolkit or from us:
 
 ## Phase 0: make the code arm64-clean (on Linux, no Mac needed)
 
-- [ ] **FMA contraction off for the whole target.** Add `-ffp-contract=off` to
+- [x] **FMA contraction off for the whole target** (2026-12-07): `add_compile_options(-ffp-contract=off)`
+      at the top of `CMakeLists.txt`, before the toolkit is added, so it covers both. Add `-ffp-contract=off` to
       `${PROJECT_NAME}` and the toolkit, not only the rasteriser (`CMakeLists.txt:100`).
       Clang contracts `a*b + c` into a fused multiply-add by default. On x86 that
       can't happen without `-mfma`, but every arm64 chip has FMA, so the generated
       code would round differently from the Xbox. Nothing would crash; the floats
       would just drift. This is the most important item in the plan.
-- [ ] **No `-march=native` on Apple**: `DAH_NATIVE_RASTER` becomes `-mcpu=apple-m1`
+- [x] **No `-march=native` on Apple** (2026-12-07): off on Apple, in Release and when
+      cross-compiling.: `DAH_NATIVE_RASTER` becomes `-mcpu=apple-m1`
       (or nothing) when `APPLE`.
-- [ ] **`main.c` instruction-pointer reads.** The fault handler (`main.c:535`) is
+- [x] **`main.c` instruction-pointer reads** (2026-12-07): one helper, `uc_pc()`,
+      with Linux and macOS branches for x86-64 and arm64, used by both sites. The fault handler (`main.c:535`) is
       behind `#if __x86_64__`; add `#elif defined(__APPLE__) && defined(__aarch64__)`
       using `uc->uc_mcontext->__ss.__pc`. The self-profiler (`main.c:1093`,
       `gregs[REG_RIP]`) has no guard at all and won't compile: add the same branch.
-- [ ] **Linker flags**: `-Wl,--export-dynamic` (`CMakeLists.txt:256`) is GNU ld only;
+- [x] **Linker flags** (2026-12-07): `-Wl,-export_dynamic` on Apple.
+      `-Wl,--export-dynamic` (`CMakeLists.txt:256`) is GNU ld only;
       on Apple use `-Wl,-export_dynamic`, so `dladdr` still names guest functions in
       crash reports.
-- [ ] **arm64 compile check**:
+- [x] **arm64 compile check** (2026-12-07): went further, a full arm64 build
+      (`tools/arm64/build.sh`). It compiles and links. Warnings read: clang style ones
+      on generated code (`-Wparentheses-equality`, 680), printf length mismatches on
+      `DWORD` in the toolkit, macro redefinitions in the toolkit's D3D11 renderer, and an
+      array bound in the toolkit's menu-replay code for another title. None is
+      arm64-specific; our one format mismatch is fixed. Original item:
       `clang --target=aarch64-linux-gnu -fsyntax-only` over `src/`, `src/readable/` and
       the toolkit. It catches x86-only code (intrinsics, `REG_*`, inline asm) without a Mac.
-- [ ] **Readable code audit**: in `src/readable/`, grep for bare `(int32_t)`/`(int)`
+- [x] **Readable code audit** (2026-12-07): clang's AST (`-Xclang -ast-dump`, every
+      `FloatingToIntegral` cast, implicit or explicit) finds six in `src/readable/`,
+      all behind a guard that returns `INT32_MIN` out of range or NaN
+      (`sse_cvttss2si`, `truncate_to_int`, `recomp_fist`). Nothing to change. Original item: in `src/readable/`, grep for bare `(int32_t)`/`(int)`
       casts of floats. Every one that stands in for `cvttss2si`/`fistp` must go through
       a helper that returns 0x80000000 out of range (`sse_cvttss2si` does), because
       ARM saturates instead.
@@ -88,14 +109,24 @@ Done when: the binary links, `otool -L` is clean, and it starts and prints the b
       working directory (`main.c:123`). Copy the user's own disc data, never anything
       from the repo.
 - [ ] Headless route run (`DAH_ROUTE=tools/routes/farm_from_title.txt`, the flags from
-      `tools/verify_readable.sh`) **without** `DAH_GPU_SDL3`. It boots, the route
+      `tools/verify_readable.sh`) **without** `DAH_GPU_SDL3`. Done on arm64 Linux under
+      qemu (2026-12-07, Release, `RECOMP_EXT_VMA=1`, 2400 s): it reaches the farm and
+      draws it correctly, 0 shadow mismatches over 565 routines, no warnings, no faults
+      beyond the APU traps. Still to repeat on a Mac. It boots, the route
       reaches the farm (the coverage file and the `[READABLE]` lines prove the code ran),
       and there are no faults.
 - [ ] **Shadow harness, 300 s**: 0 mismatches over all readable routines. Both sides
       run on the same host, so this checks the harness and the build, **not** that
       arm64 matches the Xbox (see phase 5).
+- [ ] **Hold the whole guest window on macOS** (`RECOMP_EXT_VMA=1`). Under qemu the
+      default span stops at 1.8 GB and the contiguous window at +0x80000000 landed on
+      the program's own libraries (`EEXIST`, "WARNING: contiguous window ... failed");
+      native Linux only avoids that because the range happens to be free. With
+      `RECOMP_EXT_VMA=1` it maps. macOS places mappings its own way: expect to need it,
+      and make it the default there if so.
 - [ ] Hardware register traps: the arm64 decoder is active here, unlike on x86-64
-      Linux. Run with `RECOMP_WATCHDOG_SECS` once to see the trap counts; anything
+      Linux. Under qemu (2026-12-07) it decodes and resumes the APU register faults
+      the same way the x86-64 path does. Run with `RECOMP_WATCHDOG_SECS` once to see the trap counts; anything
       the decoder rejects shows up as a fault.
 - [ ] **16 KB pages**: `xbox_memory_layout.c:1606` probes with
       `mincore(page, 4096)`/`mmap(page, 4096)`, and `kernel_memory.c:143` reports
@@ -112,29 +143,57 @@ Today `src/dah_gpu_sdl3.c` creates the window on its own thread (`win_thread`, `
 reads keys on another (`keys_thread`, `:1350`), and pumps events from the NV2A poll
 thread (`:765-782`, which already notes one race).
 
-- [ ] Give the main thread to SDL, and run the guest on a second thread, as the
-      toolkit's `xbox_HostWindowMain` does (`main.c:1232`). Window creation, event
-      polling and the key state move to the main thread. The GPU back end and the poll
-      thread send their requests through a queue.
-- [ ] Keep Linux behaviour unchanged, and verify that with a 300 s route run before
-      going on: this restructure is the riskiest change for the Linux build.
+- [x] **Main thread to SDL, guest on a thread** (2026-12-07), the toolkit's
+      `xbox_HostWindowMain` shape for SDL3: `dah_gpu_sdl3_run_main()` from `main()`.
+      With a window (`DAH_GPU_SDL3` and no `DAH_GPU_NOWIN`) the guest runs on a
+      pthread (at least the main thread's stack, its QoS on macOS) and the main
+      thread does, in steps the guest asks for in the original order: SDL audio and
+      gamepads right after the memory layout (`dah_gpu_sdl3_after_layout`), the GPU
+      device in `dah_gpu_sdl3_start`, then the window and event loop. The toolkit's
+      input is told the window pumps events (`xbox_InputSetMainPump(1)`), so it no
+      longer pumps them from the guest's thread. Linux takes the same path. Headless
+      runs (`DAH_GPU_NOWIN`) and Windows are unchanged.
+- [x] **The guest's stack collides with the contiguous window**: a pthread stack is
+      mapped before the memory layout, top-down, in the host range guest 0x80000000
+      needs ("WARNING: contiguous window ... failed", then a fault on 0x8001003C; seen
+      on the second run, the first got lucky). The window path therefore sets
+      `RECOMP_EXT_VMA=1` (whole 4 GB guest window held first), as the toolkit's
+      window path does. Starting SDL audio before the layout fails the same way,
+      hence the steps.
+- [x] **Linux verified** (2026-12-07): farm route with the window and the shadow
+      harness, 300 s: 0 mismatches, no warnings; loop 3571 / 6000 screenshots differ
+      from a pre-change run by 0.9% / 1.1%, the same as two runs of one build differ.
+      Title in the window at ~49 fps as before (60 s).
 
 ## Phase 4: the Metal back end
 
 SDL3's GPU API runs on Metal on macOS and takes MSL or metallib shaders, never
 SPIR-V. We compile GLSL to SPIR-V with glslang at start-up (`dah_gpu_draw.c:706`).
 
-- [ ] **Shader translation**: add SPIRV-Cross (static, pinned in
+- [x] **Shader translation, written** (2026-12-07): SPIRV-Cross `vulkan-sdk-1.4.363.0`,
+      C API, MSL back end only, pinned in `cmake/dah_bundled_deps.cmake`
+      (`DAH_SPIRV_CROSS`, on by default on Apple). `ddg_spirv_to_msl` in
+      `dah_gpu_draw.c` translates when the device has MSL and no SPIR-V; binding n of a
+      sampler set becomes `texture(n)`/`sampler(n)`, of a uniform set `buffer(n)`.
+      Checked on Linux with `DAH_GPU_MSL_CHECK=1` / `DAH_GPU_MSL_DUMP=<dir>` (a
+      `-DDAH_SPIRV_CROSS=ON` build): all 146 shaders of the farm route translate, 0
+      failures (240 s), bindings as SDL's Metal driver numbers them. Not yet compiled
+      by Apple's Metal compiler or run. Original item: add SPIRV-Cross (static, pinned in
       `cmake/dah_bundled_deps.cmake`, Apache-2.0) and translate each SPIR-V module to
       MSL at start-up when `SDL_GetGPUShaderFormats()` has no SPIR-V. SDL_shadercross
       wraps the same thing and also returns the binding counts SDL needs.
-- [ ] **Window flag**: `SDL_WINDOW_VULKAN` (`dah_gpu_sdl3.c:825`) becomes
+- [x] **Window flag** (2026-12-07): `SDL_WINDOW_METAL` on Apple. Original item: `SDL_WINDOW_VULKAN` (`dah_gpu_sdl3.c:825`) becomes
       `SDL_WINDOW_METAL` on Apple, or no flag at all, since SDL picks it.
-- [ ] **Bindings**: our shaders use SDL's Vulkan descriptor-set convention (fragment
+- [x] **Bindings**: handled by the translation above. Original item: our shaders use SDL's Vulkan descriptor-set convention (fragment
       samplers in set 2, `dah_gpu_draw.c:98`). SDL's Metal convention is per-stage
       slot indices. Have the translator remap them, or derive both layouts from one
       table.
-- [ ] **Depth format**: `SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT` (3 uses) **doesn't
+- [x] **Depth format** (2026-12-07): chosen once (`ddg_depth_fmt`), D32_FLOAT_S8_UINT
+      when the device has no D24S8; `DAH_GPU_DEPTH32=1` forces it. On Linux, farm route
+      at loops 3571 and 6000: D24 vs D32 differ by 1.0% / 1.1% of pixels, the same as
+      two D24 runs differ from each other (0.9% / 1.1%): sky animation and HUD state,
+      no geometry. The draw path sets no depth bias, so the bias units don't matter.
+      Still to check against xemu on the Mac. Original item: `SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT` (3 uses) **doesn't
       exist on Apple GPUs**. Check `SDL_GPUTextureSupportsFormat` and fall back to
       `D32_FLOAT_S8_UINT`. The NV2A depth is 24-bit, so check every depth compare and
       the polygon offset/bias under the wider format against xemu.

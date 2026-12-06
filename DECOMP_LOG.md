@@ -1129,3 +1129,45 @@ opens SDL controllers and port 0 is now polled; untested because there is no pad
 attached here. `RECOMP_USB=1` remains unnecessary for this title — the overrides
 bypass the enumeration the USB path would otherwise have had to satisfy.
 
+
+## Step 16 — Windows and arm64 builds, from this machine (2026-12-07)
+
+Plans: `docs/release-builds-plan.md` (Windows), `docs/macos-build-plan.md` (macOS).
+
+**Windows.** `tools/windows/build.sh [--release]`: llvm-mingw 20261202 in podman,
+`-static`, one `.exe` importing only system DLLs. `tools/windows/wine_run.sh` runs it
+under the WineZGUI flatpak's Wine 11.0. Three things found only by running it:
+
+- Wine refuses `WriteProcessMemory` on a read-only page (error 998), so the opaque
+  register stores never landed, the fence latch never moved and the title froze in
+  `D3D_BlockOnTime` after 61 flips (the watchdog named it). Fallback:
+  `VirtualProtect` around the store.
+- Wine's X11 driver gives Vulkan FIFO only, which KWin holds to ~21 fps: the same cap
+  the native build had with vsync. Wine's Wayland driver gives MAILBOX: 60 fps on the
+  title. The Release build was no faster than `-O0` on X11, so 21 fps was never the code.
+- Asking SDL for every shader format let it pick Direct3D 12, where the SPIR-V-only
+  draw path has no shaders. The device is now created for SPIR-V first (Vulkan).
+
+Result under Wine (Release): title to Turnipseed Farm by scripted keys, 30 fps in the
+farm, no crash in 200 s; a `dah_recomp.exe` audio stream running in PipeWire.
+
+**arm64 (for macOS, no Mac here).** `tools/arm64/build.sh` cross-builds an arm64 Linux
+binary with clang; `tools/arm64/run.sh` runs it headless through qemu-aarch64. Under
+qemu the default span left the contiguous window to collide with the program's own
+libraries (`EEXIST`); `RECOMP_EXT_VMA=1` fixes it. 600 s, `-O0`: title, menus and save
+list drawn correctly by the CPU rasteriser, 0 shadow mismatches over the 565 readable
+routines that ran, no faults beyond the APU traps; only loop ~1130 was reached (qemu is
+slow). Release build, 2400 s: loop ~2330, route step 18 of 23, **in Turnipseed Farm**,
+the level and the player drawn correctly by the CPU rasteriser; 0 mismatches over 565
+routines, no `Warning:`/`WARNING`, no faults beyond the APU traps.
+
+**Main thread.** With a window, the guest now runs on a pthread and the main thread
+owns SDL (needed on macOS; Linux takes the same path). The guest's stack mapping
+landed on the contiguous window's host range on the second try, so the window path
+sets `RECOMP_EXT_VMA=1`. Two 300 s windowed farm-route runs: 0 mismatches, no
+warnings, screenshots within run-to-run variation.
+
+**MSL.** SPIRV-Cross (Apple builds, or `-DDAH_SPIRV_CROSS=ON`) translates the shaders
+for Metal; `DAH_GPU_MSL_CHECK=1` on Linux: 146 of 146 farm-route shaders translate.
+Its old `cmake_minimum_required` made `option()` drop our settings until
+`CMAKE_POLICY_DEFAULT_CMP0077 NEW` (configure's CMP0077 warning said so).

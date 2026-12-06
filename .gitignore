@@ -92,3 +92,7 @@ screenshots/
 # Tools for the prototype builds in references/old-builds: they carry names from the
 # 2004 dev build, whose legal status is undecided (docs/routines/README.md, Names)
 /scripts/old_builds/
+
+# Secrets: tokens and credentials never go in the repository.
+.env
+.env.*
