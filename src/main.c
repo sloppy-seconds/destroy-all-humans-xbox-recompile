@@ -117,11 +117,15 @@ extern ptrdiff_t g_xbox_mem_offset;
  *   entry_point 0x000B27BB, base 0x00010000, image_size 0x0028FEC0
  *   title "Destroy All Humans!", XDK 5849, internal codename "ufo"
  * Forward slashes on purpose: they work on both Windows and POSIX.
- * Run the executable from the project root so game_files/ resolves.
+ * Game and save folders: src/dah_paths.c (--game-disc, --save-dir, search order).
  */
 #define YOUR_GAME_ENTRY_POINT   0x000B27BB  /* XBE entry point VA */
-#define YOUR_GAME_XBE_PATH      "game_files/default.xbe"
-#define YOUR_GAME_DIR            "game_files"
+/* The game and save folders are resolved at start-up from the command line,
+ * settings and a search (src/dah_paths.c); game_files/ in the working
+ * directory is the last place looked. */
+#include "dah_paths.h"
+#define YOUR_GAME_XBE_PATH      dah_paths_xbe()
+#define YOUR_GAME_DIR           dah_paths_game_dir()
 
 /* ── Forward declarations ──────────────────────────────────── */
 
@@ -765,10 +769,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 #endif
 
     /* Step 1: Load XBE */
-    if (!load_xbe(YOUR_GAME_XBE_PATH, &xbe_data, &xbe_size)) {
-        MessageBoxA(NULL, "Failed to load default.xbe.\n"
-                    "Place the game files in the 'game' subdirectory.",
-                    "Recomp", MB_ICONERROR);
+    /* The bytes dah_paths checked, from the folder or out of the disc image. */
+    if (!dah_paths_take_xbe(&xbe_data, &xbe_size)
+            && !load_xbe(YOUR_GAME_XBE_PATH, &xbe_data, &xbe_size)) {
+        fprintf(stderr, "Failed to load %s\n", YOUR_GAME_XBE_PATH);
         return 1;
     }
     printf("XBE loaded: %zu bytes\n", xbe_size);
@@ -806,7 +810,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     /* Step 4: Set game directory for file I/O path translation */
     {
         extern void xbox_path_init(const char *game_dir, const char *save_dir);
-        xbox_path_init(YOUR_GAME_DIR, NULL);
+        xbox_path_init(YOUR_GAME_DIR, dah_paths_save_dir());
     }
 
     /* Step 5: Initialize kernel bridge (thunk table in Xbox memory) */
@@ -1201,8 +1205,13 @@ static int dah_guest_main(void)
 
 int main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    /* First: where the game and the saves are. Nothing else can start
+     * without them, and an error is best shown before the intro plays. */
+    {
+        int r = dah_paths_resolve(argc, argv);
+        if (r != 0)
+            return r == 2 ? 0 : r;      /* 2: --help */
+    }
 #ifndef _WIN32
     /* Before anything else: the intro runs in a child, so the game process
      * has not touched the GPU driver yet (src/dah_intro.c). */
