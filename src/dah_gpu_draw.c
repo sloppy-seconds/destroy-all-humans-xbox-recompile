@@ -320,11 +320,42 @@ static unsigned long ddg_levels_seen[16];
 static struct { uint32_t key; SDL_GPUSampler *s; } ddg_samp_cache[DDG_SAMP_CACHE];
 static int ddg_samp_cache_n;
 
+/* The F1 menu (src/dah_settings.c) changes anisotropy and trilinear from the
+ * window thread; the draw thread picks the change up here, before its next
+ * sampler, and empties the cache so every sampler is made again. SDL defers
+ * a released sampler's destruction until submitted work no longer uses it.
+ * Textures already made keep the mip levels they have: trilinear newly on
+ * reaches a texture with no chain at its next load. */
+static int ddg_filter_gen, ddg_filter_gen_seen, ddg_aniso_req, ddg_tri_req;
+
+void dah_gpu_draw_set_filtering(int aniso, int trilinear)
+{
+    __atomic_store_n(&ddg_aniso_req, aniso > 16 ? 16 : aniso, __ATOMIC_RELAXED);
+    __atomic_store_n(&ddg_tri_req, trilinear != 0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ddg_filter_gen, 1, __ATOMIC_RELEASE);
+}
+
+static void ddg_filter_pick_up(void)
+{
+    int g = __atomic_load_n(&ddg_filter_gen, __ATOMIC_ACQUIRE), i;
+    if (g == ddg_filter_gen_seen)
+        return;
+    ddg_filter_gen_seen = g;
+    ddg_aniso = __atomic_load_n(&ddg_aniso_req, __ATOMIC_RELAXED);
+    ddg_trilinear = __atomic_load_n(&ddg_tri_req, __ATOMIC_RELAXED);
+    for (i = 0; i < ddg_samp_cache_n; i++)
+        SDL_ReleaseGPUSampler(ddg_dev, ddg_samp_cache[i].s);
+    ddg_samp_cache_n = 0;
+    DDG_LOG("filtering now: anisotropic %d, trilinear %d (F1 menu)\n", ddg_aniso, ddg_trilinear);
+}
+
 static SDL_GPUSampler *ddg_sampler_for(const Nv2aTexture *t, int linear)
 {
     int u = t ? ddg_wrap_index(t->addr_u) : 0;
     int v = t ? ddg_wrap_index(t->addr_v) : 0;
     SDL_GPUSampler *s;
+
+    ddg_filter_pick_up();
 
     if (t && (ddg_mips || ddg_aniso > 1)) {
         static const SDL_GPUSamplerAddressMode modes[3] = {
@@ -4788,6 +4819,177 @@ int dah_gpu_draw_present_ready(void)
     return r;
 }
 
+/* Post-processing at present: window thread only (the menu runs there too). */
+static int ddg_post_read;
+static float ddg_post_fx, ddg_post_cas;
+
+void dah_gpu_draw_set_post(int fxaa, float cas)
+{
+    ddg_post_read = 1;
+    ddg_post_fx = fxaa ? 1.0f : 0.0f;
+    ddg_post_cas = cas < 0.0f ? 0.0f : cas > 1.0f ? 1.0f : cas;
+}
+
+/* The F1 menu's panel (src/dah_settings.c): an RGBA8 image drawn over the
+ * frame, centred and scaled by a whole number, blended by its alpha. Window
+ * thread only: the menu sets it from the event loop, the present pass draws
+ * it. NULL hides it. */
+static uint32_t *ddg_ov_px;
+static int ddg_ov_w, ddg_ov_h, ddg_ov_dirty;
+static SDL_GPUTexture *ddg_ov_tex;
+static SDL_GPUTransferBuffer *ddg_ov_tb;
+static int ddg_ov_tex_w, ddg_ov_tex_h;
+static SDL_GPUShader *ddg_ov_vs, *ddg_ov_fs;
+static SDL_GPUGraphicsPipeline *ddg_ov_pipe;
+static SDL_GPUTextureFormat ddg_ov_fmt = SDL_GPU_TEXTUREFORMAT_INVALID;
+
+static const char *ddg_ov_vs_src =
+    "#version 450\n"
+    "layout(location = 0) out vec2 vUV;\n"
+    "void main() {\n"
+    "    vec2 p = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));\n"
+    "    vUV = vec2(p.x, 1.0 - p.y);\n"
+    "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+static const char *ddg_ov_fs_src =
+    "#version 450\n"
+    "layout(location = 0) in vec2 vUV;\n"
+    "layout(location = 0) out vec4 oCol;\n"
+    "layout(set = 2, binding = 0) uniform sampler2D t;\n"
+    "void main() { oCol = texture(t, vUV); }\n";
+
+void dah_gpu_draw_overlay(const uint32_t *rgba, int w, int h)
+{
+    if (!rgba || w <= 0 || h <= 0) {
+        ddg_ov_w = ddg_ov_h = 0;
+        return;
+    }
+    if (w * h > ddg_ov_w * ddg_ov_h || !ddg_ov_px) {
+        uint32_t *n = (uint32_t *)realloc(ddg_ov_px, (size_t)w * h * 4);
+        if (!n)
+            return;
+        ddg_ov_px = n;
+    }
+    memcpy(ddg_ov_px, rgba, (size_t)w * h * 4);
+    ddg_ov_w = w;
+    ddg_ov_h = h;
+    ddg_ov_dirty = 1;
+}
+
+/* Before the present pass: the panel's pixels into its texture. */
+static void ddg_ov_upload(SDL_GPUCommandBuffer *cmd, SDL_GPUTextureFormat fmt)
+{
+    SDL_GPUCopyPass *cp;
+    void *map;
+
+    if (!ddg_ov_w)
+        return;
+    if (!ddg_ov_vs) {
+        int ubos = ddg_compile_ubos;
+        ddg_compile_ubos = 0;
+        if (!ddg_compile(SDL_GPU_SHADERSTAGE_VERTEX, ddg_ov_vs_src, 0, &ddg_ov_vs) ||
+            !ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, ddg_ov_fs_src, 1, &ddg_ov_fs))
+            ddg_ov_w = 0;           /* no menu, but the game goes on */
+        ddg_compile_ubos = ubos;
+        if (!ddg_ov_w)
+            return;
+    }
+    if (!ddg_ov_pipe || ddg_ov_fmt != fmt) {
+        SDL_GPUGraphicsPipelineCreateInfo ci;
+        SDL_GPUColorTargetDescription td;
+        if (ddg_ov_pipe)
+            SDL_ReleaseGPUGraphicsPipeline(ddg_dev, ddg_ov_pipe);
+        memset(&ci, 0, sizeof ci);
+        memset(&td, 0, sizeof td);
+        td.format = fmt;
+        td.blend_state.enable_blend = true;
+        td.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        td.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        td.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        td.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        td.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        td.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        ci.vertex_shader = ddg_ov_vs;
+        ci.fragment_shader = ddg_ov_fs;
+        ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+        ci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+        ci.target_info.color_target_descriptions = &td;
+        ci.target_info.num_color_targets = 1;
+        ddg_ov_pipe = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
+        ddg_ov_fmt = ddg_ov_pipe ? fmt : SDL_GPU_TEXTUREFORMAT_INVALID;
+        if (!ddg_ov_pipe) {
+            DDG_LOG("menu pipeline failed: %s\n", SDL_GetError());
+            ddg_ov_w = 0;
+            return;
+        }
+    }
+    if (!ddg_ov_dirty && ddg_ov_tex)
+        return;
+    if (!ddg_ov_tex || ddg_ov_tex_w != ddg_ov_w || ddg_ov_tex_h != ddg_ov_h) {
+        SDL_GPUTextureCreateInfo ti;
+        SDL_GPUTransferBufferCreateInfo bi;
+        if (ddg_ov_tex)
+            SDL_ReleaseGPUTexture(ddg_dev, ddg_ov_tex);
+        if (ddg_ov_tb)
+            SDL_ReleaseGPUTransferBuffer(ddg_dev, ddg_ov_tb);
+        memset(&ti, 0, sizeof ti);
+        ti.type = SDL_GPU_TEXTURETYPE_2D;
+        ti.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        ti.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        ti.width = (Uint32)ddg_ov_w; ti.height = (Uint32)ddg_ov_h;
+        ti.layer_count_or_depth = 1; ti.num_levels = 1;
+        memset(&bi, 0, sizeof bi);
+        bi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        bi.size = (Uint32)(ddg_ov_w * ddg_ov_h * 4);
+        ddg_ov_tex = SDL_CreateGPUTexture(ddg_dev, &ti);
+        ddg_ov_tb = SDL_CreateGPUTransferBuffer(ddg_dev, &bi);
+        if (!ddg_ov_tex || !ddg_ov_tb) {
+            DDG_LOG("menu texture failed: %s\n", SDL_GetError());
+            ddg_ov_w = 0;
+            return;
+        }
+        ddg_ov_tex_w = ddg_ov_w;
+        ddg_ov_tex_h = ddg_ov_h;
+    }
+    /* cycle: the previous upload may still be in flight */
+    if (!(map = SDL_MapGPUTransferBuffer(ddg_dev, ddg_ov_tb, true)))
+        return;
+    memcpy(map, ddg_ov_px, (size_t)ddg_ov_w * ddg_ov_h * 4);
+    SDL_UnmapGPUTransferBuffer(ddg_dev, ddg_ov_tb);
+    cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_UploadToGPUTexture(cp,
+        &(SDL_GPUTextureTransferInfo){ .transfer_buffer = ddg_ov_tb },
+        &(SDL_GPUTextureRegion){ .texture = ddg_ov_tex, .w = (Uint32)ddg_ov_w,
+                                 .h = (Uint32)ddg_ov_h, .d = 1 }, true);
+    SDL_EndGPUCopyPass(cp);
+    ddg_ov_dirty = 0;
+}
+
+/* In the present pass, after the frame: the panel, centred. */
+static void ddg_ov_draw(SDL_GPURenderPass *rp, uint32_t dw, uint32_t dh)
+{
+    uint32_t k, sw, sh;
+    if (!ddg_ov_w || !ddg_ov_tex || !ddg_ov_pipe || !ddg_p_samp[0] ||
+        ddg_ov_tex_w != ddg_ov_w || ddg_ov_tex_h != ddg_ov_h)
+        return;
+    /* the largest whole scale that keeps the panel within 80% of the window */
+    k = (uint32_t)((dw * 4 / 5) / (uint32_t)ddg_ov_w);
+    if ((uint32_t)((dh * 4 / 5) / (uint32_t)ddg_ov_h) < k)
+        k = (uint32_t)((dh * 4 / 5) / (uint32_t)ddg_ov_h);
+    if (k < 1) k = 1;
+    if (k > 4) k = 4;
+    sw = (uint32_t)ddg_ov_w * k;
+    sh = (uint32_t)ddg_ov_h * k;
+    SDL_SetGPUViewport(rp, &(SDL_GPUViewport){
+        .x = (float)(((int)dw - (int)sw) / 2), .y = (float)(((int)dh - (int)sh) / 2),
+        .w = (float)sw, .h = (float)sh, .min_depth = 0.0f, .max_depth = 1.0f });
+    SDL_BindGPUGraphicsPipeline(rp, ddg_ov_pipe);
+    SDL_BindGPUFragmentSamplers(rp, 0, &(SDL_GPUTextureSamplerBinding){
+        .texture = ddg_ov_tex, .sampler = ddg_p_samp[0] }, 1);
+    SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+}
+
 /* Window thread: draw the newest published frame into the swapchain image,
  * letterboxed to dw x dh. The caller submits `cmd` and then calls
  * dah_gpu_draw_present_done. Returns 0 if nothing was drawn (the pass still
@@ -4840,21 +5042,19 @@ int dah_gpu_draw_present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swap,
         u.on[0] = ddg_p_lut_on[i] ? 1.0f : 0.0f;
         {
             /* DAH_GPU_FXAA=1, DAH_GPU_CAS=0..1 (sharpening strength). Off by
-             * default; tools/play.sh turns them on. */
-            static int read; static float fx, cs;
-            if (!read) {
+             * default; the F1 menu changes them (dah_gpu_draw_set_post). */
+            if (!ddg_post_read) {
                 const char *e = getenv("DAH_GPU_FXAA"), *c = getenv("DAH_GPU_CAS");
-                fx = e && e[0] && e[0] != '0' ? 1.0f : 0.0f;
-                cs = c && c[0] ? (float)atof(c) : 0.0f;
-                cs = cs < 0.0f ? 0.0f : cs > 1.0f ? 1.0f : cs;
-                read = 1;
+                ddg_post_read = 1;
+                dah_gpu_draw_set_post(e && e[0] && e[0] != '0', c && c[0] ? (float)atof(c) : 0.0f);
             }
-            u.on[1] = fx;
-            u.on[2] = cs;
+            u.on[1] = ddg_post_fx;
+            u.on[2] = ddg_post_cas;
         }
         SDL_PushGPUFragmentUniformData(cmd, 0, &u, sizeof u);
     } else
         i = -1;
+    ddg_ov_upload(cmd, fmt);
     memset(&ct, 0, sizeof ct);
     ct.texture = swap;
     ct.load_op = SDL_GPU_LOADOP_CLEAR;
@@ -4880,8 +5080,10 @@ int dah_gpu_draw_present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swap,
             .sampler = ddg_p_samp[(fw == w && fh == h) ? 0 : 1] }, 1);
         SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
     }
-    if (rp)
+    if (rp) {
+        ddg_ov_draw(rp, dw, dh);
         SDL_EndGPURenderPass(rp);
+    }
     return i >= 0;
 }
 

@@ -9,8 +9,12 @@ losing the ability to check it against the console.
    default build, the headless verification runs (`tools/verify_readable.sh`) and every
    xemu comparison run with all of them off. A regression must stay visible as a
    difference from xemu, which only works if the comparison path doesn't move.
-2. **`tools/play.sh` turns them on**, for playing. One place to see what "enhanced"
-   means.
+2. **Interactive play turns them on**: since 12-07 the defaults live in the binary
+   (`src/dah_settings.c`) and the F1 menu changes them, saved in `settings.ini`. They
+   apply only to an interactive run on the GPU path (`DAH_GPU_SDL3` and
+   `DAH_GPU_DRAW` on, no `RECOMP_HEADLESS` or `DAH_GPU_NOWIN`), and never when
+   `DAH_ENHANCE=0` (`ENHANCE=0 tools/play.sh`). A variable already in the
+   environment always wins. Scripts and headless runs are untouched.
 3. **Accuracy fixes come before enhancements.** Where the console does something we
    don't do yet (mipmaps, below), we fix that first, on by default, and verify it
    against xemu like any other renderer fix.
@@ -25,6 +29,9 @@ route (`tools/verify_readable.sh`), 300 s, shadow mode, 0 mismatches and 0 `Warn
 lines**, unless a line says otherwise. Runs: `/var/tmp/dah-mips1` (phase 0 default),
 `dah-gfx-off2` (every switch off, final build), `dah-gfx-enh` (2x + aniso),
 `dah-gfx-all` (2x + MSAA 4 + aniso 16 + trilinear + LOD bias 2, `DAH_READABLE=on`).
+
+`play.sh` column: the interactive default (`src/dah_settings.c`, F1 menu "D"), which
+`play.sh` used to set itself before 12-07.
 
 | switch | default | `play.sh` | state |
 |---|---|---|---|
@@ -198,3 +205,25 @@ Changes inside the game's code, which the readable C makes possible.
 | 3 MSAA | needs 2's per-target bookkeeping | medium |
 | 4 post-processing | independent, can go any time | small to medium |
 | 5 LOD bias | game-side, needs reverse engineering | unknown |
+
+## The F1 menu (2026-12-07)
+
+`src/dah_settings.c` holds the settings table (key in `settings.ini`, the variable
+it feeds, the options, the interactive default) and the menu. At start-up, for an
+interactive GPU run, every variable not already set is set from `settings.ini` or
+the default; everything downstream still reads the environment. The menu draws an
+RGBA panel on the CPU with a public-domain 8x8 font (`src/dah_font8x8.h`) and the
+present pass blends it over the frame (`dah_gpu_draw_overlay`).
+
+| setting | applies |
+|---|---|
+| anisotropic, trilinear | next draw: the draw thread empties its sampler cache (`ddg_filter_pick_up`). Textures already made keep their mip levels; trilinear newly on reaches a chainless texture at its next load |
+| FXAA, sharpening | next present |
+| detail distance | next frame: `dah_lod_bias`. The two detail-level routines run readable whenever `DAH_LOD_BIAS` is set, 1 included, so the menu can change it |
+| resolution, MSAA, widescreen | next start (render targets and the console's video flags are fixed at boot); the menu marks a changed one "restart" |
+
+Checked 12-07, windowed (desktop captures): the panel draws upright and centred,
+values change and are saved, a changed MSAA is marked; a fresh start used the saved
+MSAA 8 and detail 1.5; `DAH_GPU_MSAA=2` on the command line won over the file;
+`ENHANCE=0` and a headless run read nothing. `DAH_KEYS` accepts `f1` and drives the
+menu (arrows, `escape`, `d` while it is open) for scripted checks.

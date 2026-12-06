@@ -47,6 +47,9 @@ void dah_gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b);
 int  dah_gpu_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *b);
 void dah_gpu_draw_vsh_toggle(void);
 void dah_readable_summary(void);
+int  dah_settings_available(void);   /* src/dah_settings.c: the F1 menu */
+int  dah_settings_menu_open(void);
+int  dah_settings_key(int mk);
 void dah_gpu_draw_zalias_toggle(void);
 int  dah_gpu_draw_publish(uint32_t va, const uint8_t *lut);
 int  dah_gpu_draw_present_ready(void);
@@ -647,6 +650,7 @@ static int vk_from_name(const char *name)
         { "z", 0x5A }, { "x", 0x58 }, { "a", 0x41 }, { "b", 0x42 },
         { "y", 0x59 }, { "c", 0x43 }, { "v", 0x56 }, { "start", XBOX_VK_RETURN },
         { "backspace", 0x08 }, { "back", 0x08 },        /* BACK: objectives menu */
+        { "f1", -1 }, { "d", 0x44 },                    /* f1: the settings menu */
     };
     size_t i;
     for (i = 0; i < sizeof t / sizeof t[0]; i++)
@@ -712,8 +716,28 @@ static void keys_apply(unsigned long now_ms)
     for (i = 0; i < s_nkeys; i++) {
         int want = (long)now_ms >= s_keys[i].on && (long)now_ms < s_keys[i].off;
         if (want != s_keys[i].down) {
+            int vk = s_keys[i].vk, mk = 0;
             s_keys[i].down = want;
-            xbox_InputKeySet(s_keys[i].vk, want);
+            /* f1, and the arrows, escape and d while the menu is open, go to
+             * the F1 menu as a real key would (pump_keys). */
+            if (vk < 0 || dah_settings_menu_open()) {
+                switch (vk) {
+                case -1: mk = 1; break;
+                case 0x26: mk = 2; break;
+                case 0x28: mk = 3; break;
+                case 0x25: mk = 4; break;
+                case 0x27: mk = 5; break;
+                case 0x1B: mk = 6; break;
+                case 0x44: mk = 7; break;
+                default: break;
+                }
+                if (want && mk)
+                    dah_settings_key(mk);
+                fprintf(stderr, "[GPU] scripted key %d for the menu %s at %lums\n",
+                        mk, want ? "down" : "up", now_ms);
+                continue;
+            }
+            xbox_InputKeySet(vk, want);
             fprintf(stderr, "[GPU] scripted key vk=0x%X %s at %lums\n",
                     s_keys[i].vk, want ? "down" : "up", now_ms);
         }
@@ -727,6 +751,44 @@ static void pump_keys(void)
         if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP) {
             int vk = sdl_vk(ev.key.key);
             static int seen;
+            static unsigned char down[256];   /* keys held down in the game */
+            /* The F1 settings menu (src/dah_settings.c). While it is open it
+             * takes every key; the keys the game was holding are let go
+             * when it opens, so nothing stays pressed underneath. */
+            if (ev.type == SDL_EVENT_KEY_DOWN && dah_settings_available()) {
+                int mk = 0, was_open = dah_settings_menu_open();
+                switch (ev.key.key) {
+                case SDLK_F1:     mk = 1; break;
+                case SDLK_UP:     mk = 2; break;
+                case SDLK_DOWN:   mk = 3; break;
+                case SDLK_LEFT:   mk = 4; break;
+                case SDLK_RIGHT:  mk = 5; break;
+                case SDLK_ESCAPE: mk = 6; break;
+                case SDLK_D:      mk = 7; break;
+                default: break;
+                }
+                if (mk == 1 && ev.key.repeat)
+                    continue;               /* F1 held: neither menu nor game */
+                if (mk == 1 || was_open) {
+                    if (mk)
+                        dah_settings_key(mk);
+                    if (!was_open) {
+                        int k;
+                        for (k = 0; k < 256; k++)
+                            if (down[k]) {
+                                xbox_InputKeySet(k, 0);
+                                down[k] = 0;
+                            }
+                    }
+                    continue;
+                }
+                if (was_open)
+                    continue;
+            } else if (ev.type == SDL_EVENT_KEY_UP && dah_settings_menu_open()) {
+                continue;
+            }
+            if (vk > 0 && vk < 256)
+                down[vk] = ev.type == SDL_EVENT_KEY_DOWN;
             if (!seen++) {
                 fprintf(stderr, "[GPU] first key event: keycode 0x%X -> vk 0x%X (%s)\n",
                         (unsigned)ev.key.key, vk,

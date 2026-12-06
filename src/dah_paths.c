@@ -313,42 +313,82 @@ static int use_disc_image(const char *iso)
     return 1;
 }
 
-/* ── settings.ini (one line: game_disc=<path>) ─────────────── */
+/* ── settings.ini: key=value lines ────────────────────────────
+ * game_disc=<path> is written here; the graphics settings (src/dah_settings.c)
+ * share the file. Setting one key keeps every other line as it was. */
 
 static void settings_path(char *out) { join(out, s_data_dir, "settings.ini"); }
 
-static int settings_get_disc(char *out)
+int dah_paths_setting_get(const char *key, char *out, size_t n)
 {
     char p[PATH_LEN], *text, *line;
+    size_t kl = strlen(key);
+    int found = 0;
+    if (!s_data_dir[0] || !n)
+        return 0;
     settings_path(p);
     text = SDL_LoadFile(p, NULL);
     if (!text)
         return 0;
-    line = strstr(text, "game_disc=");
-    if (line) {
-        char *end;
-        line += strlen("game_disc=");
-        end = strpbrk(line, "\r\n");
-        if (end)
-            *end = '\0';
-        SDL_strlcpy(out, line, PATH_LEN);
+    for (line = text; line && *line; ) {
+        char *next = strpbrk(line, "\r\n");
+        if (next)
+            *next++ = '\0';
+        if (!strncmp(line, key, kl) && line[kl] == '=') {
+            SDL_strlcpy(out, line + kl + 1, n);
+            found = 1;          /* the last one wins */
+        }
+        line = next;
+        while (line && (*line == '\r' || *line == '\n'))
+            line++;
     }
     SDL_free(text);
-    return line && out[0];
+    return found && out[0];
 }
 
-static void settings_set_disc(const char *disc)
+int dah_paths_setting_set(const char *key, const char *value)
 {
-    char p[PATH_LEN], text[PATH_LEN + 32];
+    char p[PATH_LEN], *text, *line, *buf;
+    size_t kl = strlen(key), len = 0, cap;
     SDL_IOStream *w;
+    int ok = 0;
+    if (!s_data_dir[0])
+        return 0;
     settings_path(p);
-    SDL_snprintf(text, sizeof text, "game_disc=%s\n", disc);
+    text = SDL_LoadFile(p, NULL);
+    cap = (text ? strlen(text) : 0) + kl + strlen(value) + 4;
+    buf = SDL_malloc(cap);
+    if (!buf) {
+        SDL_free(text);
+        return 0;
+    }
+    for (line = text; line && *line; ) {
+        char *next = strpbrk(line, "\r\n");
+        if (next)
+            *next++ = '\0';
+        if (line[0] && !(!strncmp(line, key, kl) && line[kl] == '=')) {
+            size_t l = strlen(line);
+            memcpy(buf + len, line, l);
+            len += l;
+            buf[len++] = '\n';
+        }
+        line = next;
+        while (line && (*line == '\r' || *line == '\n'))
+            line++;
+    }
+    len += (size_t)SDL_snprintf(buf + len, cap - len, "%s=%s\n", key, value);
     w = SDL_IOFromFile(p, "wb");
     if (w) {
-        SDL_WriteIO(w, text, strlen(text));
-        SDL_CloseIO(w);
+        ok = SDL_WriteIO(w, buf, len) == len;
+        ok = SDL_CloseIO(w) && ok;
     }
+    SDL_free(buf);
+    SDL_free(text);
+    return ok;
 }
+
+static int settings_get_disc(char *out) { return dah_paths_setting_get("game_disc", out, PATH_LEN); }
+static void settings_set_disc(const char *disc) { dah_paths_setting_set("game_disc", disc); }
 
 /* ── resolving the game ────────────────────────────────────── */
 

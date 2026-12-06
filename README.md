@@ -181,6 +181,14 @@ window and frame pacing on. `build/dah_recomp --help` lists the arguments
 | `tools/bench_farm.sh` | reaches the farm and reports frame rate and crashes |
 | `tools/verify_readable.sh <dir> <secs>` | headless farm route with the shadow harness and screenshots |
 
+**Graphics settings: press `F1` in the game window.** The menu sets internal
+resolution, MSAA, anisotropic and trilinear filtering, FXAA, sharpening, detail
+distance and widescreen. Choices are saved to `settings.ini` in the data folder (next
+to `saves/`). Filtering, post-processing and detail distance change immediately;
+resolution, MSAA and widescreen take effect at the next start. A variable on the
+command line (`DAH_GPU_RES_SCALE=4 tools/play.sh`) wins over the saved choice, and
+`ENHANCE=0 tools/play.sh` shows the console's own picture.
+
 Diagnostics and environment switches are documented in [`docs/`](docs/), starting from
 the index in [`AGENTS.md`](AGENTS.md).
 
@@ -198,6 +206,10 @@ Keyboard, from the toolkit's mapping:
 | D-pad / menus | Arrow keys |
 | START / BACK | `Enter` / `Backspace` |
 | Left / right stick click | `Shift` / `Ctrl` |
+
+Window keys: `F1` graphics menu (arrows to choose and change, `D` defaults, `F1` or
+`Esc` to close; the game keeps running and gets no keys while it is open), `F12`
+screenshot to `screenshots/`.
 
 From `third_party/xboxrecomp/src/input/keyboard.c`. This is a development mapping,
 not a designed keyboard-and-mouse scheme.

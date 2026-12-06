@@ -37,24 +37,22 @@
 #
 # Widescreen: RECOMP_VIDEO_WIDESCREEN=1 sets the console's "widescreen TV" bit, so the
 # title renders anamorphic 16:9 into its 640x480 frame (sub_000E06F0 stores 4:3 / 16:9).
-# The frame must be stretched to 16:9 to look right. WIDESCREEN=0 turns it off.
+# The frame must be stretched to 16:9 to look right. On unless the F1 menu says off;
+# WIDESCREEN=0 or 1 here overrides it.
 #
 KEY=${KEY-}
 #
-# Graphics enhancements (docs/graphics-improvement-plan.md). Each is off in every
-# other script, so verification runs and xemu comparisons see the console's output.
-# ENHANCE=0 turns them all off; any one can be overridden in the environment.
+# Graphics settings: F1 in the game window opens the menu, and choices are saved
+# in settings.ini (src/dah_settings.c, docs/graphics-improvement-plan.md). A
+# variable set here or on the command line wins over the saved choice, e.g.
+#   DAH_GPU_RES_SCALE=4 tools/play.sh
+# ENHANCE=0 ignores settings.ini and shows the console's own output.
 #   DAH_GPU_RES_SCALE  internal resolution, 1-4 x 640x480     DAH_GPU_MSAA  2/4/8 samples
 #   DAH_GPU_ANISO      anisotropic filtering, up to 16        DAH_GPU_TRILINEAR  mip chains
 #   DAH_GPU_FXAA       edge smoothing at present              DAH_GPU_CAS   sharpening 0-1
-#   DAH_LOD_BIAS       detail levels: 2 = high-detail models one octave further out.
-#                      Experimental, off: it also thins the objective beam (the plan, phase 5)
-if [ "${ENHANCE:-1}" = 1 ]; then
-  : "${DAH_GPU_RES_SCALE:=2}" "${DAH_GPU_MSAA:=4}" "${DAH_GPU_ANISO:=16}"
-  : "${DAH_GPU_TRILINEAR:=1}" "${DAH_GPU_FXAA:=0}" "${DAH_GPU_CAS:=0.4}" "${DAH_LOD_BIAS:=1}"
-  export DAH_GPU_RES_SCALE DAH_GPU_MSAA DAH_GPU_ANISO DAH_GPU_TRILINEAR DAH_GPU_FXAA \
-         DAH_GPU_CAS DAH_LOD_BIAS
-fi
+#   DAH_LOD_BIAS       detail distance: 2 = high-detail models one octave further out
+#                      (also thins the objective beam: the plan, phase 5)
+[ "${ENHANCE:-1}" = 0 ] && export DAH_ENHANCE=0
 #
 # Never set RECOMP_VBLANK=paced: it freezes flips at 0.00 fps through Wayland occlusion.
 #
@@ -70,7 +68,7 @@ echo "launching; log at $LOG"
 exec env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
   SDL_VIDEODRIVER=wayland SDL_ASSERT=ignore \
   DAH_GPU_SDL3=1 DAH_GPU_DRAW=${GPU_DRAW:-1} \
-  RECOMP_VIDEO_WIDESCREEN=${WIDESCREEN:-1} \
+  ${WIDESCREEN:+RECOMP_VIDEO_WIDESCREEN=$WIDESCREEN} \
   RECOMP_VBLANK=immediate RECOMP_KEY_PRESS="$KEY" \
   ${EXTRA_ENV:-} \
   DAH_INTRO=0 ./build/dah_recomp 2>&1 | tee "$LOG"

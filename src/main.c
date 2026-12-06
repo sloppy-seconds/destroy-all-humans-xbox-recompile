@@ -1212,6 +1212,12 @@ int main(int argc, char **argv)
         if (r != 0)
             return r == 2 ? 0 : r;      /* 2: --help */
     }
+    /* The graphics settings (settings.ini, the F1 menu), as environment
+     * variables for everything that reads them: src/dah_settings.c. */
+    {
+        extern void dah_settings_startup(void);
+        dah_settings_startup();
+    }
 #ifndef _WIN32
     /* Before anything else: the intro runs in a child, so the game process
      * has not touched the GPU driver yet (src/dah_intro.c). */

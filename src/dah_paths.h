@@ -19,4 +19,11 @@ const char *dah_paths_save_dir(void);   /* the emulated hard disk: saves, title 
  * from the folder or from the disc image. Returns 0 if there is none. */
 int dah_paths_take_xbe(void **data, size_t *size);
 
+/* settings.ini in the per-user data folder (or the portable folder):
+ * key=value lines. Usable once dah_paths_resolve has run. get returns 1 and
+ * the value if the key is there with a value; set rewrites the file keeping
+ * every other key, and returns 1 if it was written. */
+int dah_paths_setting_get(const char *key, char *out, size_t n);
+int dah_paths_setting_set(const char *key, const char *value);
+
 #endif

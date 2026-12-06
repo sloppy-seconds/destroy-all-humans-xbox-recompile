@@ -2554,11 +2554,13 @@ static void init_mode(void)
     {
         /* DAH_LOD_BIAS: the detail-level routines run readable, biased
          * (small.c). Not in shadow mode: a biased result is a deliberate
-         * mismatch, and the shadow run is the proof that nothing else is. */
+         * mismatch, and the shadow run is the proof that nothing else is.
+         * Set at all (1 included), the two routines run readable, so the F1
+         * menu (src/dah_settings.c) can change dah_lod_bias while playing. */
         extern float dah_lod_bias;
         const char *lb = getenv("DAH_LOD_BIAS");
         float b = lb && lb[0] ? (float)atof(lb) : 1.0f;
-        if (b > 0.0f && b != 1.0f) {
+        if (lb && lb[0] && b > 0.0f) {
             if (s_mode == MODE_SHADOW) {
                 fprintf(stderr, "[READABLE] DAH_LOD_BIAS ignored in shadow mode\n");
             } else {
