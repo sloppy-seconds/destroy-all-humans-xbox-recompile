@@ -83,3 +83,7 @@ screenshots/
 
 # Render-target / frame dumps written to the working directory by debug runs
 /*.ppm
+
+# Tools for the prototype builds in references/old-builds: they carry names from the
+# 2004 dev build, whose legal status is undecided (docs/routines/README.md, Names)
+/scripts/old_builds/
