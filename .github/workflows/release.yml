@@ -1,0 +1,135 @@
+# Release builds for Linux, Windows and macOS.
+#
+# Publishing a GitHub release builds all three and attaches them to it. Run it
+# by hand (Actions -> release -> Run workflow) to get the same archives as
+# workflow artifacts without a release.
+#
+# Each platform is its own job: one failing does not hold back the others.
+# What each one targets and why: docs/release-builds-plan.md. Packaging (binary,
+# licences, player README): tools/release/package.sh. No job needs the game:
+# the translated code is in the repository (src/recomp/gen) and players bring
+# their own disc.
+name: release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # gh release upload
+
+env:
+  VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || format('dev-{0}', github.sha) }}
+
+jobs:
+  linux:
+    # Built on Ubuntu 22.04 (glibc 2.35), so it runs on that and anything newer:
+    # current Fedora, Arch, Debian 12, SteamOS 3. The dev machine's GCC 16 /
+    # glibc 2.44 build would not. Clang 20 from apt.llvm.org for C23 #embed (the
+    # intro); SDL's back ends are loaded at run time, only their headers are
+    # needed here.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Toolchain and SDL back-end headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build ffmpeg zip \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
+            libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols libdecor-0-dev libegl-dev \
+            libpipewire-0.3-dev libpulse-dev libasound2-dev libudev-dev libdbus-1-dev
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 20
+      - name: Configure
+        run: |
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Check the binary's dependencies
+        run: |
+          ldd build/dah_recomp
+          # Only libc, libm, the loader and (on older glibc) libpthread/libdl/librt.
+          if ldd build/dah_recomp | grep -vE 'linux-vdso|ld-linux|lib(c|m|pthread|dl|rt)\.so' ; then
+            echo "::error::unexpected shared library"; exit 1; fi
+          # Newest glibc symbol version used: must not exceed the build base (2.35).
+          # 2>/dev/null: 22.04's binutils warns about clang 20's DWARF 5 forms in
+          # the debug sections, which the package strips anyway.
+          v=$(objdump -T build/dah_recomp 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+          echo "newest glibc symbol: $v"
+          [ "$(printf '%s\nGLIBC_2.35\n' "$v" | sort -V | tail -1)" = GLIBC_2.35 ] ||
+            { echo "::error::needs $v, newer than the 2.35 base"; exit 1; }
+      - name: Package
+        run: echo "PKG=$(tools/release/package.sh linux build "$VERSION")" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: "${{ env.PKG }}" }
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release upload "$VERSION" "$PKG" --clobber
+
+  windows:
+    # Cross-compiled with llvm-mingw in the same container the Windows build was
+    # developed and Wine-tested in (tools/windows/Containerfile): one static .exe.
+    # Not yet in this build: disc images (play from an extracted disc folder),
+    # the intro. See docs/release-builds-plan.md, Windows, To do.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build image
+        run: docker build -t dah-win-builder -f tools/windows/Containerfile tools/windows
+      - name: Build
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" -w /src dah-win-builder bash -c '
+            cmake -G Ninja -B build-win-rel -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/x86_64-w64-mingw32.cmake &&
+            cmake --build build-win-rel -j"$(nproc)"'
+      - name: Package
+        run: |
+          # Strip in the container (the mingw binutils live there); archive here.
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" -w /src dah-win-builder \
+            x86_64-w64-mingw32-strip build-win-rel/dah_recomp.exe
+          echo "PKG=$(STRIP=true tools/release/package.sh windows build-win-rel "$VERSION")" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: "${{ env.PKG }}" }
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release upload "$VERSION" "$PKG" --clobber
+
+  macos:
+    # Apple Silicon. UNTESTED on real hardware: the macOS port so far was built
+    # and run as arm64 Linux (docs/macos-build-plan.md); this job is its first
+    # native build. Metal through SDL3 + SPIRV-Cross; ad hoc signed, not
+    # notarised, so Gatekeeper asks once (right-click -> Open).
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Tools
+        run: brew install ninja ffmpeg
+      - name: Configure
+        run: cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j"$(sysctl -n hw.ncpu)"
+      - name: Check the binary's dependencies
+        run: |
+          otool -L build/dah_recomp
+          if otool -L build/dah_recomp | tail -n +2 | grep -vE '^\s*/(usr/lib|System/Library)/'; then
+            echo "::error::links a library outside the system"; exit 1; fi
+      - name: Package
+        run: echo "PKG=$(tools/release/package.sh macos build "$VERSION")" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with: { name: macos, path: "${{ env.PKG }}" }
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release upload "$VERSION" "$PKG" --clobber

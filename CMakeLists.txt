@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.24)  # FetchContent DOWNLOAD_EXTRACT_TIMESTAMP (cmake/dah_bundled_deps.cmake)
 
 # ============================================================================
 # Destroy All Humans! - Static Recompilation
