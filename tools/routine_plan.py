@@ -191,6 +191,8 @@ def fmt_line(r, sec, gname, entry, cov):
         v = entry.get("verified")
         if v:
             status += " (%s calls, %s s, %s)" % ("{:,}".format(v["calls"]), v["window_s"], v["route"])
+        if entry.get("grade"):
+            status += " · grade **%s**" % entry["grade"]
     return ("- %s **0x%08X**%s · %s · %d B / %d insns · %s · %s · callers %d%s · [gen](../../src/recomp/gen/%s#L%d)%s"
             % (MARK[st], r["va"], name, r["tier"], r["bytes"], r["insns"], cc, ", ".join(flags),
                r["callers"], hit, r["file"], r["line"], status))
@@ -299,9 +301,16 @@ def write_readme(rows, summary, tier_tot, state_tot, cov, ghidra, man, secs, cov
             "{:,}".format(cov.get(r["va"], 0)) if cov is not None else "?",
             r["file"], r["line"], r["file"], r["line"]))
     total = len(rows)
-    counts = ("%d routines lifted · readable C: %d verified, %d written, %d claimed · "
+    grades = defaultdict(int)
+    for e in man.values():
+        if e.get("grade"):
+            grades[e["grade"]] += 1
+    gradenote = (" (readability: %s, from `tools/routine_grade.py --write`)"
+                 % ", ".join("%s %d" % (g, grades[g]) for g in ("R1", "R2", "R3?", "R3") if grades[g])
+                 if grades else "")
+    counts = ("%d routines lifted · readable C: %d verified%s, %d written, %d claimed · "
               "game-side tiers (.text and other non-library sections): %s"
-              % (total, state_tot["verified"], state_tot["written"], state_tot["claimed"],
+              % (total, state_tot["verified"], gradenote, state_tot["written"], state_tot["claimed"],
                  ", ".join("%s %d" % (t, tier_tot[t]) for t in sorted(tier_tot))))
     covnote = ("Coverage from: " + ", ".join("`%s`" % os.path.relpath(p, ROOT) if p.startswith(ROOT)
                                              else "`%s`" % p for p in cov_paths)

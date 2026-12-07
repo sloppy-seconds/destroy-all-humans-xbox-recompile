@@ -8,6 +8,11 @@ behaviour as the generated C (results, memory writes, x87 rounding, quirks), wri
 a person would write it, with real types and names, and **proven equal by the shadow
 harness** on real gameplay, not by reading it twice.
 
+Proven equal is half of it. The other half is the **readability standard** below: the
+bar is code a lead games programmer would be proud to put their name on, not commented
+disassembly. A routine that passes the harness but reads like the lifted C is verified,
+not finished.
+
 Any agent or person can pick a routine, claim it, do it, verify it and mark it done, without
 coordinating beyond the claim. This file is the procedure; the checklist files are the
 inventory.
@@ -19,7 +24,10 @@ inventory.
 Copy this checklist into your notes for each routine. A routine is **done** only when every
 box is ticked.
 
-- [ ] **1. Pick.** Take an unclaimed line, preferring this order: T1 before T2 before T3;
+- [ ] **1. Pick.** Prefer a **whole class or subsystem** over a scattered routine: a
+      struct and all the methods that touch it, done together, are what make names and
+      field names knowable (a lone leaf only ever learns "the dword at +0x0C"). Within
+      that, take an unclaimed line in this order: T1 before T2 before T3;
       a routine whose callees are already done before one whose callees are not (bottom-up
       keeps every readable routine calling readable routines); a routine the coverage route
       calls (`route calls` > 0) before one it never calls -- a routine no route reaches
@@ -37,7 +45,8 @@ box is ticked.
 - [ ] **4. Name it.** Pick an honest descriptive name of our own (`string_crc`,
       `rng_below`). See **Names** below: no names from the 2004 dev build in anything
       committed.
-- [ ] **5. Write it.** In `src/readable/<topic>.c` (group related routines: all of one
+- [ ] **5. Write it** to the **readability standard** below (read it once before your
+      first routine). In `src/readable/<topic>.c` (group related routines: all of one
       class's methods in one file). Three parts:
       - the **readable function**: plain C on typed structs, `GUEST(type, va)` to reach
         guest memory, no `g_eax`/`g_esp` register globals. Structs get field names for what
@@ -88,7 +97,14 @@ box is ticked.
       channel your routine uses (wrong result kind, missing `writes`) -- fix that first.
 - [ ] **11. Alive with it on.** A `DAH_READABLE=on` run of the same route reaches the same
       place (compare a `DAH_SHOT_LOOP` screenshot with a shadow-mode one).
-- [ ] **12. Record and mark done.** `tools/routine_plan.py record <run>/log --route <name>
+- [ ] **12. Readability review.** Read the readable function cold, without the lifted C
+      beside it, and go through the **review checklist** at the end of the standard. Fix
+      what fails and re-run step 9 (a refactor can break equivalence; the harness is the
+      net). Then `tools/routine_grade.py --va 0xVA` runs the mechanical checks. When it
+      says `R3?`, a person who has read the routine cold records the review with
+      `tools/routine_grade.py review 0xVA --by <who>`. R3 is the target; R2 is acceptable
+      only with a note in the `summary` saying what is still unknown.
+- [ ] **13. Record and mark done.** `tools/routine_plan.py record <run>/log --route <name>
       --window <secs>` stores the evidence in the manifest (state `verified`); regenerate;
       commit the source, registry, CMake, manifest and checklist together. Commit message:
       `readable: <name> (0xVA) -- <N> calls, 0 mismatches, <route> <secs> s`.
@@ -97,6 +113,170 @@ If shadow mode reports mismatches: the report prints the entry registers and bot
 The generated C is right by definition (it is what the game runs); find what your version
 does differently. A mismatch you cannot explain is not "close enough": leave the state at
 `written` and write what you found in the manifest `summary`.
+
+## The readability standard
+
+The test: a lead programmer who has never seen the lifted code opens the file and
+understands what each routine does, for which object, and why -- and would accept it in a
+code review on a shipping game. Faithfulness is not traded for this: every quirk stays.
+What changes is where things live and what they are called.
+
+### Two layers, kept apart
+
+Every routine has a **readable function** and a **glue** function. They do different jobs
+and must not leak into each other.
+
+- **The readable function is game code.** Typed parameters (`Actor *actor`, `float dt`),
+  struct fields, named constants, a typed return value. It never touches `g_eax`, `g_ecx`,
+  `g_edx`, `g_esp` or the x87 stack, and never mentions a register, an instruction or a
+  flag. If you could not paste it into a C codebase that has never heard of the Xbox, it
+  is not finished.
+- **The glue is the calling convention.** Arguments from `g_ecx` / `guest_arg(i)`, the
+  result to `g_eax` / `guest_return_st0()`, the pop, and *all* register residue the
+  original leaves behind (a status word in eax, a pointer's upper bits under `al`, a
+  value left in ecx that a caller is known to read). Residue gets one comment saying why
+  it is there.
+
+### Types and fields
+
+- **Every object a routine reads or writes is a struct**, not a base address plus offsets.
+  `GUEST_U32(self + 0x0C)` in a readable function is a defect. Declare the struct, even
+  if most of it is `uint8_t unknown_0x10[0x30]`, and add a `_Static_assert(offsetof(...))`
+  for each named field so a wrong layout fails the build, not the harness.
+- **Structs that recur live in one header** (`src/readable/types/*.h`, one per
+  subsystem), never re-declared per file. When a second routine touches the same object,
+  extend the shared struct; do not start a parallel one.
+- Field names say what the field *means* (`parent`, `ref_count`, `cooldown_s`), not
+  where it is (`field_0c`). Unknown fields stay `unknown_0xNN` -- honest beats invented.
+- Guest pointers inside structs are `uint32_t` (they are 32-bit guest addresses); give
+  them a name that says what they point to (`parent_va`) and reach them with a typed
+  accessor (`GUEST(Node, n->parent_va)`), not by hand at each use.
+- Floats are floats: `1.0f`, not `0x3F800000`. Bit patterns only where the original
+  produces one a float literal cannot (and then a comment: `0x3F000010`, "0.5 with a low
+  bit set -- the original ORs 0x10 in").
+- Booleans are `bool` in the readable function; the glue converts to whatever eax holds.
+
+### Names
+
+- **Routines are named for what they do to what**: `transform_node_init`,
+  `actor_is_alien`, `cooldown_elapsed`. A name containing an address or an offset
+  (`construct_23a35c`, `global_250a9c_field_fc`, `kind_d8_is_one_of_two`) is a
+  placeholder: allowed while the owner object is unknown, and listed as debt (grade R1).
+- Globals and constants get names: `#define CLOCK_HOLDER_VA 0x00286768u` is the minimum;
+  a typed accessor (`static GameClock *game_clock(void)`) is better.
+- Magic ids (hashed names like `0x279E961B`) get a named constant when anything is known
+  about them, and a comment saying what set they belong to when not.
+- Consistent prefixes per subsystem: `vec3_`, `mat4_`, `rng_`, `list_`, `actor_`.
+
+### Comments
+
+- **Say what and why, in game terms.** "Returns true once the interval has passed since
+  the last trigger, and restarts it." Not "test ah, 5; jp".
+- Keep the *evidence* short and at the end: the VA, and one line on anything surprising
+  (the quirk, the rounding). The instruction-level reasoning that got you there belongs
+  in the commit message or the manifest `summary`, not in the source.
+- Quirks are marked `(kept)` with one line of why it is observable. Never fix one.
+- **x87 float code** gets the plain formula in a comment above it
+  (`/* v' = v + a dt;  p' = p + (v' + a dt / 2) dt */`), because the `x87_round()` chain
+  below it is unreadable on its own. Prefer small named helpers (`x87_mul`, `x87_add`)
+  over nested `x87_round(x87_round(...))`.
+
+### Structure
+
+- **Files by subsystem**, not by how the routine was found: `transform.c`, `actor.c`,
+  `lua_bind.c`, `strings.c`. No new routines in `leaves.c`; it is being emptied (see
+  `docs/readable-c-plan.md`, Part 7).
+- Order within a file: the struct and its constants, then its routines (constructor,
+  accessors, operations), then the glue block, then the `_writes` declarations.
+- A routine longer than ~40 lines is split into named helpers, each `static`.
+- Loops over fields (`for (off = 0x10; off < 0x40; off += 4)`) become struct operations
+  (`memset(&n->rotation, 0, sizeof n->rotation)`, `n->rotation = MAT3_IDENTITY`) when the
+  harness agrees they write the same bytes.
+
+### Example
+
+Before (verified, grade R1):
+
+```c
+/* 0x00165160: constructor of a transform node with a parent (argument):
+ * +0x0C := parent, word +0x06 := 1 ... */
+void leaves_glue_construct_23a35c(void)
+{
+    uint32_t d = g_ecx, parent = guest_arg(0);
+    GUEST_U32(d + 0x0Cu) = parent;
+    *GUEST(uint16_t, d + 6u) = 1;
+    GUEST_U32(d + 8u) = 0;
+    GUEST_U32(d) = 0x0023A35Cu;
+    for (uint32_t off = 0x10; off < 0x40u; off += 4u) GUEST_U32(d + off) = 0;
+    GUEST_U32(d + 0x10u) = 0x3F800000u;  /* ... */
+```
+
+After (grade R3):
+
+```c
+/* types/transform.h */
+typedef struct {
+    uint32_t  vtable;            /* +0x00 */
+    uint16_t  unknown_0x04;
+    uint16_t  ref_count;         /* +0x06 */
+    uint32_t  unknown_0x08;
+    uint32_t  parent_va;         /* +0x0C  TransformNode * */
+    Mat3x4    rotation;          /* +0x10  rows 16 bytes apart */
+    Vec4      translation;       /* +0x40 */
+} TransformNode;
+
+/* transform.c -- 0x00165160. A new node starts with one reference (its
+ * creator's), an identity rotation and no translation, and holds a
+ * reference on its parent. */
+static void transform_node_init(TransformNode *node, uint32_t parent_va)
+{
+    node->vtable      = TRANSFORM_NODE_VTABLE;
+    node->ref_count   = 1;
+    node->unknown_0x08 = 0;
+    node->parent_va   = parent_va;
+    node->rotation    = MAT3X4_IDENTITY;
+    node->translation = VEC4_ZERO;
+    transform_node_ref(GUEST(TransformNode, parent_va));
+}
+
+void transform_glue_node_init(void)
+{
+    uint32_t self = g_ecx;
+    transform_node_init(GUEST(TransformNode, self), guest_arg(0));
+    g_eax = self;
+    /* residue: the original leaves the parent in ecx (only if a caller reads it) */
+    g_ecx = GUEST(TransformNode, self)->parent_va;
+    guest_return(4);
+}
+```
+
+### Grades
+
+Computed by `tools/routine_grade.py` from the source, stored per routine in the manifest
+(`"grade"`, `"grade_why"`; `--write`), and shown on each checklist line. The tool finds
+what is mechanically wrong (registers or offsets in the readable function, logic left in
+the glue, an address in the name, instruction words in the comment, float bit patterns,
+a function over 40 lines, `leaves.c`); it cannot judge whether a name or a comment is
+*good*. So a routine that passes every check is `R3?` until a person reviews it, and
+`--check` fails if a reviewed routine later regresses.
+
+- **R1 -- transliterated.** Behaviour proven, but offsets, addresses or register residue
+  sit in the readable function, or the name is a placeholder. Debt, not done.
+- **R2 -- typed.** Structs and named fields throughout, residue confined to the glue,
+  but some names are still placeholders because the owning object is not understood yet.
+- **R3 -- finished.** Meets everything above: named for what it does to what, comments
+  in game terms, shared types, would pass a lead's code review.
+
+### Review checklist
+
+- [ ] No `g_*` register, `GUEST_U32(x + off)` or raw float bit pattern in the readable function.
+- [ ] Every object is a struct from `src/readable/types/`, with `offsetof` asserts.
+- [ ] No address or offset in the routine's name, or it is graded R1/R2 with a reason.
+- [ ] The opening comment says what and why in game terms, in one to three lines.
+- [ ] Every quirk is marked `(kept)`; nothing was "fixed".
+- [ ] Float code has its formula in a comment.
+- [ ] The routine is in its subsystem's file, not `leaves.c`.
+- [ ] Shadow re-run after the cleanup: 0 mismatches, window stated.
 
 ## Running a verification
 
@@ -187,6 +367,7 @@ most direct callers first. {{COVERAGE}}
 | tool | what |
 |---|---|
 | `tools/routine_plan.py` | regenerates this directory; `claim` and `record` subcommands |
+| `tools/routine_grade.py` | readability grade of every routine (summary, `--list R1`, `--va`, `--write`, `review`, `--check`) |
 | `tools/disasm_va.py` | disassembles one routine from the retail XBE |
 | `tools/routine_status.py` | local HTML status page (`build/status/index.html`, gitignored; may show dev-build names) |
 | `tools/xemu_lab.py` | isolated xemu running the retail game on the same route: reference frames and memory |
