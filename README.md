@@ -5,8 +5,8 @@
 <img src="assets/sloppy-seconds-logo-1200.jpg" alt="Sloppy Seconds logo" width="480">
 
 **A work-in-progress native port of the original Xbox release, built with
-[xboxrecomp](https://github.com/sp00nznet/xboxrecomp). It runs on Linux today,
-with macOS and Windows planned.**
+[xboxrecomp](https://github.com/sp00nznet/xboxrecomp). It runs on Linux today;
+a Windows build runs under Wine, and macOS is in progress.**
 
 ![Platform](https://img.shields.io/badge/platform-Linux%20x86--64-FCC624?style=flat-square)
 ![Target](https://img.shields.io/badge/target-Original%20Xbox-107C10?style=flat-square)
@@ -35,6 +35,13 @@ translation it replaces (see [Readable C](#readable-c)).
 
 The repository does **not** contain the game or any of its data. You need your own
 copy of the original Xbox release.
+
+> [!NOTE]
+> **This is an AI-assisted project.** Much of the code, tooling, analysis and
+> documentation here was written with Claude Code (Anthropic), under human direction
+> and review. Claims are backed by measurements, not by the AI's say-so; how that
+> works, and who is responsible for what is committed:
+> [AI-assisted development](#ai-assisted-development).
 
 > [!IMPORTANT]
 > This is active reverse-engineering work, not a finished PC release. There are no

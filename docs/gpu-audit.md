@@ -82,10 +82,10 @@ depth data (vtxPos0-2, triMZ -- xemu's geom.c, to be computed on the CPU), a uni
 block (consts[18] = c0/c1 per stage + final, alphaRef, fogColor, clipRange,
 surfaceScale, texScale, depthFactor/Offset...), samplers in SDL's set 2 / UBO in set 3.
 
-## xemu port: tried, kept on a branch, not on master (12-04)
+## xemu port: tried, kept on a branch, not on main (12-04)
 
 xemu's pixel-shader generator (GPL-2.0) was ported directly to test it; it lives on
-branch **`xemu-psh-port`** (commit `7790677`) and is not on master. The test landed
+branch **`xemu-psh-port`** (commit `7790677`) and is not on main. The test landed
 together with finding 13, and the A/B afterwards shows finding 13 did most of the work:
 
 - `docs/img/gpu-title-cpu-xemu-ours-2026-12-04.png` -- CPU / xemu port / our combiner,
