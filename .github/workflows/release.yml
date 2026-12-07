@@ -119,7 +119,8 @@ jobs:
       - name: Configure
         run: cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
-        run: cmake --build build -j"$(sysctl -n hw.ncpu)"
+        # -k 0: list every error in one run while the port is new.
+        run: cmake --build build -j"$(sysctl -n hw.ncpu)" -- -k 0
       - name: Check the binary's dependencies
         run: |
           otool -L build/dah_recomp

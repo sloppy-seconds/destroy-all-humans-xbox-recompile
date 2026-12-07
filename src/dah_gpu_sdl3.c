@@ -860,7 +860,12 @@ static void *win_thread(void *arg)
     /* This loop pumps SDL's events, which also updates the gamepads; the
      * toolkit's XInput side must then only read them, never pump itself from
      * the guest's thread (on macOS events belong to the main thread). */
+#if !defined(_WIN32)
+    /* POSIX only: on Windows the toolkit reads controllers through native
+     * XInput and never pumps SDL events, so there is nothing to hand over
+     * (and no such function to link). */
     xbox_InputSetMainPump(1);
+#endif
     keys_load();
     for (;;) {
         uint64_t now;

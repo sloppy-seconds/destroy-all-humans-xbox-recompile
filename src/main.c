@@ -50,11 +50,17 @@
  * what makes the name visible -- #pragma weak on its own declares nothing. */
 extern void dah_gpu_draw_describe(void);
 #pragma weak dah_gpu_draw_describe
-#include <ucontext.h>
+#if !defined(__APPLE__)
+#include <ucontext.h>   /* macOS: ucontext_t comes from <signal.h>/<sys/ucontext.h>;
+                         * its <ucontext.h> is the deprecated routines, #error
+                         * without _XOPEN_SOURCE */
+#endif
 #include <dlfcn.h>
 #include <sys/time.h>
 #include <sys/ucontext.h>
-#include <elf.h>
+#if defined(__linux__)
+#include <elf.h>      /* self-profiler symbols, read from /proc/self/exe */
+#endif
 #include <fcntl.h>
 #include <errno.h>
 #include <unistd.h>
@@ -1047,6 +1053,7 @@ static int self_prof_sym_sort(const void *a, const void *b)
 
 static void self_prof_load_syms(void)
 {
+#if defined(__linux__)
     int fd = open("/proc/self/exe", O_RDONLY);
     struct stat st;
     void *m;
@@ -1104,6 +1111,7 @@ static void self_prof_load_syms(void)
         }
     }
     qsort(s_syms, (size_t)s_nsyms, sizeof s_syms[0], self_prof_sym_sort);
+#endif  /* elsewhere: no symbols, the profile prints addresses */
 }
 
 static void self_prof_sample(int sig, siginfo_t *info, void *uc)
