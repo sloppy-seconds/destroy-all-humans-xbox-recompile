@@ -8,18 +8,26 @@ behaviour as the generated C (results, memory writes, x87 rounding, quirks), wri
 a person would write it, with real types and names, and **proven equal by the shadow
 harness** on real gameplay, not by reading it twice.
 
+Proven equal is half of it. The other half is the **readability standard** below: the
+bar is code a lead games programmer would be proud to put their name on, not commented
+disassembly. A routine that passes the harness but reads like the lifted C is verified,
+not finished.
+
 Any agent or person can pick a routine, claim it, do it, verify it and mark it done, without
 coordinating beyond the claim. This file is the procedure; the checklist files are the
 inventory.
 
-12676 routines lifted · readable C: 564 verified, 1 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3299, T2 995, T3 7028, T4 104 (generated 2026-12-06)
+12676 routines lifted · readable C: 564 verified (readability: R1 1, R2 465, R3? 99, from `tools/routine_grade.py --write`), 1 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3299, T2 995, T3 7028, T4 104 (generated 2026-12-07)
 
 ## The procedure for one routine
 
 Copy this checklist into your notes for each routine. A routine is **done** only when every
 box is ticked.
 
-- [ ] **1. Pick.** Take an unclaimed line, preferring this order: T1 before T2 before T3;
+- [ ] **1. Pick.** Prefer a **whole class or subsystem** over a scattered routine: a
+      struct and all the methods that touch it, done together, are what make names and
+      field names knowable (a lone leaf only ever learns "the dword at +0x0C"). Within
+      that, take an unclaimed line in this order: T1 before T2 before T3;
       a routine whose callees are already done before one whose callees are not (bottom-up
       keeps every readable routine calling readable routines); a routine the coverage route
       calls (`route calls` > 0) before one it never calls -- a routine no route reaches
@@ -37,7 +45,8 @@ box is ticked.
 - [ ] **4. Name it.** Pick an honest descriptive name of our own (`string_crc`,
       `rng_below`). See **Names** below: no names from the 2004 dev build in anything
       committed.
-- [ ] **5. Write it.** In `src/readable/<topic>.c` (group related routines: all of one
+- [ ] **5. Write it** to the **readability standard** below (read it once before your
+      first routine). In `src/readable/<topic>.c` (group related routines: all of one
       class's methods in one file). Three parts:
       - the **readable function**: plain C on typed structs, `GUEST(type, va)` to reach
         guest memory, no `g_eax`/`g_esp` register globals. Structs get field names for what
@@ -88,7 +97,14 @@ box is ticked.
       channel your routine uses (wrong result kind, missing `writes`) -- fix that first.
 - [ ] **11. Alive with it on.** A `DAH_READABLE=on` run of the same route reaches the same
       place (compare a `DAH_SHOT_LOOP` screenshot with a shadow-mode one).
-- [ ] **12. Record and mark done.** `tools/routine_plan.py record <run>/log --route <name>
+- [ ] **12. Readability review.** Read the readable function cold, without the lifted C
+      beside it, and go through the **review checklist** at the end of the standard. Fix
+      what fails and re-run step 9 (a refactor can break equivalence; the harness is the
+      net). Then `tools/routine_grade.py --va 0xVA` runs the mechanical checks. When it
+      says `R3?`, a person who has read the routine cold records the review with
+      `tools/routine_grade.py review 0xVA --by <who>`. R3 is the target; R2 is acceptable
+      only with a note in the `summary` saying what is still unknown.
+- [ ] **13. Record and mark done.** `tools/routine_plan.py record <run>/log --route <name>
       --window <secs>` stores the evidence in the manifest (state `verified`); regenerate;
       commit the source, registry, CMake, manifest and checklist together. Commit message:
       `readable: <name> (0xVA) -- <N> calls, 0 mismatches, <route> <secs> s`.
@@ -97,6 +113,170 @@ If shadow mode reports mismatches: the report prints the entry registers and bot
 The generated C is right by definition (it is what the game runs); find what your version
 does differently. A mismatch you cannot explain is not "close enough": leave the state at
 `written` and write what you found in the manifest `summary`.
+
+## The readability standard
+
+The test: a lead programmer who has never seen the lifted code opens the file and
+understands what each routine does, for which object, and why -- and would accept it in a
+code review on a shipping game. Faithfulness is not traded for this: every quirk stays.
+What changes is where things live and what they are called.
+
+### Two layers, kept apart
+
+Every routine has a **readable function** and a **glue** function. They do different jobs
+and must not leak into each other.
+
+- **The readable function is game code.** Typed parameters (`Actor *actor`, `float dt`),
+  struct fields, named constants, a typed return value. It never touches `g_eax`, `g_ecx`,
+  `g_edx`, `g_esp` or the x87 stack, and never mentions a register, an instruction or a
+  flag. If you could not paste it into a C codebase that has never heard of the Xbox, it
+  is not finished.
+- **The glue is the calling convention.** Arguments from `g_ecx` / `guest_arg(i)`, the
+  result to `g_eax` / `guest_return_st0()`, the pop, and *all* register residue the
+  original leaves behind (a status word in eax, a pointer's upper bits under `al`, a
+  value left in ecx that a caller is known to read). Residue gets one comment saying why
+  it is there.
+
+### Types and fields
+
+- **Every object a routine reads or writes is a struct**, not a base address plus offsets.
+  `GUEST_U32(self + 0x0C)` in a readable function is a defect. Declare the struct, even
+  if most of it is `uint8_t unknown_0x10[0x30]`, and add a `_Static_assert(offsetof(...))`
+  for each named field so a wrong layout fails the build, not the harness.
+- **Structs that recur live in one header** (`src/readable/types/*.h`, one per
+  subsystem), never re-declared per file. When a second routine touches the same object,
+  extend the shared struct; do not start a parallel one.
+- Field names say what the field *means* (`parent`, `ref_count`, `cooldown_s`), not
+  where it is (`field_0c`). Unknown fields stay `unknown_0xNN` -- honest beats invented.
+- Guest pointers inside structs are `uint32_t` (they are 32-bit guest addresses); give
+  them a name that says what they point to (`parent_va`) and reach them with a typed
+  accessor (`GUEST(Node, n->parent_va)`), not by hand at each use.
+- Floats are floats: `1.0f`, not `0x3F800000`. Bit patterns only where the original
+  produces one a float literal cannot (and then a comment: `0x3F000010`, "0.5 with a low
+  bit set -- the original ORs 0x10 in").
+- Booleans are `bool` in the readable function; the glue converts to whatever eax holds.
+
+### Names
+
+- **Routines are named for what they do to what**: `transform_node_init`,
+  `actor_is_alien`, `cooldown_elapsed`. A name containing an address or an offset
+  (`construct_23a35c`, `global_250a9c_field_fc`, `kind_d8_is_one_of_two`) is a
+  placeholder: allowed while the owner object is unknown, and listed as debt (grade R1).
+- Globals and constants get names: `#define CLOCK_HOLDER_VA 0x00286768u` is the minimum;
+  a typed accessor (`static GameClock *game_clock(void)`) is better.
+- Magic ids (hashed names like `0x279E961B`) get a named constant when anything is known
+  about them, and a comment saying what set they belong to when not.
+- Consistent prefixes per subsystem: `vec3_`, `mat4_`, `rng_`, `list_`, `actor_`.
+
+### Comments
+
+- **Say what and why, in game terms.** "Returns true once the interval has passed since
+  the last trigger, and restarts it." Not "test ah, 5; jp".
+- Keep the *evidence* short and at the end: the VA, and one line on anything surprising
+  (the quirk, the rounding). The instruction-level reasoning that got you there belongs
+  in the commit message or the manifest `summary`, not in the source.
+- Quirks are marked `(kept)` with one line of why it is observable. Never fix one.
+- **x87 float code** gets the plain formula in a comment above it
+  (`/* v' = v + a dt;  p' = p + (v' + a dt / 2) dt */`), because the `x87_round()` chain
+  below it is unreadable on its own. Prefer small named helpers (`x87_mul`, `x87_add`)
+  over nested `x87_round(x87_round(...))`.
+
+### Structure
+
+- **Files by subsystem**, not by how the routine was found: `transform.c`, `actor.c`,
+  `lua_bind.c`, `strings.c`. No new routines in `leaves.c`; it is being emptied (see
+  `docs/readable-c-plan.md`, Part 7).
+- Order within a file: the struct and its constants, then its routines (constructor,
+  accessors, operations), then the glue block, then the `_writes` declarations.
+- A routine longer than ~40 lines is split into named helpers, each `static`.
+- Loops over fields (`for (off = 0x10; off < 0x40; off += 4)`) become struct operations
+  (`memset(&n->rotation, 0, sizeof n->rotation)`, `n->rotation = MAT3_IDENTITY`) when the
+  harness agrees they write the same bytes.
+
+### Example
+
+Before (verified, grade R1):
+
+```c
+/* 0x00165160: constructor of a transform node with a parent (argument):
+ * +0x0C := parent, word +0x06 := 1 ... */
+void leaves_glue_construct_23a35c(void)
+{
+    uint32_t d = g_ecx, parent = guest_arg(0);
+    GUEST_U32(d + 0x0Cu) = parent;
+    *GUEST(uint16_t, d + 6u) = 1;
+    GUEST_U32(d + 8u) = 0;
+    GUEST_U32(d) = 0x0023A35Cu;
+    for (uint32_t off = 0x10; off < 0x40u; off += 4u) GUEST_U32(d + off) = 0;
+    GUEST_U32(d + 0x10u) = 0x3F800000u;  /* ... */
+```
+
+After (grade R3):
+
+```c
+/* types/transform.h */
+typedef struct {
+    uint32_t  vtable;            /* +0x00 */
+    uint16_t  unknown_0x04;
+    uint16_t  ref_count;         /* +0x06 */
+    uint32_t  unknown_0x08;
+    uint32_t  parent_va;         /* +0x0C  TransformNode * */
+    Mat3x4    rotation;          /* +0x10  rows 16 bytes apart */
+    Vec4      translation;       /* +0x40 */
+} TransformNode;
+
+/* transform.c -- 0x00165160. A new node starts with one reference (its
+ * creator's), an identity rotation and no translation, and holds a
+ * reference on its parent. */
+static void transform_node_init(TransformNode *node, uint32_t parent_va)
+{
+    node->vtable      = TRANSFORM_NODE_VTABLE;
+    node->ref_count   = 1;
+    node->unknown_0x08 = 0;
+    node->parent_va   = parent_va;
+    node->rotation    = MAT3X4_IDENTITY;
+    node->translation = VEC4_ZERO;
+    transform_node_ref(GUEST(TransformNode, parent_va));
+}
+
+void transform_glue_node_init(void)
+{
+    uint32_t self = g_ecx;
+    transform_node_init(GUEST(TransformNode, self), guest_arg(0));
+    g_eax = self;
+    /* residue: the original leaves the parent in ecx (only if a caller reads it) */
+    g_ecx = GUEST(TransformNode, self)->parent_va;
+    guest_return(4);
+}
+```
+
+### Grades
+
+Computed by `tools/routine_grade.py` from the source, stored per routine in the manifest
+(`"grade"`, `"grade_why"`; `--write`), and shown on each checklist line. The tool finds
+what is mechanically wrong (registers or offsets in the readable function, logic left in
+the glue, an address in the name, instruction words in the comment, float bit patterns,
+a function over 40 lines, `leaves.c`); it cannot judge whether a name or a comment is
+*good*. So a routine that passes every check is `R3?` until a person reviews it, and
+`--check` fails if a reviewed routine later regresses.
+
+- **R1 -- transliterated.** Behaviour proven, but offsets, addresses or register residue
+  sit in the readable function, or the name is a placeholder. Debt, not done.
+- **R2 -- typed.** Structs and named fields throughout, residue confined to the glue,
+  but some names are still placeholders because the owning object is not understood yet.
+- **R3 -- finished.** Meets everything above: named for what it does to what, comments
+  in game terms, shared types, would pass a lead's code review.
+
+### Review checklist
+
+- [ ] No `g_*` register, `GUEST_U32(x + off)` or raw float bit pattern in the readable function.
+- [ ] Every object is a struct from `src/readable/types/`, with `offsetof` asserts.
+- [ ] No address or offset in the routine's name, or it is graded R1/R2 with a reason.
+- [ ] The opening comment says what and why in game terms, in one to three lines.
+- [ ] Every quirk is marked `(kept)`; nothing was "fixed".
+- [ ] Float code has its formula in a comment.
+- [ ] The routine is in its subsystem's file, not `leaves.c`.
+- [ ] Shadow re-run after the cleanup: 0 mismatches, window stated.
 
 ## Running a verification
 
@@ -177,50 +357,50 @@ in `analysis/` and names we invent are fine.
 ## Starter picks
 
 Unclaimed T1/T2 routines in `.text` without a library name, that the coverage route calls,
-most direct callers first. Coverage from: `analysis/coverage_farm_route.tsv`
+most direct callers first. Coverage from: `/var/tmp/dah-d24/coverage.tsv`, `/var/tmp/dah-d32/coverage.tsv`
 
 | VA | tier | insns | callers | route calls | generated |
 |---|---|---:|---:|---:|---|
-| 0x000D6480 | T2 | 6 | 66 | 6,452,374 | [recomp_0020.c:12317](../../src/recomp/gen/recomp_0020.c#L12317) |
-| 0x00139AF0 | T1 | 37 | 65 | 38,989,070 | [recomp_0031.c:10212](../../src/recomp/gen/recomp_0031.c#L10212) |
-| 0x00018A40 | T1 | 2 | 63 | 467 | [recomp_0001.c:5235](../../src/recomp/gen/recomp_0001.c#L5235) |
-| 0x001390A0 | T1 | 1 | 53 | 138,150 | [recomp_0031.c:7676](../../src/recomp/gen/recomp_0031.c#L7676) |
-| 0x00104710 | T1 | 5 | 53 | 109,150 | [recomp_0025.c:9750](../../src/recomp/gen/recomp_0025.c#L9750) |
-| 0x001390F0 | T1 | 1 | 51 | 32,738 | [recomp_0031.c:7782](../../src/recomp/gen/recomp_0031.c#L7782) |
-| 0x001392C0 | T1 | 2 | 42 | 26,294 | [recomp_0031.c:8321](../../src/recomp/gen/recomp_0031.c#L8321) |
-| 0x00139120 | T1 | 1 | 41 | 72,001 | [recomp_0031.c:7826](../../src/recomp/gen/recomp_0031.c#L7826) |
-| 0x0001AFD0 | T2 | 26 | 40 | 201 | [recomp_0001.c:13326](../../src/recomp/gen/recomp_0001.c#L13326) |
-| 0x000CFB60 | T2 | 20 | 33 | 124 | [recomp_0019.c:25234](../../src/recomp/gen/recomp_0019.c#L25234) |
-| 0x00190BD0 | T1 | 15 | 27 | 325,859 | [recomp_0038.c:4600](../../src/recomp/gen/recomp_0038.c#L4600) |
-| 0x000A6F60 | T1 | 2 | 25 | 23,025 | [recomp_0015.c:24968](../../src/recomp/gen/recomp_0015.c#L24968) |
-| 0x001047C0 | T1 | 5 | 23 | 63,154 | [recomp_0025.c:10113](../../src/recomp/gen/recomp_0025.c#L10113) |
-| 0x00111590 | T2 | 10 | 21 | 169 | [recomp_0026.c:19684](../../src/recomp/gen/recomp_0026.c#L19684) |
-| 0x00139D50 | T1 | 27 | 19 | 46,911 | [recomp_0031.c:10928](../../src/recomp/gen/recomp_0031.c#L10928) |
-| 0x000D83E0 | T2 | 12 | 14 | 47,113 | [recomp_0020.c:16379](../../src/recomp/gen/recomp_0020.c#L16379) |
-| 0x00190AD0 | T1 | 4 | 13 | 9,213 | [recomp_0038.c:4312](../../src/recomp/gen/recomp_0038.c#L4312) |
-| 0x00104720 | T1 | 5 | 13 | 13,771 | [recomp_0025.c:9783](../../src/recomp/gen/recomp_0025.c#L9783) |
-| 0x001391D0 | T1 | 1 | 12 | 42 | [recomp_0031.c:8006](../../src/recomp/gen/recomp_0031.c#L8006) |
-| 0x00035040 | T1 | 2 | 12 | 1 | [recomp_0004.c:5605](../../src/recomp/gen/recomp_0004.c#L5605) |
-| 0x000F86E0 | T1 | 2 | 12 | 526 | [recomp_0024.c:3990](../../src/recomp/gen/recomp_0024.c#L3990) |
-| 0x00081800 | T1 | 3 | 12 | 20,628 | [recomp_0011.c:25376](../../src/recomp/gen/recomp_0011.c#L25376) |
-| 0x0003A3A0 | T1 | 4 | 12 | 1 | [recomp_0004.c:21742](../../src/recomp/gen/recomp_0004.c#L21742) |
-| 0x00123CC0 | T2 | 52 | 12 | 34 | [recomp_0028.c:20840](../../src/recomp/gen/recomp_0028.c#L20840) |
-| 0x0008AD10 | T2 | 24 | 11 | 21,801 | [recomp_0012.c:29571](../../src/recomp/gen/recomp_0012.c#L29571) |
-| 0x00094D00 | T2 | 29 | 11 | 102 | [recomp_0013.c:27826](../../src/recomp/gen/recomp_0013.c#L27826) |
-| 0x001342B0 | T2 | 61 | 11 | 90,274 | [recomp_0030.c:18937](../../src/recomp/gen/recomp_0030.c#L18937) |
-| 0x00136220 | T2 | 66 | 10 | 70 | [recomp_0030.c:25019](../../src/recomp/gen/recomp_0030.c#L25019) |
-| 0x0012C4D0 | T1 | 2 | 9 | 40,876 | [recomp_0029.c:22011](../../src/recomp/gen/recomp_0029.c#L22011) |
-| 0x00181040 | T1 | 2 | 9 | 100 | [recomp_0036.c:22079](../../src/recomp/gen/recomp_0036.c#L22079) |
-| 0x00111540 | T1 | 5 | 9 | 1,221,529 | [recomp_0026.c:19590](../../src/recomp/gen/recomp_0026.c#L19590) |
-| 0x000BB0A0 | T1 | 26 | 9 | 54,992 | [recomp_0017.c:22272](../../src/recomp/gen/recomp_0017.c#L22272) |
-| 0x00139470 | T2 | 6 | 9 | 74,895 | [recomp_0031.c:8763](../../src/recomp/gen/recomp_0031.c#L8763) |
-| 0x001393F0 | T2 | 7 | 9 | 16,987 | [recomp_0031.c:8611](../../src/recomp/gen/recomp_0031.c#L8611) |
-| 0x0005BDE0 | T2 | 29 | 9 | 47,837 | [recomp_0007.c:34148](../../src/recomp/gen/recomp_0007.c#L34148) |
-| 0x000809D0 | T2 | 41 | 9 | 554 | [recomp_0011.c:22271](../../src/recomp/gen/recomp_0011.c#L22271) |
-| 0x0001E3A0 | T1 | 6 | 8 | 206 | [recomp_0001.c:23611](../../src/recomp/gen/recomp_0001.c#L23611) |
-| 0x00197470 | T1 | 11 | 8 | 450,579 | [recomp_0039.c:4198](../../src/recomp/gen/recomp_0039.c#L4198) |
-| 0x001046E0 | T2 | 12 | 8 | 743 | [recomp_0025.c:9661](../../src/recomp/gen/recomp_0025.c#L9661) |
-| 0x000D0190 | T2 | 20 | 8 | 32 | [recomp_0019.c:26428](../../src/recomp/gen/recomp_0019.c#L26428) |
+| 0x000D6480 | T2 | 6 | 66 | 14,251,365 | [recomp_0020.c:12317](../../src/recomp/gen/recomp_0020.c#L12317) |
+| 0x00139AF0 | T1 | 37 | 65 | 85,875,171 | [recomp_0031.c:10212](../../src/recomp/gen/recomp_0031.c#L10212) |
+| 0x00018A40 | T1 | 2 | 63 | 1,024 | [recomp_0001.c:5235](../../src/recomp/gen/recomp_0001.c#L5235) |
+| 0x001390A0 | T1 | 1 | 53 | 303,760 | [recomp_0031.c:7676](../../src/recomp/gen/recomp_0031.c#L7676) |
+| 0x00104710 | T1 | 5 | 53 | 241,436 | [recomp_0025.c:9750](../../src/recomp/gen/recomp_0025.c#L9750) |
+| 0x001390F0 | T1 | 1 | 51 | 73,073 | [recomp_0031.c:7782](../../src/recomp/gen/recomp_0031.c#L7782) |
+| 0x001392C0 | T1 | 2 | 42 | 55,734 | [recomp_0031.c:8321](../../src/recomp/gen/recomp_0031.c#L8321) |
+| 0x00139120 | T1 | 1 | 41 | 158,857 | [recomp_0031.c:7826](../../src/recomp/gen/recomp_0031.c#L7826) |
+| 0x0001AFD0 | T2 | 26 | 40 | 402 | [recomp_0001.c:13326](../../src/recomp/gen/recomp_0001.c#L13326) |
+| 0x000CFB60 | T2 | 20 | 33 | 248 | [recomp_0019.c:25234](../../src/recomp/gen/recomp_0019.c#L25234) |
+| 0x00190BD0 | T1 | 15 | 27 | 954,228 | [recomp_0038.c:4600](../../src/recomp/gen/recomp_0038.c#L4600) |
+| 0x000A6F60 | T1 | 2 | 25 | 49,916 | [recomp_0015.c:24968](../../src/recomp/gen/recomp_0015.c#L24968) |
+| 0x001047C0 | T1 | 5 | 23 | 138,569 | [recomp_0025.c:10113](../../src/recomp/gen/recomp_0025.c#L10113) |
+| 0x00111590 | T2 | 10 | 21 | 338 | [recomp_0026.c:19684](../../src/recomp/gen/recomp_0026.c#L19684) |
+| 0x00139D50 | T1 | 27 | 19 | 101,722 | [recomp_0031.c:10928](../../src/recomp/gen/recomp_0031.c#L10928) |
+| 0x000D83E0 | T2 | 12 | 14 | 103,190 | [recomp_0020.c:16379](../../src/recomp/gen/recomp_0020.c#L16379) |
+| 0x00190AD0 | T1 | 4 | 13 | 18,426 | [recomp_0038.c:4312](../../src/recomp/gen/recomp_0038.c#L4312) |
+| 0x00104720 | T1 | 5 | 13 | 30,658 | [recomp_0025.c:9783](../../src/recomp/gen/recomp_0025.c#L9783) |
+| 0x001391D0 | T1 | 1 | 12 | 84 | [recomp_0031.c:8006](../../src/recomp/gen/recomp_0031.c#L8006) |
+| 0x00035040 | T1 | 2 | 12 | 2 | [recomp_0004.c:5605](../../src/recomp/gen/recomp_0004.c#L5605) |
+| 0x000F86E0 | T1 | 2 | 12 | 1,052 | [recomp_0024.c:3990](../../src/recomp/gen/recomp_0024.c#L3990) |
+| 0x00081800 | T1 | 3 | 12 | 45,924 | [recomp_0011.c:25376](../../src/recomp/gen/recomp_0011.c#L25376) |
+| 0x0003A3A0 | T1 | 4 | 12 | 2 | [recomp_0004.c:21742](../../src/recomp/gen/recomp_0004.c#L21742) |
+| 0x00123CC0 | T2 | 52 | 12 | 68 | [recomp_0028.c:20840](../../src/recomp/gen/recomp_0028.c#L20840) |
+| 0x0008AD10 | T2 | 24 | 11 | 47,121 | [recomp_0012.c:29571](../../src/recomp/gen/recomp_0012.c#L29571) |
+| 0x00094D00 | T2 | 29 | 11 | 204 | [recomp_0013.c:27826](../../src/recomp/gen/recomp_0013.c#L27826) |
+| 0x001342B0 | T2 | 61 | 11 | 199,523 | [recomp_0030.c:18937](../../src/recomp/gen/recomp_0030.c#L18937) |
+| 0x00136220 | T2 | 66 | 10 | 140 | [recomp_0030.c:25019](../../src/recomp/gen/recomp_0030.c#L25019) |
+| 0x0012C4D0 | T1 | 2 | 9 | 90,332 | [recomp_0029.c:22011](../../src/recomp/gen/recomp_0029.c#L22011) |
+| 0x00181040 | T1 | 2 | 9 | 200 | [recomp_0036.c:22079](../../src/recomp/gen/recomp_0036.c#L22079) |
+| 0x00111540 | T1 | 5 | 9 | 2,719,228 | [recomp_0026.c:19590](../../src/recomp/gen/recomp_0026.c#L19590) |
+| 0x000BB0A0 | T1 | 26 | 9 | 122,320 | [recomp_0017.c:22272](../../src/recomp/gen/recomp_0017.c#L22272) |
+| 0x00139470 | T2 | 6 | 9 | 166,767 | [recomp_0031.c:8763](../../src/recomp/gen/recomp_0031.c#L8763) |
+| 0x001393F0 | T2 | 7 | 9 | 37,374 | [recomp_0031.c:8611](../../src/recomp/gen/recomp_0031.c#L8611) |
+| 0x0005BDE0 | T2 | 29 | 9 | 105,940 | [recomp_0007.c:34148](../../src/recomp/gen/recomp_0007.c#L34148) |
+| 0x000809D0 | T2 | 41 | 9 | 1,208 | [recomp_0011.c:22271](../../src/recomp/gen/recomp_0011.c#L22271) |
+| 0x0001E3A0 | T1 | 6 | 8 | 412 | [recomp_0001.c:23611](../../src/recomp/gen/recomp_0001.c#L23611) |
+| 0x00197470 | T1 | 11 | 8 | 993,244 | [recomp_0039.c:4198](../../src/recomp/gen/recomp_0039.c#L4198) |
+| 0x001046E0 | T2 | 12 | 8 | 1,507 | [recomp_0025.c:9661](../../src/recomp/gen/recomp_0025.c#L9661) |
+| 0x000D0190 | T2 | 20 | 8 | 68 | [recomp_0019.c:26428](../../src/recomp/gen/recomp_0019.c#L26428) |
 
 ## Checklist files
 
@@ -265,6 +445,7 @@ most direct callers first. Coverage from: `analysis/coverage_farm_route.tsv`
 | tool | what |
 |---|---|
 | `tools/routine_plan.py` | regenerates this directory; `claim` and `record` subcommands |
+| `tools/routine_grade.py` | readability grade of every routine (summary, `--list R1`, `--va`, `--write`, `review`, `--check`) |
 | `tools/disasm_va.py` | disassembles one routine from the retail XBE |
 | `tools/routine_status.py` | local HTML status page (`build/status/index.html`, gitignored; may show dev-build names) |
 | `tools/xemu_lab.py` | isolated xemu running the retail game on the same route: reference frames and memory |

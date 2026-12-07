@@ -89,6 +89,75 @@ Same idea as the other DAH project's parity lab, built for this machine:
 1 harness -> 2 routines verified in shadow (headless farm runs) -> 3 status page -> 4 xemu.
 Results and numbers are appended below as each part lands.
 
+## Part 7 — readability pass (planned 2026-12-07)
+
+Goal (user, 12-07): readable C that "a lead games programmer would be proud of". The bar
+is now written down as the **readability standard** in `docs/routines/README.md`, with
+grades R1 (transliterated) / R2 (typed) / R3 (finished) and a review step in the
+procedure. This part brings the routines already verified up to it.
+
+**Where it stands (read 12-07, not measured routine by routine):** of 565 verified
+routines, roughly 150 are R2-R3 already (`rng.c`, `vecmath.c`, `matrix.c`, `memstr.c`,
+`containers.c`, most of `objects.c`): real structs, honest names, comments that explain.
+About 400 are R1, almost all in `leaves.c` (341 routines, one struct, 597
+offset-plus-base accesses, 77 address-named routines across the registry) and the
+accessor half of `small.c`. Correct and proven, but they read as commented disassembly:
+raw offsets, `0x3F800000` for 1.0f, names like `construct_23a35c`, register residue
+(`g_ecx = rec; g_edx = i * 3u;`) inside the logic, comments in instruction terms.
+
+Why: the work went bottom-up by leaf count. A leaf converted before its callers cannot
+know what `+0xD8` is, so it can only say `+0xD8`. Throughput was measured in verified
+routines, which rewarded that.
+
+The harness makes all of this a safe refactor: each step below ends in a full shadow
+run (300 s farm route, 0 mismatches, every routine called) and a negative control.
+
+### Steps
+
+1. **Is the register residue needed?** The harness does not compare ecx/edx, yet many
+   R1 glues set them. Either a caller reads them (LTCG lets the compiler rely on a
+   callee's register use -- then the residue is behaviour and stays, in the glue, with
+   a comment naming the caller), or nothing does and it is noise to delete. Find out
+   per routine: scan each routine's call sites in the lifted code for a read of ecx/edx
+   after the call before a write. Script it (`tools/`), do not guess.
+2. **Grade every verified routine.** Done 12-07: `tools/routine_grade.py` computes the
+   grade from the source, `--write` stores it in the manifest, and the checklists show
+   it. First pass, all 565: **R1 454, R2 41, R3? 70, R3 0** (R3? = passes every check,
+   not yet reviewed by a person). Findings: offsets in the readable function 382,
+   logic left in the glue 331, instruction words in comments 323, address-named 275,
+   registers 31, float bit patterns 15; `leaves.c` 341. Spot-checked: no false
+   positives left after dropping `push`/`pop`/`test` (English words) from the
+   instruction list and limiting float patterns to round floats (hashed ids looked
+   like floats). Still to do: the status page (`tools/routine_status.py`).
+3. **Shared types.** `src/readable/types/` with one header per subsystem. Start with the
+   objects that recur most in `leaves.c` (find them by which offsets cluster on the same
+   base across routines: the object with an id record at +0xD8, the 0x248-byte record
+   table, the transform node with vtable 0x0023A35C, the clock at 0x00286768 ...).
+   `offsetof` asserts on every named field. Common math types (`Vec3`, `Vec4`, `Mat3x4`,
+   `Mat4`) move out of `vecmath.c`/`matrix.c` into `types/math.h`.
+4. **Empty `leaves.c`** subsystem by subsystem into `transform.c`, `actor.c`,
+   `lua_bind.c`, `strings.c`, `records.c` ..., rewriting each routine onto the shared
+   types as it moves. One subsystem per commit, each with its shadow run.
+5. **Rename from the top.** Converting callers is what reveals what a placeholder-named
+   routine is for. When a caller is understood, rename its callees in the same commit
+   (registry name, manifest, function names) and upgrade their grade.
+6. **Float readability.** Small helpers (`x87_add`, `x87_mul`, `x87_sub`) so the
+   rounding chain reads as arithmetic, and a formula comment above every x87 routine.
+
+### Change of order for new routines
+
+Pick by **class or subsystem**, not by leaf count: a struct and all the methods that
+touch it, done together, so names and fields are known when the code is written.
+Bottom-up still holds *within* a subsystem. New routines are written to R3 from the
+start; R2 needs a note saying what is unknown.
+
+### Done when
+
+No R1 routine left; `leaves.c` gone; every recurring object a shared struct; a full
+shadow run at 300 s with 0 mismatches and every routine called; the negative control
+flags every call (bar the known unflaggable three); and a `DAH_READABLE=on` run reaches
+the same frame as shadow mode.
+
 ## Results
 
 ### Part 1 + 2: harness and first routines (2026-12-05)
@@ -268,3 +337,76 @@ Lua's own table lookup and object compare (0x00197A90, 0x00195BB0), and several
 Havok routines (0x00138990, 0x0014A2F0, 0x0014A1D0: a triangle accessor and
 ray-hit collectors). Still not done: routines with indirect calls, and callers of
 unconverted routines (0x00111540, 0x000DB160, the 0x0010471x handle forwarders).
+
+### Part 7: the R1 → R2 pass (2026-12-07)
+
+Every R1 routine rewritten to R2 except one. Grades, all 565 verified routines
+(`tools/routine_grade.py`):
+
+| | R1 | R2 | R3? | R3 |
+|---|---|---|---|---|
+| first grading (step 2) | 454 | 41 | 70 | 0 |
+| after this pass | **1** | 465 | 99 | 0 |
+
+`leaves.c` went from 341 routines with one struct to 0 R1 / 341 R2: each routine now
+has a `static` readable function over a typed partial struct (`unknown_0xNN`
+padding, an `offsetof` assert per named field) and a glue that only reads the
+arguments, writes the register residue (marked `/* residue */`), and returns. Write
+lists (`leaves_writes_*`) were left as they were, so the harness checks the new code
+against the old bounds. The objects that recur across files went to `types/globals.h`
+(`LodGlobals`, `ContextStack`, the handle table, `World` and its bump arenas) and
+`types/objects.h` (`RigidBody`, `LodModel`, `DirtyValues`, `DwordArray`, `KeyValuePair`).
+Shared within `leaves.c`: `Record248` and its handle, `PooledList`, `IntrusiveList`,
+`EventQueue`, `VertexFormat` (one size table for `vertex_size`, `_9`, `part_end`,
+`part_end2`), `Cubic`, `MaskedValues`, `TransformNode`.
+
+What is still R2 is honest about it: the remaining findings are placeholder names
+(273: `construct_23a35c`, `field_0_a0`), instruction words in comments (96), round
+floats as bit patterns (6, in residue lines), and living in `leaves.c` (341). Those
+are step 4 and step 5, which need callers understood first.
+
+**`velocity_step` stays R1, on purpose.** Its logic is three `guest_call`s chained
+through registers: the first callee is entered with eax = dt, the second with the
+first's edx, and the compare's `fnstsw ax` must sit in eax for the third callee,
+which leaves eax alone (Part 6). A readable function would have to take and hand
+on registers, which is what R1 means. It goes to R2 when the two callees
+(0x000D4B10 `vec3_add_scaled`, 0x000D4EA0 `vec3_length_sq`) can be called as C
+from readable code without a register contract, or when its callers are converted
+and stop relying on eax.
+
+**`twiddle_table` is rewritten but not verified:** the farm route never calls it
+(uncalled in every run since it was added). Its arithmetic was kept step for step.
+
+Verification, farm route, headless, **300 s each**, one run per group of batches:
+
+| run | calls compared | mismatches | uncalled | `Warning:` lines |
+|---|---|---|---|---|
+| non-`leaves.c` rewrites | 183,935,676 | 0 | `twiddle_table` | 0 |
+| `leaves.c` batches 1-5 | 205,004,698 | 0 | `twiddle_table` | 0 |
+| batches 6-11 | 203,470,995 | 0 | `twiddle_table` | 0 |
+| batches 12-17 | 205,332,333 | 0 | `twiddle_table` | 0 |
+| batches 18-21 | 181,215,834 | 0 | `twiddle_table` | 0 |
+| batches 22-27 | 183,007,011 | 0 | `twiddle_table` | 0 |
+| batches 28-33 | 180,004,600 | **1** (`pools_3a40_init` 1/2) | `twiddle_table` | 0 |
+| final, all 565 (`/var/tmp/dah-r2-final-all`) | 205,304,001 | **0** | `twiddle_table` | 0 |
+
+What the harness caught: `pools_3a40_init` sets up four `{live, used, size, base}`
+pool descriptors at +0x3A4C. The rewrite left the fourth `live` byte alone, from a
+misread of the original's store list; the mismatch named the address (this +
+0x3A7C), the fix was one line. It matched on the other call only because the byte
+was already 1. It is called **twice per run**, so a clean result for it is two
+calls, not millions; the same holds for every construct-once routine.
+
+Final checks on the finished build:
+- Negative control (`DAH_READABLE_BREAK=all`, 90 s): 49.0 M of 49.5 M calls flagged;
+  every called routine flagged on every call except the known three (`nothing`,
+  `nothing_1arg`, and `lua_unref_checked` on a negative ref, which writes nothing).
+- `DAH_READABLE=on`, 300 s: route finished (step 23 at loop 2988), on foot at the farm
+  at loop 6000, same place as the shadow run; 0 `Warning:` lines.
+
+Grader fixes found on the way (`tools/routine_grade.py`): it skipped any callee named
+`sub_*` (meant for lifted `sub_XXXXXXXX`; it hid `sub_delta`), and it stopped at shared
+`glue_*` helpers instead of looking through them (it hid `dequant_s16x3` behind
+`glue_dequant`). `x87_compare_pushed` (a compare made with a value pushed, so the
+status word shows the deeper TOP) moved to `x87.c` beside `x87_compare`: it is x87
+machinery, not routine logic.
