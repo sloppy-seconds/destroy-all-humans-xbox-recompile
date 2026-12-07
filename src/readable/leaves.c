@@ -18,32 +18,10 @@
 #include "types/memory.h"
 #include "types/vertex.h"
 #include "types/ids.h"
+#include "types/geometry.h"
 
 /* ------------------------------------------------------------ batch 1 */
 
-/* 0x000D78C0: set the 3x3 rotation part of a 3x4 matrix (rows of four
- * floats, 16 bytes apart) to the identity. The 1.0 is the float constant at
- * 0x00225C28, copied as it is; the fourth column is left alone. eax is
- * untouched. */
-#define CONST_ONE_VA 0x00225C28u
-
-typedef struct { uint32_t m[3][4]; } Mat34Bits;      /* floats, handled as bits */
-
-static void mat34_set_rotation_identity(Mat34Bits *m)
-{
-    uint32_t one = GUEST_U32(CONST_ONE_VA);
-    for (int r = 0; r < 3; r++)
-        for (int c = 0; c < 3; c++)
-            m->m[r][c] = r == c ? one : 0u;
-}
-
-void leaves_glue_mat34_set_rotation_identity(void)
-{
-    mat34_set_rotation_identity(GUEST(Mat34Bits, g_ecx));
-    guest_return(0);
-}
-
-int leaves_writes_ecx_30(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x30); }
 
 /* 0x00117320: bit 4 of the flags at +0xA8, as 0 or 1. */
 typedef struct { uint8_t unknown_0x00[0xA8]; uint32_t flags; } FlagsA8;           /* +0xA8 */
@@ -77,45 +55,9 @@ void leaves_glue_flag_12d_or_flags_11c(void)
     guest_return(0);
 }
 
-/* 0x001347D0: mirror a frame: swap the two words of each of two pairs, and
- * replace the three floats by 0 - value (a subtraction, so +0.0 stays +0.0:
- * not a sign flip). Returns the old first word of the second pair (the
- * original's last load). */
-typedef struct {
-    uint8_t  unknown_0x00[0x0C];
-    float    v[3];               /* +0x0C */
-    uint32_t unknown_0x18;
-    uint32_t pair_1c[2];         /* +0x1C */
-    uint32_t unknown_0x24;
-    uint32_t pair_28[2];         /* +0x28 */
-} MirrorFrame;
-_Static_assert(offsetof(MirrorFrame, v) == 0x0C, "MirrorFrame layout");
-_Static_assert(offsetof(MirrorFrame, pair_1c) == 0x1C, "MirrorFrame layout");
-_Static_assert(offsetof(MirrorFrame, pair_28) == 0x28, "MirrorFrame layout");
-
-static uint32_t frame_mirror(MirrorFrame *f)
-{
-    uint32_t a = f->pair_1c[0], b = f->pair_1c[1];
-    float zero = 0.0f;
-    f->pair_1c[0] = b;
-    f->pair_1c[1] = a;
-    for (int i = 0; i < 3; i++)
-        f->v[i] = zero - f->v[i];
-    a = f->pair_28[0];
-    b = f->pair_28[1];
-    f->pair_28[0] = b;
-    f->pair_28[1] = a;
-    return a;
-}
-
-void leaves_glue_frame_mirror(void) { g_eax = frame_mirror(GUEST(MirrorFrame, g_ecx)); guest_return(0); }
-
-int leaves_writes_ecx_c_24(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x0Cu, 0x24); }
-
 /* 0x00043610: true when the value at +0x58 is <= the constant at 0x00225C20
  * (an x87 compare: false for NaN), or the object at +0x18 exists and its
  * id is 0xE4A4EAC2. */
-#define CONST_225C20 0x00225C20u
 #define ID_E4A4EAC2  0xE4A4EAC2u
 
 typedef struct {
@@ -177,28 +119,6 @@ int leaves_writes_command_push4(GuestRange *out, int max)
     return add_write_range(out, max, n, g_ecx + 0xC4u, 4);
 }
 
-/* 0x000F88F0: 1 when point p (argument 0) moved by d (argument 1) stays at
- * or above 0 on both axes and p is below the limits at 0x00285D50 (x) and
- * 0x00285D54 (y); else 0. SSE compares: anything unordered gives 0. */
-#define LIMIT_X_VA 0x00285D50u
-#define LIMIT_Y_VA 0x00285D54u
-
-static int point_in_limits(const float *p, const float *d)
-{
-    float lx = *GUEST(float, LIMIT_X_VA), ly = *GUEST(float, LIMIT_Y_VA);
-    float sx = p[0] + d[0], sy;
-    if (!(sx >= 0.0f) || !(lx > p[0]))
-        return 0;
-    sy = d[1] + p[1];
-    return (sy >= 0.0f) && (ly > p[1]);
-}
-
-void leaves_glue_point_in_limits(void)
-{
-    g_eax = (uint32_t)point_in_limits(GUEST(float, guest_arg(0)), GUEST(float, guest_arg(1)));
-    guest_return(8);
-}
-
 /* Owners of DirtyValues (types/objects.h): one at +0x10, one at +0x28. */
 typedef struct {
     uint8_t  unknown_0x00[0x10];
@@ -252,30 +172,6 @@ int leaves_writes_child_28_set_48(GuestRange *out, int max)
     return add_write_range(out, max, 0, GUEST_U32(g_ecx + 0x28u) + 0x48u, 8);
 }
 
-/* 0x000B8C00: out (this) = the 3x4 matrix m (argument 0, three rows of four
- * floats, 16-byte aligned) applied to v (argument 1): lane i = (m[i][0] v.x +
- * m[i][1] v.y) + m[i][2] v.z, in SSE single precision; lane 3 repeats row 2.
- * eax is left = v. */
-static void mat34_rotate_vec(float *out, const float *m, const float *v)
-{
-    float r[4];
-    for (int i = 0; i < 4; i++) {
-        const float *row = m + 4 * (i < 3 ? i : 2);
-        r[i] = (row[0] * v[0] + row[1] * v[1]) + row[2] * v[2];
-    }
-    memcpy(out, r, sizeof r);
-}
-
-void leaves_glue_mat34_rotate_vec(void)
-{
-    uint32_t v = guest_arg(1);
-    mat34_rotate_vec(GUEST(float, g_ecx), GUEST(const float, guest_arg(0)), GUEST(const float, v));
-    g_eax = v;
-    guest_return(8);
-}
-
-int leaves_writes_ecx_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 16); }
-
 /* ------------------------------------------------------------ batch 2 */
 
 
@@ -319,44 +215,6 @@ void leaves_glue_set_direction_and_scalar(void)
 
 int leaves_writes_ecx_8_20(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 8u, 0x20); }
 
-/* 0x000B75D0: pick one end of a segment by a direction n: with
- * d = (b - a) * n lane by lane and s = d.z + (d.y + d.x) (SSE single), out =
- * a with w = 0.5 when s is below the constant at 0x00225C20 (an x87
- * compare); otherwise -- NaN included -- out = b with w = 0x3F000010, a
- * float just above 0.5 (the original ORs 0x10 in; kept). Returns w. */
-typedef struct {
-    uint8_t unknown_0x00[0x10];
-    float   a[4];                /* +0x10 */
-    float   b[4];                /* +0x20 */
-} Segment;
-_Static_assert(offsetof(Segment, a) == 0x10, "Segment layout");
-_Static_assert(offsetof(Segment, b) == 0x20, "Segment layout");
-
-static uint32_t segment_pick_end(const Segment *seg, const float *n, uint32_t *out)
-{
-    float dx = (seg->b[0] - seg->a[0]) * n[0], dy = (seg->b[1] - seg->a[1]) * n[1];
-    float dz = (seg->b[2] - seg->a[2]) * n[2];
-    float s = dz + (dy + dx);
-    const float *from;
-    uint32_t w;
-    /* a when exactly C0 of {C0, C2} is set: s < c, ordered */
-    if ((x87_compare(s, *GUEST(float, CONST_225C20)) & (X87_C0 | X87_C2)) == X87_C0)
-        from = seg->a, w = 0x3F000000u;
-    else
-        from = seg->b, w = 0x3F000010u;
-    memcpy(out, from, 12);
-    out[3] = w;
-    return w;
-}
-
-void leaves_glue_segment_pick_end(void)
-{
-    g_eax = segment_pick_end(GUEST(Segment, g_ecx), GUEST(const float, guest_arg(0)), GUEST(uint32_t, guest_arg(1)));
-    guest_return(8);
-}
-
-int leaves_writes_arg1_16(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(1), 16); }
-
 /* 0x0018A4E0: copy a 16-byte value (aligned) to +0x10. eax = the source. */
 typedef struct { uint8_t unknown_0x00[0x10]; uint32_t value[4]; } Vec4At10;     /* +0x10 */
 _Static_assert(offsetof(Vec4At10, value) == 0x10, "Vec4At10 layout");
@@ -376,27 +234,6 @@ void leaves_glue_set_vec4_10(void)
 }
 
 int leaves_writes_ecx_10_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x10u, 16); }
-
-/* 0x000B8B80: out = rows 0-2 of the 4x4 matrix m applied to p - row 3: a
- * point into the frame of a rigid transform whose rotation rows are
- * orthonormal. Lane i = (m[i][0] d.x + m[i][1] d.y) + m[i][2] d.z, SSE
- * single; lane 3 repeats row 2. */
-typedef struct { float m[4][4]; } Mat4F;
-
-static void mat4_point_to_local(float *out, const Mat4F *m, const float *p)
-{
-    float d[4] = { p[0] - m->m[3][0], p[1] - m->m[3][1], p[2] - m->m[3][2], p[3] - m->m[3][3] };
-    mat34_rotate_vec(out, &m->m[0][0], d);
-}
-
-void leaves_glue_mat4_point_to_local(void)
-{
-    uint32_t m = guest_arg(0), p = guest_arg(1);
-    mat4_point_to_local(GUEST(float, g_ecx), GUEST(const Mat4F, m), GUEST(const float, p));
-    g_eax = m;
-    g_edx = p;                           /* residue */
-    guest_return(8);
-}
 
 /* 0x0006DC80: a cooldown: when the world clock has moved on by at least the
  * interval since the last trigger, restart it and return true. x87: the
@@ -440,7 +277,6 @@ int leaves_writes_ecx_58_4(GuestRange *out, int max) { return add_write_range(ou
 
 /* ------------------------------------------------------------ batch 3 */
 
-#define CONST_225C28_F (*GUEST(float, CONST_ONE_VA))     /* 1.0 */
 #define CONST_225C20_F (*GUEST(float, CONST_225C20))     /* 0.0 */
 
 /* 0x0005BC30: blend toward a target. k = clamp(rate * scale, lo, 1), lo the
@@ -545,71 +381,6 @@ void leaves_glue_timer_then_drive(void)
 
 int leaves_writes_ecx_12(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 12); }
 
-/* 0x000F4670: where segment a-b crosses the height h: with d0 = h - a.z and
- * d1 = b.z - a.z (SSE single), no crossing when 0 > d0 or d0 > d1;
- * otherwise f = d0 * (1 / d1) is kept and out = (a.xy + (b.xy - a.xy) f,
- * h). The second lane rereads the stored f (kept). */
-/* A class whose methods sit around 0x000F3000-0x000F5000: a height it is
- * measured against, a rate, an accumulator and a crossing fraction. */
-typedef struct {
-    uint8_t  unknown_0x00[0x34];
-    float    height;             /* +0x34 */
-    float    rate;               /* +0x38 */
-    uint8_t  unknown_0x3C[0x858 - 0x3C];
-    float    accumulated;        /* +0x858 */
-    uint8_t  unknown_0x85C[0x884 - 0x85C];
-    float    fraction;           /* +0x884 */
-} HeightCrossing;
-_Static_assert(offsetof(HeightCrossing, height) == 0x34, "HeightCrossing layout");
-_Static_assert(offsetof(HeightCrossing, rate) == 0x38, "HeightCrossing layout");
-_Static_assert(offsetof(HeightCrossing, accumulated) == 0x858, "HeightCrossing layout");
-_Static_assert(offsetof(HeightCrossing, fraction) == 0x884, "HeightCrossing layout");
-
-static bool segment_cross_height(HeightCrossing *o, float *out, const float *a, const float *b)
-{
-    float d0 = o->height - a[2], d1 = b[2] - a[2], f;
-    if (0.0f > d0 || d0 > d1)
-        return false;
-    f = d0 * (CONST_225C28_F / d1);
-    o->fraction = f;
-    out[0] = (b[0] - a[0]) * f + a[0];
-    out[1] = (b[1] - a[1]) * o->fraction + a[1];
-    memcpy(&out[2], &o->height, 4);
-    return true;
-}
-
-void leaves_glue_segment_cross_height(void)
-{
-    HeightCrossing *o = GUEST(HeightCrossing, g_ecx);
-    uint32_t a = guest_arg(1), h_bits;
-    bool crosses = segment_cross_height(o, GUEST(float, guest_arg(0)), GUEST(const float, a),
-                                        GUEST(const float, guest_arg(2)));
-    memcpy(&h_bits, &o->height, 4);
-    /* al = the answer, over h's bits or a's address */
-    g_eax = crosses ? (h_bits & ~0xFFu) | 1u : a & ~0xFFu;
-    guest_return(12);
-}
-
-int leaves_writes_segment_cross_height(GuestRange *out, int max)
-{
-    int n = add_write_range(out, max, 0, g_ecx + 0x884u, 4);
-    return add_write_range(out, max, n, guest_arg(0), 12);
-}
-
-/* 0x000B0D20: lerp(a, b, t) = (1 - t) a + b t, x87, each step rounded to
- * the precision control. Arguments a, b, t; ret 12; result in ST0. */
-static double lerp_x87(double a, double b, double t)
-{
-    return x87_round(x87_round(x87_round(CONST_225C28_F - t) * a) + x87_round(b * t));
-}
-
-void leaves_glue_lerp(void)
-{
-    double r = lerp_x87(*GUEST(float, g_esp + 4u), *GUEST(float, g_esp + 8u), *GUEST(float, g_esp + 12u));
-    guest_return(12);
-    guest_return_st0(r);
-}
-
 /* 0x00132900: the position (4 words) of this: from the transform of the
  * attached object when there is one (its +0x3C, the transform's +0x30), else
  * the copy kept at +0x34. */
@@ -665,53 +436,6 @@ void leaves_glue_flags_by_f4(void) { g_eax = flags_by_f4(GUEST(FlagsByF4, g_ecx)
 
 /* ------------------------------------------------------------ batch 4 */
 
-/* 0x000E2B90: clamp a + b to [0, count - 1] (signed; the lower clamp is a
- * mask: v <= 0 gives 0). */
-typedef struct { uint8_t unknown_0x00[0x38]; int32_t count; } Count38;     /* +0x38 */
-_Static_assert(offsetof(Count38, count) == 0x38, "Count38 layout");
-
-static int32_t clamp_to_count(const Count38 *o, int32_t v)
-{
-    int32_t last = o->count - 1;
-    if (v <= 0)
-        v = 0;
-    return v > last ? last : v;
-}
-
-void leaves_glue_clamp_sum_to_count(void)
-{
-    int32_t v = (int32_t)(guest_arg(0) + guest_arg(1));
-    g_eax = (uint32_t)clamp_to_count(GUEST(Count38, g_ecx), v);
-    guest_return(8);
-}
-
-/* 0x000E6720: interleave the low bits of x (ecx) and y (edx): na bits of x
- * and nb bits of y (arguments), alternating x, y while both last, then the
- * rest of the longer one. Each bit is taken by an arithmetic shift right;
- * shift counts past 31 wrap, as x86 shifts do. A Morton-style code. ret 8. */
-static uint32_t bits_interleave(int32_t x, int32_t y, int32_t na, int32_t nb)
-{
-    uint32_t r = 0, pos = 0;
-    while (na > 0 || nb > 0) {
-        if (na > 0) {
-            r |= ((uint32_t)x & 1u) << (pos++ & 31u);
-            x >>= 1;
-            na--;
-        }
-        if (nb > 0) {
-            r |= ((uint32_t)y & 1u) << (pos++ & 31u);
-            y >>= 1;
-            nb--;
-        }
-    }
-    return r;
-}
-
-void leaves_glue_bits_interleave(void)
-{
-    g_eax = bits_interleave((int32_t)g_ecx, (int32_t)g_edx, (int32_t)guest_arg(0), (int32_t)guest_arg(1));
-    guest_return(8);
-}
 
 /* 0x000D3020: is +0x0C nonzero? */
 typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t field_0x0C; } Field0C;
@@ -826,26 +550,6 @@ void leaves_glue_scaled_tagged_points(void)
     guest_return(12);
 }
 
-/* 0x000B8C70: out = m times v as a combination of rows: (m0 v.x + m1 v.y)
- * + m2 v.z, all four lanes, SSE single. eax = m. */
-typedef struct { float m[3][4]; } Mat34F;
-
-static void mat3_combine_rows(float *out, const Mat34F *m, const float *v)
-{
-    float r[4];
-    for (int i = 0; i < 4; i++)
-        r[i] = (m->m[0][i] * v[0] + m->m[1][i] * v[1]) + m->m[2][i] * v[2];
-    memcpy(out, r, sizeof r);
-}
-
-void leaves_glue_mat3_combine_rows(void)
-{
-    uint32_t m = guest_arg(0);
-    mat3_combine_rows(GUEST(float, g_ecx), GUEST(const Mat34F, m), GUEST(const float, guest_arg(1)));
-    g_eax = m;
-    guest_return(8);
-}
-
 /* ------------------------------------------------------------ batch 5 */
 
 /* Copy n dwords between guest addresses (word by word, in order). */
@@ -857,16 +561,6 @@ static void copy_dwords(uint32_t dst, uint32_t src, uint32_t n)
         d[i] = s[i];
 }
 
-/* 0x000B7690: out := the segment's second end (Segment, batch 2). */
-static void segment_end_b(const Segment *seg, uint32_t *out) { memcpy(out, seg->b, 16); }
-
-void leaves_glue_get_vec4_20(void)
-{
-    uint32_t out = guest_arg(0);
-    segment_end_b(GUEST(Segment, g_ecx), GUEST(uint32_t, out));
-    g_eax = out;
-    guest_return(4);
-}
 
 /* 0x00165710: out := the 16-byte value at +0x10. */
 static void get_vec4_10(const Vec4At10 *o, uint32_t *out) { memcpy(out, o->value, 16); }
@@ -927,35 +621,6 @@ void leaves_glue_le_field_8(void)
     g_edx = (uint32_t)o->limit;          /* residue */
     g_eax = out;
     guest_return(8);
-}
-
-/* 0x000C80F0: d := the transpose of the 3x3 part of a 3x4 matrix s, w lanes
- * zeroed. The diagonal goes first, then the w lanes, then the off-diagonal
- * pairs one store at a time -- an in-place call (d == s) therefore mixes,
- * kept. Returns the last value moved; *fifth = the one before it (both are
- * left in registers). */
-static uint32_t mat34_transpose3(Mat34Bits *d, const Mat34Bits *s, uint32_t *fifth)
-{
-    d->m[0][0] = s->m[0][0];
-    d->m[1][1] = s->m[1][1];
-    d->m[2][2] = s->m[2][2];
-    d->m[0][3] = 0;
-    d->m[1][3] = 0;
-    d->m[2][3] = 0;
-    d->m[0][1] = s->m[1][0];
-    d->m[1][0] = s->m[0][1];
-    d->m[0][2] = s->m[2][0];
-    d->m[2][0] = s->m[0][2];
-    *fifth = d->m[1][2] = s->m[2][1];
-    return d->m[2][1] = s->m[1][2];
-}
-
-void leaves_glue_mat34_transpose3(void)
-{
-    uint32_t fifth;
-    g_eax = mat34_transpose3(GUEST(Mat34Bits, g_ecx), GUEST(const Mat34Bits, guest_arg(0)), &fifth);
-    g_edx = fifth;
-    guest_return(4);
 }
 
 /* ------------------------------------------------------------ batch 6 */
@@ -1020,24 +685,6 @@ void leaves_glue_dequant_s16x3_at_2(void) { glue_dequant(GUEST(QuantPair, g_ecx)
 void leaves_glue_dequant_s16x3_at_8(void) { glue_dequant(GUEST(QuantPair, g_ecx)->b); }
 
 int leaves_writes_arg0_12(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 12); }
-
-/* 0x000D7900: out = the 3x3 part of m transposed, times v:
- *     out[j] = (m[2][j] v.z + m[1][j] v.y) + v.x m[0][j]     (SSE single)
- * v is re-read for each component after the previous one is stored, so
- * out == v mixes -- kept. */
-static void mat3_transpose_mul(float *out, const Mat34F *m, const float *v)
-{
-    for (int j = 0; j < 3; j++)
-        out[j] = (m->m[2][j] * v[2] + m->m[1][j] * v[1]) + v[0] * m->m[0][j];
-}
-
-void leaves_glue_mat3_transpose_mul(void)
-{
-    uint32_t m = guest_arg(0);
-    mat3_transpose_mul(GUEST(float, g_ecx), GUEST(const Mat34F, m), GUEST(const float, g_edx));
-    g_eax = m;
-    guest_return(4);
-}
 
 /* 0x000A6F70: initialise a 20-byte record: the three default words at
  * 0x00278BEC (runtime data, copied as bits), then 0 and -1. */
@@ -1151,30 +798,6 @@ void leaves_glue_ramp_28(void)
 }
 
 int leaves_writes_ecx_28_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x28u, 4); }
-
-/* 0x000B0D40: out = lerp(a, b, t) on three floats: (1 - t) a + t b per
- * component, x87 rounded at every step. All reads come before the stores;
- * z is stored first. Returns z (its bits are left in ecx). */
-static float vec3_lerp(float *out, const float *a, const float *b, double t)
-{
-    double u = x87_round(CONST_225C28_F - t), r[3];
-    for (int i = 0; i < 3; i++)
-        r[i] = x87_round(x87_round(u * a[i]) + x87_round(t * b[i]));
-    out[2] = (float)r[2];
-    out[0] = (float)r[0];
-    out[1] = (float)r[1];
-    return (float)r[2];
-}
-
-void leaves_glue_vec3_lerp(void)
-{
-    uint32_t out = g_ecx;
-    float z = vec3_lerp(GUEST(float, out), GUEST(const float, g_edx), GUEST(const float, guest_arg(0)),
-                        *GUEST(float, g_esp + 8u));
-    g_eax = out;
-    memcpy(&g_ecx, &z, 4);
-    guest_return(8);
-}
 
 /* 0x0009D4B0: set a point, and derive
  *     placed = (x, y, z, 0) * scale + origin      (all four lanes, SSE)
@@ -1446,65 +1069,8 @@ static bool field_30_eq_38(const Pair30_38 *o) { return o->field_0x30 == o->fiel
 
 void leaves_glue_field_30_eq_38(void) { g_eax = field_30_eq_38(GUEST(Pair30_38, g_ecx)); guest_return(0); }
 
-/* 0x000C2580: out := the scale matrix back: diag(1/ix, 1/iy, 1/iz) of the
- * inverse scale, the rest zero;
- * x87 divisions, rounded to the precision control. Returns 1/sz. */
-/* An object keeping the inverse of a matrix's scale (+0xE0, written by
- * inverse_scale, batch 20) next to two values set together (+0x2C, +0xEC). */
-typedef struct {
-    uint8_t  unknown_0x00[0x2C];
-    uint32_t field_0x2C;         /* +0x2C */
-    uint8_t  unknown_0x30[0xE0 - 0x30];
-    float    inverse_scale[3];   /* +0xE0 */
-    uint32_t field_0xEC;         /* +0xEC */
-} Scaled;
-_Static_assert(offsetof(Scaled, field_0x2C) == 0x2C, "Scaled layout");
-_Static_assert(offsetof(Scaled, inverse_scale) == 0xE0, "Scaled layout");
-_Static_assert(offsetof(Scaled, field_0xEC) == 0xEC, "Scaled layout");
-
-static float inverse_scale_matrix(const Scaled *o, Mat34F *out)
-{
-    double ix = x87_round(CONST_225C28_F / (double)o->inverse_scale[0]);
-    double iy = x87_round(CONST_225C28_F / (double)o->inverse_scale[1]);
-    double iz = x87_round(CONST_225C28_F / (double)o->inverse_scale[2]);
-    memset(out, 0, sizeof *out);
-    out->m[0][0] = (float)ix;
-    out->m[1][1] = (float)iy;
-    out->m[2][2] = (float)iz;
-    return (float)iz;
-}
-
-void leaves_glue_inverse_scale_matrix(void)
-{
-    uint32_t out = guest_arg(0);
-    float z = inverse_scale_matrix(GUEST(Scaled, g_ecx), GUEST(Mat34F, out));
-    memcpy(&g_ecx, &z, 4);               /* residue */
-    g_eax = out;
-    guest_return(4);
-}
-
-int leaves_writes_arg0_30(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 0x30); }
-
 /* ------------------------------------------------------------ batch 9 */
 
-/* 0x000144C0: max(a, b) of two floats, x87: b when a < b, else a (so a NaN
- * in either position gives a). *status = the compare's status word (left in
- * ax). */
-static float float_max(float a, float b, uint16_t *status)
-{
-    uint16_t cc = x87_compare(a, b);
-    *status = x87_status_word();
-    return (cc & (X87_C0 | X87_C2)) == X87_C0 ? b : a;
-}
-
-void leaves_glue_float_max(void)
-{
-    uint16_t sw;
-    double r = float_max(*GUEST(float, g_esp + 4u), *GUEST(float, g_esp + 8u), &sw);
-    g_eax = (g_eax & 0xFFFF0000u) | sw;
-    guest_return(8);
-    guest_return_st0(r);
-}
 
 /* 0x000606D0: copy a 0x3C-byte record into this. */
 static void copy_3c(uint32_t *dst, const uint32_t *src)
@@ -1780,37 +1346,6 @@ void leaves_glue_global_286804_positive(void)
     g_eax = global_286804_positive();
     g_ecx = GUEST_U32(GLOBAL_286804_VA);     /* residue */
     guest_return(0);
-}
-
-/* 0x000F4810: extrapolate two segments past their ends: for x and y of
- * each, to := (to - from) t + to (SSE single). */
-typedef struct {
-    float a_from[4];             /* +0x00 */
-    float a_to[4];               /* +0x10 */
-    float b_from[4];             /* +0x20 */
-    float b_to[4];               /* +0x30 */
-} SegmentPair;
-
-static void extrapolate_pairs(SegmentPair *r, float t)
-{
-    for (int i = 0; i < 2; i++)
-        r->a_to[i] = (r->a_to[i] - r->a_from[i]) * t + r->a_to[i];
-    for (int i = 0; i < 2; i++)
-        r->b_to[i] = (r->b_to[i] - r->b_from[i]) * t + r->b_to[i];
-}
-
-void leaves_glue_extrapolate_pairs(void)
-{
-    uint32_t r = guest_arg(0);
-    extrapolate_pairs(GUEST(SegmentPair, r), *GUEST(float, g_esp + 8u));
-    g_eax = r;
-    guest_return(8);
-}
-
-int leaves_writes_extrapolate_pairs(GuestRange *out, int max)
-{
-    int n = add_write_range(out, max, 0, guest_arg(0) + 0x10u, 8);
-    return add_write_range(out, max, n, guest_arg(0) + 0x30u, 8);
 }
 
 /* 0x00022230: count the three global timers at 0x00245660 down by dt (x87,
@@ -2212,125 +1747,8 @@ static uint32_t field_20_first(const Object20 *o) { return o->object ? GUEST(con
 
 void leaves_glue_field_20_first(void) { g_eax = field_20_first(GUEST(Object20, g_ecx)); guest_return(0); }
 
-/* Something with an extent of its own, or one taken from its owner when
- * bit 0 of its flags says so. */
-enum { EXTENT_FROM_OWNER = 0x01 };
-
-typedef struct {
-    uint8_t  unknown_0x00[0x68];
-    uint32_t extent[2];          /* +0x68  floats, copied as bits */
-    uint8_t  unknown_0x70[8];
-    uint32_t extent_78[2];       /* +0x78 */
-} ExtentOwner;
-typedef struct {
-    uint32_t unknown_0x00[2];
-    uint32_t owner;              /* +0x08  ExtentOwner *, may be 0 */
-    uint8_t  unknown_0x0C[0x50];
-    uint8_t  flags;              /* +0x5C */
-} HasExtent;
-_Static_assert(offsetof(ExtentOwner, extent_78) == 0x78, "ExtentOwner layout");
-_Static_assert(offsetof(HasExtent, flags) == 0x5C, "HasExtent layout");
-
-static const ExtentOwner *extent_owner(const HasExtent *o)
-{
-    return (o->flags & EXTENT_FROM_OWNER) && o->owner ? GUEST(const ExtentOwner, o->owner) : NULL;
-}
-
-/* 0x000F8870: out := the owner's extent, else the global limits at
- * 0x00285D50/54. Returns whether the owner's was used. */
-static bool get_extent(const HasExtent *o, uint32_t *out)
-{
-    const ExtentOwner *owner = extent_owner(o);
-    if (owner) {
-        out[0] = owner->extent[0];
-        out[1] = owner->extent[1];
-        return true;
-    }
-    out[0] = GUEST_U32(LIMIT_X_VA);
-    out[1] = GUEST_U32(LIMIT_Y_VA);
-    return false;
-}
-
-/* The glue of both: eax = the second dword (edx the first, ecx = out) when
- * the owner's was used, else out. */
-static void glue_extent_result(bool from_owner, uint32_t out)
-{
-    if (from_owner) {
-        g_edx = GUEST_U32(out);
-        g_eax = GUEST_U32(out + 4u);
-        g_ecx = out;
-    } else {
-        g_eax = out;
-    }
-    guest_return(4);
-}
-
-void leaves_glue_get_extent(void)
-{
-    uint32_t out = guest_arg(0);
-    glue_extent_result(get_extent(GUEST(HasExtent, g_ecx), GUEST(uint32_t, out)), out);
-}
-
-int leaves_writes_arg0_8(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 8); }
-
 /* ------------------------------------------------------------ batch 13 */
 
-/* 0x000F88B0: out := the owner's second extent, else (0.0, 0.0). Returns
- * whether the owner's was used. */
-static bool get_extent_78(const HasExtent *o, uint32_t *out)
-{
-    const ExtentOwner *owner = extent_owner(o);
-    out[0] = owner ? owner->extent_78[0] : 0u;
-    out[1] = owner ? owner->extent_78[1] : 0u;
-    return owner != NULL;
-}
-
-void leaves_glue_get_extent_78(void)
-{
-    uint32_t out = guest_arg(0);
-    glue_extent_result(get_extent_78(GUEST(HasExtent, g_ecx), GUEST(uint32_t, out)), out);
-}
-
-/* 0x000E5A40: set a 2D scale in the upper two rows of a 3x4 matrix: (sx,
- * sy) from the argument when the flag says so, otherwise both 1.0. The z
- * column (+0x28, +0x38) is not touched. Returns whether the argument was
- * used. */
-enum { SCALE_FROM_ARGUMENT = 0x800000 };
-
-typedef struct {
-    uint8_t  unknown_0x00[0x20];
-    uint32_t row[2][4];          /* +0x20  floats, as bits */
-    uint8_t  unknown_0x40[0x3C];
-    uint32_t flags;              /* +0x7C */
-} Scale2D;
-_Static_assert(offsetof(Scale2D, row) == 0x20, "Scale2D layout");
-_Static_assert(offsetof(Scale2D, flags) == 0x7C, "Scale2D layout");
-
-static bool set_scale_2d(Scale2D *m, const uint32_t *scale)
-{
-    bool from_arg = (m->flags & SCALE_FROM_ARGUMENT) != 0;
-    uint32_t sx = from_arg ? scale[0] : GUEST_U32(CONST_ONE_VA);
-    uint32_t sy = from_arg ? scale[1] : GUEST_U32(CONST_ONE_VA);
-    m->row[0][0] = sx;
-    m->row[0][1] = 0;
-    m->row[0][3] = 0;
-    m->row[1][0] = 0;
-    m->row[1][1] = sy;
-    m->row[1][3] = 0;
-    return from_arg;
-}
-
-void leaves_glue_set_scale_2d(void)
-{
-    const uint32_t *scale = GUEST(const uint32_t, guest_arg(0));
-    if (set_scale_2d(GUEST(Scale2D, g_ecx), scale)) {
-        g_edx = scale[0];                /* residue: sx, sy */
-        g_eax = scale[1];
-    }
-    guest_return(4);
-}
-
-int leaves_writes_ecx_20_20(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x20u, 0x20); }
 
 /* 0x000D2A00: is +0x08 nonzero? */
 static bool nonzero_08(const Value8 *o) { return o->value != 0; }
@@ -3089,27 +2507,6 @@ int leaves_writes_construct_23a35c(GuestRange *out, int max)
     return add_write_range(out, max, n, guest_arg(0) + 6u, 2);
 }
 
-/* 0x000C8260: out[k] := m times v[k] for three vectors, each a combination
- * of m's rows as in mat3_combine_rows (all four lanes, SSE single), one
- * vector at a time. */
-static void mat3_transform3(float *out, const Mat34F *m, const float *v)
-{
-    for (int k = 0; k < 3; k++)
-        mat3_combine_rows(out + 4 * k, m, v + 4 * k);
-}
-
-void leaves_glue_mat3_transform3(void)
-{
-    uint32_t out = g_ecx, src = guest_arg(1), m = guest_arg(0);
-    mat3_transform3(GUEST(float, out), GUEST(const Mat34F, m), GUEST(const float, src));
-    g_ecx = out - src;                   /* residue: out - src, m, past the source */
-    g_edx = m;
-    g_eax = src + 48u;
-    guest_return(8);
-}
-
-int leaves_writes_ecx_48(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 48); }
-
 /* 0x000E8600: constructor of the class with vtables 0x00234ABC (at +0x00)
  * and 0x00234AB4 (a second base at +0x1C, whose own base vtable 0x00234938
  * is stored there first): three zeros, a 13, and an empty list. */
@@ -3463,66 +2860,8 @@ int leaves_writes_set_2c_ec(GuestRange *out, int max)
     return add_write_range(out, max, n, g_ecx + 0xECu, 4);
 }
 
-/* 0x000C28D0: the inverse scale := the reciprocals of the matrix's
- * diagonal, x87. The argument slot is overwritten by field_0xEC, which is
- * stored back unchanged (kept). */
-static void inverse_scale(Scaled *o, const Mat34F *m, uint32_t *arg_slot)
-{
-    double one = (double)CONST_225C28_F;
-    float y = (float)x87_round(one / (double)m->m[1][1]);
-    float z = (float)x87_round(one / (double)m->m[2][2]);
-    float x = (float)x87_round(one / (double)m->m[0][0]);
-    uint32_t keep = o->field_0xEC;
-    *arg_slot = keep;
-    o->inverse_scale[0] = x;
-    o->inverse_scale[1] = y;
-    o->inverse_scale[2] = z;
-    o->field_0xEC = keep;
-}
-
-void leaves_glue_inverse_scale(void)
-{
-    Scaled *o = GUEST(Scaled, g_ecx);
-    inverse_scale(o, GUEST(const Mat34F, guest_arg(0)), GUEST(uint32_t, g_esp + 4u));
-    g_eax = g_edx = o->field_0xEC;       /* residue */
-    guest_return(4);
-}
-
-int leaves_writes_ecx_e0_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0xE0u, 16); }
-
 /* ------------------------------------------------------------ batch 21 */
 
-/* 0x000C8680 (cdecl): scale a block's value and its 3x3 matrix by s, on
- * the x87, column by column. Returns the block. */
-typedef struct {
-    uint32_t unknown_0x00;
-    float    value;              /* +0x04 */
-    uint8_t  unknown_0x08[0x18];
-    float    m[3][4];            /* +0x20  rows 16 bytes apart */
-} ScaleBlock;
-_Static_assert(offsetof(ScaleBlock, m) == 0x20, "ScaleBlock layout");
-
-static void scale_block_c8680(ScaleBlock *b, double s)
-{
-    b->value = (float)x87_round(s * b->value);
-    for (int col = 0; col < 3; col++)
-        for (int row = 0; row < 3; row++)
-            b->m[row][col] = (float)x87_round(s * b->m[row][col]);
-}
-
-void leaves_glue_scale_block_c8680(void)
-{
-    uint32_t b = guest_arg(1);
-    scale_block_c8680(GUEST(ScaleBlock, b), *GUEST(float, g_esp + 4u));
-    g_eax = b;
-    guest_return(0);
-}
-
-int leaves_writes_scale_block_c8680(GuestRange *out, int max)
-{
-    int n = add_write_range(out, max, 0, guest_arg(1) + 4u, 4);
-    return add_write_range(out, max, n, guest_arg(1) + 0x20u, 0x2C);
-}
 
 
 
@@ -3561,58 +2900,6 @@ void leaves_glue_construct_23109c(void)
 }
 
 int leaves_writes_ecx_28b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x28); }
-
-/* 0x0010EDC0: the shorter way round between two angles, K the period at
- * 0x0022897C:
- *     d = hi - lo,  r = (K - hi) + lo,  result = d < r ? d : r     (x87)
- * hi/lo are the larger/smaller (lo = a when a <= b or unordered). d is
- * stored over the second argument's slot as a float (kept). *status = the
- * last compare's status word (taken with r pushed). */
-#define ANGLE_PERIOD_VA 0x0022897Cu
-
-static double angle_gap(double a, double b, float *b_slot, uint16_t *status)
-{
-    bool a_low = (x87_compare(a, b) & (X87_C0 | X87_C3)) != 0;
-    double hi = a_low ? b : a, lo = a_low ? a : b, r;
-    float d = (float)x87_round(hi - lo);
-    uint16_t cc;
-    *b_slot = d;
-    r = x87_round(x87_round((double)*GUEST(float, ANGLE_PERIOD_VA) - hi) + lo);
-    guest_push_st0(r);
-    cc = x87_compare((double)d, r);
-    *status = x87_status_word();
-    guest_pop_st0();
-    return (cc & (X87_C0 | X87_C2)) == X87_C0 ? (double)d : r;
-}
-
-void leaves_glue_angle_gap(void)
-{
-    uint16_t sw;
-    double r = angle_gap(*GUEST(float, g_esp + 4u), *GUEST(float, g_esp + 8u), GUEST(float, g_esp + 8u), &sw);
-    g_eax = (g_eax & 0xFFFF0000u) | sw;
-    guest_return(8);
-    guest_return_st0(r);
-}
-
-/* 0x000C8210: scale the three rows by the vector's x, all four lanes, SSE
- * single; x is re-read per row. */
-static void scale_rows_by_x(Mat34F *m, const float *v)
-{
-    for (int k = 0; k < 3; k++) {
-        float s = v[0], r[4];
-        for (int i = 0; i < 4; i++)
-            r[i] = s * m->m[k][i];
-        memcpy(m->m[k], r, sizeof r);
-    }
-}
-
-void leaves_glue_scale_rows_by_x(void)
-{
-    uint32_t v = guest_arg(0);
-    scale_rows_by_x(GUEST(Mat34F, g_ecx), GUEST(const float, v));
-    g_eax = v;
-    guest_return(4);
-}
 
 /* ------------------------------------------------------------ batch 22 */
 
@@ -4027,61 +3314,6 @@ static void reset_114b(Reset114 *o)
 
 void leaves_glue_reset_114b(void) { reset_114b(GUEST(Reset114, g_ecx)); g_eax = 0; guest_return(0); }
 
-/* 0x000D7CB0: a cubic in t = x * scale:
- *     ((c0 t + c1) t + c2) t + c3          (x87, rounded each step)
- * ST0. */
-typedef struct {
-    float c[4];                  /* +0x00 */
-    float scale;                 /* +0x10  1 / duration */
-    float duration;              /* +0x14 */
-} Cubic;
-_Static_assert(offsetof(Cubic, duration) == 0x14, "Cubic layout");
-
-static double cubic_d7cb0(const Cubic *k, double x)
-{
-    double t = x87_round(x * k->scale);
-    double r = x87_round(x87_round(t * k->c[0]) + k->c[1]);
-    r = x87_round(x87_round(r * t) + k->c[2]);
-    return x87_round(x87_round(r * t) + k->c[3]);
-}
-
-void leaves_glue_cubic_d7cb0(void)
-{
-    double r = cubic_d7cb0(GUEST(Cubic, g_ecx), *GUEST(float, g_esp + 4u));
-    guest_return(4);
-    guest_return_st0(r);
-}
-
-/* 0x00021380: wrap x against a bound K by a period P (0x002276E0 and
- * 0x00245208): while x < K add P, then while x > K subtract P (a NaN
- * passes through). x87, rounded each step. *status = the last compare's
- * status word, taken with x pushed. */
-#define WRAP_BOUND_VA  0x002276E0u
-#define WRAP_PERIOD_VA 0x00245208u
-
-static double wrap_21380(double x, uint16_t *status)
-{
-    double k = *GUEST(float, WRAP_BOUND_VA), p = *GUEST(float, WRAP_PERIOD_VA);
-    while ((x87_compare(x, k) & (X87_C0 | X87_C2)) == X87_C0)
-        x = x87_round(x + p);
-    while (!(x87_compare(x, k) & (X87_C0 | X87_C3)))
-        x = x87_round(x - p);
-    guest_push_st0(x);
-    x87_compare(x, k);
-    *status = x87_status_word();
-    guest_pop_st0();
-    return x;
-}
-
-void leaves_glue_wrap_21380(void)
-{
-    uint16_t sw;
-    double x = wrap_21380(*GUEST(float, g_esp + 4u), &sw);
-    g_eax = (g_eax & 0xFFFF0000u) | sw;
-    guest_return(4);
-    guest_return_st0(x);
-}
-
 /* 0x000DB5E0: in mode 0x16, raise bit 1 of the flags and install the two
  * mode handlers (guest functions 0x000DB450 and 0x000DB150). */
 #define MODE_16_HANDLER_A 0x000DB450u
@@ -4205,20 +3437,6 @@ int leaves_writes_construct_23e03c(GuestRange *out, int max)
 /* ------------------------------------------------------------ batch 25 */
 
 
-/* 0x000D7870: copy the 3x3 part of a 3x4 matrix (w lanes untouched). */
-static void copy_rows3x3(Mat34Bits *d, const Mat34Bits *s)
-{
-    for (int r = 0; r < 3; r++)
-        memcpy(d->m[r], s->m[r], 12);
-}
-
-void leaves_glue_copy_rows3x3(void)
-{
-    const Mat34Bits *s = GUEST(Mat34Bits, guest_arg(0));
-    copy_rows3x3(GUEST(Mat34Bits, g_ecx), s);
-    g_eax = g_ecx;
-    guest_return(4);
-}
 
 /* 0x0011D500: constructor of the class with the vtable at 0x00236BCC. */
 #define VTABLE_236BCC 0x00236BCCu
@@ -4289,28 +3507,6 @@ void leaves_glue_init_empty_sentinel(void) { init_empty_sentinel(GUEST(MarkedTri
 /* ------------------------------------------------------------ batch 26 */
 
 
-/* 0x000B8830: a quaternion from an axis and an angle:
- *     a = angle * k  (k at 0x00225C3C, x87);  q = axis * sin a;  q.w = cos a
- * the multiply in SSE single, sin and cos rounded to float. */
-#define HALF_ANGLE_VA 0x00225C3Cu
-
-static void quat_from_axis_angle(float *q, const float *axis, double angle)
-{
-    double a = x87_round(angle * *GUEST(float, HALF_ANGLE_VA));
-    float s = (float)x87_fsin(a), r[4];
-    for (int i = 0; i < 4; i++)
-        r[i] = s * axis[i];
-    memcpy(q, r, sizeof r);
-    q[3] = (float)x87_fcos(a);
-}
-
-void leaves_glue_quat_from_axis_angle(void)
-{
-    uint32_t axis = guest_arg(0);
-    quat_from_axis_angle(GUEST(float, g_ecx), GUEST(const float, axis), *GUEST(float, g_esp + 8u));
-    g_eax = axis;
-    guest_return(8);
-}
 
 /* 0x000D9F90: is +0x04 nonzero? */
 typedef struct { uint32_t unknown_0x00; uint32_t value; } Word4;                   /* +0x04 */
@@ -4950,37 +4146,6 @@ void leaves_glue_construct_2320d8(void)
     guest_return(4);
 }
 
-/* 0x000D7F40: set up the cubic (batch 24) of a segment from p0..p3 and a
- * duration, SSE single, k and k2 the constants at 0x00226190 and
- * 0x002289F8:
- *     c0 = ((k p1 - p0) - k p2) + p3     c1 = (k p0 - k2 p1) + k p2
- *     c2 = k p1 - k p0                   c3 = p0
- *     scale = 1 / duration */
-#define CUBIC_K_VA  0x00226190u
-#define CUBIC_K2_VA 0x002289F8u
-
-static void cubic_segment_setup(Cubic *c, const float p[4], float duration)
-{
-    float k = *GUEST(float, CUBIC_K_VA), k2 = *GUEST(float, CUBIC_K2_VA);
-    float kp1 = p[1] * k, k2p1 = p[1] * k2, kp2 = p[2] * k, kp0 = p[0] * k;
-    c->duration = duration;
-    c->scale = CONST_225C28_F / duration;
-    c->c[0] = ((kp1 - p[0]) - kp2) + p[3];
-    c->c[1] = (kp0 - k2p1) + kp2;
-    c->c[2] = kp1 - kp0;
-    c->c[3] = p[0];
-}
-
-void leaves_glue_cubic_segment_setup(void)
-{
-    float p[4];
-    memcpy(p, GUEST(float, g_esp + 4u), sizeof p);
-    cubic_segment_setup(GUEST(Cubic, g_ecx), p, *GUEST(float, g_esp + 20u));
-    guest_return(20);
-}
-
-int leaves_writes_ecx_18b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x18); }
-
 /* ------------------------------------------------------------ batch 30 */
 
 /* 0x0011C080: start (or restart) a timed state. A positive duration (above
@@ -5199,35 +4364,6 @@ void leaves_glue_attach_source_2c(void)
 
 int leaves_writes_ecx_2c_11(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x2Cu, 11); }
 
-/* 0x000E0BB0: project x through two linear maps a = sa x + ba and
- * b = sb x + bb: out := {a / b computed as (1/b) a, 1/b}. SSE single. */
-typedef struct {
-    uint8_t unknown_0x00[0x38];
-    float   scale_a, scale_b;    /* +0x38, +0x3C */
-    uint8_t unknown_0x40[8];
-    float   bias_a, bias_b;      /* +0x48, +0x4C */
-} LinearPair;
-_Static_assert(offsetof(LinearPair, bias_b) == 0x4C, "LinearPair layout");
-
-static void project_linear(const LinearPair *l, float x, float *out)
-{
-    float a = l->scale_a * x + l->bias_a;
-    float b = l->scale_b * x + l->bias_b;
-    float inv = CONST_225C28_F / b;
-    out[1] = inv;
-    out[0] = inv * a;
-}
-
-void leaves_glue_project_linear(void)
-{
-    uint32_t out = guest_arg(1);
-    project_linear(GUEST(LinearPair, g_ecx), *GUEST(float, g_esp + 4u), GUEST(float, out));
-    g_eax = out;
-    guest_return(8);
-}
-
-int leaves_writes_arg1_8(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(1), 8); }
-
 /* 0x001046D0: the object's value at +0xA0, or 0 without an object. */
 typedef struct { uint8_t unknown_0x00[0xA0]; uint32_t value; } ValueA0;           /* +0xA0 */
 _Static_assert(offsetof(ValueA0, value) == 0xA0, "ValueA0 layout");
@@ -5433,33 +4569,6 @@ void leaves_glue_exchange_18(void)
 }
 
 int leaves_writes_ecx_18_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x18u, 4); }
-
-/* 0x0010BC50: a 3x4 matrix (translation in the fourth column) as a 4x4
- * with the translation moved to the bottom row: {r0, 0}, {r1, 0}, {r2, 0},
- * {t, 1.0}. */
-typedef struct { uint32_t m[4][4]; } Mat44Bits;
-
-static void mat34_to_mat44(Mat44Bits *d, const Mat34Bits *s)
-{
-    const float one = 1.0f;
-    for (int r = 0; r < 3; r++) {
-        memcpy(d->m[r], s->m[r], 12);
-        d->m[r][3] = 0;
-    }
-    for (int c = 0; c < 3; c++)
-        d->m[3][c] = s->m[c][3];
-    memcpy(&d->m[3][3], &one, 4);
-}
-
-void leaves_glue_mat34_to_mat44(void)
-{
-    const Mat34Bits *s = GUEST(Mat34Bits, g_edx);
-    mat34_to_mat44(GUEST(Mat44Bits, g_ecx), s);
-    g_eax = s->m[1][3];                  /* residue */
-    guest_return(0);
-}
-
-int leaves_writes_ecx_40(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x40); }
 
 /* 0x00113920: set a pair. */
 static void set_pair_0(KeyValuePair *p, uint32_t a, uint32_t b)
@@ -5871,88 +4980,6 @@ int leaves_writes_construct_23a1f8(GuestRange *out, int max)
 
 /* ------------------------------------------------------------ batch 34 */
 
-/* 0x0017BEC0 (object in eax, n in edx, table in esi): record the size and,
- * for n > 1, fill a twiddle table of n floats, x87 throughout. With
- * h = n / 2, the step s = (float)(K / h) and D the gain:
- *     table[0] = cos(h s)            table[h] = table[0] * half
- *     table[i] = cos(i s) * D        table[n - i] = sin(i s) * D   (0 < i < h)
- * K, half and D are the constants at 0x00225C8C, 0x00225C3C, 0x00238F40.
- * Returns the last loop count; *step = s. Never called on the farm route,
- * so the shadow harness has not checked it. */
-#define TWIDDLE_ANGLE_VA 0x00225C8Cu
-#define TWIDDLE_HALF_VA  0x00225C3Cu
-#define TWIDDLE_GAIN_VA  0x00238F40u
-
-typedef struct { uint32_t unknown_0x00; int32_t size; } TwiddleOwner;            /* +0x04 */
-
-static int32_t twiddle_table(TwiddleOwner *o, float *table, int32_t n, float *step)
-{
-    int32_t h = n >> 1, i;
-    double hd = (double)h, first, gain;
-    float s;
-    o->size = n;
-    if (n <= 1)
-        return 0;
-    s = (float)x87_round(*GUEST(float, TWIDDLE_ANGLE_VA) / hd);
-    first = x87_fcos(x87_round(hd * s));
-    gain = *GUEST(double, TWIDDLE_GAIN_VA);
-    table[0] = (float)first;
-    table[h] = (float)x87_round(first * *GUEST(float, TWIDDLE_HALF_VA));
-    for (i = 1; i < h; i++) {
-        double a = x87_round((double)i * s);
-        table[i] = (float)x87_round(x87_fcos(a) * gain);
-        table[n - i] = (float)x87_round(x87_fsin(a) * gain);
-    }
-    *step = s;
-    return i;
-}
-
-void leaves_glue_twiddle_table(void)
-{
-    int32_t n = (int32_t)g_edx, h = n >> 1, last;
-    float s;
-    last = twiddle_table(GUEST(TwiddleOwner, g_eax), GUEST(float, g_esi), n, &s);
-    if (n > 1) {                         /* residue: loop registers and the stack temps */
-        if (h > 1)
-            g_edx = g_esi + 4u * (uint32_t)(n - h) - 4u;
-        g_eax = (uint32_t)last;
-        GUEST_U32(g_esp - 4u) = (uint32_t)last;
-        *GUEST(float, g_esp - 8u) = s;
-    }
-    guest_return(0);
-}
-
-int leaves_writes_twiddle_table(GuestRange *out, int max)
-{
-    int32_t n = (int32_t)g_edx;
-    int k = add_write_range(out, max, 0, g_eax + 4u, 4);
-    if (n <= 1)
-        return k;
-    if (n > 6 * 128)
-        return -1;
-    return add_write_range(out, max, k, g_esi, (uint32_t)n * 4u);
-}
-
-/* 0x00017EA0: clamp x to [lo, hi] by x87 compares: max(x, lo) (x when
- * unordered), then hi when above it. *status = the second compare's status
- * word. */
-static double clamp_17ea0(float x, float lo, float hi, uint16_t *status)
-{
-    double m = ((x87_compare(x, lo) & (X87_C0 | X87_C2)) == X87_C0) ? (double)lo : (double)x;
-    if (!(x87_compare_pushed(m, m, hi, status) & (X87_C0 | X87_C3)))
-        m = hi;
-    return m;
-}
-
-void leaves_glue_clamp_17ea0(void)
-{
-    uint16_t sw;
-    double m = clamp_17ea0(*GUEST(float, g_esp + 4u), *GUEST(float, g_esp + 8u),
-                           *GUEST(float, g_esp + 12u), &sw);
-    g_eax = (g_eax & 0xFFFF0000u) | sw;  /* residue */
-    guest_return(12);
-    guest_return_st0(m);
-}
 
 /* 0x0001E7E0: clear bit 2 of the flags of every object in the array of
  * {object, -} entries (count and base re-read every step); null objects are
@@ -6395,29 +5422,6 @@ static void select_285d18(uint32_t v)
 void leaves_glue_select_285d18(void) { select_285d18(g_ecx); guest_return(0); }
 
 int leaves_writes_select_285d18(GuestRange *out, int max) { return add_write_range(out, max, 0, SELECTED_285D18_VA, 8); }
-
-/* 0x00113EC0: the larger of another object's value a and this one's b by
- * an x87 compare (b when equal or unordered). */
-typedef struct { uint32_t unknown_0x00; float value; } Float04;                    /* +0x04 */
-typedef struct { uint32_t unknown_0x00[2]; float value; } Float08;                 /* +0x08 */
-
-static double max_4_8(double a, float b, uint16_t *status)
-{
-    return ((x87_compare_pushed(a, b, a, status) & (X87_C0 | X87_C2)) == X87_C0) ? a : (double)b;
-}
-
-void leaves_glue_max_4_8(void)
-{
-    double a = GUEST(const Float04, guest_arg(0))->value;
-    float b = x87_float_copy(GUEST(const Float08, g_ecx)->value);
-    uint16_t sw;
-    double m;
-    *GUEST(float, g_esp + 4u) = b;       /* b goes over the argument slot first */
-    m = max_4_8(a, b, &sw);
-    g_eax = (g_eax & 0xFFFF0000u) | sw;  /* residue */
-    guest_return(4);
-    guest_return_st0(m);
-}
 
 /* 0x00135E80: step the counter 1..63, wrapping from 63 to 1. Returns the
  * old value. */
