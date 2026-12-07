@@ -124,12 +124,33 @@ static inline double guest_pop_st0(void)
     return v;
 }
 
+/* Push a value onto the x87 stack: an argument for a routine that takes it in
+ * ST0 (the C runtime's intrinsics do). */
+static inline void guest_push_st0(double v)
+{
+    g_fp_top = (g_fp_top + 7) & 7;
+    g_fp_stack[g_fp_top] = v;
+}
+
+/* Call a routine whose arguments are on the x87 stack (push them with
+ * guest_push_st0) and whose result is ST0; ecx and edx pass through as the
+ * caller left them. Returns that result, popped. */
+static inline double guest_call_float(uint32_t va)
+{
+    guest_call(va, g_ecx, g_edx, 0, NULL);
+    return guest_pop_st0();
+}
+
+/* The x87 control word in force: precision and rounding mode. */
+static inline uint16_t x87_control_word(void) { return g_fp_control_word; }
+
 /* ---- the x87 hardware model (x87.c) ---- */
 int32_t x87_store_int32(double value, uint16_t control);
 double x87_fcos(double value);
 float sse_rsqrtss(float x);          /* the toolkit's rsqrtss model */
 uint16_t x87_compare(double a, double b);   /* fcom: sets the condition codes */
 uint16_t x87_status_word(void);              /* what fnstsw ax reads */
+uint16_t x87_compare_pushed(double pushed, double a, double b, uint16_t *status);
 #define X87_C0 0x0100u
 #define X87_C2 0x0400u
 #define X87_C3 0x4000u

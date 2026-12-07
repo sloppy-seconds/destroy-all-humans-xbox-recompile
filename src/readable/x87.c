@@ -42,6 +42,20 @@ uint16_t x87_compare(double a, double b)
     return g_fp_cc;
 }
 
+/* An x87 compare made while another value sits on the stack, so the status
+ * word it leaves shows the deeper TOP (fld; fcom; fnstsw; fstp). Returns
+ * the condition codes; *status = the status word. */
+uint16_t x87_compare_pushed(double pushed, double a, double b, uint16_t *status)
+{
+    uint16_t cc;
+    g_fp_top = (g_fp_top + 7) & 7;
+    g_fp_stack[g_fp_top] = pushed;
+    cc = x87_compare(a, b);
+    *status = x87_status_word();
+    g_fp_top = (g_fp_top + 1) & 7;
+    return cc;
+}
+
 /* What fnstsw ax reads now: the stack top in bits 11-13 and the codes. */
 uint16_t x87_status_word(void)
 {
