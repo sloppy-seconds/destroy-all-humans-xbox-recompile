@@ -31,7 +31,7 @@ jobs:
     # needed here.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Toolchain and SDL back-end headers
@@ -66,7 +66,7 @@ jobs:
             { echo "::error::needs $v, newer than the 2.35 base"; exit 1; }
       - name: Package
         run: echo "PKG=$(tools/release/package.sh linux build "$VERSION")" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: linux, path: "${{ env.PKG }}" }
       - name: Attach to the release
         if: github.event_name == 'release'
@@ -80,7 +80,7 @@ jobs:
     # the intro. See docs/release-builds-plan.md, Windows, To do.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Build image
@@ -97,7 +97,7 @@ jobs:
           docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" -w /src dah-win-builder \
             x86_64-w64-mingw32-strip build-win-rel/dah_recomp.exe
           echo "PKG=$(STRIP=true tools/release/package.sh windows build-win-rel "$VERSION")" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: windows, path: "${{ env.PKG }}" }
       - name: Attach to the release
         if: github.event_name == 'release'
@@ -111,7 +111,7 @@ jobs:
     # notarised, so Gatekeeper asks once (right-click -> Open).
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Tools
@@ -128,7 +128,7 @@ jobs:
             echo "::error::links a library outside the system"; exit 1; fi
       - name: Package
         run: echo "PKG=$(tools/release/package.sh macos build "$VERSION")" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: macos, path: "${{ env.PKG }}" }
       - name: Attach to the release
         if: github.event_name == 'release'
