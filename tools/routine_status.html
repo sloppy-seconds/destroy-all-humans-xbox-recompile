@@ -90,7 +90,7 @@ tr.detail td { background: var(--surface-0); }
       <thead><tr>
         <th data-k="va">Address</th><th data-k="name">Name</th><th data-k="lib">Library</th>
         <th data-k="bytes">Bytes</th><th data-k="insns">Insns</th><th data-k="cc">Convention</th>
-        <th data-k="state">State</th><th data-k="calls">Calls compared</th>
+        <th data-k="state">State</th><th data-k="grade">Grade</th><th data-k="calls">Calls compared</th>
       </tr></thead>
       <tbody id="rows"></tbody>
     </table>
@@ -174,9 +174,10 @@ function render() {
       <td><span class="clip" title="${esc(r.lib)}">${esc(r.lib)}</span></td><td class="num">${fmt(r.bytes)}</td><td class="num">${fmt(r.insns)}</td>
       <td class="muted"><span class="clip" title="${esc(r.cc)}">${esc(r.cc)}</span></td>
       <td><span class="state"><i style="background:var(${s[2]})"></i>${s[1]}</span></td>
+      <td class="mono" title="readability grade: R1 transliterated, R2 typed, R3? passes every check, R3 reviewed">${esc(r.grade || "")}</td>
       <td class="num">${r.calls ? fmt(r.calls) + (r.mism ? ` (${fmt(r.mism)} differ)` : "") : ""}</td></tr>`;
     if (open === r.va)
-      html += `<tr class="detail"><td></td><td colspan="7">
+      html += `<tr class="detail"><td></td><td colspan="8">
         ${r.summary ? `<div>${esc(r.summary)}</div>` : ""}
         <div class="muted mono">generated: ${esc(r.src)}${r.rfile ? ` · readable: ${esc(r.rfile)}` : ""} · section ${esc(r.sec)}${r.cat ? " · lifter tag " + esc(r.cat) : ""}${r.dev ? " · dev-build match: " + esc(r.devm) : ""}</div></td></tr>`;
     return html;

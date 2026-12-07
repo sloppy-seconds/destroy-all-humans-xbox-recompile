@@ -474,7 +474,7 @@ static void spring_step(Spring *s, float dt, int pulling)
     v = x87_round(x87_round(a * (double)dt) + (double)s->velocity);
     s->velocity = (float)v;
     p = x87_round(x87_round((double)dt * (double)s->acceleration) * 0.5);
-    p = x87_round(x87_round(p + v) * (double)dt);
+    p = x87_round(x87_add(p, v) * (double)dt);
     s->position = (float)x87_round(p + (double)s->position);
 }
 
@@ -871,7 +871,7 @@ static double clock_seconds(void)
     int32_t ms = (int32_t)clock_milliseconds();
     double t = (double)ms;
     if (ms < 0)
-        t = x87_round(t + 4294967296.0);
+        t = x87_add(t, 4294967296.0);
     return x87_round(t * (double)0.001f);
 }
 

@@ -178,8 +178,8 @@ static double vec3_distance_sq(const Vec3 *a, const Vec3 *b)
     double dx = x87_round((double)a->x - b->x);
     double dy = x87_round((double)a->y - b->y);
     double dz = x87_round((double)a->z - b->z);
-    double sum = x87_round(x87_round(dz * dz) + x87_round(dx * dx));
-    return x87_round(sum + x87_round(dy * dy));
+    double sum = x87_round(x87_mul(dz, dz) + x87_mul(dx, dx));
+    return x87_round(sum + x87_mul(dy, dy));
 }
 
 /* 0x000D5010: scale v to unit length in place. A zero vector is scaled by
@@ -188,9 +188,9 @@ static double vec3_distance_sq(const Vec3 *a, const Vec3 *b)
 static void vec3_normalize(Vec3 *v)
 {
     double k = scalar_div_sqrt(1.0f, vec3_length_sq_sse(v));
-    v->x = (float)x87_round(k * v->x);
-    v->y = (float)x87_round(k * v->y);
-    v->z = (float)x87_round(k * v->z);
+    v->x = (float)x87_mul(k, v->x);
+    v->y = (float)x87_mul(k, v->y);
+    v->z = (float)x87_mul(k, v->z);
 }
 
 /* ---------------------------------------------------------------- glue */
@@ -570,8 +570,8 @@ static double vec3_distance(const Vec3 *a, const Vec3 *b)
 static void vec2_normalize(Vec2 *v)
 {
     double k = scalar_div_sqrt(1.0f, v->x * v->x + v->y * v->y);
-    v->x = (float)x87_round(k * v->x);
-    v->y = (float)x87_round(k * v->y);
+    v->x = (float)x87_mul(k, v->x);
+    v->y = (float)x87_mul(k, v->y);
 }
 
 /* 0x000D5CC0: normalise a quaternion in place. The factor is stored as a
@@ -795,7 +795,7 @@ static int mat3_to_quat(float out[4], const float *m)
     if (trace > 0.0f) {
         double s = scalar_sqrt(trace + 1.0f);
         float sf = (float)s;
-        float w = (float)x87_round(s * 0.5);
+        float w = (float)x87_mul(s, 0.5);
         float r = 0.5f / sf;
         out[0] = (M(1, 2) - M(2, 1)) * r;
         out[1] = (M(2, 0) - M(0, 2)) * r;
@@ -812,7 +812,7 @@ static int mat3_to_quat(float out[4], const float *m)
         k = k_next_axis[j];
         s = scalar_sqrt(((M(i, i) - M(j, j)) - M(k, k)) + 1.0f);
         sf = (float)s;
-        q[i] = (float)x87_round(s * 0.5);
+        q[i] = (float)x87_mul(s, 0.5);
         r = (sf == 0.0f) ? sf : 0.5f / sf;
         w    = M(j, k) - M(k, j);
         q[j] = (M(j, i) + M(i, j)) * r;

@@ -72,6 +72,15 @@ static inline double x87_round(double v)
     return (g_fp_control_word & 0x300u) ? v : x87_round24(v);
 }
 
+/* One x87 operation under the control word in force: the exact result,
+ * rounded as the FPU would (x87_round). The arguments are doubles so a
+ * float operand is not rounded to float first; for + - * / that gives the
+ * same answer as the x87 in single precision, and the right one in double. */
+static inline double x87_add(double a, double b) { return x87_round(a + b); }
+static inline double x87_sub(double a, double b) { return x87_round(a - b); }
+static inline double x87_mul(double a, double b) { return x87_round(a * b); }
+static inline double x87_div(double a, double b) { return x87_round(a / b); }
+
 /* Return a floating-point value the x87 way: pushed onto the FPU stack (ST0). */
 static inline void guest_return_st0(double v)
 {

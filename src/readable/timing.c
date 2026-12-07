@@ -96,9 +96,9 @@ static uint16_t blend_toward(Blend *b, float target, float *rate_slot)
     }
     b->k = (float)k;
     {
-        double keep = x87_round(x87_round(1.0 - k) * b->value);
-        double take = x87_round(k * target);
-        b->value = (float)x87_round(keep + take);
+        double keep = x87_round(x87_sub(1.0, k) * b->value);
+        double take = x87_mul(k, target);
+        b->value = (float)x87_add(keep, take);
     }
     return sw;
 }
@@ -137,7 +137,7 @@ static uint16_t timer_then_drive(TimerDrive *o, double dt, bool *drove)
         return x87_status_word();
     }
     memcpy(&max, &o->max, 4);
-    v = x87_round(x87_round(dt * o->rate) + o->value);
+    v = x87_round(x87_mul(dt, o->rate) + o->value);
     cc = x87_compare(CONST_225C20_F, v);
     if ((cc & (X87_C0 | X87_C2)) != X87_C0)              /* lo >= v, or NaN */
         v = CONST_225C20_F;
@@ -198,7 +198,7 @@ _Static_assert(offsetof(Ramp, rising) == 0x2C, "Ramp layout");
 static uint16_t ramp_28(Ramp *r, double dt)
 {
     bool up = r->rising != 0;
-    double v = up ? x87_round(dt + r->value) : x87_round((double)r->value - dt);
+    double v = up ? x87_add(dt, r->value) : x87_round((double)r->value - dt);
     uint16_t cc, sw;
     guest_push_st0(v);
     cc = x87_compare(v, up ? CONST_225C28_F : CONST_225C20_F);

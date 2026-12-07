@@ -974,7 +974,7 @@ void leaves_glue_get_point_50_if_84(void)
 /* 0x00037C60: value += the argument (x87, rounded). */
 typedef struct { uint32_t unknown_0x00; float value; } Float4;                    /* +0x04 */
 
-static void add_float_4(Float4 *o, double v) { o->value = (float)x87_round(v + o->value); }
+static void add_float_4(Float4 *o, double v) { o->value = (float)x87_add(v, o->value); }
 
 void leaves_glue_add_float_4(void) { add_float_4(GUEST(Float4, g_ecx), *GUEST(float, g_esp + 4u)); guest_return(4); }
 
@@ -2429,7 +2429,7 @@ static double sum_records_a8(const RecordsA8 *o)
     const RecordA8 *r = GUEST(const RecordA8, o->records);
     double sum = CONST_225C20_F;
     for (int32_t i = 0; i < n; i++)
-        sum = x87_round(sum + r[i].value);
+        sum = x87_add(sum, r[i].value);
     return sum;
 }
 

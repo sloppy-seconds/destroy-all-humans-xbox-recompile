@@ -13,6 +13,9 @@ XBE section and library, names, and state:
     shadow-verified       ...and a DAH_READABLE=shadow run compared every call: 0 mismatches
     mismatch              ...and a shadow run found differences
 
+and, for a readable routine, its readability grade (R1 / R2 / R3? / R3) as
+tools/routine_grade.py --write stored it in the manifest.
+
 --log takes run logs containing "[READABLE] summary|final" lines (the last line
 per routine wins, summed across logs).
 
@@ -185,6 +188,7 @@ def main():
             "cc_real": rd.get("convention", "") if rd else "",
             "summary": rd["summary"] if rd else "",
             "state": state, "calls": calls, "mism": mism,
+            "grade": rd.get("grade", "") if rd else "",
             "src": "src/recomp/gen/%s:%d" % (r["file"], r["line"]),
         })
 

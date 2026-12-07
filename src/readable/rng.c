@@ -69,7 +69,7 @@ static double rng_in_range_float(Rng *rng, const RangeF *range)
 {
     double unit = rng_unit(rng);
     double span = x87_round((double)range->high - (double)range->low);
-    return x87_round(x87_round(unit * span) + (double)range->low);
+    return x87_round(x87_mul(unit, span) + (double)range->low);
 }
 
 /* ---- glue: guest calling convention <-> the functions above ---- */

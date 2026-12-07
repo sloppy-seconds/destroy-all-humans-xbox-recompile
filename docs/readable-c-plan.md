@@ -447,3 +447,80 @@ catches a missing side effect.
 What the scan cannot see: indirect callers (vtables, callbacks) and callers that
 return straight on to their own caller with the register untouched. Those stay
 `unknown` and keep their residue; resolving them needs the callers converted.
+
+### Part 7, step 4: emptying `leaves.c` (2026-12-07, overnight)
+
+`tools/readable_move.py` moves routines by registry name into a subsystem file. Each
+routine's chunk runs from just after the previous routine's last glue or write function
+to its own last one, so the types written above a header comment travel with it. Glue
+and write functions take the new file's prefix; registry.c, the manifest and
+CMakeLists follow. Then both files are compiled with `-fsyntax-only -Wall` until they
+build: a type, define or static helper that one needs and the other defines moves into
+the subsystem's shared header (`types/<name>.h`), static functions becoming `static
+inline`, layout asserts following their type. Nothing is written unless both compile.
+The write-range helper went to `readable.h` as `add_write_range` first, since every
+file needs it.
+
+Moved, one shadow run per group of moves (300 s each, below):
+
+| file | routines | header | what it holds |
+|---|---|---|---|
+| `lists.c` | 30 | `types/lists.h` | circular and intrusive lists, free-list pools, the event queue |
+| `arrays.c` | 27 | `types/arrays.h` | dword arrays and stacks, open-addressing sets and maps, slot tables |
+| `records.c` | 8 | `types/records.h` | the 0x248-byte record table and its handles |
+| `handles.c` | 7 | `types/handles.h` | the handle table, the eight-slot table |
+| `memory.c` | 16 | `types/memory.h` | memcpy/memset/strlen/strcmp, wide strings, bit streams, spans, arenas |
+| `vertex.c` | 4 | `types/vertex.h` | vertex format sizes |
+| `ids.c` | 24 | `types/ids.h` | id-set tests and classification |
+| `geometry.c` | 36 | `types/geometry.h` | matrices, segments, lerp, cubics, clamps, extents |
+| `timing.c` | 17 | `types/timing.h` | timers, countdowns, ramps, eased channels |
+| `nodes.c` | 14 | `types/node_classes.h` | reference-counted node classes |
+| `globals.c` | 15 | `types/global_objects.h` | state reached through global pointers |
+| `classes.c` | 43 | `types/classes.h` | constructors and initialisers of small classes |
+
+`leaves.c` keeps 100 routines: field accessors and setters on objects not yet
+understood (`flag_12d_or_flags_11c`, `set_vec4_50`, `child_10_set_2c` ...). They have no
+subsystem until their callers are converted; putting them in a file by shape would be
+the bottom-up mistake again under another name.
+
+Grades after the moves: R1 1, R2 371, R3? 193 (from 118: a routine out of `leaves.c`
+loses that finding, and those with no other finding pass every check).
+
+Renames justified by behaviour alone: `rec16_24_flag` -> `event_queue_mark` (marks the
+queued event with an id), `pools_3a40_init` -> `fixed_pools_init` (sets up four
+fixed-size pools; struct `FixedPools`). The other placeholder names in the new files
+(`list_60_find`, `construct_228b88`, `release_to_free_list_140` ...) differ only by
+which object they act on, and naming that object needs its callers: step 5.
+
+Grader fix: it scanned only the top level of `src/readable/`, so helpers moved into
+`types/*.h` were invisible and a glue calling one looked like logic in the glue.
+
+### Part 7, step 6: float readability (2026-12-07, overnight)
+
+`readable.h` has `x87_add`, `x87_sub`, `x87_mul`, `x87_div`: one x87 operation, rounded
+under the control word in force (`x87_round`). 55 single-operator sites
+(`x87_round(a * b)`) now read `x87_mul(a, b)`; the 106 that wrap a compound expression
+are left as written. The helpers take doubles. That cannot change a result for these
+four operations: a double holds 53 bits (>= 2 x 24 + 2), so rounding the exact result to
+double and then to 24 bits equals rounding it to 24 bits directly. Where the old code
+multiplied two floats in C, the helper is the more faithful of the two: under a
+double-precision control word `x87_round` does not narrow, and a C float multiply
+already had. Formula comments above x87 routines: still to do, routine by routine.
+
+### Part 7, step 5: names from callers (started 2026-12-07)
+
+`tools/caller_context.py 0xVA [--depth 2]` lists a routine's direct callers in the
+lifted code, the strings each references in the retail XBE, and the readable routines it
+calls. Evidence comes only from the retail disc and our own manifest. Our Ghidra map has
+no non-placeholder name for any R2 routine, so it does not help here.
+
+First look, not acted on (each needs its callers read, not just listed):
+- `list_60_find`: all four callers are small Lua bindings that copy a string
+  (`str_copy_bounded`), hash it (`string_crc`) and look the hash up: a find by name
+  hash, the entry's state 1 meaning something like "active".
+- `list_10_find_3c`: one caller references `'SetActivated'` and `'Changed'`.
+- `list_44_find_2c`: reached from a 1,121-line routine whose callers format
+  `'%s.start'` / `'%s.end'`: sequence or animation markers, possibly.
+
+Rule for this step: a rename's commit quotes the evidence (a caller's string, the
+shape of the data) that justifies it; where there is none, the placeholder stays.

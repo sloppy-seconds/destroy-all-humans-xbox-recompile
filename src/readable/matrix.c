@@ -272,25 +272,25 @@ static void quat_to_mat3x4(float *out, const Quat *q, float *arg_slot)
 
     *arg_slot = (float)x87_round((double)q->z + q->z);
     z2 = *arg_slot;
-    xx = (float)x87_round(x2 * q->x);
-    xy = (float)x87_round(y2 * q->x);
-    xz = (float)x87_round(z2 * q->x);
-    yy = (float)x87_round(y2 * q->y);
-    yz = (float)x87_round(z2 * q->y);
-    zz = (float)x87_round(z2 * q->z);
-    wx = (float)x87_round(x2 * q->w);
-    wy = x87_round(y2 * q->w);
-    wz = x87_round(z2 * q->w);
+    xx = (float)x87_mul(x2, q->x);
+    xy = (float)x87_mul(y2, q->x);
+    xz = (float)x87_mul(z2, q->x);
+    yy = (float)x87_mul(y2, q->y);
+    yz = (float)x87_mul(z2, q->y);
+    zz = (float)x87_mul(z2, q->z);
+    wx = (float)x87_mul(x2, q->w);
+    wy = x87_mul(y2, q->w);
+    wz = x87_mul(z2, q->w);
 
     out[0]  = (float)x87_round(1.0 - x87_round((double)zz + yy));
-    out[1]  = (float)x87_round(xy + wz);
-    out[2]  = (float)x87_round(xz - wy);
+    out[1]  = (float)x87_add(xy, wz);
+    out[2]  = (float)x87_sub(xz, wy);
     out[3]  = 0.0f;
-    out[4]  = (float)x87_round(xy - wz);
+    out[4]  = (float)x87_sub(xy, wz);
     out[5]  = (float)x87_round(1.0 - x87_round((double)zz + xx));
     out[6]  = (float)x87_round((double)wx + yz);
     out[7]  = 0.0f;
-    out[8]  = (float)x87_round(wy + xz);
+    out[8]  = (float)x87_add(wy, xz);
     out[9]  = (float)x87_round((double)yz - wx);
     out[10] = (float)x87_round(1.0 - x87_round((double)yy + xx));
     out[11] = 0.0f;
@@ -344,7 +344,7 @@ static void quat_multiply_sse(Quat *out, const Quat *a, const Quat *b)
         double ww = x87_round((double)a->w * b->w);
         float bx = b->x, by = b->y, bz = b->z, ax = a->x, ay = a->y, az = a->z;
         float dot = (ay * by + ax * bx) + az * bz;
-        out->w = (float)x87_round(ww - dot);
+        out->w = (float)x87_sub(ww, dot);
     }
 }
 
@@ -365,7 +365,7 @@ static void vec3_rotate_by_quat_sse(Quat *out, const Quat *q, const Quat *vp)
 {
     float v[4] = { vp->x, vp->y, vp->z, vp->w };
     double w = q->w;
-    float k = (float)x87_round(x87_round(x87_round(w * w) * 2.0) - 1.0);
+    float k = (float)x87_round(x87_round(x87_mul(w, w) * 2.0) - 1.0);
     float t[4], qv[4], dot, dot2, w2;
 
     for (int i = 0; i < 4; i++) t[i] = k * v[i];
@@ -374,7 +374,7 @@ static void vec3_rotate_by_quat_sse(Quat *out, const Quat *q, const Quat *vp)
     qv[0] = q->x; qv[1] = q->y; qv[2] = q->z; qv[3] = 0.0f;
     dot = (qv[1] * v[1] + qv[0] * v[0]) + qv[2] * v[2];
     dot2 = (float)x87_round((double)dot * 2.0);
-    w2 = (float)x87_round(w * 2.0);
+    w2 = (float)x87_mul(w, 2.0);
     {
         float c[4];
         /* q.yzxw * v.zxyw - q.zxyw * v.yzxw (q.w lane is 0 here) */
@@ -611,10 +611,10 @@ void matrix_glue_box_support_vertex(void)
 static void sphere_transform(float *out, const float *sphere, const Mat4 *M)
 {
     double x = M->m[0][0], y = M->m[0][1], z = M->m[0][2];
-    float len2 = (float)x87_round(x87_round(x87_round(x * x) + x87_round(y * y)) + x87_round(z * z));
+    float len2 = (float)x87_round(x87_round(x87_mul(x, x) + x87_mul(y, y)) + x87_mul(z, z));
     double s = x87_round(sqrt((double)len2));                 /* scalar_sqrt */
     Vec3 c;
-    float r = (float)x87_round(s * sphere[3]);
+    float r = (float)x87_mul(s, sphere[3]);
     vec3_transform_point(&c, (const Vec3 *)sphere, M);
     out[0] = c.x; out[3] = r; out[1] = c.y; out[2] = c.z;
 }

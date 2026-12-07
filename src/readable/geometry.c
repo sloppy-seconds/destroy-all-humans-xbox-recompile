@@ -225,7 +225,7 @@ int geometry_writes_segment_cross_height(GuestRange *out, int max)
  * the precision control. Arguments a, b, t; ret 12; result in ST0. */
 static double lerp_x87(double a, double b, double t)
 {
-    return x87_round(x87_round(x87_round(CONST_225C28_F - t) * a) + x87_round(b * t));
+    return x87_round(x87_round(x87_sub(CONST_225C28_F, t) * a) + x87_mul(b, t));
 }
 
 void geometry_glue_lerp(void)
@@ -364,9 +364,9 @@ void geometry_glue_mat3_transpose_mul(void)
  * z is stored first. Returns z (its bits are left in ecx). */
 static float vec3_lerp(float *out, const float *a, const float *b, double t)
 {
-    double u = x87_round(CONST_225C28_F - t), r[3];
+    double u = x87_sub(CONST_225C28_F, t), r[3];
     for (int i = 0; i < 3; i++)
-        r[i] = x87_round(x87_round(u * a[i]) + x87_round(t * b[i]));
+        r[i] = x87_round(x87_mul(u, a[i]) + x87_mul(t, b[i]));
     out[2] = (float)r[2];
     out[0] = (float)r[0];
     out[1] = (float)r[1];
@@ -635,10 +635,10 @@ _Static_assert(offsetof(ScaleBlock, m) == 0x20, "ScaleBlock layout");
 
 static void scale_block_c8680(ScaleBlock *b, double s)
 {
-    b->value = (float)x87_round(s * b->value);
+    b->value = (float)x87_mul(s, b->value);
     for (int col = 0; col < 3; col++)
         for (int row = 0; row < 3; row++)
-            b->m[row][col] = (float)x87_round(s * b->m[row][col]);
+            b->m[row][col] = (float)x87_mul(s, b->m[row][col]);
 }
 
 void geometry_glue_scale_block_c8680(void)
@@ -667,7 +667,7 @@ static double angle_gap(double a, double b, float *b_slot, uint16_t *status)
 {
     bool a_low = (x87_compare(a, b) & (X87_C0 | X87_C3)) != 0;
     double hi = a_low ? b : a, lo = a_low ? a : b, r;
-    float d = (float)x87_round(hi - lo);
+    float d = (float)x87_sub(hi, lo);
     uint16_t cc;
     *b_slot = d;
     r = x87_round(x87_round((double)*GUEST(float, ANGLE_PERIOD_VA) - hi) + lo);
@@ -719,10 +719,10 @@ _Static_assert(offsetof(Cubic, duration) == 0x14, "Cubic layout");
 
 static double cubic_d7cb0(const Cubic *k, double x)
 {
-    double t = x87_round(x * k->scale);
-    double r = x87_round(x87_round(t * k->c[0]) + k->c[1]);
-    r = x87_round(x87_round(r * t) + k->c[2]);
-    return x87_round(x87_round(r * t) + k->c[3]);
+    double t = x87_mul(x, k->scale);
+    double r = x87_round(x87_mul(t, k->c[0]) + k->c[1]);
+    r = x87_round(x87_mul(r, t) + k->c[2]);
+    return x87_round(x87_mul(r, t) + k->c[3]);
 }
 
 void geometry_glue_cubic_d7cb0(void)
@@ -743,9 +743,9 @@ static double wrap_21380(double x, uint16_t *status)
 {
     double k = *GUEST(float, WRAP_BOUND_VA), p = *GUEST(float, WRAP_PERIOD_VA);
     while ((x87_compare(x, k) & (X87_C0 | X87_C2)) == X87_C0)
-        x = x87_round(x + p);
+        x = x87_add(x, p);
     while (!(x87_compare(x, k) & (X87_C0 | X87_C3)))
-        x = x87_round(x - p);
+        x = x87_sub(x, p);
     guest_push_st0(x);
     x87_compare(x, k);
     *status = x87_status_word();
@@ -907,7 +907,7 @@ static int32_t twiddle_table(TwiddleOwner *o, float *table, int32_t n, float *st
     if (n <= 1)
         return 0;
     s = (float)x87_round(*GUEST(float, TWIDDLE_ANGLE_VA) / hd);
-    first = x87_fcos(x87_round(hd * s));
+    first = x87_fcos(x87_mul(hd, s));
     gain = *GUEST(double, TWIDDLE_GAIN_VA);
     table[0] = (float)first;
     table[h] = (float)x87_round(first * *GUEST(float, TWIDDLE_HALF_VA));
