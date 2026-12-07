@@ -12,23 +12,6 @@
 #include <stdbool.h>
 #include <string.h>
 
-/* Declare [va, va + len) in ranges of at most 512 bytes. Returns the new
- * count, or -1 when that would take more than `max` ranges. */
-static int leaves_add_range(GuestRange *out, int max, int n, uint32_t va, uint32_t len)
-{
-    while (len) {
-        uint32_t part = len > 512 ? 512 : len;
-        if (n < 0 || n >= max)
-            return -1;
-        out[n].va = va;
-        out[n].len = part;
-        n++;
-        va += part;
-        len -= part;
-    }
-    return n;
-}
-
 /* ------------------------------------------------------------ batch 1 */
 
 /* 0x000D78C0: set the 3x3 rotation part of a 3x4 matrix (rows of four
@@ -53,7 +36,7 @@ void leaves_glue_mat34_set_rotation_identity(void)
     guest_return(0);
 }
 
-int leaves_writes_ecx_30(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x30); }
+int leaves_writes_ecx_30(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x30); }
 
 /* 0x00117320: bit 4 of the flags at +0xA8, as 0 or 1. */
 typedef struct { uint8_t unknown_0x00[0xA8]; uint32_t flags; } FlagsA8;           /* +0xA8 */
@@ -129,7 +112,6 @@ static uint32_t record_248_address(uint32_t index)
 void leaves_glue_record_248_at(void)
 {
     g_eax = record_248_address(g_ecx);
-    g_ecx = record_248_table();          /* residue: ecx is left holding the table */
     guest_return(0);
 }
 
@@ -166,7 +148,7 @@ static uint32_t frame_mirror(MirrorFrame *f)
 
 void leaves_glue_frame_mirror(void) { g_eax = frame_mirror(GUEST(MirrorFrame, g_ecx)); guest_return(0); }
 
-int leaves_writes_ecx_c_24(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x0Cu, 0x24); }
+int leaves_writes_ecx_c_24(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x0Cu, 0x24); }
 
 /* 0x00043610: true when the value at +0x58 is <= the constant at 0x00225C20
  * (an x87 compare: false for NaN), or the object at +0x18 exists and its
@@ -245,8 +227,8 @@ void leaves_glue_command_push4(void)
 int leaves_writes_command_push4(GuestRange *out, int max)
 {
     uint32_t idx = GUEST_U32(g_ecx + 0xC4u);
-    int n = leaves_add_range(out, max, 0, GUEST_U32(g_ecx + 0xC8u) + idx * 4u, 16);
-    return leaves_add_range(out, max, n, g_ecx + 0xC4u, 4);
+    int n = add_write_range(out, max, 0, GUEST_U32(g_ecx + 0xC8u) + idx * 4u, 16);
+    return add_write_range(out, max, n, g_ecx + 0xC4u, 4);
 }
 
 /* 0x000F88F0: 1 when point p (argument 0) moved by d (argument 1) stays at
@@ -322,7 +304,7 @@ void leaves_glue_child_10_set_2c(void)
 
 int leaves_writes_child_10_set_2c(GuestRange *out, int max)
 {
-    return leaves_add_range(out, max, 0, GUEST_U32(g_ecx + 0x10u) + 0x2Cu, 0x24);
+    return add_write_range(out, max, 0, GUEST_U32(g_ecx + 0x10u) + 0x2Cu, 0x24);
 }
 
 /* 0x00011F40: set the single-word value of the DirtyValues at +0x28 and
@@ -343,7 +325,7 @@ void leaves_glue_child_28_set_48(void)
 
 int leaves_writes_child_28_set_48(GuestRange *out, int max)
 {
-    return leaves_add_range(out, max, 0, GUEST_U32(g_ecx + 0x28u) + 0x48u, 8);
+    return add_write_range(out, max, 0, GUEST_U32(g_ecx + 0x28u) + 0x48u, 8);
 }
 
 /* 0x000C6FE0: remove the null entries of a dword array, keeping the order.
@@ -370,9 +352,9 @@ void leaves_glue_ptr_array_compact(void)
 int leaves_writes_ptr_array_compact(GuestRange *out, int max)
 {
     int32_t count = (int32_t)GUEST_U32(g_eax + 4u);
-    int n = leaves_add_range(out, max, 0, g_eax + 4u, 4);
+    int n = add_write_range(out, max, 0, g_eax + 4u, 4);
     if (count > 0)
-        n = leaves_add_range(out, max, n, GUEST_U32(g_eax), (uint32_t)count * 4u);
+        n = add_write_range(out, max, n, GUEST_U32(g_eax), (uint32_t)count * 4u);
     return n;
 }
 
@@ -403,7 +385,7 @@ void leaves_glue_record8_contains(void)
     guest_return(8);
 }
 
-int leaves_writes_arg0_byte(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(0), 1); }
+int leaves_writes_arg0_byte(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 1); }
 
 /* 0x000B8C00: out (this) = the 3x4 matrix m (argument 0, three rows of four
  * floats, 16-byte aligned) applied to v (argument 1): lane i = (m[i][0] v.x +
@@ -427,7 +409,7 @@ void leaves_glue_mat34_rotate_vec(void)
     guest_return(8);
 }
 
-int leaves_writes_ecx_16(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 16); }
+int leaves_writes_ecx_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 16); }
 
 /* ------------------------------------------------------------ batch 2 */
 
@@ -482,10 +464,10 @@ void leaves_glue_list20_append(void)
 int leaves_writes_list20_append(GuestRange *out, int max)
 {
     uint32_t node = GUEST_U32(g_ecx + 0x1Cu);
-    int n = leaves_add_range(out, max, 0, g_ecx, 0x24);
-    n = leaves_add_range(out, max, n, node, sizeof(ListNode20));
-    n = leaves_add_range(out, max, n, GUEST_U32(g_ecx + 4u), 4);
-    return leaves_add_range(out, max, n, guest_arg(0), 4);
+    int n = add_write_range(out, max, 0, g_ecx, 0x24);
+    n = add_write_range(out, max, n, node, sizeof(ListNode20));
+    n = add_write_range(out, max, n, GUEST_U32(g_ecx + 4u), 4);
+    return add_write_range(out, max, n, guest_arg(0), 4);
 }
 
 /* 0x00123640: set a direction and a scalar: the vector (aligned 16 bytes)
@@ -525,7 +507,7 @@ void leaves_glue_set_direction_and_scalar(void)
     guest_return(8);
 }
 
-int leaves_writes_ecx_8_20(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 8u, 0x20); }
+int leaves_writes_ecx_8_20(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 8u, 0x20); }
 
 /* 0x000B75D0: pick one end of a segment by a direction n: with
  * d = (b - a) * n lane by lane and s = d.z + (d.y + d.x) (SSE single), out =
@@ -563,7 +545,7 @@ void leaves_glue_segment_pick_end(void)
     guest_return(8);
 }
 
-int leaves_writes_arg1_16(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(1), 16); }
+int leaves_writes_arg1_16(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(1), 16); }
 
 /* Objects whose kind is the id of the object at +0xD8. */
 typedef struct { uint8_t unknown_0x00[0xD8]; uint32_t kind; } KindD8;     /* +0xD8: IdObject * */
@@ -610,7 +592,7 @@ void leaves_glue_set_vec4_10(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_10_16(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x10u, 16); }
+int leaves_writes_ecx_10_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x10u, 16); }
 
 /* 0x00172630: the address of element i of an array of 32-byte records. */
 enum { RECORD32_SIZE = 32 };
@@ -631,8 +613,7 @@ void leaves_glue_record_248_float_14c(void)
     uint32_t i = guest_arg(0), index = GUEST_U32(g_ecx);
     double v = record_248_entry_value(index, i);
     g_eax = i;
-    g_ecx = record_248_address(index);   /* residue: the record, and i * 3 */
-    g_edx = i * 3u;
+    g_edx = i * 3u;                      /* residue */
     guest_return(4);
     guest_return_st0(v);
 }
@@ -696,7 +677,7 @@ void leaves_glue_cooldown_elapsed(void)
     guest_return(0);
 }
 
-int leaves_writes_ecx_58_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x58u, 4); }
+int leaves_writes_ecx_58_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x58u, 4); }
 
 /* ------------------------------------------------------------ batch 3 */
 
@@ -750,7 +731,7 @@ void leaves_glue_blend_toward(void)
     guest_return(8);
 }
 
-int leaves_writes_ecx_8(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 8); }
+int leaves_writes_ecx_8(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 8); }
 
 /* 0x00017ED0: a timer that, once run out, drives a value. While the timer
  * is not below lo (0x00225C20) it counts down by dt. Once below (or NaN):
@@ -803,7 +784,7 @@ void leaves_glue_timer_then_drive(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_12(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 12); }
+int leaves_writes_ecx_12(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 12); }
 
 /* 0x0001A8A0: does slot i of a 0x70-byte slot array hold an object whose
  * +0x20 is set? The array hangs at +0x08 of the object at +0x0C; false when
@@ -850,7 +831,7 @@ int leaves_writes_handle_add_use(GuestRange *out, int max)
     int16_t h = (int16_t)(g_ecx & 0xFFFFu);
     if (h < 0)
         return 0;
-    return leaves_add_range(out, max, 0, HANDLE_TABLE_VA + 20u * (uint32_t)((int32_t)h & ~0x4000), 4);
+    return add_write_range(out, max, 0, HANDLE_TABLE_VA + 20u * (uint32_t)((int32_t)h & ~0x4000), 4);
 }
 
 /* 0x000F4670: where segment a-b crosses the height h: with d0 = h - a.z and
@@ -900,8 +881,8 @@ void leaves_glue_segment_cross_height(void)
 
 int leaves_writes_segment_cross_height(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx + 0x884u, 4);
-    return leaves_add_range(out, max, n, guest_arg(0), 12);
+    int n = add_write_range(out, max, 0, g_ecx + 0x884u, 4);
+    return add_write_range(out, max, n, guest_arg(0), 12);
 }
 
 /* 0x000B0D20: lerp(a, b, t) = (1 - t) a + b t, x87, each step rounded to
@@ -956,7 +937,7 @@ void leaves_glue_position_from_attached(void)
     guest_return(4);
 }
 
-int leaves_writes_arg0_16(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(0), 16); }
+int leaves_writes_arg0_16(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 16); }
 
 /* 0x00012A70: one of the two global flag words (0x00235C80 when +0xF4 is
  * set, else 0x00235C84) with bits 0x11104 added. small.c has the same with
@@ -989,10 +970,7 @@ static int32_t clamp_to_count(const Count38 *o, int32_t v)
 void leaves_glue_clamp_sum_to_count(void)
 {
     int32_t v = (int32_t)(guest_arg(0) + guest_arg(1));
-    uint32_t mask = v <= 0 ? 0u : 0xFFFFFFFFu;
     g_eax = (uint32_t)clamp_to_count(GUEST(Count38, g_ecx), v);
-    g_ecx = (uint32_t)v & mask;          /* residue: the masked sum, the mask */
-    g_edx = mask;
     guest_return(8);
 }
 
@@ -1102,7 +1080,7 @@ int leaves_writes_tagged_points(GuestRange *out, int max)
         return 0;
     if (count > 7 * 32)
         return -1;
-    return leaves_add_range(out, max, 0, guest_arg(2), (uint32_t)count * 16u);
+    return add_write_range(out, max, 0, guest_arg(2), (uint32_t)count * 16u);
 }
 
 /* 0x000A7050: copy 20 bytes into this. */
@@ -1121,7 +1099,7 @@ void leaves_glue_copy_20(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_20(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 20); }
+int leaves_writes_ecx_20(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 20); }
 
 /* 0x000B7120: like gather_tagged_points, but each output is the point at
  * +0x10 scaled lane by lane by entry `index` of the table at 0x00230D30
@@ -1226,7 +1204,7 @@ void leaves_glue_set_vec4_50(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_50_16(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x50u, 16); }
+int leaves_writes_ecx_50_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x50u, 16); }
 
 /* 0x0009B7A0: through the handle at +0x10 (when set): the handle's object
  * passes the value to its child (+0x1C), at +0x2C. Returns the object, or 0
@@ -1265,7 +1243,7 @@ int leaves_writes_handle_10_set_2c(GuestRange *out, int max)
     uint32_t h = GUEST_U32(g_ecx + 0x10u);
     if (!h)
         return 0;
-    return leaves_add_range(out, max, 0, GUEST_U32(GUEST_U32(h) + 0x1Cu) + 0x2Cu, 4);
+    return add_write_range(out, max, 0, GUEST_U32(GUEST_U32(h) + 0x1Cu) + 0x2Cu, 4);
 }
 
 /* 0x000F8DC0: the top of a global stack of dwords at 0x00285D60 whose count
@@ -1311,7 +1289,7 @@ void leaves_glue_copy_12(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_12b(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 12); }
+int leaves_writes_ecx_12b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 12); }
 
 /* 0x000B9700: *out (byte) := value <= +0x08, signed. */
 typedef struct { uint32_t unknown_0x00[2]; int32_t limit; } Limit8;               /* +0x08 */
@@ -1401,7 +1379,7 @@ static uint32_t phase_flip(Phase30 *o)
 
 void leaves_glue_phase_flip(void) { g_eax = phase_flip(GUEST(Phase30, g_ecx)); guest_return(0); }
 
-int leaves_writes_ecx_30_8(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x30u, 8); }
+int leaves_writes_ecx_30_8(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x30u, 8); }
 
 /* 0x00122CF0: is the signed 16-bit global at 0x002591AC >= 0? */
 #define GLOBAL_2591AC_VA 0x002591ACu
@@ -1442,7 +1420,7 @@ static void glue_dequant(const int16_t *q)
 void leaves_glue_dequant_s16x3_at_2(void) { glue_dequant(GUEST(QuantPair, g_ecx)->a); }
 void leaves_glue_dequant_s16x3_at_8(void) { glue_dequant(GUEST(QuantPair, g_ecx)->b); }
 
-int leaves_writes_arg0_12(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(0), 12); }
+int leaves_writes_arg0_12(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 12); }
 
 /* 0x000D7900: out = the 3x3 part of m transposed, times v:
  *     out[j] = (m[2][j] v.z + m[1][j] v.y) + v.x m[0][j]     (SSE single)
@@ -1486,8 +1464,7 @@ void leaves_glue_init_from_278bec(void)
     const uint32_t *defaults = GUEST(const uint32_t, DEFAULTS_278BEC_VA);
     init_from_278bec(GUEST(Record278BEC, g_ecx));
     g_eax = g_ecx;
-    g_ecx = defaults[2];                 /* residue */
-    g_edx = defaults[1];
+    g_edx = defaults[1];                 /* residue */
     guest_return(0);
 }
 
@@ -1533,7 +1510,7 @@ void leaves_glue_write_transform_record(void)
     guest_return(12);
 }
 
-int leaves_writes_arg2_80(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(2), 0x80); }
+int leaves_writes_arg2_80(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(2), 0x80); }
 
 /* 0x00052010: is the id 0xF149B6B8 or 0x55546BF7? al only. */
 static bool is_one_of_two_ids(uint32_t id) { return id == 0xF149B6B8u || id == 0x55546BF7u; }
@@ -1592,7 +1569,7 @@ void leaves_glue_ramp_28(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_28_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x28u, 4); }
+int leaves_writes_ecx_28_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x28u, 4); }
 
 /* 0x000B0D40: out = lerp(a, b, t) on three floats: (1 - t) a + t b per
  * component, x87 rounded at every step. All reads come before the stores;
@@ -1663,8 +1640,8 @@ void leaves_glue_set_point_scaled(void)
 
 int leaves_writes_set_point_scaled(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx + 0x50u, 16);
-    return leaves_add_range(out, max, n, g_ecx + 0xB0u, 12);
+    int n = add_write_range(out, max, 0, g_ecx + 0x50u, 16);
+    return add_write_range(out, max, n, g_ecx + 0xB0u, 12);
 }
 
 /* 0x0012B840: bit 1 of the byte at +0xB3, in al only. */
@@ -1764,11 +1741,11 @@ void leaves_glue_apply_update_record(void)
 int leaves_writes_apply_update_record(GuestRange *out, int max)
 {
     uint32_t r = guest_arg(0), obj = GUEST_U32(r);
-    int n = leaves_add_range(out, max, 0, obj + 0x2Cu, 4);
+    int n = add_write_range(out, max, 0, obj + 0x2Cu, 4);
     if (GUEST_U32(r + 4u) && (*GUEST(uint8_t, r + 8u) & 0x40u)) {
         uint32_t c = GUEST_U32(obj + 0x1Cu);
-        n = leaves_add_range(out, max, n, c + 0x14u, 12);
-        n = leaves_add_range(out, max, n, c + 0x30u, 12);
+        n = add_write_range(out, max, n, c + 0x14u, 12);
+        n = add_write_range(out, max, n, c + 0x30u, 12);
     }
     return n;
 }
@@ -1778,7 +1755,7 @@ static void accumulate_858(HeightCrossing *o, float dt) { o->accumulated = o->ra
 
 void leaves_glue_accumulate_858(void) { accumulate_858(GUEST(HeightCrossing, g_ecx), *GUEST(float, g_esp + 4u)); guest_return(4); }
 
-int leaves_writes_ecx_858_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x858u, 4); }
+int leaves_writes_ecx_858_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x858u, 4); }
 
 /* ------------------------------------------------------------ batch 8 */
 
@@ -1858,7 +1835,7 @@ void leaves_glue_set_target_if_weighted(void)
     guest_return(12);
 }
 
-int leaves_writes_ecx_44_13(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x44u, 13); }
+int leaves_writes_ecx_44_13(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x44u, 13); }
 
 /* 0x0009D6B0: is anything active? True when either of two objects exists
  * with its active byte set, or one of the 20-byte records has the id
@@ -1950,7 +1927,7 @@ void leaves_glue_inverse_scale_matrix(void)
     guest_return(4);
 }
 
-int leaves_writes_arg0_30(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(0), 0x30); }
+int leaves_writes_arg0_30(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 0x30); }
 
 /* A handle on a Record248: the record's index, and whether it is live. */
 typedef struct {
@@ -1991,8 +1968,8 @@ int leaves_writes_record_248_set_float(GuestRange *out, int max)
     int n;
     if (!*GUEST(uint8_t, g_ecx + 4u))
         return 0;
-    n = leaves_add_range(out, max, 0, table + (idx * 0x92u + guest_arg(0)) * 4u + 0x1F8u, 4);
-    return leaves_add_range(out, max, n, table + idx * 0x248u + 0x246u, 1);
+    n = add_write_range(out, max, 0, table + (idx * 0x92u + guest_arg(0)) * 4u + 0x1F8u, 4);
+    return add_write_range(out, max, n, table + idx * 0x248u + 0x246u, 1);
 }
 
 /* ------------------------------------------------------------ batch 9 */
@@ -2028,12 +2005,10 @@ void leaves_glue_copy_3c(void)
     const uint32_t *src = GUEST(const uint32_t, guest_arg(0));
     copy_3c(GUEST(uint32_t, g_ecx), src);
     g_eax = g_ecx;
-    g_edx = src[13];                     /* residue: the last two words */
-    g_ecx = src[14];
     guest_return(4);
 }
 
-int leaves_writes_ecx_3c(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x3C); }
+int leaves_writes_ecx_3c(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x3C); }
 
 /* 0x0004C990: false when the object at +0x90 exists and has the id
  * 0x48C1B938, else true. */
@@ -2081,7 +2056,7 @@ void leaves_glue_add_vec4_100(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_100_16(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x100u, 16); }
+int leaves_writes_ecx_100_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x100u, 16); }
 
 /* 0x0012D8A0: is +0x08 > 0 (signed)? al only, over +0x08's other bytes. */
 typedef struct { uint32_t unknown_0x00[2]; int32_t value; } Value8;                 /* +0x08 */
@@ -2104,7 +2079,6 @@ static uint32_t record_248_field_17c(uint32_t index)
 void leaves_glue_record_248_field_17c(void)
 {
     g_eax = record_248_field_17c(GUEST_U32(g_ecx));
-    g_ecx = record_248_table();          /* residue */
     guest_return(0);
 }
 
@@ -2136,16 +2110,15 @@ static uint32_t command_push6(CommandList *list, uint32_t a, const uint32_t *v)
 void leaves_glue_command_push6(void)
 {
     g_eax = command_push6(GUEST(CommandList, g_ecx), guest_arg(0), GUEST(uint32_t, guest_arg(1)));
-    g_ecx = g_eax + 1u;                  /* residue: the next sequence number */
     guest_return(8);
 }
 
 int leaves_writes_command_push6(GuestRange *out, int max)
 {
     uint32_t idx = GUEST_U32(g_ecx + 0xC4u);
-    int n = leaves_add_range(out, max, 0, GUEST_U32(g_ecx + 0xC8u) + idx * 4u, 24);
-    n = leaves_add_range(out, max, n, g_ecx + 0xC4u, 4);
-    return leaves_add_range(out, max, n, g_ecx + 0xE4u, 4);
+    int n = add_write_range(out, max, 0, GUEST_U32(g_ecx + 0xC8u) + idx * 4u, 24);
+    n = add_write_range(out, max, n, g_ecx + 0xC4u, 4);
+    return add_write_range(out, max, n, g_ecx + 0xE4u, 4);
 }
 
 /* 0x00016950: set_point_scaled with the point already in place: the new
@@ -2180,8 +2153,8 @@ void leaves_glue_rescale_point(void)
 
 int leaves_writes_rescale_point(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx + 0x50u, 16);
-    return leaves_add_range(out, max, n, g_ecx + 0xBCu, 4);
+    int n = add_write_range(out, max, 0, g_ecx + 0x50u, 16);
+    return add_write_range(out, max, n, g_ecx + 0xBCu, 4);
 }
 
 /* ------------------------------------------------------------ batch 10 */
@@ -2209,8 +2182,6 @@ void leaves_glue_get_point_50_if_84(void)
     const OptionalPoint *o = GUEST(OptionalPoint, g_ecx);
     uint32_t out = guest_arg(0);
     if (get_point_50_if_84(o, GUEST(uint32_t, out))) {
-        g_edx = o->point[1];             /* residue: y and z bits; al = 1 over out */
-        g_ecx = o->point[2];
         g_eax = (out & ~0xFFu) | 1u;
     } else {
         g_eax = 0;
@@ -2230,7 +2201,7 @@ static uint8_t phase_flip_450(Phase450 *o)
 
 void leaves_glue_phase_flip_450(void) { g_eax = (g_eax & ~0xFFu) | phase_flip_450(GUEST(Phase450, g_ecx)); guest_return(0); }
 
-int leaves_writes_ecx_450_1(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x450u, 1); }
+int leaves_writes_ecx_450_1(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x450u, 1); }
 
 /* Frame timing: the frame time, the step a frame advances by, and a
  * countdown that raises a flag when it runs out. */
@@ -2287,18 +2258,15 @@ static void frame_timing_setup(FrameTiming *t, uint32_t *dt_slot)
 void leaves_glue_frame_timing_setup(void)
 {
     FrameTiming *t = GUEST(FrameTiming, g_ecx);
-    bool use_dt = t->use_dt;
     frame_timing_setup(t, GUEST(uint32_t, g_esp + 4u));
-    if (!use_dt)
-        g_edx = GUEST_U32(LOD_GLOBALS_VA);   /* residue: the settings */
     g_eax = GUEST_U32(TIMING_SINK_HOLDER);
     guest_return(4);
 }
 
 int leaves_writes_frame_timing_setup(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx + 4u, 0x10);
-    return leaves_add_range(out, max, n, GUEST_U32(TIMING_SINK_HOLDER) + 0x2C00u, 4);
+    int n = add_write_range(out, max, 0, g_ecx + 4u, 0x10);
+    return add_write_range(out, max, n, GUEST_U32(TIMING_SINK_HOLDER) + 0x2C00u, 4);
 }
 
 /* 0x00104C00: count down when running; reaching 0 sets the expired flag.
@@ -2315,7 +2283,7 @@ static uint32_t countdown_3040(FrameTiming *t)
 
 void leaves_glue_countdown_3040(void) { g_eax = countdown_3040(GUEST(FrameTiming, g_ecx)); guest_return(4); }
 
-int leaves_writes_ecx_303c_8(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x303Cu, 8); }
+int leaves_writes_ecx_303c_8(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x303Cu, 8); }
 
 /* 0x00122CE0: is the global at 0x00286804 > 0 (signed)? */
 #define GLOBAL_286804_VA 0x00286804u
@@ -2356,8 +2324,8 @@ void leaves_glue_extrapolate_pairs(void)
 
 int leaves_writes_extrapolate_pairs(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, guest_arg(0) + 0x10u, 8);
-    return leaves_add_range(out, max, n, guest_arg(0) + 0x30u, 8);
+    int n = add_write_range(out, max, 0, guest_arg(0) + 0x10u, 8);
+    return add_write_range(out, max, n, guest_arg(0) + 0x30u, 8);
 }
 
 /* 0x00022230: count the three global timers at 0x00245660 down by dt (x87,
@@ -2373,7 +2341,7 @@ static void global_timers_sub(double dt)
 
 void leaves_glue_global_timers_sub(void) { global_timers_sub(*GUEST(float, g_esp + 4u)); guest_return(4); }
 
-int leaves_writes_global_timers(GuestRange *out, int max) { return leaves_add_range(out, max, 0, GLOBAL_TIMERS_VA, 12); }
+int leaves_writes_global_timers(GuestRange *out, int max) { return add_write_range(out, max, 0, GLOBAL_TIMERS_VA, 12); }
 
 /* 0x00037C60: value += the argument (x87, rounded). */
 typedef struct { uint32_t unknown_0x00; float value; } Float4;                    /* +0x04 */
@@ -2382,7 +2350,7 @@ static void add_float_4(Float4 *o, double v) { o->value = (float)x87_round(v + o
 
 void leaves_glue_add_float_4(void) { add_float_4(GUEST(Float4, g_ecx), *GUEST(float, g_esp + 4u)); guest_return(4); }
 
-int leaves_writes_ecx_4_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 4u, 4); }
+int leaves_writes_ecx_4_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 4u, 4); }
 
 /* Bits of the flags of an object reached through +0x130: that block's
  * +0x30 record holds the object at its +0x1C (block +0x4C). */
@@ -2472,10 +2440,10 @@ int leaves_writes_mark_dirty_tree(GuestRange *out, int max)
     int k;
     if (n > 3)
         return -1;
-    k = leaves_add_range(out, max, 0, GUEST_U32(g_ecx) + 0x2Cu, 4);
-    k = leaves_add_range(out, max, k, g_ecx + 0x4Cu, 0x19);          /* +0x4C .. +0x64 */
+    k = add_write_range(out, max, 0, GUEST_U32(g_ecx) + 0x2Cu, 4);
+    k = add_write_range(out, max, k, g_ecx + 0x4Cu, 0x19);          /* +0x4C .. +0x64 */
     for (int32_t i = 0; i < n; i++)
-        k = leaves_add_range(out, max, k, GUEST_U32(GUEST_U32(g_ecx + 0x20u) + 4u * (uint32_t)i) + 0x2Cu, 4);
+        k = add_write_range(out, max, k, GUEST_U32(GUEST_U32(g_ecx + 0x20u) + 4u * (uint32_t)i) + 0x2Cu, 4);
     return k;
 }
 
@@ -2543,7 +2511,7 @@ void leaves_glue_grow_to_limit(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_8_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 8u, 4); }
+int leaves_writes_ecx_8_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 8u, 4); }
 
 /* 0x000D3CC0: clear a pending flag: when it is set, clear it, and tell the
  * target (if any): its state loses bit 8 and gains bit 2. Returns whether
@@ -2596,9 +2564,9 @@ void leaves_glue_clear_pending_80(void)
 
 int leaves_writes_clear_pending_80(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx + 0x80u, 1);
+    int n = add_write_range(out, max, 0, g_ecx + 0x80u, 1);
     if (GUEST_U32(g_ecx + 4u))
-        n = leaves_add_range(out, max, n, GUEST_U32(g_ecx + 4u) + 0x46u, 2);
+        n = add_write_range(out, max, n, GUEST_U32(g_ecx + 4u) + 0x46u, 2);
     return n;
 }
 
@@ -2709,7 +2677,7 @@ void leaves_glue_scale_by_kind_0c(void)
 
 int leaves_writes_scale_by_kind(GuestRange *out, int max)
 {
-    return leaves_add_range(out, max, 0, GUEST_U32(g_ecx + 0x260u) + 0x0Cu, 8);
+    return add_write_range(out, max, 0, GUEST_U32(g_ecx + 0x260u) + 0x0Cu, 8);
 }
 
 /* 0x0005A600: the value of the entry after the current one, in a table of
@@ -2803,7 +2771,6 @@ void leaves_glue_record_248_float_10(void)
     double r = record_248_float_10(index, i);
     g_eax = i;                           /* residue: i, i * 5, the record */
     g_edx = i * 5u;
-    g_ecx = record_248_address(index);
     guest_return(4);
     guest_return_st0(r);
 }
@@ -2858,8 +2825,8 @@ void leaves_glue_arena_alloc_b(void) { glue_arena_alloc(arena_b_va(), &world()->
 
 static int writes_arena_alloc(GuestRange *out, int max, uint32_t data_va, uint32_t level_va)
 {
-    int n = leaves_add_range(out, max, 0, data_va + GUEST_U32(level_va), 4);
-    return leaves_add_range(out, max, n, level_va, 4);
+    int n = add_write_range(out, max, 0, data_va + GUEST_U32(level_va), 4);
+    return add_write_range(out, max, n, level_va, 4);
 }
 
 int leaves_writes_arena_alloc_a(GuestRange *out, int max)
@@ -2931,7 +2898,7 @@ void leaves_glue_get_extent(void)
     glue_extent_result(get_extent(GUEST(HasExtent, g_ecx), GUEST(uint32_t, out)), out);
 }
 
-int leaves_writes_arg0_8(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(0), 8); }
+int leaves_writes_arg0_8(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 8); }
 
 /* ------------------------------------------------------------ batch 13 */
 
@@ -2990,7 +2957,7 @@ void leaves_glue_set_scale_2d(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_20_20(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x20u, 0x20); }
+int leaves_writes_ecx_20_20(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x20u, 0x20); }
 
 /* An open-addressing map of {key, value} pairs with a parallel array of
  * slot flags (nonzero = free). */
@@ -3042,10 +3009,10 @@ int leaves_writes_map_insert(GuestRange *out, int max)
 {
     const OpenMap *map = GUEST(const OpenMap, g_ecx);
     uint32_t h = map_probe_free(map, GUEST_U32(guest_arg(1)));
-    int n = leaves_add_range(out, max, 0, g_ecx + 0x0Cu, 4);
-    n = leaves_add_range(out, max, n, map->free + h * 4u, 4);
-    n = leaves_add_range(out, max, n, map->entries + h * 8u, 8);
-    return leaves_add_range(out, max, n, guest_arg(0), 4);
+    int n = add_write_range(out, max, 0, g_ecx + 0x0Cu, 4);
+    n = add_write_range(out, max, n, map->free + h * 4u, 4);
+    n = add_write_range(out, max, n, map->entries + h * 8u, 8);
+    return add_write_range(out, max, n, guest_arg(0), 4);
 }
 
 /* 0x000DB950: is the value among the four in the list, a -1 ending it
@@ -3101,7 +3068,7 @@ int leaves_writes_memcpy_cdecl(GuestRange *out, int max)
     uint32_t n = guest_arg(2);
     if (n > 7u * 512u)
         return -1;
-    return leaves_add_range(out, max, 0, guest_arg(0), n);
+    return add_write_range(out, max, 0, guest_arg(0), n);
 }
 
 /* 0x000D2A00: is +0x08 nonzero? */
@@ -3173,11 +3140,10 @@ void leaves_glue_set_x_only(void)
     uint32_t x = guest_arg(0);
     set_x_only(GUEST(Vec4Bits, g_ecx), x);
     g_eax = g_ecx;
-    g_ecx = x;                           /* residue */
     guest_return(4);
 }
 
-int leaves_writes_ecx_8_8(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 8u, 8); }
+int leaves_writes_ecx_8_8(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 8u, 8); }
 
 /* ------------------------------------------------------------ batch 14 */
 
@@ -3246,7 +3212,7 @@ static uint32_t bitstream_read(BitStream *s, uint32_t n)
 
 void leaves_glue_bitstream_read(void) { g_eax = bitstream_read(GUEST(BitStream, g_ecx), guest_arg(0)); guest_return(4); }
 
-int leaves_writes_ecx_5(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 5); }
+int leaves_writes_ecx_5(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 5); }
 
 /* 0x000B8080 / 0x000B80D0: zero a 16-byte vector. */
 static void zero16(Vec4Bits *v) { memset(v, 0, sizeof *v); }
@@ -3260,7 +3226,7 @@ void leaves_glue_zero16_arg1(void)
     guest_return(8);
 }
 
-int leaves_writes_arg1_16b(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(1), 16); }
+int leaves_writes_arg1_16b(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(1), 16); }
 
 /* 0x000B80A0: zero count 16-byte vectors: the first by a store, the rest by
  * a dword copy from 16 bytes behind (rep movsd of (count - 1) * 4 dwords,
@@ -3292,7 +3258,7 @@ int leaves_writes_zero_vectors(GuestRange *out, int max)
         return 0;
     if (c > 7 * 32)
         return -1;
-    return leaves_add_range(out, max, 0, guest_arg(2), (uint32_t)c * 16u);
+    return add_write_range(out, max, 0, guest_arg(2), (uint32_t)c * 16u);
 }
 
 void leaves_glue_zero16(void)
@@ -3303,7 +3269,7 @@ void leaves_glue_zero16(void)
     guest_return(4);
 }
 
-int leaves_writes_arg0_16b(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(0), 16); }
+int leaves_writes_arg0_16b(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 16); }
 
 /* An intrusive doubly linked list through a sentinel: each item carries a
  * link {next, prev, item} at the list's link offset. */
@@ -3379,12 +3345,10 @@ void leaves_glue_node_activate(void)
     switch (state) {                     /* residue */
     case NODE_WAITING:
         g_eax = GUEST(const ActivatedNode, node)->state_word;
-        g_edx = self + (uint32_t)offsetof(Activator, active);
         g_ecx = a->stamp;
         break;
     case NODE_ACTIVE:
         g_eax = 0;
-        g_ecx = a->stamp;
         break;
     default:
         g_eax = state - 2u;
@@ -3399,13 +3363,13 @@ int leaves_writes_node_activate(GuestRange *out, int max)
     int n;
     if (k != 0 && k != 2)
         return 0;
-    n = leaves_add_range(out, max, 0, node + 0x12u, 10);         /* +0x12 .. +0x1B */
+    n = add_write_range(out, max, 0, node + 0x12u, 10);         /* +0x12 .. +0x1B */
     if (k == 0) {
         uint32_t e = GUEST_U32(g_ecx + 0x64u) + node;
         if (e)
-            n = leaves_add_range(out, max, n, e, 12);
-        n = leaves_add_range(out, max, n, g_ecx + 0x5Cu, 0x10);  /* +0x5C .. +0x6B */
-        n = leaves_add_range(out, max, n, GUEST_U32(g_ecx + 0x5Cu), 4);
+            n = add_write_range(out, max, n, e, 12);
+        n = add_write_range(out, max, n, g_ecx + 0x5Cu, 0x10);  /* +0x5C .. +0x6B */
+        n = add_write_range(out, max, n, GUEST_U32(g_ecx + 0x5Cu), 4);
     }
     return n;
 }
@@ -3443,11 +3407,11 @@ int leaves_writes_u16_array_erase(GuestRange *out, int max)
     uint32_t self = g_ecx, data = GUEST_U32(self + 8u), first = guest_arg(0), last = guest_arg(1);
     int32_t n = (int32_t)(GUEST_U32(self) * 2u - last + data) >> 1;
     int32_t idx = (int32_t)(first - data) >> 1;
-    int k = leaves_add_range(out, max, 0, self, 4);
+    int k = add_write_range(out, max, 0, self, 4);
     if (n > 0) {
         if (n > 6 * 256)
             return -1;
-        k = leaves_add_range(out, max, k, data + (uint32_t)idx * 2u, (uint32_t)n * 2u);
+        k = add_write_range(out, max, k, data + (uint32_t)idx * 2u, (uint32_t)n * 2u);
     }
     return k;
 }
@@ -3471,7 +3435,7 @@ void leaves_glue_flag_4c_if_zero(void)
     guest_return(8);
 }
 
-int leaves_writes_ecx_4c_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x4Cu, 4); }
+int leaves_writes_ecx_4c_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x4Cu, 4); }
 
 /* 0x00113FA0: classify an id: 0xE39A0696 -> 0; 0x069F112B, 0xFCDBD17E -> 2;
  * 0x777CAF31 -> 3; anything else -> 1. */
@@ -3523,9 +3487,9 @@ int leaves_writes_reset_record_flags(GuestRange *out, int max)
     int32_t a = (int32_t)GUEST_U32(g_ecx + 0x1B4u), b = (int32_t)GUEST_U32(g_ecx + 0x2104u);
     int n = 0;
     if (a > 0)
-        n = leaves_add_range(out, max, n, GUEST_U32(g_ecx + 0x1B0u) + 0x44u, (uint32_t)(a - 1) * 0x50u + 1u);
+        n = add_write_range(out, max, n, GUEST_U32(g_ecx + 0x1B0u) + 0x44u, (uint32_t)(a - 1) * 0x50u + 1u);
     if (b > 0 && n >= 0)
-        n = leaves_add_range(out, max, n, GUEST_U32(g_ecx + 0x2100u) + 0x10u, (uint32_t)(b - 1) * 0x20u + 4u);
+        n = add_write_range(out, max, n, GUEST_U32(g_ecx + 0x2100u) + 0x10u, (uint32_t)(b - 1) * 0x20u + 4u);
     return n;
 }
 
@@ -3563,11 +3527,10 @@ void leaves_glue_copy_construct_234e24(void)
     const Class234E24 *s = GUEST(Class234E24, guest_arg(0));
     copy_construct_234e24(GUEST(Class234E24, g_ecx), s);
     g_eax = g_ecx;
-    g_ecx = s->zeros[2];                 /* residue */
     guest_return(4);
 }
 
-int leaves_writes_ecx_3d(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x3D); }
+int leaves_writes_ecx_3d(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x3D); }
 
 /* 0x000E2470: construct the class with the vtable at 0x00234308 from a
  * descriptor. */
@@ -3629,11 +3592,10 @@ void leaves_glue_construct_234308(void)
     construct_234308(GUEST(Class234308, g_ecx), s);
     g_eax = g_ecx;
     g_edx = 0;                           /* residue */
-    g_ecx = s->extent[3];
     guest_return(4);
 }
 
-int leaves_writes_ecx_e4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0xE4); }
+int leaves_writes_ecx_e4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0xE4); }
 
 /* 0x000F25F0: default constructor of Class234E24. */
 static void construct_234e24(Class234E24 *d)
@@ -3668,7 +3630,7 @@ void leaves_glue_add_14(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_14_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x14u, 4); }
+int leaves_writes_ecx_14_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x14u, 4); }
 
 /* 0x000FBFF0: move an item to the tail of the intrusive list at +0x44. If
  * the item's link has no item the original unlinks the list's sentinel
@@ -3700,8 +3662,7 @@ static uint32_t list_move_to_tail(uint32_t list_va, uint32_t item)
 void leaves_glue_list_move_to_tail(void)
 {
     uint32_t list = g_ecx + (uint32_t)offsetof(HasList44, list);
-    g_edx = list_move_to_tail(list, guest_arg(0));
-    g_ecx = GUEST(const IntrusiveList, list)->count;  /* residue: count, old tail */
+    list_move_to_tail(list, guest_arg(0));
     g_eax = list;
     guest_return(4);
 }
@@ -3716,12 +3677,12 @@ int leaves_writes_list_move_to_tail(GuestRange *out, int max)
     next = GUEST_U32(e);
     prev = GUEST_U32(e + 4u);
     tail = next == list ? prev : GUEST_U32(list + 4u);
-    n = leaves_add_range(out, max, 0, e, 12);
-    n = leaves_add_range(out, max, n, prev, 4);
-    n = leaves_add_range(out, max, n, next + 4u, 4);
-    n = leaves_add_range(out, max, n, list, 0x14);
-    n = leaves_add_range(out, max, n, e2, 12);
-    return leaves_add_range(out, max, n, tail, 4);
+    n = add_write_range(out, max, 0, e, 12);
+    n = add_write_range(out, max, n, prev, 4);
+    n = add_write_range(out, max, n, next + 4u, 4);
+    n = add_write_range(out, max, n, list, 0x14);
+    n = add_write_range(out, max, n, e2, 12);
+    return add_write_range(out, max, n, tail, 4);
 }
 
 /* ------------------------------------------------------------ batch 16 */
@@ -3751,11 +3712,11 @@ void leaves_glue_bitstream_read_bytes(void)
 int leaves_writes_bitstream_read_bytes(GuestRange *out, int max)
 {
     int32_t n = (int32_t)guest_arg(1);
-    int k = leaves_add_range(out, max, 0, g_ecx, 5);
+    int k = add_write_range(out, max, 0, g_ecx, 5);
     if (n > 0) {
         if (n > 6 * 512)
             return -1;
-        k = leaves_add_range(out, max, k, guest_arg(0), (uint32_t)n);
+        k = add_write_range(out, max, k, guest_arg(0), (uint32_t)n);
     }
     return k;
 }
@@ -3837,7 +3798,7 @@ void leaves_glue_copy_tagged16(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_16b(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 16); }
+int leaves_writes_ecx_16b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 16); }
 
 /* 0x00066840: the object's value when there is an object, else our own. */
 typedef struct { uint8_t unknown_0x00[0x24]; uint32_t value; } Value24;           /* +0x24 */
@@ -3907,7 +3868,7 @@ void leaves_glue_set_flag_80(void)
     guest_return(4);
 }
 
-int leaves_writes_owner_2c(GuestRange *out, int max) { return leaves_add_range(out, max, 0, GUEST_U32(g_ecx) + 0x2Cu, 4); }
+int leaves_writes_owner_2c(GuestRange *out, int max) { return add_write_range(out, max, 0, GUEST_U32(g_ecx) + 0x2Cu, 4); }
 
 /* 0x000F3360: the distance covered by detail level n of the lod_index
  * scheme (small.c): s * 2^n, s = min(scale * size + bias, cap) as there
@@ -3973,13 +3934,13 @@ int leaves_writes_pool_thread_free_list(GuestRange *out, int max)
 {
     int32_t n = (int32_t)GUEST_U32(g_ecx + 4u) - 1;
     uint32_t size = GUEST_U32(g_ecx + 8u), span;
-    int k = leaves_add_range(out, max, 0, g_ecx + 0x14u, 4);
+    int k = add_write_range(out, max, 0, g_ecx + 0x14u, 4);
     if (n <= 0)
         return k;
     span = (uint32_t)(n - 1) * size + 4u;
     if (span > 6u * 512u || size < 4u)
         return -1;
-    return leaves_add_range(out, max, k, GUEST_U32(g_ecx + 0x0Cu), span);
+    return add_write_range(out, max, k, GUEST_U32(g_ecx + 0x0Cu), span);
 }
 
 /* 0x0008C370 */
@@ -4014,7 +3975,7 @@ static void reset_114(Reset114 *o)
 
 void leaves_glue_reset_114(void) { reset_114(GUEST(Reset114, g_ecx)); g_eax = 0; guest_return(0); }
 
-int leaves_writes_ecx_114_20(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x114u, 0x20); }
+int leaves_writes_ecx_114_20(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x114u, 0x20); }
 
 /* 0x000FBC60: switch on or off; switching off clears the value at +0x58. */
 typedef struct {
@@ -4043,8 +4004,8 @@ void leaves_glue_set_flag_4(void)
 
 int leaves_writes_set_flag_4(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx + 4u, 1);
-    return leaves_add_range(out, max, n, g_ecx + 0x58u, 4);
+    int n = add_write_range(out, max, 0, g_ecx + 4u, 1);
+    return add_write_range(out, max, n, g_ecx + 0x58u, 4);
 }
 
 /* 0x000C0A40: a rigid body's linear velocity := the argument. */
@@ -4058,7 +4019,7 @@ void leaves_glue_set_vec4_40(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_40_16(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x40u, 16); }
+int leaves_writes_ecx_40_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x40u, 16); }
 
 /* 0x00089870: the address of entry i of the table of 16-byte entries at
  * *0x00249AE0. */
@@ -4112,12 +4073,10 @@ void leaves_glue_construct_two_lists(void)
     uint32_t d = g_ecx;
     construct_two_lists(GUEST(TwoLists, d), d, guest_arg(0));
     g_eax = d;
-    g_ecx = 0;                           /* residue */
-    g_edx = d + (uint32_t)offsetof(TwoLists, second);
     guest_return(4);
 }
 
-int leaves_writes_ecx_30b(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x30); }
+int leaves_writes_ecx_30b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x30); }
 
 /* 0x0010E150: constructor of the class with the vtable at 0x00235DC8: an
  * empty list, a value from the argument, and two flags (1, 0). */
@@ -4154,11 +4113,10 @@ void leaves_glue_construct_235dc8(void)
     g_ecx = guest_arg(0);
     construct_235dc8(GUEST(Class235DC8, d), d, g_ecx);
     g_eax = d;
-    g_edx = 0;                           /* residue */
     guest_return(4);
 }
 
-int leaves_writes_ecx_1a(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x1A); }
+int leaves_writes_ecx_1a(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x1A); }
 
 /* ------------------------------------------------------------ batch 18 */
 
@@ -4193,7 +4151,7 @@ void leaves_glue_init_c36d0(void)
     guest_return(0);
 }
 
-int leaves_writes_ecx_18(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x18); }
+int leaves_writes_ecx_18(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x18); }
 
 /* A transform node: the reference-counted node base, a rotation and a
  * translation. */
@@ -4229,14 +4187,13 @@ void leaves_glue_construct_23a35c(void)
     uint32_t self = g_ecx;
     transform_node_init(GUEST(TransformNode, self), guest_arg(0));
     g_eax = self;
-    g_ecx = GUEST(const TransformNode, self)->base.parent;  /* residue */
     guest_return(4);
 }
 
 int leaves_writes_construct_23a35c(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx, 0x50);
-    return leaves_add_range(out, max, n, guest_arg(0) + 6u, 2);
+    int n = add_write_range(out, max, 0, g_ecx, 0x50);
+    return add_write_range(out, max, n, guest_arg(0) + 6u, 2);
 }
 
 /* 0x00101300: widen a string into 16-bit chars, sign-extended, at most max
@@ -4285,10 +4242,10 @@ int leaves_writes_widen_string(GuestRange *out, int max_r)
 {
     int32_t end = widen_count(g_ecx, (int32_t)guest_arg(0));
     if (end < 0)
-        return leaves_add_range(out, max_r, 0, g_edx + 2u * (uint32_t)end, 2);
+        return add_write_range(out, max_r, 0, g_edx + 2u * (uint32_t)end, 2);
     if (end > 6 * 256)
         return -1;
-    return leaves_add_range(out, max_r, 0, g_edx, ((uint32_t)end + 1u) * 2u);
+    return add_write_range(out, max_r, 0, g_edx, ((uint32_t)end + 1u) * 2u);
 }
 
 /* 0x000D5480: ASCII lowercase, sign-extended. */
@@ -4315,7 +4272,7 @@ void leaves_glue_mat3_transform3(void)
     guest_return(8);
 }
 
-int leaves_writes_ecx_48(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 48); }
+int leaves_writes_ecx_48(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 48); }
 
 /* 0x000E6380: out := the position of a handle's object, or zeros for a
  * negative handle. Returns the object (0 for none). */
@@ -4347,12 +4304,10 @@ void leaves_glue_handle_position(void)
 {
     int16_t h = (int16_t)(g_ecx & 0xFFFFu);
     g_eax = handle_position(h, GUEST(uint32_t, g_edx));
-    if (h >= 0)
-        g_ecx = GUEST(const HandlePositioned, g_eax)->z;    /* residue */
     guest_return(0);
 }
 
-int leaves_writes_edx_12(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_edx, 12); }
+int leaves_writes_edx_12(GuestRange *out, int max) { return add_write_range(out, max, 0, g_edx, 12); }
 
 /* 0x000F35B0: append an item to the intrusive list this is (batch 14). */
 void leaves_glue_list_append(void)
@@ -4366,10 +4321,10 @@ void leaves_glue_list_append(void)
 int leaves_writes_list_append(GuestRange *out, int max)
 {
     uint32_t e = GUEST_U32(g_ecx + 0x0Cu) + guest_arg(0);
-    int n = leaves_add_range(out, max, 0, g_ecx, 0x14);
+    int n = add_write_range(out, max, 0, g_ecx, 0x14);
     if (e)
-        n = leaves_add_range(out, max, n, e, 12);
-    return leaves_add_range(out, max, n, GUEST_U32(g_ecx + 4u), 4);
+        n = add_write_range(out, max, n, e, 12);
+    return add_write_range(out, max, n, GUEST_U32(g_ecx + 4u), 4);
 }
 
 /* 0x000E8600: constructor of the class with vtables 0x00234ABC (at +0x00)
@@ -4416,7 +4371,7 @@ void leaves_glue_construct_234abc(void)
     guest_return(0);
 }
 
-int leaves_writes_ecx_2c(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x2C); }
+int leaves_writes_ecx_2c(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x2C); }
 
 /* ------------------------------------------------------------ batch 19 */
 
@@ -4445,8 +4400,6 @@ void leaves_glue_construct_owner_list8(void)
     uint32_t d = g_ecx;
     construct_owner_list8(GUEST(OwnerList8, d), d, guest_arg(0));
     g_eax = d;
-    g_ecx = 0;                           /* residue: the list */
-    g_edx = d + (uint32_t)offsetof(OwnerList8, list);
     guest_return(4);
 }
 
@@ -4474,7 +4427,7 @@ void leaves_glue_construct_owner_12(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_12x(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x12); }
+int leaves_writes_ecx_12x(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x12); }
 
 /* 0x0004F6B0: select the 16-byte entry with the key (its first dword).
  * Returns whether it was found; *reached = the index the search reached. */
@@ -4513,7 +4466,7 @@ void leaves_glue_select_keyed16(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_10_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x10u, 4); }
+int leaves_writes_ecx_10_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x10u, 4); }
 
 /* 0x000D09B0: the slot a handle names, in the table of eight 20-byte slots
  * at 0x002789B0: valid when its valid bit (19) is set, the slot is live and
@@ -4642,7 +4595,7 @@ void leaves_glue_construct_23a2d8(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_64(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x64); }
+int leaves_writes_ecx_64(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x64); }
 
 /* 0x000CE5C0: store a value in the first free (-1) of 256 slots -- or, when
  * none is free, in the dword just past them (kept). Returns the index. */
@@ -4676,7 +4629,7 @@ void leaves_glue_store_in_free_slot(void)
 
 int leaves_writes_store_in_free_slot(GuestRange *out, int max)
 {
-    return leaves_add_range(out, max, 0, g_ecx + 0x2C04u + 4u * free_slot_2c04(GUEST(FreeSlots, g_ecx)), 4);
+    return add_write_range(out, max, 0, g_ecx + 0x2C04u + 4u * free_slot_2c04(GUEST(FreeSlots, g_ecx)), 4);
 }
 
 /* 0x000B9AA0: strcmp: 0, or -1 / 1 by the first differing byte compared
@@ -4729,16 +4682,16 @@ void leaves_glue_list_erase_range(void)
 int leaves_writes_list_erase_range(GuestRange *out, int max)
 {
     uint32_t n = guest_arg(1), last = guest_arg(2);
-    int k = leaves_add_range(out, max, 0, guest_arg(0), 4);
+    int k = add_write_range(out, max, 0, guest_arg(0), 4);
     if (n == last)
         return k;
-    k = leaves_add_range(out, max, k, g_ecx + 8u, 0x1C);
-    k = leaves_add_range(out, max, k, GUEST_U32(n + 4u), 4);
-    k = leaves_add_range(out, max, k, last + 4u, 4);
+    k = add_write_range(out, max, k, g_ecx + 8u, 0x1C);
+    k = add_write_range(out, max, k, GUEST_U32(n + 4u), 4);
+    k = add_write_range(out, max, k, last + 4u, 4);
     for (int i = 0; n != last; n = GUEST_U32(n), i++) {
         if (i >= 3)
             return -1;
-        k = leaves_add_range(out, max, k, n, 8);
+        k = add_write_range(out, max, k, n, 8);
     }
     return k;
 }
@@ -4764,8 +4717,7 @@ void leaves_glue_array_at_offset(void)
     const OffsetView *v = GUEST(OffsetView, g_ecx);
     uint32_t i = guest_arg(0);
     g_eax = array_at_offset(v, i);
-    g_edx = i;                           /* residue */
-    g_ecx = v->array;
+    g_ecx = v->array;                    /* residue */
     guest_return(4);
 }
 
@@ -4783,7 +4735,7 @@ void leaves_glue_get_pair_60(void)
     guest_return(4);
 }
 
-int leaves_writes_arg0_32(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(0), 32); }
+int leaves_writes_arg0_32(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 32); }
 
 /* 0x00093C90: constructor: the owner, a scale of 1.0 between zeros, and a
  * flag. */
@@ -4809,13 +4761,11 @@ void leaves_glue_construct_owner_scale(void)
 {
     uint8_t flag = *GUEST(uint8_t, g_esp + 8u);
     construct_owner_scale(GUEST(OwnerScale, g_ecx), guest_arg(0), flag);
-    g_edx = (g_edx & ~0xFFu) | flag;     /* residue */
     g_eax = g_ecx;
-    g_ecx = 0;
     guest_return(8);
 }
 
-int leaves_writes_ecx_11(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x11); }
+int leaves_writes_ecx_11(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x11); }
 
 /* 0x000CFE90: retarget a value to x over time t. Given time (t above the
  * epsilon at 0x00232A1C) it eases: rate := (x - start) / t, and the
@@ -4864,8 +4814,8 @@ void leaves_glue_retarget(void)
 
 int leaves_writes_retarget(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx + 0x20u, 12);
-    return leaves_add_range(out, max, n, g_ecx + 0x46u, 1);
+    int n = add_write_range(out, max, 0, g_ecx + 0x20u, 12);
+    return add_write_range(out, max, n, g_ecx + 0x46u, 1);
 }
 
 /* 0x000C39E0: subtract a delta of three values. The first argument is
@@ -4895,7 +4845,7 @@ void leaves_glue_sub_delta(void)
     guest_return(8);
 }
 
-int leaves_writes_ecx_c_16(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x0Cu, 16); }
+int leaves_writes_ecx_c_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x0Cu, 16); }
 
 /* 0x000D3C80: constructor of Pending (the class with the vtable at
  * 0x0023360C, batch 11): two defaults from runtime data (copied as bits),
@@ -4920,11 +4870,10 @@ void leaves_glue_construct_23360c(void)
 {
     construct_23360c(GUEST(Pending, g_ecx));
     g_eax = g_ecx;
-    g_ecx = 0;                           /* residue */
     guest_return(0);
 }
 
-int leaves_writes_ecx_81(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x81); }
+int leaves_writes_ecx_81(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x81); }
 
 /* 0x000B9170: *out (byte) := whether this node is the given node or one of
  * its ancestors (the NodeBase parent chain). */
@@ -4960,8 +4909,8 @@ void leaves_glue_set_2c_ec(void)
 
 int leaves_writes_set_2c_ec(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx + 0x2Cu, 4);
-    return leaves_add_range(out, max, n, g_ecx + 0xECu, 4);
+    int n = add_write_range(out, max, 0, g_ecx + 0x2Cu, 4);
+    return add_write_range(out, max, n, g_ecx + 0xECu, 4);
 }
 
 /* 0x000C28D0: the inverse scale := the reciprocals of the matrix's
@@ -4989,7 +4938,7 @@ void leaves_glue_inverse_scale(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_e0_16(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0xE0u, 16); }
+int leaves_writes_ecx_e0_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0xE0u, 16); }
 
 /* ------------------------------------------------------------ batch 21 */
 
@@ -5021,8 +4970,8 @@ void leaves_glue_scale_block_c8680(void)
 
 int leaves_writes_scale_block_c8680(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, guest_arg(1) + 4u, 4);
-    return leaves_add_range(out, max, n, guest_arg(1) + 0x20u, 0x2C);
+    int n = add_write_range(out, max, 0, guest_arg(1) + 4u, 4);
+    return add_write_range(out, max, n, guest_arg(1) + 0x20u, 0x2C);
 }
 
 /* Unlink an item from an intrusive list (batch 14) and clear its link. If
@@ -5076,8 +5025,7 @@ static uint32_t list_move_to_head(uint32_t list_va, uint32_t item)
 void leaves_glue_list_move_to_head(void)
 {
     uint32_t list = g_ecx + (uint32_t)offsetof(HasList44, list);
-    g_edx = list_move_to_head(list, guest_arg(0));
-    g_ecx = GUEST(const IntrusiveList, list)->count;  /* residue: count, old first */
+    list_move_to_head(list, guest_arg(0));
     g_eax = list;
     guest_return(4);
 }
@@ -5093,13 +5041,13 @@ int leaves_writes_list_move_to_head(GuestRange *out, int max)
     prev = GUEST_U32(e + 4u);
     first = prev == list ? next : GUEST_U32(list);
     before = first == next ? prev : GUEST_U32(first + 4u);
-    n = leaves_add_range(out, max, 0, e, 12);
-    n = leaves_add_range(out, max, n, prev, 4);
-    n = leaves_add_range(out, max, n, next + 4u, 4);
-    n = leaves_add_range(out, max, n, list, 0x14);
-    n = leaves_add_range(out, max, n, e2, 12);
-    n = leaves_add_range(out, max, n, first + 4u, 4);
-    return leaves_add_range(out, max, n, before, 4);
+    n = add_write_range(out, max, 0, e, 12);
+    n = add_write_range(out, max, n, prev, 4);
+    n = add_write_range(out, max, n, next + 4u, 4);
+    n = add_write_range(out, max, n, list, 0x14);
+    n = add_write_range(out, max, n, e2, 12);
+    n = add_write_range(out, max, n, first + 4u, 4);
+    return add_write_range(out, max, n, before, 4);
 }
 
 /* 0x000B9350: constructor of the node class with the vtable at 0x0023109C:
@@ -5136,7 +5084,7 @@ void leaves_glue_construct_23109c(void)
     guest_return(32);
 }
 
-int leaves_writes_ecx_28b(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x28); }
+int leaves_writes_ecx_28b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x28); }
 
 /* 0x000BB0F0: zero the slot holding a value in the dword array at +0x60;
  * when absent, the dword just before the array is zeroed (kept). Returns
@@ -5164,10 +5112,8 @@ void leaves_glue_clear_dword_60(void)
 {
     DwordArray *a = &GUEST(HasValues60, g_ecx)->values;
     int32_t i = clear_dword_60(a, guest_arg(0));
-    if (i >= 0)                          /* residue: the data, in ecx or edx */
-        g_ecx = a->data;
-    else
-        g_edx = a->data;
+    if (i < 0)
+        g_edx = a->data;                 /* residue */
     g_eax = (uint32_t)i;
     guest_return(4);
 }
@@ -5175,7 +5121,7 @@ void leaves_glue_clear_dword_60(void)
 int leaves_writes_clear_dword_60(GuestRange *out, int max)
 {
     const DwordArray *a = &GUEST(HasValues60, g_ecx)->values;
-    return leaves_add_range(out, max, 0, a->data + 4u * (uint32_t)find_dword(a, guest_arg(0)), 4);
+    return add_write_range(out, max, 0, a->data + 4u * (uint32_t)find_dword(a, guest_arg(0)), 4);
 }
 
 /* 0x000DA800: the usable size of a heap block from its user pointer: skip
@@ -5243,10 +5189,10 @@ void leaves_glue_handle_alloc(void)
 int leaves_writes_handle_alloc(GuestRange *out, int max)
 {
     uint32_t n = GUEST_U32(HANDLE_FREE_COUNT_VA);
-    int k = leaves_add_range(out, max, 0, HANDLE_FREE_COUNT_VA, 4);
+    int k = add_write_range(out, max, 0, HANDLE_FREE_COUNT_VA, 4);
     if (n) {
         int32_t idx = *GUEST(int16_t, HANDLE_FREE_STACK_VA + 2u * (n - 1u));
-        k = leaves_add_range(out, max, k, HANDLE_TABLE_VA + 20u * (uint32_t)idx, 16);
+        k = add_write_range(out, max, k, HANDLE_TABLE_VA + 20u * (uint32_t)idx, 16);
     }
     return k;
 }
@@ -5361,7 +5307,7 @@ void leaves_glue_construct_236b94(void)
     guest_return(0);
 }
 
-int leaves_writes_ecx_41(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x41); }
+int leaves_writes_ecx_41(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x41); }
 
 /* 0x000D9A10: a span's bottom or top. */
 static uint32_t span_edge(const Span8 *s, bool bottom) { return bottom ? s->lo : s->hi; }
@@ -5400,12 +5346,10 @@ void leaves_glue_construct_fa450(void)
     uint32_t d = g_ecx;
     construct_fa450(GUEST(ClassFA450, d), d, guest_arg(0));
     g_eax = d;
-    g_ecx = d + 0x48u;                   /* residue: pattern[8]'s address */
-    g_edx = 0;
     guest_return(4);
 }
 
-int leaves_writes_ecx_70(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x70); }
+int leaves_writes_ecx_70(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x70); }
 
 /* 0x000B9B90: strlen. */
 static uint32_t strlen_b9b90(const char *s)
@@ -5445,11 +5389,11 @@ void leaves_glue_list_append_out(void)
 int leaves_writes_list_append_out(GuestRange *out, int max)
 {
     uint32_t e = GUEST_U32(g_ecx + 0x0Cu) + guest_arg(1);
-    int n = leaves_add_range(out, max, 0, g_ecx, 0x14);
+    int n = add_write_range(out, max, 0, g_ecx, 0x14);
     if (e)
-        n = leaves_add_range(out, max, n, e, 12);
-    n = leaves_add_range(out, max, n, GUEST_U32(g_ecx + 4u), 4);
-    return leaves_add_range(out, max, n, guest_arg(0), 4);
+        n = add_write_range(out, max, n, e, 12);
+    n = add_write_range(out, max, n, GUEST_U32(g_ecx + 4u), 4);
+    return add_write_range(out, max, n, guest_arg(0), 4);
 }
 
 /* 0x000C2280: attach a source; when there is one, take its value at +0x0C
@@ -5495,10 +5439,10 @@ void leaves_glue_attach_source_c0(void)
 
 int leaves_writes_attach_source_c0(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx + 0xC0u, 4);
-    n = leaves_add_range(out, max, n, g_ecx + 0x0Cu, 4);
-    n = leaves_add_range(out, max, n, g_ecx + 0x20u, 16);
-    return leaves_add_range(out, max, n, g_ecx + 0x60u, 32);
+    int n = add_write_range(out, max, 0, g_ecx + 0xC0u, 4);
+    n = add_write_range(out, max, n, g_ecx + 0x0Cu, 4);
+    n = add_write_range(out, max, n, g_ecx + 0x20u, 16);
+    return add_write_range(out, max, n, g_ecx + 0x60u, 32);
 }
 
 /* 0x000AB300 */
@@ -5583,7 +5527,7 @@ int leaves_writes_memset_b9bf0(GuestRange *out, int max)
     uint32_t n = guest_arg(2);
     if (n > 7u * 512u)
         return -1;
-    return n ? leaves_add_range(out, max, 0, guest_arg(0), n) : 0;
+    return n ? add_write_range(out, max, 0, guest_arg(0), n) : 0;
 }
 
 /* 0x0007DED0: set the value of one 0x70-byte record, in this object's
@@ -5640,9 +5584,9 @@ int leaves_writes_set_rec70_10(GuestRange *out, int max)
     uint32_t idx = guest_arg(1), a = rec70_mirror_records(o), b = rec70_records(o);
     int n = 0;
     if (a)
-        n = leaves_add_range(out, max, n, idx * 0x70u + a + 0x10u, 4);
+        n = add_write_range(out, max, n, idx * 0x70u + a + 0x10u, 4);
     if (b)
-        n = leaves_add_range(out, max, n, idx * 0x70u + b + 0x10u, 4);
+        n = add_write_range(out, max, n, idx * 0x70u + b + 0x10u, 4);
     return n;
 }
 
@@ -5666,12 +5610,10 @@ void leaves_glue_construct_228a40(void)
     uint32_t b = guest_arg(1);
     construct_228a40(GUEST(Class228A40, g_ecx), GUEST(const uint32_t, guest_arg(0)), GUEST(const uint32_t, b));
     g_eax = g_ecx;
-    g_ecx = b;                           /* residue */
-    g_edx = GUEST(const Class228A40, g_eax)->b;
     guest_return(8);
 }
 
-int leaves_writes_ecx_12c(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 12); }
+int leaves_writes_ecx_12c(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 12); }
 
 static void construct_228a50(Class228A50 *d, const uint32_t *a)
 {
@@ -5684,8 +5626,6 @@ void leaves_glue_construct_228a50(void)
     uint32_t a = guest_arg(0);
     construct_228a50(GUEST(Class228A50, g_ecx), GUEST(const uint32_t, a));
     g_eax = g_ecx;
-    g_ecx = a;                           /* residue */
-    g_edx = GUEST(const Class228A50, g_eax)->a;
     guest_return(4);
 }
 
@@ -5780,13 +5720,12 @@ void leaves_glue_construct_231b10(void)
     uint32_t d = g_ecx;
     const Descriptor231B10 *s = GUEST(Descriptor231B10, guest_arg(0));
     construct_231b10(GUEST(Node231B10, d), d, s);
-    g_ecx = s->first;                    /* residue */
-    g_edx = 0x80000000u;
+    g_edx = 0x80000000u;                 /* residue */
     g_eax = d;
     guest_return(4);
 }
 
-int leaves_writes_ecx_8c(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x8C); }
+int leaves_writes_ecx_8c(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x8C); }
 
 /* 0x0004B120: set a vector: into the dirty values (marking it dirty) when
  * the mode object says so, else into the other object's vector. Returns
@@ -5821,7 +5760,6 @@ void leaves_glue_set_vec_4b120(void)
     const uint32_t *v = GUEST(const uint32_t, guest_arg(0));
     g_eax = set_vec_4b120(GUEST(VecSetter, g_ecx), v);
     g_edx = v[2];                        /* residue: the last two words */
-    g_ecx = v[3];
     guest_return(4);
 }
 
@@ -5829,8 +5767,8 @@ int leaves_writes_set_vec_4b120(GuestRange *out, int max)
 {
     uint32_t s = g_ecx;
     if (GUEST_U32(GUEST_U32(s + 0x0Cu) + 4u))
-        return leaves_add_range(out, max, 0, GUEST_U32(s + 0x10u) + 0x38u, 0x18);
-    return leaves_add_range(out, max, 0, GUEST_U32(s + 0x3Cu) + 0x40u, 16);
+        return add_write_range(out, max, 0, GUEST_U32(s + 0x10u) + 0x38u, 0x18);
+    return add_write_range(out, max, 0, GUEST_U32(s + 0x3Cu) + 0x40u, 16);
 }
 
 /* 0x000C05D0: constructor of the 0x002315F0 class: one reference, a parent
@@ -5857,16 +5795,14 @@ void leaves_glue_construct_2315f0(void)
     uint32_t d = g_ecx, parent = guest_arg(0);
     construct_2315f0(GUEST(IndexedNode, d), d, parent, guest_arg(1));
     g_eax = d;
-    g_ecx = 0;                           /* residue */
-    g_edx = parent;
     guest_return(8);
 }
 
 int leaves_writes_construct_2315f0(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx, 0x3C);
+    int n = add_write_range(out, max, 0, g_ecx, 0x3C);
     if (guest_arg(0))
-        n = leaves_add_range(out, max, n, guest_arg(0) + 6u, 2);
+        n = add_write_range(out, max, n, guest_arg(0) + 6u, 2);
     return n;
 }
 
@@ -6025,11 +5961,11 @@ int leaves_writes_hash_insert(GuestRange *out, int max)
     const OpenMap *map = GUEST(const OpenMap, g_ecx);
     uint32_t i = map_probe_free(map, GUEST_U32(guest_arg(1)));
     uint32_t e = map->entries + i * 8u;
-    int n = leaves_add_range(out, max, 0, g_ecx + 0x0Cu, 4);
-    n = leaves_add_range(out, max, n, map->free + 4u * i, 4);
+    int n = add_write_range(out, max, 0, g_ecx + 0x0Cu, 4);
+    n = add_write_range(out, max, n, map->free + 4u * i, 4);
     if (e)
-        n = leaves_add_range(out, max, n, e, 8);
-    return leaves_add_range(out, max, n, guest_arg(0), 4);
+        n = add_write_range(out, max, n, e, 8);
+    return add_write_range(out, max, n, guest_arg(0), 4);
 }
 
 /* 0x000DB5E0: in mode 0x16, raise bit 1 of the flags and install the two
@@ -6063,8 +5999,8 @@ void leaves_glue_mode16_handlers(void) { mode16_handlers(GUEST(ModeHandlers, g_e
 
 int leaves_writes_mode16_handlers(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx + 0x4A30u, 4);
-    return leaves_add_range(out, max, n, g_ecx + 0x1Cu, 8);
+    int n = add_write_range(out, max, 0, g_ecx + 0x4A30u, 4);
+    return add_write_range(out, max, n, g_ecx + 0x1Cu, 8);
 }
 
 /* 0x0011D740: three counters back to 1, a fourth to 0, and bit 2 of the
@@ -6089,7 +6025,7 @@ static void reset_c4(CountersC4 *o)
 
 void leaves_glue_reset_c4(void) { reset_c4(GUEST(CountersC4, g_ecx)); g_eax = 1; guest_return(0); }
 
-int leaves_writes_ecx_c4_16(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0xC4u, 16); }
+int leaves_writes_ecx_c4_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0xC4u, 16); }
 
 /* A shared string: the data pointer is what objects hold; a 12-byte header
  * before it carries the length (data - 0x0C) and a reference count (data -
@@ -6147,18 +6083,16 @@ void leaves_glue_construct_23e03c(void)
     uint32_t parent = guest_arg(1);
     construct_23e03c(GUEST(NamedNode, g_ecx), GUEST_U32(guest_arg(0)), parent);
     g_eax = g_ecx;
-    g_ecx = parent;                      /* residue */
-    g_edx = 0;
     guest_return(8);
 }
 
 int leaves_writes_construct_23e03c(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx, 0x24);
-    n = leaves_add_range(out, max, n, GUEST_U32(guest_arg(0)) - 4u, 4);
-    n = leaves_add_range(out, max, n, NAMED_NODE_LIVE_VA, 4);
+    int n = add_write_range(out, max, 0, g_ecx, 0x24);
+    n = add_write_range(out, max, n, GUEST_U32(guest_arg(0)) - 4u, 4);
+    n = add_write_range(out, max, n, NAMED_NODE_LIVE_VA, 4);
     if (guest_arg(1))
-        n = leaves_add_range(out, max, n, guest_arg(1) + 6u, 2);
+        n = add_write_range(out, max, n, guest_arg(1) + 6u, 2);
     return n;
 }
 
@@ -6201,9 +6135,7 @@ void leaves_glue_copy_rows3x3(void)
 {
     const Mat34Bits *s = GUEST(Mat34Bits, guest_arg(0));
     copy_rows3x3(GUEST(Mat34Bits, g_ecx), s);
-    g_edx = s->m[2][1];                  /* residue: the last two words */
     g_eax = g_ecx;
-    g_ecx = s->m[2][2];
     guest_return(4);
 }
 
@@ -6304,10 +6236,10 @@ int leaves_writes_release_to_free_list(GuestRange *out, int max)
     prev = live_list_prev(GUEST(const ObjectPool, g_ecx), obj, &found);
     if (!found)
         return 0;
-    n = leaves_add_range(out, max, 0, g_ecx + 4u, 0x10);
-    n = leaves_add_range(out, max, n, obj + 0xC0u, 4);
+    n = add_write_range(out, max, 0, g_ecx + 4u, 0x10);
+    n = add_write_range(out, max, n, obj + 0xC0u, 4);
     if (prev)
-        n = leaves_add_range(out, max, n, prev + 0xC0u, 4);
+        n = add_write_range(out, max, n, prev + 0xC0u, 4);
     return n;
 }
 
@@ -6339,11 +6271,11 @@ void leaves_glue_list_unlink_out(void)
 int leaves_writes_list_unlink_out(GuestRange *out, int max)
 {
     uint32_t node = guest_arg(1);
-    int n = leaves_add_range(out, max, 0, node, 12);
-    n = leaves_add_range(out, max, n, GUEST_U32(node + 4u), 4);
-    n = leaves_add_range(out, max, n, GUEST_U32(node) + 4u, 4);
-    n = leaves_add_range(out, max, n, g_ecx + 0x10u, 4);
-    return leaves_add_range(out, max, n, guest_arg(0), 4);
+    int n = add_write_range(out, max, 0, node, 12);
+    n = add_write_range(out, max, n, GUEST_U32(node + 4u), 4);
+    n = add_write_range(out, max, n, GUEST_U32(node) + 4u, 4);
+    n = add_write_range(out, max, n, g_ecx + 0x10u, 4);
+    return add_write_range(out, max, n, guest_arg(0), 4);
 }
 
 /* 0x000E7AC0: default constructor of the class with the vtable at
@@ -6428,7 +6360,7 @@ int leaves_writes_push_rec12(GuestRange *out, int max)
     uint32_t n = GUEST_U32(g_ecx + 0x17Cu);
     if (n >= 10u)
         return 0;
-    return leaves_add_range(out, max, 0, g_ecx + 0x17Cu, 4u + n * 12u + 8u);
+    return add_write_range(out, max, 0, g_ecx + 0x17Cu, 4u + n * 12u + 8u);
 }
 
 /* 0x0002E9D0 */
@@ -6457,7 +6389,6 @@ static uint32_t id_bit_index(uint32_t id)
 void leaves_glue_id_bit_22c85c(void)
 {
     uint32_t id = g_ecx, i = id_bit_index(id);
-    g_ecx = i;
     g_eax = i < 8 ? 1u << i : id & ~0xFFu;   /* not listed: al = 0 over the id */
     guest_return(0);
 }
@@ -6527,9 +6458,9 @@ int leaves_writes_take_pair_4(GuestRange *out, int max)
     int n;
     if (!GUEST_U32(g_ecx + 4u))
         return 0;
-    n = leaves_add_range(out, max, 0, guest_arg(0), 4);
-    n = leaves_add_range(out, max, n, guest_arg(1), 4);
-    return leaves_add_range(out, max, n, g_ecx + 4u, 8);
+    n = add_write_range(out, max, 0, guest_arg(0), 4);
+    n = add_write_range(out, max, n, guest_arg(1), 4);
+    return add_write_range(out, max, n, g_ecx + 4u, 8);
 }
 
 /* 0x000DED30: find the entry with the key in the first list and mark it;
@@ -6584,11 +6515,11 @@ int leaves_writes_mark_by_key_13ac(GuestRange *out, int max)
     int n;
     if (!p)
         return 0;
-    n = leaves_add_range(out, max, 0, p + 4u, 4);
+    n = add_write_range(out, max, 0, p + 4u, 4);
     for (uint32_t e = GUEST_U32(head); e != head; e = GUEST_U32(e)) {
         uint32_t q = GUEST_U32(e + 8u);
         if (GUEST_U32(q + 4u) == key && GUEST_U32(q) == 0) {
-            n = leaves_add_range(out, max, n, q, 4);
+            n = add_write_range(out, max, n, q, 4);
             if (n < 0)
                 return -1;
         }
@@ -6611,7 +6542,6 @@ void leaves_glue_record_248_entry12(void)
     uint32_t index = GUEST_U32(g_ecx);
     g_eax = record_248_entry12(index, guest_arg(0));
     g_edx = record_248_table();          /* residue: the table, the record */
-    g_ecx = record_248_address(index);
     guest_return(4);
 }
 
@@ -6651,13 +6581,11 @@ void leaves_glue_pick_dc_source(void)
     uint32_t obj = guest_arg(0);
     const PickOwner *owner = GUEST(PickOwner, GUEST_U32(g_ecx));
     pick_dc_source(owner, GUEST(PickTarget, obj));
-    g_edx = pick_dc_source_of(owner, GUEST(const PickTarget, obj));   /* residue */
-    g_ecx = GUEST(const PickTarget, obj)->value;
     g_eax = obj;
     guest_return(4);
 }
 
-int leaves_writes_arg0_dc_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(0) + 0xDCu, 4); }
+int leaves_writes_arg0_dc_4(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0) + 0xDCu, 4); }
 
 /* 0x00128B30: refresh the position from the source's point (a ScaledPoint,
  * batch 7) when there is a source. Returns the position's address. */
@@ -6682,7 +6610,7 @@ void leaves_glue_refresh_pos_2c(void)
     guest_return(0);
 }
 
-int leaves_writes_ecx_2c_12(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x2Cu, 12); }
+int leaves_writes_ecx_2c_12(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x2Cu, 12); }
 
 /* 0x0010D940: {INT32_MIN, 0}: a "lowest" marker and a zero. */
 typedef struct { int32_t lowest; uint32_t value; } MarkedPair;
@@ -6744,7 +6672,6 @@ void leaves_glue_event_queue_push(void)
         g_edx = GUEST(const QueuedEvent, r)->time;
         g_eax = r;
     } else {
-        g_edx = guest_arg(0);
         g_eax = (uint32_t)n;
     }
     guest_return(16);
@@ -6756,8 +6683,8 @@ int leaves_writes_event_queue_push(GuestRange *out, int max)
     int k;
     if ((int32_t)n >= 32)
         return 0;
-    k = leaves_add_range(out, max, 0, g_ecx + 0x20u, 4);
-    return leaves_add_range(out, max, k, (n << 4) + g_ecx + 0x24u, 16);
+    k = add_write_range(out, max, 0, g_ecx + 0x20u, 4);
+    return add_write_range(out, max, k, (n << 4) + g_ecx + 0x24u, 16);
 }
 
 /* release_to_free_list (batch 25) for pools whose objects chain through
@@ -6823,10 +6750,10 @@ static int release_writes_at(GuestRange *out, int max, uint32_t next_offset)
     prev = live_list_prev_at(GUEST(const ObjectPool, g_ecx), obj, next_offset, &found);
     if (!found)
         return 0;
-    n = leaves_add_range(out, max, 0, g_ecx + 4u, 0x10);
-    n = leaves_add_range(out, max, n, obj + next_offset, 4);
+    n = add_write_range(out, max, 0, g_ecx + 4u, 0x10);
+    n = add_write_range(out, max, n, obj + next_offset, 4);
     if (prev)
-        n = leaves_add_range(out, max, n, prev + next_offset, 4);
+        n = add_write_range(out, max, n, prev + next_offset, 4);
     return n;
 }
 
@@ -6873,12 +6800,11 @@ void leaves_glue_set_masked_floats(void)
 {
     set_masked_floats(GUEST(MaskedValues, g_ecx), *GUEST(uint8_t, g_esp + 4u), GUEST_U32(g_esp + 8u));
     g_edx = g_ecx + (uint32_t)offsetof(MaskedValues, value) + 64u;   /* residue: the loop's end state */
-    g_ecx = 15;
     g_eax = 16;
     guest_return(8);
 }
 
-int leaves_writes_ecx_8dc_32(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x8DCu, 32); }
+int leaves_writes_ecx_8dc_32(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x8DCu, 32); }
 
 /* 0x001024F0: rewind a reader: state 1, counters cleared, both cursors
  * back to their starts. Returns the first start. */
@@ -6915,7 +6841,7 @@ void leaves_glue_rewind_1024f0(void)
     guest_return(0);
 }
 
-int leaves_writes_ecx_24(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x24); }
+int leaves_writes_ecx_24(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x24); }
 
 /* 0x000605F0: constructor from seven arguments, the first six by
  * reference: four 8-byte values, two 12-byte values, and a word. */
@@ -6943,9 +6869,7 @@ void leaves_glue_construct_from7(void)
     for (uint32_t i = 0; i < 4; i++)
         pairs[i] = GUEST(const uint32_t, guest_arg(i));
     construct_from7(GUEST(From7, g_ecx), pairs, GUEST(const uint32_t, guest_arg(4)), b, guest_arg(6));
-    g_edx = guest_arg(6);                /* residue */
     g_eax = g_ecx;
-    g_ecx = b[2];
     guest_return(28);
 }
 
@@ -6983,7 +6907,7 @@ int leaves_writes_msg_flag_20(GuestRange *out, int max)
     uint32_t m = guest_arg(0), id = GUEST_U32(m);
     if (id != 0x55B18329u && id != 0x2769C38Au)
         return 0;
-    return leaves_add_range(out, max, 0, GUEST_U32(m + 0x1Cu) + 0x2Cu, 4);
+    return add_write_range(out, max, 0, GUEST_U32(m + 0x1Cu) + 0x2Cu, 4);
 }
 
 /* ------------------------------------------------------------ batch 28 */
@@ -7003,12 +6927,11 @@ void leaves_glue_list_find_node(void)
 {
     uint32_t out = guest_arg(0), n = list_find_node(g_ecx, guest_arg(1));
     GUEST_U32(out) = n;
-    g_edx = n;                           /* residue */
     g_eax = out;
     guest_return(8);
 }
 
-int leaves_writes_arg0_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(0), 4); }
+int leaves_writes_arg0_4(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 4); }
 
 /* 0x0012C060: default constructor of the class with the vtable at
  * 0x002377C8 (base 0x002370A8): an 8, zeros, a 10, two vectors from the
@@ -7060,11 +6983,10 @@ void leaves_glue_construct_2377c8(void)
 {
     construct_2377c8(GUEST(Class2377C8, g_ecx));
     g_eax = g_ecx;
-    g_ecx = 0;                           /* residue */
     guest_return(0);
 }
 
-int leaves_writes_ecx_4c(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x4C); }
+int leaves_writes_ecx_4c(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x4C); }
 
 /* 0x00018FB0: set or clear bit n (mod 32) of the bits at +0xD0. */
 typedef struct { uint8_t unknown_0x00[0xD0]; uint32_t bits; } BitsD0;             /* +0xD0 */
@@ -7082,16 +7004,14 @@ static void set_bit_d0(BitsD0 *o, uint32_t n, bool on)
 void leaves_glue_set_bit_d0(void)
 {
     BitsD0 *o = GUEST(BitsD0, g_ecx);
-    uint32_t n = guest_arg(0), m = 1u << (n & 31u);
+    uint32_t n = guest_arg(0);
     bool on = *GUEST(uint8_t, g_esp + 8u) != 0;
     g_eax = g_ecx;
     set_bit_d0(o, n, on);
-    g_ecx = on ? n : o->bits;            /* residue: n and the mask, or the bits and ~mask */
-    g_edx = on ? m : ~m;
     guest_return(8);
 }
 
-int leaves_writes_ecx_d0_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0xD0u, 4); }
+int leaves_writes_ecx_d0_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0xD0u, 4); }
 
 /* 0x0006B730: recognise an id and fill in its handling: some ids set a
  * byte flag (one also stores a data address), two store a handler address
@@ -7141,7 +7061,7 @@ void leaves_glue_recognise_id_6b730(void)
     guest_return(0);
 }
 
-int leaves_writes_ecx_4_8(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 4u, 8); }
+int leaves_writes_ecx_4_8(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 4u, 8); }
 
 /* 0x00043370 */
 void leaves_glue_is_one_of_three_ids_b(void)
@@ -7174,11 +7094,10 @@ void leaves_glue_init_67450(void)
 {
     init_67450(GUEST(Init67450, g_ecx));
     g_eax = g_ecx;
-    g_ecx = 0;                           /* residue */
     guest_return(0);
 }
 
-int leaves_writes_ecx_34(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x34); }
+int leaves_writes_ecx_34(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x34); }
 
 /* A vertex format: flag bits saying which parts a vertex has, and a base.
  * The parts' sizes in order: 4, 16, 4, 16, then four of 20, then two of 4
@@ -7206,8 +7125,6 @@ void leaves_glue_vertex_part_end(void)
 {
     const VertexFormat *f = GUEST(VertexFormat, g_ecx);
     g_eax = vertex_part_end(f);
-    if (f->flags & 0x20u)
-        g_edx = vertex_parts_size(f->flags, 5);     /* residue */
     guest_return(0);
 }
 
@@ -7234,7 +7151,6 @@ void leaves_glue_set_5c_mirror(void)
 {
     Mirrored5C *o = GUEST(Mirrored5C, g_ecx);
     set_5c_mirror(o, GUEST_U32(g_esp + 4u));
-    g_ecx = o->link;                     /* residue: the link, its target */
     if (o->link)
         g_eax = GUEST(const MirrorLink, o->link)->target;
     guest_return(4);
@@ -7243,9 +7159,9 @@ void leaves_glue_set_5c_mirror(void)
 int leaves_writes_set_5c_mirror(GuestRange *out, int max)
 {
     uint32_t p = GUEST_U32(g_ecx + 0x24u);
-    int n = leaves_add_range(out, max, 0, g_ecx + 0x5Cu, 4);
+    int n = add_write_range(out, max, 0, g_ecx + 0x5Cu, 4);
     if (p)
-        n = leaves_add_range(out, max, n, GUEST_U32(p + 0x0Cu) + 0x0Cu, 4);
+        n = add_write_range(out, max, n, GUEST_U32(p + 0x0Cu) + 0x0Cu, 4);
     return n;
 }
 
@@ -7286,11 +7202,10 @@ void leaves_glue_init_18cb80(void)
     init_18cb80(GUEST(Init18CB80, g_ecx));
     g_eax = g_ecx;
     g_ecx = 0;                           /* residue: 1.0f's bits */
-    g_edx = 0x3F800000u;
     guest_return(0);
 }
 
-int leaves_writes_ecx_59(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x59); }
+int leaves_writes_ecx_59(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x59); }
 
 /* ------------------------------------------------------------ batch 29 */
 
@@ -7327,11 +7242,10 @@ void leaves_glue_construct_from4(void)
     construct_from4(GUEST(From4, g_ecx), values);
     g_edx = values[3];                   /* residue */
     g_eax = g_ecx;
-    g_ecx = 0;
     guest_return(16);
 }
 
-int leaves_writes_ecx_44(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x44); }
+int leaves_writes_ecx_44(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x44); }
 
 /* 0x0006AD10: append a value to this list (its own sentinel) in a node
  * taken from the free list. Returns the node. */
@@ -7375,10 +7289,10 @@ void leaves_glue_list_push_pooled(void)
 int leaves_writes_list_push_pooled(GuestRange *out, int max)
 {
     uint32_t l = g_ecx;
-    int n = leaves_add_range(out, max, 0, l + 4u, 0x24);
-    n = leaves_add_range(out, max, n, GUEST_U32(l + 0x20u), 12);
-    n = leaves_add_range(out, max, n, GUEST_U32(l + 4u), 4);
-    return leaves_add_range(out, max, n, guest_arg(0), 4);
+    int n = add_write_range(out, max, 0, l + 4u, 0x24);
+    n = add_write_range(out, max, n, GUEST_U32(l + 0x20u), 12);
+    n = add_write_range(out, max, n, GUEST_U32(l + 4u), 4);
+    return add_write_range(out, max, n, guest_arg(0), 4);
 }
 
 /* 0x0010DBD0: vertex_part_end one part further: gated on part 6, and part 5
@@ -7392,8 +7306,6 @@ void leaves_glue_vertex_part_end2(void)
 {
     const VertexFormat *f = GUEST(VertexFormat, g_ecx);
     g_eax = vertex_part_end2(f);
-    if (f->flags & 0x40u)
-        g_edx = vertex_parts_size(f->flags, 6);     /* residue */
     guest_return(0);
 }
 
@@ -7450,7 +7362,7 @@ void leaves_glue_copy_30_c0(void)
     guest_return(4);
 }
 
-int leaves_writes_arg0_30_90(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(0) + 0x30u, 0x90); }
+int leaves_writes_arg0_30_90(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0) + 0x30u, 0x90); }
 
 /* 0x000C6AE0: constructor of the node class with the vtable at 0x002320D8:
  * one reference and a value in NodeBase's field_0x08. */
@@ -7511,8 +7423,8 @@ int leaves_writes_slot_2789b0_claim(GuestRange *out, int max)
     int n;
     if (slot_2789b0_free() >= 8)
         return 0;
-    n = leaves_add_range(out, max, 0, g_ecx, 4);
-    return leaves_add_range(out, max, n, SLOT_GENERATION_VA, 4);
+    n = add_write_range(out, max, 0, g_ecx, 4);
+    return add_write_range(out, max, n, SLOT_GENERATION_VA, 4);
 }
 
 /* 0x000D7F40: set up the cubic (batch 24) of a segment from p0..p3 and a
@@ -7544,7 +7456,7 @@ void leaves_glue_cubic_segment_setup(void)
     guest_return(20);
 }
 
-int leaves_writes_ecx_18b(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x18); }
+int leaves_writes_ecx_18b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x18); }
 
 /* ------------------------------------------------------------ batch 30 */
 
@@ -7600,7 +7512,7 @@ void leaves_glue_timed_state_start(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_10_15(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x10u, 0x15); }
+int leaves_writes_ecx_10_15(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x10u, 0x15); }
 
 /* 0x0012C120 */
 void leaves_glue_is_b56127fa_or_ffee9e41(void)
@@ -7636,7 +7548,7 @@ void leaves_glue_refresh_34(void)
     guest_return(0);
 }
 
-int leaves_writes_ecx_34_16(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x34u, 16); }
+int leaves_writes_ecx_34_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x34u, 16); }
 
 /* 0x00181050: constructor of the class with the vtable at 0x0023D758: it
  * holds a reference on a node. */
@@ -7656,14 +7568,13 @@ void leaves_glue_construct_23d758(void)
     uint32_t node = guest_arg(0);
     construct_23d758(GUEST(Class23D758, g_ecx), node);
     g_eax = g_ecx;
-    g_ecx = node;                        /* residue */
     guest_return(4);
 }
 
 int leaves_writes_construct_23d758(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx, 12);
-    return leaves_add_range(out, max, n, guest_arg(0) + 6u, 2);
+    int n = add_write_range(out, max, 0, g_ecx, 12);
+    return add_write_range(out, max, n, guest_arg(0) + 6u, 2);
 }
 
 /* 0x0010DAC0: the size of a vertex: all ten parts its format has. */
@@ -7711,8 +7622,8 @@ void leaves_glue_attach_child_244(void)
 
 int leaves_writes_attach_child_244(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx + 0x244u, 4);
-    return leaves_add_range(out, max, n, guest_arg(0) + 0x60u, 8);
+    int n = add_write_range(out, max, 0, g_ecx + 0x244u, 4);
+    return add_write_range(out, max, n, guest_arg(0) + 0x60u, 8);
 }
 
 /* 0x00042B70: the sum of the records' values, x87, in record order (the
@@ -7788,7 +7699,7 @@ void leaves_glue_attach_source_2c(void)
     guest_return(8);
 }
 
-int leaves_writes_ecx_2c_11(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x2Cu, 11); }
+int leaves_writes_ecx_2c_11(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x2Cu, 11); }
 
 /* 0x000CE870: how many entries of table i are in use. A table is {last
  * index, then 8-byte entries whose first dword is nonzero when used}. */
@@ -7846,7 +7757,7 @@ void leaves_glue_project_linear(void)
     guest_return(8);
 }
 
-int leaves_writes_arg1_8(GuestRange *out, int max) { return leaves_add_range(out, max, 0, guest_arg(1), 8); }
+int leaves_writes_arg1_8(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(1), 8); }
 
 /* 0x000FD7A0: drop the last node of a PooledList (batch 29): unlink it,
  * clear its link, and return it to the free list. Returns the node. */
@@ -7876,11 +7787,11 @@ void leaves_glue_list_drop_last(void)
 int leaves_writes_list_drop_last(GuestRange *out, int max)
 {
     uint32_t l = g_ecx, node = GUEST_U32(l + 4u);
-    int n = leaves_add_range(out, max, 0, node, 8);
-    n = leaves_add_range(out, max, n, GUEST_U32(node + 4u), 4);
-    n = leaves_add_range(out, max, n, GUEST_U32(node) + 4u, 4);
-    n = leaves_add_range(out, max, n, l + 0x0Cu, 4);
-    return leaves_add_range(out, max, n, l + 0x20u, 8);
+    int n = add_write_range(out, max, 0, node, 8);
+    n = add_write_range(out, max, n, GUEST_U32(node + 4u), 4);
+    n = add_write_range(out, max, n, GUEST_U32(node) + 4u, 4);
+    n = add_write_range(out, max, n, l + 0x0Cu, 4);
+    return add_write_range(out, max, n, l + 0x20u, 8);
 }
 
 /* 0x000FF3C0: switch a Record248 handle on or off. Switching a live handle
@@ -7907,12 +7818,12 @@ void leaves_glue_set_flag_4_record(void)
 int leaves_writes_set_flag_4_record(GuestRange *out, int max)
 {
     uint32_t s = g_ecx, r;
-    int n = leaves_add_range(out, max, 0, s + 4u, 1);
+    int n = add_write_range(out, max, 0, s + 4u, 1);
     if (*GUEST(uint8_t, g_esp + 4u) || !*GUEST(uint8_t, s + 4u))
         return n;
     r = GUEST_U32(s) * 0x248u + GUEST_U32(RECORD_248_TABLE);
-    n = leaves_add_range(out, max, n, r + 0x1F8u, 8);
-    return leaves_add_range(out, max, n, r + 0x246u, 1);
+    n = add_write_range(out, max, n, r + 0x1F8u, 8);
+    return add_write_range(out, max, n, r + 0x246u, 1);
 }
 
 /* 0x001046D0: the object's value at +0xA0, or 0 without an object. */
@@ -7940,8 +7851,6 @@ void leaves_glue_construct_228b88(void)
     uint32_t d = g_ecx;
     construct_228b88(GUEST(Class228B88, d), d);
     g_eax = d;
-    g_ecx = 0;                           /* residue: the list */
-    g_edx = d + (uint32_t)offsetof(Class228B88, list);
     guest_return(0);
 }
 
@@ -7963,8 +7872,6 @@ void leaves_glue_init_six_pairs(void)
     uint32_t d = g_ecx;
     init_six_pairs(GUEST(SixPairs, d));
     g_eax = d;
-    g_ecx = 0x40A00000u;                 /* residue: 5.0f's bits, the last pair */
-    g_edx = d + (uint32_t)offsetof(SixPairs, pair[5]);
     guest_return(0);
 }
 
@@ -7989,7 +7896,7 @@ void leaves_glue_construct_slots32(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_218(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x218); }
+int leaves_writes_ecx_218(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x218); }
 
 /* ------------------------------------------------------------ batch 32 */
 
@@ -8028,12 +7935,10 @@ void leaves_glue_construct_2302d0(void)
 {
     construct_2302d0(GUEST(Class2302D0, g_ecx));
     g_eax = g_ecx;
-    g_ecx = 0x3F800000u;                 /* residue: 1.0f's bits, 1 */
-    g_edx = 1;
     guest_return(0);
 }
 
-int leaves_writes_ecx_3c_b(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x3C); }
+int leaves_writes_ecx_3c_b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x3C); }
 
 /* The vtable every node class stores first, before its own (the node
  * base). */
@@ -8082,7 +7987,7 @@ void leaves_glue_construct_230e90(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_20b(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x20); }
+int leaves_writes_ecx_20b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x20); }
 
 /* 0x000B8CE0: set the pair at +0x08. */
 typedef struct { uint32_t unknown_0x00[2]; uint32_t a, b; } Pair8;               /* +0x08, +0x0C */
@@ -8144,13 +8049,11 @@ void leaves_glue_retarget_masked(void)
 {
     retarget_masked(GUEST(MaskedValues, g_ecx), *GUEST(uint8_t, g_esp + 4u),
                     *GUEST(float, g_esp + 8u), *GUEST(float, g_esp + 12u));
-    g_edx = g_ecx + (uint32_t)offsetof(MaskedValues, current) + 64u;   /* residue: the loop's end state */
-    g_ecx = 15;
     g_eax = 16;
     guest_return(12);
 }
 
-int leaves_writes_ecx_91c_a0(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x91Cu, 0xA0); }
+int leaves_writes_ecx_91c_a0(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x91Cu, 0xA0); }
 
 /* 0x000D9C00: entry i (1..9) of the table at 0x00250B28; any other index
  * gives entry 1. */
@@ -8181,7 +8084,7 @@ void leaves_glue_exchange_18(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_18_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x18u, 4); }
+int leaves_writes_ecx_18_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x18u, 4); }
 
 /* 0x0010BC50: a 3x4 matrix (translation in the fourth column) as a 4x4
  * with the translation moved to the bottom row: {r0, 0}, {r1, 0}, {r2, 0},
@@ -8205,11 +8108,10 @@ void leaves_glue_mat34_to_mat44(void)
     const Mat34Bits *s = GUEST(Mat34Bits, g_edx);
     mat34_to_mat44(GUEST(Mat44Bits, g_ecx), s);
     g_eax = s->m[1][3];                  /* residue */
-    g_edx = s->m[2][3];
     guest_return(0);
 }
 
-int leaves_writes_ecx_40(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x40); }
+int leaves_writes_ecx_40(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x40); }
 
 /* 0x0010E490: take a node from the free list at +0xCCC, counting it; the
  * kind is 10. Returns the node. */
@@ -8245,10 +8147,10 @@ void leaves_glue_pool_ccc_take(void)
 
 int leaves_writes_pool_ccc_take(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, guest_arg(0), 4);
-    n = leaves_add_range(out, max, n, guest_arg(1), 4);
-    n = leaves_add_range(out, max, n, g_ecx + 0xCB8u, 4);
-    return leaves_add_range(out, max, n, g_ecx + 0xCCCu, 4);
+    int n = add_write_range(out, max, 0, guest_arg(0), 4);
+    n = add_write_range(out, max, n, guest_arg(1), 4);
+    n = add_write_range(out, max, n, g_ecx + 0xCB8u, 4);
+    return add_write_range(out, max, n, g_ecx + 0xCCCu, 4);
 }
 
 /* 0x00113920: set a pair. */
@@ -8298,7 +8200,6 @@ void leaves_glue_list_erase_pooled(void)
 {
     uint32_t out = guest_arg(0), next = list_erase_pooled(GUEST(PooledList, g_ecx), guest_arg(1));
     GUEST_U32(out) = next;
-    g_edx = next;                        /* residue */
     g_eax = out;
     guest_return(8);
 }
@@ -8306,12 +8207,12 @@ void leaves_glue_list_erase_pooled(void)
 int leaves_writes_list_erase_pooled(GuestRange *out, int max)
 {
     uint32_t l = g_ecx, node = guest_arg(1);
-    int n = leaves_add_range(out, max, 0, node, 8);
-    n = leaves_add_range(out, max, n, GUEST_U32(node + 4u), 4);
-    n = leaves_add_range(out, max, n, GUEST_U32(node) + 4u, 4);
-    n = leaves_add_range(out, max, n, l + 0x0Cu, 4);
-    n = leaves_add_range(out, max, n, l + 0x20u, 8);
-    return leaves_add_range(out, max, n, guest_arg(0), 4);
+    int n = add_write_range(out, max, 0, node, 8);
+    n = add_write_range(out, max, n, GUEST_U32(node + 4u), 4);
+    n = add_write_range(out, max, n, GUEST_U32(node) + 4u, 4);
+    n = add_write_range(out, max, n, l + 0x0Cu, 4);
+    n = add_write_range(out, max, n, l + 0x20u, 8);
+    return add_write_range(out, max, n, guest_arg(0), 4);
 }
 
 /* 0x0012FB20: the value paired with a key: the key's index among the keys
@@ -8336,8 +8237,6 @@ void leaves_glue_lookup_paired_48(void)
     const PairedArrays *o = GUEST(PairedArrays, g_ecx);
     uint32_t key = guest_arg(0);
     g_eax = lookup_paired_48(o, key);
-    if (find_dword(&o->keys, key) >= 0)
-        g_ecx = o->values;               /* residue */
     guest_return(4);
 }
 
@@ -8370,14 +8269,13 @@ void leaves_glue_copy_construct_23a35c(void)
     copy_construct_23a35c(GUEST(TransformNode, g_ecx), GUEST(const TransformNodeDesc, guest_arg(0)));
     g_edx = GUEST(const TransformNodeDesc, guest_arg(0))->field_0x08;   /* residue */
     g_eax = g_ecx;
-    g_ecx = GUEST(const TransformNode, g_eax)->base.parent;
     guest_return(4);
 }
 
 int leaves_writes_copy_construct_23a35c(GuestRange *out, int max)
 {
-    int n = leaves_add_range(out, max, 0, g_ecx, 0x50);
-    return leaves_add_range(out, max, n, GUEST_U32(guest_arg(0) + 4u) + 6u, 2);
+    int n = add_write_range(out, max, 0, g_ecx, 0x50);
+    return add_write_range(out, max, n, GUEST_U32(guest_arg(0) + 4u) + 6u, 2);
 }
 
 /* 0x0016AEB0: reset eight 16-bit counters (6 bytes apart), two values and
@@ -8409,12 +8307,11 @@ void leaves_glue_reset_16aeb0(void)
     uint32_t d = g_ecx;
     reset_16aeb0(GUEST(Counters24, d));
     g_eax = d;
-    g_ecx = 0;                           /* residue */
-    g_edx = d + 0x44u;
+    g_edx = d + 0x44u;                   /* residue */
     guest_return(0);
 }
 
-int leaves_writes_ecx_24_35(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x24u, 0x35); }
+int leaves_writes_ecx_24_35(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x24u, 0x35); }
 
 /* The class with the vtable at 0x00228A30: five values. */
 #define VTABLE_228A30 0x00228A30u
@@ -8435,13 +8332,11 @@ void leaves_glue_construct_228a30_copy(void)
 {
     const Class228A30 *b = GUEST(Class228A30, guest_arg(1));
     construct_228a30_copy(GUEST(Wrapped228A30, g_ecx), GUEST(const uint32_t, guest_arg(0)), b);
-    g_edx = b->value[3];                 /* residue */
     g_eax = g_ecx;
-    g_ecx = b->value[4];
     guest_return(8);
 }
 
-int leaves_writes_ecx_1c(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x1C); }
+int leaves_writes_ecx_1c(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x1C); }
 
 /* 0x0003A410: construct from five values. */
 static void construct_228a30(Class228A30 *d, const uint32_t *values)
@@ -8456,9 +8351,7 @@ void leaves_glue_construct_228a30(void)
     for (uint32_t i = 0; i < 5; i++)
         values[i] = guest_arg(i);
     construct_228a30(GUEST(Class228A30, g_ecx), values);
-    g_edx = values[3];                   /* residue */
     g_eax = g_ecx;
-    g_ecx = values[4];
     guest_return(20);
 }
 
@@ -8494,12 +8387,11 @@ void leaves_glue_flags_10_update(void)
     uint32_t mask = guest_arg(1);
     bool set = *GUEST(uint8_t, g_esp + 4u) != 0;
     flags_10_update(o, set, mask);
-    g_edx = set ? o->flags : ~mask;      /* residue */
     g_eax = set ? mask : o->flags;
     guest_return(8);
 }
 
-int leaves_writes_ecx_10_4b(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x10u, 4); }
+int leaves_writes_ecx_10_4b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x10u, 4); }
 
 /* 0x0005AEA0: erase [first, last) -- element addresses -- from an inline
  * array of 8-byte elements: the tail moves down. Counts come from byte
@@ -8531,11 +8423,11 @@ int leaves_writes_array8_erase(GuestRange *out, int max)
     uint32_t a = g_ecx, first = guest_arg(0), last = guest_arg(1);
     int32_t n = (int32_t)(GUEST_U32(a) * 8u - last + a + 4u) >> 3;
     int32_t idx = (int32_t)(first - a - 4u) >> 3;
-    int k = leaves_add_range(out, max, 0, a, 4);
+    int k = add_write_range(out, max, 0, a, 4);
     if (n > 0) {
         if (n > 6 * 64)
             return -1;
-        k = leaves_add_range(out, max, k, a + (uint32_t)idx * 8u + 4u, (uint32_t)n * 8u);
+        k = add_write_range(out, max, k, a + (uint32_t)idx * 8u + 4u, (uint32_t)n * 8u);
     }
     return k;
 }
@@ -8605,13 +8497,11 @@ void leaves_glue_construct_22d5e8(void)
 {
     uint32_t d = g_ecx;
     construct_22d5e8(GUEST(Class22D5E8, d), d, guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3));
-    g_ecx = guest_arg(3);                /* residue: c, the list */
-    g_edx = d + (uint32_t)offsetof(Class22D5E8, list);
     g_eax = d;
     guest_return(16);
 }
 
-int leaves_writes_ecx_6c(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x6C); }
+int leaves_writes_ecx_6c(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x6C); }
 
 /* 0x00088590: flag the queued event (batch 27) with an id. Returns whether
  * it was found; *index = its index, or where the search stopped. */
@@ -8647,7 +8537,7 @@ void leaves_glue_rec16_24_flag(void)
 int leaves_writes_rec16_24_flag(GuestRange *out, int max)
 {
     int32_t i = event_queue_find(GUEST(EventQueue, g_ecx), guest_arg(0));
-    return i < 0 ? 0 : leaves_add_range(out, max, 0, g_ecx + 0x28u + 16u * (uint32_t)i, 1);
+    return i < 0 ? 0 : add_write_range(out, max, 0, g_ecx + 0x28u + 16u * (uint32_t)i, 1);
 }
 
 /* 0x0008B3A0: set up four fixed-size pools carved out of this object:
@@ -8686,7 +8576,7 @@ void leaves_glue_pools_3a40_init(void)
     guest_return(0);
 }
 
-int leaves_writes_ecx_3a40_4c(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x3A40u, 0x4C); }
+int leaves_writes_ecx_3a40_4c(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x3A40u, 0x4C); }
 
 /* 0x00096930: binary search of a sorted inline array of dwords, unsigned.
  * Returns the element's address, or the end. */
@@ -8734,7 +8624,7 @@ void leaves_glue_clear_34_37(void)
     guest_return(0);
 }
 
-int leaves_writes_ecx_34_4(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x34u, 4); }
+int leaves_writes_ecx_34_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x34u, 4); }
 
 /* 0x000B9660: the index of the first nonzero entry, or last + 1 when all
  * are zero (0 when the array is empty: last < 0). */
@@ -8754,9 +8644,6 @@ void leaves_glue_first_nonzero_index(void)
 {
     const LastIndexed *a = GUEST(LastIndexed, g_ecx);
     int32_t i = first_nonzero_index(a);
-    g_edx = (uint32_t)a->last;           /* residue */
-    if (a->last >= 0)
-        g_ecx = a->data + 4u * (uint32_t)i;
     g_eax = (uint32_t)i;
     guest_return(0);
 }
@@ -8799,7 +8686,7 @@ void leaves_glue_exchange_250a5c_44(void)
 
 int leaves_writes_exchange_250a5c_44(GuestRange *out, int max)
 {
-    return leaves_add_range(out, max, 0, GUEST_U32(HOLDER_250A5C_VA) + 0x44u, 4);
+    return add_write_range(out, max, 0, GUEST_U32(HOLDER_250A5C_VA) + 0x44u, 4);
 }
 
 /* 0x000D81F0: the start or the end of the context stack's span (the end
@@ -8859,11 +8746,11 @@ void leaves_glue_teardown_23389c(void)
 int leaves_writes_teardown_23389c(GuestRange *out, int max)
 {
     uint32_t e = GUEST_U32(GLOBAL_LIST_250AE8);
-    int n = leaves_add_range(out, max, 0, g_ecx, 5);
-    n = leaves_add_range(out, max, n, e, 12);
-    n = leaves_add_range(out, max, n, GUEST_U32(e + 4u), 4);
-    n = leaves_add_range(out, max, n, GUEST_U32(e) + 4u, 4);
-    return leaves_add_range(out, max, n, GLOBAL_LIST_250AE8 + 0x0Cu, 4);
+    int n = add_write_range(out, max, 0, g_ecx, 5);
+    n = add_write_range(out, max, n, e, 12);
+    n = add_write_range(out, max, n, GUEST_U32(e + 4u), 4);
+    n = add_write_range(out, max, n, GUEST_U32(e) + 4u, 4);
+    return add_write_range(out, max, n, GLOBAL_LIST_250AE8 + 0x0Cu, 4);
 }
 
 /* 0x000E7810: default constructor of the class with the vtable at
@@ -8907,7 +8794,6 @@ void leaves_glue_record_248_has_8(void)
     bool has = record_248_has_8(h);
     g_edx = record_248_table();          /* residue: al only, over index * 0x248 */
     g_eax = ((h->index * (uint32_t)sizeof(Record248)) & ~0xFFu) | has;
-    g_ecx = has;
     guest_return(0);
 }
 
@@ -8958,7 +8844,7 @@ int leaves_writes_construct_23a1f8(GuestRange *out, int max)
     int32_t n = (int32_t)GUEST_U32(guest_arg(0) + 8u);
     if (n > 200)
         return -1;
-    return leaves_add_range(out, max, 0, g_ecx, 0x10u + (n > 0 ? (uint32_t)n * 16u : 0u));
+    return add_write_range(out, max, 0, g_ecx, 0x10u + (n > 0 ? (uint32_t)n * 16u : 0u));
 }
 
 /* ------------------------------------------------------------ batch 34 */
@@ -9005,7 +8891,6 @@ void leaves_glue_twiddle_table(void)
     float s;
     last = twiddle_table(GUEST(TwiddleOwner, g_eax), GUEST(float, g_esi), n, &s);
     if (n > 1) {                         /* residue: loop registers and the stack temps */
-        g_ecx = (uint32_t)h;
         if (h > 1)
             g_edx = g_esi + 4u * (uint32_t)(n - h) - 4u;
         g_eax = (uint32_t)last;
@@ -9018,12 +8903,12 @@ void leaves_glue_twiddle_table(void)
 int leaves_writes_twiddle_table(GuestRange *out, int max)
 {
     int32_t n = (int32_t)g_edx;
-    int k = leaves_add_range(out, max, 0, g_eax + 4u, 4);
+    int k = add_write_range(out, max, 0, g_eax + 4u, 4);
     if (n <= 1)
         return k;
     if (n > 6 * 128)
         return -1;
-    return leaves_add_range(out, max, k, g_esi, (uint32_t)n * 4u);
+    return add_write_range(out, max, k, g_esi, (uint32_t)n * 4u);
 }
 
 /* 0x00017EA0: clamp x to [lo, hi] by x87 compares: max(x, lo) (x when
@@ -9085,7 +8970,7 @@ int leaves_writes_clear_bit2_entries(GuestRange *out, int max)
     for (; e != end; e += 8u) {
         uint32_t o = GUEST_U32(e);
         if (o) {
-            n = leaves_add_range(out, max, n, o + 0x0Cu, 4);
+            n = add_write_range(out, max, n, o + 0x0Cu, 4);
             if (n < 0)
                 return -1;
         }
@@ -9114,12 +8999,10 @@ void leaves_glue_construct_4c0b0(void)
     uint32_t a = guest_arg(0);
     construct_4c0b0(GUEST(Rows4C0B0, g_ecx), a);
     g_eax = g_ecx;
-    g_ecx = 0;                           /* residue */
-    g_edx = a;
     guest_return(4);
 }
 
-int leaves_writes_ecx_54(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x54); }
+int leaves_writes_ecx_54(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x54); }
 
 /* 0x0004EC30: constructor: an owner, zeros and a cleared flag. */
 typedef struct { uint32_t owner; uint32_t field_0x04[6]; uint8_t flag; } Owned1D;   /* +0x1C */
@@ -9136,11 +9019,10 @@ void leaves_glue_construct_owner_1d(void)
 {
     construct_owner_1d(GUEST(Owned1D, g_ecx), guest_arg(0));
     g_eax = g_ecx;
-    g_ecx = 0;                           /* residue */
     guest_return(4);
 }
 
-int leaves_writes_ecx_1d(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x1D); }
+int leaves_writes_ecx_1d(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x1D); }
 
 /* 0x0004F590: the linked object's value, or the default at 0x00229A48
  * without a link. */
@@ -9221,7 +9103,7 @@ static void set_both(uint32_t pair[2], uint32_t v)
 
 void leaves_glue_set_14_18(void)
 {
-    g_eax = g_edx = guest_arg(0);        /* residue */
+    g_eax = guest_arg(0);
     set_both(GUEST(Pairs14, g_ecx)->pair_14, g_eax);
     guest_return(4);
 }
@@ -9233,8 +9115,8 @@ void leaves_glue_set_1c_20(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_1c_8(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x1Cu, 8); }
-int leaves_writes_ecx_14_8(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x14u, 8); }
+int leaves_writes_ecx_1c_8(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x1Cu, 8); }
+int leaves_writes_ecx_14_8(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x14u, 8); }
 
 /* 0x00063D90: hand a value and this one's own setting to every child, and
  * keep both. The array and the setting are re-read every step. */
@@ -9267,7 +9149,6 @@ void leaves_glue_broadcast_to_children(void)
     Broadcaster *b = GUEST(Broadcaster, g_ecx);
     uint32_t v = guest_arg(0);
     broadcast_to_children(b, v);
-    g_edx = b->setting;                  /* residue */
     g_eax = v;
     guest_return(4);
 }
@@ -9275,9 +9156,9 @@ void leaves_glue_broadcast_to_children(void)
 int leaves_writes_broadcast_to_children(GuestRange *out, int max)
 {
     uint32_t s = g_ecx, e = GUEST_U32(s + 0x5Cu), end = e + GUEST_U32(s + 0x54u) * 4u;
-    int n = leaves_add_range(out, max, 0, s + 0x60u, 8);
+    int n = add_write_range(out, max, 0, s + 0x60u, 8);
     for (; e != end; e += 4u) {
-        n = leaves_add_range(out, max, n, GUEST_U32(e) + 4u, 8);
+        n = add_write_range(out, max, n, GUEST_U32(e) + 4u, 8);
         if (n < 0)
             return -1;
     }
@@ -9336,11 +9217,10 @@ void leaves_glue_init_9d2b0(void)
 {
     init_9d2b0(GUEST(Init9D2B0, g_ecx));
     g_eax = g_ecx;
-    g_ecx = 0;                           /* residue */
     guest_return(4);
 }
 
-int leaves_writes_ecx_14(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x14); }
+int leaves_writes_ecx_14(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x14); }
 
 /* 0x000A6FA0: constructor: a vector, a zero, and no tag (-1). */
 typedef struct { uint32_t vector[3]; uint32_t field_0x0C; int32_t tag; } TaggedVec3;
@@ -9407,15 +9287,13 @@ static uint32_t settings_250b00_set_bit(unsigned n, bool on)
 void leaves_glue_global_250b00_bit0(void)
 {
     uint32_t old = settings_250b00_set_bit(0, g_ecx & 1u);
-    g_ecx = (g_ecx ^ old) & 1u;          /* residue: the xor trick's registers */
-    g_edx = GUEST_U32(HOLDER_250B00_VA);
     g_eax = (g_eax & ~0xFFu) | (old & 1u);
     guest_return(0);
 }
 
 int leaves_writes_global_250b00_30(GuestRange *out, int max)
 {
-    return leaves_add_range(out, max, 0, GUEST_U32(HOLDER_250B00_VA) + 0x30u, 4);
+    return add_write_range(out, max, 0, GUEST_U32(HOLDER_250B00_VA) + 0x30u, 4);
 }
 
 /* 0x000D9B50: bit 1 := bit 0 of cl. eax = old >> 1, al reduced to its
@@ -9423,8 +9301,6 @@ int leaves_writes_global_250b00_30(GuestRange *out, int max)
 void leaves_glue_global_250b00_bit1(void)
 {
     uint32_t old = settings_250b00_set_bit(1, g_ecx & 1u);
-    g_ecx = settings_250b00()->flags;    /* residue */
-    g_edx = old;
     g_eax = ((old >> 1) & ~0xFFu) | ((old >> 1) & 1u);
     guest_return(0);
 }
@@ -9441,13 +9317,12 @@ static uint8_t global_250b00_byte34(uint8_t v)
 void leaves_glue_global_250b00_byte34(void)
 {
     g_eax = (g_eax & ~0xFFu) | global_250b00_byte34((uint8_t)g_ecx);
-    g_edx = GUEST_U32(HOLDER_250B00_VA); /* residue */
     guest_return(0);
 }
 
 int leaves_writes_global_250b00_34(GuestRange *out, int max)
 {
-    return leaves_add_range(out, max, 0, GUEST_U32(HOLDER_250B00_VA) + 0x34u, 1);
+    return add_write_range(out, max, 0, GUEST_U32(HOLDER_250B00_VA) + 0x34u, 1);
 }
 
 /* 0x000DAB00: reset to the class with the vtable at 0x00233A40: zeros and
@@ -9478,7 +9353,6 @@ void leaves_glue_reset_233a40(void)
     reset_233a40(GUEST(Class233A40, g_ecx));
     g_edx = GUEST(const Class233A40, g_ecx)->flags;   /* residue */
     g_eax = g_ecx;
-    g_ecx = 0;
     guest_return(0);
 }
 
@@ -9498,7 +9372,7 @@ static void select_285d18(uint32_t v)
 
 void leaves_glue_select_285d18(void) { select_285d18(g_ecx); guest_return(0); }
 
-int leaves_writes_select_285d18(GuestRange *out, int max) { return leaves_add_range(out, max, 0, SELECTED_285D18_VA, 8); }
+int leaves_writes_select_285d18(GuestRange *out, int max) { return add_write_range(out, max, 0, SELECTED_285D18_VA, 8); }
 
 /* 0x0010DA70: vertex_size (batch 30) without part 9. */
 static uint32_t vertex_size_9(const VertexFormat *f) { return vertex_parts_size(f->flags, 9); }
@@ -9549,12 +9423,11 @@ static uint8_t counter_28_next(Counter28 *o)
 void leaves_glue_counter_28_next(void)
 {
     uint8_t old = counter_28_next(GUEST(Counter28, g_ecx));
-    g_edx = (g_edx & ~0xFFu) | (uint8_t)(old + 1u);   /* residue */
     g_eax = old;
     guest_return(0);
 }
 
-int leaves_writes_ecx_28_1(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx + 0x28u, 1); }
+int leaves_writes_ecx_28_1(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x28u, 1); }
 
 /* 0x00136170: constructor of the node class with the vtable at 0x00238094
  * and four interfaces (base vtables stored first, then the class's own),
@@ -9599,5 +9472,5 @@ void leaves_glue_construct_238094(void)
     guest_return(4);
 }
 
-int leaves_writes_ecx_29(GuestRange *out, int max) { return leaves_add_range(out, max, 0, g_ecx, 0x29); }
+int leaves_writes_ecx_29(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x29); }
 

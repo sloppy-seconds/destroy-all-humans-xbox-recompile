@@ -410,3 +410,40 @@ Grader fixes found on the way (`tools/routine_grade.py`): it skipped any callee 
 `glue_dequant`). `x87_compare_pushed` (a compare made with a value pushed, so the
 status word shows the deeper TOP) moved to `x87.c` beside `x87_compare`: it is x87
 machinery, not routine logic.
+
+### Part 7, step 1: is the register residue needed? (2026-12-07, overnight)
+
+`tools/residue_scan.py` answers it per routine and register (ecx, edx), from the lifted
+code: at every direct call site it walks every path from the return address within the
+caller -- goto between `loc_` labels -- until the register is written (settled), read
+(live) or the path leaves the caller (unknown). A call on the way is followed into the
+callee from its entry (memoized): a callee that reads the register first makes it live,
+one that writes it first settles it, one that does neither passes through. Two
+patterns are not reads: `pop reg`, and `push reg` whose slot is stored over by the next
+statement (stack space for an `fstp`). Everything else that mentions the register is
+a read, including partial writes (`SET_LO8` keeps the upper 24 bits). `--why` prints
+the line that made a register live.
+
+Result over the 565 verified routines:
+
+| | dead | live | unknown | indirect (no direct call site) |
+|---|---|---|---|---|
+| ecx | 181 | 116 | 154 | 114 |
+| edx | 117 | 89 | 245 | 114 |
+
+Only `dead` licensed a deletion. One override: edx after `vec3_add_scaled`
+(0x000D4B10) is live because `velocity_step` hands it to `vec3_length_sq`. Live,
+unknown and indirect residue stays. Genuinely live examples exist, which is the
+reason step 1 had to be scripted rather than assumed away: `store_in_free_slot`'s
+caller indexes with the ecx it leaves (`MEM32(ecx + eax * 4 + 0x3004) = edx`).
+
+Deleted: 104 residue statements in 75 glues. What the shadow run caught: the first
+pass deleted `g_edx = list_move_to_tail(...)` whole, readable call included, in two
+glues (493/546 and 34/57 calls mismatched). The deletion now keeps any call with
+effects. The `DAH_READABLE=on` run of that broken build still finished the route and
+reached the farm: "reaches the same place" is a weak check, and only the shadow run
+catches a missing side effect.
+
+What the scan cannot see: indirect callers (vtables, callbacks) and callers that
+return straight on to their own caller with the register untouched. Those stay
+`unknown` and keep their residue; resolving them needs the callers converted.

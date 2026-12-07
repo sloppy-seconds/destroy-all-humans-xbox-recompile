@@ -165,6 +165,24 @@ typedef void (*guest_fn)(void);
 /* A guest memory range a routine may write, for the shadow comparison. */
 typedef struct { uint32_t va, len; } GuestRange;
 
+/* Declare [va, va + len) in ranges of at most 512 bytes, from out[n] on.
+ * Returns the new count, or -1 when that would take more than `max`
+ * ranges (or n is already -1), so calls chain. */
+static inline int add_write_range(GuestRange *out, int max, int n, uint32_t va, uint32_t len)
+{
+    while (len) {
+        uint32_t part = len > 512 ? 512 : len;
+        if (n < 0 || n >= max)
+            return -1;
+        out[n].va = va;
+        out[n].len = part;
+        n++;
+        va += part;
+        len -= part;
+    }
+    return n;
+}
+
 typedef enum { RET_INT, RET_ST0, RET_VOID } ReturnKind;
 
 typedef struct {
