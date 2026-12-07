@@ -102,6 +102,7 @@ static int s_writeback;   /* DAH_GPU_WRITEBACK: see the flip path */
  * a CPU snapshot. On with a window and the GPU draw path; DAH_GPU_PRESENT=0
  * restores the snapshot route. */
 static int s_gpu_present;
+static int window_wanted(void);   /* below: DAH_GPU_SDL3 on and no DAH_GPU_NOWIN */
 static volatile unsigned long s_published;   /* frames handed to the window */
 static size_t s_snap_sz;
 static uint32_t s_snap_w, s_snap_h;
@@ -1294,11 +1295,16 @@ static void dah_flip(void)
                 s_published++;
                 s_new_frame = 1;
             }
-            if (!s_writeback && !shot_due()) {
-                dah_gpu_draw_dump();
-                dah_gpu_draw_consume();
-                return;             /* nothing needs the frame on the CPU */
-            }
+        }
+        /* With no window at all (DAH_GPU_NOWIN: the benchmark and verification
+         * runs), only a screenshot or write-back reads the snapshot either. The
+         * download box-filters the scaled target on the CPU and waits on a
+         * fence; doing it every frame made headless runs measure a cost no
+         * player pays (28 vs 52 flips/s at 4x vs 2x, 12-08 profile). */
+        if ((s_gpu_present || !window_wanted()) && !s_writeback && !shot_due()) {
+            dah_gpu_draw_dump();
+            dah_gpu_draw_consume();
+            return;                 /* nothing needs the frame on the CPU */
         }
         pthread_mutex_lock(&s_snap_mu);
         dah_gpu_draw_consume();
@@ -1564,6 +1570,15 @@ void dah_gpu_sdl3_start(void)
     if (s_main_owned) {
         mt_set(3);            /* the main thread creates the GPU device */
         mt_wait(4);
+    }
+    if (env_u32("DAH_GPU_DRAW", 0) && gpu_init()) {
+        /* Video is up: the display may choose the default internal resolution
+         * (src/dah_settings.c) before the draw path reads it. */
+        extern void dah_settings_display(int height);
+        SDL_DisplayID d = SDL_GetPrimaryDisplay();
+        const SDL_DisplayMode *m = d ? SDL_GetDesktopDisplayMode(d) : NULL;
+        if (m)
+            dah_settings_display((int)(m->h * (m->pixel_density > 0 ? m->pixel_density : 1.0f) + 0.5f));
     }
     if (env_u32("DAH_GPU_DRAW", 0) && gpu_init() && dah_gpu_draw_init(s_dev)) {
         s_writeback = env_u32("DAH_GPU_WRITEBACK", 0);

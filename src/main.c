@@ -1231,6 +1231,14 @@ int main(int argc, char **argv)
         if (r != 0)
             return r == 2 ? 0 : r;      /* 2: --help */
     }
+    /* A player's run -- double-clicked, no scripts, no variables -- gets the
+     * game window and the GPU renderer, as tools/play.sh always set them.
+     * Scripted and headless runs say so (RECOMP_HEADLESS, DAH_GPU_NOWIN) and
+     * keep their own choice; DAH_GPU_SDL3=0 asks for the old CPU path. */
+    if (!getenv("RECOMP_HEADLESS") && !getenv("DAH_GPU_NOWIN")) {
+        setenv("DAH_GPU_SDL3", "1", 0);
+        setenv("DAH_GPU_DRAW", "1", 0);
+    }
     /* The graphics settings (settings.ini, the F1 menu), as environment
      * variables for everything that reads them: src/dah_settings.c. */
     {

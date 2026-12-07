@@ -96,6 +96,10 @@ static int option_of(const Setting *s, const char *v)
     return -1;
 }
 
+/* Which settings came from the built-in default, not settings.ini or the
+ * environment: those the display may still choose (dah_settings_display). */
+static int s_from_default[sizeof k_set / sizeof k_set[0]];
+
 void dah_settings_startup(void)
 {
     int i;
@@ -114,14 +118,39 @@ void dah_settings_startup(void)
         } else {
             if (dah_paths_setting_get(s->key, v, sizeof v))
                 k = option_of(s, v);
-            if (k < 0)
+            if (k < 0) {
                 k = s->dflt;
+                s_from_default[i] = 1;
+            }
             setenv(s->env, s->val[k], 1);
         }
         s_cur[i] = s_boot[i] = k < 0 ? s->dflt : k;
     }
     s_active = 1;
     fprintf(stderr, "[SETTINGS] graphics from settings.ini and defaults; F1 in the window for the menu\n");
+}
+
+/* The display's height in pixels, once SDL video is up (src/dah_gpu_sdl3.c,
+ * before the draw path reads DAH_GPU_RES_SCALE). If the player never chose an
+ * internal resolution, take the largest scale whose 480-line frame still fits
+ * the screen: 2x on 1080p, 3x on 1440p, 4x on 4K. Never below the old default
+ * of 2x, where a small screen still gets supersampling. Not saved: it follows
+ * the monitor until the player picks one in the menu. */
+void dah_settings_display(int height)
+{
+    int i = -1, n, k;
+    for (n = 0; n < N_SET; n++)
+        if (!strcmp(k_set[n].key, "resolution"))
+            i = n;
+    if (!s_active || i < 0 || !s_from_default[i] || height <= 0)
+        return;
+    k = height / 480;               /* option index k is scale k+1 */
+    k = k < 2 ? 2 : k > 4 ? 4 : k;
+    k -= 1;
+    setenv(k_set[i].env, k_set[i].val[k], 1);
+    s_cur[i] = s_boot[i] = k;
+    fprintf(stderr, "[SETTINGS] display is %d pixels high: internal resolution %s\n",
+            height, k_set[i].show[k]);
 }
 
 /* ── live application ───────────────────────────────────────── */

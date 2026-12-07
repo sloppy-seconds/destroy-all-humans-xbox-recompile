@@ -52,6 +52,25 @@ lines**, unless a line says otherwise. Runs: `/var/tmp/dah-mips1` (phase 0 defau
 | `play.sh` set: 2× + MSAA 4 + aniso 16 + trilinear | 44.8 |
 | same at 4× | 28.0, below the game's 30: not a default |
 
+**Correction (12-08): the 4× number above measured the benchmark, not the game.** With
+no window (`DAH_GPU_NOWIN`, which `bench_farm.sh` sets) every flip went through
+`dah_gpu_draw_download`: a fence wait, a full-size read-back and a CPU box filter of
+scale² samples per pixel, there only to feed a CPU window that does not exist. A
+player's window presents from the GPU and never runs it. A profile (perf `cycles:u`,
+60 s from 170 s on the farm) put it at about a third of the executor thread at 4×; the
+game thread spent ~¾ of its time polling `GetVisibilityTestResult` from its render loop
+(`sub_000EA0D0`), i.e. waiting on the executor. With no window the download now runs
+only for a screenshot or write-back (`src/dah_gpu_sdl3.c`, flip path). Same benchmark,
+one run each, MSAA 4 + aniso 16 + trilinear:
+
+| setting | flips/s before | after |
+|---|---|---|
+| 2× | 52.2 | 64.3 |
+| 4× | 27.3 | 39.5 |
+
+At 4× the executor thread is CPU-busy ~60% of the samples; the rest is not yet
+accounted for (a wait on the GPU is the first thing to check).
+
 ## Where the renderer was (before this plan)
 
 | fact | where |
@@ -227,3 +246,21 @@ values change and are saved, a changed MSAA is marked; a fresh start used the sa
 MSAA 8 and detail 1.5; `DAH_GPU_MSAA=2` on the command line won over the file;
 `ENHANCE=0` and a headless run read nothing. `DAH_KEYS` accepts `f1` and drives the
 menu (arrows, `escape`, `d` while it is open) for scripted checks.
+
+## First-start defaults from the display (12-08)
+
+SDL3 can report the GPU's name and driver (`SDL_GetGPUDeviceProperties`), the MSAA
+levels it supports (already used: an unsupported count falls back), anisotropy support,
+the display mode and system RAM. It cannot report VRAM or speed, so it cannot rank a
+GPU. What it can say is how many pixels the screen has, and rendering above that mostly
+wastes work. So when the player has not chosen an internal resolution (nothing in
+`settings.ini`, no `DAH_GPU_RES_SCALE`), `dah_settings_display()` takes the largest
+scale whose 480-line frame fits the primary display's height: 2× on 1080p, 3× on
+1440p, 4× on 4K, never below 2×. It is not saved, so it follows the monitor until the
+player picks one in the F1 menu. Checked on this machine (1440p): fresh settings give
+3×; a saved `resolution=4` and a command-line `DAH_GPU_RES_SCALE=2` both still win.
+
+A double-clicked binary also needs no variables now: `main()` sets `DAH_GPU_SDL3=1`
+and `DAH_GPU_DRAW=1` unless the run is headless (`RECOMP_HEADLESS`, `DAH_GPU_NOWIN`).
+
+Not done: stepping down automatically when a first run measures under 30 fps.
