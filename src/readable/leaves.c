@@ -13,6 +13,7 @@
 #include <string.h>
 #include "types/lists.h"
 #include "types/arrays.h"
+#include "types/records.h"
 
 /* ------------------------------------------------------------ batch 1 */
 
@@ -69,51 +70,6 @@ static bool flag_12d_or_flags_11c(const Flags11C *o)
 void leaves_glue_flag_12d_or_flags_11c(void)
 {
     g_eax = flag_12d_or_flags_11c(GUEST(Flags11C, g_ecx)) ? 1u : 0u;
-    guest_return(0);
-}
-
-/* The table of 0x248-byte records that *0x00258544 points to. Routines read
- * the record's tail (from +0x14C) three ways: as 12-byte entries with a
- * float first, as a dword at +0x17C, and as floats from +0x1F8 with a dirty
- * byte at +0x246. Until the layout is known the three views are kept as a
- * union. */
-#define RECORD_248_TABLE 0x00258544u
-
-typedef struct { float value; uint32_t unknown_0x04[2]; } Record248Entry;
-typedef struct {
-    uint32_t unknown_0x000[2];
-    uint32_t field_0x08;                             /* +0x08 */
-    uint8_t  unknown_0x00C[0x14C - 0x0C];
-    union {                                          /* +0x14C */
-        Record248Entry entry[21];
-        struct { uint8_t pad[0x17C - 0x14C]; uint32_t field_0x17C; } at_17c;
-        struct {
-            uint8_t pad[0x1F8 - 0x14C];
-            float   value[19];                       /* +0x1F8 */
-            uint8_t pad2[2];
-            uint8_t dirty;                           /* +0x246 */
-            uint8_t pad3;
-        } at_1f8;
-    } tail;
-} Record248;
-_Static_assert(sizeof(Record248) == 0x248, "Record248 size");
-_Static_assert(offsetof(Record248, field_0x08) == 0x08, "Record248 layout");
-_Static_assert(offsetof(Record248, tail.entry) == 0x14C, "Record248 layout");
-_Static_assert(offsetof(Record248, tail.at_17c.field_0x17C) == 0x17C, "Record248 layout");
-_Static_assert(offsetof(Record248, tail.at_1f8.value) == 0x1F8, "Record248 layout");
-_Static_assert(offsetof(Record248, tail.at_1f8.dirty) == 0x246, "Record248 layout");
-
-static uint32_t record_248_table(void) { return GUEST_U32(RECORD_248_TABLE); }
-
-/* 0x000FF250: the address of record `index` (ecx). */
-static uint32_t record_248_address(uint32_t index)
-{
-    return record_248_table() + index * (uint32_t)sizeof(Record248);
-}
-
-void leaves_glue_record_248_at(void)
-{
-    g_eax = record_248_address(g_ecx);
     guest_return(0);
 }
 
@@ -473,23 +429,6 @@ void leaves_glue_set_vec4_10(void)
 }
 
 int leaves_writes_ecx_10_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x10u, 16); }
-
-/* 0x000FF180: entry i's value in the Record248 whose index this holds (its
- * first dword). x87 result. */
-static float record_248_entry_value(uint32_t index, uint32_t i)
-{
-    return GUEST(const Record248, record_248_address(index))->tail.entry[i].value;
-}
-
-void leaves_glue_record_248_float_14c(void)
-{
-    uint32_t i = guest_arg(0), index = GUEST_U32(g_ecx);
-    double v = record_248_entry_value(index, i);
-    g_eax = i;
-    g_edx = i * 3u;                      /* residue */
-    guest_return(4);
-    guest_return_st0(v);
-}
 
 /* 0x000B8B80: out = rows 0-2 of the 4x4 matrix m applied to p - row 3: a
  * point into the frame of a rigid transform whose rotation rows are
@@ -1715,49 +1654,6 @@ void leaves_glue_inverse_scale_matrix(void)
 
 int leaves_writes_arg0_30(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 0x30); }
 
-/* A handle on a Record248: the record's index, and whether it is live. */
-typedef struct {
-    uint32_t index;              /* +0x00 */
-    uint8_t  live;               /* +0x04 */
-} Record248Handle;
-
-/* 0x000FF1E0: when live, set float i of the record to v (copied as bits)
- * and mark the record dirty. Returns whether it was live. */
-static bool record_248_set_float(const Record248Handle *h, uint32_t i, uint32_t v)
-{
-    Record248 *r;
-    if (!h->live)
-        return false;
-    r = GUEST(Record248, record_248_address(h->index));
-    memcpy(&r->tail.at_1f8.value[i], &v, 4);
-    r->tail.at_1f8.dirty = 1;
-    return true;
-}
-
-void leaves_glue_record_248_set_float(void)
-{
-    const Record248Handle *h = GUEST(Record248Handle, g_ecx);
-    uint32_t i = guest_arg(0);
-    if (!record_248_set_float(h, i, guest_arg(1))) {
-        g_eax = g_eax & ~0xFFu;          /* al = 0 */
-    } else {                             /* residue: word index, record offset, table */
-        g_edx = h->index * 0x92u + i;
-        g_ecx = h->index * (uint32_t)sizeof(Record248);
-        g_eax = record_248_table();
-    }
-    guest_return(8);
-}
-
-int leaves_writes_record_248_set_float(GuestRange *out, int max)
-{
-    uint32_t table = GUEST_U32(RECORD_248_TABLE), idx = GUEST_U32(g_ecx);
-    int n;
-    if (!*GUEST(uint8_t, g_ecx + 4u))
-        return 0;
-    n = add_write_range(out, max, 0, table + (idx * 0x92u + guest_arg(0)) * 4u + 0x1F8u, 4);
-    return add_write_range(out, max, n, table + idx * 0x248u + 0x246u, 1);
-}
-
 /* ------------------------------------------------------------ batch 9 */
 
 /* 0x000144C0: max(a, b) of two floats, x87: b when a < b, else a (so a NaN
@@ -1853,18 +1749,6 @@ void leaves_glue_field_8_positive(void)
 {
     const Value8 *o = GUEST(Value8, g_ecx);
     g_eax = ((uint32_t)o->value & ~0xFFu) | field_8_positive(o);
-    guest_return(0);
-}
-
-/* 0x000FF1A0: the dword at +0x17C of this one's Record248 (index at +0). */
-static uint32_t record_248_field_17c(uint32_t index)
-{
-    return GUEST(const Record248, record_248_address(index))->tail.at_17c.field_0x17C;
-}
-
-void leaves_glue_record_248_field_17c(void)
-{
-    g_eax = record_248_field_17c(GUEST_U32(g_ecx));
     guest_return(0);
 }
 
@@ -2509,29 +2393,6 @@ void leaves_glue_block_130_4c_first(void)
     g_eax = block_130_4c_first(o);
     g_ecx = GUEST(const Block130, o->block)->object;      /* residue */
     guest_return(0);
-}
-
-/* The head of a Record248 seen as rows: 20-byte rows from +0x10, a float
- * first. Another view of the same record. */
-typedef struct { float value; uint32_t unknown_0x04[4]; } Record248Row;
-typedef struct { uint8_t unknown_0x00[0x10]; Record248Row row[28]; } Record248Rows;
-_Static_assert(sizeof(Record248Row) == 20, "Record248Row size");
-_Static_assert(sizeof(Record248Rows) <= sizeof(Record248), "Record248Rows fits");
-
-/* 0x000FF160: the value of row i of this one's record. ST0. */
-static float record_248_float_10(uint32_t index, uint32_t i)
-{
-    return GUEST(const Record248Rows, record_248_address(index))->row[i].value;
-}
-
-void leaves_glue_record_248_float_10(void)
-{
-    uint32_t i = guest_arg(0), index = GUEST_U32(g_ecx);
-    double r = record_248_float_10(index, i);
-    g_eax = i;                           /* residue: i, i * 5, the record */
-    g_edx = i * 5u;
-    guest_return(4);
-    guest_return_st0(r);
 }
 
 /* 0x00012060: the address of the object embedded at +0xBC, or 0 for null. */
@@ -5286,24 +5147,6 @@ int leaves_writes_mark_by_key_13ac(GuestRange *out, int max)
     return n;
 }
 
-/* Yet another view of a Record248: 12-byte entries from +0x180. */
-typedef struct { uint8_t unknown_0x000[0x180]; Record248Entry entry[16]; } Record248Entries180;
-_Static_assert(sizeof(Record248Entries180) <= sizeof(Record248), "Record248Entries180 fits");
-
-/* 0x000FF1C0: the address of entry i of this one's record. */
-static uint32_t record_248_entry12(uint32_t index, uint32_t i)
-{
-    return record_248_address(index) + (uint32_t)offsetof(Record248Entries180, entry) + i * (uint32_t)sizeof(Record248Entry);
-}
-
-void leaves_glue_record_248_entry12(void)
-{
-    uint32_t index = GUEST_U32(g_ecx);
-    g_eax = record_248_entry12(index, guest_arg(0));
-    g_edx = record_248_table();          /* residue: the table, the record */
-    guest_return(4);
-}
-
 /* 0x001105C0: the object takes its value from one of the owner's two
  * sources: the alternate when its descriptor says so. */
 enum { DESCRIPTOR_USE_ALTERNATE = 0x04 };
@@ -6277,38 +6120,6 @@ void leaves_glue_project_linear(void)
 
 int leaves_writes_arg1_8(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(1), 8); }
 
-/* 0x000FF3C0: switch a Record248 handle on or off. Switching a live handle
- * off zeroes the record's first two floats and marks it dirty. */
-static void set_flag_4_record(Record248Handle *h, uint8_t on)
-{
-    if (!on && h->live) {
-        Record248 *r = GUEST(Record248, record_248_address(h->index));
-        memset(&r->tail.at_1f8.value[0], 0, 8);
-        r->tail.at_1f8.dirty = 1;
-    }
-    h->live = on;
-}
-
-void leaves_glue_set_flag_4_record(void)
-{
-    uint8_t on = *GUEST(uint8_t, g_esp + 4u);
-    set_flag_4_record(GUEST(Record248Handle, g_ecx), on);
-    if (!on)
-        g_eax = record_248_table();      /* residue */
-    guest_return(4);
-}
-
-int leaves_writes_set_flag_4_record(GuestRange *out, int max)
-{
-    uint32_t s = g_ecx, r;
-    int n = add_write_range(out, max, 0, s + 4u, 1);
-    if (*GUEST(uint8_t, g_esp + 4u) || !*GUEST(uint8_t, s + 4u))
-        return n;
-    r = GUEST_U32(s) * 0x248u + GUEST_U32(RECORD_248_TABLE);
-    n = add_write_range(out, max, n, r + 0x1F8u, 8);
-    return add_write_range(out, max, n, r + 0x246u, 1);
-}
-
 /* 0x001046D0: the object's value at +0xA0, or 0 without an object. */
 typedef struct { uint8_t unknown_0x00[0xA0]; uint32_t value; } ValueA0;           /* +0xA0 */
 _Static_assert(offsetof(ValueA0, value) == 0xA0, "ValueA0 layout");
@@ -6897,21 +6708,6 @@ void leaves_glue_construct_23417c(void)
     construct_23417c(GUEST(Class23417C, g_ecx));
     g_eax = g_ecx;
     g_ecx = 0;                           /* residue */
-    guest_return(0);
-}
-
-/* 0x000FF110: does this handle's Record248 have a nonzero field_0x08? */
-static bool record_248_has_8(const Record248Handle *h)
-{
-    return GUEST(const Record248, record_248_address(h->index))->field_0x08 != 0;
-}
-
-void leaves_glue_record_248_has_8(void)
-{
-    const Record248Handle *h = GUEST(Record248Handle, g_ecx);
-    bool has = record_248_has_8(h);
-    g_edx = record_248_table();          /* residue: al only, over index * 0x248 */
-    g_eax = ((h->index * (uint32_t)sizeof(Record248)) & ~0xFFu) | has;
     guest_return(0);
 }
 

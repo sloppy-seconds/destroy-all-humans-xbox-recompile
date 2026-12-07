@@ -147,6 +147,7 @@ set(GAME_SOURCES
     src/readable/containers.c
     src/readable/lists.c
     src/readable/arrays.c
+    src/readable/records.c
     src/readable/leaves.c
     src/dah_gpu_sdl3.c
     src/dah_gpu_draw.c
