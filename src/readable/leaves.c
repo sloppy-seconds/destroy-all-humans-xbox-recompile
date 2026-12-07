@@ -15,6 +15,7 @@
 #include "types/arrays.h"
 #include "types/records.h"
 #include "types/handles.h"
+#include "types/memory.h"
 
 /* ------------------------------------------------------------ batch 1 */
 
@@ -2331,55 +2332,6 @@ static uint32_t field_20_first(const Object20 *o) { return o->object ? GUEST(con
 
 void leaves_glue_field_20_first(void) { g_eax = field_20_first(GUEST(Object20, g_ecx)); guest_return(0); }
 
-/* The world's two bump arenas (types/globals.h). */
-static uint32_t arena_a_va(void) { return world_va() + (uint32_t)offsetof(World, arena_a); }
-static uint32_t arena_b_va(void) { return world_va() + (uint32_t)offsetof(World, arena_b); }
-
-/* 0x00111460: the offset of a pointer within the first arena. */
-static uint32_t arena_offset(uint32_t p) { return p - arena_a_va(); }
-
-void leaves_glue_arena_offset(void) { g_eax = arena_offset(g_ecx); guest_return(0); }
-
-/* Allocate size bytes: the size goes in a dword at the fill level, the
- * level moves past it and the space, and the space is returned. */
-static uint32_t arena_alloc(uint32_t data_va, uint32_t *level, uint32_t size)
-{
-    uint32_t header = data_va + *level;
-    GUEST_U32(header) = size;
-    *level += size + 4u;
-    return header + 4u;
-}
-
-static void glue_arena_alloc(uint32_t data_va, uint32_t *level)
-{
-    uint32_t size = g_ecx;
-    g_eax = arena_alloc(data_va, level, size);
-    g_ecx = size + 4u;                   /* residue: the step, the header */
-    g_edx = g_eax - 4u;
-    guest_return(0);
-}
-
-/* 0x00111470 / 0x001114D0: allocate ecx bytes from the first / second
- * arena. */
-void leaves_glue_arena_alloc_a(void) { glue_arena_alloc(arena_a_va(), &world()->arena_a.level); }
-void leaves_glue_arena_alloc_b(void) { glue_arena_alloc(arena_b_va(), &world()->arena_b.level); }
-
-static int writes_arena_alloc(GuestRange *out, int max, uint32_t data_va, uint32_t level_va)
-{
-    int n = add_write_range(out, max, 0, data_va + GUEST_U32(level_va), 4);
-    return add_write_range(out, max, n, level_va, 4);
-}
-
-int leaves_writes_arena_alloc_a(GuestRange *out, int max)
-{
-    return writes_arena_alloc(out, max, arena_a_va(), arena_a_va() + 0x2000u);
-}
-
-int leaves_writes_arena_alloc_b(GuestRange *out, int max)
-{
-    return writes_arena_alloc(out, max, arena_b_va(), arena_b_va() + 0x1000u);
-}
-
 /* Something with an extent of its own, or one taken from its owner when
  * bit 0 of its flags says so. */
 enum { EXTENT_FROM_OWNER = 0x01 };
@@ -2500,37 +2452,6 @@ void leaves_glue_set_scale_2d(void)
 
 int leaves_writes_ecx_20_20(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x20u, 0x20); }
 
-/* 0x000B9BC0: memcpy, cdecl: n / 4 dwords forward, then the n % 4 bytes.
- * Returns n. */
-static uint32_t memcpy_cdecl(uint32_t dst, uint32_t src, uint32_t n)
-{
-    uint32_t *d = GUEST(uint32_t, dst);
-    const uint32_t *s = GUEST(const uint32_t, src);
-    uint32_t words = n / 4u;
-    for (uint32_t i = 0; i < words; i++)
-        d[i] = s[i];
-    uint8_t *db = (uint8_t *)(d + words);
-    const uint8_t *sb = (const uint8_t *)(s + words);
-    for (uint32_t i = 0; i < (n & 3u); i++)
-        db[i] = sb[i];
-    return n;
-}
-
-void leaves_glue_memcpy_cdecl(void)
-{
-    g_eax = memcpy_cdecl(guest_arg(0), guest_arg(1), guest_arg(2));
-    g_ecx = 0;                           /* residue: rep movsd's count */
-    guest_return(0);
-}
-
-int leaves_writes_memcpy_cdecl(GuestRange *out, int max)
-{
-    uint32_t n = guest_arg(2);
-    if (n > 7u * 512u)
-        return -1;
-    return add_write_range(out, max, 0, guest_arg(0), n);
-}
-
 /* 0x000D2A00: is +0x08 nonzero? */
 static bool nonzero_08(const Value8 *o) { return o->value != 0; }
 
@@ -2540,36 +2461,6 @@ void leaves_glue_nonzero_08(void)
     g_eax = nonzero_08(o);
     g_edx = (uint32_t)o->value;          /* residue */
     guest_return(0);
-}
-
-/* 0x000D99A0: take n bytes from a span [lo, hi): from the bottom (returns
- * the old lo) or from the top (returns the new hi); 0 when n exceeds what
- * is left. */
-typedef struct { uint32_t unknown_0x00[2]; uint32_t lo, hi; } Span8;              /* +0x08, +0x0C */
-
-static uint32_t span_take(Span8 *s, uint32_t n, bool from_bottom)
-{
-    uint32_t r;
-    if (n > s->hi - s->lo)
-        return 0;
-    if (from_bottom) {
-        r = s->lo;
-        s->lo += n;
-    } else {
-        s->hi -= n;
-        r = s->hi;
-    }
-    return r;
-}
-
-void leaves_glue_span_take(void)
-{
-    Span8 *s = GUEST(Span8, g_ecx);
-    uint32_t n = guest_arg(0), lo = s->lo, hi = s->hi;
-    bool from_bottom = *GUEST(uint8_t, g_esp + 8u) != 0;
-    g_eax = span_take(s, n, from_bottom);
-    g_edx = (n <= hi - lo && from_bottom) ? lo + n : hi;     /* residue */
-    guest_return(8);
 }
 
 /* 0x000D81A0: the length of the context owner's range (types/globals.h). */
@@ -2631,35 +2522,6 @@ void leaves_glue_is_one_of_three_ids(void)
     static const uint32_t ids[] = { 0xDB41E9CFu, 0x87995035u, 0x3DE32CEDu };
     glue_id_in_set(ids, 3);
 }
-
-/* 0x000F8110: read n bits from a bit stream, least significant first. A
- * zero mask means "next byte": the pointer advances and the mask restarts
- * at 1. Returns them as an integer, the first bit lowest. */
-typedef struct {
-    uint32_t byte;               /* +0x00  uint8_t * */
-    uint8_t  mask;               /* +0x04  the next bit to read */
-} BitStream;
-
-static uint32_t bitstream_read(BitStream *s, uint32_t n)
-{
-    uint32_t r = 0, w = 1;
-    for (; n; n--, w <<= 1) {
-        uint8_t m;
-        if (!s->mask) {
-            s->byte++;
-            s->mask = 1;
-        }
-        m = s->mask;
-        s->mask = (uint8_t)(m << 1);
-        if (*GUEST(uint8_t, s->byte) & m)
-            r |= w;
-    }
-    return r;
-}
-
-void leaves_glue_bitstream_read(void) { g_eax = bitstream_read(GUEST(BitStream, g_ecx), guest_arg(0)); guest_return(4); }
-
-int leaves_writes_ecx_5(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 5); }
 
 /* 0x000B8080 / 0x000B80D0: zero a 16-byte vector. */
 static void zero16(Vec4Bits *v) { memset(v, 0, sizeof *v); }
@@ -3016,39 +2878,6 @@ int leaves_writes_ecx_14_4(GuestRange *out, int max) { return add_write_range(ou
 
 /* ------------------------------------------------------------ batch 16 */
 
-/* 0x000F8160: read bytes of 8 bits each from the bit stream into dst. The
- * count is kept in its own argument slot and counted down to 0 there
- * (kept). Returns 0, or the count when it was not positive. */
-static int32_t bitstream_read_bytes(BitStream *s, uint8_t *dst, uint32_t *count_slot)
-{
-    int32_t n = (int32_t)*count_slot;
-    if (n <= 0)
-        return n;
-    for (; n > 0; n--) {
-        *dst++ = (uint8_t)bitstream_read(s, 8);
-        *count_slot = (uint32_t)(n - 1);
-    }
-    return 0;
-}
-
-void leaves_glue_bitstream_read_bytes(void)
-{
-    g_eax = (uint32_t)bitstream_read_bytes(GUEST(BitStream, g_ecx), GUEST(uint8_t, guest_arg(0)),
-                                           GUEST(uint32_t, g_esp + 8u));
-    guest_return(8);
-}
-
-int leaves_writes_bitstream_read_bytes(GuestRange *out, int max)
-{
-    int32_t n = (int32_t)guest_arg(1);
-    int k = add_write_range(out, max, 0, g_ecx, 5);
-    if (n > 0) {
-        if (n > 6 * 512)
-            return -1;
-        k = add_write_range(out, max, k, guest_arg(0), (uint32_t)n);
-    }
-    return k;
-}
 
 /* 0x0006B7E0 */
 void leaves_glue_is_e60ee861_or_4bc2f208(void)
@@ -3395,63 +3224,6 @@ int leaves_writes_construct_23a35c(GuestRange *out, int max)
     return add_write_range(out, max, n, guest_arg(0) + 6u, 2);
 }
 
-/* 0x00101300: widen a string into 16-bit chars, sign-extended, at most max
- * of them, then a 0 terminator. When the copy reaches max the terminator
- * overwrites the last char -- and with max <= 0 and a non-empty string it
- * lands one slot before the buffer (kept). Returns the terminator's index. */
-static int32_t widen_string(const int8_t *src, uint32_t dst_va, int32_t max)
-{
-    int32_t i = 0;
-    if (src[0]) {
-        while (i < max) {
-            GUEST(int16_t, dst_va)[i] = src[i];
-            i++;
-            if (!src[i])
-                break;
-        }
-    }
-    if (i == max)
-        i--;
-    GUEST(int16_t, dst_va)[i] = 0;
-    return i;
-}
-
-void leaves_glue_widen_string(void)
-{
-    g_eax = (uint32_t)widen_string(GUEST(const int8_t, g_ecx), g_edx, (int32_t)guest_arg(0));
-    guest_return(4);
-}
-
-/* The terminator's index widen_string will reach, for the write ranges. */
-static int32_t widen_count(uint32_t src, int32_t max)
-{
-    int32_t i = 0;
-    if (*GUEST(uint8_t, src)) {
-        while (i < max) {
-            uint8_t next = *GUEST(uint8_t, src + (uint32_t)i + 1u);
-            i++;
-            if (!next)
-                break;
-        }
-    }
-    return i == max ? i - 1 : i;
-}
-
-int leaves_writes_widen_string(GuestRange *out, int max_r)
-{
-    int32_t end = widen_count(g_ecx, (int32_t)guest_arg(0));
-    if (end < 0)
-        return add_write_range(out, max_r, 0, g_edx + 2u * (uint32_t)end, 2);
-    if (end > 6 * 256)
-        return -1;
-    return add_write_range(out, max_r, 0, g_edx, ((uint32_t)end + 1u) * 2u);
-}
-
-/* 0x000D5480: ASCII lowercase, sign-extended. */
-static int32_t ascii_lower(int8_t c) { return c >= 'A' && c <= 'Z' ? c + 0x20 : c; }
-
-void leaves_glue_ascii_lower(void) { g_eax = (uint32_t)ascii_lower((int8_t)(g_ecx & 0xFFu)); guest_return(0); }
-
 /* 0x000C8260: out[k] := m times v[k] for three vectors, each a combination
  * of m's rows as in mat3_combine_rows (all four lanes, SSE single), one
  * vector at a time. */
@@ -3648,23 +3420,6 @@ void leaves_glue_construct_23a2d8(void)
 }
 
 int leaves_writes_ecx_64(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x64); }
-
-/* 0x000B9AA0: strcmp: 0, or -1 / 1 by the first differing byte compared
- * unsigned. */
-static int32_t strcmp_b9aa0(const uint8_t *a, const uint8_t *b)
-{
-    while (*a == *b && *a) {
-        a++;
-        b++;
-    }
-    return *a == *b ? 0 : *a < *b ? -1 : 1;
-}
-
-void leaves_glue_strcmp_b9aa0(void)
-{
-    g_eax = (uint32_t)strcmp_b9aa0(GUEST(const uint8_t, guest_arg(0)), GUEST(const uint8_t, guest_arg(1)));
-    guest_return(0);
-}
 
 /* ------------------------------------------------------------ batch 20 */
 
@@ -3942,37 +3697,6 @@ void leaves_glue_construct_23109c(void)
 
 int leaves_writes_ecx_28b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x28); }
 
-/* 0x000DA800: the usable size of a heap block from its user pointer: skip
- * back over the -1 padding dwords before it to the header's end, and take
- * the size stored two dwords before that, less the padding. 0 for null.
- * *pad = the padding dwords skipped. */
-#define HEAP_PAD 0xFFFFFFFFu
-
-static uint32_t block_usable_size(uint32_t p, uint32_t *pad)
-{
-    const uint32_t *w = GUEST(const uint32_t, p);
-    uint32_t k = 0;
-    if (!p)
-        return 0;
-    if (w[-1] == HEAP_PAD) {
-        k = 1;
-        while (w[-1 - (int32_t)k] == HEAP_PAD)
-            k++;
-    }
-    *pad = k;
-    return w[-2 - (int32_t)k] - 4u * k;
-}
-
-void leaves_glue_block_usable_size(void)
-{
-    uint32_t p = guest_arg(0), pad = 0;
-    g_eax = block_usable_size(p, &pad);
-    g_edx = p;                           /* residue: p, the header's end */
-    if (p)
-        g_ecx = p - 4u * pad;
-    guest_return(4);
-}
-
 /* 0x0010EDC0: the shorter way round between two angles, K the period at
  * 0x0022897C:
  *     d = hi - lo,  r = (K - hi) + lo,  result = d < r ? d : r     (x87)
@@ -4003,30 +3727,6 @@ void leaves_glue_angle_gap(void)
     g_eax = (g_eax & 0xFFFF0000u) | sw;
     guest_return(8);
     guest_return_st0(r);
-}
-
-/* 0x000D99E0: grow a span by a freed block adjacent to it: the bottom
- * moves down when the block ends at it, then the top moves up when the
- * block starts at it. Nothing for a null block or size 0. */
-static void span_absorb(Span8 *s, uint32_t p, uint32_t n)
-{
-    if (!p || !n)
-        return;
-    if (p == s->lo - n)
-        s->lo -= n;
-    if (p == s->hi)
-        s->hi += n;
-}
-
-void leaves_glue_span_absorb(void)
-{
-    Span8 *s = GUEST(Span8, g_ecx);
-    uint32_t p = guest_arg(0), n = guest_arg(1);
-    span_absorb(s, p, n);
-    g_edx = p;                           /* residue: p; the top */
-    if (p && n)
-        g_eax = s->hi;
-    guest_return(8);
 }
 
 /* 0x000C8210: scale the three rows by the vector's x, all four lanes, SSE
@@ -4085,11 +3785,6 @@ void leaves_glue_construct_236b94(void)
 
 int leaves_writes_ecx_41(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x41); }
 
-/* 0x000D9A10: a span's bottom or top. */
-static uint32_t span_edge(const Span8 *s, bool bottom) { return bottom ? s->lo : s->hi; }
-
-void leaves_glue_pick_8_or_c(void) { g_eax = span_edge(GUEST(Span8, g_ecx), *GUEST(uint8_t, g_esp + 4u) != 0); guest_return(4); }
-
 /* 0x000FA450: constructor with an owner: an empty list head, zeros, a block
  * of ten floats in a fixed pattern of ones and zeros, and more zeros. */
 typedef struct {
@@ -4126,24 +3821,6 @@ void leaves_glue_construct_fa450(void)
 }
 
 int leaves_writes_ecx_70(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x70); }
-
-/* 0x000B9B90: strlen. */
-static uint32_t strlen_b9b90(const char *s)
-{
-    uint32_t n = 0;
-    while (s[n])
-        n++;
-    return n;
-}
-
-void leaves_glue_strlen_b9b90(void)
-{
-    uint32_t p = guest_arg(0);
-    g_eax = strlen_b9b90(GUEST(const char, p));
-    g_ecx &= ~0xFFu;                     /* residue: cl = 0, edx = p + 1 */
-    g_edx = p + 1u;
-    guest_return(0);
-}
 
 /* 0x000C2280: attach a source; when there is one, take its value at +0x0C
  * and three of its vectors (the first with w cleared). */
@@ -4255,29 +3932,6 @@ void leaves_glue_construct_236fa8(void) { construct_236fa8(GUEST(Class236FA8, g_
 
 /* ------------------------------------------------------------ batch 23 */
 
-/* 0x000B9BF0: memset. Returns c replicated into all four bytes (not dst). */
-static uint32_t memset_b9bf0(uint8_t *dst, uint8_t c, uint32_t n)
-{
-    memset(dst, c, n);
-    return c * 0x01010101u;
-}
-
-void leaves_glue_memset_b9bf0(void)
-{
-    uint32_t n = guest_arg(2);
-    g_eax = memset_b9bf0(GUEST(uint8_t, guest_arg(0)), *GUEST(uint8_t, g_esp + 8u), n);
-    g_ecx = 0;                           /* residue */
-    g_edx = n;
-    guest_return(0);
-}
-
-int leaves_writes_memset_b9bf0(GuestRange *out, int max)
-{
-    uint32_t n = guest_arg(2);
-    if (n > 7u * 512u)
-        return -1;
-    return n ? add_write_range(out, max, 0, guest_arg(0), n) : 0;
-}
 
 /* 0x0003A4B0 / 0x0003A4F0: constructors of two small classes (vtables
  * 0x00228A40 and 0x00228A50) taking their values by reference. */
@@ -4622,15 +4276,7 @@ void leaves_glue_reset_c4(void) { reset_c4(GUEST(CountersC4, g_ecx)); g_eax = 1;
 
 int leaves_writes_ecx_c4_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0xC4u, 16); }
 
-/* A shared string: the data pointer is what objects hold; a 12-byte header
- * before it carries the length (data - 0x0C) and a reference count (data -
- * 4). */
-typedef struct { int32_t length; uint32_t unknown_0x04; uint32_t refs; } SharedStringHeader;
 
-static SharedStringHeader *shared_string_header(uint32_t data)
-{
-    return GUEST(SharedStringHeader, data - (uint32_t)sizeof(SharedStringHeader));
-}
 
 /* 0x00188840: constructor of a named node (vtable 0x0023E03C, base
  * 0x0023DFE4): one reference, kind 2, a reference on the shared name, the
@@ -4693,31 +4339,6 @@ int leaves_writes_construct_23e03c(GuestRange *out, int max)
 
 /* ------------------------------------------------------------ batch 25 */
 
-/* 0x000B9C20: is the C string a prefix of this shared string? Lengths are
- * compared signed; an empty prefix matches. */
-static bool string_starts_with(uint32_t data, const uint8_t *prefix)
-{
-    const uint8_t *s = GUEST(const uint8_t, data);
-    int32_t len = shared_string_header(data)->length;
-    if (!prefix[0])
-        return true;
-    for (int32_t i = 0;; ) {
-        if (i >= len || s[i] != prefix[i])
-            return false;
-        i++;
-        if (!prefix[i])
-            return true;
-    }
-}
-
-void leaves_glue_string_starts_with(void)
-{
-    uint32_t out = guest_arg(0);
-    const uint8_t *prefix = GUEST(const uint8_t, guest_arg(1));
-    *GUEST(uint8_t, out) = prefix[0] ? string_starts_with(GUEST_U32(g_ecx), prefix) : true;
-    g_eax = out;
-    guest_return(8);
-}
 
 /* 0x000D7870: copy the 3x3 part of a 3x4 matrix (w lanes untouched). */
 static void copy_rows3x3(Mat34Bits *d, const Mat34Bits *s)
