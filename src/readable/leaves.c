@@ -21,6 +21,7 @@
 #include "types/geometry.h"
 #include "types/timing.h"
 #include "types/node_classes.h"
+#include "types/global_objects.h"
 
 /* ------------------------------------------------------------ batch 1 */
 
@@ -281,19 +282,6 @@ void leaves_glue_position_from_attached(void)
 
 int leaves_writes_arg0_16(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 16); }
 
-/* 0x00012A70: one of the two global flag words (0x00235C80 when +0xF4 is
- * set, else 0x00235C84) with bits 0x11104 added. small.c has the same with
- * 0x10F02. */
-typedef struct { uint8_t unknown_0x00[0xF4]; uint32_t field_0xF4; } FlagsByF4;
-_Static_assert(offsetof(FlagsByF4, field_0xF4) == 0xF4, "FlagsByF4 layout");
-
-static uint32_t flags_by_f4(const FlagsByF4 *o)
-{
-    return GUEST_U32(o->field_0xF4 ? 0x00235C80u : 0x00235C84u) | 0x11104u;
-}
-
-void leaves_glue_flags_by_f4(void) { g_eax = flags_by_f4(GUEST(FlagsByF4, g_ecx)); guest_return(0); }
-
 /* ------------------------------------------------------------ batch 4 */
 
 
@@ -486,12 +474,6 @@ void leaves_glue_le_field_8(void)
 /* ------------------------------------------------------------ batch 6 */
 
 
-/* 0x00122CF0: is the signed 16-bit global at 0x002591AC >= 0? */
-#define GLOBAL_2591AC_VA 0x002591ACu
-
-static bool global_2591ac_nonneg(void) { return *GUEST(int16_t, GLOBAL_2591AC_VA) >= 0; }
-
-void leaves_glue_global_2591ac_nonneg(void) { g_eax = global_2591ac_nonneg(); guest_return(0); }
 
 /* 0x000CCE70 / 0x000CCEC0: dequantize three signed 16-bit components into
  * floats, times the scale at 0x00226178 (SSE single). Two sets per record:
@@ -1016,18 +998,6 @@ void leaves_glue_get_point_50_if_84(void)
     guest_return(4);
 }
 
-/* 0x00122CE0: is the global at 0x00286804 > 0 (signed)? */
-#define GLOBAL_286804_VA 0x00286804u
-
-static bool global_286804_positive(void) { return (int32_t)GUEST_U32(GLOBAL_286804_VA) > 0; }
-
-void leaves_glue_global_286804_positive(void)
-{
-    g_eax = global_286804_positive();
-    g_ecx = GUEST_U32(GLOBAL_286804_VA);     /* residue */
-    guest_return(0);
-}
-
 /* 0x00037C60: value += the argument (x87, rounded). */
 typedef struct { uint32_t unknown_0x00; float value; } Float4;                    /* +0x04 */
 
@@ -1259,62 +1229,8 @@ int leaves_writes_scale_by_kind(GuestRange *out, int max)
     return add_write_range(out, max, 0, GUEST_U32(g_ecx + 0x260u) + 0x0Cu, 8);
 }
 
-/* 0x0005A600: the value of the entry after the current one, in a table of
- * 24-byte entries that starts at the object *0x00248090 itself (its current
- * index at +0x4D8 overlaps the table's later entries). ST0. */
-#define TABLE_248090_HOLDER 0x00248090u
-
-typedef struct { float value; uint32_t unknown_0x04[5]; } Entry24;
-typedef struct { uint8_t unknown_0x000[0x4D8]; uint32_t current; } Table248090;  /* +0x4D8 */
-_Static_assert(sizeof(Entry24) == 24, "Entry24 size");
-_Static_assert(offsetof(Table248090, current) == 0x4D8, "Table248090 layout");
-
-static float table_248090_next_float(uint32_t table_va)
-{
-    uint32_t next = GUEST(const Table248090, table_va)->current + 1u;
-    return GUEST(const Entry24, table_va)[next].value;
-}
-
-void leaves_glue_table_248090_next_float(void)
-{
-    uint32_t table = GUEST_U32(TABLE_248090_HOLDER);
-    double r = table_248090_next_float(table);
-    g_ecx = table;                           /* residue: the table, the next index * 3 */
-    g_eax = (GUEST(const Table248090, table)->current + 1u) * 3u;
-    guest_return(0);
-    guest_return_st0(r);
-}
-
 /* ------------------------------------------------------------ batch 12 */
 
-/* 0x0006BD30: the object *0x0024883C watches, when that object's child has
- * its active byte set; else 0. */
-#define WATCHER_HOLDER 0x0024883Cu
-
-typedef struct { uint8_t unknown_0x00[0xC8]; uint8_t active; } WatchedChild;      /* +0xC8 */
-typedef struct { uint32_t unknown_0x00; uint32_t child; } WatchedObject;          /* +0x04: WatchedChild * */
-typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t watched; } Watcher;         /* +0x3C: WatchedObject *, may be 0 */
-_Static_assert(offsetof(WatchedChild, active) == 0xC8, "WatchedChild layout");
-_Static_assert(offsetof(Watcher, watched) == 0x3C, "Watcher layout");
-
-static const Watcher *watcher(void) { return GUEST(const Watcher, GUEST_U32(WATCHER_HOLDER)); }
-
-static uint32_t active_object_3c(void)
-{
-    uint32_t o = watcher()->watched;
-    if (o && !GUEST(const WatchedChild, GUEST(const WatchedObject, o)->child)->active)
-        return 0;
-    return o;
-}
-
-void leaves_glue_active_object_3c(void)
-{
-    uint32_t o = watcher()->watched;
-    g_eax = active_object_3c();
-    if (o)
-        g_ecx = GUEST(const WatchedObject, o)->child;     /* residue */
-    guest_return(0);
-}
 
 /* 0x000817D0: the id of the object reached through +0x130 (batch 10). No
  * null check. */
@@ -1357,20 +1273,6 @@ void leaves_glue_nonzero_08(void)
     const Value8 *o = GUEST(Value8, g_ecx);
     g_eax = nonzero_08(o);
     g_edx = (uint32_t)o->value;          /* residue */
-    guest_return(0);
-}
-
-/* 0x000D81A0: the length of the context owner's range (types/globals.h). */
-static uint32_t global_250a9c_span(void)
-{
-    const ContextStack *c = context_stack();
-    return c->range_end - c->range_start;
-}
-
-void leaves_glue_global_250a9c_span(void)
-{
-    g_eax = global_250a9c_span();
-    g_ecx = context_owner();             /* residue */
     guest_return(0);
 }
 
@@ -3270,27 +3172,6 @@ void leaves_glue_set_14_if_changed(void)
     guest_return(4);
 }
 
-/* 0x0004C060: follow *0x0025FCEC -> +0x38 -> +0x30 to a value at +0x134; 0
- * when either of the first two links is null. */
-#define CHAIN_25FCEC_HOLDER 0x0025FCECu
-
-typedef struct { uint8_t unknown_0x000[0x134]; uint32_t value; } ChainEnd;        /* +0x134 */
-typedef struct { uint8_t unknown_0x00[0x30]; uint32_t end; } ChainMid;            /* +0x30: ChainEnd * */
-typedef struct { uint8_t unknown_0x00[0x38]; uint32_t mid; } ChainStart;          /* +0x38: ChainMid *, may be 0 */
-_Static_assert(offsetof(ChainEnd, value) == 0x134, "ChainEnd layout");
-_Static_assert(offsetof(ChainMid, end) == 0x30, "ChainMid layout");
-_Static_assert(offsetof(ChainStart, mid) == 0x38, "ChainStart layout");
-
-static uint32_t global_25fcec_chain(void)
-{
-    uint32_t start = GUEST_U32(CHAIN_25FCEC_HOLDER), mid;
-    if (!start || !(mid = GUEST(const ChainStart, start)->mid))
-        return 0;
-    return GUEST(const ChainEnd, GUEST(const ChainMid, mid)->end)->value;
-}
-
-void leaves_glue_global_25fcec_chain(void) { g_eax = global_25fcec_chain(); guest_return(0); }
-
 /* 0x000C0B00: copy the block +0x30..+0xBF into the same place of another
  * object of the class. */
 typedef struct { uint8_t unknown_0x00[0x30]; uint32_t block[0x24]; } Block30;      /* +0x30 .. +0xBF */
@@ -3339,13 +3220,6 @@ void leaves_glue_refresh_34(void)
 }
 
 int leaves_writes_ecx_34_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x34u, 16); }
-
-/* 0x00122720: is bit 0 of the flag byte at 0x002867F4 clear? */
-#define FLAG_2867F4_VA 0x002867F4u
-
-static bool flag_2867f4_clear(void) { return !(*GUEST(uint8_t, FLAG_2867F4_VA) & 1u); }
-
-void leaves_glue_flag_2867f4_clear(void) { g_eax = flag_2867f4_clear(); guest_return(0); }
 
 /* 0x00139960: attach a child and give it a callback (the guest function at
  * 0x001398F0) with this as its context. */
@@ -3799,52 +3673,6 @@ void leaves_glue_set_vec4_e0(void)
     guest_return(4);
 }
 
-/* 0x000D7610: exchange the value at +0x44 of the object *0x00250A5C.
- * Returns the old one. */
-#define HOLDER_250A5C_VA 0x00250A5Cu
-
-typedef struct { uint8_t unknown_0x00[0x44]; uint32_t value; } Value44;           /* +0x44 */
-_Static_assert(offsetof(Value44, value) == 0x44, "Value44 layout");
-
-static uint32_t exchange_250a5c_44(uint32_t v)
-{
-    Value44 *o = GUEST(Value44, GUEST_U32(HOLDER_250A5C_VA));
-    uint32_t old = o->value;
-    o->value = v;
-    return old;
-}
-
-void leaves_glue_exchange_250a5c_44(void)
-{
-    g_eax = exchange_250a5c_44(g_ecx);
-    g_edx = GUEST_U32(HOLDER_250A5C_VA); /* residue */
-    guest_return(0);
-}
-
-int leaves_writes_exchange_250a5c_44(GuestRange *out, int max)
-{
-    return add_write_range(out, max, 0, GUEST_U32(HOLDER_250A5C_VA) + 0x44u, 4);
-}
-
-/* 0x000D81F0: the start or the end of the context stack's span (the end
- * is computed as (end - start) + start). */
-static uint32_t global_250a9c_edge(bool start)
-{
-    const ContextStack *c = context_stack();
-    return start ? c->span_start : (c->span_end - c->span_start) + c->span_start;
-}
-
-void leaves_glue_global_250a9c_edge(void)
-{
-    bool start = (g_ecx & 0xFFu) != 0;
-    g_eax = global_250a9c_edge(start);
-    if (!start) {                        /* residue */
-        g_ecx = context_owner();
-        g_edx = context_stack()->span_start;
-    }
-    guest_return(0);
-}
-
 /* 0x000E7810: default constructor of the class with the vtable at
  * 0x0023417C. */
 #define VTABLE_23417C 0x0023417Cu
@@ -4078,30 +3906,6 @@ int leaves_writes_broadcast_to_children(GuestRange *out, int max)
     return n;
 }
 
-/* 0x0006ACC0: the object *0x002487A8 links at +0x44, when that one is
- * active; else 0. */
-#define HOLDER_2487A8_VA 0x002487A8u
-
-typedef struct { uint8_t unknown_0x00[0xC8]; uint8_t active; } ActiveC8;          /* +0xC8 */
-typedef struct { uint8_t unknown_0x00[0x44]; uint32_t link; } Link44;             /* +0x44: ActiveC8 *, may be 0 */
-_Static_assert(offsetof(ActiveC8, active) == 0xC8, "ActiveC8 layout");
-_Static_assert(offsetof(Link44, link) == 0x44, "Link44 layout");
-
-static uint32_t active_44_of_2487a8(void)
-{
-    uint32_t p = GUEST(const Link44, GUEST_U32(HOLDER_2487A8_VA))->link;
-    return p && GUEST(const ActiveC8, p)->active ? p : 0u;
-}
-
-void leaves_glue_active_44_of_2487a8(void)
-{
-    uint32_t p = GUEST(const Link44, GUEST_U32(HOLDER_2487A8_VA))->link;
-    g_eax = active_44_of_2487a8();
-    if (p)                               /* residue: the flag in cl */
-        g_ecx = (g_ecx & ~0xFFu) | GUEST(const ActiveC8, p)->active;
-    guest_return(0);
-}
-
 /* 0x000899E0: default constructor of the class with the vtable at
  * 0x0022E980. */
 #define VTABLE_22E980 0x0022E980u
@@ -4167,65 +3971,6 @@ static void init_d8380(InitD8380 *d)
 
 void leaves_glue_init_d8380(void) { init_d8380(GUEST(InitD8380, g_ecx)); g_eax = 0; guest_return(0); }
 
-/* The object *0x00250B00: flags and a byte setting. */
-#define HOLDER_250B00_VA 0x00250B00u
-
-typedef struct { uint8_t unknown_0x00[0x30]; uint32_t flags; uint8_t setting; } Settings250B00;   /* +0x30, +0x34 */
-_Static_assert(offsetof(Settings250B00, setting) == 0x34, "Settings250B00 layout");
-
-static Settings250B00 *settings_250b00(void) { return GUEST(Settings250B00, GUEST_U32(HOLDER_250B00_VA)); }
-
-/* Set bit n of its flags to on. Returns the old flags. */
-static uint32_t settings_250b00_set_bit(unsigned n, bool on)
-{
-    Settings250B00 *s = settings_250b00();
-    uint32_t old = s->flags;
-    s->flags = (old & ~(1u << n)) | ((uint32_t)on << n);
-    return old;
-}
-
-/* 0x000D9B30: bit 0 := bit 0 of ecx. al = the old bit. */
-void leaves_glue_global_250b00_bit0(void)
-{
-    uint32_t old = settings_250b00_set_bit(0, g_ecx & 1u);
-    g_eax = (g_eax & ~0xFFu) | (old & 1u);
-    guest_return(0);
-}
-
-int leaves_writes_global_250b00_30(GuestRange *out, int max)
-{
-    return add_write_range(out, max, 0, GUEST_U32(HOLDER_250B00_VA) + 0x30u, 4);
-}
-
-/* 0x000D9B50: bit 1 := bit 0 of cl. eax = old >> 1, al reduced to its
- * bit 0 (the old bit). */
-void leaves_glue_global_250b00_bit1(void)
-{
-    uint32_t old = settings_250b00_set_bit(1, g_ecx & 1u);
-    g_eax = ((old >> 1) & ~0xFFu) | ((old >> 1) & 1u);
-    guest_return(0);
-}
-
-/* 0x000D9BD0: exchange the byte setting. Returns the old one. */
-static uint8_t global_250b00_byte34(uint8_t v)
-{
-    Settings250B00 *s = settings_250b00();
-    uint8_t old = s->setting;
-    s->setting = v;
-    return old;
-}
-
-void leaves_glue_global_250b00_byte34(void)
-{
-    g_eax = (g_eax & ~0xFFu) | global_250b00_byte34((uint8_t)g_ecx);
-    guest_return(0);
-}
-
-int leaves_writes_global_250b00_34(GuestRange *out, int max)
-{
-    return add_write_range(out, max, 0, GUEST_U32(HOLDER_250B00_VA) + 0x34u, 1);
-}
-
 /* 0x000DAB00: reset to the class with the vtable at 0x00233A40: zeros and
  * bit 0 of the flags cleared. */
 #define VTABLE_233A40 0x00233A40u
@@ -4256,21 +4001,3 @@ void leaves_glue_reset_233a40(void)
     g_eax = g_ecx;
     guest_return(0);
 }
-
-/* 0x000F8230: select a value, resetting its companion when it changes. */
-#define SELECTED_285D18_VA 0x00285D18u
-
-typedef struct { uint32_t selected, companion; } Selection;
-
-static void select_285d18(uint32_t v)
-{
-    Selection *s = GUEST(Selection, SELECTED_285D18_VA);
-    if (s->selected != v) {
-        s->selected = v;
-        s->companion = 0;
-    }
-}
-
-void leaves_glue_select_285d18(void) { select_285d18(g_ecx); guest_return(0); }
-
-int leaves_writes_select_285d18(GuestRange *out, int max) { return add_write_range(out, max, 0, SELECTED_285D18_VA, 8); }
