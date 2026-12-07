@@ -158,6 +158,45 @@ shadow run at 300 s with 0 mismatches and every routine called; the negative con
 flags every call (bar the known unflaggable three); and a `DAH_READABLE=on` run reaches
 the same frame as shadow mode.
 
+## Part 8 — keeping a reimplementation possible (decided 2026-12-08)
+
+The recompile stays the goal. But readable C is also the specification a new engine
+(the OpenMW / OpenRCT2 model: our own engine, the player's own disc for every asset
+and script) would be written from, in any language, a TypeScript engine included. Such
+an engine ships none of the game's code. We don't build it now; we choose the order of
+work and what we write down so that it stays possible.
+
+**Subsystems first, in this order** (within each, Part 7's rule holds: a struct and
+every method touching it, together):
+
+1. **Disc formats**: the loaders for `blocks/*.pkg`, `*.dir`, models, textures,
+   animation, audio banks. These are the part of a reimplementation that is hardest
+   to rediscover, and the recompile needs them understood anyway.
+2. **Lua bindings**: every C function the scripts can call, its arguments and what it
+   does. The mission logic is in the disc's scripts; a JS Lua VM could run the player's
+   own copies, so the bindings are the boundary a new engine has to reproduce.
+3. **Scene graph and entities**: the node classes, transforms, the update and draw
+   order, what an entity owns.
+4. **Then the rest** by the existing rules (coverage, class by class).
+
+**What to write down, as each piece lands:**
+
+- **`docs/formats/<format>.md`**: one per disc format: the layout as a table (offset,
+  type, meaning), how it is found on the disc, what reads it. Behaviour in plain words,
+  not addresses. No game data in these files, not even short samples: they describe the
+  format; the player's disc supplies the content.
+- **`docs/lua-api.md`**: the binding catalogue: name (the string the retail XBE
+  registers), arguments, return values, effect, the readable routine behind it.
+- **Field meanings in `types/*.h`**: a comment on every field whose meaning is known,
+  and `unknown_0xNN` for the rest. The struct header is the spec, so a field's meaning
+  goes there, not only in the routine that uses it.
+- **Engine-neutral wording**: say what the code does in game terms ("the actor's
+  health"), and keep the Xbox mechanics (guest addresses, x87 rounding, the
+  pushbuffer) in the glue and in notes marked as such.
+
+**What this does not change:** the shadow harness remains the proof. A format note or a
+binding entry is written from readable code that passed it, and quotes the routine.
+
 ## Results
 
 ### Part 1 + 2: harness and first routines (2026-12-05)
