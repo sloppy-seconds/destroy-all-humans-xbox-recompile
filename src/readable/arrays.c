@@ -1,0 +1,750 @@
+/*
+ * Arrays, stacks, open-addressing tables and slot tables.
+ *
+ * Readable versions of retail routines, shadow-verified against the lifted
+ * code (see docs/readable-c-plan.md). Each routine: a readable function on
+ * typed structs, a glue that moves arguments and register residue, and the
+ * list of guest memory it may write.
+ */
+#include "readable.h"
+#include "types/globals.h"
+#include "types/nodes.h"
+#include "types/objects.h"
+#include <float.h>
+#include <stdbool.h>
+#include <string.h>
+#include "types/lists.h"
+#include "types/arrays.h"
+
+
+/* 0x00172640: the address of element i (argument) of an array of 48-byte
+ * records at this. */
+enum { RECORD48_SIZE = 48 };
+
+static uint32_t record48_address(uint32_t array, uint32_t i) { return array + i * RECORD48_SIZE; }
+
+void arrays_glue_record48_at(void) { g_eax = record48_address(g_ecx, guest_arg(0)); guest_return(4); }
+
+/* 0x000C6FE0: remove the null entries of a dword array, keeping the order.
+ * Walks from the end; each removal decrements the count, then moves the
+ * rest down one, reloading data and count at every step (kept). The array
+ * comes in eax (a register argument), and eax is unchanged. */
+static void ptr_array_compact(DwordArray *a)
+{
+    for (int32_t i = a->count - 1; i >= 0; i--) {
+        if (GUEST(uint32_t, a->data)[i] != 0)
+            continue;
+        a->count--;
+        for (int32_t j = i; j < a->count; j++)
+            GUEST(uint32_t, a->data)[j] = GUEST(uint32_t, a->data)[j + 1];
+    }
+}
+
+void arrays_glue_ptr_array_compact(void)
+{
+    ptr_array_compact(GUEST(DwordArray, g_eax));
+    guest_return(0);
+}
+
+int arrays_writes_ptr_array_compact(GuestRange *out, int max)
+{
+    int32_t count = (int32_t)GUEST_U32(g_eax + 4u);
+    int n = add_write_range(out, max, 0, g_eax + 4u, 4);
+    if (count > 0)
+        n = add_write_range(out, max, n, GUEST_U32(g_eax), (uint32_t)count * 4u);
+    return n;
+}
+
+/* 0x00123760: does the {key, value} table at +0x30 (signed count +0x34)
+ * have an entry with this key (argument 1)? The answer goes to the byte
+ * argument 0 points to; eax = that pointer. */
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    uint32_t entries;            /* +0x30  KeyValuePair[count] */
+    int32_t  count;              /* +0x34 */
+} KeyTable30;
+_Static_assert(offsetof(KeyTable30, entries) == 0x30, "KeyTable30 layout");
+
+static bool record8_contains(const KeyTable30 *t, uint32_t key)
+{
+    const KeyValuePair *e = GUEST(const KeyValuePair, t->entries);
+    for (int32_t i = 0; i < t->count; i++)
+        if (e[i].key == key)
+            return true;
+    return false;
+}
+
+void arrays_glue_record8_contains(void)
+{
+    uint32_t out = guest_arg(0);
+    *GUEST(uint8_t, out) = (uint8_t)record8_contains(GUEST(KeyTable30, g_ecx), guest_arg(1));
+    g_eax = out;
+    guest_return(8);
+}
+
+int leaves_writes_arg0_byte(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 1); }
+
+/* 0x00172630: the address of element i of an array of 32-byte records. */
+enum { RECORD32_SIZE = 32 };
+
+static uint32_t record32_address(uint32_t array, uint32_t i) { return array + i * RECORD32_SIZE; }
+
+void arrays_glue_record32_at(void) { g_eax = record32_address(g_ecx, guest_arg(0)); guest_return(4); }
+
+/* 0x0001A8A0: does slot i of a 0x70-byte slot array hold an object whose
+ * +0x20 is set? The array hangs at +0x08 of the object at +0x0C; false when
+ * the array or the slot is empty. */
+typedef struct { uint32_t object; uint8_t unknown_0x04[0x6C]; } Slot70;
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t field_0x20; } SlotObject;
+typedef struct { uint8_t unknown_0x00[8]; uint32_t slots; } SlotArrayHolder;      /* +0x08 */
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t holder; } HasSlotArray;     /* +0x0C */
+_Static_assert(sizeof(Slot70) == 0x70, "Slot70 size");
+_Static_assert(offsetof(SlotObject, field_0x20) == 0x20, "SlotObject layout");
+_Static_assert(offsetof(HasSlotArray, holder) == 0x0C, "HasSlotArray layout");
+
+static bool slot_70_has_20(const HasSlotArray *o, uint32_t i)
+{
+    uint32_t slots = GUEST(const SlotArrayHolder, o->holder)->slots, obj;
+    if (!slots)
+        return false;
+    obj = GUEST(const Slot70, slots)[i].object;
+    return obj && GUEST(const SlotObject, obj)->field_0x20;
+}
+
+void arrays_glue_slot_70_has_20(void) { g_eax = slot_70_has_20(GUEST(HasSlotArray, g_ecx), guest_arg(0)); guest_return(4); }
+
+/* 0x000F8C10: find the pair (a = ecx, b = edx) in the global pair set
+ * (*0x00285D48, see containers.c: a circular list of {next, prev, a, b}
+ * through a sentinel). Returns the pair's address (node + 8), or 0. */
+#define PAIR_SET_HOLDER_VA 0x00285D48u
+
+typedef struct { uint32_t next, prev, a, b; } PairNode;
+
+static uint32_t pair_set_find(uint32_t a, uint32_t b)
+{
+    uint32_t head = GUEST_U32(PAIR_SET_HOLDER_VA);
+    for (uint32_t n = GUEST(PairNode, head)->next; n != head; n = GUEST(PairNode, n)->next) {
+        const PairNode *p = GUEST(const PairNode, n);
+        if (p->a == a && p->b == b)
+            return n + (uint32_t)offsetof(PairNode, a);
+    }
+    return 0;
+}
+
+void arrays_glue_pair_set_find(void) { g_eax = pair_set_find(g_ecx, g_edx); guest_return(0); }
+
+/* 0x000F8DC0: the top of a global stack of dwords at 0x00285D60 whose count
+ * is its own slot 0: slot[count], or 0 when empty. */
+#define DWORD_STACK_VA 0x00285D60u
+
+static uint32_t dword_stack_top(void)
+{
+    const uint32_t *slot = GUEST(const uint32_t, DWORD_STACK_VA);
+    return slot[0] ? slot[slot[0]] : 0u;
+}
+
+void arrays_glue_dword_stack_top(void) { g_eax = dword_stack_top(); guest_return(0); }
+
+/* 0x000B97A0: look a key up in an open-addressing set of nonzero dwords.
+ * Home slot ((key >> 4) * 0x9E3779B1) & mask (a Fibonacci hash), linear
+ * probing to the first empty slot. Returns the slot index, or mask + 1 when
+ * absent. */
+typedef struct {
+    uint32_t slots;              /* +0x00  uint32_t[mask + 1] */
+    uint32_t unknown_0x04;
+    uint32_t mask;               /* +0x08  size - 1 */
+} PtrSet;
+
+static uint32_t ptr_set_find(const PtrSet *set, uint32_t key)
+{
+    const uint32_t *slot = GUEST(const uint32_t, set->slots);
+    uint32_t i = ((key >> 4) * 0x9E3779B1u) & set->mask;
+    while (slot[i] != 0) {
+        if (slot[i] == key)
+            return i;
+        i = (i + 1u) & set->mask;
+    }
+    return set->mask + 1u;
+}
+
+void arrays_glue_ptr_set_find(void) { g_eax = ptr_set_find(GUEST(PtrSet, g_ecx), guest_arg(0)); guest_return(4); }
+
+/* An open-addressing map of {key, value} pairs with a parallel array of
+ * slot flags (nonzero = free). */
+typedef struct {
+    uint32_t mask;               /* +0x00  size - 1 */
+    uint32_t entries;            /* +0x04  KeyValuePair[mask + 1] */
+    uint32_t free;               /* +0x08  uint32_t[mask + 1] */
+    uint32_t count;              /* +0x0C */
+} OpenMap;
+
+/* The first free slot from key & mask, probing linearly (no full check). */
+static uint32_t map_probe_free(const OpenMap *map, uint32_t key)
+{
+    const uint32_t *free = GUEST(const uint32_t, map->free);
+    uint32_t h = key & map->mask;
+    while (free[h] == 0)
+        h = (h + 1u) & map->mask;
+    return h;
+}
+
+/* 0x00110270: insert: take the free slot, count it, and fill the entry --
+ * unless the entry's address is null. Returns the entry's address. */
+static uint32_t map_insert(OpenMap *map, uint32_t key, uint32_t value)
+{
+    uint32_t h = map_probe_free(map, key), e;
+    map->count++;
+    GUEST(uint32_t, map->free)[h] = 0;
+    e = map->entries + h * (uint32_t)sizeof(KeyValuePair);
+    if (e) {
+        GUEST(KeyValuePair, e)->value = value;
+        GUEST(KeyValuePair, e)->key = key;
+    }
+    return e;
+}
+
+void arrays_glue_map_insert(void)
+{
+    uint32_t out = guest_arg(0), key = GUEST_U32(guest_arg(1));
+    uint32_t e = map_insert(GUEST(OpenMap, g_ecx), key, guest_arg(2));
+    GUEST_U32(out) = e;
+    if (e)
+        g_edx = key;                     /* residue */
+    g_ecx = e;
+    g_eax = out;
+    guest_return(12);
+}
+
+int arrays_writes_map_insert(GuestRange *out, int max)
+{
+    const OpenMap *map = GUEST(const OpenMap, g_ecx);
+    uint32_t h = map_probe_free(map, GUEST_U32(guest_arg(1)));
+    int n = add_write_range(out, max, 0, g_ecx + 0x0Cu, 4);
+    n = add_write_range(out, max, n, map->free + h * 4u, 4);
+    n = add_write_range(out, max, n, map->entries + h * 8u, 8);
+    return add_write_range(out, max, n, guest_arg(0), 4);
+}
+
+/* 0x000DB950: is the value among the four in the list, a -1 ending it
+ * early? *last = the last one read (left in eax under the answer). */
+typedef struct { uint8_t unknown_0x000[0xBE8]; uint32_t list[4]; } List4BE8;     /* +0xBE8 */
+_Static_assert(offsetof(List4BE8, list) == 0xBE8, "List4BE8 layout");
+
+static bool in_list4_be8(const List4BE8 *o, uint32_t key, uint32_t *last)
+{
+    for (int i = 0; i < 4; i++) {
+        *last = o->list[i];
+        if (o->list[i] == key)
+            return true;
+        if (o->list[i] == 0xFFFFFFFFu)
+            return false;
+    }
+    return false;
+}
+
+void arrays_glue_in_list4_be8(void)
+{
+    uint32_t last = g_eax;
+    bool hit = in_list4_be8(GUEST(List4BE8, g_ecx), guest_arg(0), &last);
+    g_eax = (last & ~0xFFu) | hit;
+    guest_return(4);
+}
+
+/* A counted stack of dwords whose count is its own slot 0: the top is
+ * slot[count], or 0 when empty. */
+static uint32_t counted_stack_top(const uint32_t *slot) { return slot[0] ? slot[slot[0]] : 0u; }
+
+/* 0x000FD780: the top of the counted stack at 0x00285DD0. */
+#define DWORD_STACK_DD0_VA 0x00285DD0u
+
+void arrays_glue_dword_stack_dd0_top(void)
+{
+    g_eax = counted_stack_top(GUEST(const uint32_t, DWORD_STACK_DD0_VA));
+    guest_return(0);
+}
+/* 0x000CB880: erase [first, last) (element addresses) from an array of
+ * 16-bit values: move the tail down one value at a time (data reloaded
+ * every step), count -= removed. Element counts come from byte differences
+ * shifted right arithmetically, as the original computes them. Returns the
+ * new count. */
+typedef struct {
+    uint32_t count;              /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t data;               /* +0x08  uint16_t[count] */
+} U16Array;
+
+static uint32_t u16_array_erase(U16Array *a, uint32_t first, uint32_t last)
+{
+    int32_t n = (int32_t)(a->count * 2u - last + a->data) >> 1;
+    int32_t removed = (int32_t)(last - first) >> 1;
+    int32_t at = (int32_t)(first - a->data) >> 1;
+    for (int32_t i = 0; i < n; i++) {
+        uint16_t *data = GUEST(uint16_t, a->data);
+        data[at + i] = data[at + removed + i];
+    }
+    a->count -= (uint32_t)removed;
+    return a->count;
+}
+
+void arrays_glue_u16_array_erase(void) { g_eax = u16_array_erase(GUEST(U16Array, g_ecx), guest_arg(0), guest_arg(1)); guest_return(8); }
+
+int arrays_writes_u16_array_erase(GuestRange *out, int max)
+{
+    uint32_t self = g_ecx, data = GUEST_U32(self + 8u), first = guest_arg(0), last = guest_arg(1);
+    int32_t n = (int32_t)(GUEST_U32(self) * 2u - last + data) >> 1;
+    int32_t idx = (int32_t)(first - data) >> 1;
+    int k = add_write_range(out, max, 0, self, 4);
+    if (n > 0) {
+        if (n > 6 * 256)
+            return -1;
+        k = add_write_range(out, max, k, data + (uint32_t)idx * 2u, (uint32_t)n * 2u);
+    }
+    return k;
+}
+
+/* 0x00089870: the address of entry i of the table of 16-byte entries at
+ * *0x00249AE0. */
+#define TABLE_249AE0_HOLDER 0x00249AE0u
+
+static uint32_t table_249ae0_at(uint32_t i) { return GUEST_U32(TABLE_249AE0_HOLDER) + i * (uint32_t)sizeof(Vec4Bits); }
+
+void arrays_glue_table_249ae0_at(void)
+{
+    g_eax = table_249ae0_at(g_ecx);
+    g_ecx = GUEST_U32(TABLE_249AE0_HOLDER);  /* residue */
+    guest_return(0);
+}
+
+/* 0x00089850: is the index in [0, 3)? */
+static bool index_below_3(int32_t i) { return i >= 0 && i < 3; }
+
+void arrays_glue_index_below_3(void) { g_eax = index_below_3((int32_t)g_ecx); guest_return(0); }
+
+/* 0x0004F6B0: select the 16-byte entry with the key (its first dword).
+ * Returns whether it was found; *reached = the index the search reached. */
+typedef struct {
+    uint32_t data;               /* +0x00  Vec4Bits[count], key first */
+    uint32_t count;              /* +0x04 */
+    uint32_t unknown_0x08[2];
+    uint32_t selected;           /* +0x10 */
+} KeyedArray16;
+_Static_assert(offsetof(KeyedArray16, selected) == 0x10, "KeyedArray16 layout");
+
+static bool select_keyed16(KeyedArray16 *a, uint32_t key, uint32_t *reached)
+{
+    uint32_t i = 0;
+    if (a->count) {
+        do {
+            if (GUEST(const Vec4Bits, a->data)[i].v[0] == key) {
+                a->selected = a->data + i * (uint32_t)sizeof(Vec4Bits);
+                *reached = i;
+                return true;
+            }
+            i++;
+        } while (i < a->count);
+    }
+    *reached = i;
+    return false;
+}
+
+void arrays_glue_select_keyed16(void)
+{
+    KeyedArray16 *a = GUEST(KeyedArray16, g_ecx);
+    uint32_t i, count = a->count;
+    bool found = select_keyed16(a, guest_arg(0), &i);
+    g_edx = count ? a->data + i * 16u : 0u;                 /* residue */
+    g_eax = found ? (a->selected & ~0xFFu) | 1u : i & ~0xFFu;
+    guest_return(4);
+}
+
+int arrays_writes_ecx_10_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x10u, 4); }
+
+/* 0x000CE5C0: store a value in the first free (-1) of 256 slots -- or, when
+ * none is free, in the dword just past them (kept). Returns the index. */
+typedef struct {
+    uint8_t  unknown_0x0000[0x2C04];
+    uint32_t slot[256 + 1];      /* +0x2C04  [256]: the dword past them */
+} FreeSlots;
+_Static_assert(offsetof(FreeSlots, slot) == 0x2C04, "FreeSlots layout");
+
+static uint32_t free_slot_2c04(const FreeSlots *o)
+{
+    uint32_t i = 0;
+    while (i < 256u && o->slot[i] != 0xFFFFFFFFu)
+        i++;
+    return i;
+}
+
+static uint32_t store_in_free_slot(FreeSlots *o, uint32_t value)
+{
+    uint32_t i = free_slot_2c04(o);
+    o->slot[i] = value;
+    return i;
+}
+
+void arrays_glue_store_in_free_slot(void)
+{
+    g_edx = guest_arg(0);                /* residue */
+    g_eax = store_in_free_slot(GUEST(FreeSlots, g_ecx), g_edx);
+    guest_return(4);
+}
+
+int arrays_writes_store_in_free_slot(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 0x2C04u + 4u * free_slot_2c04(GUEST(FreeSlots, g_ecx)), 4);
+}
+/* 0x000B9690: element (offset + i) of a dword array viewed through an
+ * offset. The array object keeps its data after a one-dword header. */
+typedef struct { uint32_t header; uint32_t data[]; } DwordBlock;
+typedef struct {
+    uint32_t array;              /* +0x00  DwordBlock * */
+    uint32_t unknown_0x04;
+    uint32_t offset;             /* +0x08 */
+} OffsetView;
+
+static uint32_t array_at_offset(const OffsetView *v, uint32_t i)
+{
+    return GUEST(const DwordBlock, v->array)->data[v->offset + i];
+}
+
+void arrays_glue_array_at_offset(void)
+{
+    const OffsetView *v = GUEST(OffsetView, g_ecx);
+    uint32_t i = guest_arg(0);
+    g_eax = array_at_offset(v, i);
+    g_ecx = v->array;                    /* residue */
+    guest_return(4);
+}
+
+/* 0x000BB0F0: zero the slot holding a value in the dword array at +0x60;
+ * when absent, the dword just before the array is zeroed (kept). Returns
+ * the index or -1. */
+typedef struct { uint8_t unknown_0x00[0x60]; DwordArray values; } HasValues60;    /* +0x60 */
+_Static_assert(offsetof(HasValues60, values) == 0x60, "HasValues60 layout");
+
+static int32_t find_dword(const DwordArray *a, uint32_t v)
+{
+    const uint32_t *data = GUEST(const uint32_t, a->data);
+    for (int32_t i = 0; i < a->count; i++)
+        if (data[i] == v)
+            return i;
+    return -1;
+}
+
+static int32_t clear_dword_60(DwordArray *a, uint32_t v)
+{
+    int32_t i = find_dword(a, v);
+    GUEST(uint32_t, a->data)[i] = 0;
+    return i;
+}
+
+void arrays_glue_clear_dword_60(void)
+{
+    DwordArray *a = &GUEST(HasValues60, g_ecx)->values;
+    int32_t i = clear_dword_60(a, guest_arg(0));
+    if (i < 0)
+        g_edx = a->data;                 /* residue */
+    g_eax = (uint32_t)i;
+    guest_return(4);
+}
+
+int arrays_writes_clear_dword_60(GuestRange *out, int max)
+{
+    const DwordArray *a = &GUEST(HasValues60, g_ecx)->values;
+    return add_write_range(out, max, 0, a->data + 4u * (uint32_t)find_dword(a, guest_arg(0)), 4);
+}
+
+/* 0x0007DED0: set the value of one 0x70-byte record, in this object's
+ * record set and -- when mirrored -- in the mirror's too (the mirror's
+ * first). Each value goes through an x87 load/store. */
+typedef struct { uint8_t unknown_0x00[0x10]; float value; uint8_t unknown_0x14[0x5C]; } Rec70;
+typedef struct { uint32_t unknown_0x00[2]; uint32_t records; } Rec70Set;           /* +0x08: Rec70[], may be 0 */
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t set; } Rec70Holder;          /* +0x28: Rec70Set * */
+typedef struct {
+    uint8_t  unknown_0x000[0x28];
+    uint32_t set;                /* +0x28  Rec70Set * */
+    uint8_t  unknown_0x02C[0x2EC - 0x2C];
+    uint32_t mirror;             /* +0x2EC Rec70Holder * */
+    uint8_t  unknown_0x2F0[0x0C];
+    uint32_t mirrored;           /* +0x2FC */
+} Rec70Owner;
+_Static_assert(sizeof(Rec70) == 0x70, "Rec70 size");
+_Static_assert(offsetof(Rec70Owner, mirror) == 0x2EC, "Rec70Owner layout");
+_Static_assert(offsetof(Rec70Owner, mirrored) == 0x2FC, "Rec70Owner layout");
+
+static uint32_t rec70_mirror_records(const Rec70Owner *o)
+{
+    if (!o->mirrored)
+        return 0;
+    return GUEST(const Rec70Set, GUEST(const Rec70Holder, o->mirror)->set)->records;
+}
+
+static uint32_t rec70_records(const Rec70Owner *o) { return GUEST(const Rec70Set, o->set)->records; }
+
+static void set_rec70_10(const Rec70Owner *o, uint32_t idx, float v)
+{
+    uint32_t mirror = rec70_mirror_records(o), own;
+    if (mirror)
+        GUEST(Rec70, mirror)[idx].value = x87_float_copy(v);
+    own = rec70_records(o);
+    if (own)
+        GUEST(Rec70, own)[idx].value = x87_float_copy(v);
+}
+
+void arrays_glue_set_rec70_10(void)
+{
+    const Rec70Owner *o = GUEST(Rec70Owner, g_ecx);
+    uint32_t idx = guest_arg(1);
+    set_rec70_10(o, idx, *GUEST(float, g_esp + 4u));
+    g_ecx = o->set;                      /* residue: the set, its records, the offset */
+    g_eax = rec70_records(o);
+    g_edx = g_eax ? idx * (uint32_t)sizeof(Rec70) : idx;
+    guest_return(8);
+}
+
+int arrays_writes_set_rec70_10(GuestRange *out, int max)
+{
+    const Rec70Owner *o = GUEST(Rec70Owner, g_ecx);
+    uint32_t idx = guest_arg(1), a = rec70_mirror_records(o), b = rec70_records(o);
+    int n = 0;
+    if (a)
+        n = add_write_range(out, max, n, idx * 0x70u + a + 0x10u, 4);
+    if (b)
+        n = add_write_range(out, max, n, idx * 0x70u + b + 0x10u, 4);
+    return n;
+}
+
+/* 0x000E33D0: insert into an OpenMap (batch 13), key and value passed by
+ * reference: take the first free slot from key & mask, count it, and fill
+ * the entry -- unless its address is null. Returns the entry's address. */
+static uint32_t hash_insert(OpenMap *map, const uint32_t *key, const uint32_t *value)
+{
+    uint32_t i = map_probe_free(map, *key), e;
+    map->count++;
+    GUEST(uint32_t, map->free)[i] = 0;
+    e = map->entries + i * (uint32_t)sizeof(KeyValuePair);
+    if (e) {
+        GUEST(KeyValuePair, e)->key = *key;
+        GUEST(KeyValuePair, e)->value = *value;
+    }
+    return e;
+}
+
+void arrays_glue_hash_insert(void)
+{
+    uint32_t out = guest_arg(0), vp = guest_arg(2);
+    uint32_t e = hash_insert(GUEST(OpenMap, g_ecx), GUEST(const uint32_t, guest_arg(1)), GUEST(const uint32_t, vp));
+    GUEST_U32(out) = e;
+    if (e)
+        g_edx = GUEST_U32(vp);           /* residue */
+    g_ecx = e;
+    g_eax = out;
+    guest_return(12);
+}
+
+int arrays_writes_hash_insert(GuestRange *out, int max)
+{
+    const OpenMap *map = GUEST(const OpenMap, g_ecx);
+    uint32_t i = map_probe_free(map, GUEST_U32(guest_arg(1)));
+    uint32_t e = map->entries + i * 8u;
+    int n = add_write_range(out, max, 0, g_ecx + 0x0Cu, 4);
+    n = add_write_range(out, max, n, map->free + 4u * i, 4);
+    if (e)
+        n = add_write_range(out, max, n, e, 8);
+    return add_write_range(out, max, n, guest_arg(0), 4);
+}
+
+/* 0x000FF340: push {owner, value} onto a ten-deep stack of 12-byte records.
+ * Returns the record's address, or 0 when full. */
+typedef struct { uint32_t owner, value, unknown_0x08; } Rec12;
+typedef struct {
+    uint32_t owner;              /* +0x00 */
+    uint8_t  unknown_0x04[0x178];
+    uint32_t count;              /* +0x17C */
+    Rec12    stack[10];          /* +0x180 */
+} Rec12Stack;
+_Static_assert(offsetof(Rec12Stack, count) == 0x17C, "Rec12Stack layout");
+_Static_assert(offsetof(Rec12Stack, stack) == 0x180, "Rec12Stack layout");
+
+static uint32_t push_rec12(Rec12Stack *s, uint32_t s_va, uint32_t value)
+{
+    uint32_t n = s->count;
+    if (n >= 10u)
+        return 0;
+    s->stack[n].owner = s->owner;
+    s->stack[n].value = value;
+    s->count = n + 1u;
+    return s_va + (uint32_t)offsetof(Rec12Stack, stack) + n * (uint32_t)sizeof(Rec12);
+}
+
+void arrays_glue_push_rec12(void)
+{
+    Rec12Stack *s = GUEST(Rec12Stack, g_ecx);
+    g_eax = push_rec12(s, g_ecx, guest_arg(0));
+    if (g_eax)
+        g_edx = s->count;                /* residue */
+    guest_return(4);
+}
+
+int arrays_writes_push_rec12(GuestRange *out, int max)
+{
+    uint32_t n = GUEST_U32(g_ecx + 0x17Cu);
+    if (n >= 10u)
+        return 0;
+    return add_write_range(out, max, 0, g_ecx + 0x17Cu, 4u + n * 12u + 8u);
+}
+
+/* 0x000CE870: how many entries of table i are in use. A table is {last
+ * index, then 8-byte entries whose first dword is nonzero when used}. */
+typedef struct { uint32_t used; uint32_t value; } UseEntry;
+typedef struct { int32_t last; UseEntry entry[]; } UseTable;
+typedef struct { uint8_t unknown_0x0000[0x3404]; uint32_t table[]; } UseTables;     /* +0x3404: UseTable *, may be 0 */
+_Static_assert(offsetof(UseTables, table) == 0x3404, "UseTables layout");
+
+static uint32_t count_used_3404(const UseTables *o, uint32_t i)
+{
+    const UseTable *t;
+    uint32_t r = 0;
+    if (!o->table[i])
+        return 0;
+    t = GUEST(const UseTable, o->table[i]);
+    for (int32_t k = 0; k < (int32_t)((uint32_t)t->last + 1u); k++)
+        if (t->entry[k].used)
+            r++;
+    return r;
+}
+
+void arrays_glue_count_used_3404(void)
+{
+    const UseTables *o = GUEST(UseTables, g_ecx);
+    uint32_t i = guest_arg(0);
+    g_eax = count_used_3404(o, i);
+    g_edx = o->table[i];                 /* residue */
+    guest_return(4);
+}
+
+/* 0x000D9C00: entry i (1..9) of the table at 0x00250B28; any other index
+ * gives entry 1. */
+#define TABLE_250B28_VA 0x00250B28u
+
+static uint32_t table_250b28_at(uint32_t i)
+{
+    return GUEST(const uint32_t, TABLE_250B28_VA)[i >= 1u && i <= 9u ? i : 1u];
+}
+
+void arrays_glue_table_250b28_at(void) { g_eax = table_250b28_at(g_ecx); guest_return(0); }
+
+/* 0x0012FB20: the value paired with a key: the key's index among the keys
+ * selects from the values. 0 when absent. */
+typedef struct {
+    uint8_t    unknown_0x00[0x48];
+    DwordArray keys;             /* +0x48 */
+    uint8_t    unknown_0x50[0x38];
+    uint32_t   values;           /* +0x88  uint32_t[] */
+} PairedArrays;
+_Static_assert(offsetof(PairedArrays, keys) == 0x48, "PairedArrays layout");
+_Static_assert(offsetof(PairedArrays, values) == 0x88, "PairedArrays layout");
+
+static uint32_t lookup_paired_48(const PairedArrays *o, uint32_t key)
+{
+    int32_t i = find_dword(&o->keys, key);
+    return i < 0 ? 0u : GUEST(const uint32_t, o->values)[i];
+}
+
+void arrays_glue_lookup_paired_48(void)
+{
+    const PairedArrays *o = GUEST(PairedArrays, g_ecx);
+    uint32_t key = guest_arg(0);
+    g_eax = lookup_paired_48(o, key);
+    guest_return(4);
+}
+
+/* 0x0005AEA0: erase [first, last) -- element addresses -- from an inline
+ * array of 8-byte elements: the tail moves down. Counts come from byte
+ * differences shifted right arithmetically (as in u16_array_erase).
+ * Returns the new count. */
+typedef struct { uint32_t a, b; } Element8;
+typedef struct { uint32_t count; Element8 element[]; } InlineArray8;
+
+static uint32_t array8_erase(InlineArray8 *a, uint32_t a_va, uint32_t first, uint32_t last)
+{
+    uint32_t elements = a_va + (uint32_t)offsetof(InlineArray8, element);
+    int32_t after = (int32_t)(a->count * 8u + elements - last) >> 3;
+    int32_t removed = (int32_t)(last - first) >> 3;
+    int32_t at = (int32_t)(first - elements) >> 3;
+    for (int32_t k = 0; k < after; k++)
+        a->element[at + k] = a->element[at + removed + k];
+    a->count -= (uint32_t)removed;
+    return a->count;
+}
+
+void arrays_glue_array8_erase(void)
+{
+    g_eax = array8_erase(GUEST(InlineArray8, g_ecx), g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int arrays_writes_array8_erase(GuestRange *out, int max)
+{
+    uint32_t a = g_ecx, first = guest_arg(0), last = guest_arg(1);
+    int32_t n = (int32_t)(GUEST_U32(a) * 8u - last + a + 4u) >> 3;
+    int32_t idx = (int32_t)(first - a - 4u) >> 3;
+    int k = add_write_range(out, max, 0, a, 4);
+    if (n > 0) {
+        if (n > 6 * 64)
+            return -1;
+        k = add_write_range(out, max, k, a + (uint32_t)idx * 8u + 4u, (uint32_t)n * 8u);
+    }
+    return k;
+}
+
+/* 0x00096930: binary search of a sorted inline array of dwords, unsigned.
+ * Returns the element's address, or the end. */
+typedef struct { int32_t count; uint32_t value[]; } InlineDwords;
+
+static uint32_t bsearch_u32(const InlineDwords *a, uint32_t a_va, uint32_t key)
+{
+    int32_t lo = 0, hi = a->count - 1, found = a->count;
+    while (lo <= hi) {
+        int32_t mid = (lo + hi) / 2;
+        if (a->value[mid] > key) {
+            hi = mid - 1;
+        } else if (a->value[mid] < key) {
+            lo = mid + 1;
+        } else {
+            found = mid;
+            break;
+        }
+    }
+    return a_va + (uint32_t)offsetof(InlineDwords, value) + 4u * (uint32_t)found;
+}
+
+void arrays_glue_bsearch_u32(void)
+{
+    uint32_t out = guest_arg(0);
+    GUEST_U32(out) = bsearch_u32(GUEST(InlineDwords, g_ecx), g_ecx, GUEST_U32(guest_arg(1)));
+    g_eax = out;
+    guest_return(8);
+}
+
+/* 0x000B9660: the index of the first nonzero entry, or last + 1 when all
+ * are zero (0 when the array is empty: last < 0). */
+typedef struct { uint32_t data; uint32_t unknown_0x04; int32_t last; } LastIndexed;   /* data: uint32_t[] */
+
+static int32_t first_nonzero_index(const LastIndexed *a)
+{
+    const uint32_t *data = GUEST(const uint32_t, a->data);
+    int32_t i;
+    for (i = 0; i <= a->last; i++)
+        if (data[i] != 0)
+            break;
+    return a->last < 0 ? 0 : i;
+}
+
+void arrays_glue_first_nonzero_index(void)
+{
+    const LastIndexed *a = GUEST(LastIndexed, g_ecx);
+    int32_t i = first_nonzero_index(a);
+    g_eax = (uint32_t)i;
+    guest_return(0);
+}

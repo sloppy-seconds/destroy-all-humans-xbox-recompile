@@ -587,7 +587,7 @@ void leaves_glue_point_in_limits(void);
 void sub_000E65A0(void);
 void leaves_glue_handle_in_use(void);
 void sub_00172640(void);
-void leaves_glue_record48_at(void);
+void arrays_glue_record48_at(void);
 void sub_00011630(void);
 void leaves_glue_child_10_set_2c(void);
 int leaves_writes_child_10_set_2c(GuestRange *, int);
@@ -595,10 +595,10 @@ void sub_00011F40(void);
 void leaves_glue_child_28_set_48(void);
 int leaves_writes_child_28_set_48(GuestRange *, int);
 void sub_000C6FE0(void);
-void leaves_glue_ptr_array_compact(void);
-int leaves_writes_ptr_array_compact(GuestRange *, int);
+void arrays_glue_ptr_array_compact(void);
+int arrays_writes_ptr_array_compact(GuestRange *, int);
 void sub_00123760(void);
-void leaves_glue_record8_contains(void);
+void arrays_glue_record8_contains(void);
 int leaves_writes_arg0_byte(GuestRange *, int);
 void sub_000B8C00(void);
 void leaves_glue_mat34_rotate_vec(void);
@@ -621,7 +621,7 @@ int leaves_writes_ecx_10_16(GuestRange *, int);
 void sub_0004F6F0(void);
 void leaves_glue_kind_d8_is_not_f1be7e52(void);
 void sub_00172630(void);
-void leaves_glue_record32_at(void);
+void arrays_glue_record32_at(void);
 void sub_000FF180(void);
 void leaves_glue_record_248_float_14c(void);
 void sub_000B8B80(void);
@@ -637,7 +637,7 @@ void sub_00017ED0(void);
 void leaves_glue_timer_then_drive(void);
 int leaves_writes_ecx_12(GuestRange *, int);
 void sub_0001A8A0(void);
-void leaves_glue_slot_70_has_20(void);
+void arrays_glue_slot_70_has_20(void);
 void sub_000E6410(void);
 void leaves_glue_handle_add_use(void);
 int leaves_writes_handle_add_use(GuestRange *, int);
@@ -659,7 +659,7 @@ void leaves_glue_bits_interleave(void);
 void sub_000D3020(void);
 void leaves_glue_nonzero_0c(void);
 void sub_000F8C10(void);
-void leaves_glue_pair_set_find(void);
+void arrays_glue_pair_set_find(void);
 void sub_000B7650(void);
 void leaves_glue_gather_tagged_points(void);
 int leaves_writes_tagged_points(GuestRange *, int);
@@ -682,7 +682,7 @@ void sub_0009B7A0(void);
 void leaves_glue_handle_10_set_2c(void);
 int leaves_writes_handle_10_set_2c(GuestRange *, int);
 void sub_000F8DC0(void);
-void leaves_glue_dword_stack_top(void);
+void arrays_glue_dword_stack_top(void);
 void sub_00013D30(void);
 void leaves_glue_is_one_of_six_ids(void);
 void sub_000A7080(void);
@@ -691,7 +691,7 @@ int leaves_writes_ecx_12b(GuestRange *, int);
 void sub_000B9700(void);
 void leaves_glue_le_field_8(void);
 void sub_000B97A0(void);
-void leaves_glue_ptr_set_find(void);
+void arrays_glue_ptr_set_find(void);
 void sub_000C80F0(void);
 void leaves_glue_mat34_transpose3(void);
 void sub_000F1800(void);
@@ -851,10 +851,10 @@ void sub_000E5A40(void);
 void leaves_glue_set_scale_2d(void);
 int leaves_writes_ecx_20_20(GuestRange *, int);
 void sub_00110270(void);
-void leaves_glue_map_insert(void);
-int leaves_writes_map_insert(GuestRange *, int);
+void arrays_glue_map_insert(void);
+int arrays_writes_map_insert(GuestRange *, int);
 void sub_000DB950(void);
-void leaves_glue_in_list4_be8(void);
+void arrays_glue_in_list4_be8(void);
 void sub_000B9BC0(void);
 void leaves_glue_memcpy_cdecl(void);
 int leaves_writes_memcpy_cdecl(GuestRange *, int);
@@ -873,7 +873,7 @@ void leaves_glue_not_next_index(void);
 void sub_000667E0(void);
 void leaves_glue_is_one_of_three_ids(void);
 void sub_000FD780(void);
-void leaves_glue_dword_stack_dd0_top(void);
+void arrays_glue_dword_stack_dd0_top(void);
 void sub_000F8110(void);
 void leaves_glue_bitstream_read(void);
 int leaves_writes_ecx_5(GuestRange *, int);
@@ -890,8 +890,8 @@ void sub_000DE520(void);
 void leaves_glue_node_activate(void);
 int leaves_writes_node_activate(GuestRange *, int);
 void sub_000CB880(void);
-void leaves_glue_u16_array_erase(void);
-int leaves_writes_u16_array_erase(GuestRange *, int);
+void arrays_glue_u16_array_erase(void);
+int arrays_writes_u16_array_erase(GuestRange *, int);
 void sub_00021490(void);
 void leaves_glue_flag_4c_if_zero(void);
 int leaves_writes_ecx_4c_4(GuestRange *, int);
@@ -952,9 +952,9 @@ void sub_000C0A40(void);
 void leaves_glue_set_vec4_40(void);
 int leaves_writes_ecx_40_16(GuestRange *, int);
 void sub_00089870(void);
-void leaves_glue_table_249ae0_at(void);
+void arrays_glue_table_249ae0_at(void);
 void sub_00089850(void);
-void leaves_glue_index_below_3(void);
+void arrays_glue_index_below_3(void);
 void sub_0010C4D0(void);
 void lists_glue_construct_two_lists(void);
 int lists_writes_ecx_30b(GuestRange *, int);
@@ -992,8 +992,8 @@ void sub_00035760(void);
 void leaves_glue_construct_owner_12(void);
 int leaves_writes_ecx_12x(GuestRange *, int);
 void sub_0004F6B0(void);
-void leaves_glue_select_keyed16(void);
-int leaves_writes_ecx_10_4(GuestRange *, int);
+void arrays_glue_select_keyed16(void);
+int arrays_writes_ecx_10_4(GuestRange *, int);
 void sub_000D09B0(void);
 void leaves_glue_slot_2789b0_from_handle(void);
 void sub_00107960(void);
@@ -1002,15 +1002,15 @@ void sub_00164B50(void);
 void leaves_glue_construct_23a2d8(void);
 int leaves_writes_ecx_64(GuestRange *, int);
 void sub_000CE5C0(void);
-void leaves_glue_store_in_free_slot(void);
-int leaves_writes_store_in_free_slot(GuestRange *, int);
+void arrays_glue_store_in_free_slot(void);
+int arrays_writes_store_in_free_slot(GuestRange *, int);
 void sub_000B9AA0(void);
 void leaves_glue_strcmp_b9aa0(void);
 void sub_000F8CF0(void);
 void lists_glue_list_erase_range(void);
 int lists_writes_list_erase_range(GuestRange *, int);
 void sub_000B9690(void);
-void leaves_glue_array_at_offset(void);
+void arrays_glue_array_at_offset(void);
 void sub_000C0330(void);
 void leaves_glue_get_pair_60(void);
 int leaves_writes_arg0_32(GuestRange *, int);
@@ -1045,8 +1045,8 @@ void sub_000B9350(void);
 void leaves_glue_construct_23109c(void);
 int leaves_writes_ecx_28b(GuestRange *, int);
 void sub_000BB0F0(void);
-void leaves_glue_clear_dword_60(void);
-int leaves_writes_clear_dword_60(GuestRange *, int);
+void arrays_glue_clear_dword_60(void);
+int arrays_writes_clear_dword_60(GuestRange *, int);
 void sub_000DA800(void);
 void leaves_glue_block_usable_size(void);
 void sub_000E63C0(void);
@@ -1085,8 +1085,8 @@ void sub_000B9BF0(void);
 void leaves_glue_memset_b9bf0(void);
 int leaves_writes_memset_b9bf0(GuestRange *, int);
 void sub_0007DED0(void);
-void leaves_glue_set_rec70_10(void);
-int leaves_writes_set_rec70_10(GuestRange *, int);
+void arrays_glue_set_rec70_10(void);
+int arrays_writes_set_rec70_10(GuestRange *, int);
 void sub_0003A4B0(void);
 void leaves_glue_construct_228a40(void);
 int leaves_writes_ecx_12c(GuestRange *, int);
@@ -1116,8 +1116,8 @@ void lists_glue_list_44_find_2c(void);
 void sub_00021380(void);
 void leaves_glue_wrap_21380(void);
 void sub_000E33D0(void);
-void leaves_glue_hash_insert(void);
-int leaves_writes_hash_insert(GuestRange *, int);
+void arrays_glue_hash_insert(void);
+int arrays_writes_hash_insert(GuestRange *, int);
 void sub_000DB5E0(void);
 void leaves_glue_mode16_handlers(void);
 int leaves_writes_mode16_handlers(GuestRange *, int);
@@ -1145,8 +1145,8 @@ void leaves_glue_construct_2348f0(void);
 void sub_00146070(void);
 void leaves_glue_init_empty_sentinel(void);
 void sub_000FF340(void);
-void leaves_glue_push_rec12(void);
-int leaves_writes_push_rec12(GuestRange *, int);
+void arrays_glue_push_rec12(void);
+int arrays_writes_push_rec12(GuestRange *, int);
 void sub_0002E9D0(void);
 void leaves_glue_is_one_of_eight_ids(void);
 
@@ -1276,7 +1276,7 @@ void sub_00097B30(void);
 void leaves_glue_attach_source_2c(void);
 int leaves_writes_ecx_2c_11(GuestRange *, int);
 void sub_000CE870(void);
-void leaves_glue_count_used_3404(void);
+void arrays_glue_count_used_3404(void);
 void sub_000E0BB0(void);
 void leaves_glue_project_linear(void);
 int leaves_writes_arg1_8(GuestRange *, int);
@@ -1310,7 +1310,7 @@ void sub_000D1DC0(void);
 void leaves_glue_retarget_masked(void);
 int leaves_writes_ecx_91c_a0(GuestRange *, int);
 void sub_000D9C00(void);
-void leaves_glue_table_250b28_at(void);
+void arrays_glue_table_250b28_at(void);
 void sub_000DABA0(void);
 void leaves_glue_exchange_18(void);
 int leaves_writes_ecx_18_4(GuestRange *, int);
@@ -1328,7 +1328,7 @@ void sub_00117420(void);
 void lists_glue_list_erase_pooled(void);
 int lists_writes_list_erase_pooled(GuestRange *, int);
 void sub_0012FB20(void);
-void leaves_glue_lookup_paired_48(void);
+void arrays_glue_lookup_paired_48(void);
 void sub_00165540(void);
 void leaves_glue_copy_construct_23a35c(void);
 int leaves_writes_copy_construct_23a35c(GuestRange *, int);
@@ -1347,8 +1347,8 @@ void sub_00059530(void);
 void leaves_glue_flags_10_update(void);
 int leaves_writes_ecx_10_4b(GuestRange *, int);
 void sub_0005AEA0(void);
-void leaves_glue_array8_erase(void);
-int leaves_writes_array8_erase(GuestRange *, int);
+void arrays_glue_array8_erase(void);
+int arrays_writes_array8_erase(GuestRange *, int);
 void sub_000824D0(void);
 void leaves_glue_construct_22d5e8(void);
 int leaves_writes_ecx_6c(GuestRange *, int);
@@ -1359,12 +1359,12 @@ void sub_0008B3A0(void);
 void lists_glue_fixed_pools_init(void);
 int lists_writes_ecx_3a40_4c(GuestRange *, int);
 void sub_00096930(void);
-void leaves_glue_bsearch_u32(void);
+void arrays_glue_bsearch_u32(void);
 void sub_00097C00(void);
 void leaves_glue_clear_34_37(void);
 int leaves_writes_ecx_34_4(GuestRange *, int);
 void sub_000B9660(void);
-void leaves_glue_first_nonzero_index(void);
+void arrays_glue_first_nonzero_index(void);
 void sub_000BB6E0(void);
 void leaves_glue_set_vec4_e0(void);
 void sub_000D7610(void);
@@ -1687,11 +1687,11 @@ static const ReadableRoutine k_routines[] = {
     { 0x000E8640u, "command_push4", sub_000E8640, leaves_glue_command_push4, RET_INT, leaves_writes_command_push4 },
     { 0x000F88F0u, "point_in_limits", sub_000F88F0, leaves_glue_point_in_limits, RET_INT, leaves_writes_none },
     { 0x000E65A0u, "handle_in_use", sub_000E65A0, leaves_glue_handle_in_use, RET_INT, leaves_writes_none },
-    { 0x00172640u, "record48_at", sub_00172640, leaves_glue_record48_at, RET_INT, leaves_writes_none },
+    { 0x00172640u, "record48_at", sub_00172640, arrays_glue_record48_at, RET_INT, leaves_writes_none },
     { 0x00011630u, "child_10_set_2c", sub_00011630, leaves_glue_child_10_set_2c, RET_INT, leaves_writes_child_10_set_2c },
     { 0x00011F40u, "child_28_set_48", sub_00011F40, leaves_glue_child_28_set_48, RET_INT, leaves_writes_child_28_set_48 },
-    { 0x000C6FE0u, "ptr_array_compact", sub_000C6FE0, leaves_glue_ptr_array_compact, RET_VOID, leaves_writes_ptr_array_compact },
-    { 0x00123760u, "record8_contains", sub_00123760, leaves_glue_record8_contains, RET_INT, leaves_writes_arg0_byte },
+    { 0x000C6FE0u, "ptr_array_compact", sub_000C6FE0, arrays_glue_ptr_array_compact, RET_VOID, arrays_writes_ptr_array_compact },
+    { 0x00123760u, "record8_contains", sub_00123760, arrays_glue_record8_contains, RET_INT, leaves_writes_arg0_byte },
     { 0x000B8C00u, "mat34_rotate_vec", sub_000B8C00, leaves_glue_mat34_rotate_vec, RET_INT, leaves_writes_ecx_16 },
     { 0x000FDB40u, "list20_append", sub_000FDB40, lists_glue_list20_append, RET_INT, lists_writes_list20_append },
     { 0x00123640u, "set_direction_and_scalar", sub_00123640, leaves_glue_set_direction_and_scalar, RET_INT, leaves_writes_ecx_8_20 },
@@ -1699,13 +1699,13 @@ static const ReadableRoutine k_routines[] = {
     { 0x0004F710u, "kind_d8_is_one_of_two", sub_0004F710, leaves_glue_kind_d8_is_one_of_two, RET_INT, leaves_writes_none },
     { 0x0018A4E0u, "set_vec4_10", sub_0018A4E0, leaves_glue_set_vec4_10, RET_INT, leaves_writes_ecx_10_16 },
     { 0x0004F6F0u, "kind_d8_is_not_f1be7e52", sub_0004F6F0, leaves_glue_kind_d8_is_not_f1be7e52, RET_INT, leaves_writes_none },
-    { 0x00172630u, "record32_at", sub_00172630, leaves_glue_record32_at, RET_INT, leaves_writes_none },
+    { 0x00172630u, "record32_at", sub_00172630, arrays_glue_record32_at, RET_INT, leaves_writes_none },
     { 0x000FF180u, "record_248_float_14c", sub_000FF180, leaves_glue_record_248_float_14c, RET_ST0, leaves_writes_none },
     { 0x000B8B80u, "mat4_point_to_local", sub_000B8B80, leaves_glue_mat4_point_to_local, RET_INT, leaves_writes_ecx_16 },
     { 0x0006DC80u, "cooldown_elapsed", sub_0006DC80, leaves_glue_cooldown_elapsed, RET_INT, leaves_writes_ecx_58_4 },
     { 0x0005BC30u, "blend_toward", sub_0005BC30, leaves_glue_blend_toward, RET_INT, leaves_writes_ecx_8 },
     { 0x00017ED0u, "timer_then_drive", sub_00017ED0, leaves_glue_timer_then_drive, RET_INT, leaves_writes_ecx_12 },
-    { 0x0001A8A0u, "slot_70_has_20", sub_0001A8A0, leaves_glue_slot_70_has_20, RET_INT, leaves_writes_none },
+    { 0x0001A8A0u, "slot_70_has_20", sub_0001A8A0, arrays_glue_slot_70_has_20, RET_INT, leaves_writes_none },
     { 0x000E6410u, "handle_add_use", sub_000E6410, leaves_glue_handle_add_use, RET_INT, leaves_writes_handle_add_use },
     { 0x000F4670u, "segment_cross_height", sub_000F4670, leaves_glue_segment_cross_height, RET_INT, leaves_writes_segment_cross_height },
     { 0x000B0D20u, "lerp", sub_000B0D20, leaves_glue_lerp, RET_ST0, leaves_writes_none },
@@ -1714,7 +1714,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000E2B90u, "clamp_sum_to_count", sub_000E2B90, leaves_glue_clamp_sum_to_count, RET_INT, leaves_writes_none },
     { 0x000E6720u, "bits_interleave", sub_000E6720, leaves_glue_bits_interleave, RET_INT, leaves_writes_none },
     { 0x000D3020u, "nonzero_0c", sub_000D3020, leaves_glue_nonzero_0c, RET_INT, leaves_writes_none },
-    { 0x000F8C10u, "pair_set_find", sub_000F8C10, leaves_glue_pair_set_find, RET_INT, leaves_writes_none },
+    { 0x000F8C10u, "pair_set_find", sub_000F8C10, arrays_glue_pair_set_find, RET_INT, leaves_writes_none },
     { 0x000B7650u, "gather_tagged_points", sub_000B7650, leaves_glue_gather_tagged_points, RET_INT, leaves_writes_tagged_points },
     { 0x000A7050u, "copy_20", sub_000A7050, leaves_glue_copy_20, RET_INT, leaves_writes_ecx_20 },
     { 0x000B7120u, "scaled_tagged_points", sub_000B7120, leaves_glue_scaled_tagged_points, RET_INT, leaves_writes_tagged_points },
@@ -1723,11 +1723,11 @@ static const ReadableRoutine k_routines[] = {
     { 0x00165710u, "get_vec4_10", sub_00165710, leaves_glue_get_vec4_10, RET_INT, leaves_writes_arg0_16 },
     { 0x000C0A50u, "set_vec4_50", sub_000C0A50, leaves_glue_set_vec4_50, RET_INT, leaves_writes_ecx_50_16 },
     { 0x0009B7A0u, "handle_10_set_2c", sub_0009B7A0, leaves_glue_handle_10_set_2c, RET_INT, leaves_writes_handle_10_set_2c },
-    { 0x000F8DC0u, "dword_stack_top", sub_000F8DC0, leaves_glue_dword_stack_top, RET_INT, leaves_writes_none },
+    { 0x000F8DC0u, "dword_stack_top", sub_000F8DC0, arrays_glue_dword_stack_top, RET_INT, leaves_writes_none },
     { 0x00013D30u, "is_one_of_six_ids", sub_00013D30, leaves_glue_is_one_of_six_ids, RET_INT, leaves_writes_none },
     { 0x000A7080u, "copy_12", sub_000A7080, leaves_glue_copy_12, RET_INT, leaves_writes_ecx_12b },
     { 0x000B9700u, "le_field_8", sub_000B9700, leaves_glue_le_field_8, RET_INT, leaves_writes_arg0_byte },
-    { 0x000B97A0u, "ptr_set_find", sub_000B97A0, leaves_glue_ptr_set_find, RET_INT, leaves_writes_none },
+    { 0x000B97A0u, "ptr_set_find", sub_000B97A0, arrays_glue_ptr_set_find, RET_INT, leaves_writes_none },
     { 0x000C80F0u, "mat34_transpose3", sub_000C80F0, leaves_glue_mat34_transpose3, RET_INT, leaves_writes_ecx_30 },
     { 0x000F1800u, "phase_flip", sub_000F1800, leaves_glue_phase_flip, RET_INT, leaves_writes_ecx_30_8 },
     { 0x00122CF0u, "global_2591ac_nonneg", sub_00122CF0, leaves_glue_global_2591ac_nonneg, RET_INT, leaves_writes_none },
@@ -1791,8 +1791,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000F8870u, "get_extent", sub_000F8870, leaves_glue_get_extent, RET_INT, leaves_writes_arg0_8 },
     { 0x000F88B0u, "get_extent_78", sub_000F88B0, leaves_glue_get_extent_78, RET_INT, leaves_writes_arg0_8 },
     { 0x000E5A40u, "set_scale_2d", sub_000E5A40, leaves_glue_set_scale_2d, RET_INT, leaves_writes_ecx_20_20 },
-    { 0x00110270u, "map_insert", sub_00110270, leaves_glue_map_insert, RET_INT, leaves_writes_map_insert },
-    { 0x000DB950u, "in_list4_be8", sub_000DB950, leaves_glue_in_list4_be8, RET_INT, leaves_writes_none },
+    { 0x00110270u, "map_insert", sub_00110270, arrays_glue_map_insert, RET_INT, arrays_writes_map_insert },
+    { 0x000DB950u, "in_list4_be8", sub_000DB950, arrays_glue_in_list4_be8, RET_INT, leaves_writes_none },
     { 0x000B9BC0u, "memcpy_cdecl", sub_000B9BC0, leaves_glue_memcpy_cdecl, RET_INT, leaves_writes_memcpy_cdecl },
     { 0x000D2A00u, "nonzero_08", sub_000D2A00, leaves_glue_nonzero_08, RET_INT, leaves_writes_none },
     { 0x000D99A0u, "span_take", sub_000D99A0, leaves_glue_span_take, RET_INT, leaves_writes_ecx_8_8 },
@@ -1800,13 +1800,13 @@ static const ReadableRoutine k_routines[] = {
     { 0x00016890u, "set_x_only", sub_00016890, leaves_glue_set_x_only, RET_INT, leaves_writes_ecx_16 },
     { 0x00181250u, "not_next_index", sub_00181250, leaves_glue_not_next_index, RET_INT, leaves_writes_arg0_byte },
     { 0x000667E0u, "is_one_of_three_ids", sub_000667E0, leaves_glue_is_one_of_three_ids, RET_INT, leaves_writes_none },
-    { 0x000FD780u, "dword_stack_dd0_top", sub_000FD780, leaves_glue_dword_stack_dd0_top, RET_INT, leaves_writes_none },
+    { 0x000FD780u, "dword_stack_dd0_top", sub_000FD780, arrays_glue_dword_stack_dd0_top, RET_INT, leaves_writes_none },
     { 0x000F8110u, "bitstream_read", sub_000F8110, leaves_glue_bitstream_read, RET_INT, leaves_writes_ecx_5 },
     { 0x000B8080u, "zero16_arg1", sub_000B8080, leaves_glue_zero16_arg1, RET_INT, leaves_writes_arg1_16b },
     { 0x000B80A0u, "zero_vectors", sub_000B80A0, leaves_glue_zero_vectors, RET_INT, leaves_writes_zero_vectors },
     { 0x000B80D0u, "zero16", sub_000B80D0, leaves_glue_zero16, RET_INT, leaves_writes_arg0_16b },
     { 0x000DE520u, "node_activate", sub_000DE520, leaves_glue_node_activate, RET_INT, leaves_writes_node_activate },
-    { 0x000CB880u, "u16_array_erase", sub_000CB880, leaves_glue_u16_array_erase, RET_INT, leaves_writes_u16_array_erase },
+    { 0x000CB880u, "u16_array_erase", sub_000CB880, arrays_glue_u16_array_erase, RET_INT, arrays_writes_u16_array_erase },
     { 0x00021490u, "flag_4c_if_zero", sub_00021490, leaves_glue_flag_4c_if_zero, RET_INT, leaves_writes_ecx_4c_4 },
     { 0x00113FA0u, "classify_id", sub_00113FA0, leaves_glue_classify_id, RET_INT, leaves_writes_none },
     { 0x00171F20u, "reset_record_flags", sub_00171F20, leaves_glue_reset_record_flags, RET_INT, leaves_writes_reset_record_flags },
@@ -1829,8 +1829,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x001161B0u, "reset_114", sub_001161B0, leaves_glue_reset_114, RET_INT, leaves_writes_ecx_114_20 },
     { 0x000FBC60u, "set_flag_4", sub_000FBC60, leaves_glue_set_flag_4, RET_INT, leaves_writes_set_flag_4 },
     { 0x000C0A40u, "set_vec4_40", sub_000C0A40, leaves_glue_set_vec4_40, RET_INT, leaves_writes_ecx_40_16 },
-    { 0x00089870u, "table_249ae0_at", sub_00089870, leaves_glue_table_249ae0_at, RET_INT, leaves_writes_none },
-    { 0x00089850u, "index_below_3", sub_00089850, leaves_glue_index_below_3, RET_INT, leaves_writes_none },
+    { 0x00089870u, "table_249ae0_at", sub_00089870, arrays_glue_table_249ae0_at, RET_INT, leaves_writes_none },
+    { 0x00089850u, "index_below_3", sub_00089850, arrays_glue_index_below_3, RET_INT, leaves_writes_none },
     { 0x0010C4D0u, "construct_two_lists", sub_0010C4D0, lists_glue_construct_two_lists, RET_INT, lists_writes_ecx_30b },
     { 0x0010E150u, "construct_235dc8", sub_0010E150, leaves_glue_construct_235dc8, RET_INT, leaves_writes_ecx_1a },
     { 0x000C36D0u, "init_c36d0", sub_000C36D0, leaves_glue_init_c36d0, RET_INT, leaves_writes_ecx_18 },
@@ -1843,14 +1843,14 @@ static const ReadableRoutine k_routines[] = {
     { 0x000E8600u, "construct_234abc", sub_000E8600, leaves_glue_construct_234abc, RET_INT, leaves_writes_ecx_2c },
     { 0x00031BF0u, "construct_owner_list8", sub_00031BF0, lists_glue_construct_owner_list8, RET_INT, leaves_writes_ecx_18 },
     { 0x00035760u, "construct_owner_12", sub_00035760, leaves_glue_construct_owner_12, RET_INT, leaves_writes_ecx_12x },
-    { 0x0004F6B0u, "select_keyed16", sub_0004F6B0, leaves_glue_select_keyed16, RET_INT, leaves_writes_ecx_10_4 },
+    { 0x0004F6B0u, "select_keyed16", sub_0004F6B0, arrays_glue_select_keyed16, RET_INT, arrays_writes_ecx_10_4 },
     { 0x000D09B0u, "slot_2789b0_from_handle", sub_000D09B0, leaves_glue_slot_2789b0_from_handle, RET_INT, leaves_writes_none },
     { 0x00107960u, "material_block", sub_00107960, leaves_glue_material_block, RET_INT, leaves_writes_none },
     { 0x00164B50u, "construct_23a2d8", sub_00164B50, leaves_glue_construct_23a2d8, RET_INT, leaves_writes_ecx_64 },
-    { 0x000CE5C0u, "store_in_free_slot", sub_000CE5C0, leaves_glue_store_in_free_slot, RET_INT, leaves_writes_store_in_free_slot },
+    { 0x000CE5C0u, "store_in_free_slot", sub_000CE5C0, arrays_glue_store_in_free_slot, RET_INT, arrays_writes_store_in_free_slot },
     { 0x000B9AA0u, "strcmp_b9aa0", sub_000B9AA0, leaves_glue_strcmp_b9aa0, RET_INT, leaves_writes_none },
     { 0x000F8CF0u, "list_erase_range", sub_000F8CF0, lists_glue_list_erase_range, RET_INT, lists_writes_list_erase_range },
-    { 0x000B9690u, "array_at_offset", sub_000B9690, leaves_glue_array_at_offset, RET_INT, leaves_writes_none },
+    { 0x000B9690u, "array_at_offset", sub_000B9690, arrays_glue_array_at_offset, RET_INT, leaves_writes_none },
     { 0x000C0330u, "get_pair_60", sub_000C0330, leaves_glue_get_pair_60, RET_INT, leaves_writes_arg0_32 },
     { 0x00093C90u, "construct_owner_scale", sub_00093C90, leaves_glue_construct_owner_scale, RET_INT, leaves_writes_ecx_11 },
     { 0x000CFE90u, "retarget", sub_000CFE90, leaves_glue_retarget, RET_INT, leaves_writes_retarget },
@@ -1862,7 +1862,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000C8680u, "scale_block_c8680", sub_000C8680, leaves_glue_scale_block_c8680, RET_INT, leaves_writes_scale_block_c8680 },
     { 0x000FBF90u, "list_move_to_head", sub_000FBF90, lists_glue_list_move_to_head, RET_INT, lists_writes_list_move_to_head },
     { 0x000B9350u, "construct_23109c", sub_000B9350, leaves_glue_construct_23109c, RET_INT, leaves_writes_ecx_28b },
-    { 0x000BB0F0u, "clear_dword_60", sub_000BB0F0, leaves_glue_clear_dword_60, RET_INT, leaves_writes_clear_dword_60 },
+    { 0x000BB0F0u, "clear_dword_60", sub_000BB0F0, arrays_glue_clear_dword_60, RET_INT, arrays_writes_clear_dword_60 },
     { 0x000DA800u, "block_usable_size", sub_000DA800, leaves_glue_block_usable_size, RET_INT, leaves_writes_none },
     { 0x000E63C0u, "handle_alloc", sub_000E63C0, leaves_glue_handle_alloc, RET_INT, leaves_writes_handle_alloc },
     { 0x0010EDC0u, "angle_gap", sub_0010EDC0, leaves_glue_angle_gap, RET_ST0, leaves_writes_none },
@@ -1878,7 +1878,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000C7970u, "layout_desc", sub_000C7970, leaves_glue_layout_desc, RET_INT, leaves_writes_arg0_16 },
     { 0x00121C70u, "construct_236fa8", sub_00121C70, leaves_glue_construct_236fa8, RET_INT, leaves_writes_ecx_8 },
     { 0x000B9BF0u, "memset_b9bf0", sub_000B9BF0, leaves_glue_memset_b9bf0, RET_INT, leaves_writes_memset_b9bf0 },
-    { 0x0007DED0u, "set_rec70_10", sub_0007DED0, leaves_glue_set_rec70_10, RET_INT, leaves_writes_set_rec70_10 },
+    { 0x0007DED0u, "set_rec70_10", sub_0007DED0, arrays_glue_set_rec70_10, RET_INT, arrays_writes_set_rec70_10 },
     { 0x0003A4B0u, "construct_228a40", sub_0003A4B0, leaves_glue_construct_228a40, RET_INT, leaves_writes_ecx_12c },
     { 0x0003A4F0u, "construct_228a50", sub_0003A4F0, leaves_glue_construct_228a50, RET_INT, leaves_writes_ecx_8 },
     { 0x0003A320u, "construct_226f44", sub_0003A320, leaves_glue_construct_226f44, RET_INT, leaves_writes_ecx_11 },
@@ -1891,7 +1891,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D7CB0u, "cubic_d7cb0", sub_000D7CB0, leaves_glue_cubic_d7cb0, RET_ST0, leaves_writes_none },
     { 0x000FBD60u, "list_44_find_2c", sub_000FBD60, lists_glue_list_44_find_2c, RET_INT, leaves_writes_none },
     { 0x00021380u, "wrap_21380", sub_00021380, leaves_glue_wrap_21380, RET_ST0, leaves_writes_none },
-    { 0x000E33D0u, "hash_insert", sub_000E33D0, leaves_glue_hash_insert, RET_INT, leaves_writes_hash_insert },
+    { 0x000E33D0u, "hash_insert", sub_000E33D0, arrays_glue_hash_insert, RET_INT, arrays_writes_hash_insert },
     { 0x000DB5E0u, "mode16_handlers", sub_000DB5E0, leaves_glue_mode16_handlers, RET_INT, leaves_writes_mode16_handlers },
     { 0x0011D740u, "reset_c4", sub_0011D740, leaves_glue_reset_c4, RET_INT, leaves_writes_ecx_c4_16 },
     { 0x00188840u, "construct_23e03c", sub_00188840, leaves_glue_construct_23e03c, RET_INT, leaves_writes_construct_23e03c },
@@ -1902,7 +1902,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00116B50u, "list_unlink_out", sub_00116B50, lists_glue_list_unlink_out, RET_INT, lists_writes_list_unlink_out },
     { 0x000E7AC0u, "construct_2348f0", sub_000E7AC0, leaves_glue_construct_2348f0, RET_INT, leaves_writes_ecx_28b },
     { 0x00146070u, "init_empty_sentinel", sub_00146070, leaves_glue_init_empty_sentinel, RET_INT, leaves_writes_ecx_12c },
-    { 0x000FF340u, "push_rec12", sub_000FF340, leaves_glue_push_rec12, RET_INT, leaves_writes_push_rec12 },
+    { 0x000FF340u, "push_rec12", sub_000FF340, arrays_glue_push_rec12, RET_INT, arrays_writes_push_rec12 },
     { 0x0002E9D0u, "is_one_of_eight_ids", sub_0002E9D0, leaves_glue_is_one_of_eight_ids, RET_INT, leaves_writes_none },
     { 0x0007DCD0u, "id_bit_22c85c", sub_0007DCD0, leaves_glue_id_bit_22c85c, RET_INT, leaves_writes_none },
     { 0x000B8830u, "quat_from_axis_angle", sub_000B8830, leaves_glue_quat_from_axis_angle, RET_INT, leaves_writes_ecx_16b },
@@ -1950,7 +1950,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00042B70u, "sum_records_a8", sub_00042B70, leaves_glue_sum_records_a8, RET_ST0, leaves_writes_none },
     { 0x000889F0u, "is_one_of_five_ids_c", sub_000889F0, leaves_glue_is_one_of_five_ids_c, RET_INT, leaves_writes_none },
     { 0x00097B30u, "attach_source_2c", sub_00097B30, leaves_glue_attach_source_2c, RET_INT, leaves_writes_ecx_2c_11 },
-    { 0x000CE870u, "count_used_3404", sub_000CE870, leaves_glue_count_used_3404, RET_INT, leaves_writes_none },
+    { 0x000CE870u, "count_used_3404", sub_000CE870, arrays_glue_count_used_3404, RET_INT, leaves_writes_none },
     { 0x000E0BB0u, "project_linear", sub_000E0BB0, leaves_glue_project_linear, RET_INT, leaves_writes_arg1_8 },
     { 0x000FD7A0u, "list_drop_last", sub_000FD7A0, lists_glue_list_drop_last, RET_INT, lists_writes_list_drop_last },
     { 0x000FF3C0u, "set_flag_4_record", sub_000FF3C0, leaves_glue_set_flag_4_record, RET_INT, leaves_writes_set_flag_4_record },
@@ -1963,27 +1963,27 @@ static const ReadableRoutine k_routines[] = {
     { 0x000B8CE0u, "set_8_c", sub_000B8CE0, leaves_glue_set_8_c, RET_INT, leaves_writes_ecx_8_8 },
     { 0x000C6480u, "construct_2320c8", sub_000C6480, leaves_glue_construct_2320c8, RET_INT, leaves_writes_ecx_12c },
     { 0x000D1DC0u, "retarget_masked", sub_000D1DC0, leaves_glue_retarget_masked, RET_INT, leaves_writes_ecx_91c_a0 },
-    { 0x000D9C00u, "table_250b28_at", sub_000D9C00, leaves_glue_table_250b28_at, RET_INT, leaves_writes_none },
+    { 0x000D9C00u, "table_250b28_at", sub_000D9C00, arrays_glue_table_250b28_at, RET_INT, leaves_writes_none },
     { 0x000DABA0u, "exchange_18", sub_000DABA0, leaves_glue_exchange_18, RET_INT, leaves_writes_ecx_18_4 },
     { 0x0010BC50u, "mat34_to_mat44", sub_0010BC50, leaves_glue_mat34_to_mat44, RET_INT, leaves_writes_ecx_40 },
     { 0x0010E490u, "pool_ccc_take", sub_0010E490, lists_glue_pool_ccc_take, RET_INT, lists_writes_pool_ccc_take },
     { 0x00113920u, "set_pair_0", sub_00113920, leaves_glue_set_pair_0, RET_INT, leaves_writes_ecx_8 },
     { 0x00114530u, "init_minus2_pair", sub_00114530, leaves_glue_init_minus2_pair, RET_INT, leaves_writes_ecx_8 },
     { 0x00117420u, "list_erase_pooled", sub_00117420, lists_glue_list_erase_pooled, RET_INT, lists_writes_list_erase_pooled },
-    { 0x0012FB20u, "lookup_paired_48", sub_0012FB20, leaves_glue_lookup_paired_48, RET_INT, leaves_writes_none },
+    { 0x0012FB20u, "lookup_paired_48", sub_0012FB20, arrays_glue_lookup_paired_48, RET_INT, leaves_writes_none },
     { 0x00165540u, "copy_construct_23a35c", sub_00165540, leaves_glue_copy_construct_23a35c, RET_INT, leaves_writes_copy_construct_23a35c },
     { 0x0016AEB0u, "reset_16aeb0", sub_0016AEB0, leaves_glue_reset_16aeb0, RET_INT, leaves_writes_ecx_24_35 },
     { 0x000381C0u, "construct_228a30_copy", sub_000381C0, leaves_glue_construct_228a30_copy, RET_INT, leaves_writes_ecx_1c },
     { 0x0003A410u, "construct_228a30", sub_0003A410, leaves_glue_construct_228a30, RET_INT, leaves_writes_ecx_18b },
     { 0x00052F00u, "flag_4c_8_bit10", sub_00052F00, leaves_glue_flag_4c_8_bit10, RET_INT, leaves_writes_none },
     { 0x00059530u, "flags_10_update", sub_00059530, leaves_glue_flags_10_update, RET_INT, leaves_writes_ecx_10_4b },
-    { 0x0005AEA0u, "array8_erase", sub_0005AEA0, leaves_glue_array8_erase, RET_INT, leaves_writes_array8_erase },
+    { 0x0005AEA0u, "array8_erase", sub_0005AEA0, arrays_glue_array8_erase, RET_INT, arrays_writes_array8_erase },
     { 0x000824D0u, "construct_22d5e8", sub_000824D0, leaves_glue_construct_22d5e8, RET_INT, leaves_writes_ecx_6c },
     { 0x00088590u, "rec16_24_flag", sub_00088590, lists_glue_event_queue_mark, RET_INT, lists_writes_event_queue_mark },
     { 0x0008B3A0u, "pools_3a40_init", sub_0008B3A0, lists_glue_fixed_pools_init, RET_INT, lists_writes_ecx_3a40_4c },
-    { 0x00096930u, "bsearch_u32", sub_00096930, leaves_glue_bsearch_u32, RET_INT, leaves_writes_arg0_4 },
+    { 0x00096930u, "bsearch_u32", sub_00096930, arrays_glue_bsearch_u32, RET_INT, leaves_writes_arg0_4 },
     { 0x00097C00u, "clear_34_37", sub_00097C00, leaves_glue_clear_34_37, RET_INT, leaves_writes_ecx_34_4 },
-    { 0x000B9660u, "first_nonzero_index", sub_000B9660, leaves_glue_first_nonzero_index, RET_INT, leaves_writes_none },
+    { 0x000B9660u, "first_nonzero_index", sub_000B9660, arrays_glue_first_nonzero_index, RET_INT, leaves_writes_none },
     { 0x000BB6E0u, "set_vec4_e0", sub_000BB6E0, leaves_glue_set_vec4_e0, RET_INT, leaves_writes_ecx_e0_16 },
     { 0x000D7610u, "exchange_250a5c_44", sub_000D7610, leaves_glue_exchange_250a5c_44, RET_INT, leaves_writes_exchange_250a5c_44 },
     { 0x000D81F0u, "global_250a9c_edge", sub_000D81F0, leaves_glue_global_250a9c_edge, RET_INT, leaves_writes_none },
