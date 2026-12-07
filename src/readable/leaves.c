@@ -17,6 +17,7 @@
 #include "types/handles.h"
 #include "types/memory.h"
 #include "types/vertex.h"
+#include "types/ids.h"
 
 /* ------------------------------------------------------------ batch 1 */
 
@@ -117,7 +118,6 @@ int leaves_writes_ecx_c_24(GuestRange *out, int max) { return add_write_range(ou
 #define CONST_225C20 0x00225C20u
 #define ID_E4A4EAC2  0xE4A4EAC2u
 
-typedef struct { uint32_t id; } IdObject;
 typedef struct {
     uint8_t  unknown_0x00[0x18];
     uint32_t other;              /* +0x18  IdObject *, may be 0 */
@@ -135,21 +135,6 @@ static bool value_58_low_or_kind(const Value58 *o)
 }
 
 void leaves_glue_value_58_low_or_kind(void) { g_eax = value_58_low_or_kind(GUEST(Value58, g_ecx)); guest_return(0); }
-
-/* 0x0009A230: is the id (argument) one of five? The answer is written to al
- * only (`mov al, 1` / `sete al`), so the rest of eax is the id's. */
-static int is_one_of_five_ids(uint32_t id)
-{
-    return id == 0x71C8DF8Fu || id == 0x9D4EA2E9u || id == 0x1DE7E3DAu
-        || id == 0x3BE6820Cu || id == 0xA75FFAEBu;
-}
-
-void leaves_glue_is_one_of_five_ids(void)
-{
-    uint32_t id = guest_arg(0);
-    g_eax = (id & ~0xFFu) | (uint32_t)is_one_of_five_ids(id);
-    guest_return(4);
-}
 
 /* 0x000E8640: append a four-dword command {0xA73B0E2E, a, b, c} to the
  * command array, then advance the write index by 4. Every store reloads the
@@ -371,33 +356,6 @@ void leaves_glue_segment_pick_end(void)
 }
 
 int leaves_writes_arg1_16(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(1), 16); }
-
-/* Objects whose kind is the id of the object at +0xD8. */
-typedef struct { uint8_t unknown_0x00[0xD8]; uint32_t kind; } KindD8;     /* +0xD8: IdObject * */
-_Static_assert(offsetof(KindD8, kind) == 0xD8, "KindD8 layout");
-
-static uint32_t kind_d8(const KindD8 *o) { return GUEST(const IdObject, o->kind)->id; }
-
-/* 0x0004F710: is the kind 0x279E961B or 0x65E86346? */
-static bool kind_d8_is_one_of_two(const KindD8 *o)
-{
-    uint32_t id = kind_d8(o);
-    return id == 0x279E961Bu || id == 0x65E86346u;
-}
-
-void leaves_glue_kind_d8_is_one_of_two(void) { g_eax = kind_d8_is_one_of_two(GUEST(KindD8, g_ecx)); guest_return(0); }
-
-/* 0x0004F6F0: is the kind anything but 0xF1BE7E52? */
-static bool kind_d8_is_not_f1be7e52(const KindD8 *o) { return kind_d8(o) != 0xF1BE7E52u; }
-
-void leaves_glue_kind_d8_is_not_f1be7e52(void)
-{
-    const KindD8 *o = GUEST(KindD8, g_ecx);
-    bool ne = kind_d8_is_not_f1be7e52(o);
-    g_eax = (o->kind & ~0xFFu) | ne;     /* answer in al over the object pointer */
-    g_ecx = ne;                          /* residue */
-    guest_return(0);
-}
 
 /* 0x0018A4E0: copy a 16-byte value (aligned) to +0x10. eax = the source. */
 typedef struct { uint8_t unknown_0x00[0x10]; uint32_t value[4]; } Vec4At10;     /* +0x10 */
@@ -938,21 +896,6 @@ void leaves_glue_set_vec4_50(void)
 
 int leaves_writes_ecx_50_16(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x50u, 16); }
 
-/* 0x00013D30: is the id one of six? Answer in al only; the rest of eax is
- * the id's. */
-static bool is_one_of_six_ids(uint32_t id)
-{
-    return id == 0x5A5313A0u || id == 0x1975BCEDu || id == 0xB405C7B6u
-        || id == 0x883240FCu || id == 0x38082939u || id == 0xA75FFAEBu;
-}
-
-void leaves_glue_is_one_of_six_ids(void)
-{
-    uint32_t id = guest_arg(0);
-    g_eax = (id & ~0xFFu) | is_one_of_six_ids(id);
-    guest_return(4);
-}
-
 /* 0x000A7080: copy 12 bytes into this. */
 static void copy_12(uint32_t *dst, const uint32_t *src)
 {
@@ -1168,16 +1111,6 @@ void leaves_glue_write_transform_record(void)
 
 int leaves_writes_arg2_80(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(2), 0x80); }
 
-/* 0x00052010: is the id 0xF149B6B8 or 0x55546BF7? al only. */
-static bool is_one_of_two_ids(uint32_t id) { return id == 0xF149B6B8u || id == 0x55546BF7u; }
-
-void leaves_glue_is_one_of_two_ids(void)
-{
-    uint32_t id = guest_arg(0);
-    g_eax = (id & ~0xFFu) | is_one_of_two_ids(id);
-    guest_return(4);
-}
-
 /* ------------------------------------------------------------ batch 7 */
 
 
@@ -1300,16 +1233,6 @@ static uint32_t flag_b3_bit1(const FlagsB3 *o) { return (o->flags >> 1) & 1u; }
 
 void leaves_glue_flag_b3_bit1(void) { g_eax = (g_eax & ~0xFFu) | flag_b3_bit1(GUEST(FlagsB3, g_ecx)); guest_return(0); }
 
-/* 0x0004F4E0: is the id 0x38082939 or 0xA75FFAEB? al only. */
-static bool is_38082939_or_a75ffaeb(uint32_t id) { return id == 0x38082939u || id == 0xA75FFAEBu; }
-
-void leaves_glue_is_38082939_or_a75ffaeb(void)
-{
-    uint32_t id = guest_arg(0);
-    g_eax = (id & ~0xFFu) | is_38082939_or_a75ffaeb(id);
-    guest_return(4);
-}
-
 /* 0x0007E450: 1.0 when +0x240 is set, else 0.0 (the constants at 0x00225C28
  * and 0x00225C20), in ST0. eax = +0x240. */
 typedef struct { uint8_t unknown_0x00[0x240]; uint32_t field_0x240; } Flag240;
@@ -1407,22 +1330,7 @@ int leaves_writes_ecx_858_4(GuestRange *out, int max) { return add_write_range(o
 
 /* ------------------------------------------------------------ batch 8 */
 
-/* The "is this id one of these" routines (a chain of cmp/je ending in
- * sete al): the answer goes to al only, the rest of eax is the id's. */
-static bool id_in_set(uint32_t id, const uint32_t *ids, unsigned n)
-{
-    for (unsigned i = 0; i < n; i++)
-        if (id == ids[i])
-            return true;
-    return false;
-}
 
-static void glue_id_in_set(const uint32_t *ids, unsigned n)
-{
-    uint32_t id = guest_arg(0);
-    g_eax = (id & ~0xFFu) | id_in_set(id, ids, n);
-    guest_return(4);
-}
 
 /* 0x000A7420 */
 void leaves_glue_is_53cdbfe2_or_a75ffaeb(void)
@@ -1614,22 +1522,6 @@ void leaves_glue_copy_3c(void)
 }
 
 int leaves_writes_ecx_3c(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x3C); }
-
-/* 0x0004C990: false when the object at +0x90 exists and has the id
- * 0x48C1B938, else true. */
-typedef struct { uint8_t unknown_0x00[0x90]; uint32_t other; } Other90;            /* +0x90: IdObject * */
-_Static_assert(offsetof(Other90, other) == 0x90, "Other90 layout");
-
-static bool not_kind_90_48c1b938(const Other90 *o)
-{
-    return !(o->other && GUEST(const IdObject, o->other)->id == 0x48C1B938u);
-}
-
-void leaves_glue_not_kind_90_48c1b938(void)
-{
-    g_eax = g_ecx = not_kind_90_48c1b938(GUEST(Other90, g_ecx));
-    guest_return(0);
-}
 
 /* 0x000A4EA0: true when either byte +0x37 or +0x34 is set. */
 typedef struct { uint8_t unknown_0x00[0x34]; uint8_t flag_34, unknown_0x35[2], flag_37; } Flags34_37;
@@ -2163,19 +2055,6 @@ int leaves_writes_clear_pending_80(GuestRange *out, int max)
     return n;
 }
 
-/* 0x001115C0: a checked downcast: the object itself if its type id is
- * 0xF4934FF7, else 0 (also 0 for null). */
-#define TYPE_F4934FF7 0xF4934FF7u
-
-typedef struct { uint32_t vtable; uint32_t type_id; } TypedObject;                 /* +0x04 */
-
-static uint32_t as_type_f4934ff7(uint32_t obj)
-{
-    return obj && GUEST(const TypedObject, obj)->type_id == TYPE_F4934FF7 ? obj : 0u;
-}
-
-void leaves_glue_as_type_f4934ff7(void) { g_eax = as_type_f4934ff7(g_ecx); guest_return(0); }
-
 /* 0x0004C3F0 / 0x0004C450: for objects of certain kinds, set one of two
  * values of the target to k * v (x87, rounded), k = the constant at
  * 0x002262E8 when the matching flag of the owner's settings block is set,
@@ -2681,21 +2560,6 @@ void leaves_glue_flag_4c_if_zero(void)
 }
 
 int leaves_writes_ecx_4c_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x4Cu, 4); }
-
-/* 0x00113FA0: classify an id: 0xE39A0696 -> 0; 0x069F112B, 0xFCDBD17E -> 2;
- * 0x777CAF31 -> 3; anything else -> 1. */
-static uint32_t classify_id(uint32_t id)
-{
-    switch (id) {
-    case 0xE39A0696u: return 0;
-    case 0x069F112Bu:
-    case 0xFCDBD17Eu: return 2;
-    case 0x777CAF31u: return 3;
-    default:          return 1;
-    }
-}
-
-void leaves_glue_classify_id(void) { g_eax = classify_id(guest_arg(0)); guest_return(8); }
 
 /* 0x00171F20: clear the flag of every 0x50-byte record and the value of
  * every 0x20-byte record; counts reloaded every step. Returns the second
@@ -4422,35 +4286,8 @@ static void init_empty_sentinel(MarkedTriple *t)
 
 void leaves_glue_init_empty_sentinel(void) { init_empty_sentinel(GUEST(MarkedTriple, g_ecx)); g_eax = g_ecx; guest_return(0); }
 
-/* 0x0002E9D0 */
-void leaves_glue_is_one_of_eight_ids(void)
-{
-    static const uint32_t ids[] = { 0x6B967D94u, 0x23E82F44u, 0x020AE7D2u, 0x09768C99u,
-                                    0x3EAB94DEu, 0x7DAC3C5Au, 0x9F0255D3u, 0xF74BA7A2u };
-    glue_id_in_set(ids, 8);
-}
-
 /* ------------------------------------------------------------ batch 26 */
 
-/* 0x0007DCD0: the bit for an id: 1 << i for the id at index i of the
- * eight-entry table at 0x0022C85C. Returns i, or 8 when it is not listed. */
-#define ID_BIT_TABLE_VA 0x0022C85Cu
-
-static uint32_t id_bit_index(uint32_t id)
-{
-    const uint32_t *table = GUEST(const uint32_t, ID_BIT_TABLE_VA);
-    uint32_t i = 0;
-    while (i < 8 && table[i] != id)
-        i++;
-    return i;
-}
-
-void leaves_glue_id_bit_22c85c(void)
-{
-    uint32_t id = g_ecx, i = id_bit_index(id);
-    g_eax = i < 8 ? 1u << i : id & ~0xFFu;   /* not listed: al = 0 over the id */
-    guest_return(0);
-}
 
 /* 0x000B8830: a quaternion from an axis and an angle:
  *     a = angle * k  (k at 0x00225C3C, x87);  q = axis * sin a;  q.w = cos a
@@ -4890,63 +4727,6 @@ void leaves_glue_set_bit_d0(void)
 
 int leaves_writes_ecx_d0_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0xD0u, 4); }
 
-/* 0x0006B730: recognise an id and fill in its handling: some ids set a
- * byte flag (one also stores a data address), two store a handler address
- * in the same place instead, and one only answers yes. Returns whether the
- * id was recognised. */
-#define RECOGNISED_DATA_22B508   0x0022B508u
-#define RECOGNISED_HANDLER_119500 0x00119500u
-#define RECOGNISED_DATA_22B4FC   0x0022B4FCu
-
-typedef struct {
-    uint32_t id;
-    union { uint8_t flag; uint32_t handler; } how;   /* +0x04 */
-    uint32_t data;               /* +0x08 */
-} Recognised;
-_Static_assert(offsetof(Recognised, data) == 0x08, "Recognised layout");
-
-static bool recognise_id_6b730(Recognised *r)
-{
-    switch (r->id) {
-    case 0x9856C1D2u:
-    case 0x17539B2Au:
-    case 0x984D8FD9u:
-        r->how.flag = 1;
-        return true;
-    case 0x3146F268u:
-        r->how.flag = 1;
-        r->data = RECOGNISED_DATA_22B508;
-        return true;
-    case 0xD35A7FDCu:
-        return true;
-    case 0xE6696813u:
-        r->how.handler = RECOGNISED_HANDLER_119500;
-        return true;
-    case 0xF41C19CDu:
-        r->how.handler = RECOGNISED_DATA_22B4FC;
-        return true;
-    default:
-        return false;
-    }
-}
-
-void leaves_glue_recognise_id_6b730(void)
-{
-    Recognised *r = GUEST(Recognised, g_ecx);
-    bool hit = recognise_id_6b730(r);
-    g_eax = (r->id & ~0xFFu) | hit;
-    guest_return(0);
-}
-
-int leaves_writes_ecx_4_8(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 4u, 8); }
-
-/* 0x00043370 */
-void leaves_glue_is_one_of_three_ids_b(void)
-{
-    static const uint32_t ids[] = { 0xAB958B2Cu, 0x38082939u, 0xA75FFAEBu };
-    glue_id_in_set(ids, 3);
-}
-
 /* 0x00067450: initialise: zeros, then 0.1 and 0.5 (+0x28 untouched). */
 typedef struct {
     uint32_t zero[8];            /* +0x00 */
@@ -5257,13 +5037,6 @@ void leaves_glue_timed_state_start(void)
 
 int leaves_writes_ecx_10_15(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x10u, 0x15); }
 
-/* 0x0012C120 */
-void leaves_glue_is_b56127fa_or_ffee9e41(void)
-{
-    static const uint32_t ids[] = { 0xB56127FAu, 0xFFEE9E41u };
-    glue_id_in_set(ids, 2);
-}
-
 /* 0x00133220: refresh a vector from the linked object's source, when
  * there is a link. Returns the vector's address. */
 typedef struct { uint8_t unknown_0x00[0x30]; uint32_t vector[4]; } Source30;      /* +0x30 */
@@ -5388,13 +5161,6 @@ void leaves_glue_sum_records_a8(void)
     double sum = sum_records_a8(GUEST(RecordsA8, g_ecx));
     guest_return(0);
     guest_return_st0(sum);
-}
-
-/* 0x000889F0 */
-void leaves_glue_is_one_of_five_ids_c(void)
-{
-    static const uint32_t ids[] = { 0xCDEF6718u, 0x6E347C52u, 0x883240FCu, 0x38082939u, 0xA75FFAEBu };
-    glue_id_in_set(ids, 5);
 }
 
 /* ------------------------------------------------------------ batch 31 */
