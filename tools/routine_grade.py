@@ -183,7 +183,11 @@ def scan_functions(path):
 
 def load_functions():
     funcs, infra = {}, set()
-    for fn in sorted(os.listdir(SRC)):
+    names = sorted(os.listdir(SRC))
+    types_dir = os.path.join(SRC, "types")
+    if os.path.isdir(types_dir):         # shared types and their helpers: game logic
+        names += [os.path.join("types", n) for n in sorted(os.listdir(types_dir))]
+    for fn in names:
         if not fn.endswith((".c", ".h")):
             continue
         f = scan_functions(os.path.join(SRC, fn))

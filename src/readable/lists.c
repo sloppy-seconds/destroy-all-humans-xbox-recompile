@@ -1,0 +1,1055 @@
+/*
+ * Linked lists, free-list pools and the event queue.
+ *
+ * Readable versions of retail routines, shadow-verified against the lifted
+ * code (see docs/readable-c-plan.md). Each routine: a readable function on
+ * typed structs, a glue that moves arguments and register residue, and the
+ * list of guest memory it may write.
+ */
+#include "readable.h"
+#include "types/globals.h"
+#include "types/nodes.h"
+#include "types/objects.h"
+#include <float.h>
+#include <stdbool.h>
+#include <string.h>
+#include "types/lists.h"
+
+/* 0x000FDB40: append a 20-byte value. The node comes off the free list
+ * unchecked (an empty free list faults in the original too). Both counters
+ * go up. Returns the node. */
+static uint32_t list20_append(uint32_t list_va, const uint32_t *value)
+{
+    List20 *list = GUEST(List20, list_va);
+    uint32_t tail = list->tail, node;
+    ListNode20 *n;
+    list->length++;
+    node = list->free_list;
+    list->free_list = GUEST(ListNode20, node)->next;
+    n = GUEST(ListNode20, node);
+    n->prev = tail;
+    n->next = list_va;
+    for (int i = 0; i < 5; i++)
+        n->value[i] = value[i];
+    list->tail = node;
+    GUEST(ListNode20, tail)->next = node;   /* the old tail's (the sentinel's, if empty) */
+    list->count++;
+    return node;
+}
+
+void lists_glue_list20_append(void)
+{
+    uint32_t out = guest_arg(0);
+    GUEST_U32(out) = list20_append(g_ecx, GUEST(uint32_t, guest_arg(1)));
+    g_eax = out;
+    guest_return(8);
+}
+
+int lists_writes_list20_append(GuestRange *out, int max)
+{
+    uint32_t node = GUEST_U32(g_ecx + 0x1Cu);
+    int n = add_write_range(out, max, 0, g_ecx, 0x24);
+    n = add_write_range(out, max, n, node, sizeof(ListNode20));
+    n = add_write_range(out, max, n, GUEST_U32(g_ecx + 4u), 4);
+    return add_write_range(out, max, n, guest_arg(0), 4);
+}
+
+/* 0x0009DDF0: find the entry with the key in a list of entries (circular,
+ * through a sentinel). Returns the entry or 0. */
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t key; } KeyedEntry;          /* +0x3C */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t next, prev; } EntryList;   /* +0x10: sentinel */
+_Static_assert(offsetof(KeyedEntry, key) == 0x3C, "KeyedEntry layout");
+_Static_assert(offsetof(EntryList, next) == 0x10, "EntryList layout");
+
+static uint32_t list_10_find_3c(uint32_t list_va, uint32_t key)
+{
+    uint32_t head = list_va + (uint32_t)offsetof(EntryList, next);
+    for (uint32_t n = GUEST(const EntryList, list_va)->next; n != head; n = GUEST(const EntryNode, n)->next) {
+        uint32_t e = GUEST(const EntryNode, n)->entry;
+        if (GUEST(const KeyedEntry, e)->key == key)
+            return e;
+    }
+    return 0;
+}
+
+void lists_glue_list_10_find_3c(void)
+{
+    uint32_t self = g_ecx;
+    g_eax = list_10_find_3c(self, guest_arg(0));
+    g_edx = self + (uint32_t)offsetof(EntryList, next);     /* residue: the sentinel */
+    guest_return(4);
+}
+
+/* 0x000FBFF0: move an item to the tail of the intrusive list at +0x44. If
+ * the item's link has no item the original unlinks the list's sentinel
+ * itself instead (no check; kept). Unlink, clear the link, count - 1; then
+ * append. Returns the old tail. */
+typedef struct { uint8_t unknown_0x00[0x44]; IntrusiveList list; } HasList44;     /* +0x44 */
+_Static_assert(offsetof(HasList44, list) == 0x44, "HasList44 layout");
+
+static uint32_t list_move_to_tail(uint32_t list_va, uint32_t item)
+{
+    IntrusiveList *l = GUEST(IntrusiveList, list_va);
+    uint32_t e = l->link_offset + item;
+    IntrusiveLink *link;
+    uint32_t next, prev;
+    if (GUEST(const IntrusiveLink, e)->item == 0)
+        e = list_va;
+    link = GUEST(IntrusiveLink, e);
+    next = link->next;
+    prev = link->prev;
+    GUEST(IntrusiveLink, prev)->next = next;
+    GUEST(IntrusiveLink, next)->prev = prev;
+    link->next = 0;
+    link->prev = 0;
+    link->item = 0;
+    l->count--;
+    return intrusive_append(list_va, item);
+}
+
+void lists_glue_list_move_to_tail(void)
+{
+    uint32_t list = g_ecx + (uint32_t)offsetof(HasList44, list);
+    list_move_to_tail(list, guest_arg(0));
+    g_eax = list;
+    guest_return(4);
+}
+
+int lists_writes_list_move_to_tail(GuestRange *out, int max)
+{
+    uint32_t list = g_ecx + 0x44u, item = guest_arg(0);
+    uint32_t e = GUEST_U32(list + 0x0Cu) + item, e2 = e, next, prev, tail;
+    int n;
+    if (GUEST_U32(e + 8u) == 0)
+        e = list;
+    next = GUEST_U32(e);
+    prev = GUEST_U32(e + 4u);
+    tail = next == list ? prev : GUEST_U32(list + 4u);
+    n = add_write_range(out, max, 0, e, 12);
+    n = add_write_range(out, max, n, prev, 4);
+    n = add_write_range(out, max, n, next + 4u, 4);
+    n = add_write_range(out, max, n, list, 0x14);
+    n = add_write_range(out, max, n, e2, 12);
+    return add_write_range(out, max, n, tail, 4);
+}
+
+/* 0x001131D0: find the entry whose object has the key, in a list of
+ * entries (circular, through a sentinel at +0x18). Returns the entry or 0. */
+typedef struct { uint32_t unknown_0x00; uint32_t key; } KeyAt4;                    /* +0x04 */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t object; } ObjectEntry;      /* +0x10: KeyAt4 * */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t next, prev; } EntryList18; /* +0x18: sentinel */
+_Static_assert(offsetof(ObjectEntry, object) == 0x10, "ObjectEntry layout");
+_Static_assert(offsetof(EntryList18, next) == 0x18, "EntryList18 layout");
+
+static uint32_t list_18_find(uint32_t list_va, uint32_t key)
+{
+    uint32_t head = list_va + (uint32_t)offsetof(EntryList18, next);
+    for (uint32_t n = GUEST(const EntryList18, list_va)->next; n != head; n = GUEST(const EntryNode, n)->next) {
+        uint32_t e = GUEST(const EntryNode, n)->entry;
+        if (GUEST(const KeyAt4, GUEST(const ObjectEntry, e)->object)->key == key)
+            return e;
+    }
+    return 0;
+}
+
+void lists_glue_list_18_find(void)
+{
+    uint32_t self = g_ecx;
+    g_eax = list_18_find(self, guest_arg(0));
+    g_edx = self + (uint32_t)offsetof(EntryList18, next);  /* residue: the sentinel */
+    guest_return(4);
+}
+
+/* 0x000507B0: thread a pool's free list: the free head is the first element
+ * and each of the first count - 1 elements points at the next. Fields are
+ * reloaded every step. Returns the elements threaded. */
+typedef struct {
+    uint32_t unknown_0x00;
+    int32_t  count;              /* +0x04 */
+    uint32_t element_size;       /* +0x08 */
+    uint32_t base;               /* +0x0C */
+    uint32_t unknown_0x10;
+    uint32_t free;               /* +0x14 */
+} Pool;
+
+static int32_t pool_thread_free_list(Pool *p)
+{
+    int32_t i = 0;
+    p->free = p->base;
+    if (p->count - 1 > 0) {
+        do {
+            GUEST_U32(p->base + p->element_size * (uint32_t)i) = p->base + p->element_size * (uint32_t)(i + 1);
+            i++;
+        } while (i < p->count - 1);
+    }
+    return i;
+}
+
+void lists_glue_pool_thread_free_list(void)
+{
+    Pool *p = GUEST(Pool, g_ecx);
+    g_edx = (uint32_t)pool_thread_free_list(p);
+    g_eax = (uint32_t)(p->count - 1);    /* residue: count - 1 */
+    guest_return(0);
+}
+
+int lists_writes_pool_thread_free_list(GuestRange *out, int max)
+{
+    int32_t n = (int32_t)GUEST_U32(g_ecx + 4u) - 1;
+    uint32_t size = GUEST_U32(g_ecx + 8u), span;
+    int k = add_write_range(out, max, 0, g_ecx + 0x14u, 4);
+    if (n <= 0)
+        return k;
+    span = (uint32_t)(n - 1) * size + 4u;
+    if (span > 6u * 512u || size < 4u)
+        return -1;
+    return add_write_range(out, max, k, GUEST_U32(g_ecx + 0x0Cu), span);
+}
+
+/* 0x0010C4D0: constructor: the owner, two empty intrusive lists whose items
+ * link at +0x6C, and a capacity of 10. */
+typedef struct {
+    uint32_t      owner;         /* +0x00 */
+    IntrusiveList first;         /* +0x04 */
+    IntrusiveList second;        /* +0x18 */
+    uint32_t      capacity;      /* +0x2C */
+} TwoLists;
+_Static_assert(offsetof(TwoLists, second) == 0x18, "TwoLists layout");
+_Static_assert(offsetof(TwoLists, capacity) == 0x2C, "TwoLists layout");
+
+/* An empty list: the sentinel points at itself. */
+static void intrusive_init(IntrusiveList *l, uint32_t l_va, uint32_t link_offset)
+{
+    l->next = l_va;
+    l->prev = l_va;
+    l->unknown_0x08 = 0;
+    l->link_offset = link_offset;
+    l->count = 0;
+}
+
+static void construct_two_lists(TwoLists *d, uint32_t d_va, uint32_t owner)
+{
+    d->owner = owner;
+    intrusive_init(&d->first, d_va + (uint32_t)offsetof(TwoLists, first), 0x6Cu);
+    intrusive_init(&d->second, d_va + (uint32_t)offsetof(TwoLists, second), 0x6Cu);
+    d->capacity = 10u;
+}
+
+void lists_glue_construct_two_lists(void)
+{
+    uint32_t d = g_ecx;
+    construct_two_lists(GUEST(TwoLists, d), d, guest_arg(0));
+    g_eax = d;
+    guest_return(4);
+}
+
+int lists_writes_ecx_30b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x30); }
+
+/* 0x000F35B0: append an item to the intrusive list this is (batch 14). */
+void lists_glue_list_append(void)
+{
+    uint32_t list = g_ecx, item = guest_arg(0);
+    g_edx = intrusive_append(list, item);
+    g_eax = GUEST(const IntrusiveList, list)->link_offset + item;    /* residue: the link */
+    guest_return(4);
+}
+
+int lists_writes_list_append(GuestRange *out, int max)
+{
+    uint32_t e = GUEST_U32(g_ecx + 0x0Cu) + guest_arg(0);
+    int n = add_write_range(out, max, 0, g_ecx, 0x14);
+    if (e)
+        n = add_write_range(out, max, n, e, 12);
+    return add_write_range(out, max, n, GUEST_U32(g_ecx + 4u), 4);
+}
+
+/* 0x00031BF0: constructor: the owner, a zero, and an empty list. */
+typedef struct { uint32_t next, prev, field_0x08, field_0x0C; } SmallList4;
+typedef struct {
+    uint32_t   owner;            /* +0x00 */
+    uint32_t   field_0x04;       /* +0x04 */
+    SmallList4 list;             /* +0x08 */
+} OwnerList8;
+_Static_assert(offsetof(OwnerList8, list) == 0x08, "OwnerList8 layout");
+
+static void construct_owner_list8(OwnerList8 *d, uint32_t d_va, uint32_t owner)
+{
+    uint32_t list = d_va + (uint32_t)offsetof(OwnerList8, list);
+    d->owner = owner;
+    d->field_0x04 = 0;
+    d->list.next = list;
+    d->list.prev = list;
+    d->list.field_0x08 = 0;
+    d->list.field_0x0C = 0;
+}
+
+void lists_glue_construct_owner_list8(void)
+{
+    uint32_t d = g_ecx;
+    construct_owner_list8(GUEST(OwnerList8, d), d, guest_arg(0));
+    g_eax = d;
+    guest_return(4);
+}
+
+/* 0x000F8CF0: erase the nodes [first, last) from a List20 (batch 2): each
+ * is unlinked, cleared, and pushed on the free list. Returns last. */
+static uint32_t list_erase_range(List20 *list, uint32_t n, uint32_t last)
+{
+    while (n != last) {
+        ListNode20 *node = GUEST(ListNode20, n);
+        uint32_t next = node->next, prev = node->prev;
+        GUEST(ListNode20, prev)->next = next;
+        GUEST(ListNode20, next)->prev = prev;
+        node->next = 0;
+        node->prev = 0;
+        list->length--;
+        node->next = list->free_list;
+        list->free_list = n;
+        list->count--;
+        n = next;
+    }
+    return n;
+}
+
+void lists_glue_list_erase_range(void)
+{
+    uint32_t out = guest_arg(0);
+    uint32_t end = list_erase_range(GUEST(List20, g_ecx), guest_arg(1), guest_arg(2));
+    GUEST_U32(out) = end;
+    g_edx = end;                         /* residue */
+    g_eax = out;
+    guest_return(12);
+}
+
+int lists_writes_list_erase_range(GuestRange *out, int max)
+{
+    uint32_t n = guest_arg(1), last = guest_arg(2);
+    int k = add_write_range(out, max, 0, guest_arg(0), 4);
+    if (n == last)
+        return k;
+    k = add_write_range(out, max, k, g_ecx + 8u, 0x1C);
+    k = add_write_range(out, max, k, GUEST_U32(n + 4u), 4);
+    k = add_write_range(out, max, k, last + 4u, 4);
+    for (int i = 0; n != last; n = GUEST_U32(n), i++) {
+        if (i >= 3)
+            return -1;
+        k = add_write_range(out, max, k, n, 8);
+    }
+    return k;
+}
+
+/* 0x000B9170: *out (byte) := whether this node is the given node or one of
+ * its ancestors (the NodeBase parent chain). */
+static bool on_parent_chain(uint32_t self, uint32_t node)
+{
+    for (; node; node = GUEST(const NodeBase, node)->parent)
+        if (node == self)
+            return true;
+    return false;
+}
+
+void lists_glue_on_chain_c(void)
+{
+    uint32_t out = guest_arg(0);
+    *GUEST(uint8_t, out) = on_parent_chain(g_ecx, guest_arg(1));
+    g_eax = out;
+    guest_return(8);
+}
+
+/* 0x000FBF90: move an item to the head of the list at +0x44 -- the
+ * counterpart of list_move_to_tail, same quirks. Returns the old first. */
+static uint32_t list_move_to_head(uint32_t list_va, uint32_t item)
+{
+    intrusive_unlink(list_va, item);
+    return intrusive_prepend(list_va, item);
+}
+
+void lists_glue_list_move_to_head(void)
+{
+    uint32_t list = g_ecx + (uint32_t)offsetof(HasList44, list);
+    list_move_to_head(list, guest_arg(0));
+    g_eax = list;
+    guest_return(4);
+}
+
+int lists_writes_list_move_to_head(GuestRange *out, int max)
+{
+    uint32_t list = g_ecx + 0x44u, item = guest_arg(0);
+    uint32_t e = GUEST_U32(list + 0x0Cu) + item, e2 = e, next, prev, first, before;
+    int n;
+    if (GUEST_U32(e + 8u) == 0)
+        e = list;
+    next = GUEST_U32(e);
+    prev = GUEST_U32(e + 4u);
+    first = prev == list ? next : GUEST_U32(list);
+    before = first == next ? prev : GUEST_U32(first + 4u);
+    n = add_write_range(out, max, 0, e, 12);
+    n = add_write_range(out, max, n, prev, 4);
+    n = add_write_range(out, max, n, next + 4u, 4);
+    n = add_write_range(out, max, n, list, 0x14);
+    n = add_write_range(out, max, n, e2, 12);
+    n = add_write_range(out, max, n, first + 4u, 4);
+    return add_write_range(out, max, n, before, 4);
+}
+
+/* 0x00117FD0: append an item to the intrusive list this is (batch 14);
+ * *out := the link. */
+static uint32_t list_append_out(uint32_t list_va, uint32_t item, uint32_t *out)
+{
+    intrusive_append(list_va, item);
+    *out = GUEST(const IntrusiveList, list_va)->link_offset + item;
+    return *out;
+}
+
+void lists_glue_list_append_out(void)
+{
+    uint32_t out = guest_arg(0);
+    g_edx = list_append_out(g_ecx, guest_arg(1), GUEST(uint32_t, out));   /* residue: the link */
+    g_eax = out;
+    guest_return(8);
+}
+
+int lists_writes_list_append_out(GuestRange *out, int max)
+{
+    uint32_t e = GUEST_U32(g_ecx + 0x0Cu) + guest_arg(1);
+    int n = add_write_range(out, max, 0, g_ecx, 0x14);
+    if (e)
+        n = add_write_range(out, max, n, e, 12);
+    n = add_write_range(out, max, n, GUEST_U32(g_ecx + 4u), 4);
+    return add_write_range(out, max, n, guest_arg(0), 4);
+}
+
+/* 0x00070840: find the first entry whose key matches the key object's,
+ * in the list at +0x60 (circular, through a sentinel). When `need_one` is
+ * set, that entry counts only if its state is 1 -- otherwise the search
+ * ends with 0 (it does not go on). */
+typedef struct { uint8_t unknown_0x00[0x40]; uint32_t key; } KeySource40;           /* +0x40 */
+typedef struct { uint8_t unknown_0x00[0x44]; uint32_t key, state; } KeyedState44;    /* +0x44, +0x48 */
+typedef struct { uint8_t unknown_0x00[0x60]; uint32_t next, prev; } EntryList60;     /* +0x60: sentinel */
+_Static_assert(offsetof(KeySource40, key) == 0x40, "KeySource40 layout");
+_Static_assert(offsetof(KeyedState44, state) == 0x48, "KeyedState44 layout");
+_Static_assert(offsetof(EntryList60, next) == 0x60, "EntryList60 layout");
+
+static uint32_t list_60_find(uint32_t list_va, uint32_t key_source, bool need_one)
+{
+    uint32_t head = list_va + (uint32_t)offsetof(EntryList60, next), key;
+    uint32_t n = GUEST(const EntryList60, list_va)->next;
+    if (n == head)
+        return 0;
+    key = GUEST(const KeySource40, key_source)->key;
+    for (; n != head; n = GUEST(const EntryNode, n)->next) {
+        uint32_t e = GUEST(const EntryNode, n)->entry;
+        const KeyedState44 *p = GUEST(const KeyedState44, e);
+        if (p->key == key)
+            return !need_one || p->state == 1u ? e : 0u;
+    }
+    return 0;
+}
+
+void lists_glue_list_60_find(void)
+{
+    g_eax = list_60_find(g_ecx, guest_arg(0), *GUEST(uint8_t, g_esp + 8u) != 0);
+    guest_return(8);
+}
+
+/* 0x000FBD60: the entry whose key (+0x2C) matches, in the intrusive list
+ * at +0x44, or 0. */
+typedef struct { uint8_t unknown_0x00[0x2C]; uint32_t key; } Keyed2C;             /* +0x2C */
+_Static_assert(offsetof(Keyed2C, key) == 0x2C, "Keyed2C layout");
+
+static uint32_t list_44_find_2c(uint32_t list_va, uint32_t key)
+{
+    for (uint32_t n = GUEST(const IntrusiveList, list_va)->next; n != list_va; n = GUEST(const IntrusiveLink, n)->next) {
+        uint32_t e = GUEST(const IntrusiveLink, n)->item;
+        if (GUEST(const Keyed2C, e)->key == key)
+            return e;
+    }
+    return 0;
+}
+
+void lists_glue_list_44_find_2c(void)
+{
+    g_eax = list_44_find_2c(g_ecx + (uint32_t)offsetof(HasList44, list), guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x001163B0: release an object: unlink it from the live list and push it
+ * on the free list. */
+typedef enum { RELEASE_NULL, RELEASE_NOT_FOUND, RELEASE_DONE } ReleaseResult;
+
+static ReleaseResult release_to_free_list(ObjectPool *pool, uint32_t obj, uint32_t *prev_out)
+{
+    PooledObject *o;
+    bool found;
+    if (!obj)
+        return RELEASE_NULL;
+    *prev_out = live_list_prev(pool, obj, &found);
+    if (!found)
+        return RELEASE_NOT_FOUND;
+    o = GUEST(PooledObject, obj);
+    if (*prev_out)
+        GUEST(PooledObject, *prev_out)->next = o->next;
+    else
+        pool->live = o->next;
+    o->next = pool->free;
+    pool->free = obj;
+    pool->released++;
+    return RELEASE_DONE;
+}
+
+void lists_glue_release_to_free_list(void)
+{
+    uint32_t obj = guest_arg(0), prev = 0;
+    switch (release_to_free_list(GUEST(ObjectPool, g_ecx), obj, &prev)) {
+    case RELEASE_NULL:
+        break;
+    case RELEASE_NOT_FOUND:
+        g_eax = 0;
+        g_edx = prev;                    /* residue: the last object looked at */
+        break;
+    case RELEASE_DONE:
+        g_edx = GUEST(const PooledObject, obj)->next;      /* residue: the old free head */
+        g_eax = obj;
+        break;
+    }
+    guest_return(4);
+}
+
+int lists_writes_release_to_free_list(GuestRange *out, int max)
+{
+    uint32_t obj = guest_arg(0), prev;
+    bool found;
+    int n;
+    if (!obj)
+        return 0;
+    prev = live_list_prev(GUEST(const ObjectPool, g_ecx), obj, &found);
+    if (!found)
+        return 0;
+    n = add_write_range(out, max, 0, g_ecx + 4u, 0x10);
+    n = add_write_range(out, max, n, obj + 0xC0u, 4);
+    if (prev)
+        n = add_write_range(out, max, n, prev + 0xC0u, 4);
+    return n;
+}
+
+/* 0x00116B50: unlink a link from this intrusive list (batch 14) and clear
+ * it. Returns its old next. */
+static uint32_t list_unlink_out(IntrusiveList *list, uint32_t link_va)
+{
+    IntrusiveLink *link = GUEST(IntrusiveLink, link_va);
+    uint32_t next = link->next, prev = link->prev;
+    GUEST(IntrusiveLink, prev)->next = next;
+    GUEST(IntrusiveLink, next)->prev = prev;
+    link->next = 0;
+    link->prev = 0;
+    link->item = 0;
+    list->count--;
+    return next;
+}
+
+void lists_glue_list_unlink_out(void)
+{
+    uint32_t out = guest_arg(0);
+    uint32_t next = list_unlink_out(GUEST(IntrusiveList, g_ecx), guest_arg(1));
+    GUEST_U32(out) = next;
+    g_edx = next;                        /* residue */
+    g_eax = out;
+    guest_return(8);
+}
+
+int lists_writes_list_unlink_out(GuestRange *out, int max)
+{
+    uint32_t node = guest_arg(1);
+    int n = add_write_range(out, max, 0, node, 12);
+    n = add_write_range(out, max, n, GUEST_U32(node + 4u), 4);
+    n = add_write_range(out, max, n, GUEST_U32(node) + 4u, 4);
+    n = add_write_range(out, max, n, g_ecx + 0x10u, 4);
+    return add_write_range(out, max, n, guest_arg(0), 4);
+}
+
+/* 0x00088470: queue an event {id, flags, value, time} in a 32-entry queue;
+ * dropped when full. The flags dword holds the bytes {0, b1, b3, stale}:
+ * its top byte is never set -- it is whatever the stack held there (kept:
+ * the glue reads the same slot). Returns the record's address, or 0. */
+typedef struct {
+    uint32_t id;
+    union { uint32_t flags; uint8_t flag_byte[4]; };   /* +0x04 */
+    uint32_t value;
+    uint32_t time;
+} QueuedEvent;
+typedef struct {
+    uint32_t    owner;           /* +0x00 */
+    uint32_t    field_0x04[5];   /* +0x04 .. +0x14 */
+    uint32_t    unknown_0x18[2];
+    int32_t     count;           /* +0x20 */
+    QueuedEvent event[32];       /* +0x24 */
+} EventQueue;
+_Static_assert(offsetof(EventQueue, event) == 0x24, "EventQueue layout");
+
+static uint32_t event_queue_push(EventQueue *q, uint32_t q_va, uint32_t id, uint32_t flags, uint32_t value)
+{
+    uint32_t time;
+    QueuedEvent *e;
+    memcpy(&time, &world()->now, 4);
+    if (q->count >= 32)
+        return 0;
+    e = &q->event[q->count];
+    e->id = id;
+    e->flags = flags;
+    e->value = value;
+    e->time = time;
+    q->count++;
+    return q_va + (uint32_t)offsetof(EventQueue, event) + (uint32_t)(q->count - 1) * (uint32_t)sizeof(QueuedEvent);
+}
+
+void lists_glue_event_queue_push(void)
+{
+    EventQueue *q = GUEST(EventQueue, g_ecx);
+    uint8_t b1 = *GUEST(uint8_t, g_esp + 8u), b3 = *GUEST(uint8_t, g_esp + 16u);
+    uint8_t stale = *GUEST(uint8_t, g_esp - 9u);   /* the local's byte 7 */
+    uint32_t flags = (uint32_t)b1 << 8 | (uint32_t)b3 << 16 | (uint32_t)stale << 24;
+    int32_t n = q->count;
+    uint32_t r = event_queue_push(q, g_ecx, guest_arg(0), flags, guest_arg(2));
+    if (r) {                             /* residue: the time, or id and count */
+        g_edx = GUEST(const QueuedEvent, r)->time;
+        g_eax = r;
+    } else {
+        g_eax = (uint32_t)n;
+    }
+    guest_return(16);
+}
+
+int lists_writes_event_queue_push(GuestRange *out, int max)
+{
+    uint32_t n = GUEST_U32(g_ecx + 0x20u);
+    int k;
+    if ((int32_t)n >= 32)
+        return 0;
+    k = add_write_range(out, max, 0, g_ecx + 0x20u, 4);
+    return add_write_range(out, max, k, (n << 4) + g_ecx + 0x24u, 16);
+}
+
+/* release_to_free_list (batch 25) for pools whose objects chain through
+ * other offsets: the same code, with the next pointer's offset a
+ * parameter. */
+static uint32_t *chain_next(uint32_t obj, uint32_t next_offset) { return GUEST(uint32_t, obj + next_offset); }
+
+static uint32_t live_list_prev_at(const ObjectPool *pool, uint32_t obj, uint32_t next_offset, bool *found)
+{
+    uint32_t prev = 0;
+    *found = false;
+    for (uint32_t p = pool->live; p; prev = p, p = *chain_next(p, next_offset))
+        if (p == obj) {
+            *found = true;
+            break;
+        }
+    return prev;
+}
+
+static ReleaseResult release_to_free_list_at(ObjectPool *pool, uint32_t obj, uint32_t next_offset, uint32_t *prev_out)
+{
+    bool found;
+    if (!obj)
+        return RELEASE_NULL;
+    *prev_out = live_list_prev_at(pool, obj, next_offset, &found);
+    if (!found)
+        return RELEASE_NOT_FOUND;
+    if (*prev_out)
+        *chain_next(*prev_out, next_offset) = *chain_next(obj, next_offset);
+    else
+        pool->live = *chain_next(obj, next_offset);
+    *chain_next(obj, next_offset) = pool->free;
+    pool->free = obj;
+    pool->released++;
+    return RELEASE_DONE;
+}
+
+static void glue_release_at(uint32_t next_offset)
+{
+    uint32_t obj = guest_arg(0), prev = 0;
+    switch (release_to_free_list_at(GUEST(ObjectPool, g_ecx), obj, next_offset, &prev)) {
+    case RELEASE_NULL:
+        break;
+    case RELEASE_NOT_FOUND:
+        g_eax = 0;
+        g_edx = prev;                    /* residue: the last object looked at */
+        break;
+    case RELEASE_DONE:
+        g_edx = *chain_next(obj, next_offset);   /* residue: the old free head */
+        g_eax = obj;
+        break;
+    }
+    guest_return(4);
+}
+
+static int release_writes_at(GuestRange *out, int max, uint32_t next_offset)
+{
+    uint32_t obj = guest_arg(0), prev;
+    bool found;
+    int n;
+    if (!obj)
+        return 0;
+    prev = live_list_prev_at(GUEST(const ObjectPool, g_ecx), obj, next_offset, &found);
+    if (!found)
+        return 0;
+    n = add_write_range(out, max, 0, g_ecx + 4u, 0x10);
+    n = add_write_range(out, max, n, obj + next_offset, 4);
+    if (prev)
+        n = add_write_range(out, max, n, prev + next_offset, 4);
+    return n;
+}
+
+/* 0x001165F0 / 0x00116710 / 0x00116530: next pointer at +0x140, +0x08,
+ * +0x44. */
+void lists_glue_release_to_free_list_140(void) { glue_release_at(0x140u); }
+int lists_writes_release_140(GuestRange *out, int max) { return release_writes_at(out, max, 0x140u); }
+
+void lists_glue_release_to_free_list_08(void) { glue_release_at(0x08u); }
+int lists_writes_release_08(GuestRange *out, int max) { return release_writes_at(out, max, 0x08u); }
+
+void lists_glue_release_to_free_list_44(void) { glue_release_at(0x44u); }
+int lists_writes_release_44(GuestRange *out, int max) { return release_writes_at(out, max, 0x44u); }
+
+/* 0x00118000: the node of this circular list (its own sentinel) holding a
+ * value, or the sentinel. */
+static uint32_t list_find_node(uint32_t head, uint32_t value)
+{
+    uint32_t n;
+    for (n = GUEST(const EntryNode, head)->next; n != head; n = GUEST(const EntryNode, n)->next)
+        if (GUEST(const EntryNode, n)->entry == value)
+            break;
+    return n;
+}
+
+void lists_glue_list_find_node(void)
+{
+    uint32_t out = guest_arg(0), n = list_find_node(g_ecx, guest_arg(1));
+    GUEST_U32(out) = n;
+    g_eax = out;
+    guest_return(8);
+}
+
+int leaves_writes_arg0_4(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 4); }
+
+/* 0x0006AD10: append a value to this list (its own sentinel) in a node
+ * taken from the free list. Returns the node. */
+typedef struct {
+    uint32_t next, prev;         /* +0x00: the sentinel */
+    uint32_t unknown_0x08;
+    uint32_t length;             /* +0x0C */
+    uint8_t  unknown_0x10[0x10];
+    uint32_t free;               /* +0x20  EntryNode * */
+    uint32_t in_use;             /* +0x24 */
+} PooledList;
+_Static_assert(offsetof(PooledList, length) == 0x0C, "PooledList layout");
+_Static_assert(offsetof(PooledList, in_use) == 0x24, "PooledList layout");
+
+static uint32_t list_push_pooled(PooledList *l, uint32_t l_va, uint32_t value)
+{
+    uint32_t tail = l->prev, n;
+    EntryNode *node;
+    l->length++;
+    n = l->free;
+    node = GUEST(EntryNode, n);
+    l->free = node->next;
+    node->prev = tail;
+    node->entry = value;
+    node->next = l_va;
+    l->prev = n;
+    GUEST(EntryNode, tail)->next = n;
+    l->in_use++;
+    return n;
+}
+
+void lists_glue_list_push_pooled(void)
+{
+    uint32_t out = guest_arg(0), n = list_push_pooled(GUEST(PooledList, g_ecx), g_ecx, guest_arg(1));
+    GUEST_U32(out) = n;
+    g_edx = n;                           /* residue */
+    g_eax = out;
+    guest_return(8);
+}
+
+int lists_writes_list_push_pooled(GuestRange *out, int max)
+{
+    uint32_t l = g_ecx;
+    int n = add_write_range(out, max, 0, l + 4u, 0x24);
+    n = add_write_range(out, max, n, GUEST_U32(l + 0x20u), 12);
+    n = add_write_range(out, max, n, GUEST_U32(l + 4u), 4);
+    return add_write_range(out, max, n, guest_arg(0), 4);
+}
+
+/* 0x000FD7A0: drop the last node of a PooledList (batch 29): unlink it,
+ * clear its link, and return it to the free list. Returns the node. */
+static uint32_t list_drop_last(PooledList *l)
+{
+    uint32_t n = l->prev;
+    EntryNode *node = GUEST(EntryNode, n);
+    uint32_t next = node->next, prev = node->prev;
+    GUEST(EntryNode, prev)->next = next;
+    GUEST(EntryNode, next)->prev = prev;
+    node->next = 0;
+    node->prev = 0;
+    l->length--;
+    node->next = l->free;
+    l->free = n;
+    l->in_use--;
+    return n;
+}
+
+void lists_glue_list_drop_last(void)
+{
+    g_eax = list_drop_last(GUEST(PooledList, g_ecx));
+    g_edx = GUEST(const EntryNode, g_eax)->next;     /* residue: the old free head */
+    guest_return(0);
+}
+
+int lists_writes_list_drop_last(GuestRange *out, int max)
+{
+    uint32_t l = g_ecx, node = GUEST_U32(l + 4u);
+    int n = add_write_range(out, max, 0, node, 8);
+    n = add_write_range(out, max, n, GUEST_U32(node + 4u), 4);
+    n = add_write_range(out, max, n, GUEST_U32(node) + 4u, 4);
+    n = add_write_range(out, max, n, l + 0x0Cu, 4);
+    return add_write_range(out, max, n, l + 0x20u, 8);
+}
+
+/* 0x0003C350: default constructor of the class with the vtable at
+ * 0x00228B88: an empty intrusive list (batch 14) with link offset 0. */
+#define VTABLE_228B88 0x00228B88u
+
+typedef struct { uint32_t vtable; IntrusiveList list; } Class228B88;             /* +0x04 */
+
+static void construct_228b88(Class228B88 *d, uint32_t d_va)
+{
+    d->vtable = VTABLE_228B88;
+    intrusive_init(&d->list, d_va + (uint32_t)offsetof(Class228B88, list), 0);
+}
+
+void lists_glue_construct_228b88(void)
+{
+    uint32_t d = g_ecx;
+    construct_228b88(GUEST(Class228B88, d), d);
+    g_eax = d;
+    guest_return(0);
+}
+
+/* 0x00088430: constructor of an EventQueue (batch 27): the owner, zeros,
+ * an empty queue, and each slot's id cleared. */
+static void construct_slots32(EventQueue *q, uint32_t owner)
+{
+    q->owner = owner;
+    memset(q->field_0x04, 0, sizeof q->field_0x04);
+    q->count = 0;
+    for (int k = 0; k < 32; k++)
+        q->event[k].id = 0;
+}
+
+void lists_glue_construct_slots32(void)
+{
+    uint32_t d = g_ecx;
+    construct_slots32(GUEST(EventQueue, d), guest_arg(0));
+    g_eax = d;
+    g_ecx = d + (uint32_t)offsetof(EventQueue, event) + (uint32_t)sizeof(((EventQueue *)0)->event);   /* residue */
+    g_edx = 0;
+    guest_return(4);
+}
+
+int lists_writes_ecx_218(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x218); }
+
+/* 0x0010E490: take a node from the free list at +0xCCC, counting it; the
+ * kind is 10. Returns the node. */
+typedef struct {
+    uint8_t  unknown_0x000[0xCB8];
+    uint32_t taken;              /* +0xCB8 */
+    uint8_t  unknown_0xCBC[0x10];
+    uint32_t free;               /* +0xCCC  next pointer at +0 */
+} PoolCCC;
+_Static_assert(offsetof(PoolCCC, taken) == 0xCB8, "PoolCCC layout");
+_Static_assert(offsetof(PoolCCC, free) == 0xCCC, "PoolCCC layout");
+
+static uint32_t pool_ccc_take(PoolCCC *p, uint32_t *kind, uint32_t *out)
+{
+    uint32_t node;
+    *kind = 10;
+    p->taken++;
+    node = p->free;
+    p->free = GUEST_U32(node);
+    *out = node;
+    return node;
+}
+
+void lists_glue_pool_ccc_take(void)
+{
+    uint32_t out = guest_arg(1);
+    PoolCCC *p = GUEST(PoolCCC, g_ecx);
+    g_eax = pool_ccc_take(p, GUEST(uint32_t, guest_arg(0)), GUEST(uint32_t, out));
+    g_edx = p->free;                     /* residue */
+    g_ecx = out;
+    guest_return(8);
+}
+
+int lists_writes_pool_ccc_take(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(0), 4);
+    n = add_write_range(out, max, n, guest_arg(1), 4);
+    n = add_write_range(out, max, n, g_ecx + 0xCB8u, 4);
+    return add_write_range(out, max, n, g_ecx + 0xCCCu, 4);
+}
+
+/* 0x00117420: erase a node of a PooledList (batch 29): unlink it, clear
+ * its link, and return it to the free list. Returns its old next. */
+static uint32_t list_erase_pooled(PooledList *l, uint32_t n)
+{
+    EntryNode *node = GUEST(EntryNode, n);
+    uint32_t next = node->next, prev = node->prev;
+    GUEST(EntryNode, prev)->next = next;
+    GUEST(EntryNode, next)->prev = prev;
+    node->next = 0;
+    node->prev = 0;
+    l->length--;
+    node->next = l->free;
+    l->free = n;
+    l->in_use--;
+    return next;
+}
+
+void lists_glue_list_erase_pooled(void)
+{
+    uint32_t out = guest_arg(0), next = list_erase_pooled(GUEST(PooledList, g_ecx), guest_arg(1));
+    GUEST_U32(out) = next;
+    g_eax = out;
+    guest_return(8);
+}
+
+int lists_writes_list_erase_pooled(GuestRange *out, int max)
+{
+    uint32_t l = g_ecx, node = guest_arg(1);
+    int n = add_write_range(out, max, 0, node, 8);
+    n = add_write_range(out, max, n, GUEST_U32(node + 4u), 4);
+    n = add_write_range(out, max, n, GUEST_U32(node) + 4u, 4);
+    n = add_write_range(out, max, n, l + 0x0Cu, 4);
+    n = add_write_range(out, max, n, l + 0x20u, 8);
+    return add_write_range(out, max, n, guest_arg(0), 4);
+}
+
+/* 0x00088590: flag the queued event (batch 27) with an id. Returns whether
+ * it was found; *index = its index, or where the search stopped. */
+static int32_t event_queue_find(const EventQueue *q, uint32_t id)
+{
+    for (int32_t i = 0; i < q->count; i++)
+        if (q->event[i].id == id)
+            return i;
+    return -1;
+}
+
+static bool event_queue_mark(EventQueue *q, uint32_t id)
+{
+    int32_t i = event_queue_find(q, id);
+    if (i < 0)
+        return false;
+    q->event[i].flag_byte[0] = 1;
+    return true;
+}
+
+void lists_glue_event_queue_mark(void)
+{
+    EventQueue *q = GUEST(EventQueue, g_ecx);
+    int32_t i = event_queue_find(q, guest_arg(0));
+    event_queue_mark(q, guest_arg(0));
+    if (i >= 0)                          /* residue: the byte offset, or the count reached */
+        g_eax = (uint32_t)i * (uint32_t)sizeof(QueuedEvent);
+    else
+        g_eax = q->count > 0 ? (uint32_t)q->count : 0u;
+    guest_return(4);
+}
+
+int lists_writes_event_queue_mark(GuestRange *out, int max)
+{
+    int32_t i = event_queue_find(GUEST(EventQueue, g_ecx), guest_arg(0));
+    return i < 0 ? 0 : add_write_range(out, max, 0, g_ecx + 0x28u + 16u * (uint32_t)i, 1);
+}
+
+/* 0x0008B3A0: set up four fixed-size pools carved out of this object:
+ * 0x400 entries at +0, 0x180 at +0x2000, 0x80 at +0x3200 and 8 at +0x3800,
+ * each live and empty. */
+typedef struct { uint8_t live; uint8_t unknown_0x01[3]; uint32_t used, size, base; } FixedPool;
+typedef struct {
+    uint8_t   unknown_0x0000[0x3A40];
+    uint32_t  field_0x3A40[3];   /* +0x3A40 */
+    FixedPool pool[4];           /* +0x3A4C */
+} FixedPools;
+_Static_assert(sizeof(FixedPool) == 16, "FixedPool size");
+_Static_assert(offsetof(FixedPools, pool) == 0x3A4C, "FixedPools layout");
+
+static void fixed_pools_init(FixedPools *d, uint32_t d_va)
+{
+    static const struct { uint32_t size, offset; } layout[4] = {
+        { 0x400, 0x0000 }, { 0x180, 0x2000 }, { 0x80, 0x3200 }, { 8, 0x3800 },
+    };
+    memset(d->field_0x3A40, 0, sizeof d->field_0x3A40);
+    for (int i = 0; i < 4; i++) {
+        d->pool[i].live = 1;
+        d->pool[i].used = 0;
+        d->pool[i].size = layout[i].size;
+        d->pool[i].base = d_va + layout[i].offset;
+    }
+}
+
+void lists_glue_fixed_pools_init(void)
+{
+    uint32_t d = g_ecx;
+    fixed_pools_init(GUEST(FixedPools, d), d);
+    g_edx = (g_edx & ~0xFFu) | 1u;       /* residue: the flag, the last base */
+    g_ecx = d + 0x3800u;
+    g_eax = d;
+    guest_return(0);
+}
+
+int lists_writes_ecx_3a40_4c(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x3A40u, 0x4C); }
+
+/* 0x000D94E0: tear down the class with the vtable at 0x0023389C: unlink
+ * the first entry of the global list at 0x00250AE8 (clearing its link) and
+ * clear the flag. Returns the entry. */
+#define VTABLE_23389C      0x0023389Cu
+#define GLOBAL_LIST_250AE8 0x00250AE8u
+
+typedef struct { uint32_t next, prev, unknown_0x08; uint32_t count; } CountedList;   /* +0x0C */
+typedef struct { uint32_t vtable; uint8_t flag; } Class23389C;                   /* +0x04 */
+_Static_assert(offsetof(CountedList, count) == 0x0C, "CountedList layout");
+
+static uint32_t teardown_23389c(Class23389C *d)
+{
+    CountedList *l = GUEST(CountedList, GLOBAL_LIST_250AE8);
+    uint32_t e;
+    IntrusiveLink *link;
+    d->vtable = VTABLE_23389C;
+    e = l->next;
+    link = GUEST(IntrusiveLink, e);
+    GUEST(IntrusiveLink, link->prev)->next = link->next;
+    GUEST(IntrusiveLink, link->next)->prev = link->prev;
+    link->next = 0;
+    link->prev = 0;
+    link->item = 0;
+    l->count--;
+    d->flag = 0;
+    return e;
+}
+
+void lists_glue_teardown_23389c(void)
+{
+    g_eax = teardown_23389c(GUEST(Class23389C, g_ecx));
+    g_edx = 0;                           /* residue */
+    guest_return(0);
+}
+
+int lists_writes_teardown_23389c(GuestRange *out, int max)
+{
+    uint32_t e = GUEST_U32(GLOBAL_LIST_250AE8);
+    int n = add_write_range(out, max, 0, g_ecx, 5);
+    n = add_write_range(out, max, n, e, 12);
+    n = add_write_range(out, max, n, GUEST_U32(e + 4u), 4);
+    n = add_write_range(out, max, n, GUEST_U32(e) + 4u, 4);
+    return add_write_range(out, max, n, GLOBAL_LIST_250AE8 + 0x0Cu, 4);
+}
+

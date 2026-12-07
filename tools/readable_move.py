@@ -33,9 +33,22 @@ def compile_flags():
     return (vals["DEFINES"] + " " + vals["FLAGS"] + " " + vals["INCLUDES"]).split()
 
 
+END_RE = re.compile(r'^(?:void \w+_glue_\w+|int \w+_writes_\w+)\(.*?(?:\{[^\n]*\}\n|^\}\n)', re.M | re.S)
+
+
 def chunks(text):
-    """[(start, end)] of every routine chunk, and the preamble end."""
-    starts = [m.start() for m in HEADER_RE.finditer(text)]
+    """[(start, end)] of every routine chunk, and the preamble end. A chunk
+    starts just after the previous routine's last glue or write function, so
+    the types and helpers written above a routine's header comment go with
+    it, not with the routine before."""
+    ends = [m.end() for m in END_RE.finditer(text)]
+    starts = []
+    for m in HEADER_RE.finditer(text):
+        prev = [e for e in ends if e <= m.start()]
+        s = prev[-1] if prev else m.start()
+        if starts and s <= starts[-1]:
+            s = m.start()
+        starts.append(s)
     out = []
     for i, s in enumerate(starts):
         e = starts[i + 1] if i + 1 < len(starts) else len(text)
@@ -83,6 +96,22 @@ def find_definition(text, name):
         r'^static (?:inline )?[^\n;=]*\b%s\([^;{]*\)\s*\{[^\n]*\}\n' % name,
         r'^static const [^\n=]*\b%s\b[^;]*;\n' % name,
     ]
+    # a multi-line typedef of any nesting: from `} NAME;` back to its typedef
+    end = re.search(r'^\} %s;[^\n]*\n(?:_Static_assert\([^\n]*\n)*' % name, text, re.M)
+    if end:
+        depth, i = 0, end.start()
+        while i >= 0:
+            c = text[i]
+            if c == '}':
+                depth += 1
+            elif c == '{':
+                depth -= 1
+                if depth == 0:
+                    ls = text.rfind("\n", 0, i) + 1
+                    if text.startswith("typedef", ls):
+                        pats = [re.escape(text[ls:end.end()])]
+                    break
+            i -= 1
     for p in pats:
         m = re.search(p, text, re.M | re.S)
         if m:
