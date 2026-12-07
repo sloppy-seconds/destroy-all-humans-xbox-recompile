@@ -150,6 +150,7 @@ set(GAME_SOURCES
     src/readable/records.c
     src/readable/handles.c
     src/readable/memory.c
+    src/readable/vertex.c
     src/readable/leaves.c
     src/dah_gpu_sdl3.c
     src/dah_gpu_draw.c

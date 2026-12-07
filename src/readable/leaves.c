@@ -16,6 +16,7 @@
 #include "types/records.h"
 #include "types/handles.h"
 #include "types/memory.h"
+#include "types/vertex.h"
 
 /* ------------------------------------------------------------ batch 1 */
 
@@ -4975,35 +4976,6 @@ void leaves_glue_init_67450(void)
 
 int leaves_writes_ecx_34(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x34); }
 
-/* A vertex format: flag bits saying which parts a vertex has, and a base.
- * The parts' sizes in order: 4, 16, 4, 16, then four of 20, then two of 4
- * bytes. */
-typedef struct { uint32_t flags; uint32_t base; } VertexFormat;
-
-static uint32_t vertex_parts_size(uint32_t flags, int parts)
-{
-    static const uint32_t size[10] = { 4, 0x10, 4, 0x10, 0x14, 0x14, 0x14, 0x14, 4, 4 };
-    uint32_t sz = 0;
-    for (int i = 0; i < parts; i++)
-        if (flags & (1u << i))
-            sz += size[i];
-    return sz;
-}
-
-/* 0x0010DB90: the end of the fixed part of a vertex (base + the first five
- * parts' sizes), or 0 unless the format has part 5. */
-static uint32_t vertex_part_end(const VertexFormat *f)
-{
-    return (f->flags & 0x20u) ? f->base + vertex_parts_size(f->flags, 5) : 0u;
-}
-
-void leaves_glue_vertex_part_end(void)
-{
-    const VertexFormat *f = GUEST(VertexFormat, g_ecx);
-    g_eax = vertex_part_end(f);
-    guest_return(0);
-}
-
 /* 0x00131540: set a value, mirrored into the linked target when there is a
  * link. */
 typedef struct { uint32_t unknown_0x00[3]; uint32_t value; } Mirror0C;             /* +0x0C */
@@ -5122,20 +5094,6 @@ void leaves_glue_construct_from4(void)
 }
 
 int leaves_writes_ecx_44(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x44); }
-
-/* 0x0010DBD0: vertex_part_end one part further: gated on part 6, and part 5
- * counts. */
-static uint32_t vertex_part_end2(const VertexFormat *f)
-{
-    return (f->flags & 0x40u) ? f->base + vertex_parts_size(f->flags, 6) : 0u;
-}
-
-void leaves_glue_vertex_part_end2(void)
-{
-    const VertexFormat *f = GUEST(VertexFormat, g_ecx);
-    g_eax = vertex_part_end2(f);
-    guest_return(0);
-}
 
 /* 0x00112E90: set the value at +0x14, storing only when it changes. */
 typedef struct { uint8_t unknown_0x00[0x14]; uint32_t value; } Value14;           /* +0x14 */
@@ -5360,17 +5318,6 @@ int leaves_writes_construct_23d758(GuestRange *out, int max)
 {
     int n = add_write_range(out, max, 0, g_ecx, 12);
     return add_write_range(out, max, n, guest_arg(0) + 6u, 2);
-}
-
-/* 0x0010DAC0: the size of a vertex: all ten parts its format has. */
-static uint32_t vertex_size(const VertexFormat *f) { return vertex_parts_size(f->flags, 10); }
-
-void leaves_glue_vertex_size(void)
-{
-    const VertexFormat *f = GUEST(VertexFormat, g_ecx);
-    g_eax = vertex_size(f);
-    g_ecx = f->flags;                    /* residue */
-    guest_return(0);
 }
 
 /* 0x00122720: is bit 0 of the flag byte at 0x002867F4 clear? */
@@ -6682,17 +6629,6 @@ static void select_285d18(uint32_t v)
 void leaves_glue_select_285d18(void) { select_285d18(g_ecx); guest_return(0); }
 
 int leaves_writes_select_285d18(GuestRange *out, int max) { return add_write_range(out, max, 0, SELECTED_285D18_VA, 8); }
-
-/* 0x0010DA70: vertex_size (batch 30) without part 9. */
-static uint32_t vertex_size_9(const VertexFormat *f) { return vertex_parts_size(f->flags, 9); }
-
-void leaves_glue_vertex_size_9(void)
-{
-    const VertexFormat *f = GUEST(VertexFormat, g_ecx);
-    g_eax = vertex_size_9(f);
-    g_ecx = f->flags;                    /* residue */
-    guest_return(0);
-}
 
 /* 0x00113EC0: the larger of another object's value a and this one's b by
  * an x87 compare (b when equal or unordered). */

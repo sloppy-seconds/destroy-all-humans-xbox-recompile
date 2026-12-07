@@ -1217,7 +1217,7 @@ void sub_00067450(void);
 void leaves_glue_init_67450(void);
 int leaves_writes_ecx_34(GuestRange *, int);
 void sub_0010DB90(void);
-void leaves_glue_vertex_part_end(void);
+void vertex_glue_vertex_part_end(void);
 void sub_00131540(void);
 void leaves_glue_set_5c_mirror(void);
 int leaves_writes_set_5c_mirror(GuestRange *, int);
@@ -1232,7 +1232,7 @@ void sub_0006AD10(void);
 void lists_glue_list_push_pooled(void);
 int lists_writes_list_push_pooled(GuestRange *, int);
 void sub_0010DBD0(void);
-void leaves_glue_vertex_part_end2(void);
+void vertex_glue_vertex_part_end2(void);
 void sub_00112E90(void);
 void leaves_glue_set_14_if_changed(void);
 void sub_0004C060(void);
@@ -1261,7 +1261,7 @@ void sub_00181050(void);
 void leaves_glue_construct_23d758(void);
 int leaves_writes_construct_23d758(GuestRange *, int);
 void sub_0010DAC0(void);
-void leaves_glue_vertex_size(void);
+void vertex_glue_vertex_size(void);
 void sub_00122720(void);
 void leaves_glue_flag_2867f4_clear(void);
 void sub_00139960(void);
@@ -1442,7 +1442,7 @@ void sub_000F8230(void);
 void leaves_glue_select_285d18(void);
 int leaves_writes_select_285d18(GuestRange *, int);
 void sub_0010DA70(void);
-void leaves_glue_vertex_size_9(void);
+void vertex_glue_vertex_size_9(void);
 void sub_00113EC0(void);
 void leaves_glue_max_4_8(void);
 void sub_00135E80(void);
@@ -1928,12 +1928,12 @@ static const ReadableRoutine k_routines[] = {
     { 0x0006B730u, "recognise_id_6b730", sub_0006B730, leaves_glue_recognise_id_6b730, RET_INT, leaves_writes_ecx_4_8 },
     { 0x00043370u, "is_one_of_three_ids_b", sub_00043370, leaves_glue_is_one_of_three_ids_b, RET_INT, leaves_writes_none },
     { 0x00067450u, "init_67450", sub_00067450, leaves_glue_init_67450, RET_INT, leaves_writes_ecx_34 },
-    { 0x0010DB90u, "vertex_part_end", sub_0010DB90, leaves_glue_vertex_part_end, RET_INT, leaves_writes_none },
+    { 0x0010DB90u, "vertex_part_end", sub_0010DB90, vertex_glue_vertex_part_end, RET_INT, leaves_writes_none },
     { 0x00131540u, "set_5c_mirror", sub_00131540, leaves_glue_set_5c_mirror, RET_INT, leaves_writes_set_5c_mirror },
     { 0x0018CB80u, "init_18cb80", sub_0018CB80, leaves_glue_init_18cb80, RET_INT, leaves_writes_ecx_59 },
     { 0x0001A790u, "construct_from4", sub_0001A790, leaves_glue_construct_from4, RET_INT, leaves_writes_ecx_44 },
     { 0x0006AD10u, "list_push_pooled", sub_0006AD10, lists_glue_list_push_pooled, RET_INT, lists_writes_list_push_pooled },
-    { 0x0010DBD0u, "vertex_part_end2", sub_0010DBD0, leaves_glue_vertex_part_end2, RET_INT, leaves_writes_none },
+    { 0x0010DBD0u, "vertex_part_end2", sub_0010DBD0, vertex_glue_vertex_part_end2, RET_INT, leaves_writes_none },
     { 0x00112E90u, "set_14_if_changed", sub_00112E90, leaves_glue_set_14_if_changed, RET_INT, leaves_writes_ecx_14_4 },
     { 0x0004C060u, "global_25fcec_chain", sub_0004C060, leaves_glue_global_25fcec_chain, RET_INT, leaves_writes_none },
     { 0x000C0B00u, "copy_30_c0", sub_000C0B00, leaves_glue_copy_30_c0, RET_INT, leaves_writes_arg0_30_90 },
@@ -1944,7 +1944,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0012C120u, "is_b56127fa_or_ffee9e41", sub_0012C120, leaves_glue_is_b56127fa_or_ffee9e41, RET_INT, leaves_writes_none },
     { 0x00133220u, "refresh_34", sub_00133220, leaves_glue_refresh_34, RET_INT, leaves_writes_ecx_34_16 },
     { 0x00181050u, "construct_23d758", sub_00181050, leaves_glue_construct_23d758, RET_INT, leaves_writes_construct_23d758 },
-    { 0x0010DAC0u, "vertex_size", sub_0010DAC0, leaves_glue_vertex_size, RET_INT, leaves_writes_none },
+    { 0x0010DAC0u, "vertex_size", sub_0010DAC0, vertex_glue_vertex_size, RET_INT, leaves_writes_none },
     { 0x00122720u, "flag_2867f4_clear", sub_00122720, leaves_glue_flag_2867f4_clear, RET_INT, leaves_writes_none },
     { 0x00139960u, "attach_child_244", sub_00139960, leaves_glue_attach_child_244, RET_INT, leaves_writes_attach_child_244 },
     { 0x00042B70u, "sum_records_a8", sub_00042B70, leaves_glue_sum_records_a8, RET_ST0, leaves_writes_none },
@@ -2014,7 +2014,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D9BD0u, "global_250b00_byte34", sub_000D9BD0, leaves_glue_global_250b00_byte34, RET_INT, leaves_writes_global_250b00_34 },
     { 0x000DAB00u, "reset_233a40", sub_000DAB00, leaves_glue_reset_233a40, RET_INT, leaves_writes_ecx_1c },
     { 0x000F8230u, "select_285d18", sub_000F8230, leaves_glue_select_285d18, RET_INT, leaves_writes_select_285d18 },
-    { 0x0010DA70u, "vertex_size_9", sub_0010DA70, leaves_glue_vertex_size_9, RET_INT, leaves_writes_none },
+    { 0x0010DA70u, "vertex_size_9", sub_0010DA70, vertex_glue_vertex_size_9, RET_INT, leaves_writes_none },
     { 0x00113EC0u, "max_4_8", sub_00113EC0, leaves_glue_max_4_8, RET_ST0, leaves_writes_none },
     { 0x00135E80u, "counter_28_next", sub_00135E80, leaves_glue_counter_28_next, RET_INT, leaves_writes_ecx_28_1 },
     { 0x00136170u, "construct_238094", sub_00136170, leaves_glue_construct_238094, RET_INT, leaves_writes_ecx_29 },
