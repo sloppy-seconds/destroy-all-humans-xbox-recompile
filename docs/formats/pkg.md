@@ -102,3 +102,49 @@ is `double`). Anything that runs them, a Lua 4.0 VM in another engine included, 
 
 Count per group: levels 199 to 231 each, the main menu 111, `system/transitn` 21,
 the intro 5, `startup` and `audio` 2 each.
+
+### Decompiling them (local only)
+
+`tools/lua_decompile.sh` extracts the chunks from the player's own disc, decompiles them
+with `tools/lua4dec.py` and proves every one: `tools/lua4_roundtrip.py` recompiles the
+output and compares it with the original chunk, function by function. It compares
+parameters, constants, nested functions, every instruction, and every local variable's
+name and scope. Only line numbers are left out. The output stays under `game_files/`
+(gitignored): the scripts are the game's content and are not published.
+
+**State on 2026-12-08: 1,661 of 1,661 chunks proven.** The whole pipeline takes about
+10 s.
+
+`lua4dec.py` is written against Lua 4.0's own code generator (`lcode.c`, `lparser.c`).
+That compiler works in one pass with a small peephole optimiser, so every construct
+leaves a fixed shape:
+
+- A local's slot maps to its name through the debug info. Each statement ends with the
+  stack back at the number of active locals.
+- `and`/`or` in a condition compile to a chain of conditional jumps aimed at a true
+  exit or a false exit. The decompiler rebuilds the expression by splitting that chain.
+- A value computed with jumps keeps its operand in `JMPONT`/`JMPONF`. A comparison
+  used as a value ends in `PUSHNILJMP; PUSHINT 1`.
+
+Shapes that cost time, in case anyone extends it:
+
+- **Jump threading.** A jump to a label that turns out to hold a `JMP` takes that
+  `JMP`'s target instead (`luaK_jump` and `fs->jlt`). So the exit of an `if` at the end
+  of a loop body points at the loop head, and an empty `else` points past its block.
+- **Dead code that is still emitted.** `break` re-pushes the locals it popped
+  (`PUSHNIL n` after the `JMP`). A comparison used as a value adds a `JMP; POP 1` pair.
+- **Peephole merges across statement boundaries.** In `local a` followed by `x = nil`,
+  the two `PUSHNIL`s merge into one. A block's closing `POP` folds into a preceding
+  `SETTABLE`'s B operand.
+- **`local x = v, f()`** compiles `f()` with zero results, right before `x` becomes
+  active.
+
+**The verifying compiler must match the game's.** Stock `luac` runs `luaU_optchunk`
+before dumping, which merges duplicate constants. The game's chunks keep the duplicates
+that `string_constant()` makes when a nested function reuses a string, so the game's
+compiler skipped that pass. `tools/build_luac4.sh` builds Lua 4.0.1 (from lua.org,
+checksum pinned) with `LUA_NUM_TYPE=float` and without that pass. With stock `luac`,
+about a third of the scripts would look different when they are not.
+
+An earlier attempt used [lua4dec](https://github.com/styinx/lua4dec) (MIT, work in
+progress): 166 chunks were proven as-is, 338 after a fix to its `SETTABLE` handler.
