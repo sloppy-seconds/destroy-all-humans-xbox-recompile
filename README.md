@@ -345,6 +345,18 @@ No game data is distributed here. Contributors must not submit executables, disc
 images, movies, audio, textures, extracted files or anything else they have no right to
 distribute.
 
+### For rights holders
+
+If you own rights in *Destroy All Humans!* or in anything else in this repository,
+and you believe something here infringes them, please
+[open a GitHub issue](../../issues/new?labels=rights-holder&title=Rights+holder+contact)
+and tell us what it is. We take this seriously and will work with you to resolve it:
+removing or changing the material, rewriting the repository's history if it comes to
+that, or whatever other remedy fits. You don't need to send a formal notice first.
+
+Issues are public. If you'd rather talk privately, open an issue that says only that,
+with a way to reach you, and we'll follow up off GitHub.
+
 ## Credits
 
 - Pandemic Studios: the original game.
