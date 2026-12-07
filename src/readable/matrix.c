@@ -625,4 +625,3 @@ void matrix_glue_sphere_transform(void)
     g_eax = g_ecx;
     guest_return(4);
 }
-

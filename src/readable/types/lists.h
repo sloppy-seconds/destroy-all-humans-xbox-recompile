@@ -47,7 +47,7 @@ typedef struct { uint32_t next, prev, item; } IntrusiveLink;
 
 /* A pool of objects chained through +0xC0: a live list and a free list,
  * and a count of objects released. */
-typedef struct { uint8_t unknown_0x00[0xC0]; uint32_t next; } PooledObject;       
+typedef struct { uint8_t unknown_0x00[0xC0]; uint32_t next; } PooledObject;
 
 /* +0xC0 */
 typedef struct {

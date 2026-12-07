@@ -54,6 +54,8 @@ KEY=${KEY-}
 #                      (also thins the objective beam: the plan, phase 5)
 [ "${ENHANCE:-1}" = 0 ] && export DAH_ENHANCE=0
 #
+# The intro video plays first; any key skips it. INTRO=0 leaves it out.
+#
 # Never set RECOMP_VBLANK=paced: it freezes flips at 0.00 fps through Wayland occlusion.
 #
 # Usage: tools/play.sh [logfile]
@@ -71,4 +73,4 @@ exec env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 \
   ${WIDESCREEN:+RECOMP_VIDEO_WIDESCREEN=$WIDESCREEN} \
   RECOMP_VBLANK=immediate RECOMP_KEY_PRESS="$KEY" \
   ${EXTRA_ENV:-} \
-  DAH_INTRO=0 ./build/dah_recomp 2>&1 | tee "$LOG"
+  DAH_INTRO=${INTRO:-1} ./build/dah_recomp 2>&1 | tee "$LOG"

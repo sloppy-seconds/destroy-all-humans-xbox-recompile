@@ -1052,4 +1052,3 @@ int lists_writes_teardown_23389c(GuestRange *out, int max)
     n = add_write_range(out, max, n, GUEST_U32(e) + 4u, 4);
     return add_write_range(out, max, n, GLOBAL_LIST_250AE8 + 0x0Cu, 4);
 }
-

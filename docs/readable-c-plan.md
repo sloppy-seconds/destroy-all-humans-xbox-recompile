@@ -524,3 +524,14 @@ First look, not acted on (each needs its callers read, not just listed):
 
 Rule for this step: a rename's commit quotes the evidence (a caller's string, the
 shape of the data) that justifies it; where there is none, the placeholder stays.
+
+### Part 7, overnight 12-07: final checks on the finished tree
+
+- Shadow, 300 s (after the x87 helpers, the last change): 181,077,509 calls, 0
+  mismatches, 0 `Warning:` lines; `twiddle_table` uncalled.
+- Negative control (`DAH_READABLE_BREAK=all`, 90 s): 48.96 M of 49.44 M calls flagged;
+  every called routine on every call except the known three (`nothing`, `nothing_1arg`,
+  `lua_unref_checked` on a negative ref).
+- `DAH_READABLE=on`, 300 s: route finished, on foot at the farm at loop 6000; 0
+  `Warning:` lines. (A weak check, see step 1: it also passed a build with two broken
+  list moves.)

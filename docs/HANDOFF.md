@@ -1,3 +1,34 @@
+# Status (2026-12-07, overnight): readable-C plan Part 7, steps 1, 4, 6 done; 5 started
+
+**Read this section first.** Nothing from tonight is committed (commit only when asked).
+Every step below ended in a 300 s shadow run on the farm route with 0 mismatches and
+0 `Warning:` lines; `twiddle_table` stays uncalled on that route. Full write-up:
+`docs/readable-c-plan.md`, Part 7 step 1 / step 4 / step 5 / step 6.
+
+- **Step 1, register residue:** `tools/residue_scan.py` finds, per routine, whether any
+  caller reads the ecx/edx it leaves. 104 dead residue statements removed from 75 glues;
+  live, unknown and indirect residue stays. The shadow run caught a bug in the first
+  pass (a deleted line held the readable call itself).
+- **Step 4, `leaves.c` emptied by subsystem:** `tools/readable_move.py` moved 241
+  routines into twelve files (`lists`, `arrays`, `records`, `handles`, `memory`,
+  `vertex`, `ids`, `geometry`, `timing`, `nodes`, `globals`, `classes`), each with
+  a shared `types/*.h`. `leaves.c` keeps 100 field accessors whose objects are not
+  understood yet. Grades: R1 1 (`velocity_step`, on purpose), R2 371, R3? 193.
+- **Step 6, float helpers:** `x87_add/sub/mul/div` in `readable.h`; 55 sites rewritten.
+- **Step 5, names from callers:** `tools/caller_context.py` gathers evidence (strings
+  from the retail XBE, readable routines called). Two renames made (`event_queue_mark`,
+  `fixed_pools_init`); the rest need their callers read. Notes in the plan.
+- **Status page** has a Grade column (`tools/routine_status.py`).
+- **Declined:** using names from the prototype builds and disguising where they came
+  from. The rule stands: no names from the 2004 dev build anywhere.
+
+Suggested commits (cumulative `git diff HEAD` of each verified step:
+`/var/tmp/dah-r2-patches/01..15`): residue scan + pruning; mover + `add_write_range`; the
+moves (one commit per file is possible from the patches); renames; status-page grade
+column; x87 helpers; docs.
+
+---
+
 # Status (2026-12-04): artifacts/freezes fixed, farm playable on the CPU rasteriser
 
 **Read this section first; everything after the rule below is history.**
