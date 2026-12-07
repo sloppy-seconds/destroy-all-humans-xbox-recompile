@@ -156,6 +156,7 @@ set(GAME_SOURCES
     src/readable/timing.c
     src/readable/nodes.c
     src/readable/globals.c
+    src/readable/classes.c
     src/readable/leaves.c
     src/dah_gpu_sdl3.c
     src/dah_gpu_draw.c
