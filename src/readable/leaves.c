@@ -752,27 +752,6 @@ int leaves_writes_apply_update_record(GuestRange *out, int max)
 
 
 
-/* 0x000A7420 */
-void leaves_glue_is_53cdbfe2_or_a75ffaeb(void)
-{
-    static const uint32_t ids[] = { 0x53CDBFE2u, 0xA75FFAEBu };
-    glue_id_in_set(ids, 2);
-}
-
-/* 0x000621E0 */
-void leaves_glue_is_one_of_four_ids(void)
-{
-    static const uint32_t ids[] = { 0x92102CE7u, 0xB9AEDEAAu, 0x9537E8AFu, 0x1851F9D7u };
-    glue_id_in_set(ids, 4);
-}
-
-/* 0x000154D0 */
-void leaves_glue_is_one_of_six_ids_b(void)
-{
-    static const uint32_t ids[] = { 0xF300C189u, 0x1975BCEDu, 0xB405C7B6u, 0x883240FCu,
-                                    0x38082939u, 0xA75FFAEBu };
-    glue_id_in_set(ids, 6);
-}
 
 /* 0x000AB640: set a target point when the weight is above the constant
  * 0x00225C20 (x87; NaN is not above): the target is on or off by that
@@ -1434,13 +1413,6 @@ void leaves_glue_not_next_index(void)
     guest_return(4);
 }
 
-/* 0x000667E0 */
-void leaves_glue_is_one_of_three_ids(void)
-{
-    static const uint32_t ids[] = { 0xDB41E9CFu, 0x87995035u, 0x3DE32CEDu };
-    glue_id_in_set(ids, 3);
-}
-
 /* 0x000B8080 / 0x000B80D0: zero a 16-byte vector. */
 static void zero16(Vec4Bits *v) { memset(v, 0, sizeof *v); }
 
@@ -1782,12 +1754,6 @@ int leaves_writes_ecx_14_4(GuestRange *out, int max) { return add_write_range(ou
 /* ------------------------------------------------------------ batch 16 */
 
 
-/* 0x0006B7E0 */
-void leaves_glue_is_e60ee861_or_4bc2f208(void)
-{
-    static const uint32_t ids[] = { 0xE60EE861u, 0x4BC2F208u };
-    glue_id_in_set(ids, 2);
-}
 
 /* 0x000417A0: do the flags share a bit with the mask? */
 static bool flags_any(const uint32_t *flags, uint32_t mask) { return (*flags & mask) != 0; }
@@ -1931,12 +1897,6 @@ void leaves_glue_lod_level_distance(void)
 
 /* ------------------------------------------------------------ batch 17 */
 
-/* 0x0008C370 */
-void leaves_glue_is_one_of_four_ids_b(void)
-{
-    static const uint32_t ids[] = { 0x6E347C52u, 0x883240FCu, 0x38082939u, 0xA75FFAEBu };
-    glue_id_in_set(ids, 4);
-}
 
 /* 0x001161B0: reset five fields. */
 typedef struct {
@@ -2459,13 +2419,6 @@ int leaves_writes_attach_source_c0(GuestRange *out, int max)
     return add_write_range(out, max, n, g_ecx + 0x60u, 32);
 }
 
-/* 0x000AB300 */
-void leaves_glue_is_one_of_four_ids_c(void)
-{
-    static const uint32_t ids[] = { 0x0634F863u, 0xDB41E9CFu, 0x87995035u, 0x3DE32CEDu };
-    glue_id_in_set(ids, 4);
-}
-
 /* 0x000C7970: fill a layout descriptor for n entries: sizes n * 48 + 0x80
  * and (n + 2) * 48, n * 4 + 0x2C, and n + 2 -- the last three one step
  * larger for n >= 2. The descriptor is cleared (with 0x18 in its third
@@ -2582,13 +2535,6 @@ void leaves_glue_construct_226f44(void)
     g_eax = g_ecx;
     g_ecx = 0;                           /* residue */
     guest_return(0);
-}
-
-/* 0x00087F30 */
-void leaves_glue_is_one_of_five_ids_b(void)
-{
-    static const uint32_t ids[] = { 0x684CEB37u, 0xF6A6AE70u, 0x883240FCu, 0x38082939u, 0xA75FFAEBu };
-    glue_id_in_set(ids, 5);
 }
 
 /* 0x0004B120: set a vector: into the dirty values (marking it dirty) when
@@ -2972,12 +2918,6 @@ void leaves_glue_init_sentinel_pair(void) { init_sentinel_pair(GUEST(MarkedPair,
 
 /* ------------------------------------------------------------ batch 27 */
 
-/* 0x0008DC70 */
-void leaves_glue_is_ee6c29ec_or_55546bf7(void)
-{
-    static const uint32_t ids[] = { 0xEE6C29ECu, 0x55546BF7u };
-    glue_id_in_set(ids, 2);
-}
 
 /* 0x001024F0: rewind a reader: state 1, counters cleared, both cursors
  * back to their starts. Returns the first start. */

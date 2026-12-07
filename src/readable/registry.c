@@ -578,7 +578,7 @@ void sub_00043610(void);
 void leaves_glue_value_58_low_or_kind(void);
 void sub_0009A230(void);
 void ids_glue_is_one_of_five_ids(void);
-void leaves_glue_is_one_of_five_ids_b(void);
+void ids_glue_is_one_of_five_ids_b(void);
 void sub_000E8640(void);
 void leaves_glue_command_push4(void);
 int leaves_writes_command_push4(GuestRange *, int);
@@ -735,11 +735,11 @@ void sub_000F3EC0(void);
 void timing_glue_accumulate_858(void);
 int timing_writes_ecx_858_4(GuestRange *, int);
 void sub_000A7420(void);
-void leaves_glue_is_53cdbfe2_or_a75ffaeb(void);
+void ids_glue_is_53cdbfe2_or_a75ffaeb(void);
 void sub_000621E0(void);
-void leaves_glue_is_one_of_four_ids(void);
+void ids_glue_is_one_of_four_ids(void);
 void sub_000154D0(void);
-void leaves_glue_is_one_of_six_ids_b(void);
+void ids_glue_is_one_of_six_ids_b(void);
 void sub_000AB640(void);
 void leaves_glue_set_target_if_weighted(void);
 int leaves_writes_ecx_44_13(GuestRange *, int);
@@ -871,7 +871,7 @@ void leaves_glue_set_x_only(void);
 void sub_00181250(void);
 void leaves_glue_not_next_index(void);
 void sub_000667E0(void);
-void leaves_glue_is_one_of_three_ids(void);
+void ids_glue_is_one_of_three_ids(void);
 void sub_000FD780(void);
 void arrays_glue_dword_stack_dd0_top(void);
 void sub_000F8110(void);
@@ -919,7 +919,7 @@ void sub_000F8160(void);
 void memory_glue_bitstream_read_bytes(void);
 int memory_writes_bitstream_read_bytes(GuestRange *, int);
 void sub_0006B7E0(void);
-void leaves_glue_is_e60ee861_or_4bc2f208(void);
+void ids_glue_is_e60ee861_or_4bc2f208(void);
 void sub_001131D0(void);
 void lists_glue_list_18_find(void);
 void sub_000417A0(void);
@@ -941,7 +941,7 @@ void sub_000507B0(void);
 void lists_glue_pool_thread_free_list(void);
 int lists_writes_pool_thread_free_list(GuestRange *, int);
 void sub_0008C370(void);
-void leaves_glue_is_one_of_four_ids_b(void);
+void ids_glue_is_one_of_four_ids_b(void);
 void sub_001161B0(void);
 void leaves_glue_reset_114(void);
 int leaves_writes_ecx_114_20(GuestRange *, int);
@@ -1076,7 +1076,7 @@ void sub_000C2280(void);
 void leaves_glue_attach_source_c0(void);
 int leaves_writes_attach_source_c0(GuestRange *, int);
 void sub_000AB300(void);
-void leaves_glue_is_one_of_four_ids_c(void);
+void ids_glue_is_one_of_four_ids_c(void);
 void sub_000C7970(void);
 void leaves_glue_layout_desc(void);
 void sub_00121C70(void);
@@ -1183,7 +1183,7 @@ void sub_00116710(void);
 void lists_glue_release_to_free_list_08(void);
 int lists_writes_release_08(GuestRange *, int);
 void sub_0008DC70(void);
-void leaves_glue_is_ee6c29ec_or_55546bf7(void);
+void ids_glue_is_ee6c29ec_or_55546bf7(void);
 void sub_000D1D80(void);
 void timing_glue_set_masked_floats(void);
 int timing_writes_ecx_8dc_32(GuestRange *, int);
@@ -1745,9 +1745,9 @@ static const ReadableRoutine k_routines[] = {
     { 0x0007E450u, "flag_240_as_float", sub_0007E450, leaves_glue_flag_240_as_float, RET_ST0, leaves_writes_none },
     { 0x000F0940u, "apply_update_record", sub_000F0940, leaves_glue_apply_update_record, RET_INT, leaves_writes_apply_update_record },
     { 0x000F3EC0u, "accumulate_858", sub_000F3EC0, timing_glue_accumulate_858, RET_INT, timing_writes_ecx_858_4 },
-    { 0x000A7420u, "is_53cdbfe2_or_a75ffaeb", sub_000A7420, leaves_glue_is_53cdbfe2_or_a75ffaeb, RET_INT, leaves_writes_none },
-    { 0x000621E0u, "is_one_of_four_ids", sub_000621E0, leaves_glue_is_one_of_four_ids, RET_INT, leaves_writes_none },
-    { 0x000154D0u, "is_one_of_six_ids_b", sub_000154D0, leaves_glue_is_one_of_six_ids_b, RET_INT, leaves_writes_none },
+    { 0x000A7420u, "is_53cdbfe2_or_a75ffaeb", sub_000A7420, ids_glue_is_53cdbfe2_or_a75ffaeb, RET_INT, leaves_writes_none },
+    { 0x000621E0u, "is_one_of_four_ids", sub_000621E0, ids_glue_is_one_of_four_ids, RET_INT, leaves_writes_none },
+    { 0x000154D0u, "is_one_of_six_ids_b", sub_000154D0, ids_glue_is_one_of_six_ids_b, RET_INT, leaves_writes_none },
     { 0x000AB640u, "set_target_if_weighted", sub_000AB640, leaves_glue_set_target_if_weighted, RET_INT, leaves_writes_ecx_44_13 },
     { 0x0009D6B0u, "any_active", sub_0009D6B0, leaves_glue_any_active, RET_INT, leaves_writes_none },
     { 0x00082560u, "field_30_eq_38", sub_00082560, leaves_glue_field_30_eq_38, RET_INT, leaves_writes_none },
@@ -1799,7 +1799,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D81A0u, "global_250a9c_span", sub_000D81A0, leaves_glue_global_250a9c_span, RET_INT, leaves_writes_none },
     { 0x00016890u, "set_x_only", sub_00016890, leaves_glue_set_x_only, RET_INT, leaves_writes_ecx_16 },
     { 0x00181250u, "not_next_index", sub_00181250, leaves_glue_not_next_index, RET_INT, leaves_writes_arg0_byte },
-    { 0x000667E0u, "is_one_of_three_ids", sub_000667E0, leaves_glue_is_one_of_three_ids, RET_INT, leaves_writes_none },
+    { 0x000667E0u, "is_one_of_three_ids", sub_000667E0, ids_glue_is_one_of_three_ids, RET_INT, leaves_writes_none },
     { 0x000FD780u, "dword_stack_dd0_top", sub_000FD780, arrays_glue_dword_stack_dd0_top, RET_INT, leaves_writes_none },
     { 0x000F8110u, "bitstream_read", sub_000F8110, memory_glue_bitstream_read, RET_INT, memory_writes_ecx_5 },
     { 0x000B8080u, "zero16_arg1", sub_000B8080, leaves_glue_zero16_arg1, RET_INT, leaves_writes_arg1_16b },
@@ -1816,7 +1816,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000C3A10u, "add_14", sub_000C3A10, leaves_glue_add_14, RET_INT, leaves_writes_ecx_14_4 },
     { 0x000FBFF0u, "list_move_to_tail", sub_000FBFF0, lists_glue_list_move_to_tail, RET_INT, lists_writes_list_move_to_tail },
     { 0x000F8160u, "bitstream_read_bytes", sub_000F8160, memory_glue_bitstream_read_bytes, RET_INT, memory_writes_bitstream_read_bytes },
-    { 0x0006B7E0u, "is_e60ee861_or_4bc2f208", sub_0006B7E0, leaves_glue_is_e60ee861_or_4bc2f208, RET_INT, leaves_writes_none },
+    { 0x0006B7E0u, "is_e60ee861_or_4bc2f208", sub_0006B7E0, ids_glue_is_e60ee861_or_4bc2f208, RET_INT, leaves_writes_none },
     { 0x001131D0u, "list_18_find", sub_001131D0, lists_glue_list_18_find, RET_INT, leaves_writes_none },
     { 0x000417A0u, "flags_any", sub_000417A0, leaves_glue_flags_any, RET_INT, leaves_writes_none },
     { 0x00105C20u, "flag_c6_and_189", sub_00105C20, leaves_glue_flag_c6_and_189, RET_INT, leaves_writes_none },
@@ -1825,7 +1825,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00108000u, "set_flag_80", sub_00108000, leaves_glue_set_flag_80, RET_INT, leaves_writes_owner_2c },
     { 0x000F3360u, "lod_level_distance", sub_000F3360, leaves_glue_lod_level_distance, RET_ST0, leaves_writes_none },
     { 0x000507B0u, "pool_thread_free_list", sub_000507B0, lists_glue_pool_thread_free_list, RET_INT, lists_writes_pool_thread_free_list },
-    { 0x0008C370u, "is_one_of_four_ids_b", sub_0008C370, leaves_glue_is_one_of_four_ids_b, RET_INT, leaves_writes_none },
+    { 0x0008C370u, "is_one_of_four_ids_b", sub_0008C370, ids_glue_is_one_of_four_ids_b, RET_INT, leaves_writes_none },
     { 0x001161B0u, "reset_114", sub_001161B0, leaves_glue_reset_114, RET_INT, leaves_writes_ecx_114_20 },
     { 0x000FBC60u, "set_flag_4", sub_000FBC60, leaves_glue_set_flag_4, RET_INT, leaves_writes_set_flag_4 },
     { 0x000C0A40u, "set_vec4_40", sub_000C0A40, leaves_glue_set_vec4_40, RET_INT, leaves_writes_ecx_40_16 },
@@ -1874,7 +1874,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000B9B90u, "strlen_b9b90", sub_000B9B90, memory_glue_strlen_b9b90, RET_INT, leaves_writes_none },
     { 0x00117FD0u, "list_append_out", sub_00117FD0, lists_glue_list_append_out, RET_INT, lists_writes_list_append_out },
     { 0x000C2280u, "attach_source_c0", sub_000C2280, leaves_glue_attach_source_c0, RET_INT, leaves_writes_attach_source_c0 },
-    { 0x000AB300u, "is_one_of_four_ids_c", sub_000AB300, leaves_glue_is_one_of_four_ids_c, RET_INT, leaves_writes_none },
+    { 0x000AB300u, "is_one_of_four_ids_c", sub_000AB300, ids_glue_is_one_of_four_ids_c, RET_INT, leaves_writes_none },
     { 0x000C7970u, "layout_desc", sub_000C7970, leaves_glue_layout_desc, RET_INT, leaves_writes_arg0_16 },
     { 0x00121C70u, "construct_236fa8", sub_00121C70, leaves_glue_construct_236fa8, RET_INT, leaves_writes_ecx_8 },
     { 0x000B9BF0u, "memset_b9bf0", sub_000B9BF0, memory_glue_memset_b9bf0, RET_INT, memory_writes_memset_b9bf0 },
@@ -1882,7 +1882,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0003A4B0u, "construct_228a40", sub_0003A4B0, leaves_glue_construct_228a40, RET_INT, leaves_writes_ecx_12c },
     { 0x0003A4F0u, "construct_228a50", sub_0003A4F0, leaves_glue_construct_228a50, RET_INT, leaves_writes_ecx_8 },
     { 0x0003A320u, "construct_226f44", sub_0003A320, leaves_glue_construct_226f44, RET_INT, leaves_writes_ecx_11 },
-    { 0x00087F30u, "is_one_of_five_ids_b", sub_00087F30, leaves_glue_is_one_of_five_ids_b, RET_INT, leaves_writes_none },
+    { 0x00087F30u, "is_one_of_five_ids_b", sub_00087F30, ids_glue_is_one_of_five_ids_b, RET_INT, leaves_writes_none },
     { 0x000C0660u, "construct_231b10", sub_000C0660, nodes_glue_construct_231b10, RET_INT, nodes_writes_ecx_8c },
     { 0x0004B120u, "set_vec_4b120", sub_0004B120, leaves_glue_set_vec_4b120, RET_INT, leaves_writes_set_vec_4b120 },
     { 0x000C05D0u, "construct_2315f0", sub_000C05D0, nodes_glue_construct_2315f0, RET_INT, nodes_writes_construct_2315f0 },
@@ -1916,7 +1916,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00088470u, "event_queue_push", sub_00088470, lists_glue_event_queue_push, RET_INT, lists_writes_event_queue_push },
     { 0x001165F0u, "release_to_free_list_140", sub_001165F0, lists_glue_release_to_free_list_140, RET_INT, lists_writes_release_140 },
     { 0x00116710u, "release_to_free_list_08", sub_00116710, lists_glue_release_to_free_list_08, RET_INT, lists_writes_release_08 },
-    { 0x0008DC70u, "is_ee6c29ec_or_55546bf7", sub_0008DC70, leaves_glue_is_ee6c29ec_or_55546bf7, RET_INT, leaves_writes_none },
+    { 0x0008DC70u, "is_ee6c29ec_or_55546bf7", sub_0008DC70, ids_glue_is_ee6c29ec_or_55546bf7, RET_INT, leaves_writes_none },
     { 0x000D1D80u, "set_masked_floats", sub_000D1D80, timing_glue_set_masked_floats, RET_INT, timing_writes_ecx_8dc_32 },
     { 0x001024F0u, "rewind_1024f0", sub_001024F0, leaves_glue_rewind_1024f0, RET_INT, leaves_writes_ecx_24 },
     { 0x00116530u, "release_to_free_list_44", sub_00116530, lists_glue_release_to_free_list_44, RET_INT, lists_writes_release_44 },
