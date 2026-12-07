@@ -39,12 +39,22 @@ lic "$BUILD/_deps/dah_glslang-src/LICENSE.txt"       glslang.txt
 lic "$BUILD/_deps/dah_spirv_cross-src/LICENSE"       SPIRV-Cross-Apache-2.0.txt
 sed -n '/SPDX-License-Identifier/,/^\*\//p' "$PROJ/third_party/pl_mpeg/pl_mpeg.h" > "$D/licenses/pl_mpeg-MIT.txt"
 
+if [ "$OS" = windows ]; then
+  # The Win32 file backend cannot read disc images yet (docs/release-builds-plan.md).
+  GAME="Windows: a disc image (.iso) does NOT work yet. Extract your disc into a
+folder (it holds default.xbe, blocks, movies), put that folder here named
+game, or start the program and choose the folder when asked."
+else
+  GAME="Put your disc image (.iso) in this folder, or start the program and
+choose it when asked; it is remembered. An extracted disc folder works too."
+fi
 cat > "$D/README.txt" <<EOF
 Destroy All Humans! -- static recompilation, version $VER ($OS)
 
 This is not the game. It runs YOUR OWN copy of Destroy All Humans! for the
-original Xbox (NTSC/USA release). Put your disc image (.iso) in this folder,
-or start the program and choose it when asked; it is remembered.
+original Xbox (NTSC/USA release).
+
+$GAME
 
 Start: $EXE (double-click). F1 in the game window opens the graphics menu.
 Keyboard: W/A/S/D move, arrows D-pad, Enter START, Backspace BACK,
