@@ -12,6 +12,7 @@
  * what makes them match for in-place calls too.
  */
 #include "readable.h"
+#include "types/objects.h"
 
 typedef struct { float x, y, z; } Vec3;
 typedef struct { float x, y, z, w; } Quat;
@@ -445,9 +446,9 @@ void matrix_glue_multiply_inverse_rigid_sse(void)
  * (centre c at +0x70, angular velocity w at +0x50, linear velocity v at
  * +0x40; all four lanes). out receives w x d first, then the sum; v is read
  * after that first store. Arguments p then out; returns out. */
-static void point_velocity(uint32_t body, const Quat *p, Quat *out)
+static void point_velocity(const RigidBody *body, const Quat *p, Quat *out)
 {
-    const Quat *c = GUEST(Quat, body + 0x70), *w = GUEST(Quat, body + 0x50), *v;
+    const Quat *c = (const Quat *)body->centre, *w = (const Quat *)body->angular_velocity, *v;
     float d[4] = { p->x - c->x, p->y - c->y, p->z - c->z, p->w - c->w };
     float wv[4] = { w->x, w->y, w->z, w->w }, r[4];
     r[0] = wv[1] * d[2] - wv[2] * d[1];
@@ -455,7 +456,7 @@ static void point_velocity(uint32_t body, const Quat *p, Quat *out)
     r[2] = wv[0] * d[1] - wv[1] * d[0];
     r[3] = wv[3] * d[3] - wv[3] * d[3];
     store4(out, r);
-    v = GUEST(Quat, body + 0x40);
+    v = (const Quat *)body->linear_velocity;
     r[0] = r[0] + v->x; r[1] = r[1] + v->y; r[2] = r[2] + v->z; r[3] = r[3] + v->w;
     store4(out, r);
 }
@@ -463,7 +464,7 @@ static void point_velocity(uint32_t body, const Quat *p, Quat *out)
 void matrix_glue_point_velocity(void)
 {
     uint32_t out = guest_arg(1);
-    point_velocity(g_ecx, GUEST(Quat, guest_arg(0)), GUEST(Quat, out));
+    point_velocity(GUEST(RigidBody, g_ecx), GUEST(Quat, guest_arg(0)), GUEST(Quat, out));
     g_eax = out;
     guest_return(8);
 }
@@ -528,13 +529,23 @@ static float sse_min(float a, float b) { return a < b ? a : b; }
  * row3); then min - r and max + r with r = extra + radius (+0x0C, one x87
  * add). out = {min, max}; max is stored, then min, then max is read back and
  * widened. Arguments M, extra, out; returns out. */
-static void capsule_world_bounds(uint32_t self, const Mat4 *M, float extra, uint32_t out_va)
+typedef struct {
+    uint8_t unknown_0x00[0x0C];
+    float   radius;              /* +0x0C */
+    Quat    end[2];              /* +0x10, +0x20 */
+} Capsule;
+_Static_assert(offsetof(Capsule, radius) == 0x0C, "Capsule layout");
+_Static_assert(offsetof(Capsule, end) == 0x10, "Capsule layout");
+
+typedef struct { Quat min, max; } Bounds4;
+
+static void capsule_world_bounds(const Capsule *cap, const Mat4 *M, float extra, Bounds4 *bounds)
 {
-    float r = (float)x87_round((double)extra + *GUEST(float, self + 0x0C));
+    float r = (float)x87_round((double)extra + cap->radius);
     float pt[2][4], lo[4], hi[4];
-    Quat *out = GUEST(Quat, out_va), *out_hi = GUEST(Quat, out_va + 16);
+    Quat *out = &bounds->min, *out_hi = &bounds->max;
     for (int k = 0; k < 2; k++) {
-        const Quat *e = GUEST(Quat, self + 0x10 + 16u * k);
+        const Quat *e = &cap->end[k];
         float x = e->x, y = e->y, z = e->z;
         for (int c = 0; c < 4; c++)
             pt[k][c] = (M->m[0][c] * x + M->m[1][c] * y) + (M->m[2][c] * z + M->m[3][c]);
@@ -552,7 +563,8 @@ static void capsule_world_bounds(uint32_t self, const Mat4 *M, float extra, uint
 void matrix_glue_capsule_world_bounds(void)
 {
     uint32_t out = guest_arg(2);
-    capsule_world_bounds(g_ecx, GUEST(Mat4, guest_arg(0)), *GUEST(float, g_esp + 8), out);
+    capsule_world_bounds(GUEST(Capsule, g_ecx), GUEST(Mat4, guest_arg(0)), *GUEST(float, g_esp + 8),
+                         GUEST(Bounds4, out));
     g_eax = out;
     guest_return(12);
 }
@@ -564,9 +576,15 @@ int matrix_writes_arg2_box(GuestRange *out, int max) { if (max < 1) return 0; ou
  * fourth word replaced by the vertex index -- the resulting sign bits of
  * x, y, z -- or-ed with 0x3F000000. out first receives the plain half
  * extents. Arguments v, out; returns out. */
-static void box_support_vertex(uint32_t self, const uint32_t *v, uint32_t *out)
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t half_extents[4];    /* +0x10  floats, handled as bits here */
+} Box;
+_Static_assert(offsetof(Box, half_extents) == 0x10, "Box layout");
+
+static void box_support_vertex(const Box *box, const uint32_t *v, uint32_t *out)
 {
-    const uint32_t *h = GUEST(uint32_t, self + 0x10);
+    const uint32_t *h = box->half_extents;
     uint32_t r[4], mask = 0;
     for (int i = 0; i < 4; i++) out[i] = h[i];
     for (int i = 0; i < 4; i++) {
@@ -580,7 +598,7 @@ static void box_support_vertex(uint32_t self, const uint32_t *v, uint32_t *out)
 void matrix_glue_box_support_vertex(void)
 {
     uint32_t out = guest_arg(1);
-    box_support_vertex(g_ecx, GUEST(uint32_t, guest_arg(0)), GUEST(uint32_t, out));
+    box_support_vertex(GUEST(Box, g_ecx), GUEST(uint32_t, guest_arg(0)), GUEST(uint32_t, out));
     g_eax = out;
     guest_return(8);
 }

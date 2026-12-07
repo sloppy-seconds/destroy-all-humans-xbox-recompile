@@ -447,7 +447,7 @@ void objects_glue_context_pop(void);
 void objects_glue_global_249ae4(void);
 void objects_glue_global_286884_field_0(void);
 void objects_glue_global_286884_field_c(void);
-void objects_glue_global_250aa0_field_28(void);
+void objects_glue_clock_milliseconds(void);
 void objects_glue_attached_byte_29(void);
 void objects_glue_field_130_48(void);
 void objects_glue_fields_30_34_equal(void);
@@ -477,7 +477,7 @@ void vecmath_glue_floor(void);
 void vecmath_glue_acos_clamped(void);
 void vecmath_glue_build_trig_tables(void);
 void small_glue_global_285da4(void);
-void small_glue_global_250a9c_field_fc(void);
+void objects_glue_context_current(void);
 void small_glue_set_first_to_one(void);
 void small_glue_set_value(void);
 void small_glue_construct_229c38(void);
@@ -1527,7 +1527,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D4210u, "acos_clamped", sub_000D4210, vecmath_glue_acos_clamped, RET_ST0, vecmath_writes_none },
     { 0x000D4390u, "build_trig_tables", sub_000D4390, vecmath_glue_build_trig_tables, RET_VOID, vecmath_writes_trig_tables },
     { 0x000FBCB0u, "global_285da4", sub_000FBCB0, small_glue_global_285da4, RET_INT, small_writes_none },
-    { 0x000D8110u, "global_250a9c_field_fc", sub_000D8110, small_glue_global_250a9c_field_fc, RET_INT, small_writes_none },
+    { 0x000D8110u, "context_current", sub_000D8110, objects_glue_context_current, RET_INT, small_writes_none },
     { 0x00041730u, "set_first_to_one", sub_00041730, small_glue_set_first_to_one, RET_INT, small_writes_ecx_4 },
     { 0x0003A390u, "set_value", sub_0003A390, small_glue_set_value, RET_VOID, small_writes_value_slot },
     { 0x00111440u, "construct_229c38", sub_00111440, small_glue_construct_229c38, RET_INT, small_writes_ecx_8 },
@@ -1537,7 +1537,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00089840u, "global_249ae4", sub_00089840, objects_glue_global_249ae4, RET_INT, objects_writes_none },
     { 0x00132020u, "global_286884_field_0", sub_00132020, objects_glue_global_286884_field_0, RET_INT, objects_writes_none },
     { 0x00132050u, "global_286884_field_c", sub_00132050, objects_glue_global_286884_field_c, RET_INT, objects_writes_none },
-    { 0x000D8330u, "global_250aa0_field_28", sub_000D8330, objects_glue_global_250aa0_field_28, RET_INT, objects_writes_none },
+    { 0x000D8330u, "clock_milliseconds", sub_000D8330, objects_glue_clock_milliseconds, RET_INT, objects_writes_none },
     { 0x000BAF50u, "attached_byte_29", sub_000BAF50, objects_glue_attached_byte_29, RET_INT, objects_writes_arg0_byte },
     { 0x000817C0u, "field_130_48", sub_000817C0, objects_glue_field_130_48, RET_INT, objects_writes_none },
     { 0x00082550u, "fields_30_34_equal", sub_00082550, objects_glue_fields_30_34_equal, RET_INT, objects_writes_none },

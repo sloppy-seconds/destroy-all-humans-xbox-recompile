@@ -1,26 +1,50 @@
 /*
- * Very small routines: empty bodies and one-line accessors. Each is called
- * from dozens of places, so a name of our own for it makes those callers
- * readable.
+ * Very small routines: empty bodies, one-line accessors and predicates. Each
+ * is called from dozens of places, so a name of our own for it makes those
+ * callers readable.
+ *
+ * Most are virtual methods of classes not identified yet. Their structs are
+ * partial views: only the fields the routine touches, named for what they
+ * hold where that is known and field_0xNN where it is not. When a class is
+ * identified, these views fold into its real struct (docs/readable-c-plan.md,
+ * Part 7).
  */
 #include "readable.h"
+#include "types/globals.h"
+#include "types/objects.h"
+#include <stdbool.h>
 #include <string.h>
+
+int small_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
 
 /* 0x00029B30: does nothing (`ret`). Called directly from 129 places --
  * most likely an empty method the compiler kept out of line. */
-void small_glue_nothing(void)
-{
-    guest_return(0);
-}
+void small_glue_nothing(void)       { guest_return(0); }
+void small_glue_nothing_3args(void) { guest_return(12); }     /* 0x0012AC10 */
+
+/* Constant getters (virtual: a class's kind or count). */
+void small_glue_const_0(void)  { g_eax = 0;    guest_return(0); }   /* 0x000C7CA0 */
+void small_glue_const_4(void)  { g_eax = 4;    guest_return(0); }   /* 0x00013DB0 */
+void small_glue_const_5(void)  { g_eax = 5;    guest_return(0); }   /* 0x000C2370 */
+void small_glue_const_6(void)  { g_eax = 6;    guest_return(0); }   /* 0x000C0DA0 */
+void small_glue_const_7(void)  { g_eax = 7;    guest_return(0); }   /* 0x000C2270 */
+void small_glue_const_13(void) { g_eax = 0x13; guest_return(0); }   /* 0x00163E20 */
+void small_glue_const_15(void) { g_eax = 0x15; guest_return(0); }   /* 0x00165040 */
+
+/* 0x0004F510: returns this. */
+void small_glue_self(void) { g_eax = g_ecx; guest_return(0); }
+
+/* ---------------------------------------------------------------- globals */
 
 /* 0x000DAAF0: field +0x24 of the object the global at 0x00250B6C points to.
- * No arguments. What the object is: not yet known -- name it when it is. */
+ * What the object is: not yet known -- name it when it is. */
 #define GLOBAL_250B6C_VA 0x00250B6Cu
 
 typedef struct {
     uint8_t  unknown_0x00[0x24];
     uint32_t field_0x24;
 } Global250B6C;
+_Static_assert(offsetof(Global250B6C, field_0x24) == 0x24, "Global250B6C layout");
 
 static uint32_t global_250b6c_field_24(void)
 {
@@ -33,306 +57,598 @@ void small_glue_global_250b6c_field_24(void)
     guest_return(0);
 }
 
-int small_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
-
 /* 0x000FBCB0: the value of the global at 0x00285DA4. */
-void small_glue_global_285da4(void)
+#define GLOBAL_285DA4_VA 0x00285DA4u
+
+static uint32_t global_285da4(void) { return GUEST_U32(GLOBAL_285DA4_VA); }
+
+void small_glue_global_285da4(void) { g_eax = global_285da4(); guest_return(0); }
+
+/* Two global flag words; the routines below add class-specific bits. */
+#define FLAGS_235C80_VA 0x00235C80u
+#define FLAGS_235C84_VA 0x00235C84u
+
+/* 0x0011CAC0: the flag word at 0x00235C84 with bits 0x11140 added. */
+static uint32_t flags_235c84(void) { return GUEST_U32(FLAGS_235C84_VA) | 0x11140u; }
+
+void small_glue_flags_235c84(void) { g_eax = flags_235c84(); guest_return(0); }
+
+/* 0x00017540: one of the two flag words -- 0x00235C80 when +0xF4 is set,
+ * else 0x00235C84 -- with bits 0x10F02 added. */
+typedef struct {
+    uint8_t  unknown_0x00[0xF4];
+    uint32_t field_0xF4;
+} FlagsSelector;
+_Static_assert(offsetof(FlagsSelector, field_0xF4) == 0xF4, "FlagsSelector layout");
+
+static uint32_t flags_by_f4(const FlagsSelector *o)
 {
-    g_eax = GUEST_U32(0x00285DA4u);
-    guest_return(0);
+    return GUEST_U32(o->field_0xF4 ? FLAGS_235C80_VA : FLAGS_235C84_VA) | 0x10F02u;
 }
 
-/* 0x000D8110: field +0xFC of the object the global at 0x00250A9C points to. */
-void small_glue_global_250a9c_field_fc(void)
+void small_glue_flags_by_f4(void) { g_eax = flags_by_f4(GUEST(FlagsSelector, g_ecx)); guest_return(0); }
+
+/* 0x00132070: a per-layer value from the layer settings: `flags` (ecx) bit
+ * 0x400000 selects the shared value, otherwise flags & 31 picks the layer.
+ * 0 when there are no settings. */
+static uint32_t layer_value(uint32_t flags)
 {
-    g_eax = GUEST_U32(GUEST_U32(0x00250A9Cu) + 0xFCu);
-    guest_return(0);
+    const LayerOwner *owner = layer_owner();
+    const LayerSettings *s;
+    if (!owner->layer_settings)
+        return 0;
+    s = GUEST(const LayerSettings, owner->layer_settings);
+    return s->per_layer[(flags & 0x400000u) ? LAYER_SHARED_SLOT : (flags & 31)];
 }
+
+void small_glue_layer_value(void) { g_eax = layer_value(g_ecx); guest_return(0); }
+
+/* ---------------------------------------------------------------- setters */
 
 /* 0x00041730: set the first dword of the object to 1; returns the object. */
+static void set_first_to_one(uint32_t *first) { *first = 1; }
+
 void small_glue_set_first_to_one(void)
 {
-    GUEST_U32(g_ecx) = 1;
+    set_first_to_one(GUEST(uint32_t, g_ecx));
     g_eax = g_ecx;
     guest_return(0);
 }
 
-/* 0x0003A390: store a value at +0x0C and set the byte flag at +0x10. */
+/* 0x0003A390: store a value and mark it present. */
 typedef struct {
     uint8_t  unknown_0x00[0x0C];
     uint32_t value;              /* +0x0C */
     uint8_t  has_value;          /* +0x10 */
 } ValueSlot;
+_Static_assert(offsetof(ValueSlot, value) == 0x0C, "ValueSlot layout");
+_Static_assert(offsetof(ValueSlot, has_value) == 0x10, "ValueSlot layout");
+
+static void value_slot_set(ValueSlot *slot, uint32_t value)
+{
+    slot->has_value = 1;
+    slot->value = value;
+}
 
 void small_glue_set_value(void)
 {
-    ValueSlot *slot = GUEST(ValueSlot, g_ecx);
-    slot->has_value = 1;
-    slot->value = guest_arg(0);
+    value_slot_set(GUEST(ValueSlot, g_ecx), guest_arg(0));
     guest_return(4);
 }
 
-/* 0x00111440: construct a two-word object: its vtable (0x00229C38) and one
- * field from the argument. Returns the object. */
+/* 0x00111440: construct a two-word object: its vtable and one field from
+ * the argument. Returns the object. */
+#define OBJECT_229C38_VTABLE 0x00229C38u
+
 typedef struct {
     uint32_t vtable;
     uint32_t field_0x04;
 } Object229C38;
 
+static void object_229c38_init(Object229C38 *o, uint32_t value)
+{
+    o->vtable = OBJECT_229C38_VTABLE;
+    o->field_0x04 = value;
+}
+
 void small_glue_construct_229c38(void)
 {
-    Object229C38 *o = GUEST(Object229C38, g_ecx);
-    o->vtable = 0x00229C38u;
-    o->field_0x04 = guest_arg(0);
+    object_229c38_init(GUEST(Object229C38, g_ecx), guest_arg(0));
     g_eax = g_ecx;
     guest_return(4);
 }
 
+/* 0x00163F20: clear +0x44; returns this. */
+typedef struct {
+    uint8_t  unknown_0x00[0x44];
+    uint32_t field_0x44;
+} Clear44;
+_Static_assert(offsetof(Clear44, field_0x44) == 0x44, "Clear44 layout");
+
+static void clear_44(Clear44 *o) { o->field_0x44 = 0; }
+
+void small_glue_clear_44(void) { clear_44(GUEST(Clear44, g_ecx)); g_eax = g_ecx; guest_return(0); }
+
 int small_writes_ecx_4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 4; return 1; }
 int small_writes_ecx_8(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 8; return 1; }
 int small_writes_value_slot(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx + 0x0C; out[0].len = 5; return 1; }
+int small_writes_ecx_44_4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx + 0x44; out[0].len = 4; return 1; }
 
-/* ------------------------------------------------ batch 14: small methods
- * Getters and predicates, most of them virtual (called through vtables).
- * The names say what they read; what the fields mean is not known yet. */
+/* ---------------------------------------------------------------- getters
+ * Virtual getters and predicates on single fields. */
 
-void small_glue_float_1c(void)    { guest_return(0); guest_return_st0(*GUEST(float, g_ecx + 0x1C)); }  /* 0x00012070 */
-void small_glue_dword_50(void)    { g_eax = GUEST_U32(g_ecx + 0x50); guest_return(0); }               /* 0x000120F0 */
-void small_glue_nonzero_40(void)  { g_eax = GUEST_U32(g_ecx + 0x40) != 0; guest_return(0); }          /* 0x00066820 */
-void small_glue_zero_word_28(void){ g_eax = *GUEST(uint16_t, g_ecx + 0x28) == 0; guest_return(0); }   /* 0x00066830 */
-void small_glue_nonzero_10c(void) { g_eax = GUEST_U32(g_ecx + 0x10C) != 0; guest_return(0); }         /* 0x0008C1B0 */
-void small_glue_addr_334(void)    { g_eax = g_ecx + 0x334; guest_return(0); }                         /* 0x00017510 */
-void small_glue_const_7(void)     { g_eax = 7; guest_return(0); }                                     /* 0x000C2270 */
-void small_glue_const_5(void)     { g_eax = 5; guest_return(0); }                                     /* 0x000C2370 */
+typedef struct { uint8_t unknown_0x00[0x1C]; float    field_0x1C; } Float1C;
+typedef struct { uint8_t unknown_0x00[0x50]; uint32_t field_0x50; } Dword50;
+typedef struct { uint8_t unknown_0x00[0x40]; uint32_t field_0x40; } Dword40;
+typedef struct { uint8_t unknown_0x00[0x28]; uint16_t field_0x28; } Word28;
+typedef struct { uint8_t unknown_0x00[0x10C]; uint32_t field_0x10C; } Dword10C;
+typedef struct { uint8_t unknown_0x00[0x6C]; float    field_0x6C; } Float6C;
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t field_0x18; } Dword18;
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t field_0x0C; } Dword0C;
+_Static_assert(offsetof(Float1C, field_0x1C) == 0x1C, "layout");
+_Static_assert(offsetof(Dword50, field_0x50) == 0x50, "layout");
+_Static_assert(offsetof(Dword40, field_0x40) == 0x40, "layout");
+_Static_assert(offsetof(Word28, field_0x28) == 0x28, "layout");
+_Static_assert(offsetof(Dword10C, field_0x10C) == 0x10C, "layout");
+_Static_assert(offsetof(Float6C, field_0x6C) == 0x6C, "layout");
+_Static_assert(offsetof(Dword18, field_0x18) == 0x18, "layout");
+_Static_assert(offsetof(Dword0C, field_0x0C) == 0x0C, "layout");
 
-/* 0x00011F20: the address of +0x2C inside the object that +0x10 points to. */
-void small_glue_child_10_plus_2c(void) { g_eax = GUEST_U32(g_ecx + 0x10) + 0x2C; guest_return(0); }
+static float    float_1c(const Float1C *o)      { return o->field_0x1C; }        /* 0x00012070 */
+static uint32_t dword_50(const Dword50 *o)      { return o->field_0x50; }        /* 0x000120F0 */
+static bool     nonzero_40(const Dword40 *o)    { return o->field_0x40 != 0; }   /* 0x00066820 */
+static bool     zero_word_28(const Word28 *o)   { return o->field_0x28 == 0; }   /* 0x00066830 */
+static bool     nonzero_10c(const Dword10C *o)  { return o->field_0x10C != 0; }  /* 0x0008C1B0 */
+static float    float_6c(const Float6C *o)      { return o->field_0x6C; }        /* 0x00011FF0 */
+static bool     zero_18(const Dword18 *o)       { return o->field_0x18 == 0; }   /* 0x00012030 */
+static bool     field_c_is(const Dword0C *o, uint32_t v) { return o->field_0x0C == v; }  /* 0x0010D060 */
 
-/* 0x0012AA40: field +0x28 of the object that +0x04 points to. */
-void small_glue_parent_4_field_28(void) { g_eax = GUEST_U32(GUEST_U32(g_ecx + 4) + 0x28); guest_return(0); }
+void small_glue_float_1c(void)     { double r = float_1c(GUEST(Float1C, g_ecx)); guest_return(0); guest_return_st0(r); }
+void small_glue_dword_50(void)     { g_eax = dword_50(GUEST(Dword50, g_ecx)); guest_return(0); }
+void small_glue_nonzero_40(void)   { g_eax = nonzero_40(GUEST(Dword40, g_ecx)); guest_return(0); }
+void small_glue_zero_word_28(void) { g_eax = zero_word_28(GUEST(Word28, g_ecx)); guest_return(0); }
+void small_glue_nonzero_10c(void)  { g_eax = nonzero_10c(GUEST(Dword10C, g_ecx)); guest_return(0); }
+void small_glue_float_6c(void)     { double r = float_6c(GUEST(Float6C, g_ecx)); guest_return(0); guest_return_st0(r); }
+void small_glue_zero_18(void)      { g_eax = zero_18(GUEST(Dword18, g_ecx)); guest_return(0); }
+void small_glue_field_c_is(void)   { g_eax = field_c_is(GUEST(Dword0C, g_ecx), guest_arg(0)); guest_return(4); }
 
-/* 0x000DB270: field +0x4B4 of the object at +0x4A28, or 0 without one. */
-void small_glue_owner_4a28_field_4b4(void)
+/* Getters that return the address of a member. What the members are is not
+ * known; the offsets name them for now. */
+enum {
+    MEMBER_0x10 = 0x10, MEMBER_0x60 = 0x60, MEMBER_0x274 = 0x274, MEMBER_0x28C = 0x28C,
+    MEMBER_0x2FC = 0x2FC, MEMBER_0x334 = 0x334, MEMBER_0x348 = 0x348,
+};
+
+static uint32_t member_address(uint32_t self, uint32_t member) { return self + member; }
+
+void small_glue_addr_10(void)  { g_eax = member_address(g_ecx, MEMBER_0x10);  guest_return(0); }  /* 0x000A9DE0 */
+void small_glue_addr_60(void)  { g_eax = member_address(g_ecx, MEMBER_0x60);  guest_return(0); }  /* 0x00011FE0 */
+void small_glue_addr_274(void) { g_eax = member_address(g_ecx, MEMBER_0x274); guest_return(0); }  /* 0x00017500 */
+void small_glue_addr_28c(void) { g_eax = member_address(g_ecx, MEMBER_0x28C); guest_return(0); }  /* 0x00013D80 */
+void small_glue_addr_2fc(void) { g_eax = member_address(g_ecx, MEMBER_0x2FC); guest_return(0); }  /* 0x00015440 */
+void small_glue_addr_334(void) { g_eax = member_address(g_ecx, MEMBER_0x334); guest_return(0); }  /* 0x00017510 */
+void small_glue_addr_348(void) { g_eax = member_address(g_ecx, MEMBER_0x348); guest_return(0); }  /* 0x00013D90 */
+
+/* 0x00043600: the outer object from its base class embedded at +0x14 (a
+ * this-adjusting thunk into small_glue_self). */
+enum { EMBEDDED_BASE_0x14 = 0x14 };
+
+static uint32_t outer_from_base(uint32_t base) { return base - EMBEDDED_BASE_0x14; }
+
+void small_glue_outer_from_14(void) { g_eax = outer_from_base(g_ecx); guest_return(0); }
+
+/* 0x00082550-style ratio: 0x000120E0, field +0xD8 over field +0xDC, in ST0. */
+typedef struct {
+    uint8_t unknown_0x00[0xD8];
+    float   numerator;           /* +0xD8 */
+    float   denominator;         /* +0xDC */
+} RatioD8;
+_Static_assert(offsetof(RatioD8, numerator) == 0xD8, "RatioD8 layout");
+
+static double ratio_d8_dc(const RatioD8 *o)
 {
-    uint32_t p = GUEST_U32(g_ecx + 0x4A28);
-    g_eax = p ? GUEST_U32(p + 0x4B4) : 0;
-    guest_return(0);
+    return x87_round((double)o->numerator / o->denominator);
 }
 
-/* A table of 8-byte {first, second} entries at +0x0C with its count at +0x10. */
-typedef struct { uint32_t first, second; } EntryPair;
-
-/* 0x00164CE0: entry i's first word. Pops two arguments; uses one. */
-void small_glue_pair_first(void)
+void small_glue_ratio_d8_dc(void)
 {
-    g_eax = GUEST(EntryPair, GUEST_U32(g_ecx + 0x0C))[guest_arg(0)].first;
+    double r = ratio_d8_dc(GUEST(RatioD8, g_ecx));
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+/* 0x000DA870: field +0x10 when +0x04 is set, else 0. */
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t field_0x04;
+    uint32_t unknown_0x08[2];
+    uint32_t field_0x10;
+} Field10If4;
+_Static_assert(offsetof(Field10If4, field_0x10) == 0x10, "Field10If4 layout");
+
+static uint32_t field_10_if_4(const Field10If4 *o) { return o->field_0x04 ? o->field_0x10 : 0; }
+
+void small_glue_field_10_if_4(void) { g_eax = field_10_if_4(GUEST(Field10If4, g_ecx)); guest_return(0); }
+
+/* 0x000CB240: true when every bit of mask is set in the flags at +0x7C. */
+typedef struct {
+    uint8_t  unknown_0x00[0x7C];
+    uint32_t flags;              /* +0x7C */
+} Flags7C;
+_Static_assert(offsetof(Flags7C, flags) == 0x7C, "Flags7C layout");
+
+static bool has_flags(const Flags7C *o, uint32_t mask) { return (o->flags & mask) == mask; }
+
+void small_glue_has_flags_7c(void) { g_eax = has_flags(GUEST(Flags7C, g_ecx), guest_arg(0)); guest_return(4); }
+
+/* ---------------------------------------------------- objects with a child */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t child;              /* +0x10  DirtyValues * */
+} HasChild10;
+_Static_assert(offsetof(HasChild10, child) == 0x10, "HasChild10 layout");
+
+/* 0x00011F20: the address of the child's 3-float value. */
+static uint32_t child_value_2c_address(const HasChild10 *o)
+{
+    return o->child + (uint32_t)offsetof(DirtyValues, value_2c);
+}
+
+void small_glue_child_10_plus_2c(void) { g_eax = child_value_2c_address(GUEST(HasChild10, g_ecx)); guest_return(0); }
+
+/* 0x00011B80: set the child's 4-word value and mark it dirty. Pops two
+ * arguments; returns the child. */
+static uint32_t child_set_value_38(const HasChild10 *o, const uint32_t *src)
+{
+    DirtyValues *c = GUEST(DirtyValues, o->child);
+    for (int i = 0; i < 4; i++)
+        c->value_38[i] = src[i];
+    c->dirty |= DIRTY_VALUE_38;
+    return o->child;
+}
+
+void small_glue_child_10_set_38(void)
+{
+    g_eax = child_set_value_38(GUEST(HasChild10, g_ecx), GUEST(uint32_t, guest_arg(0)));
     guest_return(8);
 }
 
-/* 0x00164CF0: entry i's second word. */
-void small_glue_pair_second(void)
+int small_writes_child_10_38(GuestRange *out, int max)
 {
-    g_eax = GUEST(EntryPair, GUEST_U32(g_ecx + 0x0C))[guest_arg(0)].second;
+    if (max < 1) return 0;
+    out[0].va = GUEST_U32(g_ecx + 0x10) + 0x38; out[0].len = 0x18;
+    return 1;
+}
+
+/* 0x0012AA40: field +0x28 of the parent (+0x04). */
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t field_0x28; } Parent4Target;
+typedef struct { uint32_t unknown_0x00; uint32_t parent; } HasParent4;   /* +0x04 */
+_Static_assert(offsetof(Parent4Target, field_0x28) == 0x28, "layout");
+
+static uint32_t parent_field_28(const HasParent4 *o)
+{
+    return GUEST(const Parent4Target, o->parent)->field_0x28;
+}
+
+void small_glue_parent_4_field_28(void) { g_eax = parent_field_28(GUEST(HasParent4, g_ecx)); guest_return(0); }
+
+/* 0x0012ABF0: 1 unless the parent's (+0x04) mode (+0x24) is 1 and this
+ * one's +0x08 is 8 -- written the other way round in the original: parent
+ * mode != 1 gives 0. */
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t mode; } ModeParent;          /* +0x24 */
+typedef struct { uint32_t unknown_0x00; uint32_t parent; uint32_t field_0x08; } ModeChild;
+_Static_assert(offsetof(ModeParent, mode) == 0x24, "layout");
+
+static bool mode_check(const ModeChild *o)
+{
+    return GUEST(const ModeParent, o->parent)->mode == 1 && o->field_0x08 != 8;
+}
+
+void small_glue_mode_check(void) { g_eax = mode_check(GUEST(ModeChild, g_ecx)) ? 1 : 0; guest_return(0); }
+
+/* ------------------------------------------------- objects with a body */
+
+/* A world object: its physics body (+0x24, may be 0) and its own position
+ * (+0x2C), used when it has no body. */
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t field_0x08;
+    uint8_t  unknown_0x0C[0xA4];
+    uint32_t position[3];        /* +0xB0  floats, copied as bits */
+} Body;
+typedef struct {
+    uint8_t  unknown_0x00[0x24];
+    uint32_t body;               /* +0x24  Body * */
+    uint32_t unknown_0x28;
+    uint32_t position[3];        /* +0x2C */
+} WorldObject;
+_Static_assert(offsetof(Body, field_0x08) == 0x08, "Body layout");
+_Static_assert(offsetof(Body, position) == 0xB0, "Body layout");
+_Static_assert(offsetof(WorldObject, body) == 0x24, "WorldObject layout");
+_Static_assert(offsetof(WorldObject, position) == 0x2C, "WorldObject layout");
+
+/* 0x00128B20: is the body's +0x08 set? (Assumes a body.) */
+static bool body_has_8(const WorldObject *o) { return GUEST(const Body, o->body)->field_0x08 != 0; }
+
+void small_glue_child_24_has_8(void)
+{
+    uint32_t body = GUEST(WorldObject, g_ecx)->body;
+    /* the answer is in al; the rest of eax keeps the body pointer's bits */
+    g_eax = (body & ~0xFFu) | body_has_8(GUEST(WorldObject, g_ecx));
+    guest_return(0);
+}
+
+/* 0x00128B80: the object's position, from its body when it has one.
+ * *out = 3 floats (copied as bits); returns out. */
+static void world_object_position(const WorldObject *o, uint32_t *out)
+{
+    const uint32_t *src = o->body ? GUEST(const Body, o->body)->position : o->position;
+    uint32_t v[3] = { src[0], src[1], src[2] };
+    for (int i = 0; i < 3; i++)
+        out[i] = v[i];
+}
+
+void small_glue_position(void)
+{
+    uint32_t out = guest_arg(0);
+    world_object_position(GUEST(WorldObject, g_ecx), GUEST(uint32_t, out));
+    g_eax = out;
     guest_return(4);
 }
 
-/* 0x00164CC0: the index after i, or -1 past the end (signed compare). */
-void small_glue_pair_next_index(void)
+int small_writes_arg0_12(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(0); out[0].len = 12; return 1; }
+
+/* ---------------------------------------------------------------- tables */
+
+/* A table of {first, second} entries at +0x0C with its count at +0x10. */
+typedef struct { uint32_t first, second; } EntryPair;
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t entries;            /* +0x0C  EntryPair[count] */
+    int32_t  count;              /* +0x10 */
+} PairTable;
+_Static_assert(offsetof(PairTable, entries) == 0x0C, "PairTable layout");
+
+static uint32_t pair_first(const PairTable *t, uint32_t i)  { return GUEST(EntryPair, t->entries)[i].first; }
+static uint32_t pair_second(const PairTable *t, uint32_t i) { return GUEST(EntryPair, t->entries)[i].second; }
+
+/* The index after i, or -1 past the end (signed compare). */
+static int32_t pair_next_index(const PairTable *t, int32_t i) { return i + 1 < t->count ? i + 1 : -1; }
+
+/* 0x00164CE0 pops two arguments and uses one. */
+void small_glue_pair_first(void)      { g_eax = pair_first(GUEST(PairTable, g_ecx), guest_arg(0)); guest_return(8); }
+void small_glue_pair_second(void)     { g_eax = pair_second(GUEST(PairTable, g_ecx), guest_arg(0)); guest_return(4); }  /* 0x00164CF0 */
+void small_glue_pair_next_index(void) { g_eax = (uint32_t)pair_next_index(GUEST(PairTable, g_ecx), (int32_t)guest_arg(0)); guest_return(4); }  /* 0x00164CC0 */
+
+/* 0x000E17E0: index of the record whose key equals `key`, in an array of
+ * 0xF0-byte records (16-bit count at +0x48, data at +0x4C); -1 if none. */
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t key;                /* +0x04 */
+    uint8_t  unknown_0x08[0xE8];
+} RecordF0;
+_Static_assert(sizeof(RecordF0) == 0xF0, "RecordF0 size");
+typedef struct {
+    uint8_t  unknown_0x00[0x48];
+    uint16_t count;              /* +0x48 */
+    uint16_t unknown_0x4A;
+    uint32_t records;            /* +0x4C  RecordF0[count] */
+} RecordF0Table;
+_Static_assert(offsetof(RecordF0Table, records) == 0x4C, "RecordF0Table layout");
+
+static int32_t find_record_f0(const RecordF0Table *t, uint32_t key)
 {
-    int32_t next = (int32_t)guest_arg(0) + 1;
-    g_eax = next < (int32_t)GUEST_U32(g_ecx + 0x10) ? (uint32_t)next : 0xFFFFFFFFu;
-    guest_return(4);
+    const RecordF0 *r = GUEST(const RecordF0, t->records);
+    for (int32_t i = 0; i < (int32_t)t->count; i++)
+        if (r[i].key == key)
+            return i;
+    return -1;
 }
 
-/* 0x000E17E0: index of the record whose +0x04 equals key, in an array of
- * 0xF0-byte records (count: 16-bit at +0x48, data at +0x4C); -1 if none. */
-void small_glue_find_record_f0(void)
+void small_glue_find_record_f0(void) { g_eax = (uint32_t)find_record_f0(GUEST(RecordF0Table, g_ecx), guest_arg(0)); guest_return(4); }
+
+/* 0x000E1810: index of the 8-byte entry whose first word is key (entries at
+ * +0x64, signed 16-bit count at +0x60); -1 if none. */
+typedef struct {
+    uint8_t  unknown_0x00[0x60];
+    int16_t  count;              /* +0x60 */
+    uint16_t unknown_0x62;
+    uint32_t entries;            /* +0x64  EntryPair[count] */
+} Entry8Table;
+_Static_assert(offsetof(Entry8Table, entries) == 0x64, "Entry8Table layout");
+
+static int32_t find_entry8(const Entry8Table *t, uint32_t key)
 {
-    uint32_t count = *GUEST(uint16_t, g_ecx + 0x48), key = guest_arg(0);
-    uint32_t rec = GUEST_U32(g_ecx + 0x4C) + 4;
+    const EntryPair *e = GUEST(const EntryPair, t->entries);
+    for (int32_t i = 0; i < t->count; i++)
+        if (e[i].first == key)
+            return i;
+    return -1;
+}
+
+void small_glue_find_entry8(void) { g_eax = (uint32_t)find_entry8(GUEST(Entry8Table, g_ecx), guest_arg(0)); guest_return(4); }
+
+/* 0x000E1B10: index of the first non-null pointer whose target's id (+4) is
+ * key, in the pointer array at +0x84 (count +0x88); -1 if none. */
+typedef struct { uint32_t unknown_0x00; uint32_t id; } IdTarget;
+typedef struct {
+    uint8_t  unknown_0x00[0x84];
+    uint32_t items;              /* +0x84  IdTarget *[count] */
+    int32_t  count;              /* +0x88 */
+} PtrArray84;
+_Static_assert(offsetof(PtrArray84, items) == 0x84, "PtrArray84 layout");
+
+static int32_t find_ptr_with_id(const PtrArray84 *a, uint32_t key)
+{
+    const uint32_t *item = GUEST(const uint32_t, a->items);
+    for (int32_t i = 0; i < a->count; i++)
+        if (item[i] && GUEST(const IdTarget, item[i])->id == key)
+            return i;
+    return -1;
+}
+
+void small_glue_find_ptr_with_4(void) { g_eax = (uint32_t)find_ptr_with_id(GUEST(PtrArray84, g_ecx), guest_arg(0)); guest_return(4); }
+
+/* 0x00136150: field +0x14 of record i in an array of 24-byte records at
+ * +0x18. */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t field_0x14; } Record24;
+_Static_assert(sizeof(Record24) == 24, "Record24 size");
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t records; } Record24Table;  /* +0x18 */
+_Static_assert(offsetof(Record24Table, records) == 0x18, "Record24Table layout");
+
+static uint32_t record24_field_14(const Record24Table *t, uint32_t i)
+{
+    return GUEST(const Record24, t->records)[i].field_0x14;
+}
+
+void small_glue_record24_field_14(void) { g_eax = record24_field_14(GUEST(Record24Table, g_ecx), guest_arg(0)); guest_return(4); }
+
+/* 0x00111550: is `value` in the counted dword list at +0x20 (count first,
+ * then the items)? */
+typedef struct { uint32_t count; uint32_t item[]; } CountedList;
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t list; } HasList20;   /* +0x20 */
+_Static_assert(offsetof(HasList20, list) == 0x20, "HasList20 layout");
+
+/* Returns the index where the search stopped: the match, or count. */
+static uint32_t counted_list_find(const CountedList *l, uint32_t value)
+{
     uint32_t i;
-    g_eax = 0xFFFFFFFFu;
-    for (i = 0; (int32_t)i < (int32_t)count; i++, rec += 0xF0)
-        if (GUEST_U32(rec) == key) { g_eax = i; break; }
+    for (i = 0; i < l->count; i++)
+        if (l->item[i] == value)
+            break;
+    return i;
+}
+
+void small_glue_list_contains(void)
+{
+    uint32_t list = GUEST(HasList20, g_ecx)->list;
+    const CountedList *l = GUEST(const CountedList, list);
+    uint32_t i = counted_list_find(l, guest_arg(0));
+    /* the answer is in al; the rest of eax keeps the bits of the address
+     * where the search stopped */
+    uint32_t stop = list + (uint32_t)offsetof(CountedList, item) + 4u * i;
+    g_eax = (stop & ~0xFFu) | (i != l->count);
     guest_return(4);
 }
 
-/* 0x000E8270: value += rate * dt (+0x1C += +0x24 * argument), in single
- * precision. */
-void small_glue_integrate_1c(void)
-{
-    float *value = GUEST(float, g_ecx + 0x1C);
-    float rate = *GUEST(float, g_ecx + 0x24);
-    *value = rate * *GUEST(float, g_esp + 4) + *value;
-    guest_return(4);
-}
+/* ---------------------------------------------------------------- arithmetic */
+
+/* 0x000E8270: value += rate * dt, in single precision. */
+typedef struct {
+    uint8_t unknown_0x00[0x1C];
+    float   value;               /* +0x1C */
+    float   unknown_0x20;
+    float   rate;                /* +0x24 */
+} Integrator;
+_Static_assert(offsetof(Integrator, value) == 0x1C, "Integrator layout");
+_Static_assert(offsetof(Integrator, rate) == 0x24, "Integrator layout");
+
+static void integrate(Integrator *o, float dt) { o->value = o->rate * dt + o->value; }
+
+void small_glue_integrate_1c(void) { integrate(GUEST(Integrator, g_ecx), *GUEST(float, g_esp + 4)); guest_return(4); }
 
 int small_writes_ecx_1c_4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx + 0x1C; out[0].len = 4; return 1; }
 
-/* 0x0005EA80: copy four dwords from the argument; eax is left holding the
- * last one (the original's last load). */
-void small_glue_copy_16(void)
+/* 0x0005EA80: copy four dwords. Returns the last one (the original's last
+ * load is left in eax). */
+static uint32_t copy_16(uint32_t *dst, const uint32_t *src)
 {
-    uint32_t *dst = GUEST(uint32_t, g_ecx), *src = GUEST(uint32_t, guest_arg(0));
     dst[0] = src[0];
     dst[1] = src[1];
     dst[2] = src[2];
-    g_eax = src[3];
-    dst[3] = g_eax;
-    guest_return(4);
+    dst[3] = src[3];
+    return src[3];
 }
+
+void small_glue_copy_16(void) { g_eax = copy_16(GUEST(uint32_t, g_ecx), GUEST(uint32_t, guest_arg(0))); guest_return(4); }
 
 int small_writes_ecx_16(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 16; return 1; }
 
-/* 0x000F34D0: a level-of-detail index. The distance d (argument) is divided
- * by a scaled size, capped: s = min(global.scale * size + global.bias, cap)
- * (global = *0x00250E60, scale/bias at +0x280/+0x284; size +0x3C, cap +0x48).
- * The index is floor(log2(d / s)) + 1, read from the float's exponent bits,
- * times a factor (+0x40), truncated, clamped to [0, levels - 1] (levels at
- * +0x38). The quotient is left in the argument's stack slot. */
-#define LOD_GLOBALS 0x00250E60u
-
-/* DAH_LOD_BIAS (docs/graphics-improvement-plan.md, phase 5): multiplies the
- * size each distance is divided by, after the cap, in lod_index and lod_blend
- * alike. 2.0 moves every detail level one octave further out. 1.0 = the game's
- * own choice; registry.c sets it, and never in shadow mode. */
-float dah_lod_bias = 1.0f;
-
-static int32_t sse_cvttss2si(float f)
+/* 0x000DA190: the index of the highest set bit, found by halving; 0 for 0
+ * (the same as for 1). The argument comes in eax. */
+static uint32_t highest_bit(uint32_t v)
 {
-    if (!(f >= -2147483648.0f && f < 2147483648.0f))
-        return INT32_MIN;                /* the "integer indefinite" value */
-    return (int32_t)f;
+    uint32_t mask = 0xFFFF0000u, shift = 16, r = 31;
+    if (!v)
+        return 0;
+    do {
+        if (v & mask) v >>= shift;
+        else          r -= shift;
+        shift >>= 1;
+        mask >>= shift;
+    } while (shift);
+    return r;
 }
 
-static uint32_t lod_index(uint32_t self, float *distance_slot)
+void small_glue_highest_bit(void) { g_eax = highest_bit(g_eax); guest_return(0); }
+
+/* 0x0009D490: set a 16-byte value at +0x40 from {word, float, float}: the
+ * floats go through the x87 (load, store), the last word is cleared. */
+typedef struct { uint32_t word; float a, b; } WordFloat2;
+typedef struct {
+    uint8_t  unknown_0x00[0x40];
+    uint32_t word;               /* +0x40 */
+    float    a, b;               /* +0x44, +0x48 */
+    uint32_t zero;               /* +0x4C */
+} Value40;
+_Static_assert(offsetof(Value40, word) == 0x40, "Value40 layout");
+
+static void set_value_40(Value40 *o, const WordFloat2 *src)
 {
-    uint32_t g = GUEST_U32(LOD_GLOBALS);
-    float cap = *GUEST(float, self + 0x48);
-    float s = *GUEST(float, g + 0x280) * *GUEST(float, self + 0x3C) + *GUEST(float, g + 0x284);
-    float q;
-    uint32_t bits;
-    int32_t level, last = (int32_t)GUEST_U32(self + 0x38) - 1;
-    if (s > cap)
-        s = cap;
-    s *= dah_lod_bias;
-    q = *distance_slot / s;
-    *distance_slot = q;
-    memcpy(&bits, &q, 4);
-    level = sse_cvttss2si((float)(int32_t)(((bits >> 23) & 0xFF) - 0x7E) * *GUEST(float, self + 0x40));
-    if (level <= 0)
-        level = 0;
-    return (uint32_t)(level > last ? last : level);
+    float b = src->b, a = src->a;
+    o->word = src->word;
+    o->a = (float)(double)a;
+    o->b = (float)(double)b;
+    o->zero = 0;
 }
 
-void small_glue_lod_index(void)
+void small_glue_set_40(void) { set_value_40(GUEST(Value40, g_ecx), GUEST(WordFloat2, guest_arg(0))); guest_return(4); }
+
+int small_writes_ecx_40_16(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx + 0x40; out[0].len = 16; return 1; }
+
+/* ---------------------------------------------------------------- message ids */
+
+/* "Is this message id one of these?" -- several classes have one. */
+static bool id_is_one_of(uint32_t id, const uint32_t *ids, int n)
 {
-    g_eax = lod_index(g_ecx, GUEST(float, g_esp + 4));
+    for (int i = 0; i < n; i++)
+        if (id == ids[i])
+            return true;
+    return false;
+}
+
+/* The answer is in al; the rest of eax keeps the id's upper bits. */
+static void glue_is_one_of(const uint32_t *ids, int n)
+{
+    uint32_t id = guest_arg(0);
+    g_eax = (id & ~0xFFu) | id_is_one_of(id, ids, n);
     guest_return(4);
 }
 
-/* ------------------------------------------------ batch 15: small methods */
+static const uint32_t k_ids_17440[]  = { 0x54473A6Eu, 0xB405C7B6u, 0x883240FCu, 0x38082939u, 0xA75FFAEBu };
+static const uint32_t k_ids_12b7e0[] = { 0x6F07E025u, 0x3F36394Cu };
+static const uint32_t k_ids_11a110[] = { 0x50E0B83Eu, 0xA75FFAEBu };
+static const uint32_t k_ids_7f380[]  = { 0x00679937u, 0xF6A6AE70u, 0x883240FCu, 0x38082939u, 0xA75FFAEBu };
+static const uint32_t k_ids_136380[] = { 0x68DADDB4u, 0x7E1FE4E4u, 0xFFEE9E41u };
 
-void small_glue_const_0(void)        { g_eax = 0; guest_return(0); }                                  /* 0x000C7CA0 */
-void small_glue_flags_235c84(void)   { g_eax = GUEST_U32(0x00235C84u) | 0x11140u; guest_return(0); }  /* 0x0011CAC0 */
+void small_glue_is_message_17440(void)  { glue_is_one_of(k_ids_17440, 5); }    /* 0x00017440 */
+void small_glue_is_message_12b7e0(void) { glue_is_one_of(k_ids_12b7e0, 2); }
+void small_glue_is_message_11a110(void) { glue_is_one_of(k_ids_11a110, 2); }
+void small_glue_is_message_7f380(void)  { glue_is_one_of(k_ids_7f380, 5); }
+void small_glue_is_message_136380(void) { glue_is_one_of(k_ids_136380, 3); }
 
-/* 0x000DA870: field +0x10 when +0x04 is set, else 0. */
-void small_glue_field_10_if_4(void)  { g_eax = GUEST_U32(g_ecx + 4) ? GUEST_U32(g_ecx + 0x10) : 0; guest_return(0); }
-
-/* 0x000CB240: 1 when every bit of mask is set in the flags at +0x7C. */
-void small_glue_has_flags_7c(void)
-{
-    uint32_t mask = guest_arg(0);
-    g_eax = (GUEST_U32(g_ecx + 0x7C) & mask) == mask;
-    guest_return(4);
-}
-
-/* 0x00136150: the dword at +0x14 of record i in an array of 24-byte
- * records at +0x18. */
-void small_glue_record24_field_14(void)
-{
-    g_eax = GUEST_U32(GUEST_U32(g_ecx + 0x18) + 24u * guest_arg(0) + 0x14);
-    guest_return(4);
-}
-
-/* 0x00017440: is the message id one of five? Answered in al only; the rest
- * of eax keeps the id's upper bits. */
-static const uint32_t k_ids_17440[5] = { 0x54473A6Eu, 0xB405C7B6u, 0x883240FCu, 0x38082939u, 0xA75FFAEBu };
-
-void small_glue_is_message_17440(void)
-{
-    uint32_t id = guest_arg(0), yes = 0;
-    for (int i = 0; i < 5; i++)
-        if (id == k_ids_17440[i]) yes = 1;
-    g_eax = (id & ~0xFFu) | yes;
-    guest_return(4);
-}
-
-/* A table of 40-byte records: a count, then the records (first at +4). */
-#define RECORD40 40u
-
-static uint32_t record40_table(uint32_t owner)    /* owner->+0xB9C->+0x240->+0x08 */
-{
-    return GUEST_U32(GUEST_U32(GUEST_U32(owner + 0xB9C) + 0x240) + 8);
-}
-
-/* 0x000DC740: is p the address of a record (between the first and the
- * last, unsigned)? */
-static int in_record40_table(uint32_t owner, uint32_t p)
-{
-    uint32_t table = record40_table(owner);
-    return p >= table + 4 && p <= table + RECORD40 * GUEST_U32(table) - 0x24;
-}
-
-void small_glue_in_record40_table(void)
-{
-    g_eax = (uint32_t)in_record40_table(g_ecx, guest_arg(0));
-    guest_return(4);
-}
-
-/* 0x000DB1F0: the sub-object that owns record p: while flag 0x20 of +0x4A30
- * is set, the embedded one at +0x261C if p is one of its records; otherwise
- * the one at +0x4A28. */
-void small_glue_record40_owner(void)
-{
-    uint32_t local = g_ecx + 0x261C;
-    if ((*GUEST(uint8_t, g_ecx + 0x4A30) & 0x20) && in_record40_table(local, guest_arg(0)))
-        g_eax = local;
-    else
-        g_eax = GUEST_U32(g_ecx + 0x4A28);
-    guest_return(4);
-}
-
-/* 0x000DB8C0: the address of record msg->+0x08 in the record table of the
- * active sub-object: normally the one at +0x4A28, but while flag 0x20 of
- * +0x4A30 is set, three message ids use the embedded one at +0x261C. The
- * sub-object keeps a stack of owners (+0xB9C, index at +0xBA4). */
-static const uint32_t k_local_ids[3] = { 0xDCC321D2u, 0x270248B1u, 0x1520E7AFu };
-
-void small_glue_message_record40(void)
-{
-    uint32_t msg = guest_arg(0), id = GUEST_U32(msg), base = GUEST_U32(g_ecx + 0x4A28);
-    if (*GUEST(uint8_t, g_ecx + 0x4A30) & 0x20)
-        for (int i = 0; i < 3; i++)
-            if (id == k_local_ids[i]) base = g_ecx + 0x261C;
-    {
-        uint32_t top = GUEST_U32(base + 0xBA4);
-        uint32_t owner = GUEST_U32(base + 0xB9C + 4u * top);
-        uint32_t table = GUEST_U32(GUEST_U32(owner + 0x240) + 8);
-        g_eax = table + RECORD40 * GUEST_U32(msg + 8) + 4;
-    }
-    guest_return(4);
-}
+/* ---------------------------------------------------------------- collision filters */
 
 /* 0x00135EA0: should two collision filters interact? Each filter word has
  * its own layer in bits 0-4, a group in bits 5-10 and a mask of layers it
  * touches from bit 11 up. Two filters interact if either's mask holds the
  * other's layer, unless they share a nonzero group. *out = the answer
  * (byte); returns out. */
-static int filters_interact(uint32_t a, uint32_t b)
+static bool filters_interact(uint32_t a, uint32_t b)
 {
     if (!((b >> 11) & (1u << (a & 31))) && !((a >> 11) & (1u << (b & 31))))
-        return 0;
+        return false;
     {
         uint32_t ga = (a >> 5) & 0x3F, gb = (b >> 5) & 0x3F;
         return ga != gb || ga == 0;
@@ -347,160 +663,103 @@ void small_glue_filters_interact(void)
     guest_return(12);
 }
 
+/* 0x00135F00: filters_interact on the filter words (+0x1C) of two objects. */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t filter; } Filtered;   /* +0x1C */
+_Static_assert(offsetof(Filtered, filter) == 0x1C, "Filtered layout");
+
+static bool objects_interact(const Filtered *a, const Filtered *b) { return filters_interact(a->filter, b->filter); }
+
+void small_glue_objects_interact(void)
+{
+    uint32_t out = guest_arg(0);
+    *GUEST(uint8_t, out) = (uint8_t)objects_interact(GUEST(Filtered, guest_arg(1)), GUEST(Filtered, guest_arg(2)));
+    g_eax = out;
+    guest_return(12);
+}
+
 int small_writes_arg0_byte(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(0); out[0].len = 1; return 1; }
 
-/* ------------------------------------------------ batch 16: small methods */
+/* ---------------------------------------------------------------- inherited flags */
 
-void small_glue_const_13(void)    { g_eax = 0x13; guest_return(0); }                       /* 0x00163E20 */
-void small_glue_const_4(void)     { g_eax = 4; guest_return(0); }                          /* 0x00013DB0 */
-void small_glue_const_6(void)     { g_eax = 6; guest_return(0); }                          /* 0x000C0DA0 */
-void small_glue_self(void)        { g_eax = g_ecx; guest_return(0); }                      /* 0x0004F510 */
-void small_glue_addr_10(void)     { g_eax = g_ecx + 0x10; guest_return(0); }               /* 0x000A9DE0 */
-void small_glue_addr_60(void)     { g_eax = g_ecx + 0x60; guest_return(0); }               /* 0x00011FE0 */
-void small_glue_addr_274(void)    { g_eax = g_ecx + 0x274; guest_return(0); }              /* 0x00017500 */
-void small_glue_addr_28c(void)    { g_eax = g_ecx + 0x28C; guest_return(0); }              /* 0x00013D80 */
-void small_glue_addr_348(void)    { g_eax = g_ecx + 0x348; guest_return(0); }              /* 0x00013D90 */
-void small_glue_float_6c(void)    { guest_return(0); guest_return_st0(*GUEST(float, g_ecx + 0x6C)); }  /* 0x00011FF0 */
-void small_glue_zero_18(void)     { g_eax = GUEST_U32(g_ecx + 0x18) == 0; guest_return(0); }          /* 0x00012030 */
-void small_glue_nothing_3args(void) { guest_return(12); }                                  /* 0x0012AC10 */
+/* An object whose flags (+0xAC) come from its parent (+0xA0, whose flags for
+ * its children are at +0x10C), except bits 0x40000007, which stay its own. */
+enum { OWN_FLAG_BITS = 0x40000007u };
 
-/* 0x00043600: this adjusted from an embedded base at +0x14 back to the
- * outer object (a thunk into small_glue_self). */
-void small_glue_outer_from_14(void) { g_eax = g_ecx - 0x14; guest_return(0); }
+typedef struct {
+    uint8_t  unknown_0x00[0xA0];
+    uint32_t parent;             /* +0xA0  FlagParent * */
+    uint8_t  unknown_0xA4[8];
+    uint32_t flags;              /* +0xAC */
+} FlagChild;
+typedef struct { uint8_t unknown_0x00[0x10C]; uint32_t child_flags; } FlagParent;   /* +0x10C */
+_Static_assert(offsetof(FlagChild, parent) == 0xA0, "FlagChild layout");
+_Static_assert(offsetof(FlagChild, flags) == 0xAC, "FlagChild layout");
+_Static_assert(offsetof(FlagParent, child_flags) == 0x10C, "FlagParent layout");
 
-/* 0x00163F20: clear +0x44; returns this. */
-void small_glue_clear_44(void)    { GUEST_U32(g_ecx + 0x44) = 0; g_eax = g_ecx; guest_return(0); }
-int small_writes_ecx_44_4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx + 0x44; out[0].len = 4; return 1; }
-
-/* 0x00128B20: is +0x08 of the object at +0x24 set? In al, over the upper
- * bits of that object's address. */
-void small_glue_child_24_has_8(void)
+/* 0x0011BA90: refresh the flags from the parent, then return flags & mask.
+ * Without a parent the flags are used as they are. */
+static uint32_t inherited_flags(FlagChild *o, uint32_t mask)
 {
-    uint32_t child = GUEST_U32(g_ecx + 0x24);
-    g_eax = (child & ~0xFFu) | (GUEST_U32(child + 8) != 0);
-    guest_return(0);
+    if (o->parent) {
+        const FlagParent *p = GUEST(const FlagParent, o->parent);
+        o->flags = ((p->child_flags ^ o->flags) & OWN_FLAG_BITS) ^ p->child_flags;
+    }
+    return o->flags & mask;
 }
 
-/* 0x00011B80: copy a 16-byte value into +0x38 of the object at +0x10 and
- * set its flag 2 (+0x4C). Pops two arguments; returns that object. */
-void small_glue_child_10_set_38(void)
+void small_glue_inherited_flags(void) { g_eax = inherited_flags(GUEST(FlagChild, g_ecx), guest_arg(0)); guest_return(4); }
+
+int small_writes_ecx_ac_4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx + 0xAC; out[0].len = 4; return 1; }
+
+/* 0x00104700: the same through a handle (it points at the object, which may
+ * be null: 0). */
+static uint32_t handle_inherited_flags(const uint32_t *handle, uint32_t mask)
 {
-    uint32_t child = GUEST_U32(g_ecx + 0x10);
-    const uint32_t *src = GUEST(uint32_t, guest_arg(0));
-    uint32_t *dst = GUEST(uint32_t, child + 0x38);
-    for (int i = 0; i < 4; i++) dst[i] = src[i];
-    GUEST_U32(child + 0x4C) |= 2;
-    g_eax = child;
-    guest_return(8);
+    return *handle ? inherited_flags(GUEST(FlagChild, *handle), mask) : 0;
 }
 
-int small_writes_child_10_38(GuestRange *out, int max)
+void small_glue_handle_inherited_flags(void) { g_eax = handle_inherited_flags(GUEST(uint32_t, g_ecx), guest_arg(0)); guest_return(4); }
+
+int small_writes_handle_ac_4(GuestRange *out, int max)
 {
-    if (max < 1) return 0;
-    out[0].va = GUEST_U32(g_ecx + 0x10) + 0x38; out[0].len = 0x18;
+    uint32_t obj = GUEST_U32(g_ecx);
+    if (!obj) return 0;
+    if (max < 1) return -1;
+    out[0].va = obj + 0xAC; out[0].len = 4;
     return 1;
 }
 
-/* "Is this message id one of these?" -- several classes have one. The
- * answer is in al; the rest of eax keeps the id's upper bits. */
-static void is_one_of(const uint32_t *ids, int n)
+/* ---------------------------------------------------------------- hash buckets */
+
+/* Buckets of singly linked nodes (next at +0x0C), heads from +0x14, with the
+ * total size of what they hold at +0x10. */
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t next; } BucketNode;   /* +0x0C */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t total_size;         /* +0x10 */
+    uint32_t head[];             /* +0x14 */
+} SizedBuckets;
+_Static_assert(offsetof(BucketNode, next) == 0x0C, "BucketNode layout");
+_Static_assert(offsetof(SizedBuckets, head) == 0x14, "SizedBuckets layout");
+
+/* 0x000DA1C0: unlink `node` from bucket `bucket` and take `size` off the
+ * total. Returns size, or 0 when the node is not in that bucket. */
+static uint32_t bucket_unlink(SizedBuckets *t, uint32_t node, uint32_t size, uint32_t bucket)
 {
-    uint32_t id = guest_arg(0), yes = 0;
-    for (int i = 0; i < n; i++)
-        if (id == ids[i]) yes = 1;
-    g_eax = (id & ~0xFFu) | yes;
-    guest_return(4);
-}
-
-static const uint32_t k_ids_12b7e0[] = { 0x6F07E025u, 0x3F36394Cu };
-static const uint32_t k_ids_11a110[] = { 0x50E0B83Eu, 0xA75FFAEBu };
-static const uint32_t k_ids_7f380[]  = { 0x00679937u, 0xF6A6AE70u, 0x883240FCu, 0x38082939u, 0xA75FFAEBu };
-
-void small_glue_is_message_12b7e0(void) { is_one_of(k_ids_12b7e0, 2); }
-void small_glue_is_message_11a110(void) { is_one_of(k_ids_11a110, 2); }
-void small_glue_is_message_7f380(void)  { is_one_of(k_ids_7f380, 5); }
-
-/* ------------------------------------------------ batch 17 */
-
-/* 0x00132070: a per-layer value from the global settings object
- * (*0x00286884)->+0x18: bit 0x400000 of `flags` (ecx) selects the single
- * value at +0x78, otherwise flags & 31 indexes the table at +0x38. 0 when
- * there is no settings object. */
-void small_glue_layer_value(void)
-{
-    uint32_t s = GUEST_U32(GUEST_U32(0x00286884u) + 0x18), flags = g_ecx;
-    if (!s)                     g_eax = 0;
-    else if (flags & 0x400000u) g_eax = GUEST_U32(s + 0x78);
-    else                        g_eax = GUEST_U32(s + 0x38 + 4u * (flags & 31));
-    guest_return(0);
-}
-
-/* 0x000E1B10: index of the first non-null pointer whose target has +4 ==
- * key, in the pointer array at +0x84 (count +0x88); -1 if none. */
-void small_glue_find_ptr_with_4(void)
-{
-    int32_t count = (int32_t)GUEST_U32(g_ecx + 0x88);
-    uint32_t arr = GUEST_U32(g_ecx + 0x84), key = guest_arg(0);
-    g_eax = 0xFFFFFFFFu;
-    for (int32_t i = 0; i < count; i++) {
-        uint32_t p = GUEST_U32(arr + 4u * (uint32_t)i);
-        if (p && GUEST_U32(p + 4) == key) { g_eax = (uint32_t)i; break; }
-    }
-    guest_return(0 + 4);
-}
-
-/* 0x000DA190: the index of the highest set bit of eax (its argument is in
- * eax), found by halving; 0 for 0 (same as for 1). */
-void small_glue_highest_bit(void)
-{
-    uint32_t v = g_eax, mask = 0xFFFF0000u, shift = 16, r = 31;
-    if (v) {
-        do {
-            if (v & mask) v >>= shift;
-            else          r -= shift;
-            shift >>= 1;
-            mask >>= shift;
-        } while (shift);
-    } else {
-        r = 0;
-    }
-    g_eax = r;
-    guest_return(0);
-}
-
-/* 0x00128B80: an object's position: from its body (+0x24, position at
- * +0xB0) when it has one, else its own at +0x2C. *out = 3 floats (copied as
- * bits); returns out. */
-void small_glue_position(void)
-{
-    uint32_t body = GUEST_U32(g_ecx + 0x24), out = guest_arg(0);
-    uint32_t src = body ? body + 0xB0 : g_ecx + 0x2C;
-    uint32_t v[3] = { GUEST_U32(src), GUEST_U32(src + 4), GUEST_U32(src + 8) };
-    for (int i = 0; i < 3; i++) GUEST_U32(out + 4u * i) = v[i];
-    g_eax = out;
-    guest_return(4);
-}
-
-int small_writes_arg0_12(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(0); out[0].len = 12; return 1; }
-
-/* 0x000DA1C0: unlink `node` from hash bucket `bucket` (singly linked
- * through +0x0C, heads at +0x14) and take `size` off the total at +0x10.
- * Returns size, or 0 when the node is not in that bucket. */
-void small_glue_bucket_unlink(void)
-{
-    uint32_t node = guest_arg(0), size = guest_arg(1), bucket = guest_arg(2);
-    uint32_t head_slot = g_ecx + 0x14 + 4u * bucket, prev = 0, n = GUEST_U32(head_slot);
-    g_eax = 0;
-    for (; n; prev = n, n = GUEST_U32(n + 0x0C)) {
+    uint32_t *link = &t->head[bucket];
+    for (uint32_t n = *link; n; link = &GUEST(BucketNode, n)->next, n = *link) {
         if (n == node) {
-            uint32_t next = GUEST_U32(n + 0x0C);
-            if (prev) GUEST_U32(prev + 0x0C) = next;
-            else      GUEST_U32(head_slot) = next;
-            GUEST_U32(g_ecx + 0x10) -= size;
-            g_eax = size;
-            break;
+            *link = GUEST(BucketNode, n)->next;
+            t->total_size -= size;
+            return size;
         }
     }
+    return 0;
+}
+
+void small_glue_bucket_unlink(void)
+{
+    g_eax = bucket_unlink(GUEST(SizedBuckets, g_ecx), guest_arg(0), guest_arg(1), guest_arg(2));
     guest_return(12);
 }
 
@@ -516,157 +775,182 @@ int small_writes_bucket_unlink(GuestRange *out, int max)
     return 2;
 }
 
-/* ------------------------------------------------ batch 19 */
+/* ---------------------------------------------------------------- 40-byte records */
 
-void small_glue_const_15(void)    { g_eax = 0x15; guest_return(0); }                       /* 0x00165040 */
-void small_glue_addr_2fc(void)    { g_eax = g_ecx + 0x2FC; guest_return(0); }              /* 0x00015440 */
+/* A record set keeps a stack of owners (two deep: +0xB9C, index at +0xBA4);
+ * an owner reaches, through +0x240 and +0x08, a table of 40-byte records:
+ * a count, then the records. A record system holds two record sets: one it
+ * points to (+0x4A28) and one embedded (+0x261C), used for some messages
+ * while flag 0x20 (+0x4A30) is set. */
+typedef struct { uint8_t bytes[40]; } Record40;
+typedef struct { uint32_t count; Record40 record[]; } Record40Table;
+typedef struct { uint8_t unknown_0x00[8]; uint32_t table; } Record40Sub;           /* +0x08 */
+typedef struct { uint8_t unknown_0x00[0x240]; uint32_t sub; } Record40Owner;       /* +0x240 */
+typedef struct {
+    uint8_t  unknown_0x00[0x4B4];
+    uint32_t field_0x4B4;        /* +0x4B4 */
+    uint8_t  unknown_0x4B8[0xB9C - 0x4B8];
+    uint32_t owner[2];           /* +0xB9C */
+    uint32_t top;                /* +0xBA4 */
+} RecordSet;
+enum { RECORD_LOCAL_SET = 0x261C };
+typedef struct {
+    uint8_t  unknown_0x00[0x4A28];
+    uint32_t active_set;         /* +0x4A28  RecordSet *, may be 0 */
+    uint32_t unknown_0x4A2C;
+    uint8_t  flags;              /* +0x4A30 */
+} RecordSystem;
+_Static_assert(offsetof(Record40Table, record) == 4, "Record40Table layout");
+_Static_assert(offsetof(Record40Owner, sub) == 0x240, "Record40Owner layout");
+_Static_assert(offsetof(RecordSet, field_0x4B4) == 0x4B4, "RecordSet layout");
+_Static_assert(offsetof(RecordSet, owner) == 0xB9C, "RecordSet layout");
+_Static_assert(offsetof(RecordSet, top) == 0xBA4, "RecordSet layout");
+_Static_assert(offsetof(RecordSystem, active_set) == 0x4A28, "RecordSystem layout");
+_Static_assert(offsetof(RecordSystem, flags) == 0x4A30, "RecordSystem layout");
+enum { RECORD_SYSTEM_USE_LOCAL = 0x20 };
 
-/* 0x0010D060: +0x0C == the argument. */
-void small_glue_field_c_is(void)  { g_eax = GUEST_U32(g_ecx + 0x0C) == guest_arg(0); guest_return(4); }
-
-/* 0x000120E0: +0xD8 / +0xDC on the x87, in ST0. */
-void small_glue_ratio_d8_dc(void)
+static uint32_t owner_record_table(uint32_t owner)
 {
-    double r = x87_round((double)*GUEST(float, g_ecx + 0xD8) / *GUEST(float, g_ecx + 0xDC));
-    guest_return(0);
-    guest_return_st0(r);
+    return GUEST(const Record40Sub, GUEST(const Record40Owner, owner)->sub)->table;
 }
 
-/* 0x00017540: one of two global flag words (by whether +0xF4 is set),
- * with bits 0x10F02 added. */
-void small_glue_flags_by_f4(void)
+static uint32_t record_address(uint32_t table, uint32_t i)
 {
-    g_eax = (GUEST_U32(g_ecx + 0xF4) ? GUEST_U32(0x00235C80u) : GUEST_U32(0x00235C84u)) | 0x10F02u;
-    guest_return(0);
+    return table + (uint32_t)offsetof(Record40Table, record) + i * (uint32_t)sizeof(Record40);
 }
 
-/* 0x0012ABF0: 1 unless the parent's (+0x04) mode (+0x24) is 1 and this
- * one's +0x08 is 8 -- written the other way round in the original:
- * parent mode != 1 gives 0. */
-void small_glue_mode_check(void)
+/* 0x000DC740: is p the address of a record of the set's first owner
+ * (between the first record and the last, unsigned)? */
+static bool in_record40_table(const RecordSet *set, uint32_t p)
 {
-    uint32_t parent_mode = GUEST_U32(GUEST_U32(g_ecx + 4) + 0x24);
-    g_eax = (parent_mode == 1 && GUEST_U32(g_ecx + 8) != 8) ? 1 : 0;
-    guest_return(0);
+    uint32_t table = owner_record_table(set->owner[0]);
+    uint32_t count = GUEST(const Record40Table, table)->count;
+    return p >= record_address(table, 0) && p <= record_address(table, count - 1);
 }
 
-/* 0x00111550: is `value` in the counted dword list at (+0x20) (count first,
- * then the items)? In al, over the upper bits of where the search stopped
- * (the match, or the end of the list). */
-void small_glue_list_contains(void)
+void small_glue_in_record40_table(void) { g_eax = in_record40_table(GUEST(RecordSet, g_ecx), guest_arg(0)); guest_return(4); }
+
+/* 0x000DB1F0: the record set that owns record p: the embedded one while the
+ * flag is set and p is one of its records; otherwise the active one. */
+static uint32_t record40_owner(uint32_t system, uint32_t p)
 {
-    uint32_t list = GUEST_U32(g_ecx + 0x20), value = guest_arg(0);
-    uint32_t p = list + 4, end = list + 4 + 4u * GUEST_U32(list), found = 0;
-    for (; p != end; p += 4)
-        if (GUEST_U32(p) == value) { found = 1; break; }
-    g_eax = (p & ~0xFFu) | found;
+    const RecordSystem *s = GUEST(const RecordSystem, system);
+    uint32_t local = system + RECORD_LOCAL_SET;
+    if ((s->flags & RECORD_SYSTEM_USE_LOCAL) && in_record40_table(GUEST(const RecordSet, local), p))
+        return local;
+    return s->active_set;
+}
+
+void small_glue_record40_owner(void) { g_eax = record40_owner(g_ecx, guest_arg(0)); guest_return(4); }
+
+/* 0x000DB8C0: the address of the record a message names (msg->+0x08), in
+ * the record table of the current owner of the active set -- or, while the
+ * flag is set, of the embedded set for three message ids. */
+typedef struct { uint32_t id; uint32_t unknown_0x04; uint32_t record; } RecordMessage;
+static const uint32_t k_local_ids[3] = { 0xDCC321D2u, 0x270248B1u, 0x1520E7AFu };
+
+static uint32_t message_record40(uint32_t system, const RecordMessage *msg)
+{
+    const RecordSystem *s = GUEST(const RecordSystem, system);
+    uint32_t set_va = s->active_set;
+    const RecordSet *set;
+    if ((s->flags & RECORD_SYSTEM_USE_LOCAL) && id_is_one_of(msg->id, k_local_ids, 3))
+        set_va = system + RECORD_LOCAL_SET;
+    set = GUEST(const RecordSet, set_va);
+    return record_address(owner_record_table(set->owner[set->top]), msg->record);
+}
+
+void small_glue_message_record40(void) { g_eax = message_record40(g_ecx, GUEST(RecordMessage, guest_arg(0))); guest_return(4); }
+
+/* 0x000DB270: field +0x4B4 of the active record set, or 0 without one. */
+static uint32_t active_set_field_4b4(const RecordSystem *s)
+{
+    return s->active_set ? GUEST(const RecordSet, s->active_set)->field_0x4B4 : 0;
+}
+
+void small_glue_owner_4a28_field_4b4(void) { g_eax = active_set_field_4b4(GUEST(RecordSystem, g_ecx)); guest_return(0); }
+
+/* ---------------------------------------------------------------- level of detail */
+
+/* LodModel: types/objects.h. */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x38];
+    float    distance;           /* +0x38 */
+    uint8_t  unknown_0x3C[0x5C];
+    uint32_t level;              /* +0x98 */
+} LodItem;
+_Static_assert(offsetof(LodItem, distance) == 0x38, "LodItem layout");
+_Static_assert(offsetof(LodItem, level) == 0x98, "LodItem layout");
+
+/* DAH_LOD_BIAS (docs/graphics-improvement-plan.md, phase 5): multiplies the
+ * size each distance is divided by, after the cap, in lod_index and lod_blend
+ * alike. 2.0 moves every detail level one octave further out. 1.0 = the game's
+ * own choice; registry.c sets it, and never in shadow mode. */
+float dah_lod_bias = 1.0f;
+
+static int32_t sse_cvttss2si(float f)
+{
+    if (!(f >= -2147483648.0f && f < 2147483648.0f))
+        return INT32_MIN;                /* the "integer indefinite" value */
+    return (int32_t)f;
+}
+
+/* The size an item's distance is measured against, before the bias. */
+static float lod_raw_size(const LodModel *m)
+{
+    const LodGlobals *g = lod_globals();
+    return g->size_scale * m->size + g->size_bias;
+}
+
+/* 0x000F34D0: the detail level for a distance. The quotient d / s is left
+ * in the distance's stack slot (the caller's argument, reused). */
+static uint32_t lod_index(const LodModel *m, float *distance_slot)
+{
+    float s = lod_raw_size(m), q;
+    uint32_t bits;
+    int32_t level, last = m->levels - 1;
+    if (s > m->cap)
+        s = m->cap;
+    s *= dah_lod_bias;
+    q = *distance_slot / s;
+    *distance_slot = q;
+    memcpy(&bits, &q, 4);
+    /* floor(log2(q)) + 1, from the float's exponent */
+    level = sse_cvttss2si((float)(int32_t)(((bits >> 23) & 0xFF) - 0x7E) * m->factor);
+    if (level <= 0)
+        level = 0;
+    return (uint32_t)(level > last ? last : level);
+}
+
+void small_glue_lod_index(void)
+{
+    g_eax = lod_index(GUEST(LodModel, g_ecx), GUEST(float, g_esp + 4));
     guest_return(4);
 }
 
-/* 0x000E1810: index of the 8-byte entry whose first word is key (entries
- * at +0x64, signed 16-bit count at +0x60); -1 if none. */
-void small_glue_find_entry8(void)
+/* 0x000F6ED0: the blend toward the next detail level for an item:
+ * lod_index picks the level (stored in the item); for a blending model the
+ * result is d / s - 2^(k - 1) with k = trunc(level / factor), else 0.0.
+ * The level is returned through *level_out (the glue leaves it in eax). The
+ * item argument's stack slot is scratch: it holds the distance, then
+ * 2^(k - 1) (the fisub operand) on the blending path. */
+static double lod_blend(const LodModel *m, LodItem *item, float *item_slot, uint32_t *level_out)
 {
-    int32_t count = *GUEST(int16_t, g_ecx + 0x60);
-    uint32_t e = GUEST_U32(g_ecx + 0x64), key = guest_arg(0);
-    g_eax = 0xFFFFFFFFu;
-    for (int32_t i = 0; i < count; i++)
-        if (GUEST_U32(e + 8u * (uint32_t)i) == key) { g_eax = (uint32_t)i; break; }
-    guest_return(4);
-}
-
-/* 0x0011BA90: refresh this object's flags (+0xAC) from its parent's
- * (+0xA0, flags at +0x10C) -- bits 0x40000007 stay its own, the rest come
- * from the parent -- then return flags & mask. Without a parent the flags
- * are used as they are. */
-static uint32_t inherited_flags(uint32_t self, uint32_t mask)
-{
-    uint32_t parent = GUEST_U32(self + 0xA0);
-    if (parent) {
-        uint32_t own = GUEST_U32(self + 0xAC), theirs = GUEST_U32(parent + 0x10C);
-        GUEST_U32(self + 0xAC) = ((theirs ^ own) & 0x40000007u) ^ GUEST_U32(parent + 0x10C);
-    }
-    return GUEST_U32(self + 0xAC) & mask;
-}
-
-void small_glue_inherited_flags(void)
-{
-    g_eax = inherited_flags(g_ecx, guest_arg(0));
-    guest_return(4);
-}
-
-int small_writes_ecx_ac_4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx + 0xAC; out[0].len = 4; return 1; }
-
-/* 0x00104700: the same through a handle (this points at the object, which
- * may be null: 0). */
-void small_glue_handle_inherited_flags(void)
-{
-    uint32_t obj = GUEST_U32(g_ecx);
-    g_eax = obj ? inherited_flags(obj, guest_arg(0)) : 0;
-    guest_return(4);
-}
-
-int small_writes_handle_ac_4(GuestRange *out, int max)
-{
-    uint32_t obj = GUEST_U32(g_ecx);
-    if (!obj) return 0;
-    if (max < 1) return -1;
-    out[0].va = obj + 0xAC; out[0].len = 4;
-    return 1;
-}
-
-/* 0x00135F00: filters_interact on the filter words (+0x1C) of two
- * objects. *out = the answer; returns out. */
-void small_glue_objects_interact(void)
-{
-    uint32_t out = guest_arg(0);
-    *GUEST(uint8_t, out) = (uint8_t)filters_interact(GUEST_U32(guest_arg(1) + 0x1C), GUEST_U32(guest_arg(2) + 0x1C));
-    g_eax = out;
-    guest_return(12);
-}
-
-/* 0x0009D490: set a 16-byte value at +0x40 from {word, float, float}: the
- * floats go through the x87 (load, store), the last word is cleared. */
-void small_glue_set_40(void)
-{
-    uint32_t src = guest_arg(0);
-    float f8 = *GUEST(float, src + 8), f4 = *GUEST(float, src + 4);
-    GUEST_U32(g_ecx + 0x40) = GUEST_U32(src);
-    *GUEST(float, g_ecx + 0x44) = (float)(double)f4;
-    *GUEST(float, g_ecx + 0x48) = (float)(double)f8;
-    GUEST_U32(g_ecx + 0x4C) = 0;
-    guest_return(4);
-}
-
-int small_writes_ecx_40_16(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx + 0x40; out[0].len = 16; return 1; }
-
-static const uint32_t k_ids_136380[] = { 0x68DADDB4u, 0x7E1FE4E4u, 0xFFEE9E41u };
-void small_glue_is_message_136380(void) { is_one_of(k_ids_136380, 3); }
-
-/* 0x000F6ED0: the blend toward the next level of detail for an item at
- * distance item->+0x38: lod_index picks the level (stored in item->+0x98);
- * with flag 0x40 of +0x18 the result is d / s - 2^(k - 1), where s is the
- * same capped size lod_index divides by and k = trunc(level / factor)
- * (factor +0x40), else 0.0. x87 result in ST0; eax = the level. The item
- * argument's stack slot is scratch: it holds the distance, then 2^(k - 1)
- * (the fisub operand) on the flagged path. */
-static double lod_blend(uint32_t self, uint32_t item, float *item_slot, uint32_t *level_out)
-{
-    uint32_t g = GUEST_U32(LOD_GLOBALS), level;
-    float cap = *GUEST(float, self + 0x48), d, s, k;
-    float raw = *GUEST(float, g + 0x280) * *GUEST(float, self + 0x3C) + *GUEST(float, g + 0x284);
-    memcpy(item_slot, GUEST(float, item + 0x38), 4);
+    float raw = lod_raw_size(m), d, s, k;
+    uint32_t level;
+    memcpy(item_slot, &item->distance, 4);
     d = *item_slot;
-    s = ((raw > cap) ? cap : raw) * dah_lod_bias;
+    s = ((raw > m->cap) ? m->cap : raw) * dah_lod_bias;
     {
         float q = d;                                  /* lod_index's own argument copy */
-        level = lod_index(self, &q);
+        level = lod_index(m, &q);
     }
-    GUEST_U32(item + 0x98) = level;
-    *level_out = level;                               /* left in eax */
-    if (!(*GUEST(uint8_t, self + 0x18) & 0x40))
+    item->level = level;
+    *level_out = level;
+    if (!(m->flags & LOD_BLEND))
         return 0.0;
-    k = (float)(int32_t)level / *GUEST(float, self + 0x40);
+    k = (float)(int32_t)level / m->factor;
     {
         int32_t n = sse_cvttss2si(k) - 1;
         int32_t p = (int32_t)(1u << ((uint32_t)n & 31));
@@ -679,7 +963,7 @@ static double lod_blend(uint32_t self, uint32_t item, float *item_slot, uint32_t
 void small_glue_lod_blend(void)
 {
     uint32_t level;
-    double r = lod_blend(g_ecx, guest_arg(0), GUEST(float, g_esp + 4), &level);
+    double r = lod_blend(GUEST(LodModel, g_ecx), GUEST(LodItem, guest_arg(0)), GUEST(float, g_esp + 4), &level);
     g_eax = level;
     guest_return(4);
     guest_return_st0(r);

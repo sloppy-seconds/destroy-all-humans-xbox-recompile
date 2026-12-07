@@ -98,26 +98,26 @@ int memstr_writes_str_append(GuestRange *out, int max)
 /* 0x000D52A0: strncpy into a buffer of `size` bytes, then force the last
  * byte to NUL, so the result is always terminated (and possibly truncated).
  * strncpy pads the rest of the buffer with NULs, so all `size` bytes are
- * written. Returns dst. (The original calls the C runtime's strncpy; its
+ * written. Returns dst (in the glue). (The original calls the C runtime's strncpy; its
  * effect is written out here.) size 0 would write dst[-1], as the original. */
-static uint32_t str_copy_bounded(uint32_t dst, uint32_t src, uint32_t size)
+static void str_copy_bounded(char *dst, const char *src, uint32_t size)
 {
     uint32_t i = 0;
     for (; i < size; i++) {
-        uint8_t c = *GUEST(uint8_t, src + i);
-        *GUEST(uint8_t, dst + i) = c;
-        if (!c)
+        dst[i] = src[i];
+        if (!src[i])
             break;
     }
     for (; i < size; i++)
-        *GUEST(uint8_t, dst + i) = 0;
-    *GUEST(uint8_t, dst + size - 1) = 0;
-    return dst;
+        dst[i] = 0;
+    dst[(int32_t)(size - 1)] = 0;       /* size 0: dst[-1] (kept) */
 }
 
 void memstr_glue_str_copy_bounded(void)
 {
-    g_eax = str_copy_bounded(g_ecx, g_edx, guest_arg(0));
+    uint32_t dst = g_ecx;
+    str_copy_bounded(GUEST(char, dst), GUEST(const char, g_edx), guest_arg(0));
+    g_eax = dst;
     guest_return(4);
 }
 

@@ -300,7 +300,7 @@ static void vec4_scale_by(Vec4 *v, float s)
 
 static int32_t float_to_int(float v, uint16_t rounding, int32_t *arg_slot)
 {
-    uint16_t control = g_fp_control_word;
+    uint16_t control = x87_control_word();
     int32_t r = x87_store_int32((double)v,
                                 (uint16_t)((control & ~X87_RC_MASK) | rounding));
     *arg_slot = r;
@@ -638,10 +638,8 @@ static double float_floor(float v) { return floor((double)v); }
 
 static double crt_acos(double v)
 {
-    g_fp_top = (g_fp_top + 7) & 7;
-    g_fp_stack[g_fp_top] = v;
-    guest_call(CRT_ACOS_ST0_VA, g_ecx, g_edx, 0, NULL);
-    return guest_pop_st0();
+    guest_push_st0(v);
+    return guest_call_float(CRT_ACOS_ST0_VA);
 }
 
 static double acos_clamped(float x, float *arg_slot)
@@ -729,12 +727,9 @@ static double angle_difference(float a, float b)
 
 static double float_fmod(float a, float b)
 {
-    g_fp_top = (g_fp_top + 7) & 7;
-    g_fp_stack[g_fp_top] = (double)a;
-    g_fp_top = (g_fp_top + 7) & 7;
-    g_fp_stack[g_fp_top] = (double)b;
-    guest_call(CRT_FMOD_ST_VA, g_ecx, g_edx, 0, NULL);
-    return guest_pop_st0();
+    guest_push_st0((double)a);
+    guest_push_st0((double)b);
+    return guest_call_float(CRT_FMOD_ST_VA);
 }
 
 /* 0x000D5A00: quaternion product, out = b (x) a in Hamilton's convention:

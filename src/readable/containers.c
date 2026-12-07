@@ -122,8 +122,11 @@ int containers_writes_list_remove(GuestRange *out, int max)
 
 /* ---------------------------------------------------------------- PairArray */
 
+/* A {key, value} pair of dwords: the entry of several tables below. */
+typedef struct { uint32_t key, value; } KeyValue;
+
 typedef struct {
-    uint32_t entries;            /* +0x00: {key, value}[count] */
+    uint32_t entries;            /* +0x00: KeyValue[count] */
     uint32_t count;              /* +0x04 */
     uint8_t  unknown_0x08[8];
     uint32_t last_found;         /* +0x10: entry pointer */
@@ -134,10 +137,11 @@ typedef struct {
  * those of the entry address (found) or of the scan index (not found). */
 static uint32_t pair_array_find(PairArray *p, uint32_t key)
 {
+    const KeyValue *e = GUEST(KeyValue, p->entries);
     uint32_t i;
     for (i = 0; i < p->count; i++) {
-        if (GUEST_U32(p->entries + 8u * i) == key) {
-            uint32_t entry = p->entries + 8u * i;
+        if (e[i].key == key) {
+            uint32_t entry = p->entries + i * (uint32_t)sizeof(KeyValue);
             p->last_found = entry;
             return (entry & ~0xFFu) | 1u;
         }
@@ -258,16 +262,17 @@ typedef struct {
  * path, or the index where the backward walk stopped. */
 static uint32_t slot_table_release(SlotTable *t, uint32_t index)
 {
+    uint32_t *state = GUEST(uint32_t, t->states);
     uint32_t j;
     t->used--;
-    if (GUEST_U32(t->states + 4u * ((index + 1) & t->mask)) != SLOT_EMPTY) {
-        GUEST_U32(t->states + 4u * index) = SLOT_DELETED;
+    if (state[(index + 1) & t->mask] != SLOT_EMPTY) {
+        state[index] = SLOT_DELETED;
         return index;
     }
-    GUEST_U32(t->states + 4u * index) = SLOT_EMPTY;
+    state[index] = SLOT_EMPTY;
     j = (index - 1) & t->mask;
-    while (GUEST_U32(t->states + 4u * j) == SLOT_DELETED) {
-        GUEST_U32(t->states + 4u * j) = SLOT_EMPTY;
+    while (state[j] == SLOT_DELETED) {
+        state[j] = SLOT_EMPTY;
         j = (j - 1) & t->mask;
     }
     return j;
@@ -314,19 +319,26 @@ int containers_writes_erase_133f50(GuestRange *out, int max) { return dword_arra
  * absent. Returns out. */
 #define PROBE_NOT_FOUND 0xA00FA00Fu
 
-static uint32_t probe_table_find(uint32_t table, uint32_t key)
+typedef struct {
+    int32_t  mask;               /* capacity - 1 */
+    KeyValue entry[];            /* +0x04 */
+} ProbeTable;
+_Static_assert(offsetof(ProbeTable, entry) == 4, "ProbeTable layout");
+
+static uint32_t probe_table_find(uint32_t table_va, uint32_t key)
 {
-    int32_t mask = (int32_t)GUEST_U32(table);
+    const ProbeTable *t = GUEST(ProbeTable, table_va);
+    int32_t mask = t->mask;
     uint32_t i = (uint32_t)mask & key;
     int32_t probes = 0;
     if (mask < 0)
         return PROBE_NOT_FOUND;
     do {
-        uint32_t k = GUEST_U32(table + 4u + 8u * i);
+        uint32_t k = t->entry[i].key;
         if (k == 0)
             break;
         if (k == key)
-            return table + 4u + 8u * i;
+            return table_va + (uint32_t)offsetof(ProbeTable, entry) + i * (uint32_t)sizeof(KeyValue);
         i = (i + 1) & (uint32_t)mask;
         probes++;
     } while (probes <= mask);
@@ -353,7 +365,13 @@ int containers_writes_arg0_dword(GuestRange *out, int max)
 /* 0x000FACE0: erase the nodes [first, last) of a doubly linked list of
  * 12-byte nodes {next, prev, value}, clearing each erased node; the count
  * at +0x10 drops by one per node. *out = last. Returns out. */
-static uint32_t node_list_erase(uint32_t self, uint32_t first, uint32_t last)
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t count;              /* +0x10 */
+} NodeList;
+_Static_assert(offsetof(NodeList, count) == 0x10, "NodeList layout");
+
+static uint32_t node_list_erase(NodeList *list, uint32_t first, uint32_t last)
 {
     uint32_t node = first;
     while (node != last) {
@@ -364,7 +382,7 @@ static uint32_t node_list_erase(uint32_t self, uint32_t first, uint32_t last)
         n->next = 0;
         n->prev = 0;
         n->value = 0;
-        GUEST_U32(self + 0x10u) -= 1;
+        list->count--;
         node = next;
     }
     return node;
@@ -373,7 +391,7 @@ static uint32_t node_list_erase(uint32_t self, uint32_t first, uint32_t last)
 void containers_glue_node_list_erase(void)
 {
     uint32_t out = guest_arg(0);
-    GUEST_U32(out) = node_list_erase(g_ecx, guest_arg(1), guest_arg(2));
+    GUEST_U32(out) = node_list_erase(GUEST(NodeList, g_ecx), guest_arg(1), guest_arg(2));
     g_eax = out;
     guest_return(12);
 }
@@ -474,15 +492,12 @@ static uint32_t dword_array_make_room(uint32_t self, uint32_t end, uint32_t pos,
     fresh = tail > 0 ? tail - rest : 0;
     idx--;
     for (; fresh > 0; fresh--, idx--) {
-        uint32_t data = a->data;
-        uint32_t dst = (uint32_t)(idx + n) * 4u + data;
-        if (dst != 0)
-            GUEST_U32(dst) = GUEST_U32(data + (uint32_t)idx * 4u);
+        uint32_t dst = a->data + (uint32_t)(idx + n) * (uint32_t)sizeof(uint32_t);
+        if (dst != 0)                   /* placement construct: skips address 0 */
+            *GUEST(uint32_t, dst) = GUEST(uint32_t, a->data)[idx];
     }
-    for (; rest > 0; rest--, idx--) {
-        uint32_t data = a->data;
-        GUEST_U32(data + (uint32_t)(idx + n) * 4u) = GUEST_U32(data + (uint32_t)idx * 4u);
-    }
+    for (; rest > 0; rest--, idx--)
+        GUEST(uint32_t, a->data)[idx + n] = GUEST(uint32_t, a->data)[idx];
     a->count += n;
     return (uint32_t)a->count;
 }
@@ -515,14 +530,21 @@ int containers_writes_make_room(GuestRange *out, int max)
 
 /* ------------------------------------------------- batch 14: lookups */
 
-/* An attribute table: 8-byte {key, value} entries at +0x30, count at +0x34. */
-typedef struct { uint32_t key, value; } Attribute;
+/* An attribute table: {key, value} entries at +0x30, count at +0x34. */
+typedef KeyValue Attribute;
+
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    uint32_t entries;            /* +0x30  Attribute[count] */
+    int32_t  count;              /* +0x34 */
+} AttributeTable;
+_Static_assert(offsetof(AttributeTable, entries) == 0x30, "AttributeTable layout");
 
 /* 0x0012ACD0: *out = the value stored under key, or 0. Returns out. */
-static uint32_t attribute_lookup(uint32_t table, uint32_t key)
+static uint32_t attribute_lookup(const AttributeTable *table, uint32_t key)
 {
-    int32_t count = (int32_t)GUEST_U32(table + 0x34);
-    const Attribute *a = GUEST(Attribute, GUEST_U32(table + 0x30));
+    int32_t count = table->count;
+    const Attribute *a = GUEST(Attribute, table->entries);
     for (int32_t i = 0; i < count; i++)
         if (a[i].key == key)
             return a[i].value;
@@ -532,7 +554,7 @@ static uint32_t attribute_lookup(uint32_t table, uint32_t key)
 void containers_glue_attribute_lookup(void)
 {
     uint32_t out = guest_arg(0);
-    GUEST_U32(out) = attribute_lookup(g_ecx, guest_arg(1));
+    GUEST_U32(out) = attribute_lookup(GUEST(AttributeTable, g_ecx), guest_arg(1));
     g_eax = out;
     guest_return(8);
 }
@@ -544,25 +566,37 @@ void containers_glue_attribute_lookup(void)
  * again; the result is the same, written into its own local. */
 enum { NODE_ATTRIBUTE_4 = 4 };
 
-static uint32_t deepest_first_child(uint32_t node)
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t first_child;        /* +0x0C  AttrNode * */
+    uint8_t  unknown_0x10[8];
+    uint32_t kind;               /* +0x18 */
+    uint32_t unknown_0x1C;
+    uint32_t attributes;         /* +0x20  AttributeTable *, kinds 1 and 2 */
+} AttrNode;
+_Static_assert(offsetof(AttrNode, first_child) == 0x0C, "AttrNode layout");
+_Static_assert(offsetof(AttrNode, kind) == 0x18, "AttrNode layout");
+_Static_assert(offsetof(AttrNode, attributes) == 0x20, "AttrNode layout");
+
+static const AttrNode *deepest_first_child(const AttrNode *node)
 {
-    while (GUEST_U32(node + 0x0C))
-        node = GUEST_U32(node + 0x0C);
+    while (node->first_child)
+        node = GUEST(AttrNode, node->first_child);
     return node;
 }
 
-static uint32_t node_attribute_4(uint32_t self)
+static uint32_t node_attribute_4(const AttrNode *self)
 {
-    uint32_t node = deepest_first_child(self), table, kind = GUEST_U32(node + 0x18);
-    if (kind != 1 && kind != 2)
+    const AttrNode *node = deepest_first_child(self);
+    const AttributeTable *table;
+    if (node->kind != 1 && node->kind != 2)
         return 0;
-    table = GUEST_U32(node + 0x20);
-    if (!table)
+    if (!node->attributes)
         return 0;
+    table = GUEST(AttributeTable, node->attributes);
     {
-        int32_t count = (int32_t)GUEST_U32(table + 0x34);
-        const Attribute *a = GUEST(Attribute, GUEST_U32(table + 0x30));
-        for (int32_t i = 0; i < count; i++)
+        const Attribute *a = GUEST(Attribute, table->entries);
+        for (int32_t i = 0; i < table->count; i++)
             if (a[i].key == NODE_ATTRIBUTE_4)
                 return attribute_lookup(table, NODE_ATTRIBUTE_4);
     }
@@ -571,7 +605,7 @@ static uint32_t node_attribute_4(uint32_t self)
 
 void containers_glue_node_attribute_4(void)
 {
-    g_eax = node_attribute_4(g_ecx);
+    g_eax = node_attribute_4(GUEST(AttrNode, g_ecx));
     guest_return(0);
 }
 
@@ -705,7 +739,7 @@ void containers_glue_parent_attribute(void)
     g_eax = 0;
     for (int32_t i = 0; i < count; i++)
         if (a[i].key == key) {
-            GUEST_U32(g_esp + 4) = attribute_lookup(table, key);
+            GUEST_U32(g_esp + 4) = attribute_lookup(GUEST(AttributeTable, table), key);
             g_eax = GUEST_U32(g_esp + 4);
             break;
         }
@@ -720,13 +754,20 @@ void containers_glue_parent_attribute(void)
  * there eax) as the original does. */
 typedef struct { float key; uint32_t value; } HeapEntry;
 
-static HeapEntry *heap_at(uint32_t self, int32_t i) { return GUEST(HeapEntry, GUEST_U32(self + 8) + 8u * (uint32_t)i); }
+typedef struct {
+    uint32_t count;              /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t entries;            /* +0x08  HeapEntry[], 1-based */
+} Heap;
+_Static_assert(offsetof(Heap, entries) == 8, "Heap layout");
+
+static HeapEntry *heap_at(const Heap *h, int32_t i) { return &GUEST(HeapEntry, h->entries)[i]; }
 
 /* 0x000AC230: put {key, *value} at index i, moving it up past every parent
  * whose key is smaller (an equal or unordered parent stops it). The key is
  * stored through the x87 (loaded and stored as float). Returns the entry
  * array. */
-static void heap_sift_up(uint32_t self, int32_t i, uint32_t value_ptr, float key)
+static void heap_sift_up(Heap *self, int32_t i, const uint32_t *value, float key)
 {
     int32_t parent = i >> 1;
     while (x87_compare(heap_at(self, parent)->key, key) == X87_C0) {   /* parent < key */
@@ -735,13 +776,14 @@ static void heap_sift_up(uint32_t self, int32_t i, uint32_t value_ptr, float key
         parent >>= 1;
     }
     heap_at(self, i)->key = (float)(double)key;
-    heap_at(self, i)->value = GUEST_U32(value_ptr);
+    heap_at(self, i)->value = *value;
 }
 
 void containers_glue_heap_sift_up(void)
 {
-    heap_sift_up(g_ecx, (int32_t)guest_arg(0), guest_arg(1), *GUEST(float, g_esp + 12));
-    g_eax = GUEST_U32(g_ecx + 8);
+    Heap *h = GUEST(Heap, g_ecx);
+    heap_sift_up(h, (int32_t)guest_arg(0), GUEST(uint32_t, guest_arg(1)), *GUEST(float, g_esp + 12));
+    g_eax = h->entries;
     guest_return(12);
 }
 
@@ -751,7 +793,7 @@ int containers_writes_heap_sift_up(GuestRange *out, int max)
     float key = *GUEST(float, g_esp + 12);
     int n = 0, steps = 0;
     if (add_range(out, &n, max, GUEST_U32(g_ecx + 8) + 8u * (uint32_t)i, 8)) return -1;
-    while (heap_at(g_ecx, parent)->key < key && steps++ < 32) {   /* the path it moves along */
+    while (heap_at(GUEST(Heap, g_ecx), parent)->key < key && steps++ < 32) {   /* the path it moves along */
         if (add_range(out, &n, max, GUEST_U32(g_ecx + 8) + 8u * (uint32_t)parent, 8)) return -1;
         parent >>= 1;
     }
@@ -764,9 +806,9 @@ int containers_writes_heap_sift_up(GuestRange *out, int max)
  * leaves it: count & ~1 when nothing sinks, count >> 1 when the loop runs
  * out, otherwise the x87 status word of the compare that stopped it over
  * the upper half of whatever eax held. */
-static uint32_t heap_pop(uint32_t self)
+static uint32_t heap_pop(Heap *self)
 {
-    uint32_t *count = GUEST(uint32_t, self);
+    uint32_t *count = &self->count;
     HeapEntry last = *heap_at(self, (int32_t)*count), saved;
     int32_t i = 1, child;
     uint32_t eax;
@@ -779,7 +821,7 @@ static uint32_t heap_pop(uint32_t self)
             child = 2 * i;
             eax = *count;
             if (child < (int32_t)*count) {
-                eax = GUEST_U32(self + 8) + 8u * (uint32_t)child;
+                eax = self->entries + (uint32_t)child * (uint32_t)sizeof(HeapEntry);
                 if (x87_compare(heap_at(self, child)->key, heap_at(self, child + 1)->key) == X87_C0)
                     child++;                         /* left < right: take the right */
             }
@@ -800,7 +842,7 @@ static uint32_t heap_pop(uint32_t self)
 
 void containers_glue_heap_pop(void)
 {
-    g_eax = heap_pop(g_ecx);
+    g_eax = heap_pop(GUEST(Heap, g_ecx));
     guest_return(0);
 }
 
@@ -809,16 +851,16 @@ int containers_writes_heap_pop(GuestRange *out, int max)
     /* the count, then the entries along the path down from the top: replay
      * the path read-only */
     int32_t count = (int32_t)GUEST_U32(g_ecx) - 1, i = 1, child;
-    float key = heap_at(g_ecx, count + 1)->key;
+    float key = heap_at(GUEST(Heap, g_ecx), count + 1)->key;
     int n = 0;
     if (add_range(out, &n, max, g_ecx, 4)) return -1;
     if (add_range(out, &n, max, GUEST_U32(g_ecx + 8) + 8, 8)) return -1;
     if ((count & ~1) >= 2) {
         for (int steps = 0; steps < 32; steps++) {
             child = 2 * i;
-            if (child < count && heap_at(g_ecx, child)->key < heap_at(g_ecx, child + 1)->key)
+            if (child < count && heap_at(GUEST(Heap, g_ecx), child)->key < heap_at(GUEST(Heap, g_ecx), child + 1)->key)
                 child++;
-            if (!(key < heap_at(g_ecx, child)->key || key != key || heap_at(g_ecx, child)->key != heap_at(g_ecx, child)->key))
+            if (!(key < heap_at(GUEST(Heap, g_ecx), child)->key || key != key || heap_at(GUEST(Heap, g_ecx), child)->key != heap_at(GUEST(Heap, g_ecx), child)->key))
                 return n;
             if (add_range(out, &n, max, GUEST_U32(g_ecx + 8) + 8u * (uint32_t)child, 8)) return -1;
             i = child;
