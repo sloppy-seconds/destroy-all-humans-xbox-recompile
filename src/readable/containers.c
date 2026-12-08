@@ -11,6 +11,7 @@
  * Names are ours.
  */
 #include "readable.h"
+#include "types/slot_pool.h"
 
 /* ---------------------------------------------------------------- ValueList */
 
@@ -875,60 +876,8 @@ int containers_writes_heap_pop(GuestRange *out, int max)
 /* ---------------------------------------------------------------- SlotPool */
 
 /* The process-wide slot allocator, reached through one global pointer rather
- * than an argument. Objects are carved out of blocks; a slot is a dword that
- * reads 0 when free, and the free slots are stacked in `free_slots` as the
- * addresses of the slots themselves. 0x000D87A0 takes a slot, 0x000D8850
- * links it in, and 0x000D8660 (here) returns one. */
-#define SLOT_POOL_VA 0x0028676Cu
-
-typedef struct {
-    uint8_t  unknown_0x00[0x20];
-    uint32_t slots_per_block;  /* +0x20  dwords in one block's slot array */
-    uint32_t free_capacity;    /* +0x24  entries the free stack can hold */
-    uint32_t next_index;       /* +0x28  slot index the next link hands out */
-    uint32_t block_list;       /* +0x2c  head of the circular block list */
-    uint8_t  unknown_0x30[0x0c];
-    uint32_t block_count;      /* +0x3c  blocks on the list */
-    uint32_t free_slots;       /* +0x40  uint32_t[free_capacity]: slot addresses */
-    uint32_t free_count;       /* +0x44 */
-    uint32_t live;             /* +0x48  slots handed out and not yet returned */
-    uint32_t live_peak;        /* +0x4c  high-water mark of `live` */
-    uint32_t takes_from_stack; /* +0x50  pops served from the free stack */
-    uint32_t rebuild_scans;    /* +0x54  times the free stack was rebuilt */
-} SlotPool;
-_Static_assert(offsetof(SlotPool, slots_per_block) == 0x20, "SlotPool layout");
-_Static_assert(offsetof(SlotPool, free_capacity) == 0x24, "SlotPool layout");
-_Static_assert(offsetof(SlotPool, next_index) == 0x28, "SlotPool layout");
-_Static_assert(offsetof(SlotPool, block_list) == 0x2c, "SlotPool layout");
-_Static_assert(offsetof(SlotPool, block_count) == 0x3c, "SlotPool layout");
-_Static_assert(offsetof(SlotPool, free_slots) == 0x40, "SlotPool layout");
-_Static_assert(offsetof(SlotPool, free_count) == 0x44, "SlotPool layout");
-_Static_assert(offsetof(SlotPool, live) == 0x48, "SlotPool layout");
-_Static_assert(offsetof(SlotPool, live_peak) == 0x4c, "SlotPool layout");
-_Static_assert(offsetof(SlotPool, takes_from_stack) == 0x50, "SlotPool layout");
-_Static_assert(offsetof(SlotPool, rebuild_scans) == 0x54, "SlotPool layout");
-
-/* One entry of the pool's block list. The list is circular and threaded
- * through the pool itself, so `block_list` is both head and tail sentinel. */
-typedef struct {
-    uint32_t next;             /* +0x00 */
-    uint8_t  unknown_0x04[0x04];
-    uint32_t chunk;            /* +0x08  SlotChunk */
-} SlotBlock;
-_Static_assert(offsetof(SlotBlock, chunk) == 0x08, "SlotBlock layout");
-
-/* A block's storage: the slots begin at +0x0c, one dword each, and a slot
- * reads 0 when nothing owns it. Whatever the pool keeps in the first three
- * dwords is not touched by the routines here. */
-#define SLOT_CHUNK_SLOTS 0x0cu
-
-/* The pair of slots an object carries where it is linked into the pool: a
- * back pointer, and the address of the slot it links on to. */
-typedef struct {
-    uint32_t back;             /* +0x00 */
-    uint32_t next_slot;        /* +0x04  another SlotLink*, or 0 */
-} SlotLink;
-_Static_assert(sizeof(SlotLink) == 8, "SlotLink size");
+ * than an argument; the layouts are in types/slot_pool.h. 0x000D87A0 takes a
+ * slot, 0x000D8850 stamps one on an object, and 0x000D8660 returns one. */
 
 static uint32_t slot_pool_va(void) { return GUEST_U32(SLOT_POOL_VA); }
 static SlotPool *slot_pool(void) { return GUEST(SlotPool, slot_pool_va()); }
@@ -947,7 +896,7 @@ static void slot_pool_release(SlotPool *pool, SlotLink *link)
     *GUEST(uint32_t, slot) = 0;
     if (pool->free_count < pool->free_capacity)
         GUEST(uint32_t, pool->free_slots)[pool->free_count++] = slot;
-    link->back = 0;
+    link->serial = 0;
     link->next_slot = 0;
     pool->live--;
 }
@@ -1073,19 +1022,59 @@ int containers_writes_slot_pool_take(GuestRange *out, int max)
     }
     return -1;                          /* growing writes a whole new block */
 }
-/* An object that holds a slot in the pool: its vtable, a state word poisoned
- * on destruction, and the link pair the pool walks. */
-#define SLOT_OBJECT_VTABLE   0x00235FB0u
-#define SLOT_OBJECT_ALIVE    0xF4934FF7u  /* set by the constructor, 0x00111620 */
-#define SLOT_OBJECT_DEAD     0xDEADBEEFu
 
-typedef struct {
-    uint32_t vtable;           /* +0x00 */
-    uint32_t state;            /* +0x04  SLOT_OBJECT_ALIVE or _DEAD */
-    SlotLink link;             /* +0x08 */
-} SlotObject;
-_Static_assert(offsetof(SlotObject, link) == 0x08, "SlotObject layout");
+/* 0x000D8850. Give `link`'s object a slot of its own: take one, stamp it with
+ * the pool's next serial, and record the pair on the object. The serial is
+ * what makes a slot read as owned -- a free slot is one that still reads 0 --
+ * and the counter steps over 0 by wrapping -1 back to 1.
+ *
+ * Kept: the original re-reads the serial it has just stored and compares it
+ * with the counter it took that serial from, which are the same value unless
+ * the slot aliased the pool. Reading it back rather than reusing the local is
+ * what keeps that case honest. */
+static void slot_pool_acquire(SlotPool *pool, uint32_t pool_va, SlotLink *link)
+{
+    uint32_t serial = pool->next_serial;
+    uint32_t slot = slot_pool_take(pool, pool_va);
 
+    link->serial = serial;
+    link->next_slot = slot;
+    *GUEST(uint32_t, slot) = serial;
+    pool->live++;
+
+    uint32_t stamped = link->serial;
+    pool->next_serial = stamped == (uint32_t)-1 ? 1u : stamped + 1u;
+    if (pool->live > pool->live_peak)
+        pool->live_peak = pool->live;
+}
+
+void containers_glue_slot_pool_acquire(void)
+{
+    uint32_t pool_va = g_ecx;
+    SlotPool *pool = GUEST(SlotPool, pool_va);
+    slot_pool_acquire(pool, pool_va, GUEST(SlotLink, guest_arg(0)));
+    g_eax = pool->live;
+    guest_return(4);
+}
+
+int containers_writes_slot_pool_acquire(GuestRange *out, int max)
+{
+    uint32_t pool_va = g_ecx;
+    SlotPool *pool = GUEST(SlotPool, pool_va);
+    int n = 0;
+    if (add_range(out, &n, max, guest_arg(0), 8)) return -1;
+    /* next_serial, and free_count/live/live_peak/counters as one block */
+    if (add_range(out, &n, max, pool_va + 0x28u, 4)) return -1;
+    if (add_range(out, &n, max, pool_va + 0x44u, 0x14)) return -1;
+    if (pool->free_count == 0)
+        return -1;                      /* take would rebuild or grow, and the
+                                         * slot it lands on cannot be predicted
+                                         * without running it */
+    if (add_range(out, &n, max,
+                  GUEST_U32(pool->free_slots + 4u * (pool->free_count - 1u)), 4))
+        return -1;
+    return n;
+}
 /* 0x00111590. The destructor: hand the object's slot back to the pool, then
  * poison the state word so anything still holding the object reads
  * 0xDEADBEEF. Restoring the vtable first is what the compiler emits in every
