@@ -1057,23 +1057,28 @@ void containers_glue_slot_pool_acquire(void)
     guest_return(4);
 }
 
-int containers_writes_slot_pool_acquire(GuestRange *out, int max)
+/* Everything an acquire writes, given the pool it runs on and the link it
+ * stamps: the link pair, the serial counter, the live/peak/counters block, and
+ * the slot take lands on. Returns -1 when take would land on a slot that
+ * cannot be predicted without running it -- a rebuild or a new block. */
+static int slot_pool_acquire_writes(GuestRange *out, int max, uint32_t pool_va,
+                                    uint32_t link_va, int n)
 {
-    uint32_t pool_va = g_ecx;
     SlotPool *pool = GUEST(SlotPool, pool_va);
-    int n = 0;
-    if (add_range(out, &n, max, guest_arg(0), 8)) return -1;
-    /* next_serial, and free_count/live/live_peak/counters as one block */
+    if (add_range(out, &n, max, link_va, 8)) return -1;
     if (add_range(out, &n, max, pool_va + 0x28u, 4)) return -1;
     if (add_range(out, &n, max, pool_va + 0x44u, 0x14)) return -1;
     if (pool->free_count == 0)
-        return -1;                      /* take would rebuild or grow, and the
-                                         * slot it lands on cannot be predicted
-                                         * without running it */
+        return -1;
     if (add_range(out, &n, max,
                   GUEST_U32(pool->free_slots + 4u * (pool->free_count - 1u)), 4))
         return -1;
     return n;
+}
+
+int containers_writes_slot_pool_acquire(GuestRange *out, int max)
+{
+    return slot_pool_acquire_writes(out, max, g_ecx, guest_arg(0), 0);
 }
 /* 0x00111590. The destructor: hand the object's slot back to the pool, then
  * poison the state word so anything still holding the object reads
@@ -1092,6 +1097,36 @@ void containers_glue_slot_object_destroy(void)
     slot_object_destroy(GUEST(SlotObject, g_ecx));
     g_eax = g_ecx + 8u;            /* eax holds &obj->link, as the callee left it */
     guest_return(0);
+}
+
+/* 0x00111620. The constructor: mark the object alive, clear its link pair, and
+ * let the pool stamp a serial on it. The zeroes are not redundant -- acquire
+ * overwrites both fields, but they are what the object holds if acquire's
+ * take ever hands back without writing. */
+static void slot_object_construct(SlotObject *obj, uint32_t pool_va)
+{
+    obj->vtable = SLOT_OBJECT_VTABLE;
+    obj->state = SLOT_OBJECT_ALIVE;
+    obj->link.serial = 0;
+    obj->link.next_slot = 0;
+    slot_pool_acquire(slot_pool(), pool_va, &obj->link);
+}
+
+void containers_glue_slot_object_construct(void)
+{
+    uint32_t obj_va = g_ecx;
+    slot_object_construct(GUEST(SlotObject, obj_va), slot_pool_va());
+    g_eax = obj_va;                      /* the original hands back the object */
+    guest_return(0);
+}
+
+int containers_writes_slot_object_construct(GuestRange *out, int max)
+{
+    int n = 0;
+    /* vtable, state word and the link pair, in one range */
+    if (add_range(out, &n, max, g_ecx, 16)) return -1;
+    return slot_pool_acquire_writes(out, max, slot_pool_va(),
+                                    g_ecx + (uint32_t)offsetof(SlotObject, link), n);
 }
 
 int containers_writes_slot_object_destroy(GuestRange *out, int max)

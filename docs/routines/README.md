@@ -17,7 +17,7 @@ Any agent or person can pick a routine, claim it, do it, verify it and mark it d
 coordinating beyond the claim. This file is the procedure; the checklist files are the
 inventory.
 
-12676 routines lifted · readable C: 568 verified (readability: R1 1, R2 371, R3? 197, from `tools/routine_grade.py --write`), 1 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3299, T2 995, T3 7028, T4 104 (generated 2026-12-09)
+12676 routines lifted · readable C: 569 verified (readability: R1 1, R2 371, R3? 198, from `tools/routine_grade.py --write`), 1 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3299, T2 995, T3 7028, T4 104 (generated 2026-12-09)
 
 ## The procedure for one routine
 
@@ -422,7 +422,7 @@ most direct callers first. Coverage from: `/var/tmp/dah-d24/coverage.tsv`, `/var
 | [text-0E0000](text-0E0000.md) | .text 0x0E0000-0x0EFFFF | 395 | 75 | 31 | 285 | 4 | 28 | 253 |
 | [text-0F0000](text-0F0000.md) | .text 0x0F0000-0x0FFFFF | 358 | 75 | 31 | 246 | 6 | 41 | 270 |
 | [text-100000](text-100000.md) | .text 0x100000-0x10FFFF | 408 | 81 | 52 | 271 | 4 | 23 | 245 |
-| [text-110000](text-110000.md) | .text 0x110000-0x11FFFF | 469 | 116 | 39 | 311 | 3 | 36 | 294 |
+| [text-110000](text-110000.md) | .text 0x110000-0x11FFFF | 469 | 116 | 39 | 311 | 3 | 37 | 294 |
 | [text-120000](text-120000.md) | .text 0x120000-0x12FFFF | 448 | 132 | 49 | 266 | 1 | 22 | 167 |
 | [text-130000](text-130000.md) | .text 0x130000-0x13FFFF | 586 | 189 | 62 | 333 | 2 | 20 | 263 |
 | [text-140000](text-140000.md) | .text 0x140000-0x14FFFF | 333 | 47 | 47 | 228 | 11 | 1 | 97 |
