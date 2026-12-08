@@ -101,6 +101,7 @@ class SelfArg(E):       # PUSHSELF: the receiver slot
 class Call(E):
     def __init__(self, func, args):
         self.func, self.args = func, args
+        self.nret = None        # results the caller takes: 0, n, or MULT_RET (all)
 
 
 class MultCont(E):      # second and later results of a call with nresults > 1
@@ -811,6 +812,7 @@ class FuncDec:
                 st.append(Un("not", self.pop()[0]))
             elif op == CALL and b != 0:
                 call = self.make_call(a)
+                call.nret = b
                 st.append(call)
                 if b != MULT_RET:
                     st.extend(MultCont() for _ in range(b - 1))
@@ -962,6 +964,7 @@ class FuncDec:
                 return pc + 1
             if op == CALL:            # b == 0: no results
                 call = self.make_call(a)
+                call.nret = 0
                 if stores:
                     raise Fail("call statement mid-assignment")
                 # locals about to start at pc + 1 are still values here (local x = v, f())
@@ -984,6 +987,7 @@ class FuncDec:
                 if stores or extras:
                     raise Fail("return mid-assignment")
                 call = self.make_call(a)
+                call.nret = MULT_RET
                 vals = self.stack[b:] + [call]
                 out.append(S("return", start, values=vals))
                 self.stack = self.view(pc + 1)
@@ -1143,11 +1147,15 @@ class FuncDec:
         return self
 
 
+def decompile_tree(data):
+    """Returns (main FuncDec with .body, list of failure reasons)."""
+    failures = []
+    return FuncDec(Chunk(data).main, [], failures).run(), failures
+
+
 def decompile(data):
     """Returns (source text, list of failure reasons)."""
-    ch = Chunk(data)
-    failures = []
-    fd = FuncDec(ch.main, [], failures).run()
+    fd, failures = decompile_tree(data)
     r = R()
     try:
         text = r.stmts(fd.body)
