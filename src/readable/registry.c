@@ -176,6 +176,7 @@ void sub_00089840(void);
 void sub_00132020(void);
 void sub_00132050(void);
 void sub_000D8330(void);
+void sub_000D8660(void);
 void sub_000BAF50(void);
 void sub_000817C0(void);
 void sub_00082550(void);
@@ -428,6 +429,8 @@ void objects_glue_lua_is_string(void);
 void objects_glue_lua_unref(void);
 int matrix_writes_vec4(GuestRange *, int);
 int containers_writes_slot_table(GuestRange *, int);
+void containers_glue_slot_pool_release(void);
+int containers_writes_slot_pool_release(GuestRange *, int);
 int objects_writes_lua_unref(GuestRange *, int);
 void vecmath_glue_angle_difference(void);
 void vecmath_glue_fmod(void);
@@ -1562,6 +1565,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D69B0u, "mat4_inverse_rigid", sub_000D69B0, matrix_glue_inverse_rigid, RET_INT, matrix_writes_mat4 },
     { 0x000B87B0u, "vec4_normalize_fast", sub_000B87B0, matrix_glue_vec4_normalize_fast, RET_VOID, matrix_writes_vec4 },
     { 0x000909C0u, "slot_table_release", sub_000909C0, containers_glue_slot_table_release, RET_INT, containers_writes_slot_table },
+    { 0x000D8660u, "slot_pool_release", sub_000D8660, containers_glue_slot_pool_release, RET_INT, containers_writes_slot_pool_release },
     { 0x00052ED0u, "record_70_field_4", sub_00052ED0, objects_glue_record_70_field_4, RET_INT, objects_writes_none },
     { 0x00080740u, "linked_flag_2c", sub_00080740, objects_glue_linked_flag_2c, RET_INT, objects_writes_none },
     { 0x00139490u, "lua_is_nil", sub_00139490, objects_glue_lua_is_nil, RET_INT, objects_writes_none },

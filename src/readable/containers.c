@@ -7,6 +7,7 @@
  *   "last found" pointer.
  * DwordArray: a growable array of dwords; two classes embed one at
  *   different offsets.
+ * SlotPool: the process-wide slot allocator behind the global at 0x0028676C.
  * Names are ours.
  */
 #include "readable.h"
@@ -868,5 +869,81 @@ int containers_writes_heap_pop(GuestRange *out, int max)
         }
         return -1;
     }
+    return n;
+}
+
+/* ---------------------------------------------------------------- SlotPool */
+
+/* The process-wide slot allocator, reached through one global pointer rather
+ * than an argument. Objects are carved out of blocks; a slot is a dword that
+ * reads 0 when free, and the free slots are stacked in `free_slots` as the
+ * addresses of the slots themselves. 0x000D87A0 takes a slot, 0x000D8850
+ * links it in, and 0x000D8660 (here) returns one. */
+#define SLOT_POOL_VA 0x0028676Cu
+
+typedef struct {
+    uint8_t  unknown_0x00[0x20];
+    uint32_t block_count;      /* +0x20 */
+    uint32_t free_capacity;    /* +0x24  entries the free stack can hold */
+    uint8_t  unknown_0x28[0x18];
+    uint32_t free_slots;       /* +0x40  uint32_t[free_capacity]: slot addresses */
+    uint32_t free_count;       /* +0x44 */
+    uint32_t live;             /* +0x48  slots handed out and not yet returned */
+} SlotPool;
+_Static_assert(offsetof(SlotPool, free_slots) == 0x40, "SlotPool layout");
+_Static_assert(offsetof(SlotPool, free_count) == 0x44, "SlotPool layout");
+_Static_assert(offsetof(SlotPool, live) == 0x48, "SlotPool layout");
+
+/* The pair of slots an object carries where it is linked into the pool: a
+ * back pointer, and the address of the slot it links on to. */
+typedef struct {
+    uint32_t back;             /* +0x00 */
+    uint32_t next_slot;        /* +0x04  another SlotLink*, or 0 */
+} SlotLink;
+_Static_assert(sizeof(SlotLink) == 8, "SlotLink size");
+
+static uint32_t slot_pool_va(void) { return GUEST_U32(SLOT_POOL_VA); }
+static SlotPool *slot_pool(void) { return GUEST(SlotPool, slot_pool_va()); }
+
+/* 0x000D8660. Return the slot `link` points on to, and drop the object's own
+ * links: the named slot is zeroed (a free slot reads as 0) and pushed on the
+ * free stack, the object's two link slots go to 0, and the live count falls
+ * by one.
+ *
+ * Kept: when the free stack is already full the slot is still zeroed but not
+ * recorded, so it is lost until the pool next rebuilds its stack by scanning
+ * the blocks (0x000D87A0). */
+static void slot_pool_release(SlotPool *pool, SlotLink *link)
+{
+    uint32_t slot = link->next_slot;
+    *GUEST(uint32_t, slot) = 0;
+    if (pool->free_count < pool->free_capacity)
+        GUEST(uint32_t, pool->free_slots)[pool->free_count++] = slot;
+    link->back = 0;
+    link->next_slot = 0;
+    pool->live--;
+}
+
+void containers_glue_slot_pool_release(void)
+{
+    uint32_t link_va = guest_arg(0);
+    slot_pool_release(slot_pool(), GUEST(SlotLink, link_va));
+    g_eax = link_va;               /* eax still holds the argument */
+    guest_return(4);
+}
+
+int containers_writes_slot_pool_release(GuestRange *out, int max)
+{
+    uint32_t link_va = guest_arg(0);
+    uint32_t pool_va = slot_pool_va();
+    SlotPool *pool = GUEST(SlotPool, pool_va);
+    uint32_t slot = GUEST(const SlotLink, link_va)->next_slot;
+    int n = 0;
+    if (add_range(out, &n, max, link_va, 8)) return -1;
+    if (add_range(out, &n, max, slot, 4)) return -1;
+    if (pool->free_count < pool->free_capacity)
+        if (add_range(out, &n, max, pool->free_slots + 4u * pool->free_count, 4))
+            return -1;
+    if (add_range(out, &n, max, pool_va + 0x44u, 8)) return -1;
     return n;
 }
