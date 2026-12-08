@@ -883,16 +883,44 @@ int containers_writes_heap_pop(GuestRange *out, int max)
 
 typedef struct {
     uint8_t  unknown_0x00[0x20];
-    uint32_t block_count;      /* +0x20 */
+    uint32_t slots_per_block;  /* +0x20  dwords in one block's slot array */
     uint32_t free_capacity;    /* +0x24  entries the free stack can hold */
-    uint8_t  unknown_0x28[0x18];
+    uint32_t next_index;       /* +0x28  slot index the next link hands out */
+    uint32_t block_list;       /* +0x2c  head of the circular block list */
+    uint8_t  unknown_0x30[0x0c];
+    uint32_t block_count;      /* +0x3c  blocks on the list */
     uint32_t free_slots;       /* +0x40  uint32_t[free_capacity]: slot addresses */
     uint32_t free_count;       /* +0x44 */
     uint32_t live;             /* +0x48  slots handed out and not yet returned */
+    uint32_t live_peak;        /* +0x4c  high-water mark of `live` */
+    uint32_t takes_from_stack; /* +0x50  pops served from the free stack */
+    uint32_t rebuild_scans;    /* +0x54  times the free stack was rebuilt */
 } SlotPool;
+_Static_assert(offsetof(SlotPool, slots_per_block) == 0x20, "SlotPool layout");
+_Static_assert(offsetof(SlotPool, free_capacity) == 0x24, "SlotPool layout");
+_Static_assert(offsetof(SlotPool, next_index) == 0x28, "SlotPool layout");
+_Static_assert(offsetof(SlotPool, block_list) == 0x2c, "SlotPool layout");
+_Static_assert(offsetof(SlotPool, block_count) == 0x3c, "SlotPool layout");
 _Static_assert(offsetof(SlotPool, free_slots) == 0x40, "SlotPool layout");
 _Static_assert(offsetof(SlotPool, free_count) == 0x44, "SlotPool layout");
 _Static_assert(offsetof(SlotPool, live) == 0x48, "SlotPool layout");
+_Static_assert(offsetof(SlotPool, live_peak) == 0x4c, "SlotPool layout");
+_Static_assert(offsetof(SlotPool, takes_from_stack) == 0x50, "SlotPool layout");
+_Static_assert(offsetof(SlotPool, rebuild_scans) == 0x54, "SlotPool layout");
+
+/* One entry of the pool's block list. The list is circular and threaded
+ * through the pool itself, so `block_list` is both head and tail sentinel. */
+typedef struct {
+    uint32_t next;             /* +0x00 */
+    uint8_t  unknown_0x04[0x04];
+    uint32_t chunk;            /* +0x08  SlotChunk */
+} SlotBlock;
+_Static_assert(offsetof(SlotBlock, chunk) == 0x08, "SlotBlock layout");
+
+/* A block's storage: the slots begin at +0x0c, one dword each, and a slot
+ * reads 0 when nothing owns it. Whatever the pool keeps in the first three
+ * dwords is not touched by the routines here. */
+#define SLOT_CHUNK_SLOTS 0x0cu
 
 /* The pair of slots an object carries where it is linked into the pool: a
  * back pointer, and the address of the slot it links on to. */
@@ -948,6 +976,103 @@ int containers_writes_slot_pool_release(GuestRange *out, int max)
     return n;
 }
 
+/* ---------------------------------------------------------------- take side */
+
+#define SLOT_POOL_GROW_VA     0x000D8700u  /* allocates a block and stacks its slots */
+#define SLOT_POOL_SPARE_MIN   0x20u        /* spare slots below which a block is bought */
+
+static uint32_t slot_pool_pop(SlotPool *pool)
+{
+    pool->free_count--;
+    return GUEST(uint32_t, pool->free_slots)[pool->free_count];
+}
+
+/* Slots that exist but are not on the free stack and not handed out. Unsigned
+ * on purpose, because the original compares it unsigned: a block_count or
+ * slots_per_block that had gone negative comes out as an enormous spare and
+ * takes the rebuild branch rather than the buy-a-block one. */
+static uint32_t slot_pool_spare(const SlotPool *pool)
+{
+    return pool->block_count * pool->slots_per_block - pool->live;
+}
+
+/* Refill the free stack by walking every block and pushing the address of each
+ * slot that reads 0. Stops early once the stack is exactly full: the scan
+ * would be pointless after that, and `full` is only ever tested for equality,
+ * so a stack that somehow overflows would be scanned forever. */
+static void slot_pool_rebuild(SlotPool *pool, uint32_t pool_va)
+{
+    /* the list is threaded through the pool's own field, so that field's
+     * address is both head and tail sentinel */
+    const uint32_t sentinel = pool_va + (uint32_t)offsetof(SlotPool, block_list);
+    uint32_t *stack = GUEST(uint32_t, pool->free_slots);
+    uint32_t node = pool->block_list;
+    int full = 0;
+
+    pool->rebuild_scans++;
+    while (node != sentinel) {
+        const SlotBlock *blk = GUEST(SlotBlock, node);
+        if (full)
+            break;
+        for (int32_t i = 0; i < (int32_t)pool->slots_per_block && !full; i++) {
+            uint32_t slot_va = blk->chunk + SLOT_CHUNK_SLOTS + 4u * (uint32_t)i;
+            if (GUEST_U32(slot_va) != 0)
+                continue;
+            if (pool->free_count < pool->free_capacity)
+                stack[pool->free_count++] = slot_va;
+            full = pool->free_count == pool->free_capacity;
+        }
+        node = blk->next;
+    }
+}
+
+/* 0x000D87A0. Hand out one slot, returning its address.
+ *
+ * The ordinary case is a pop from the free stack. With the stack empty the
+ * pool picks between two recoveries: if fewer than SLOT_POOL_SPARE_MIN slots
+ * are unaccounted for it buys another block (0x000D8700, which stacks the new
+ * slots as it links them); otherwise the slots are all there but untracked,
+ * and it rebuilds the stack by scanning the blocks. Both roads end in the
+ * same pop. */
+static uint32_t slot_pool_take(SlotPool *pool, uint32_t pool_va)
+{
+    if (pool->free_count != 0) {
+        pool->takes_from_stack++;
+        return slot_pool_pop(pool);
+    }
+    if (slot_pool_spare(pool) < SLOT_POOL_SPARE_MIN) {
+        guest_call(SLOT_POOL_GROW_VA, pool_va, 0, 0, NULL);
+    } else {
+        slot_pool_rebuild(pool, pool_va);
+    }
+    return slot_pool_pop(pool);
+}
+
+void containers_glue_slot_pool_take(void)
+{
+    uint32_t pool_va = g_ecx;
+    g_eax = slot_pool_take(GUEST(SlotPool, pool_va), pool_va);
+    guest_return(0);
+}
+
+int containers_writes_slot_pool_take(GuestRange *out, int max)
+{
+    uint32_t pool_va = g_ecx;
+    SlotPool *pool = GUEST(SlotPool, pool_va);
+    int n = 0;
+    /* free_count, live, live_peak and the two counters, declared as one block */
+    if (add_range(out, &n, max, pool_va + 0x44u, 0x14)) return -1;
+    if (pool->free_count != 0)
+        return n;                       /* the pop only touches the stack top */
+    if (slot_pool_spare(pool) >= SLOT_POOL_SPARE_MIN) {
+        /* the rebuild rewrites the whole stack; add_range fails the call over
+         * rather than let it run twice over more than `max` ranges */
+        if (add_range(out, &n, max, pool->free_slots, 4u * pool->free_capacity))
+            return -1;
+        return n;
+    }
+    return -1;                          /* growing writes a whole new block */
+}
 /* An object that holds a slot in the pool: its vtable, a state word poisoned
  * on destruction, and the link pair the pool walks. */
 #define SLOT_OBJECT_VTABLE   0x00235FB0u
