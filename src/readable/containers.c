@@ -947,3 +947,53 @@ int containers_writes_slot_pool_release(GuestRange *out, int max)
     if (add_range(out, &n, max, pool_va + 0x44u, 8)) return -1;
     return n;
 }
+
+/* An object that holds a slot in the pool: its vtable, a state word poisoned
+ * on destruction, and the link pair the pool walks. */
+#define SLOT_OBJECT_VTABLE   0x00235FB0u
+#define SLOT_OBJECT_ALIVE    0xF4934FF7u  /* set by the constructor, 0x00111620 */
+#define SLOT_OBJECT_DEAD     0xDEADBEEFu
+
+typedef struct {
+    uint32_t vtable;           /* +0x00 */
+    uint32_t state;            /* +0x04  SLOT_OBJECT_ALIVE or _DEAD */
+    SlotLink link;             /* +0x08 */
+} SlotObject;
+_Static_assert(offsetof(SlotObject, link) == 0x08, "SlotObject layout");
+
+/* 0x00111590. The destructor: hand the object's slot back to the pool, then
+ * poison the state word so anything still holding the object reads
+ * 0xDEADBEEF. Restoring the vtable first is what the compiler emits in every
+ * destructor, so a base's destructor cannot be reached through a half-
+ * destroyed object. */
+static void slot_object_destroy(SlotObject *obj)
+{
+    obj->vtable = SLOT_OBJECT_VTABLE;
+    slot_pool_release(slot_pool(), &obj->link);
+    obj->state = SLOT_OBJECT_DEAD;
+}
+
+void containers_glue_slot_object_destroy(void)
+{
+    slot_object_destroy(GUEST(SlotObject, g_ecx));
+    g_eax = g_ecx + 8u;            /* eax holds &obj->link, as the callee left it */
+    guest_return(0);
+}
+
+int containers_writes_slot_object_destroy(GuestRange *out, int max)
+{
+    uint32_t obj_va = g_ecx;
+    uint32_t pool_va = slot_pool_va();
+    SlotPool *pool = GUEST(SlotPool, pool_va);
+    uint32_t slot = GUEST(const SlotObject, obj_va)->link.next_slot;
+    int n = 0;
+    /* the vtable, the state word and both link slots, in one range */
+    if (add_range(out, &n, max, obj_va, 16)) return -1;
+    /* and everything slot_pool_release writes through the link */
+    if (add_range(out, &n, max, slot, 4)) return -1;
+    if (pool->free_count < pool->free_capacity)
+        if (add_range(out, &n, max, pool->free_slots + 4u * pool->free_count, 4))
+            return -1;
+    if (add_range(out, &n, max, pool_va + 0x44u, 8)) return -1;
+    return n;
+}
