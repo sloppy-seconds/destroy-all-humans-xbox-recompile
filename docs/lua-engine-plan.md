@@ -74,8 +74,8 @@ reasons, and `docs/lua-vm-validation.md` gives a verdict.
 - **Match the game, not stock** (decided 2026-12-09): `tools/lua4_game_patch.sh`,
   `web/lua4/csrc/msvc_crt.c` and `x87_math.c` reproduce what the game measurably does
   differently (unary minus, the MSVC CRT's number text, `strtod`, `_ftol`, the math
-  library on the x87 at single precision). Against the game's own VM, 2 of 1,474 test
-  lines differ, both a bug in the recompiled game's `fmod`
+  library on the x87 at single precision). Against the game's own VM, 0 of 1,474 test
+  lines differ, after fixing a bug in the recompiled game's `fmod`
   (`docs/lua-vm-validation.md`, "Matching the game").
 
 **Done when:**

@@ -1,0 +1,127 @@
+{
+ "0x0006B700": {
+  "targets": [
+   "0x000D97F0"
+  ],
+  "saturated": false
+ },
+ "0x000B3C29": {
+  "targets": [
+   "0x00139AC7"
+  ],
+  "saturated": false
+ },
+ "0x000B3C48": {
+  "targets": [
+   "0x00139BE5",
+   "0x0014110B",
+   "0x00141477",
+   "0x0014178A"
+  ],
+  "saturated": false
+ },
+ "0x000B3C95": {
+  "targets": [
+   "0x0013F1E6",
+   "0x00140E02"
+  ],
+  "saturated": false
+ },
+ "0x000B3DEE": {
+  "targets": [
+   "0x001417B2"
+  ],
+  "saturated": false
+ },
+ "0x000B3FE8": {
+  "targets": [
+   "0x000B2747",
+   "0x000DD5B0"
+  ],
+  "saturated": false
+ },
+ "0x000D8474": {
+  "targets": [
+   "0x0006B730"
+  ],
+  "saturated": false
+ },
+ "0x000D84AE": {
+  "targets": [
+   "0x0006B730"
+  ],
+  "saturated": false
+ },
+ "0x000D84DA": {
+  "targets": [
+   "0x0006B730"
+  ],
+  "saturated": false
+ },
+ "0x000D8512": {
+  "targets": [
+   "0x0006B730"
+  ],
+  "saturated": false
+ },
+ "0x000D8551": {
+  "targets": [
+   "0x0006B730"
+  ],
+  "saturated": false
+ },
+ "0x000D8579": {
+  "targets": [
+   "0x0006B730"
+  ],
+  "saturated": false
+ },
+ "0x000D85AF": {
+  "targets": [
+   "0x0006B730"
+  ],
+  "saturated": false
+ },
+ "0x000D8601": {
+  "targets": [
+   "0x0006B730"
+  ],
+  "saturated": false
+ },
+ "0x000D8635": {
+  "targets": [
+   "0x0006B730"
+  ],
+  "saturated": false
+ },
+ "0x000D944D": {
+  "targets": [
+   "0x0006B790"
+  ],
+  "saturated": false
+ },
+ "0x000DB644": {
+  "targets": [
+   "0x0005A2F0"
+  ],
+  "saturated": false
+ },
+ "0x000E1356": {
+  "targets": [
+   "0x000E0D40"
+  ],
+  "saturated": false
+ },
+ "0x001417C2": {
+  "targets": [
+   "0x00139A8E"
+  ],
+  "saturated": false
+ },
+ "0x00142188": {
+  "targets": [
+   "0x0014214F"
+  ],
+  "saturated": false
+ }
+}

@@ -405,21 +405,23 @@ when a result sits within a rounding of a float midpoint; not measured.
 
 **Result:** the game-configured harness against the game, 18 programs (`10`-`18` are
 the math library: each function on 30 inputs, sin/cos on 54 angles, `exp` and `^`
-across their range, and the edges), 1,474 lines: **2 differ**, and both are a bug in
-the recompiled game, below. A further sweep of 3,000 pseudo-random math results (not
+across their range, and the edges), 1,474 lines: **0 differ** (2 did before a bug in
+the recompiled game was fixed, below). A further sweep of 3,000 pseudo-random math results (not
 committed) is identical. The wasm build and its native twin are byte-identical on the
 same programs (`web/lua4`, 20 of 20 files), and the headless engine on it runs each of
 the 7 mission groups for 1,800 frames with 0 Lua errors (progress seeded from the
 player's own save).
 
-**A bug in the recompiled game: `mod(0, y)` is `y`, `mod(x, 0)` is `0`.** The `fmod`
-dispatcher ends in `jmp [table + 4 * index]`. Two of its targets, `0x13F420` (`fldz`,
-for a zero x) and `0x13F4C2` (the NaN result, for a zero or infinite y), are not in the
-recompiler's function table, so the jump resolves to nothing and returns with y still
-in `st0`. The runtime says so: `[ICALL] Failed to resolve VA 0x0013F420` and
-`0x0013F4C2`. `0x13F459` and `0x13F483` (NaN arguments) are probably missing too.
-The wasm VM follows the CRT, not the bug. The fix is on the recompiler side: those
-addresses as function seeds, then a re-lift.
+**A bug in the recompiled game, fixed 2026-12-09: `mod(0, y)` was `y`, `mod(x, 0)` was
+`0`.** The `fmod` dispatcher ends in `jmp [table + 4 * index]`. Two of its targets,
+`0x13F420` (`fldz`, for a zero x) and `0x13F4C2` (the NaN result, for a zero or infinite
+y), were not in the recompiler's function table, so the jump resolved to nothing and
+returned with y still in `st0` (`[ICALL] Failed to resolve VA 0x0013F420` /
+`0x0013F4C2`; the farm route alone hit the first 218 times in 300 s, from the game's own
+C code). They are now function seeds (`analysis/seeds_crt_dispatch.json`); the re-lift
+adds three functions and changes no other function body. After it the harness against
+the game is **0 of 1,474 lines different**. The other dispatcher tables (`sinh`, `cosh`,
+`tanh`) have unresolved entries too, but nothing calls those functions.
 
 **Not reproduced:**
 

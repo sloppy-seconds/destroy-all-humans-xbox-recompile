@@ -1,11 +1,74 @@
 /**
  * dah - Recompiled code chunk 44
- * Functions: 250 (0x001AD630 - 0x001AE530)
+ * Functions: 250 (0x001AD610 - 0x001AE420)
  */
 
 #define RECOMP_GENERATED_CODE
 #include "recomp_funcs.h"
 #include <math.h>
+
+/**
+ * sub_001AD610
+ * Original: 0x001AD610 - 0x001AD61B (11 bytes, 5 insns)
+ * CC: cdecl, 0 params, returns int_or_void
+ * Frame: fpo_leaf
+ */
+void sub_001AD610(void)
+{
+    uint32_t ebp = 0;
+    ebp = g_ebp;  /* frameless: caller's frame */
+    int _cf = 0; /* carry flag */
+    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
+
+loc_001AD610: ;
+    eax = MEM32(ebp + -16);
+    PUSH32(esp, eax);
+    g_ebp = ebp; /* frame stays current across calls */
+    g_seh_ebp = ebp;
+    PUSH32(esp, 0x001AD619u); RECOMP_ABI_CALL(0x00186FC0u, sub_00186FC0); /* call 0x00186FC0 */
+    _cf = g_eflags & 1u; /* callee carry */
+
+loc_001AD619: ;
+    POP32(esp, ecx);
+    g_ebp = ebp; g_seh_ebp = ebp; esp += 4; return; /* ret */
+
+}
+
+/**
+ * sub_001AD61B
+ * Original: 0x001AD61B - 0x001AD623 (8 bytes, 2 insns)
+ * CC: cdecl, 0 params, returns int_or_void
+ * Frame: fpo_leaf
+ */
+void sub_001AD61B(void)
+{
+    uint32_t ebp = 0;
+    ebp = g_ebp;  /* frameless: caller's frame */
+    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
+
+loc_001AD61B: ;
+    ecx = ebp + -20;
+    g_seh_ebp = ebp; sub_000B9D10(); return; /* tail jmp 0x000B9D10 */
+
+}
+
+/**
+ * sub_001AD623
+ * Original: 0x001AD623 - 0x001AD62D (10 bytes, 2 insns)
+ * CC: cdecl, 0 params, returns int_or_void
+ * Frame: fpo_leaf
+ */
+void sub_001AD623(void)
+{
+    uint32_t ebp = 0;
+    ebp = g_ebp;  /* frameless: caller's frame */
+    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
+
+loc_001AD623: ;
+    eax = 0x24335C;
+    g_seh_ebp = ebp; CxxFrameHandler(); return; /* tail jmp 0x0013A961 */
+
+}
 
 /**
  * sub_001AD630
@@ -5276,164 +5339,6 @@ void sub_001AE420(void)
 
 loc_001AE420: ;
     MEM32(0x25AB9C) = 0x3DB2B8C3;
-    esp += 4; return; /* ret */
-
-}
-
-/**
- * sub_001AE430
- * Original: 0x001AE430 - 0x001AE4AB (123 bytes, 23 insns)
- * Category: game_vtable
- * CC: cdecl, 0 params, returns int_or_void
- * Frame: fpo_leaf
- */
-void sub_001AE430(void)
-{
-    uint32_t _fa = 0, _fb = 0;
-    int32_t _fas = 0, _fbs = 0;
-    (void)_fa; (void)_fb; (void)_fas; (void)_fbs;
-    int _cf = 0; /* carry flag */
-
-loc_001AE430: ;
-    _fb = (uint32_t)(0x30) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* sub source, before the write */
-    _cf = (int)((uint32_t)(esp) < (uint32_t)(0x30));
-    esp = esp - 0x30;
-    _fa = (uint32_t)(esp) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* sub result */
-    PUSH32(esp, esi);
-    PUSH32(esp, edi);
-    ecx = 0xC;
-    esi = esp + 8;
-    edi = 0x25ABD0;
-    MEM32(esp + 8) = 0x43FA0000;
-    MEM32(esp + 0xC) = 0x41A00000;
-    MEM32(esp + 0x10) = 0x42C80000;
-    MEM32(esp + 0x14) = 0x41200000;
-    MEM32(esp + 0x18) = 0x42C80000;
-    MEM32(esp + 0x1C) = 0x41200000;
-    MEM32(esp + 0x20) = 0x42C80000;
-    MEM32(esp + 0x24) = 0x41200000;
-    MEM32(esp + 0x28) = 0x42A00000;
-    MEM32(esp + 0x2C) = 0x41200000;
-    MEM32(esp + 0x30) = 0x42C80000;
-    MEM32(esp + 0x34) = 0x41200000;
-    { uint64_t _n = (uint64_t)ecx * 4u;
-    if (!g_df && esi < 0xFD000000u && edi < 0xFD000000u && (uint64_t)esi + _n <= 0xFD000000u && (uint64_t)edi + _n <= 0xFD000000u) {
-      uint8_t *_d = (uint8_t*)XBOX_PTR(edi), *_s = (uint8_t*)XBOX_PTR(esi);
-      if ((uint64_t)edi + _n <= esi || (uint64_t)esi + _n <= edi) memcpy(_d, _s, (size_t)_n);
-      else { uint32_t _i; for (_i = 0; _i < ecx; _i++) MEM32(edi + _i*4u) = MEM32(esi + _i*4u); }
-      esi += ecx * 4u; edi += ecx * 4u; }
-    else { uint32_t _i; int32_t _st = RECOMP_DF_STEP(4);
-      for (_i = 0; _i < ecx; _i++) MEM32(edi + _i*_st) = MEM32(esi + _i*_st);
-      esi += ecx * _st; edi += ecx * _st; }
-    ecx = 0; } /* rep movsd */
-    POP32(esp, edi);
-    POP32(esp, esi);
-    _fb = (uint32_t)(0x30) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
-    _cf = (int)((((uint64_t)(esp) + (uint64_t)(0x30)) >> 32) & 1);
-    esp = esp + 0x30;
-    _fa = (uint32_t)(esp) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* add result */
-    g_eflags = (g_eflags & ~0x8C5u) | ((_cf) ? 0x1u : 0u) | ((RECOMP_PARITY8(_fa)) ? 0x4u : 0u) | (((_fa == 0)) ? 0x40u : 0u) | (((_fas < 0)) ? 0x80u : 0u) | ((((((uint32_t)(((uint32_t)~((uint32_t)((_fa - _fb)) ^ (uint32_t)(_fb))) & ((uint32_t)((_fa - _fb)) ^ (uint32_t)(_fa)))) >> 31) != 0)) ? 0x800u : 0u); /* flags across call boundary */
-    esp += 4; return; /* ret */
-
-}
-
-/**
- * sub_001AE4B0
- * Original: 0x001AE4B0 - 0x001AE523 (115 bytes, 23 insns)
- * Category: game_vtable
- * CC: cdecl, 0 params, returns int_or_void
- * Frame: fpo_leaf
- */
-void sub_001AE4B0(void)
-{
-    uint32_t _fa = 0, _fb = 0;
-    int32_t _fas = 0, _fbs = 0;
-    (void)_fa; (void)_fb; (void)_fas; (void)_fbs;
-    int _cf = 0; /* carry flag */
-
-loc_001AE4B0: ;
-    eax = 0x4F7D0;
-    MEM32(0x2475A0) = eax;
-    eax = 0x4FFD0;
-    MEM32(0x2475B0) = eax;
-    eax = 0x50120;
-    MEM32(0x2475C0) = eax;
-    eax = 0x50300;
-    MEM32(0x2475D0) = eax;
-    eax = 0x503D0;
-    _cf = 0; /* xor clears CF */
-    ecx = 0; /* xor self */
-    _fa = (uint32_t)(ecx) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* xor result */
-    MEM32(0x2475E0) = eax;
-    eax = 0x504E0;
-    MEM32(0x2475F0) = eax;
-    eax = 0x505E0;
-    MEM32(0x2475A4) = ecx;
-    MEM32(0x2475B4) = ecx;
-    MEM32(0x2475C4) = ecx;
-    MEM32(0x2475D4) = ecx;
-    MEM32(0x2475E4) = ecx;
-    MEM32(0x2475F4) = ecx;
-    MEM32(0x247600) = eax;
-    MEM32(0x247604) = ecx;
-    g_eflags = (g_eflags & ~0x8C5u) | ((0) ? 0x1u : 0u) | ((RECOMP_PARITY8(_fa)) ? 0x4u : 0u) | (((_fa == 0)) ? 0x40u : 0u) | (((_fas < 0)) ? 0x80u : 0u) | (((0 != 0)) ? 0x800u : 0u); /* flags across call boundary */
-    esp += 4; return; /* ret */
-
-}
-
-/**
- * sub_001AE530
- * Original: 0x001AE530 - 0x001AE5AB (123 bytes, 23 insns)
- * Category: game_vtable
- * CC: cdecl, 0 params, returns int_or_void
- * Frame: fpo_leaf
- */
-void sub_001AE530(void)
-{
-    uint32_t _fa = 0, _fb = 0;
-    int32_t _fas = 0, _fbs = 0;
-    (void)_fa; (void)_fb; (void)_fas; (void)_fbs;
-    int _cf = 0; /* carry flag */
-
-loc_001AE530: ;
-    _fb = (uint32_t)(0x30) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* sub source, before the write */
-    _cf = (int)((uint32_t)(esp) < (uint32_t)(0x30));
-    esp = esp - 0x30;
-    _fa = (uint32_t)(esp) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* sub result */
-    PUSH32(esp, esi);
-    PUSH32(esp, edi);
-    ecx = 0xC;
-    esi = esp + 8;
-    edi = 0x25AC08;
-    MEM32(esp + 8) = 0x42C80000;
-    MEM32(esp + 0xC) = 0x41200000;
-    MEM32(esp + 0x10) = 0x42C80000;
-    MEM32(esp + 0x14) = 0x41200000;
-    MEM32(esp + 0x18) = 0x42C80000;
-    MEM32(esp + 0x1C) = 0x41200000;
-    MEM32(esp + 0x20) = 0x42C80000;
-    MEM32(esp + 0x24) = 0x41200000;
-    MEM32(esp + 0x28) = 0x42C80000;
-    MEM32(esp + 0x2C) = 0x41200000;
-    MEM32(esp + 0x30) = 0x42C80000;
-    MEM32(esp + 0x34) = 0x41200000;
-    { uint64_t _n = (uint64_t)ecx * 4u;
-    if (!g_df && esi < 0xFD000000u && edi < 0xFD000000u && (uint64_t)esi + _n <= 0xFD000000u && (uint64_t)edi + _n <= 0xFD000000u) {
-      uint8_t *_d = (uint8_t*)XBOX_PTR(edi), *_s = (uint8_t*)XBOX_PTR(esi);
-      if ((uint64_t)edi + _n <= esi || (uint64_t)esi + _n <= edi) memcpy(_d, _s, (size_t)_n);
-      else { uint32_t _i; for (_i = 0; _i < ecx; _i++) MEM32(edi + _i*4u) = MEM32(esi + _i*4u); }
-      esi += ecx * 4u; edi += ecx * 4u; }
-    else { uint32_t _i; int32_t _st = RECOMP_DF_STEP(4);
-      for (_i = 0; _i < ecx; _i++) MEM32(edi + _i*_st) = MEM32(esi + _i*_st);
-      esi += ecx * _st; edi += ecx * _st; }
-    ecx = 0; } /* rep movsd */
-    POP32(esp, edi);
-    POP32(esp, esi);
-    _fb = (uint32_t)(0x30) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
-    _cf = (int)((((uint64_t)(esp) + (uint64_t)(0x30)) >> 32) & 1);
-    esp = esp + 0x30;
-    _fa = (uint32_t)(esp) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* add result */
-    g_eflags = (g_eflags & ~0x8C5u) | ((_cf) ? 0x1u : 0u) | ((RECOMP_PARITY8(_fa)) ? 0x4u : 0u) | (((_fa == 0)) ? 0x40u : 0u) | (((_fas < 0)) ? 0x80u : 0u) | ((((((uint32_t)(((uint32_t)~((uint32_t)((_fa - _fb)) ^ (uint32_t)(_fb))) & ((uint32_t)((_fa - _fb)) ^ (uint32_t)(_fa)))) >> 31) != 0)) ? 0x800u : 0u); /* flags across call boundary */
     esp += 4; return; /* ret */
 
 }

@@ -150,10 +150,8 @@ static double crt_pow (double x, double y) {
 ** 0x2597E0, entry 4 * class(x) + class(y), classes normal, zero, NaN, inf. Only
 ** normal/normal reaches FPREM (exact, the sign of x). A zero x gives +0 (FLDZ),
 ** a zero or infinite y gives the indefinite NaN, a NaN propagates through FADD.
-** The recompiled game gets two of these wrong: 0x13F420 and 0x13F4C2 are not in
-** its dispatch table, so the jump falls through with y still on the stack and
-** mod(0, y) returns y, mod(x, 0) returns 0 ("[ICALL] Failed to resolve VA").
-** This follows the CRT, not that. */
+** (The recompiled game got two of these wrong until 0x13F420 and 0x13F4C2 were
+** seeded as functions, 2026-12-09: mod(0, y) returned y, mod(x, 0) returned 0.) */
 static double crt_fmod (double x, double y) {
   if (isnan(x) || isnan(y)) return x + y;
   if (isinf(x) || isinf(y) || y == 0.0) return nan_indefinite();
