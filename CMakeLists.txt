@@ -162,6 +162,7 @@ set(GAME_SOURCES
     src/dah_gpu_draw.c
     src/dah_intro.c
     src/dah_fb_stub.c
+    src/dah_lua_selftest.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
     # src/custom_renderer.c

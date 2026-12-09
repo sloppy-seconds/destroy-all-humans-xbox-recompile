@@ -234,6 +234,8 @@ static void dah_XInputOpen(void)
  *   }
  */
 recomp_func_t dah_readable_lookup(uint32_t va);   /* src/readable/registry.c */
+int dah_lua_selftest_armed(void);                 /* src/dah_lua_selftest.c */
+void dah_lua_selftest_open(void);
 
 void dah_coverage_hit(uint32_t va);
 
@@ -251,6 +253,9 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     default: break;
     }
     if (xbox_va == DAH_XINPUT_GETSTATE_VA) return dah_XInputGetState;
+    /* Debug only: DAH_LUA_SELFTEST=<dir> runs Lua test chunks through the lifted
+     * VM at the game's first lua_open (docs/lua-vm-validation.md). */
+    if (xbox_va == 0x00192480u && dah_lua_selftest_armed()) return dah_lua_selftest_open;
     /*
      * TODO: Add your overrides here. Examples:
      *
