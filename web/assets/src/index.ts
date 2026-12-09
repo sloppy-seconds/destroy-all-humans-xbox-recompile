@@ -7,3 +7,5 @@ export * from "./texture.ts";
 export * from "./geometry.ts";
 export * from "./world.ts";
 export * from "./material.ts";
+export * from "./reloc.ts";
+export * from "./instances.ts";

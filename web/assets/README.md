@@ -9,12 +9,15 @@ the player's own disc. Holds no game data. The formats: `docs/formats/assets.md`
   formats to RGBA8
 - `src/geometry.ts`: geometry buffers and terrain pieces, their draw groups
 - `src/world.ts`: the world record's placement entries (checked)
-- `src/material.ts`: which materials a mesh's draw groups use; a material's texture
+- `src/reloc.ts`: the pointer relocations
+- `src/material.ts`: material lists (meshes, terrain) and texture stages
+- `src/instances.ts`: `instances` records (fences, ground cover)
 
 ```
 npm test                                   # synthetic data only
 node tools/inspect.ts [game_files/blocks]  # every check, the whole disc, counts only
 node tools/verify-gpu.ts <capture dir>     # against what the game gave the GPU
+node tools/verify-scene.ts <scene.txt>     # material lists and textures against DAH_SCENE_TRACE
 ```
 
 `verify-gpu.ts` reads a capture from the recompiled game:

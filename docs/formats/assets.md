@@ -8,10 +8,10 @@ checks are `web/assets/tools/inspect.ts` (the whole disc) and `tools/verify-gpu.
 in `pkg.md`.
 
 Status (2026-12-10): directory, blocks, textures, the two kinds of geometry buffer and
-their draw groups are decoded and checked. Placement of the static level (terrain) is
-decoded and checked; which material a draw group uses is decoded for nearly all draws;
-a material's texture only partly. Game objects are not placed by the disc at all: the
-scripts spawn them. Details under "Scene graph", gaps under "Not yet known".
+their draw groups, the pointer relocations, the static level's placement, material
+lists and textures, and `instances` are decoded and checked against the game. Where
+game objects (buildings, trees, fences, actors) are placed is not known yet. Details
+under "Scene graph", gaps under "Not yet known".
 
 ## `<group>.dir`
 
@@ -165,13 +165,12 @@ by default): it logs what the game's draw methods are given, for the mesh sectio
 the `Lod` draw (`0x0F6F70`) and the mesh draw (`0x0EFF80`), with their render state.
 Every check below is the farm route, 200 s, 0 `Warning:` lines.
 
-- **Records stay in place.** A block is loaded as it is and records are used where
-  they sit (a material's slot is at `+0x8C` from the material in memory, as on disc).
-  Pointer fields are **zero on disc** and set at load: the mesh's material list
-  (`+0xC0`), a `Lod`'s children (words 40-49), a `meshdata`'s list (`+0x08`), a
-  material's four texture stages (`+0x6C`). Where the loader gets those pointers from
-  is not found (not in the `.dir` sections, which are hash tables, nor in the block
-  descriptors).
+- **Records stay in place**, and every pointer field in them is **zero on disc**. A
+  block is loaded as it is; when the group is entered, `0x19EC10` / `0x19EAE0` write
+  each pointer from the block's **relocation table** (next section). Found with a
+  hardware watchpoint on one material's `+0x6C` (gdb, `docs/HANDOFF.md` recipe): the
+  loaded record differs from its disc bytes only in its pointer fields (698
+  materials compared: only words 27-28, the texture stages, differ).
 - **A record's own name** is its second word. For `Lod`, `terrain` and most other
   types it is the directory name; for `mesh` and `material` it often is not (a
   material's is an id shared by its copies: 760 ids over 1,448 farm materials).
@@ -179,6 +178,39 @@ Every check below is the farm route, 200 s, 0 `Warning:` lines.
   by the CRC in the record's first word. Vtable slot 1 is the load method: mesh
   `0x0E6C90`, `0x2C84BEFF` `0x0F71D0`, `meshdata` `0x0E6990`; slot 4 the draw: mesh
   `0x0EFF80`, `Lod` `0x0F6F70`. Material: `0x0E5AA0` and `0x0E60A0`.
+
+### Relocations
+
+`web/assets/src/reloc.ts`. Where a block's table is: the low half of its descriptor's
+word 4, signed: `-2` or `0`, none; another negative `-n`, the block's last `n` bytes;
+otherwise the index of a block that is the table.
+
+| offset | |
+|---|---|
+| +0 | `0x73934FB2` |
+| +4 | inner count |
+| +8 | outer count |
+| +12 | five words, not read |
+| +32 | inner entries, 8 bytes: field offset, target offset (same block) |
+| then | outer entries, 12 bytes: field offset, block index, target offset |
+
+A field becomes the target block's base plus the target offset. Whole disc
+(`tools/inspect.ts`): 2,436 blocks have a table, 7,328 none, 0 unreadable; all 628,606
+relocations (1,582 to another block) land inside their blocks.
+
+What the relocations link (farm, by record type and field):
+
+| field | points to |
+|---|---|
+| material `+0x6C` | four texture stages: texture slots |
+| mesh `+0xE8` | its `meshdata` |
+| `meshdata` `+0x08` | its material list (`+0x0C` count): pointers to material records |
+| terrain `+0xB4` | a list of material pointers after the record |
+| `Lod` `+0xC0` | its children, after the record: terrain, meshes, models, skins |
+| model (`0x2C84BEFF`) `+0xC4` | its parts, 8-byte items, the mesh at `+4` (`+0xC8` count) |
+| model `+0xC0` | an embedded `0xBA81AC90` record of the model's name: a node hierarchy (entries of class `0xE3554C44`), probably the skeleton |
+| placement entry `+0x14` | its object (`Lod`, `instances`); `+0x10` a node in the same container |
+| `instances` | see "Instances" |
 
 ### Placement
 
@@ -203,12 +235,10 @@ entry's position. Checked two ways:
 
 Every entry in all six levels names a `Lod` with its terrain or an `instances` record
 (farm 118 + 90, santa 56 + 358, union 55 + 43, rockwell 121 + 341, capitol 98 + 261,
-area42 92 + 654); positions are checked against the game on the farm only. What an `instances`
-record draws is a load-time pointer (above), not found. **Game objects are not in the
-entries**: the 24 `Lod`s the game drew without an entry (the windmill, fences, animals,
-...) appear at several positions each and some move, so the scripts spawn them, from
-`type` records (which name their meshes and `Lod`s). Placing them is the headless
-engine's job (`docs/lua-engine-plan.md`).
+area42 92 + 654); positions are checked against the game on the farm only. An `instances` entry places
+its record's instances ("Instances"). **Game objects are not in the entries**: the 24
+`Lod`s the game drew without one appear at several positions each and some move. They
+are referenced by `type` records ("What places the rest").
 
 ### Materials
 
@@ -223,18 +253,63 @@ A draw group's material index counts into a run of consecutive `material` record
 - `meshdata` records sit next to their run: 143 of 197 farm `meshdata` are followed by
   exactly `count` materials, 52 preceded by them.
 
-A material's texture stages are texture indices once loaded (`0x0E6840` converts the
-slot pointer and caches the index in slot word 5's low half; the table at `0x27E73C`
-has 20-byte entries, the slot pointer at `+4`). Stage 0 is the slot right after the
-material for 75 of 157 textured materials seen; for 36 more, the slot after another
-material with the same id; the other 46 point at a slot after a different material,
-with no link found in either record. 22 materials use a second stage.
+A material's texture stages are pointers to texture slots on load (relocated), turned
+into texture indices by `0x0E6840` (the slot caches its index in word 5's low half; the
+table at `0x27E73C` has 20-byte entries, the slot pointer at `+4`). Through the
+relocations every stage of every material the game drew resolves to the texture the
+game used: 161 of 161 (`web/assets/tools/verify-scene.ts`; for 22 the material has
+copies and not every copy's stage is the one drawn).
+
+Terrain: `+0xB4` its material list, `+0xB8` the count. A terrain draw group's material
+word is the index in its low byte and the pass in its high byte (`0x201`: material 1,
+pass 2). The viewer draws pass 0 opaque and blends later passes by texture alpha; the
+game's blend and combiner setup for those passes is not decoded, and it shows
+(blue-grey patches).
+
+Draw lists, against the game (same tool): a mesh with a `meshdata` uses its list, 26 of
+26. A model's parts have none: the caller supplies their list at draw time; the run of
+materials after the part gives it for 123 of 154. Model parts are the moving actors
+(characters, animals, vehicles).
+
+### Instances
+
+An `instances` record (228 bytes) is a small mesh drawn many times: fences and
+ground cover on the farm (the viewer draws them at their entries, and the fence lines
+appear where the game has them, along the road and around the fields):
+
+| field | |
+|---|---|
+| `+0xB4` | its material (relocated) |
+| `+0xB8`, `+0xBC` | two floats (50, 60 / 30, 40): probably fade distances |
+| `+0xC0` | instance count |
+| `+0xC4` | the instances: 80 bytes each, a 3x4 matrix (translation in the fourth column, relative to the placement entry), an RGB colour, a word |
+| `+0xC8` | vertex count (low half), index count (high half) |
+| `+0xCC` | vertices, 24 bytes: position, UV, a word (0..7: eight copies of the vertices follow, probably one per instance in a batch of eight) |
+| `+0xD0` | 16-bit indices, a triangle strip |
+
+Several records share one mesh. They draw through their own path, not the mesh or
+`Lod` draw methods.
+
+### What places the rest (open)
+
+- The scripts do **not** spawn objects: the farm route's 147,045 binding calls
+  include no `Spawn` / `SpawnType` (an earlier note here guessed they did). They call
+  `instance.StartLayer`, `SetDirectedSpawnLevel` and the like.
+- The `Lod`s drawn without a placement entry are referenced by `type` records (object
+  types; 22 of 24) or by `0x1A8F3D2D` containers (2). `0x1A8F3D2D` (7 on the farm)
+  hold `0xE3554C44` entries with zero positions and runs of 40-byte records with
+  world positions (probably AI paths). `0xFE55FFAF` (one) lists types and 89
+  `0xBC1CE62D` records.
+- Matching the game's model draws to disc geometry and following the relocations
+  upward, the roots are `type` records and that `0xFE55FFAF` record. Where a placed
+  object's position comes from (trees, fences, buildings are objects in this game:
+  they can be destroyed) is the next question; the method that settles it is a hook
+  on the engine's object creation.
 
 ## Not yet known
 
-- **The load-time pointers** (Scene graph): with them, what an `instances` record
-  draws, a `Lod`'s lower levels, the 11 part lists and the 46 texture links would
-  follow. Next step: hook the block loader and watch those fields get written.
+- **Object placement**: "What places the rest", above.
+- **The 31 part lists** the run rule misses: the caller's list is not on the part.
 - **Terrain textures.** A terrain piece's draw groups are its passes, each with its
   own texture on stage 0; terrain is not drawn through `0x0E6E20`, so its material
   list is not in the trace yet.

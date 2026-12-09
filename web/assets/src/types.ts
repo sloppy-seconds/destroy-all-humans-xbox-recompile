@@ -26,6 +26,8 @@ export const T = {
   geometry: 0x5b99558d,
   /** name not known: a terrain patch's geometry, 24-byte header then indices and vertices */
   terrainGeometry: 0x5ee233e1,
+  /** name not known: a model, a node whose last word counts the part meshes it lists */
+  model: 0x2c84beff,
 } as const;
 
 const NAMES = new Map<number, string>(Object.entries(T).map(([k, v]) => [v, k]));

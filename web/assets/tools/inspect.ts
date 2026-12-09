@@ -6,7 +6,9 @@
 // blocks: each unpacks to the size the block table gives;
 // textures: every texturedata entry has exactly one slot, its size is the slot's
 //   mip chain, and every level decodes;
-// geometry: every buffer's indices and vertices fit its block, indices < vertices.
+// geometry: every buffer's indices and vertices fit its block, indices < vertices;
+// relocations: every block's table is where its descriptor says, and every field and
+//   target lies inside its block.
 
 import { readdirSync, statSync, existsSync } from "node:fs";
 import { join, basename } from "node:path";
@@ -14,6 +16,7 @@ import { openGroup } from "../src/node.ts";
 import { T, typeName } from "../src/types.ts";
 import { textureSlots, pixelFormat, chainSize, levels, decodeLevel } from "../src/texture.ts";
 import { geometryBuffer } from "../src/geometry.ts";
+import { relocations } from "../src/reloc.ts";
 
 const root = process.argv[2] ?? join(import.meta.dirname, "../../../game_files/blocks");
 
@@ -70,6 +73,23 @@ for (const dir of groups(root)) {
     } catch { /* counted */ }
   }
   add("geometry buffers", geo); add("geometry buffers in range", geoOk);
+
+  let tables = 0, none = 0, bad = 0, rel = 0, relOk = 0, outer = 0;
+  for (let i = 0; i < g.dir.blocks.length; i++) {
+    try {
+      const m = relocations(g, i);
+      if (!m) { none++; continue; }
+      tables++;
+      const size = g.dir.blocks[i].size;
+      for (const [f, t] of m) {
+        rel++;
+        if (t.block !== i) outer++;
+        if (f + 4 <= size && t.block < g.dir.blocks.length && t.offset <= g.dir.blocks[t.block].size) relOk++;
+      }
+    } catch { bad++; }
+  }
+  add("blocks with a relocation table", tables); add("blocks without", none); add("relocation tables unreadable", bad);
+  add("relocations", rel); add("relocations in range", relOk); add("relocations to another block", outer);
 
   const types = new Map<number, number>();
   for (const e of g.dir.entries) types.set(e.type, (types.get(e.type) ?? 0) + 1);

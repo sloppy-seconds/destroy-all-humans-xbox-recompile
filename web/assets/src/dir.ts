@@ -25,7 +25,9 @@ export interface Block {
   readonly size: number;
   /** word 3: where its entry list starts in the .dir */
   readonly listOffset: number;
-  /** word 4, not yet understood (high half 0xFFC0 in every block seen) */
+  /** word 4. Low half: where the block's relocation table is (src/reloc.ts): -2
+   *  or 0 none, negative: that many bytes before the block's end, else the index of the
+   *  block that holds it. High half 0xFFC0 in every block seen. */
   readonly word4: number;
 }
 

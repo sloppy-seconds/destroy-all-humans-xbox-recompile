@@ -7,7 +7,8 @@ import type { Entry } from "../../assets/src/dir.ts";
 import { T } from "../../assets/src/types.ts";
 import { geometryBuffer, attributes, stripToList } from "../../assets/src/geometry.ts";
 import { type TextureSlot, pixelFormat, levels, decodeLevel, textureData } from "../../assets/src/texture.ts";
-import { type Materials, materialRun } from "../../assets/src/material.ts";
+import type { Materials } from "../../assets/src/material.ts";
+import { instances } from "../../assets/src/instances.ts";
 
 /** A slot's texture as a three.js texture, every mip level decoded to RGBA8. */
 export function texture(g: Group, s: TextureSlot): THREE.DataTexture | null {
@@ -54,17 +55,58 @@ export function geometry(g: Group, e: Entry): { geo: THREE.BufferGeometry; group
   return { geo, groups: mats };
 }
 
-/** One terrain piece. Its vertices are local; a placement entry positions it. */
-export function terrainPiece(g: Group, e: Entry, opts: { lit: boolean }): THREE.Object3D {
-  const mat = new THREE.MeshBasicMaterial({ vertexColors: opts.lit, color: opts.lit ? 0xffffff : 0x88aa66, side: THREE.DoubleSide });
-  if (opts.lit) {
-    // the vertex colours are dark (0.03-0.3); shown doubled until the passes that use them are known
-    mat.onBeforeCompile = (sh) => {
-      sh.fragmentShader = sh.fragmentShader.replace("#include <color_fragment>", "#include <color_fragment>\n  diffuseColor.rgb *= 2.0;");
-    };
-  }
-  const { geo } = geometry(g, e);
-  return new THREE.Mesh(geo, mat);
+/** Shade a basic material by the vertex colour, doubled (the colours are dark,
+ *  0.03-0.3; the game's combiner setup for terrain is not decoded). */
+function vertexLit(m: THREE.MeshBasicMaterial) {
+  m.vertexColors = true;
+  m.onBeforeCompile = (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace("#include <color_fragment>", "#include <color_fragment>\n  diffuseColor.rgb *= 2.0;");
+  };
+}
+
+/** One terrain piece: geometry entry `ge`; with `terrain` (its record) and `mats`, each
+ *  draw group gets its material's stage-0 texture. Pass 0 is opaque; later passes
+ *  (the group's material word's high byte) are blended over it by texture alpha. */
+export function terrainPiece(g: Group, ge: Entry, opts: { lit: boolean; terrain?: Entry; mats?: Materials; tex?: TextureCache }): THREE.Object3D {
+  const { geo, groups } = geometry(g, ge);
+  const list = opts.terrain && opts.mats ? opts.mats.forTerrain(opts.terrain) : [];
+  const out = groups.map((word) => {
+    const me = list[word & 0xff];
+    const slot = me && opts.mats!.stages(me)[0];
+    const map = slot && opts.tex ? opts.tex.get(slot) : null;
+    const pass = word >>> 8;
+    const m = new THREE.MeshBasicMaterial({ map, color: map ? 0xffffff : 0x88aa66, side: THREE.DoubleSide });
+    if (pass > 0) {
+      m.transparent = true; m.depthWrite = false;
+      m.polygonOffset = true; m.polygonOffsetFactor = -pass; m.polygonOffsetUnits = -pass;
+    }
+    if (opts.lit) vertexLit(m);
+    return m;
+  });
+  return new THREE.Mesh(geo, out);
+}
+
+/** An instances record at `at`: its mesh once per instance. */
+export function instanced(g: Group, e: Entry, mats: Materials, tex: TextureCache): THREE.Object3D | null {
+  const r = instances(g, mats.ptr, e);
+  if (!r) return null;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(r.position, 3));
+  geo.setAttribute("uv", new THREE.BufferAttribute(r.uv, 2));
+  geo.setIndex(new THREE.BufferAttribute(stripToList(r.indices), 1));
+  const me = r.material && mats.entryAt(r.material);
+  const slot = me && mats.stages(me)[0];
+  const map = slot ? tex.get(slot) : null;
+  const mat = new THREE.MeshBasicMaterial({ map, color: 0xffffff, side: THREE.DoubleSide, alphaTest: 0.5 });
+  const im = new THREE.InstancedMesh(geo, mat, r.transforms.length);
+  const m = new THREE.Matrix4(), c = new THREE.Color();
+  r.transforms.forEach((t, i) => {
+    m.set(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], 0, 0, 0, 1);
+    im.setMatrixAt(i, m);
+    c.setRGB(Math.min(1, r.colors[i][0] * 2), Math.min(1, r.colors[i][1] * 2), Math.min(1, r.colors[i][2] * 2));
+    im.setColorAt(i, c);
+  });
+  return im;
 }
 
 const PALETTE = [0xd08770, 0xa3be8c, 0x81a1c1, 0xebcb8b, 0xb48ead, 0x88c0d0, 0xbf616a, 0x8fbcbb];
@@ -81,10 +123,9 @@ export class TextureCache {
 }
 
 /** One mesh record. With `mats`, each draw group gets its material's stage-0
- *  texture (docs/formats/assets.md, "Materials"): the run of materials follows the
- *  mesh named `listFrom` (a Lod's top-detail mesh) or the mesh itself. Groups with
- *  no texture found are flat grey; without `mats`, groups are shaded by index. */
-export function mesh(g: Group, e: Entry, mats?: Materials, tex?: TextureCache, listFrom?: Entry): THREE.Mesh | null {
+ *  texture (docs/formats/assets.md, "Materials"); groups with none are flat grey.
+ *  Without `mats`, groups are shaded by material index. */
+export function mesh(g: Group, e: Entry, mats?: Materials, tex?: TextureCache): THREE.Mesh | null {
   const rec = g.bytes(e);
   if (rec.length < 0xf8) return null;
   const dv = new DataView(rec.buffer, rec.byteOffset, rec.byteLength);
@@ -95,11 +136,11 @@ export function mesh(g: Group, e: Entry, mats?: Materials, tex?: TextureCache, l
     const flat = groups.map((m) => new THREE.MeshLambertMaterial({ color: PALETTE[m % PALETTE.length], side: THREE.DoubleSide }));
     return new THREE.Mesh(geo, flat);
   }
-  const run = materialRun(g, listFrom ?? e);
+  const run = mats.forMesh(e);
   const out = groups.map((m) => {
     const me = run[m];
-    const t = me && mats.texture(me);
-    const map = t ? tex.get(t.slot) : null;
+    const slot = me && mats.stages(me)[0];
+    const map = slot ? tex.get(slot) : null;
     return map
       ? new THREE.MeshLambertMaterial({ map, side: THREE.DoubleSide, alphaTest: 0.5, transparent: false })
       : new THREE.MeshLambertMaterial({ color: 0x9a9a9a, side: THREE.DoubleSide });

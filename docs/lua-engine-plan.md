@@ -216,9 +216,12 @@ against what the recompiled game uploads to the GPU (`docs/formats/`). Then a th
 - **Done (2026-12-10):** the static level's placement (terrain, checked against the
   game) and the material lists of nearly all draws; `web/render`'s level mode shows
   the farm's terrain in place.
-- **Open:** the load-time pointers (what `instances` draw, the rest of the texture
-  links); game objects are spawned by the scripts, so placing them **is** the
-  headless engine's state driving the view, the next step.
+- **Done (later the same day):** the pointer relocations, so every material's
+  textures, the `meshdata` lists, terrain materials and `instances`.
+- **Open:** where game objects (buildings, trees, fences, actors) are placed. Not by
+  the scripts: they make no spawn calls on the farm; the engine creates them from
+  `type` records. Settling it needs a hook on the engine's object creation; only then
+  does "the headless engine's state drives the view" have objects to drive.
 
 ## How the work is split
 

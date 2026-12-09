@@ -15,6 +15,9 @@
  *       0x0F6F70, a Lod node's draw. Render state +0x00: the node's world-view
  *       matrix, rows, translation in the fourth row.
  *   D <flip> <this> <rs> t ... rs ...      0x0EFF80, a mesh node's draw, the same.
+ *   R <record> <words 0..0x8B>
+ *       a material record as its factory (0x0E01B0, record in ecx) receives it,
+ *       already relocated: compare with the disc bytes.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +27,7 @@
 void sub_000E6E20(void);
 void sub_000F6F70(void);
 void sub_000EFF80(void);
+void sub_000E01B0(void);
 extern unsigned long dah_gpu_flips;
 
 static int s_state;
@@ -103,3 +107,16 @@ static void dump_node(char tag, void (*orig)(void))
 }
 void dah_scene_trace_lod(void)  { dump_node('L', sub_000F6F70); }
 void dah_scene_trace_mesh(void) { dump_node('D', sub_000EFF80); }
+
+/* R <record> <words 0..0x8B>: a material record as the loader's factory (0x0E01B0,
+ * fastcall, the record in ecx) receives it, before 0x0E60A0 turns its texture stage
+ * pointers into indices. */
+void dah_scene_trace_matload(void)
+{
+    uint32_t r = g_ecx, i;
+    fprintf(s_out, "R %08X", r);
+    for (i = 0; i < 0x8C; i += 4)
+        fprintf(s_out, " %08X", GUEST_U32(r + i));
+    fputc('\n', s_out);
+    sub_000E01B0();
+}

@@ -1,8 +1,9 @@
 # web/render
 
 A three.js viewer (three 0.187.0, pinned) for what `web/assets` decodes: a level's
-terrain at its placement entries, its meshes (textured by the material rules) and
-terrain pieces one at a time, its textures. Reads the player's own disc; holds no
+textured terrain and its instance sets (fences, ground cover) at their placement
+entries, its meshes and terrain pieces one at a time, its textures. `?cam=ex,ey,ez,
+tx,ty,tz` sets the camera in game coordinates. Reads the player's own disc; holds no
 game data.
 
 ```
@@ -11,6 +12,5 @@ DAH_DISC=../../game_files npm run dev     # serves the disc at /disc/ for the pa
 npm run dev                               # or pick the folder in the page
 ```
 
-Not shown yet: game objects (the scripts spawn them: next, the headless engine's state
-from `web/headless` driving what is drawn), `instances`, terrain textures, skinned
-characters. Grey draw groups have no texture link found. See `docs/formats/assets.md`.
+Not shown yet: game objects (buildings, trees, fences, actors: where the engine places
+them is not decoded), skinned characters. See `docs/formats/assets.md`.

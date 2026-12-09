@@ -9,8 +9,8 @@ control that flagged, and a `DAH_READABLE=on` run reaching the same frame counte
 
 Lua engine, disc formats and the three.js viewer: `docs/lua-engine-plan.md` (status at
 the end of Phase 4), `docs/formats/assets.md` (formats, what is checked, what is not).
-Next there: either the headless engine's spawns driving `web/render` (game objects are
-not on disc), or the block loader's pointer fixups (`assets.md`, "Not yet known").
+Next there: where the engine places game objects (`assets.md`, "What places the
+rest"); a hook on its object creation is the way in. Pointer relocations are decoded.
 Tools: `web/assets/tools/inspect.ts`, `verify-gpu.ts`; captures with
 `DAH_SCENE_TRACE` (what the draw methods get), `DAH_GPU_INPUT_LOG` /
 `DAH_GPU_INPUT_ALL`; `DAH_LUA_TRACE` for binding calls.

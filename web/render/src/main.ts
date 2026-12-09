@@ -6,7 +6,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { type Disc, servedDisc, pickedDisc } from "./disc.ts";
-import { terrainPiece, mesh, texture, TextureCache } from "./build.ts";
+import { terrainPiece, mesh, texture, TextureCache, instanced } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
 import { T } from "../../assets/src/types.ts";
@@ -62,7 +62,19 @@ function clear() {
   $("textures").style.display = "none";
 }
 
+/** ?cam=ex,ey,ez,tx,ty,tz: eye and target in the game's coordinates (z up). */
+function camFromUrl(): boolean {
+  const v = new URLSearchParams(location.search).get("cam")?.split(",").map(Number);
+  if (!v || v.length !== 6 || v.some(isNaN)) return false;
+  const toThree = (x: number, y: number, z: number) => new THREE.Vector3(x, z, -y);  // world rotated -90 deg about x
+  camera.position.copy(toThree(v[0], v[1], v[2]));
+  controls.target.copy(toThree(v[3], v[4], v[5]));
+  camera.near = 0.1; camera.far = 5000; camera.updateProjectionMatrix();
+  return true;
+}
+
 function frame(obj: THREE.Object3D) {
+  if (camFromUrl()) return;
   const box = new THREE.Box3().setFromObject(obj);
   if (box.isEmpty()) return;
   const c = box.getCenter(new THREE.Vector3()), r = box.getSize(new THREE.Vector3()).length() / 2;
@@ -94,21 +106,25 @@ async function show() {
         const r = g.bytes(te);
         const geoName = new DataView(r.buffer, r.byteOffset, r.byteLength).getUint32(r.length - 4, true);
         const ge = g.find(T.terrainGeometry, geoName);
-        if (ge) { const o = terrainPiece(g, ge, { lit }); o.position.copy(at); world.add(o); nt++; continue; }
+        if (ge) { const o = terrainPiece(g, ge, { lit, terrain: te, mats, tex }); o.position.copy(at); world.add(o); nt++; continue; }
       }
       const me = mats.mesh(p.name);
       if (me) {
-        const o = mesh(g, me, mats, tex, me);
+        const o = mesh(g, me, mats, tex);
         if (o) { o.position.copy(at); world.add(o); nm++; continue; }
       }
-      if (p.kinds.includes("instances")) ni++; else nx++;
+      const ie = p.kinds.includes("instances") ? g.find(T.instances, p.name) : undefined;
+      const io = ie && instanced(g, ie, mats, tex);
+      if (io) { io.position.copy(at); world.add(io); ni++; continue; }
+      nx++;
       const mk = new THREE.Mesh(new THREE.OctahedronGeometry(3), new THREE.MeshBasicMaterial({ color: 0xff9933, wireframe: true }));
       mk.position.copy(at); world.add(mk);
     }
     world.updateMatrixWorld(true);
     frame(world);
-    status(`${path}: ${ps.length} placement entries: ${nt} terrain pieces, ${nm} meshes placed;\n` +
-           `${ni} instances and ${nx} others not decoded yet (orange markers).`);
+    status(`${path}: ${ps.length} placement entries: ${nt} terrain pieces, ${ni} instance sets` +
+           (nm ? `, ${nm} meshes` : "") + (nx ? `; ${nx} not drawn (orange markers)` : "") +
+           `.\nGame objects (buildings, trees, actors) are not placed yet.`);
   } else if (mode === "mesh" || mode === "terrain") {
     const items: Entry[] = mode === "mesh" ? g.ofType(T.mesh) : g.ofType(T.terrainGeometry);
     const mats = mode === "mesh" ? new Materials(g) : undefined;

@@ -1,54 +1,58 @@
-// Which materials a mesh's draw groups use, and a material's textures
-// (docs/formats/assets.md, "Materials"). The game resolves both through pointers
-// it sets at load; these are the rules that reproduce what it drew on the farm.
+// Which materials a draw uses, and a material's textures, through the load-time
+// pointers (src/reloc.ts; docs/formats/assets.md, "Materials").
 //
-// Draw lists, checked against the game's draws (DAH_SCENE_TRACE): a draw group's
-// material index counts into a run of `material` records in the mesh's block:
-//   * a mesh drawn under a Lod uses the run that follows the Lod's top-detail mesh
-//     (the mesh whose own name is the Lod's; its `meshdata`, of the same name, gives
-//     the run's length) - all 31 Lod lists seen;
-//   * a part of a model (a `0x2C84BEFF` record followed by its part meshes) uses the
-//     first run after the part - 122 of 133 parts seen; for the other 11 (4% of
-//     draws) the run is elsewhere, not yet known where.
-// Textures: stage 0 is the texture slot right after the material (75 of 157 seen),
-// else, unverified, the slot after another material with the same id. For the rest
-// the game's link is a load-time pointer whose source is not found yet.
+//   mesh +0xE8         -> its meshdata (16 bytes: type, name, +8 list, +12 count)
+//   meshdata +8        -> `count` pointers to material records: a draw group's
+//                         material index counts into this list
+// A model's part meshes (0x2C84BEFF +0xC4: 8-byte items, the mesh at +4; +0xC8 count)
+// have no meshdata: the caller passes their list at draw time. For them the rule
+// is the run of material records that follows the part in its block (122 of 133
+// parts seen); the model's own +0xC0 is a node hierarchy, not a material list.
+//   material +0x6C     -> four texture stages, each a pointer to a texture slot
+//   terrain +0xB4      -> its material list, +0xB8 the count. A terrain draw group's
+//                         material word: low byte the index, high byte the pass
+// Checked against the game's draws on the farm (DAH_SCENE_TRACE, 200 s).
 
 import type { Group } from "./group.ts";
 import type { Entry } from "./dir.ts";
 import { T } from "./types.ts";
 import { recordName } from "./world.ts";
-import { type TextureSlot, textureSlots } from "./texture.ts";
-
-/** The material records a mesh's draw groups index, in order. */
-export function materialRun(g: Group, mesh: Entry): Entry[] {
-  const es = g.sortedIn(mesh.block);
-  let k = es.findIndex((e) => e.index === mesh.index) + 1;
-  while (k < es.length && es[k].type !== T.material) k++;
-  const run: Entry[] = [];
-  for (; k < es.length && es[k].type === T.material; k++) run.push(es[k]);
-  return run;
-}
+import { Pointers, type Target } from "./reloc.ts";
+import { type TextureSlot, readSlot } from "./texture.ts";
 
 export class Materials {
-  private readonly meshByName = new Map<number, Entry>();
-  private readonly slotAfter = new Map<number, TextureSlot>();   // material entry index -> slot
-  private readonly slotById = new Map<number, TextureSlot>();    // material id -> a slot
-
+  readonly ptr: Pointers;
   private readonly g: Group;
+  private readonly at = new Map<string, Entry>();
+  private readonly modelOf = new Map<number, Entry>();       // part mesh entry index -> model
+  private readonly meshByName = new Map<number, Entry>();
+  private readonly texData: Set<number>;
 
   constructor(g: Group) {
     this.g = g;
+    this.ptr = new Pointers(g);
+    for (const e of g.dir.entries) this.at.set(`${e.block}:${e.offset}`, e);
     for (const e of g.ofType(T.mesh)) this.meshByName.set(recordName(g, e), e);
-    const slots = [...textureSlots(g).values()];
-    const at = new Map(slots.map((s) => [`${s.block}:${s.offset}`, s]));
-    for (const m of g.ofType(T.material)) {
-      const s = at.get(`${m.block}:${m.offset + m.size}`);
-      if (!s) continue;
-      this.slotAfter.set(m.index, s);
-      const id = recordName(g, m);
-      if (!this.slotById.has(id)) this.slotById.set(id, s);
+    this.texData = new Set(g.ofType(T.texturedata).map((e) => e.name));
+    for (const m of g.ofType(T.model)) {
+      const n = this.u32(m, 0xc8);
+      for (let i = 0; i < n; i++) {
+        const list = this.ptr.at(m.block, m.offset + 0xc4);
+        const part = list && this.ptr.at(list.block, list.offset + 8 * i + 4);
+        const pe = part && this.entryAt(part);
+        if (pe) this.modelOf.set(pe.index, m);
+      }
     }
+  }
+
+  private u32(e: { block: number; offset: number }, o: number): number {
+    const b = this.g.block(e.block);
+    return new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(e.offset + o, true);
+  }
+
+  /** The record that starts where a pointer points. */
+  entryAt(t: Target): Entry | undefined {
+    return this.at.get(`${t.block}:${t.offset}`);
   }
 
   /** A mesh by its own name (a Lod's name is its top-detail mesh's). */
@@ -56,11 +60,54 @@ export class Materials {
     return this.meshByName.get(name);
   }
 
-  /** Stage 0's texture slot, and whether it is the confirmed kind (right after). */
-  texture(m: Entry): { slot: TextureSlot; confirmed: boolean } | undefined {
-    const own = this.slotAfter.get(m.index);
-    if (own) return { slot: own, confirmed: true };
-    const s = this.slotById.get(recordName(this.g, m));
-    return s ? { slot: s, confirmed: false } : undefined;
+  /** A meshdata-shaped list (pointer at +8, count at +12) at `md`. */
+  private list(md: Target): (Entry | undefined)[] {
+    const n = this.u32(md, 12);
+    const l = this.ptr.at(md.block, md.offset + 8);
+    if (!l || n > 256) return [];
+    return this.ptr.array(l.block, l.offset, n).map((t) => (t ? this.entryAt(t) : undefined));
   }
+
+  /** The materials a mesh's draw groups index, in order, and how they were found. */
+  forMesh(mesh: Entry): (Entry | undefined)[] {
+    return this.lookup(mesh).list;
+  }
+
+  lookup(mesh: Entry): { list: (Entry | undefined)[]; how: "meshdata" | "run after the part" | "none" } {
+    const md = this.ptr.at(mesh.block, mesh.offset + 0xe8);
+    if (md) return { list: this.list(md), how: "meshdata" };
+    const run = materialRun(this.g, mesh);
+    return run.length ? { list: run, how: "run after the part" } : { list: [], how: "none" };
+  }
+
+  /** Whether a mesh is a part of a model. */
+  isPart(mesh: Entry): boolean {
+    return this.modelOf.has(mesh.index);
+  }
+
+  /** A terrain record's materials, in order. */
+  forTerrain(terrain: Entry): (Entry | undefined)[] {
+    const n = this.u32(terrain, 0xb8);
+    const l = this.ptr.at(terrain.block, terrain.offset + 0xb4);
+    if (!l || n > 64) return [];
+    return this.ptr.array(l.block, l.offset, n).map((t) => (t ? this.entryAt(t) : undefined));
+  }
+
+  /** Texture slots of a material's four stages (undefined: stage unused). */
+  stages(m: Entry): (TextureSlot | undefined)[] {
+    return this.ptr.array(m.block, m.offset + 0x6c, 4).map((t) => {
+      if (!t) return undefined;
+      return readSlot(this.g, t.block, this.g.block(t.block), t.offset, this.texData) ?? undefined;
+    });
+  }
+}
+
+/** The run of material records that follows a record in its block. */
+export function materialRun(g: Group, after: Entry): Entry[] {
+  const es = g.sortedIn(after.block);
+  let k = es.findIndex((e) => e.index === after.index) + 1;
+  while (k < es.length && es[k].type !== T.material) k++;
+  const run: Entry[] = [];
+  for (; k < es.length && es[k].type === T.material; k++) run.push(es[k]);
+  return run;
 }

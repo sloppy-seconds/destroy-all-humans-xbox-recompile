@@ -77,7 +77,8 @@ export function chainSize(f: PixelFormat, w: number, h: number, levels: number):
   return s;
 }
 
-function readSlot(g: Group, block: number, b: Uint8Array, o: number, data: Set<number>): TextureSlot | null {
+/** The slot at `o` in block `block` (bytes `b`), if one is there and names an entry of `data`. */
+export function readSlot(g: Group, block: number, b: Uint8Array, o: number, data: Set<number>): TextureSlot | null {
   if (o + SLOT_SIZE > b.length) return null;
   const dv = new DataView(b.buffer, b.byteOffset + o, SLOT_SIZE);
   const w = (i: number) => dv.getUint32(4 * i, true);
