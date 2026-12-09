@@ -16,9 +16,10 @@
 #   * unary minus as 0 - x; the MSVC CRT's number <-> text and float -> int
 #                                                            -> tools/lua4_game_patch.sh
 #                                                               + csrc/msvc_crt.c
-# The last line is what the game measurably does differently from stock 4.0
-# (docs/lua-vm-validation.md). Not reproduced: the math library under the x87 at
-# single precision (cos(60) is 0.49999997 in the game).
+#   * the math library as the x87 computes it at 24-bit precision
+#                                                            -> csrc/x87_math.c
+# The last two lines are what the game measurably does differently from stock 4.0
+# (docs/lua-vm-validation.md, "Matching the game").
 # The shim also hooks lua_error (-Dlua_error=... on ldo.c) to record each error's
 # message for the host; stock behaviour is unchanged.
 #
@@ -80,6 +81,7 @@ for f in $CORE $LIBS; do
 done
 "$EMCC" -O2 -Wall $DEFS -I"$OUT/include" -I"$OUT/src" -c "$SHIM/lua4_shim.c" -o "$OUT/obj-wasm/lua4_shim.o"
 "$EMCC" -O2 -Wall -I"$OUT/include" -c "$SHIM/msvc_crt.c" -o "$OUT/obj-wasm/msvc_crt.o"
+"$EMCC" -O2 -Wall -ffp-contract=off -I"$OUT/include" -c "$SHIM/x87_math.c" -o "$OUT/obj-wasm/x87_math.o"
 
 EXPORTS=_malloc,_free,_lua4_open,_lua_close,_lua_gettop,_lua_settop,_lua_pushvalue,\
 _lua_insert,_lua_stackspace,_lua_type,_lua_tonumber,_lua_tostring,_lua_strlen,\
@@ -100,7 +102,7 @@ for f in $CORE $LIBS; do
   "$CC" -O2 -Wall $DEFS $(flags_for "$f" | sed 's/-Dlua_[a-z]*=[a-z0-9_]*//g') \
     -I"$OUT/include" -I"$OUT/src" -c "$(srcfile "$f")" -o "$OUT/obj-native/$f.o"
 done
-"$CC" -O2 -Wall $DEFS -I"$OUT/include" "$SHIM/native_runner.c" "$SHIM/msvc_crt.c" "$OUT"/obj-native/*.o -lm \
+"$CC" -O2 -Wall -ffp-contract=off $DEFS -I"$OUT/include" "$SHIM/native_runner.c" "$SHIM/msvc_crt.c" "$SHIM/x87_math.c" "$OUT"/obj-native/*.o -lm \
   -o "$OUT/lua4native"
 
 ls -l "$OUT/lua4.mjs" "$OUT/lua4.wasm" "$OUT/lua4native" | awk '{print $5, $NF}'

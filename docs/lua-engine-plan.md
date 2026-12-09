@@ -71,10 +71,11 @@ reasons, and `docs/lua-vm-validation.md` gives a verdict.
   API, `lua_ref`/`lua_getref`, C closures that trampoline into JS host functions). Its
   sources live in `web/lua4/`.
 - **The TS wrapper** (`web/lua4/src/`) implements the `VM` contract below.
-- **Match the game, not stock** (decided 2026-12-09): `tools/lua4_game_patch.sh` and
-  `web/lua4/csrc/msvc_crt.c` reproduce what the game measurably does differently
-  (unary minus, the MSVC CRT's number text, `strtod`, `_ftol`). Against the game's own
-  VM, 2 of 574 test lines still differ, both the `math` library at single precision
+- **Match the game, not stock** (decided 2026-12-09): `tools/lua4_game_patch.sh`,
+  `web/lua4/csrc/msvc_crt.c` and `x87_math.c` reproduce what the game measurably does
+  differently (unary minus, the MSVC CRT's number text, `strtod`, `_ftol`, the math
+  library on the x87 at single precision). Against the game's own VM, 2 of 1,474 test
+  lines differ, both a bug in the recompiled game's `fmod`
   (`docs/lua-vm-validation.md`, "Matching the game").
 
 **Done when:**

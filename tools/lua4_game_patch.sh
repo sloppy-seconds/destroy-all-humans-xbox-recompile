@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Make a copy of the Lua 4.0 source behave as the game's VM does, where it differs
 # from stock (docs/lua-vm-validation.md, "Matching the game"). Edits <dir>/src and
-# <dir>/include in place; link web/lua4/csrc/msvc_crt.c with the result.
+# <dir>/include in place.
 #
 #   tools/lua4_game_patch.sh <copied lua-4.0 dir, holding src/ and include/>
 #
@@ -9,6 +9,8 @@
 #   * number <-> text through the game's CRT: msvc_sprintf, msvc_strtod
 #   * float -> int through the game's _ftol (64-bit truncate, low 32 bits), and
 #     lua_getn's SSE cvttss2si
+#   * the math library as the x87 computes it at 24-bit precision
+# Link web/lua4/csrc/msvc_crt.c and x87_math.c with the result.
 # Every edit is checked to apply exactly once.
 set -euo pipefail
 D=${1:?lua-4.0 dir}
@@ -41,4 +43,40 @@ edit src/lib/lstrlib.c 's/(unsigned int)luaL_check_number(L, arg)/(unsigned int)
 sed -i 's/\bsprintf(buff, form,/msvc_sprintf(buff, form,/' "$D/src/lib/lstrlib.c"
 [ "$(grep -c 'msvc_sprintf(buff, form,' "$D/src/lib/lstrlib.c")" = 4 ]
 [ "$(grep -c 'msvc_ftol(luaL_' "$D/include/lauxlib.h")" = 4 ]
+# the math library, op by op as the game runs it on the x87 (csrc/x87_math.c)
+mathfn () {   # old call, new call: one occurrence, as lua_pushnumber's argument
+  edit src/lib/lmathlib.c "s|lua_pushnumber(L, $(printf '%s' "$1" | sed 's/[][\\.*^$|]/\\&/g'));|lua_pushnumber(L, $2);|" "lua_pushnumber(L, $1);"
+}
+mathfn 'sin(TORAD(luaL_check_number(L, 1)))' \
+  'x87_sin(luaL_check_number(L, 1))'
+mathfn 'cos(TORAD(luaL_check_number(L, 1)))' \
+  'x87_cos(luaL_check_number(L, 1))'
+mathfn 'tan(TORAD(luaL_check_number(L, 1)))' \
+  'x87_tan(luaL_check_number(L, 1))'
+mathfn 'FROMRAD(asin(luaL_check_number(L, 1)))' \
+  'x87_asin(luaL_check_number(L, 1))'
+mathfn 'FROMRAD(acos(luaL_check_number(L, 1)))' \
+  'x87_acos(luaL_check_number(L, 1))'
+mathfn 'FROMRAD(atan(luaL_check_number(L, 1)))' \
+  'x87_atan(luaL_check_number(L, 1))'
+mathfn 'FROMRAD(atan2(luaL_check_number(L, 1), luaL_check_number(L, 2)))' \
+  'x87_atan2(luaL_check_number(L, 1), luaL_check_number(L, 2))'
+mathfn 'fmod(luaL_check_number(L, 1), luaL_check_number(L, 2))' \
+  'x87_mod(luaL_check_number(L, 1), luaL_check_number(L, 2))'
+mathfn 'sqrt(luaL_check_number(L, 1))' \
+  'x87_sqrt(luaL_check_number(L, 1))'
+mathfn 'pow(luaL_check_number(L, 1), luaL_check_number(L, 2))' \
+  'x87_pow(luaL_check_number(L, 1), luaL_check_number(L, 2))'
+mathfn 'log(luaL_check_number(L, 1))' \
+  'x87_log(luaL_check_number(L, 1))'
+mathfn 'log10(luaL_check_number(L, 1))' \
+  'x87_log10(luaL_check_number(L, 1))'
+mathfn 'exp(luaL_check_number(L, 1))' \
+  'x87_exp(luaL_check_number(L, 1))'
+mathfn 'luaL_check_number(L, 1)/RADIANS_PER_DEGREE' \
+  'x87_deg(luaL_check_number(L, 1))'
+mathfn 'luaL_check_number(L, 1)*RADIANS_PER_DEGREE' \
+  'x87_rad(luaL_check_number(L, 1))'
+[ "$(grep -c 'lua_pushnumber(L, x87_' "$D/src/lib/lmathlib.c")" = 15 ]
+sed -i 's|^#include "lauxlib.h"|#include "lauxlib.h"\n#include "msvc_crt.h"|' "$D/src/lib/lmathlib.c"
 cp "$CSRC/msvc_crt.h" "$D/include/"

@@ -10,10 +10,9 @@
 # base, string, math.
 #
 # GAME=1 builds build/lua4_native_game/lua4_harness instead: the same, plus
-# tools/lua4_game_patch.sh and web/lua4/csrc/msvc_crt.c, i.e. the VM as the game
-# has it (unary minus, the MSVC CRT's number text and float -> int). Its output
-# should equal the game's line for line, except the math library (x87 at single
-# precision, docs/lua-vm-validation.md).
+# tools/lua4_game_patch.sh, web/lua4/csrc/msvc_crt.c and x87_math.c, i.e. the VM as
+# the game has it (unary minus, the MSVC CRT's number text and float -> int, the math
+# library on the x87). Its output should equal the game's line for line.
 set -euo pipefail
 PROJ=$(cd "$(dirname "$0")/../.." && pwd)
 SHA=b476abc737bf82781cb215e59a259bf23adbdc82425907b51f37ba29c0e71337
@@ -52,6 +51,6 @@ for f in "$SRC"/src/*.c "$SRC"/src/lib/lauxlib.c "$SRC"/src/lib/lbaselib.c \
   $CC $CFLAGS -c "$f" -o "$OUT/obj/$(basename "${f%.c}").o"
 done
 EXTRA=""
-[ "$GAME" = 1 ] && EXTRA="$PROJ/web/lua4/csrc/msvc_crt.c"
+[ "$GAME" = 1 ] && EXTRA="$PROJ/web/lua4/csrc/msvc_crt.c $PROJ/web/lua4/csrc/x87_math.c"
 $CC $CFLAGS "$PROJ/tools/lua4_native_harness/harness.c" $EXTRA "$OUT"/obj/*.o -lm -o "$OUT/lua4_harness"
 echo "$OUT/lua4_harness"

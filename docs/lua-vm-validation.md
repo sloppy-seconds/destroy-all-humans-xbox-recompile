@@ -297,6 +297,7 @@ These were written for this test. They contain nothing from the game.
 | `07_errors.lua` | 21 runtime errors through `call`, with the messages `ldebug` builds (variable names, types). Parse errors through `dostring`. `_ERRORMESSAGE` capture |
 | `08_gc.lua` | `collectgarbage`, survival of referenced objects, strings after collection, `gcinfo` with a threshold, tables emptied and collected |
 | `09_crt.lua` | the C runtime seen from Lua, with the text made inside Lua (`tostring`, `..`, `format`): inf/NaN/`-0`, three-digit exponents, `%e %f %g` with flags, width and precision, `tonumber` edge cases (hex, `inf`, `1d5`, overflow), float-to-int in `format("%x")`, `getn`, `strsub`, and the `next` order of large number keys |
+| `10`-`18_math_*.lua` | the `math` library: every function on a sweep of inputs, sin/cos across angles, `exp` and `^` across their range, and the edges (asin outside [-1, 1], `0 ^ -1`, `mod(5, 0)`, ...). About 150 values per file: the game's Lua heap holds no more than a few hundred per test |
 | `99_postlude.lua` | turns `R` into one string `OUT`. Each number is written exactly (`mantissa*2^exp` through `frexp`, with `nan`/`inf`/`-0` spelled out) and also as `tostring` |
 
 Statically (`luac -l`), the 8 programs together contain all 49 opcodes.
@@ -375,12 +376,12 @@ the 21 error messages and the parse errors, and the GC test.
 ## Matching the game (2026-12-09)
 
 The wasm VM is built to behave as the game's VM, not as stock 4.0. Everything the game
-does differently, apart from the `math` library, is reproduced by
-`tools/lua4_game_patch.sh` (source edits, each checked to apply once) and
-`web/lua4/csrc/msvc_crt.c`. `GAME=1 tools/lua4_native_harness/build.sh` builds the
+measurably does differently is reproduced by `tools/lua4_game_patch.sh` (source edits,
+each checked to apply once), `web/lua4/csrc/msvc_crt.c` and `web/lua4/csrc/x87_math.c`. `GAME=1 tools/lua4_native_harness/build.sh` builds the
 harness the same way, and `run.sh` diffs it against the game as a second result.
 
-What the game does, all measured on its own VM through `DAH_LUA_SELFTEST`:
+What the game does, all measured on its own VM through `DAH_LUA_SELFTEST` (and, for
+the math library, read from its instructions):
 
 | | game | stock 4.0 on glibc |
 |---|---|---|
@@ -393,25 +394,42 @@ What the game does, all measured on its own VM through `DAH_LUA_SELFTEST`:
 | `tonumber` | decimal only: `"0x10"`, `"inf"`, `"nan"` are nil; `d`/`D` is an exponent letter, `"1d5"` is 100000 | hex, inf, nan accepted; `1d5` rejected |
 | float to int | the CRT's `_ftol` (`0x139AF0`): truncate to 64 bits, keep the low 32 (`format("%x", 3e9)` is `b2d05e00`; NaN gives 0). Used by `luaL_check_int`/`long`, `format`'s `%d %x %o %u`, the hash of a number key. `lua_getn` alone uses SSE `cvttss2si` (`INT_MIN` out of range) | C cast: undefined out of range |
 
-**Result:** the game-configured harness against the game, 9 programs, 574 lines:
-**2 differ**, both the `math` library (`cos(60)`, `acos(0.5)`). The wasm build and its
-native twin are byte-identical on the same programs (`web/lua4`, 11 of 11 files), and
-the headless engine on it runs each of the 7 mission groups for 1,800 frames with
-0 Lua errors (progress seeded from the player's own save).
+| `math` library | `lmathlib` on the x87 under control word `0x003F`: `fadd/fsub/fmul/fdiv/fsqrt` round to 24 bits, the transcendentals do not, and the CRT's `asin`/`acos`/`pow` keep those precision bits (`0x13F551`). The degree constants are a float (`0.017453292`, `57.29578`) for `sin cos tan rad deg` and the double `57.295777918682` (180 over pi rounded to float) for `asin acos atan atan2`; `exp` is inline (`fldl2e; frndint; f2xm1; fscale`), `pow` is `2^(y log2 x)` (`0x13B5D8`, `0x13F53C`). `cos(60)` is `0.49999997`, `acos(0.5)` is `59.999996` | libm in double, then rounded to float |
+| `mod` (`fmod`) | the CRT's two-argument dispatcher (`0x13F85C`) classifies x and y with `fxam` and only normal/normal reaches `fprem`: a zero x gives `+0`, a zero or infinite y gives NaN (C99: x for an infinite y) | C99 |
+
+`web/lua4/csrc/x87_math.c` computes each `lmathlib` function the way the game's
+instructions do, under xboxrecomp's x87 model (registers as doubles, `RECOMP_FP_PC`
+rounding, `fsin`/`fcos` with the hardware's 66-bit pi), which is also what the
+reference below runs on. The console's 64-bit registers can differ from that model
+when a result sits within a rounding of a float midpoint; not measured.
+
+**Result:** the game-configured harness against the game, 18 programs (`10`-`18` are
+the math library: each function on 30 inputs, sin/cos on 54 angles, `exp` and `^`
+across their range, and the edges), 1,474 lines: **2 differ**, and both are a bug in
+the recompiled game, below. A further sweep of 3,000 pseudo-random math results (not
+committed) is identical. The wasm build and its native twin are byte-identical on the
+same programs (`web/lua4`, 20 of 20 files), and the headless engine on it runs each of
+the 7 mission groups for 1,800 frames with 0 Lua errors (progress seeded from the
+player's own save).
+
+**A bug in the recompiled game: `mod(0, y)` is `y`, `mod(x, 0)` is `0`.** The `fmod`
+dispatcher ends in `jmp [table + 4 * index]`. Two of its targets, `0x13F420` (`fldz`,
+for a zero x) and `0x13F4C2` (the NaN result, for a zero or infinite y), are not in the
+recompiler's function table, so the jump resolves to nothing and returns with y still
+in `st0`. The runtime says so: `[ICALL] Failed to resolve VA 0x0013F420` and
+`0x0013F4C2`. `0x13F459` and `0x13F483` (NaN arguments) are probably missing too.
+The wasm VM follows the CRT, not the bug. The fix is on the recompiler side: those
+addresses as function seeds, then a re-lift.
 
 **Not reproduced:**
 
-- **The `math` library at single precision.** The game runs `lmathlib` on the x87
-  with control word `0x003F`, so the intermediate `+ - * / sqrt` round to 24 bits
-  (`TORAD(60)` rounds before `cos` does). Matching it means reading the CRT's math
-  routines in the XBE and rounding where the x87 does. Not started.
 - **The sign of a NaN in wasm.** The wasm spec leaves it to the host; on x86 hosts it
   is the game's (negative), on ARM it can be positive, which turns `-1.#IND` into
   `1.#QNAN`.
 
 ### Consequences for Phase 2 (wasm)
 
-*Written before "Matching the game" above, which supersedes the first two points.*
+*Written before "Matching the game" above, which supersedes it.*
 
 - **To be the game's VM bit for bit,** the wasm build needs only one change to the 4.0
   source: compile `OP_MINUS` as `0 - x` (`nvalue(top-1) = 0 - nvalue(top-1)`). The rest

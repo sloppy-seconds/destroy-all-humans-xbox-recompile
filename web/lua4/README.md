@@ -37,7 +37,7 @@ Tests:
 | `math` without `random`/`randomseed` | the build deletes those two entries from `lmathlib.c`'s table |
 | unary minus compiled as `0 - x` | `tools/lua4_game_patch.sh` edits `OP_MINUS`, `OP_PUSHNEGNUM` |
 | the MSVC CRT's number text (`1e+020`, 17 digits rounded half-up, `1.#INF`, unsigned zero), `strtod` (no hex/inf/nan, `1d5`), `_ftol` | `csrc/msvc_crt.c`, wired in by the same patch |
-| `math` on the x87 at single precision | **not matched**: double precision here (`cos(60)` is 0.5, the game's 0.49999997) |
+| `math` on the x87 at single precision (`cos(60)` is 0.49999997), the CRT's `fmod` cases | `csrc/x87_math.c`: each function op by op as the game's instructions run it |
 | `print`, `_ALERT` go to a no-op | stock code, output to `hooks.print` (one call per `print`, no newline) / `hooks.alert` |
 | `lstate.c` `errormessage` to a game function | to `hooks.error`; as in stock Lua, the base library replaces it with its own `_ERRORMESSAGE` (which formats and calls `_ALERT`), so it is reached only before that |
 | `lua_dofile` reads a buffer from a file hook | `hooks.loadFile(name)` returns the bytes, parsed as `lua_dobuffer(..., "@" .. name)` |
