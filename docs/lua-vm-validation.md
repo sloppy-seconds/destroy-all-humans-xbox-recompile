@@ -296,6 +296,7 @@ These were written for this test. They contain nothing from the game.
 | `06_closures.lua` | counters with upvalues, recursion, `%` upvalues in loops, `call`, `dostring` with results and with a syntax error, deep recursion |
 | `07_errors.lua` | 21 runtime errors through `call`, with the messages `ldebug` builds (variable names, types). Parse errors through `dostring`. `_ERRORMESSAGE` capture |
 | `08_gc.lua` | `collectgarbage`, survival of referenced objects, strings after collection, `gcinfo` with a threshold, tables emptied and collected |
+| `09_crt.lua` | the C runtime seen from Lua, with the text made inside Lua (`tostring`, `..`, `format`): inf/NaN/`-0`, three-digit exponents, `%e %f %g` with flags, width and precision, `tonumber` edge cases (hex, `inf`, `1d5`, overflow), float-to-int in `format("%x")`, `getn`, `strsub`, and the `next` order of large number keys |
 | `99_postlude.lua` | turns `R` into one string `OUT`. Each number is written exactly (`mantissa*2^exp` through `frexp`, with `nan`/`inf`/`-0` spelled out) and also as `tostring` |
 
 Statically (`luac -l`), the 8 programs together contain all 49 opcodes.
@@ -371,7 +372,46 @@ the 21 error messages and the parse errors, and the GC test.
   userdata keys was not compared. Their hash is the address, which differs from run
   to run and between platforms anyway.
 
+## Matching the game (2026-12-09)
+
+The wasm VM is built to behave as the game's VM, not as stock 4.0. Everything the game
+does differently, apart from the `math` library, is reproduced by
+`tools/lua4_game_patch.sh` (source edits, each checked to apply once) and
+`web/lua4/csrc/msvc_crt.c`. `GAME=1 tools/lua4_native_harness/build.sh` builds the
+harness the same way, and `run.sh` diffs it against the game as a second result.
+
+What the game does, all measured on its own VM through `DAH_LUA_SELFTEST`:
+
+| | game | stock 4.0 on glibc |
+|---|---|---|
+| unary minus | `0 - x`: `-(0)` is `0`, a NaN keeps its sign | `-x` |
+| exponents | at least three digits: `1e+020`, `1.5e-007` | `1e+20` |
+| digits | 17 significant digits, then rounded half-up to the precision asked: `%.16g` of `367.93292236328125` is `...813`. 157 of a 4,000-float sweep differ from a correctly rounded `printf`; `msvc_crt.c` gives the game's text for all 4,000 | correctly rounded, half-even |
+| `%f` of a large number | 17 significant digits, then zeros: `100000002004087730000.000000` | exact |
+| inf, NaN | `1.#INF`, `-1.#INF`, `-1.#IND` (the x87 indefinite, which `0/0` gives), `1.#QNAN`; run through the same rounding, so `%e` of inf is `1.#INF00e+000` and `%.3f` is `1.#IO` | `inf`, `-nan` |
+| zero | printed without its sign: `tostring(0 * -1)` is `0` | `-0` |
+| `tonumber` | decimal only: `"0x10"`, `"inf"`, `"nan"` are nil; `d`/`D` is an exponent letter, `"1d5"` is 100000 | hex, inf, nan accepted; `1d5` rejected |
+| float to int | the CRT's `_ftol` (`0x139AF0`): truncate to 64 bits, keep the low 32 (`format("%x", 3e9)` is `b2d05e00`; NaN gives 0). Used by `luaL_check_int`/`long`, `format`'s `%d %x %o %u`, the hash of a number key. `lua_getn` alone uses SSE `cvttss2si` (`INT_MIN` out of range) | C cast: undefined out of range |
+
+**Result:** the game-configured harness against the game, 9 programs, 574 lines:
+**2 differ**, both the `math` library (`cos(60)`, `acos(0.5)`). The wasm build and its
+native twin are byte-identical on the same programs (`web/lua4`, 11 of 11 files), and
+the headless engine on it runs each of the 7 mission groups for 1,800 frames with
+0 Lua errors (progress seeded from the player's own save).
+
+**Not reproduced:**
+
+- **The `math` library at single precision.** The game runs `lmathlib` on the x87
+  with control word `0x003F`, so the intermediate `+ - * / sqrt` round to 24 bits
+  (`TORAD(60)` rounds before `cos` does). Matching it means reading the CRT's math
+  routines in the XBE and rounding where the x87 does. Not started.
+- **The sign of a NaN in wasm.** The wasm spec leaves it to the host; on x86 hosts it
+  is the game's (negative), on ARM it can be positive, which turns `-1.#IND` into
+  `1.#QNAN`.
+
 ### Consequences for Phase 2 (wasm)
+
+*Written before "Matching the game" above, which supersedes the first two points.*
 
 - **To be the game's VM bit for bit,** the wasm build needs only one change to the 4.0
   source: compile `OP_MINUS` as `0 - x` (`nvalue(top-1) = 0 - nvalue(top-1)`). The rest
