@@ -9,6 +9,7 @@ import { geometryBuffer, attributes, stripToList } from "../../assets/src/geomet
 import { type TextureSlot, pixelFormat, levels, decodeLevel, textureData } from "../../assets/src/texture.ts";
 import type { Materials } from "../../assets/src/material.ts";
 import { instances } from "../../assets/src/instances.ts";
+import { skinSections, hierarchyMaterials } from "../../assets/src/skin.ts";
 
 /** A slot's texture as a three.js texture, every mip level decoded to RGBA8. */
 export function texture(g: Group, s: TextureSlot): THREE.DataTexture | null {
@@ -146,4 +147,33 @@ export function mesh(g: Group, e: Entry, mats?: Materials, tex?: TextureCache): 
       : new THREE.MeshLambertMaterial({ color: 0x9a9a9a, side: THREE.DoubleSide });
   });
   return new THREE.Mesh(geo, out);
+}
+
+/** A skin at its rest pose (positions as stored; the bones are not applied): one
+ *  mesh per section, a three.js group per batch, textured from the skin's own
+ *  material list. */
+export function skinned(g: Group, e: Entry, mats: Materials, tex: TextureCache): THREE.Object3D | null {
+  const secs = skinSections(g, mats.ptr, e);
+  if (!secs) return null;
+  const list = hierarchyMaterials(g, mats.ptr, e).map((t) => (t ? mats.entryAt(t) : undefined));
+  const out = new THREE.Group();
+  for (const s of secs) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(s.position, 3));
+    geo.setAttribute("normal", new THREE.BufferAttribute(s.normal, 3));
+    geo.setAttribute("uv", new THREE.BufferAttribute(s.uv, 2));
+    const all: number[] = [], ms: THREE.Material[] = [];
+    for (const b of s.batches) {
+      const tri = stripToList(s.indices.subarray(b.indexStart, b.indexStart + b.indexCount));
+      geo.addGroup(all.length, tri.length, ms.length);
+      for (const i of tri) all.push(i);
+      const me = list[b.material];
+      const slot = me && mats.stages(me)[0];
+      const map = slot ? tex.get(slot) : null;
+      ms.push(new THREE.MeshBasicMaterial({ map, color: map ? 0xffffff : 0x999999, side: THREE.DoubleSide, alphaTest: 0.5 }));
+    }
+    geo.setIndex(all);
+    out.add(new THREE.Mesh(geo, ms));
+  }
+  return out;
 }

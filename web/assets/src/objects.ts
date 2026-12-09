@@ -72,3 +72,87 @@ export function lodTop(g: Group, p: Pointers, lod: Entry): Entry | undefined {
   if (!first) return undefined;
   return g.sortedIn(first.block).find((e) => e.offset === first.offset);
 }
+
+/** A 4x4 matrix, row-major, column vectors (three.js `Matrix4.set` order). */
+export type Mat4 = number[];
+
+const mul = (a: Mat4, b: Mat4): Mat4 => {
+  const o = new Array<number>(16).fill(0);
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) for (let k = 0; k < 4; k++) o[r * 4 + c] += a[r * 4 + k] * b[k * 4 + c];
+  return o;
+};
+
+/** Translation, rotation (unit quaternion x y z w), uniform scale. */
+export function trs(p: readonly number[], q: readonly number[], s: number): Mat4 {
+  const [x, y, z, w] = q;
+  return [
+    (1 - 2 * (y * y + z * z)) * s, 2 * (x * y - z * w) * s, 2 * (x * z + y * w) * s, p[0],
+    2 * (x * y + z * w) * s, (1 - 2 * (x * x + z * z)) * s, 2 * (y * z - x * w) * s, p[1],
+    2 * (x * z - y * w) * s, 2 * (y * z + x * w) * s, (1 - 2 * (x * x + y * y)) * s, p[2],
+    0, 0, 0, 1,
+  ];
+}
+
+/** One node of a model's or skin's hierarchy (record at model +0xC0; nodes are 56
+ *  bytes from its +0x08 pointer, count in the low half of its +0x0C). */
+export interface HNode {
+  readonly name: number;
+  readonly parent: number;   // a node name, 0 for the root
+  readonly local: Mat4;      // position +0x14, quaternion +0x20, scale +0x30 (-1 mirrors)
+}
+
+export function hierarchy(g: Group, p: Pointers, rec: Entry): HNode[] {
+  const h = p.at(rec.block, rec.offset + 0xc0);
+  if (!h) return [];
+  const hv = view(g, h.block);
+  const n = hv.getUint32(h.offset + 0xc, true) & 0xffff;
+  const arr = p.at(h.block, h.offset + 8);
+  if (!arr || n > 512) return [];
+  const av = view(g, arr.block);
+  const out: HNode[] = [];
+  for (let i = 0; i < n; i++) {
+    const o = arr.offset + 0x38 * i;
+    const f = (x: number) => av.getFloat32(o + x, true);
+    out.push({
+      name: av.getUint32(o + 4, true), parent: av.getUint32(o + 8, true),
+      local: trs([f(0x14), f(0x18), f(0x1c)], [f(0x20), f(0x24), f(0x28), f(0x2c)], f(0x30)),
+    });
+  }
+  return out;
+}
+
+/** Each node's transform relative to the model (the chain of parents' locals). */
+export function poses(nodes: readonly HNode[]): Mat4[] {
+  const index = new Map(nodes.map((nd, i) => [nd.name, i]));
+  const done: (Mat4 | undefined)[] = [];
+  const pose = (i: number, depth: number): Mat4 => {
+    if (done[i]) return done[i]!;
+    const pi = nodes[i].parent ? index.get(nodes[i].parent) : undefined;
+    const m = pi === undefined || pi === i || depth > 64 ? nodes[i].local : mul(pose(pi, depth + 1), nodes[i].local);
+    return (done[i] = m);
+  };
+  return nodes.map((_, i) => pose(i, 0));
+}
+
+/** A model's parts (model +0xC4, 8-byte items: node index, mesh; count +0xC8), each
+ *  with its rest pose relative to the object. */
+export function modelParts(g: Group, p: Pointers, model: Entry): { mesh: Entry; pose: Mat4 }[] {
+  const ps = poses(hierarchy(g, p, model));
+  const list = p.at(model.block, model.offset + 0xc4);
+  const n = view(g, model.block).getUint32(model.offset + 0xc8, true);
+  if (!list || n > 512) return [];
+  const lv = view(g, list.block);
+  const out: { mesh: Entry; pose: Mat4 }[] = [];
+  for (let i = 0; i < n; i++) {
+    const node = lv.getUint32(list.offset + 8 * i, true);
+    const m = p.at(list.block, list.offset + 8 * i + 4);
+    const mesh = m && g.sortedIn(m.block).find((e) => e.offset === m.offset);
+    if (mesh && ps[node]) out.push({ mesh, pose: ps[node] });
+  }
+  return out;
+}
+
+function view(g: Group, block: number): DataView {
+  const b = g.block(block);
+  return new DataView(b.buffer, b.byteOffset, b.byteLength);
+}

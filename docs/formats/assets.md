@@ -321,6 +321,58 @@ farm route (150 s, 0 `Warning:` lines):
   659 (scenery), a `model` for 65 and a `skin` for 84. Other levels have types with no
   `Lod` (union 397), not yet looked at.
 
+### Models
+
+A `model` (`0x2C84BEFF`, 208 bytes) is rigid parts on a node hierarchy: vehicles,
+tanks, carts and the like.
+
+- `+0xC4` its parts, 8-byte items: a node index, a relocated pointer to a `mesh`;
+  `+0xC8` the count.
+- `+0xC0` the hierarchy record: `+0x08` its nodes, the low half of `+0x0C` their
+  count; four (pointer, count) lists at `+0x18`, `+0x20`, `+0x28`, `+0x30` (the last
+  is the material list).
+- A node, 56 bytes: `0xE3554C44`, its name, its parent's, its first child's and its
+  next sibling's names (0 for none), position (3 f32) at `+0x14`, a unit quaternion
+  (x y z w, f32) at `+0x20`, a scale at `+0x30` (`-1` with a 180-degree turn: a
+  mirrored part).
+- A part's pose is its node's chain of parents (`objects.ts`, `modelParts`).
+
+All 101 nodes of the farm's 8 models have a unit quaternion. Drawn this way, every
+farm vehicle assembles: wheels in the wheel wells, beds and tarps in place.
+**Not checked against the game's draws**: the parts are built at load (`0x0F71D0`
+reads the parts list once per object), and their per-frame draws are not reached by
+the scene hooks, which see indirect calls only. The large flat quads at the lamps are
+glow sprites whose blending is not decoded.
+
+### Skins
+
+A `skin` (`0x7C6FF505`, 212 bytes) is a skinned character or animal. Its class's load
+method is `0x0F0B50` (vtable `0x234220`, factory `0x0E1290`).
+
+- `+0xC0` its skeleton, the same hierarchy record as a model's (38 nodes for a cow);
+  `+0x30` there is its material list.
+- `+0xC4` a hash table (a mask, then (name, pointer) pairs) of animations.
+- `+0xC8` names its geometry, a record of kind `0x72C7D314` at the start of its own
+  block; `+0xCC` the number of sections. (10 farm skins carry `0xFFFFFFFF` there and
+  name something of kind `0x72C33FC2` at `+0xD0`, registered as a D3D resource; none
+  is an object's top detail.)
+- Section headers, 32 bytes each from the start of that record, pointers relocated
+  through the block's own table: `+0x00` vertices, `+0x04` indices (u16, one strip),
+  `+0x08` a second stream (some sections, not read), `+0x10` vertex count, `+0x14`
+  index count, `+0x18` stride (u16, 40), `+0x1A` batch count, `+0x1C` the batches.
+- Vertex, 40 bytes: position 3 f32, normal 3 f32, 4 weight bytes (sum 254 or 255),
+  4 bone bytes (multiples of 6: palette register offsets, not yet read), uv 2 f32.
+- Batch, 142 bytes: a bone count, up to 32 (node, palette slot) u16 pairs, then six
+  u16: vertex start, vertex count, index start, index count, primitives, material.
+- A Lod's lower-detail skins have no hierarchy of their own (`+0xC0` none): they use
+  the top skin's, whose material list covers every index they use.
+
+Checked on disc (`web/assets/src/skin.ts`): farm 45, santa 48, area42 32 skins with
+geometry; in each, the batches tile the strip exactly, every index is below the
+vertex count, every vertex's weights sum to 1, and every material index fits the
+list. The viewer draws them at their rest pose (arms out); posing them from the
+skeleton and the animations is not done, and the bone bytes are not read.
+
 Other records seen on the way:
 - The scripts do **not** spawn objects: the farm route's 147,045 binding calls include
   no `Spawn` / `SpawnType`.
@@ -330,8 +382,9 @@ Other records seen on the way:
 
 ## Not yet known
 
-- **Objects**: the words at +0x04..+0x0C and after +0x28; the types with no `Lod`;
-  drawing `model` and `skin` objects.
+- **Objects**: the words at +0x04..+0x0C and after +0x28; the types with no `Lod`.
+- **Models**: part placement against the game's draws (the hooks do not reach them).
+- **Skins**: the bone bytes, the second vertex stream, animations, the `+0xD0` kind.
 - **The 31 part lists** the run rule misses: the caller's list is not on the part.
 - **Terrain passes**: the blend and combiner setup of passes after the first.
-- **`skin`**, the stride-20 layout, slot words 4, 5 and 8, the 6 oddly sized textures.
+- The stride-20 layout, slot words 4, 5 and 8, the 6 oddly sized textures.

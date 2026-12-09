@@ -6,8 +6,8 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { type Disc, servedDisc, pickedDisc } from "./disc.ts";
-import { objects, lodTop } from "../../assets/src/objects.ts";
-import { terrainPiece, mesh, texture, TextureCache, instanced } from "./build.ts";
+import { objects, lodTop, modelParts } from "../../assets/src/objects.ts";
+import { terrainPiece, mesh, texture, TextureCache, instanced, skinned } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
 import { T } from "../../assets/src/types.ts";
@@ -121,14 +121,29 @@ async function show() {
       const mk = new THREE.Mesh(new THREE.OctahedronGeometry(3), new THREE.MeshBasicMaterial({ color: 0xff9933, wireframe: true }));
       mk.position.copy(at); world.add(mk);
     }
-    // placed game objects: each type's Lod, its top-detail child (meshes only so far)
+    // placed game objects: each type's Lod, its top-detail child (meshes, models, skins at rest pose)
     const os = objects(g, mats.ptr);
     const built = new Map<number, THREE.Object3D | null>();
     let no = 0, nskip = 0;
     for (const ob of os) {
       const top = ob.lod && lodTop(g, mats.ptr, ob.lod);
-      if (!top || top.type !== T.mesh) { nskip++; continue; }
-      if (!built.has(top.index)) built.set(top.index, mesh(g, top, mats, tex));
+      if (!top || (top.type !== T.mesh && top.type !== T.model && top.type !== T.skin)) { nskip++; continue; }
+      if (!built.has(top.index)) {
+        if (top.type === T.mesh) built.set(top.index, mesh(g, top, mats, tex));
+        else if (top.type === T.skin) built.set(top.index, skinned(g, top, mats, tex));
+        else {
+          // a model: its parts at their nodes' rest poses
+          const grp = new THREE.Group();
+          for (const part of modelParts(g, mats.ptr, top)) {
+            const o = mesh(g, part.mesh, mats, tex);
+            if (!o) continue;
+            o.matrixAutoUpdate = false;
+            o.matrix.set(...(part.pose as [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number]));
+            grp.add(o);
+          }
+          built.set(top.index, grp.children.length ? grp : null);
+        }
+      }
       const proto = built.get(top.index);
       if (!proto) { nskip++; continue; }
       const o = proto.clone();
@@ -139,7 +154,7 @@ async function show() {
     }
     world.updateMatrixWorld(true);
     frame(world);
-    status(`${path}: ${os.length} objects, ${no} drawn (${nskip} actors and others not yet); ` +
+    status(`${path}: ${os.length} objects, ${no} drawn (${nskip} not decoded yet); ` +
            `${ps.length} placement entries: ${nt} terrain pieces, ${ni} instance sets` +
            (nm ? `, ${nm} meshes` : "") + (nx ? `; ${nx} not drawn (orange markers)` : "") +
            `.`);
