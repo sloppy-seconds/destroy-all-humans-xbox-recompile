@@ -28,6 +28,53 @@ Sources and limits:
 - **Script data** is counts only. Names that only the scripts define (their own
   libraries and tables) are counted, never listed: they are the game's content.
 
+## The Lua VM in the executable
+
+The game links **Lua 4.0**, the release of 2000-11-06, not the 4.0.1 bug-fix release:
+the executable carries the version string `Lua 4.0`. It is built with `float` numbers
+(`LUA_NUM_TYPE=float`, as the scripts' bytecode header also says). The VM is stock,
+apart from platform hooks, as far as the checks below reach. Compared on 2026-12-08
+against `lua-4.0.tar.gz` from lua.org (157,102 bytes, SHA-256
+`b476abc737bf82781cb215e59a259bf23adbdc82425907b51f37ba29c0e71337`,
+unpacked under `references/`, which is gitignored):
+
+- **The instruction set is Lua 4.0's.** `luaV_execute` (`0x196760`) decodes
+  `op = i & 0x3F` and switches through a 49-entry jump table (`0x197090`) with 49
+  distinct targets. Lua 4.0 has 49 opcodes (`OP_END` to `OP_CLOSURE`).
+- **The code is Lua 4.0's,** matched by content, not by layout:
+  - 290 source functions are matched to executable functions in `0x190AC0`-`0x19E4C0`.
+    The anchors are the API functions identified earlier, string literals unique to
+    one function, and the `{"name", function}` tables of the libraries. From those
+    the match spreads through each pair's calls, then fills gaps by source order.
+  - In the matched pairs, 639 of 730 source calls are found in the executable. The
+    rest are what MSVC's inlining explains.
+  - Each source file's functions keep their source order (221 of 244 consecutive
+    pairs). The files are laid out `lapi lauxlib ldebug lstate ldo lmathlib lstrlib
+    lbaselib lobject lvm ltm lstring ltable lmem lgc lfunc lcode llex lparser lundump
+    lzio`.
+  - The functions left unmatched sit where the source has unmatched functions of the
+    same file. None calls into the game, except the hooks below.
+- **Platform hooks,** where stock Lua uses the C library:
+
+  | stock | in the game |
+  |---|---|
+  | `realloc` / `free` in `luaM_realloc` | the game's allocator object `[0x28688C]` (`0x138C90`, `0x138CC0`, `0x138CF0`) |
+  | `print` and `_ALERT` write to `stdout` / `stderr` | both call `0x29B30`, which is `ret`: script output goes nowhere in the retail build |
+  | `errormessage` (`lstate.c`) writes to `stderr` | sends the text to a game output function through `[0x259784]` (`0x138D20`) |
+  | `lua_dofile` reads with `fopen` / `getc` | `0x192B90` calls a game open hook `[0x286890]` (it returns a buffer and its size), parses the buffer, then a close hook `[0x286894]` |
+
+- **Libraries:** the base library (35 of 35 functions), `string` (11 of 11) and `math`
+  are linked, but `math` lacks `random` and `randomseed` (the game registers a
+  `random` table of its own). The `io` and `debug` libraries are not linked: none of
+  their functions is registered and most of their strings are absent.
+- **Not checked:**
+  - opcode by opcode, that each handler does what Lua 4.0's does;
+  - the garbage collector (`lgc.c`), which has no strings or registration table to
+    anchor it (none of its 21 functions is matched).
+
+  Running the recompiled VM and a stock build side by side on the game's scripts
+  would settle both.
+
 ## How the engine registers a binding
 
 All registration goes through five methods of the engine's Lua-state wrapper. Each takes
@@ -119,22 +166,38 @@ It is static and path-insensitive: a read on any path counts, whichever branch a
 call would take.
 
 **Limits** (counts from the run on 2026-12-08):
-- **About 50 called bindings** (the summary has the current count) are called with more
-  arguments than the reads found. They are:
-  - arguments the engine really ignores: `camera.Attach` never reads argument 1;
-  - handlers reached only through a vtable the scan cannot resolve;
-  - index arithmetic the walk does not follow.
+- **Arguments not accounted for.** The summary counts the called bindings whose
+  scripts pass more arguments than the highest read found (20 in the run of
+  2026-12-08). Each was checked by hand: the engine ignores the extra arguments, or the
+  row pools several object kinds. None is an unfollowed read:
+  - **Ignored:** for each, every path of the case reaches `ret` without handing the
+    Lua state to code the walk did not interpret, and nothing it calls, two levels
+    deep, reads arguments through the global state. Examples: `camera.Attach` never
+    reads argument 1, `RemoveTagMarker` and `StartObjective` read one argument where
+    some call sites pass two, and `StopOneShot` reads none: its helper `0x1141C0`
+    reads a callback's results, not the binding's arguments.
+  - **Pooled:** a script call such as `x.SetParam(...)` does not say which object kind
+    `x` is, so per-object calls are counted by name across every group that registers
+    it. `<object>.SetParam` has three implementations; "seen 1-5" is their union.
+  - **Taught to the scan by hand:**
+    - `0x11C2A0` finds a script thread from an argument index given in `ecx`, reading
+      through the global state (`[0x286768] + 0x3048`), not the wrapper the walk
+      follows;
+    - `0x70D50`, `0x814B0` and `0x814E0` are optional reads (boolean, integer,
+      string) with a default;
+    - `camera.SetParam` calls the camera's `[vtable + 0x40]`, which is `0x4CA10`
+      (vtable `0x2298B0`).
+  - **Jumps across the function list's boundaries:** the recompiler's function list
+    starts a new function at some jump targets, so the walk follows a jump into
+    whichever body holds the target (a tail call, or the rest of a split compare tree).
+  - **Per-object dispatchers that keep the argument base in a register** (`0x83A50`:
+    `xor ebp, ebp` and `or ebp, -1` in the prologue, `add ebp, k` in each case) are
+    seeded from the prologue.
 
   Forwarders (`gui.display.Call`, `CallRemote`, `mission.Call`) are recognised: they
   copy the remaining arguments with `lua_pushvalue` in a loop, shown as
   `... any, passed on`.
 
-**Remote calls.** `CallRemote(target, func, ...)` (`0xF8E50` does the work) first
-offers `string_crc(func)` to the target's native handler (`[vtable + 0xC]`); if that
-declines, it fetches `func` from the target's own script table (a `lua_ref` at
-`+0x30`), pushes two context values and every argument from 3 on, and runs it with
-`lua_call(n, MULT_RET)`. The results come back to the caller. This is how one script
-reaches another's functions, and it is the most-called binding in the game.
 - **`(empty: does nothing)`:** the C function is `xor eax, eax; ret`. One such
   function, `0xC7CA0`, is registered under 14 names, among them `camera.Shake`,
   `camera.Reset`, `camera.EnableFreeLook`, `mission.Spawn`, `mission.DeleteTag` and
@@ -144,11 +207,20 @@ reaches another's functions, and it is the most-called binding in the game.
   registered (24 registrations, 19 names). Its dispatcher passes an unknown CRC down a
   chain of dispatchers, like a class hierarchy (`0x801C0`'s default path calls
   `0x81CC0`), and no link in the chain has a case for it. So these names do nothing in
-  the retail game. The scripts call two of them: 16 and 8 call sites.
+  the retail game. The scripts call two of them: 16 and 8 call sites. Checked directly
+  for those two by routing the CRC through the compare tree: it reaches the dispatcher's
+  `return 0` exit.
 - **A trailing `?` on a read:** the code tests for nil or absence first, so the argument
   is optional.
 - **`... type`:** a read whose index is computed at run time, normally a loop over the
   remaining arguments.
+
+**Remote calls.** `CallRemote(target, func, ...)` (`0xF8E50` does the work) first
+offers `string_crc(func)` to the target's native handler (`[vtable + 0xC]`); if that
+declines, it fetches `func` from the target's own script table (a `lua_ref` at
+`+0x30`), pushes two context values and every argument from 3 on, and runs it with
+`lua_call(n, MULT_RET)`. The results come back to the caller. This is how one script
+reaches another's functions, and it is the most-called binding in the game.
 
 ## What the most-called bindings do
 
@@ -163,7 +235,7 @@ and `_FALSE` 3 (the executable's own spelling).
 | binding | effect |
 |---|---|
 | `mission.StartObjective(name)` | no effect if no mission is active, the name is unknown, or the objective is already active. Otherwise `0x6DF10`: state becomes ACTIVE, the objective script's `Start` function runs, and event `0x84EBAEED` is raised on the objective |
-| `mission.StopObjective(name [, ok])` | acts only on an ACTIVE objective. `0x6DF50`: state becomes TRUE if `ok` is absent or non-nil, FALSE if `ok` is nil. Then the script's `Stop` runs, then `StopTrue` or `StopFalse`, then event `0xCC947FB7` is raised. Each handler gets a code argument: 2 when `ok` was absent, 3 when it was given |
+| `mission.StopObjective(name [, ok])` | acts only on an ACTIVE objective. `0x6DF50`: state becomes TRUE if `ok` is absent or non-nil, FALSE if `ok` is nil. Then the script's `Stop` runs, then `StopTrue` or `StopFalse`, then event `0xCC947FB7` is raised. Each handler gets the objective's table, then whatever the script passed after the name (and after `ok`): `0x6DF10` and `0x6DF50` take the first stack index to forward, 2 or 3, not a code for the handler (`docs/lua-boot-order.md`) |
 | `mission.GetActive()` | two results: the active mission's name (`+0x10`) and its script table (a `lua_ref` at `+0x5C`), or `nil, nil` |
 | `mission.Call(func, ...)` | calls `func` on the script object whose code is running now (below) |
 
@@ -403,18 +475,19 @@ keys, which no tool here should hold. A new engine can use its own container.
 |---|---|
 | `<object>.SetDamagableImmunity([obj,] on, kind)` | handled by the component at `0x105DE0`. `kind` is hashed and mapped to a number 0 to 9 by `0x1058E0`; an unknown name maps to 0, the same as kind 0. `0x18FB0(kind, on)` then sets bit `kind` of the object's immunity mask at `+0xD0` when `on` is non-nil (presumably clearing it otherwise). Two of the ten CRCs match strings in the executable: kind 2 is `powerup`, kind 3 is `DEACTIVATED` |
 | `<object>.GetID([obj])` | the integer at `+0x2C` of the object |
-| `<object>.SetParam(name, value...)` | in every implementation read, a switch on `string_crc(name)`: each case reads one or more numbers (sometimes an integer) and stores them in a tuning field. For the building group (`0x49B60`) it is `0x48FD0`: 25 parameters, written to the **global** destruction settings at `[0x25AB74]` (`+0x10` to `+0x7C`), not to the object. One name is in the executable: `gravity`, three numbers at `+0x18`. The group registered by `0x84BB0` uses `0x82660`, with at least 31 parameters stored in the object (`+0x58` to `+0x464`); the group registered by `0x11E400` uses `0x11DFE0`, with 12 (one, `debug`, is named). The counts are the first level of each compare tree. Unknown names do nothing |
+| `<object>.SetParam(name, value...)` | in every implementation read, a switch on `string_crc(name)`: each case reads one or more numbers (sometimes an integer) and stores them in a tuning field. For the building group (`0x49B60`) it is `0x48FD0`: 25 parameters, written to the **global** destruction settings at `[0x25AB74]` (`+0x10` to `+0x7C`), not to the object. One name is in the executable: `gravity`, three numbers at `+0x18`. The group registered by `0x84BB0` uses `0x82660`, with 86 parameters stored in the object (its compare tree continues at `0x82C66`, which the function list splits off); the group registered by `0x11E400` uses `0x11DFE0`, with 12 (one, `debug`, is named). Unknown names do nothing. The scripts set 23 distinct parameter names; hashed, each matches a case in one of these implementations or in `camera.SetParam` or `environment.SetParam`, so no script sets a parameter the engine lacks. The names themselves come from the scripts and are not listed here |
 
 **Radar** (`hud.radar`, the radar object at `[0x25B160]`).
 
 | binding | effect |
 |---|---|
-| `AddTag(tag, kind [, n [, flag]])` | adds an entry for `string_crc(tag)` with `string_crc(kind)` to a fixed-size list (`+0x24`; count `+0x2C`, capacity `+0x30`). Nothing happens if the tag is already listed or the list is full. `n` defaults to `FLT_MAX`, presumably a range; `flag` defaults to true (absent or non-nil). What they control is not traced |
+| `AddTag(tag, kind [, n [, flag]])` | adds an entry for `string_crc(tag)` with `string_crc(kind)` to a fixed-size list (`+0x24`; count `+0x2C`, capacity `+0x30`, set to 10 for each of the three lists by `0x061820`). Nothing happens if the tag is already listed or the list is full. `n` defaults to `FLT_MAX`, presumably a range; `flag` defaults to true (absent or non-nil). What they control is not traced |
 | `AddRegion(...)`, `AddGroup(...)` | the same four arguments, each into a list of its own (groups at `+0x48`) |
 | `RemoveTag(tag)`, `RemoveRegion`, `RemoveGroup` | remove the entry with that CRC |
 
-**Script threads** (the per-object group registered by `0x11C6E0`: `Start`, `Stop`,
-`Sleep`, `Wake`, `GetTime`, `IsRunning`, all dispatched by `0x11C4B0`). Lua 4.0 has no
+**Script threads** (the group registered by `0x11C6E0` into the global table `task`:
+`task.Start`, `Stop`, `Sleep`, `Wake`, `GetTime`, `IsRunning`, all dispatched by
+`0x11C4B0`). Lua 4.0 has no
 coroutines. A "thread" is a script function the engine keeps a record for, in a list at
 `[0x2867F0]` of 0x38-byte records (vtable `0x236A00`):
 
@@ -481,6 +554,11 @@ How to read the columns in the tables below:
   - for per-object bindings, `<any object table>.name(...)`, pooled by name across the
     object kinds that share it.
 
+  The "per-object" groups are not per object: each is a fixed, named global table
+  (`task`, `actor`, `player`, ...; the list is in `docs/lua-boot-order.md`), and a handle
+  passed as the optional first argument picks the instance. The scan does not yet
+  resolve those names, hence the pooling.
+
   Calls made through a local alias (`local g = graphics`) are missed.
 - **args seen:** argument counts at those call sites. `n+` means the last argument was
   an open call, so the true count is only known at run time.
@@ -508,8 +586,9 @@ as `gui.input.*`, 381 times.
 ## Next
 
 1. Keep writing effects, most-called first. Done so far: everything in *What the
-   most-called bindings do*. Next down the list: the rest of `camera`
-   (`SetParam`, `Fixed`, `Resume`), `<object>.Find`'s registry, `gui.display`.
+   most-called bindings do*. Next down the list: `camera.Fixed` and
+   `camera.Resume`, `<object>.Find`'s registry, `gui.display`. (`camera.SetParam`
+   reaches `0x4CA10`: 9 parameters, one of them named in the executable, `SetHeading`.)
 2. Smaller gaps left above: the second layer entry class (`0xAB360`), what restarts a
    default behaviour, and the parameter names `SetParam` takes (CRCs only, except
    `gravity` and `debug`).
@@ -528,8 +607,8 @@ Generated from the XBE and the player's scripts; regenerate with
 - call sites to registered bindings: 23948; to Lua's standard library: 3622
 - other global call paths (script-defined, not listed): 264 paths, 6623 call sites
 - method calls (obj:name()): 0 sites, 0 names (script-side tables, not listed)
-- numeric constants the engine sets: 59 (27 read by scripts; 13 computed at run time)
-- called bindings with a known engine read: 331 of 401; scripts pass more arguments than the reads found (unfollowed code, or ignored by the engine): 41
+- numeric constants the engine sets: 59 (27 read by scripts; 13 computed at run time, 13 of them read from a static table)
+- called bindings: 401; arguments accounted for: 381 (60 read nothing and are passed nothing; 7 do nothing); scripts pass more arguments than the reads found (unfollowed code, or ignored by the engine): 20
 
 
 ### Globals
@@ -554,7 +633,7 @@ Generated from the XBE and the player's scripts; regenerate with
 | `camera.Resume` | `0x113260` |  | 0 | 36 | 23 | 0, 0+ | 0 |  |
 | `camera.SetFOV` | `0x112FA0` | 1 userdata; 2 number | 0 | 8 | 8 | 2 | 0 |  |
 | `camera.SetNearFar` | `0x112FF0` | 1 userdata; 2 number; 3 number | 0 |  |  |  |  |  |
-| `camera.SetParam` | `0x113050` | 1 userdata; 2 string | 0 | 46 | 21 | 3 | 0 |  |
+| `camera.SetParam` | `0x113050` | 1 userdata; 2 string; 3 number?; 4 number; 5 number | 0 | 46 | 21 | 3 | 0 |  |
 | `camera.Shake` | `0x0C7CA0` x14 | (empty: does nothing) | 0 | 7 | 7 | 0 | 0 | const_0 |
 | `cin.IsPlaying` | `0x112AC0` | 1 string | 1 (boolean) |  |  |  |  |  |
 | `cin.IsReadyToPlay` | `0x1129F0` | 1 string | 1 (boolean) | 16 | 8 | 1 | 1, all |  |
@@ -670,7 +749,7 @@ Generated from the XBE and the player's scripts; regenerate with
 | `graphics.SetTerrainTextureScale` | `0x0E3C40` | 1 number; 2 number | 0 |  |  |  |  |  |
 | `graphics.warp.SetMaterialVariant` | `0x0E43F0` | 1 string | 0 |  |  |  |  |  |
 | `gui.Clear` | `0x114C60` x41 |  | 0 |  |  |  |  |  |
-| `gui.display.Call` | `0x0FE780` | 1 string; ... any, passed on | ? | 170 | 55 | 1-12 | 0 |  |
+| `gui.display.Call` | `0x0FE780` | 1 string; 2 string; ... any, passed on | 0? | 170 | 55 | 1-12 | 0 |  |
 | `gui.display.CallRemote` | `0x0FE730` | 1 string; 2 string; ... any, passed on | 0? | 5887 | 565 | 2-12, 2+, 3+, 4+ | 0-1 |  |
 | `gui.display.GetSafeArea` | `0x0FE830` |  | 2 (number) | 38 | 38 | 0 | 2, all |  |
 | `gui.display.GetSafeAreaX` | `0x0FE860` |  | 1 (number) | 9 | 9 | 0 | 1 |  |
@@ -681,13 +760,13 @@ Generated from the XBE and the player's scripts; regenerate with
 | `gui.display.Log` | `0x0FE8C0` | 1 integer; 2 tested: nil/present; 3 string | 0 |  |  |  |  |  |
 | `gui.display.RegisterKeyTable` | `0x0FE7B0` | 1 string; 2 string; 3 table | 0 | 305 | 40 | 3 | 0 |  |
 | `gui.display.SetDebugMode` | `0x0FE8A0` | 1 tested: nil | 0 |  |  |  |  |  |
-| `gui.input.Call` | `0x0FFC30` | 1 string; ... any, passed on | ? | 2 | 1 | 1 | 0 |  |
+| `gui.input.Call` | `0x0FFC30` | 1 string; 2 string; ... any, passed on | 0? | 2 | 1 | 1 | 0 |  |
 | `gui.input.CallRemote` | `0x0FFBD0` | 1 string; 2 string; ... any, passed on | 0? | 843 | 254 | 2-6 | 0-1 |  |
 | `gui.input.ClearAccess` | `0x100940` | 1 string | 0 | 45 | 9 | 1 | 0 |  |
 | `gui.input.DiscardMultipleEvents` | `0x0FFC60` | 1 tested: nil | 0 |  |  |  |  |  |
 | `gui.input.GetAccess` | `0x100BD0` | 1 string | 0/1 (integer) | 25 | 16 | 1 | 1 |  |
 | `gui.input.GetAnalog` | `0x100A60` | 1 integer; 2 integer | 1 (number) | 7 | 7 | 2 | 1 |  |
-| `gui.input.GetAxis` | `0x100AC0` | 1 integer; 2 integer |  | 56 | 21 | 2 | 1 |  |
+| `gui.input.GetAxis` | `0x100AC0` | 1 integer; 2 integer | 1 (number) | 56 | 21 | 2 | 1 |  |
 | `gui.input.GetConnected` | `0x1009B0` | 1 integer | 1 (boolean) | 18 | 9 | 1 | 1 |  |
 | `gui.input.GetDigital` | `0x100A00` | 1 integer; 2 integer | 1 (boolean) |  |  |  |  |  |
 | `gui.input.Log` | `0x0FFC80` |  | 0 |  |  |  |  |  |
@@ -724,7 +803,7 @@ Generated from the XBE and the player's scripts; regenerate with
 | `mission.ApplyDamage` | `0x073200` | 1 string; 2 number | 0 | 14 | 2 | 2 | 0 |  |
 | `mission.AttachWorldObject` | `0x072F30` | 1 string; 2 string; 3 string | 0 |  |  |  |  |  |
 | `mission.BlockStimulus` | `0x0714B0` | 1 tested: nil/present | 0 | 54 | 23 | 1 | 0 |  |
-| `mission.Call` | `0x06C180` | 1 string; ... any, passed on | ? | 1696 | 132 | 1-3, 1+ | 0 |  |
+| `mission.Call` | `0x06C180` | 1 string; 2 string; ... any, passed on | 0? | 1696 | 132 | 1-3, 1+ | 0 |  |
 | `mission.CallRemote` | `0x06C100` | 1 string; 2 string; ... any, passed on | 0? |  |  |  |  |  |
 | `mission.CallTagEffect` | `0x072530` | 1 string; 2 string | 1 (boolean) | 116 | 41 | 2 | 0 |  |
 | `mission.ClearLastTagThought` | `0x0739C0` |  | 0 | 5 | 3 | 0 | 0 |  |
@@ -771,7 +850,7 @@ Generated from the XBE and the player's scripts; regenerate with
 | `mission.RandomIdFromTag` | `0x073090` | 1 string | 0/1 (userdata) |  |  |  |  |  |
 | `mission.ReanimateTag` | `0x071530` | 1 string | 0 |  |  |  |  |  |
 | `mission.RegionPosition` | `0x071050` | 1 string | 1/2 (nil/number) | 9 | 7 | 1 | 2-3 |  |
-| `mission.RegisterMission` | `0x06C350` | 1 string; 3 string |  | 8 | 8 | 2-4 | 0 |  |
+| `mission.RegisterMission` | `0x06C350` | 1 string; 3 string; 4 string; ... any, passed on/string | 0 | 8 | 8 | 2-4 | 0 |  |
 | `mission.RegisterType` | `0x06C290` | 1 string; ... string | 0 | 21 | 7 | 3 | 0 |  |
 | `mission.RemoveAllActiveOrdnance` | `0x071520` |  | 0 | 8 | 8 | 0 | 0 |  |
 | `mission.RemoveIdFromTag` | `0x071360` | 1 string; 2 userdata | 1 (boolean) | 6 | 4 | 2 | 0 |  |
@@ -807,7 +886,7 @@ Generated from the XBE and the player's scripts; regenerate with
 | `mission.StartLayer` | `0x0711C0` | 1 string; 2 number | 0 | 1 | 1 | 1 | 0 |  |
 | `mission.StartObjective` | `0x06BF60` | 1 string | 0 | 1047 | 234 | 1-2, 0+ | 0 |  |
 | `mission.Stop` | `0x06BC20` |  | 0 | 14 | 14 | 0 | 0 |  |
-| `mission.StopLayer` | `0x071220` | 1 string |  |  |  |  |  |  |
+| `mission.StopLayer` | `0x071220` | 1 string | 0 |  |  |  |  |  |
 | `mission.StopObjective` | `0x06BFD0` | 1 string; 2 tested: nil/present | 0 | 368 | 108 | 1-3 | 0 |  |
 | `mission.TagDistance` | `0x0734D0` | 1 string; 2 string | 1 (nil/number) | 29 | 24 | 2 | 1 |  |
 | `mission.TagPosition` | `0x0735B0` | 1 string; 2 tested: nil/present | 1/3 (nil/number) | 30 | 15 | 1 | 1-3, all |  |
@@ -954,11 +1033,11 @@ Generated from the XBE and the player's scripts; regenerate with
 | `<object>.GetMoveState` | `0x0801C0` x84 | [obj] [component `0x052630`] | 1 (integer) |  |  |  |  |  |
 | `<object>.GetSpeed` | `0x0801C0` x84 | [obj] [component `0x052630`] | 1 (number) | 7 | 7 | 1 | 1 |  |
 | `<object>.GetVelocity` | `0x0801C0` x84 | [obj] [component `0x052630`] | 3 (number) |  |  |  |  |  |
-| `<object>.SetBodyTwist` | `0x0801C0` x84 | [obj] [component `0x052630`] | 0 |  |  |  |  |  |
+| `<object>.SetBodyTwist` | `0x0801C0` x84 | [obj] 1 tested: nil [component `0x052630`] | 0 |  |  |  |  |  |
 | `<object>.SetHeading` | `0x0801C0` x84 | [obj] 3 number [component `0x04CA10`] | ? | 57 | 39 | 1-2 | 0 |  |
-| `<object>.SetJetPack` | `0x0801C0` x84 | [obj] [component `0x052630`] | 0 |  |  |  |  |  |
-| `<object>.SetMoveState` | `0x0801C0` x84 | [obj] 2 function; ... integer [component `0x052630`] | 1 (boolean) | 21 | 7 | 2 | 0 |  |
-| `<object>.SetPos` | `0x0801C0` x84 | [obj] 1 number; 2 number; 3 number [component `0x052630`] | 0 | 87 | 45 | 3-4 | 0 |  |
+| `<object>.SetJetPack` | `0x0801C0` x84 | [obj] 1 tested: nil [component `0x052630`] | 0 |  |  |  |  |  |
+| `<object>.SetMoveState` | `0x0801C0` x84 | [obj] 1 integer; 2 function [component `0x052630`] | 1 (boolean) | 21 | 7 | 2 | 0 |  |
+| `<object>.SetPos` | `0x0801C0` x84 | [obj] 1 number; 2 number; 3 number; 4 tested: nil/present [component `0x052630`] | 0 | 87 | 45 | 3-4 | 0 |  |
 
 ### Object tables registered by `0x05A1E0`
 
@@ -1044,15 +1123,15 @@ Generated from the XBE and the player's scripts; regenerate with
 
 | binding | C function | engine reads | returns | calls | scripts | args seen | results used | readable |
 |---|---|---|---|---:|---:|---|---|---|
-| `<object>.AddVOEffect` | `0x0801C0` x84 | [obj] 1 string/string, hashed; 3 number [component `0x083A50`] | 0 | 91 | 7 | 4 | 0 |  |
+| `<object>.AddVOEffect` | `0x0801C0` x84 | [obj] 1 string/string, hashed; 2 boolean, optional; 3 number; 4 boolean, optional [component `0x083A50`] | 0 | 91 | 7 | 4 | 0 |  |
 | `<object>.AlignCamera` | `0x0801C0` x84 | [obj] | 0 |  |  |  |  |  |
 | `<object>.CallEffectEvent` | `0x0801C0` x84 | [obj] 1 string/string, hashed; 2 number; 3 number; ... number [component `0x10A3E0`] | 1 (boolean) |  |  |  |  |  |
 | `<object>.CallVOEffect` | `0x0801C0` x84 | [obj] 1 string/string, hashed [component `0x083A50`] | 0 |  |  |  |  |  |
 | `<object>.CanFireWeapon` | `0x0801C0` x84 | [obj] 1 integer [component `0x081CC0`] | 1 (boolean) |  |  |  |  |  |
-| `<object>.CanSetWeapon` | `0x0801C0` x84 | [obj] ... integer [component `0x081CC0`] | 1 (boolean) |  |  |  |  |  |
+| `<object>.CanSetWeapon` | `0x0801C0` x84 | [obj] 1 integer, optional [component `0x081CC0`] | 1 (boolean) |  |  |  |  |  |
 | `<object>.ClearVOEffects` | `0x0801C0` x84 | (no handler) |  |  |  |  |  |  |
-| `<object>.DeregisterVolumeObject` | `0x0801C0` x84 | [obj] ... string | 0 | 14 | 14 | 1 | 0 |  |
-| `<object>.DetachWeapon` | `0x0801C0` x84 | [obj] ... integer [component `0x081CC0`] | 1 (boolean) |  |  |  |  |  |
+| `<object>.DeregisterVolumeObject` | `0x0801C0` x84 | [obj] 1 string | 0 | 14 | 14 | 1 | 0 |  |
+| `<object>.DetachWeapon` | `0x0801C0` x84 | [obj] 1 integer, optional [component `0x081CC0`] | 1 (boolean) |  |  |  |  |  |
 | `<object>.FireWeapon` | `0x0801C0` x84 | [obj] [component `0x081CC0`] | 0 |  |  |  |  |  |
 | `<object>.GetAnimNameCrc` | `0x0801C0` x84 | [obj] 1 integer [component `0x10A3E0`] | 1 (string) |  |  |  |  |  |
 | `<object>.GetAnimProgress` | `0x0801C0` x84 | [obj] 1 integer [component `0x10A3E0`] | 1 (number) | 1 | 1 | 2 | 1 |  |
@@ -1083,15 +1162,15 @@ Generated from the XBE and the player's scripts; regenerate with
 | `<object>.IsInvulnerable` | `0x0801C0` x84 | [obj] [component `0x081CC0`] | 1 (boolean) |  |  |  |  |  |
 | `<object>.KillHoloBob` | `0x0801C0` x84 | [obj] | 0 | 1 | 1 | 0 | 0 |  |
 | `<object>.LoadModel` | `0x0801C0` x84 | [obj] 1 string [component `0x10A3E0`] | 0 |  |  |  |  |  |
-| `<object>.RegisterVolumeObject` | `0x0801C0` x84 | [obj] ... string | 0 | 14 | 14 | 1 | 0 |  |
+| `<object>.RegisterVolumeObject` | `0x0801C0` x84 | [obj] 1 string | 0 | 14 | 14 | 1 | 0 |  |
 | `<object>.ReleaseEffects` | `0x0801C0` x84 | [obj] [component `0x10A3E0`] | 0 |  |  |  |  |  |
 | `<object>.ReloadWeaponAmmo` | `0x0801C0` x84 | [obj] [component `0x081CC0`] | 0 | 14 | 7 | 0+ | 0 |  |
-| `<object>.SetAnim` | `0x0801C0` x84 | [obj] 1 string/string, hashed; 2 integer; 3 number; ... number | 0 | 24 | 4 | 2-4 | 0 |  |
-| `<object>.SetAnim` (again) | `0x0801C0` x84 | [obj] 1 string/string, hashed; 2 integer; 3 number; ... number | 0 | 24 | 4 | 2-4 | 0 |  |
-| `<object>.SetAnimProgress` | `0x0801C0` x84 | [obj] 1 number; ... integer | 0 |  |  |  |  |  |
-| `<object>.SetAnimProgress` (again) | `0x0801C0` x84 | [obj] 1 number; ... integer | 0 |  |  |  |  |  |
-| `<object>.SetAnimSpeed` | `0x0801C0` x84 | [obj] 1 number; ... integer | 0 |  |  |  |  |  |
-| `<object>.SetAnimSpeed` (again) | `0x0801C0` x84 | [obj] 1 number; ... integer | 0 |  |  |  |  |  |
+| `<object>.SetAnim` | `0x0801C0` x84 | [obj] 1 string/string, hashed; 2 integer; 3 number; 4 number | 0 | 24 | 4 | 2-4 | 0 |  |
+| `<object>.SetAnim` (again) | `0x0801C0` x84 | [obj] 1 string/string, hashed; 2 integer; 3 number; 4 number | 0 | 24 | 4 | 2-4 | 0 |  |
+| `<object>.SetAnimProgress` | `0x0801C0` x84 | [obj] 1 number; 2 integer | 0 |  |  |  |  |  |
+| `<object>.SetAnimProgress` (again) | `0x0801C0` x84 | [obj] 1 number; 2 integer | 0 |  |  |  |  |  |
+| `<object>.SetAnimSpeed` | `0x0801C0` x84 | [obj] 1 number; 2 integer | 0 |  |  |  |  |  |
+| `<object>.SetAnimSpeed` (again) | `0x0801C0` x84 | [obj] 1 number; 2 integer | 0 |  |  |  |  |  |
 | `<object>.SetDamagableImmunity` | `0x0801C0` x84 | [obj] 1 tested: nil; 2 string [component `0x105DE0`] | 0 | 244 | 59 | 3 | 0 |  |
 | `<object>.SetDrawFlag` | `0x0801C0` x84 | [obj] 1 tested: nil [component `0x10A3E0`] | 0 |  |  |  |  |  |
 | `<object>.SetE3RoadOffset` | `0x0801C0` x84 | [obj] [component `0x081CC0`] | 0 |  |  |  |  |  |
@@ -1101,8 +1180,8 @@ Generated from the XBE and the player's scripts; regenerate with
 | `<object>.SetInfiniteWeaponAmmo` | `0x0801C0` x84 | [obj] 1 tested: nil [component `0x081CC0`] | 0 | 28 | 14 | 1 | 0 |  |
 | `<object>.SetInvulnerable` | `0x0801C0` x84 | [obj] 1 tested: nil [component `0x081CC0`] | 0 |  |  |  |  |  |
 | `<object>.SetPhysicsRequest` | `0x0801C0` x84 | [obj] 1 tested: nil [component `0x081CC0`] | 0 | 1 | 1 | 2 | 0 |  |
-| `<object>.SetPos` (again) | `0x0801C0` x84 | [obj] 1 number; 2 number; 3 number [component `0x052630`] | 0 | 87 | 45 | 3-4 | 0 |  |
-| `<object>.SetPos` (again) | `0x0801C0` x84 | [obj] 1 number; 2 number; 3 number [component `0x052630`] | 0 | 87 | 45 | 3-4 | 0 |  |
+| `<object>.SetPos` (again) | `0x0801C0` x84 | [obj] 1 number; 2 number; 3 number; 4 tested: nil/present [component `0x052630`] | 0 | 87 | 45 | 3-4 | 0 |  |
+| `<object>.SetPos` (again) | `0x0801C0` x84 | [obj] 1 number; 2 number; 3 number; 4 tested: nil/present [component `0x052630`] | 0 | 87 | 45 | 3-4 | 0 |  |
 | `<object>.SetRot` | `0x0801C0` x84 | [obj] 1 number; 2 number; 3 number; ... number [component `0x10A3E0`] | 0 |  |  |  |  |  |
 | `<object>.SetScale` | `0x0801C0` x84 | [obj] ... number [component `0x0FB1F0`] | 0 |  |  |  |  |  |
 | `<object>.SetShadowFlag` | `0x0801C0` x84 | [obj] 1 tested: nil [component `0x10A3E0`] | 0 |  |  |  |  |  |
@@ -1112,7 +1191,7 @@ Generated from the XBE and the player's scripts; regenerate with
 | `<object>.SetTrigger` | `0x0801C0` x84 | [obj] [component `0x081CC0`] | 0 |  |  |  |  |  |
 | `<object>.SetTriggerMask` | `0x0801C0` x84 | [obj] [component `0x081CC0`] | 0 |  |  |  |  |  |
 | `<object>.SetTriggerMode` | `0x0801C0` x84 | [obj] [component `0x081CC0`] | 0 |  |  |  |  |  |
-| `<object>.SetWeapon` | `0x0801C0` x84 | [obj] ... integer/string [component `0x081CC0`] | 1 (boolean) | 48 | 13 | 1-3 | 0, all |  |
+| `<object>.SetWeapon` | `0x0801C0` x84 | [obj] 1 string, optional; 2 integer, optional; 3 boolean, optional [component `0x081CC0`] | 1 (boolean) | 48 | 13 | 1-3 | 0, all |  |
 | `<object>.SetWeaponAmmo` | `0x0801C0` x84 | [obj] 1 string; 2 integer [component `0x081CC0`] | 0 |  |  |  |  |  |
 | `<object>.SetWeaponAmmo` (again) | `0x0801C0` x84 | [obj] 1 string; 2 integer [component `0x081CC0`] | 0 |  |  |  |  |  |
 | `<object>.SetWireFlag` | `0x0801C0` x84 | (no handler) |  |  |  |  |  |  |
@@ -1134,13 +1213,13 @@ Generated from the XBE and the player's scripts; regenerate with
 |---|---|---|---|---:|---:|---|---|---|
 | `<object>.AbductoBeam` | `0x083A50` x65 | (no handler) |  |  |  |  |  |  |
 | `<object>.ActivateCamera` | `0x083A50` x65 | [obj] | 0 | 8 | 8 | 0+ | 0 |  |
-| `<object>.AddVOEffect` (again) | `0x083A50` x65 | [obj] 1 string/string, hashed; 3 number | 0 | 91 | 7 | 4 | 0 |  |
+| `<object>.AddVOEffect` (again) | `0x083A50` x65 | [obj] 1 string/string, hashed; 2 boolean, optional; 3 number; 4 boolean, optional | 0 | 91 | 7 | 4 | 0 |  |
 | `<object>.CallVOEffect` (again) | `0x083A50` x65 | [obj] 1 string/string, hashed | 0 |  |  |  |  |  |
-| `<object>.CanFireWeapon` (again) | `0x083A50` x65 | [obj] ... integer | 1 (boolean) |  |  |  |  |  |
-| `<object>.CanSetWeapon` (again) | `0x083A50` x65 | [obj] ... integer | 1 (boolean) |  |  |  |  |  |
-| `<object>.DetachWeapon` (again) | `0x083A50` x65 | [obj] ... integer | 1 (boolean) |  |  |  |  |  |
+| `<object>.CanFireWeapon` (again) | `0x083A50` x65 | [obj] 1 integer, optional | 1 (boolean) |  |  |  |  |  |
+| `<object>.CanSetWeapon` (again) | `0x083A50` x65 | [obj] 1 integer, optional | 1 (boolean) |  |  |  |  |  |
+| `<object>.DetachWeapon` (again) | `0x083A50` x65 | [obj] 1 integer, optional | 1 (boolean) |  |  |  |  |  |
 | `<object>.FireWeapon` (again) | `0x083A50` x65 | [obj] | 0 |  |  |  |  |  |
-| `<object>.FreezeConcentration` | `0x083A50` x65 | [obj] | 0 | 71 | 46 | 1 | 0 |  |
+| `<object>.FreezeConcentration` | `0x083A50` x65 | [obj] 1 tested: nil | 0 | 71 | 46 | 1 | 0 |  |
 | `<object>.Get3DSpeed` (again) | `0x083A50` x65 | [obj] | 1 (number) |  |  |  |  |  |
 | `<object>.GetCameraUpdateEnable` | `0x083A50` x65 | [obj] | 1 (boolean) |  |  |  |  |  |
 | `<object>.GetCharacter` | `0x083A50` x65 | [obj] | 1 (userdata) | 7 | 7 | 1 | 1 |  |
@@ -1160,41 +1239,41 @@ Generated from the XBE and the player's scripts; regenerate with
 | `<object>.GetSpeed` (again) | `0x083A50` x65 | [obj] | 1 (number) | 7 | 7 | 1 | 1 |  |
 | `<object>.GetTarget` | `0x083A50` x65 | [obj] | 1 (userdata) | 7 | 7 | 0+ | 1 |  |
 | `<object>.GetVel` | `0x083A50` x65 | [obj] | 3 (number) | 7 | 7 | 1 | 3 |  |
-| `<object>.GetWeapon` (again) | `0x083A50` x65 | [obj] ... string | 1 (userdata) | 14 | 8 | 1 | 1, all |  |
+| `<object>.GetWeapon` (again) | `0x083A50` x65 | [obj] 1 string | 1 (userdata) | 14 | 8 | 1 | 1, all |  |
 | `<object>.GetWeaponTargetActorHealthFrac` | `0x083A50` x65 | [obj] | 1 (nil/number) | 7 | 7 | 0 | 1 |  |
 | `<object>.HasManualLock` | `0x083A50` x65 | [obj] | 1 (boolean) |  |  |  |  |  |
 | `<object>.IsProbeActive` | `0x083A50` x65 | [obj] | 0 |  |  |  |  |  |
 | `<object>.IsWeaponLockActive` | `0x083A50` x65 | [obj] | 1 (boolean) |  |  |  |  |  |
 | `<object>.IsWeaponLockVisible` | `0x083A50` x65 | [obj] | 1 (boolean) |  |  |  |  |  |
-| `<object>.Move` | `0x083A50` x65 | [obj] 1 number; 2 number; 3 number; ... number | 0 | 21 | 7 | 7 | 0 |  |
-| `<object>.MoveCamera` | `0x083A50` x65 | [obj] 2 number; 3 number; 4 number; 5 number; 6 number; ... number | 0 |  |  |  |  |  |
-| `<object>.SendWeaponEvent` | `0x083A50` x65 | [obj] 1 string; 2 integer; ... number | 0 | 339 | 73 | 1-4 | 0 |  |
-| `<object>.SetBehavior` | `0x083A50` x65 | [obj] ... string | 0/1 |  |  |  |  |  |
+| `<object>.Move` | `0x083A50` x65 | [obj] 1 number; 2 number; 3 number; 4 number | 0 | 21 | 7 | 7 | 0 |  |
+| `<object>.MoveCamera` | `0x083A50` x65 | [obj] 1 number; 2 number; 3 number; 4 number; 5 number; 6 number | 0 |  |  |  |  |  |
+| `<object>.SendWeaponEvent` | `0x083A50` x65 | [obj] 1 string; 2 integer; 3 number | 0 | 339 | 73 | 1-4 | 0 |  |
+| `<object>.SetBehavior` | `0x083A50` x65 | [obj] 1 string | 0/1 |  |  |  |  |  |
 | `<object>.SetCameraParams` | `0x083A50` x65 | (no handler) |  |  |  |  |  |  |
-| `<object>.SetCameraPitchInvert` | `0x083A50` x65 | [obj] | 0 | 31 | 23 | 1-2, 0+ | 0 |  |
-| `<object>.SetCameraPitchSensitivity` | `0x083A50` x65 | [obj] ... number | 0 |  |  |  |  |  |
+| `<object>.SetCameraPitchInvert` | `0x083A50` x65 | [obj] 1 tested: nil | 0 | 31 | 23 | 1-2, 0+ | 0 |  |
+| `<object>.SetCameraPitchSensitivity` | `0x083A50` x65 | [obj] 1 number | 0 |  |  |  |  |  |
 | `<object>.SetCameraSingleStick` | `0x083A50` x65 | (no handler) |  | 16 | 8 | 2 | 0 |  |
-| `<object>.SetCameraUpdateEnable` | `0x083A50` x65 | [obj] | 0 |  |  |  |  |  |
-| `<object>.SetCameraYawInvert` | `0x083A50` x65 | [obj] | 0 | 31 | 23 | 1-2, 0+ | 0 |  |
-| `<object>.SetCameraYawSensitivity` | `0x083A50` x65 | [obj] ... number | 0 |  |  |  |  |  |
-| `<object>.SetCharacterMoveState` | `0x083A50` x65 | [obj] ... integer | 0 |  |  |  |  |  |
-| `<object>.SetConcentration` | `0x083A50` x65 | [obj] ... number | 0 | 3 | 1 | 1 | 0 |  |
-| `<object>.SetConcentrationMax` | `0x083A50` x65 | [obj] ... number | 0 | 18 | 9 | 1 | 0 |  |
+| `<object>.SetCameraUpdateEnable` | `0x083A50` x65 | [obj] 1 tested: nil | 0 |  |  |  |  |  |
+| `<object>.SetCameraYawInvert` | `0x083A50` x65 | [obj] 1 tested: nil | 0 | 31 | 23 | 1-2, 0+ | 0 |  |
+| `<object>.SetCameraYawSensitivity` | `0x083A50` x65 | [obj] 1 number | 0 |  |  |  |  |  |
+| `<object>.SetCharacterMoveState` | `0x083A50` x65 | [obj] 1 integer | 0 |  |  |  |  |  |
+| `<object>.SetConcentration` | `0x083A50` x65 | [obj] 1 number | 0 | 3 | 1 | 1 | 0 |  |
+| `<object>.SetConcentrationMax` | `0x083A50` x65 | [obj] 1 number | 0 | 18 | 9 | 1 | 0 |  |
 | `<object>.SetE3RoadOffset` (again) | `0x083A50` x65 | [obj] [component `0x081CC0`] | 0 |  |  |  |  |  |
-| `<object>.SetFirstPerson` | `0x083A50` x65 | [obj] | 0 | 9 | 9 | 2 | 0 |  |
-| `<object>.SetFocusCharacter` | `0x083A50` x65 | [obj] 1 tested: nil | 0 | 29 | 22 | 3 | 0 |  |
-| `<object>.SetFocusShip` | `0x083A50` x65 | [obj] | 0 | 28 | 21 | 2, 0+ | 0 |  |
-| `<object>.SetJetPackEnable` | `0x083A50` x65 | [obj] | 0 | 14 | 7 | 2 | 0 |  |
-| `<object>.SetMoveState` (again) | `0x083A50` x65 | [obj] ... integer | 0 | 21 | 7 | 2 | 0 |  |
-| `<object>.SetParam` (again) | `0x083A50` x65 | [obj] 1 tested: userdata; ... number/string | 0 | 175 | 35 | 1-5 | 0 |  |
+| `<object>.SetFirstPerson` | `0x083A50` x65 | [obj] 1 tested: nil | 0 | 9 | 9 | 2 | 0 |  |
+| `<object>.SetFocusCharacter` | `0x083A50` x65 | [obj] 1 tested: nil; 2 tested: nil | 0 | 29 | 22 | 3 | 0 |  |
+| `<object>.SetFocusShip` | `0x083A50` x65 | [obj] 1 tested: nil | 0 | 28 | 21 | 2, 0+ | 0 |  |
+| `<object>.SetJetPackEnable` | `0x083A50` x65 | [obj] 1 tested: nil | 0 | 14 | 7 | 2 | 0 |  |
+| `<object>.SetMoveState` (again) | `0x083A50` x65 | [obj] 1 integer | 0 | 21 | 7 | 2 | 0 |  |
+| `<object>.SetParam` (again) | `0x083A50` x65 | [obj] 1 string; ... number | 0 | 175 | 35 | 1-5 | 0 |  |
 | `<object>.SetPFXTest` | `0x083A50` x65 | (no handler) |  |  |  |  |  |  |
 | `<object>.SetPos` (again) | `0x083A50` x65 | [obj] 1 number; 2 number; 3 number; 4 tested: nil/present | 0 | 87 | 45 | 3-4 | 0 |  |
-| `<object>.SetShipMoveState` | `0x083A50` x65 | [obj] ... integer | 0 | 1 | 1 | 2 | 0 |  |
-| `<object>.SetStartPoint` | `0x083A50` x65 | [obj] 1 number; 2 number; 3 number; 4 number; 5 number; 6 number; ... number | 0 | 7 | 7 | 4 | 0 |  |
-| `<object>.SetVel` | `0x083A50` x65 | [obj] 1 number; 2 number; ... number | 0 | 15 | 15 | 4 | 0 |  |
+| `<object>.SetShipMoveState` | `0x083A50` x65 | [obj] 1 integer | 0 | 1 | 1 | 2 | 0 |  |
+| `<object>.SetStartPoint` | `0x083A50` x65 | [obj] 1 number; 2 number; 3 number; 4 number; 5 number; 6 number; 7 number | 0 | 7 | 7 | 4 | 0 |  |
+| `<object>.SetVel` | `0x083A50` x65 | [obj] 1 number; 2 number; 3 number | 0 | 15 | 15 | 4 | 0 |  |
 | `<object>.SetVOVocalizationFlag` | `0x083A50` x65 | [obj] 1 string/string, hashed | 0 | 14 | 7 | 1 | 0 |  |
-| `<object>.SetVOVocalizationsDelay` | `0x083A50` x65 | [obj] ... number | 0 | 7 | 7 | 1 | 0 |  |
-| `<object>.SetWeapon` (again) | `0x083A50` x65 | [obj] 1 string; ... integer | 1 (boolean) | 48 | 13 | 1-3 | 0, all |  |
+| `<object>.SetVOVocalizationsDelay` | `0x083A50` x65 | [obj] 1 number | 0 | 7 | 7 | 1 | 0 |  |
+| `<object>.SetWeapon` (again) | `0x083A50` x65 | [obj] 1 string; 2 integer, optional; 3 boolean, optional | 1 (boolean) | 48 | 13 | 1-3 | 0, all |  |
 | `<object>.ToggleFirstPerson` | `0x083A50` x65 | [obj] | 0 |  |  |  |  |  |
 | `<object>.ToggleIgnoreStimulus` | `0x083A50` x65 | [obj] | 0 |  |  |  |  |  |
 
@@ -1205,8 +1284,8 @@ Generated from the XBE and the player's scripts; regenerate with
 | `<object>.AbductoBeam` (again) | `0x086AC0` x75 | (no handler) |  |  |  |  |  |  |
 | `<object>.CallEffectEvent` (again) | `0x086AC0` x75 | [obj] 1 string/string, hashed; 2 number; 3 number; ... number [component `0x10A3E0`] | 1 (boolean) |  |  |  |  |  |
 | `<object>.CanFireWeapon` (again) | `0x086AC0` x75 | [obj] 1 integer [component `0x081CC0`] | 1 (boolean) |  |  |  |  |  |
-| `<object>.CanSetWeapon` (again) | `0x086AC0` x75 | [obj] ... integer [component `0x081CC0`] | 1 (boolean) |  |  |  |  |  |
-| `<object>.DetachWeapon` (again) | `0x086AC0` x75 | [obj] ... integer [component `0x081CC0`] | 1 (boolean) |  |  |  |  |  |
+| `<object>.CanSetWeapon` (again) | `0x086AC0` x75 | [obj] 1 integer, optional [component `0x081CC0`] | 1 (boolean) |  |  |  |  |  |
+| `<object>.DetachWeapon` (again) | `0x086AC0` x75 | [obj] 1 integer, optional [component `0x081CC0`] | 1 (boolean) |  |  |  |  |  |
 | `<object>.FireWeapon` (again) | `0x086AC0` x75 | [obj] [component `0x081CC0`] | 0 |  |  |  |  |  |
 | `<object>.GetAbductoBeamWeapon` | `0x086AC0` x75 | (no handler) |  |  |  |  |  |  |
 | `<object>.GetAnimNameCrc` (again) | `0x086AC0` x75 | [obj] 1 integer [component `0x10A3E0`] | 1 (string) |  |  |  |  |  |
@@ -1239,9 +1318,9 @@ Generated from the XBE and the player's scripts; regenerate with
 | `<object>.LoadModel` (again) | `0x086AC0` x75 | [obj] 1 string [component `0x10A3E0`] | 0 |  |  |  |  |  |
 | `<object>.ReleaseEffects` (again) | `0x086AC0` x75 | [obj] [component `0x10A3E0`] | 0 |  |  |  |  |  |
 | `<object>.ReloadWeaponAmmo` (again) | `0x086AC0` x75 | [obj] [component `0x081CC0`] | 0 | 14 | 7 | 0+ | 0 |  |
-| `<object>.SetAnim` (again) | `0x086AC0` x75 | [obj] 1 string/string, hashed; 2 integer; 3 number; ... number [component `0x0801C0`] | 0 | 24 | 4 | 2-4 | 0 |  |
-| `<object>.SetAnimProgress` (again) | `0x086AC0` x75 | [obj] 1 number; ... integer [component `0x0801C0`] | 0 |  |  |  |  |  |
-| `<object>.SetAnimSpeed` (again) | `0x086AC0` x75 | [obj] 1 number; ... integer [component `0x0801C0`] | 0 |  |  |  |  |  |
+| `<object>.SetAnim` (again) | `0x086AC0` x75 | [obj] 1 string/string, hashed; 2 integer; 3 number; 4 number [component `0x0801C0`] | 0 | 24 | 4 | 2-4 | 0 |  |
+| `<object>.SetAnimProgress` (again) | `0x086AC0` x75 | [obj] 1 number; 2 integer [component `0x0801C0`] | 0 |  |  |  |  |  |
+| `<object>.SetAnimSpeed` (again) | `0x086AC0` x75 | [obj] 1 number; 2 integer [component `0x0801C0`] | 0 |  |  |  |  |  |
 | `<object>.SetDamagableImmunity` (again) | `0x086AC0` x75 | [obj] 1 tested: nil; 2 string [component `0x105DE0`] | 0 | 244 | 59 | 3 | 0 |  |
 | `<object>.SetDrawFlag` (again) | `0x086AC0` x75 | [obj] 1 tested: nil [component `0x10A3E0`] | 0 |  |  |  |  |  |
 | `<object>.SetE3RoadOffset` (again) | `0x086AC0` x75 | [obj] [component `0x081CC0`] | 0 |  |  |  |  |  |
@@ -1250,10 +1329,10 @@ Generated from the XBE and the player's scripts; regenerate with
 | `<object>.SetHealth` (again) | `0x086AC0` x75 | [obj] 1 number [component `0x105DE0`] | 0 | 7 | 7 | 2 | 0 |  |
 | `<object>.SetInfiniteWeaponAmmo` (again) | `0x086AC0` x75 | [obj] 1 tested: nil [component `0x081CC0`] | 0 | 28 | 14 | 1 | 0 |  |
 | `<object>.SetInvulnerable` (again) | `0x086AC0` x75 | [obj] 1 tested: nil [component `0x081CC0`] | 0 |  |  |  |  |  |
-| `<object>.SetLandingBeamDown` | `0x086AC0` x75 | [obj] | 0 |  |  |  |  |  |
+| `<object>.SetLandingBeamDown` | `0x086AC0` x75 | [obj] 1 tested: nil | 0 |  |  |  |  |  |
 | `<object>.SetPhysicsRequest` (again) | `0x086AC0` x75 | [obj] 1 tested: nil [component `0x081CC0`] | 0 | 1 | 1 | 2 | 0 |  |
-| `<object>.SetPos` (again) | `0x086AC0` x75 | [obj] 1 number; 2 number; 3 number [component `0x052630`] | 0 | 87 | 45 | 3-4 | 0 |  |
-| `<object>.SetPos` (again) | `0x086AC0` x75 | [obj] 1 number; 2 number; 3 number [component `0x052630`] | 0 | 87 | 45 | 3-4 | 0 |  |
+| `<object>.SetPos` (again) | `0x086AC0` x75 | [obj] 1 number; 2 number; 3 number; 4 tested: nil/present [component `0x052630`] | 0 | 87 | 45 | 3-4 | 0 |  |
+| `<object>.SetPos` (again) | `0x086AC0` x75 | [obj] 1 number; 2 number; 3 number; 4 tested: nil/present [component `0x052630`] | 0 | 87 | 45 | 3-4 | 0 |  |
 | `<object>.SetRot` (again) | `0x086AC0` x75 | [obj] 1 number; 2 number; 3 number; ... number [component `0x10A3E0`] | 0 |  |  |  |  |  |
 | `<object>.SetScale` (again) | `0x086AC0` x75 | [obj] ... number [component `0x0FB1F0`] | 0 |  |  |  |  |  |
 | `<object>.SetShadowFlag` (again) | `0x086AC0` x75 | [obj] 1 tested: nil [component `0x10A3E0`] | 0 |  |  |  |  |  |
@@ -1264,7 +1343,7 @@ Generated from the XBE and the player's scripts; regenerate with
 | `<object>.SetTrigger` (again) | `0x086AC0` x75 | [obj] [component `0x081CC0`] | 0 |  |  |  |  |  |
 | `<object>.SetTriggerMask` (again) | `0x086AC0` x75 | [obj] [component `0x081CC0`] | 0 |  |  |  |  |  |
 | `<object>.SetTriggerMode` (again) | `0x086AC0` x75 | [obj] [component `0x081CC0`] | 0 |  |  |  |  |  |
-| `<object>.SetWeapon` (again) | `0x086AC0` x75 | [obj] ... integer/string [component `0x081CC0`] | 1 (boolean) | 48 | 13 | 1-3 | 0, all |  |
+| `<object>.SetWeapon` (again) | `0x086AC0` x75 | [obj] 1 string, optional; 2 integer, optional; 3 boolean, optional [component `0x081CC0`] | 1 (boolean) | 48 | 13 | 1-3 | 0, all |  |
 | `<object>.SetWeaponAmmo` (again) | `0x086AC0` x75 | [obj] 1 string; 2 integer [component `0x081CC0`] | 0 |  |  |  |  |  |
 | `<object>.SetWeaponAmmo` (again) | `0x086AC0` x75 | [obj] 1 string; 2 integer [component `0x081CC0`] | 0 |  |  |  |  |  |
 | `<object>.SetWireFlag` (again) | `0x086AC0` x75 | (no handler) |  |  |  |  |  |  |
@@ -1289,7 +1368,7 @@ Generated from the XBE and the player's scripts; regenerate with
 | `<object>.GetSpeed` (again) | `0x086AC0` x75 | [obj] [component `0x052630`] | 1 (number) | 7 | 7 | 1 | 1 |  |
 | `<object>.GetVelocity` (again) | `0x086AC0` x75 | [obj] [component `0x052630`] | 3 (number) |  |  |  |  |  |
 | `<object>.SetHeading` (again) | `0x086AC0` x75 | [obj] 3 number [component `0x04CA10`] | ? | 57 | 39 | 1-2 | 0 |  |
-| `<object>.SetMoveState` (again) | `0x086AC0` x75 | [obj] 2 function; ... integer [component `0x052630`] | 1 (boolean) | 21 | 7 | 2 | 0 |  |
+| `<object>.SetMoveState` (again) | `0x086AC0` x75 | [obj] 1 integer; 2 function [component `0x052630`] | 1 (boolean) | 21 | 7 | 2 | 0 |  |
 | `<object>.ToggleHeight` | `0x086AC0` x75 | [obj] [component `0x08DCD0`] | 0 | 7 | 7 | 0+ | 0 |  |
 
 ### Object tables registered by `0x095630`
@@ -1340,11 +1419,11 @@ Generated from the XBE and the player's scripts; regenerate with
 | `<object>.IsAlive` (again) | `0x10B5E0` x30 |  | 1 (boolean) |  |  |  |  |  |
 | `<object>.LoadModel` (again) | `0x10B5E0` x30 | 1 string [component `0x10A3E0`] | 0 |  |  |  |  |  |
 | `<object>.ReleaseEffects` (again) | `0x10B5E0` x30 | [component `0x10A3E0`] | 0 |  |  |  |  |  |
-| `<object>.SetAnim` (again) | `0x10B5E0` x30 | [obj] 1 string/string, hashed; 2 integer; 3 number; ... number [component `0x0801C0`] | 0 | 24 | 4 | 2-4 | 0 |  |
-| `<object>.SetAnimProgress` (again) | `0x10B5E0` x30 | [obj] 1 number; ... integer [component `0x0801C0`] | 0 |  |  |  |  |  |
-| `<object>.SetAnimSpeed` (again) | `0x10B5E0` x30 | [obj] 1 number; ... integer [component `0x0801C0`] | 0 |  |  |  |  |  |
+| `<object>.SetAnim` (again) | `0x10B5E0` x30 | [obj] 1 string/string, hashed; 2 integer; 3 number; 4 number [component `0x0801C0`] | 0 | 24 | 4 | 2-4 | 0 |  |
+| `<object>.SetAnimProgress` (again) | `0x10B5E0` x30 | [obj] 1 number; 2 integer [component `0x0801C0`] | 0 |  |  |  |  |  |
+| `<object>.SetAnimSpeed` (again) | `0x10B5E0` x30 | [obj] 1 number; 2 integer [component `0x0801C0`] | 0 |  |  |  |  |  |
 | `<object>.SetDrawFlag` (again) | `0x10B5E0` x30 | 1 tested: nil [component `0x10A3E0`] | 0 |  |  |  |  |  |
-| `<object>.SetPos` (again) | `0x10B5E0` x30 | [obj] 1 number; 2 number; 3 number [component `0x052630`] | 0 | 87 | 45 | 3-4 | 0 |  |
+| `<object>.SetPos` (again) | `0x10B5E0` x30 | [obj] 1 number; 2 number; 3 number; 4 tested: nil/present [component `0x052630`] | 0 | 87 | 45 | 3-4 | 0 |  |
 | `<object>.SetRot` (again) | `0x10B5E0` x30 | 1 number; 2 number; 3 number; ... number [component `0x10A3E0`] | 0 |  |  |  |  |  |
 | `<object>.SetScale` (again) | `0x10B5E0` x30 | ... number [component `0x0FB1F0`] | 0 |  |  |  |  |  |
 | `<object>.SetShadowFlag` (again) | `0x10B5E0` x30 | 1 tested: nil [component `0x10A3E0`] | 0 |  |  |  |  |  |
@@ -1406,12 +1485,12 @@ Generated from the XBE and the player's scripts; regenerate with
 
 | binding | C function | engine reads | returns | calls | scripts | args seen | results used | readable |
 |---|---|---|---|---:|---:|---|---|---|
-| `<object>.GetTime` | `0x11C4B0` x6 |  | 1 (number) | 34 | 17 | 1 | 1, all |  |
-| `<object>.IsRunning` | `0x11C4B0` x6 |  | 1 (boolean) | 9 | 9 | 1 | 1 |  |
-| `<object>.Sleep` | `0x11C4B0` x6 | 2 number | 0 | 7 | 7 | 2 | 0 |  |
-| `<object>.Start` | `0x11C4B0` x6 | 1 function; 2 number; 3 userdata; 4 userdata; 5 string, hashed; 6 string, hashed; ... function | 0 | 193 | 142 | 0-2 | 0 |  |
-| `<object>.Stop` | `0x11C4B0` x6 | 2 number | 0 | 267 | 127 | 0-1 | 0 |  |
-| `<object>.Wake` | `0x11C4B0` x6 | 2 tested: nil/present | 0 |  |  |  |  |  |
+| `<object>.GetTime` | `0x11C4B0` x6 | 1 function (finds the script thread running it) | 1 (number) | 34 | 17 | 1 | 1, all |  |
+| `<object>.IsRunning` | `0x11C4B0` x6 | 1 function (finds the script thread running it) | 1 (boolean) | 9 | 9 | 1 | 1 |  |
+| `<object>.Sleep` | `0x11C4B0` x6 | 1 function (finds the script thread running it); 2 number | 0 | 7 | 7 | 2 | 0 |  |
+| `<object>.Start` | `0x11C4B0` x6 | 1 function/function (finds the script thread running it); 2 number; 3 userdata; 4 userdata; 5 string, hashed; 6 string, hashed; ... function | 0 | 193 | 142 | 0-2 | 0 |  |
+| `<object>.Stop` | `0x11C4B0` x6 | 1 function (finds the script thread running it); 2 number | 0 | 267 | 127 | 0-1 | 0 |  |
+| `<object>.Wake` | `0x11C4B0` x6 | 1 function (finds the script thread running it); 2 tested: nil/present | 0 |  |  |  |  |  |
 
 ### Object tables registered by `0x11E400`
 
@@ -1436,7 +1515,7 @@ Generated from the XBE and the player's scripts; regenerate with
 
 ### Constants
 
-Numbers the engine stores in its tables (`0x139890` with a path, `0x1395C0` into the open table). *computed*: the value comes from a call at run time.
+Numbers the engine stores in its tables (`0x139890` with a path, `0x1395C0` into the open table). *computed*: the value comes from a call at run time; *static N*: that call reads N from an initialised table nothing writes.
 
 | constant | value | set in | script references |
 |---|---:|---|---:|
@@ -1455,19 +1534,19 @@ Numbers the engine stores in its tables (`0x139890` with a path, `0x1395C0` into
 | `gui.input.DEACTIVATED` | 19 | `0x0FFCA0` |  |
 | `gui.input.DEVICE_CONNECT` | 0 | `0x100C70` |  |
 | `gui.input.DEVICE_DISCONNECT` | 1 | `0x100C70` |  |
-| `gui.input.GENERIC_AL` | *computed* | `0x100C70` |  |
-| `gui.input.GENERIC_AR` | *computed* | `0x100C70` |  |
-| `gui.input.GENERIC_DOWN` | *computed* | `0x100C70` |  |
-| `gui.input.GENERIC_LEFT` | *computed* | `0x100C70` | 8 |
-| `gui.input.GENERIC_P1` | *computed* | `0x100C70` | 1 |
-| `gui.input.GENERIC_P2` | *computed* | `0x100C70` |  |
-| `gui.input.GENERIC_P3` | *computed* | `0x100C70` | 16 |
-| `gui.input.GENERIC_P4` | *computed* | `0x100C70` | 8 |
-| `gui.input.GENERIC_RIGHT` | *computed* | `0x100C70` | 8 |
-| `gui.input.GENERIC_SL` | *computed* | `0x100C70` |  |
-| `gui.input.GENERIC_SR` | *computed* | `0x100C70` |  |
-| `gui.input.GENERIC_START` | *computed* | `0x100C70` |  |
-| `gui.input.GENERIC_UP` | *computed* | `0x100C70` |  |
+| `gui.input.GENERIC_AL` | *static 12* | `0x100C70` |  |
+| `gui.input.GENERIC_AR` | *static 13* | `0x100C70` |  |
+| `gui.input.GENERIC_DOWN` | *static 9* | `0x100C70` |  |
+| `gui.input.GENERIC_LEFT` | *static 10* | `0x100C70` | 8 |
+| `gui.input.GENERIC_P1` | *static 0* | `0x100C70` | 1 |
+| `gui.input.GENERIC_P2` | *static 1* | `0x100C70` |  |
+| `gui.input.GENERIC_P3` | *static 2* | `0x100C70` | 16 |
+| `gui.input.GENERIC_P4` | *static 3* | `0x100C70` | 8 |
+| `gui.input.GENERIC_RIGHT` | *static 11* | `0x100C70` | 8 |
+| `gui.input.GENERIC_SL` | *static 14* | `0x100C70` |  |
+| `gui.input.GENERIC_SR` | *static 15* | `0x100C70` |  |
+| `gui.input.GENERIC_START` | *static 4* | `0x100C70` |  |
+| `gui.input.GENERIC_UP` | *static 8* | `0x100C70` |  |
 | `gui.input.MAX_PORTS` | 4 | `0x100C70` |  |
 | `gui.input.MOTOR_LEFT` | 0 | `0x104550` (table inferred) | 21 |
 | `gui.input.MOTOR_RIGHT` | 1 | `0x104550` (table inferred) | 21 |

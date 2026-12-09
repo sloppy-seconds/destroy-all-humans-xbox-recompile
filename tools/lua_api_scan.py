@@ -16,7 +16,9 @@ Two sources, kept apart:
     listed: they are the game's content.
 
 Without --write it prints a summary. With --write it replaces the generated section
-of the doc (between the BEGIN/END GENERATED markers).
+of the doc (between the BEGIN/END GENERATED markers). With --json [PATH] it also writes
+the catalogue as data (default game_files/lua_api.json): engine data only, from the
+XBE; nothing from the scripts goes into it (web/headless generates its stubs from it).
 """
 import argparse
 import bisect
@@ -212,7 +214,9 @@ def registrations(x, constants=None):
 # (index in edx). docs/lua-api.md, "Reading a binding".
 READ = {0x139510: "number", 0x1394F0: "integer", 0x139520: "string", 0x1395A0: "string, hashed",
         0x139580: "userdata", 0x139530: "function",
-        0x1390B0: "any, passed on", 0x139290: "table"}  # 0x139290: lua_getn            # lua_pushvalue: copied, typically to forward it
+        0x1390B0: "any, passed on", 0x139290: "table",  # 0x139290: lua_getn            # lua_pushvalue: copied, typically to forward it
+        # engine helpers (index, default), stdcall: the default when the argument is absent
+        0x70D50: "boolean, optional", 0x814B0: "integer, optional", 0x814E0: "string, optional"}
 TEST = {0x139430: "number", 0x139410: "string", 0x139490: "nil", 0x1394B0: "present",
         0x139470: "userdata", 0x139450: "table", 0x1393F0: "function",
         0x1394D0: "compared (lua_equal)"}
@@ -221,10 +225,17 @@ API_READ = {0x191A40: "number", 0x191A80: "number, optional", 0x191960: "string"
             0x190E40: "userdata", 0x190B90: "any, passed on"}
 API_TEST = {0x190C20: "number", 0x190C70: "string", 0x190BD0: "type", 0x1918D0: "type",
             0x191930: "present"}
+# bindings that hand the Lua state to a virtual method the walk cannot resolve: the
+# implementation found by hand (camera.SetParam -> camera vtable 0x2298B0, slot +0x40)
+DELEGATE = {0x113050: 0x4CA10}
+# helpers that take the argument index in ecx and read it through the global Lua state
+# ([0x286768] + 0x3048), which the walk cannot follow
+ECX_READ = {0x11C2A0: "function (finds the script thread running it)"}
 PUSH = {0x139120: "number", 0x139100: "integer", 0x1390D0: "boolean", 0x1390F0: "nil",
         0x139130: "string", 0x139140: "userdata", 0x139160: "string", 0x1391A0: "table",
         0x190ED0: "number", 0x190F50: "string", 0x190F10: "string", 0x190EA0: "nil",
         0x191180: "table", 0x190FB0: "userdata"}
+WRAPPERS = set(READ) | set(TEST) | set(API_READ) | set(API_TEST) | set(ECX_READ) | set(PUSH)
 
 
 class Code:
@@ -299,17 +310,21 @@ class Code:
         """All paths from entry to ret: argument reads/tests by index, pushes, eax at ret.
         Follows direct calls into helpers (two levels) for their reads. Pushes are kept
         as a stack; a direct callee pops as many as its own `ret N` says."""
-        ins = self.body(fs)
+        # every function's code, so a jump into a split-off piece or a tail call into
+        # another function is followed: the recompiler's function list starts a new
+        # "function" at some jump targets (0x82660's compare tree continues at 0x82C66)
+        ins = self.anywhere()
         reads, tests, pushes, rets = collections.defaultdict(set), collections.defaultdict(set), [], set()
         seen = set()
         init = dict(init)                       # constant ecx/edx handed in by a caller
+        base = self.base_register(fs) if entry != fs and depth == 0 else None
         work = [(entry, (), init.get("edx"), None, tuple(init.items()))]
         steps = 0
         num = re.compile(r"-?(0x[0-9a-f]+|\d+)")
         while work and steps < limit:
             pc, stk, edx, eax, regs = work.pop()
             regs, stk = dict(regs), list(stk)
-            self_loaded = set()
+            self_loaded = {base} if base and base not in regs else set()
             last_cmp = None
             while pc in ins and steps < limit:
                 key = (pc, eax, edx, stk[-1] if stk else None, frozenset(regs.items()))
@@ -399,6 +414,9 @@ class Code:
                         elif imm in API_TEST:
                             if didx:
                                 tests[didx].add(API_TEST[imm])
+                        elif imm in ECX_READ:
+                            if pos(regs.get("ecx")):
+                                reads[pos(regs.get("ecx"))].add(ECX_READ[imm])
                         elif imm in PUSH:
                             pushes.append(PUSH[imm])
                         elif depth < 2 and imm in self.body_starts():
@@ -428,7 +446,7 @@ class Code:
                 elif m == "jmp":
                     if imm is None:
                         break
-                    if imm not in ins:          # tail call out of the function
+                    if imm not in ins or imm in WRAPPERS:   # tail call to a wrapper
                         if imm in PUSH:
                             pushes.append(PUSH[imm])
                         rets.add(eax)
@@ -484,6 +502,35 @@ class Code:
                 push = None
         return False
 
+    def base_register(self, fs):
+        """The register a per-object dispatcher keeps its argument base in, when its
+        prologue sets it (xor R, R; IsUserdata(1); or R, -1) and the cases use it directly
+        (add R, k). None when the base is spilled to the stack instead."""
+        ins = self.body(fs)
+        probed = False
+        for a in sorted(ins)[:40]:
+            i = ins[a]
+            if i.mnemonic == "call" and i.op_str == "0x139470":
+                probed = True
+            elif probed and i.mnemonic == "or" and i.op_str.endswith(", 0xffffffff"):
+                return i.op_str.split(",")[0]
+        return None
+
+    def anywhere(self):
+        code = self
+
+        class Anywhere:
+            def _b(self, pc):
+                k = bisect.bisect_right(code.starts, pc)
+                return code.body(code.starts[k - 1]) if k else {}
+
+            def __contains__(self, pc):
+                return pc in self._b(pc)
+
+            def __getitem__(self, pc):
+                return self._b(pc)[pc]
+        return Anywhere()
+
     def body_starts(self):
         if not hasattr(self, "_starts_set"):
             self._starts_set = set(self.starts)
@@ -509,6 +556,24 @@ def describe(reads, tests):
     if var:
         out.append("... %s" % "/".join(sorted(var)))
     return "; ".join(out)
+
+
+def structured(reads, tests):
+    """describe()'s content as data: one record per argument index as a script sees it,
+    plus the types of a run-time-indexed tail ("rest")."""
+    args = []
+    keys = (set(reads) | set(tests)) - {"var"}
+    rel = any(isinstance(k, tuple) for k in keys)
+    for k in sorted(keys, key=lambda k: (k[1], 1) if isinstance(k, tuple) else (k, 0)):
+        r = sorted(reads.get(k, ()))
+        t = sorted(tests.get(k, ()))
+        if isinstance(k, tuple):
+            k = k[1]
+        elif rel and k == 1 and not r and set(t) <= {"userdata"}:
+            continue                      # the object-handle probe itself
+        args.append(dict(index=k, types=r, tests=t,
+                         optional=bool(r) and bool(set(t) & {"present", "nil"})))
+    return args, sorted(reads.get("var", ()))
 
 
 def std_names(x):
@@ -598,11 +663,224 @@ def spread(vals):
     return ", ".join([x for x in [s] + rest if x])
 
 
+def group_tables(x, code, sites):
+    """The table each per-object group is registered into, where its callers name it.
+
+    A group routine passes its table name straight to REGISTER_N, taken from edx, from
+    a stack argument, or from a global string pointer. Its callers (direct calls, or
+    tail jumps from a stub) load that name just before the call, as an immediate
+    string or through such a pointer. A caller that passes on its own edx inherits
+    its own callers' names (0x1063E0 hands "actor" on to 0x10B660). Returns
+    {site: sorted names}; a site none of whose callers can be read maps to [].
+    """
+    text_va, n = 0x11000, x.secs[0][1]
+    t = x.d[x.off(text_va):x.off(text_va) + n]
+    refs = collections.defaultdict(list)
+    for m in re.finditer(rb"[\xE8\xE9](....)", t, re.S):
+        site = text_va + m.start()
+        refs[(site + 5 + struct.unpack("<i", m.group(1))[0]) & 0xFFFFFFFF].append(site)
+
+    def name_at(v):
+        s = x.cstr(v)
+        if s is None and x.off(v) is not None and x.off(v) + 4 <= len(x.d):
+            s = x.cstr(x.u32(v))                    # a global pointer to the name
+        return s
+
+    def source(fs):
+        """Where fs takes the name it hands to REGISTER_N: ("edx",), ("arg", k), ("ptr", va)."""
+        body = code.body(fs)
+        addrs = sorted(body)
+        call = next((k for k, a in enumerate(addrs) if body[a].mnemonic == "call"
+                     and body[a].op_str == "0x%x" % REGISTER_N), None)
+        if call is None:
+            return None
+        ps = [k for k in range(call) if body[addrs[k]].mnemonic == "push"]
+        if len(ps) < 3:
+            return None
+        k = ps[-1]                                 # the path: the last push (thiscall, right to left)
+        reg = body[addrs[k]].op_str
+        if re.fullmatch(r"0x[0-9a-f]+", reg):
+            return ("ptr_imm", int(reg, 16))
+        for kk in range(k - 1, -1, -1):             # the last write to reg before the push
+            i = body[addrs[kk]]
+            dst, _, src = i.op_str.partition(", ")
+            if i.mnemonic == "call" and reg not in ("ebx", "esi", "edi", "ebp"):
+                return None                         # a call clobbers eax, ecx, edx
+            if dst != reg or i.mnemonic != "mov":
+                continue
+            if re.fullmatch(r"e[a-d]x|e[sd]i|ebp", src):
+                reg = src
+                continue
+            mm = re.fullmatch(r"dword ptr \[esp \+ (0x[0-9a-f]+|\d+)\]", src)
+            if mm:
+                pushes = sum(1 for q in range(kk) if body[addrs[q]].mnemonic == "push")
+                return ("arg", (int(mm.group(1), 0) - 4 * pushes) // 4 - 1)
+            mm = re.fullmatch(r"dword ptr \[(0x[0-9a-f]+)\]", src)
+            if mm:
+                return ("ptr", int(mm.group(1), 16))
+            return None
+        return ("edx",) if reg == "edx" else None
+
+    def at_site(site, how, depth):
+        fs = code.starts[bisect.bisect_right(code.starts, site) - 1]
+        body = code.body(fs)
+        before = [body[a] for a in sorted(body) if a < site]
+        if how[0] == "edx":
+            for i in reversed(before):
+                if i.mnemonic in ("call", "ret", "jmp"):
+                    break
+                dst, _, src = i.op_str.partition(", ")
+                if i.mnemonic == "mov" and dst == "edx":
+                    if re.fullmatch(r"0x[0-9a-f]+", src):
+                        return {name_at(int(src, 16))} - {None}
+                    if re.fullmatch(r"dword ptr \[0x[0-9a-f]+\]", src):
+                        return {x.cstr(x.u32(int(src[11:-1], 16)))} - {None}
+                    return set()
+            # edx untouched since the caller's entry: the caller passes its own edx on
+            if depth < 3 and source(fs) == ("edx",):
+                return resolve(fs, depth + 1)
+            return set()
+        if how[0] == "arg":
+            pushes = []
+            for i in reversed(before):
+                if i.mnemonic in ("call", "ret", "jmp"):
+                    break
+                if i.mnemonic == "push":
+                    pushes.append(i.op_str)
+            if how[1] < len(pushes) and re.fullmatch(r"0x[0-9a-f]+", pushes[how[1]]):
+                return {name_at(int(pushes[how[1]], 16))} - {None}
+        return set()
+
+    def resolve(fs, depth=0):
+        how = source(fs)
+        if how is None:
+            return set()
+        if how[0] == "ptr_imm":
+            return {x.cstr(how[1])} - {None}
+        if how[0] == "ptr":
+            return {x.cstr(x.u32(how[1]))} - {None}
+        out = set()
+        for site in refs.get(fs, ()):
+            out |= at_site(site, how, depth)
+        return out
+
+    return {fs: sorted(resolve(fs)) for fs in sites}
+
+
+# When a registering routine runs (docs/lua-boot-order.md): every new Lua state gets the
+# app's message 0x149B61E5 (handled by 0x05A3C0, then 0x0DAEC0); the gameplay set is
+# registered when driver.CreateMode constructs the game object (0x05CB60).
+PHASE_ROOTS = {0x5CB60: "game", 0x5A3C0: "state", 0xDAEC0: "state"}
+
+
+def phases(x, code, sites):
+    """{site: "state" | "game" | None}: the root a registering routine is reached from,
+    walking direct calls and tail jumps up from it."""
+    text_va, n = 0x11000, x.secs[0][1]
+    t = x.d[x.off(text_va):x.off(text_va) + n]
+    up = collections.defaultdict(set)
+    for m in re.finditer(rb"[\xE8\xE9](....)", t, re.S):
+        site = text_va + m.start()
+        tgt = (site + 5 + struct.unpack("<i", m.group(1))[0]) & 0xFFFFFFFF
+        up[tgt].add(code.starts[bisect.bisect_right(code.starts, site) - 1])
+    out = {}
+    for fs in sites:
+        seen, todo, found = set(), [fs], set()
+        while todo:
+            f = todo.pop()
+            if f in seen or len(seen) > 200:
+                continue
+            seen.add(f)
+            if f in PHASE_ROOTS:
+                found.add(PHASE_ROOTS[f])
+                continue
+            todo.extend(up.get(f, ()))
+        out[fs] = "game" if found == {"game"} else "state" if found == {"state"} else None
+    return out
+
+
+# Constants computed at run time from a getter over an initialised table that nothing
+# writes: 0x0FF270 returns [0x2584F8 + 4 * ecx] (the generic pad buttons, 0x100C70).
+STATIC_GETTERS = {0x0FF270: 0x2584F8}
+
+
+def static_values(x, code, consts):
+    """{(site, name): value} for computed constants whose getter reads a static table."""
+    out = {}
+    for c in consts:
+        if c["value"] is not None:
+            continue
+        body = code.body(c["site"])
+        addrs = sorted(body)
+        for k, a in enumerate(addrs):
+            i = body[a]
+            if i.mnemonic != "push" or not re.fullmatch(r"0x[0-9a-f]+", i.op_str) \
+                    or x.cstr(int(i.op_str, 16)) != c["name"]:
+                continue
+            ecx, getter = None, None
+            for b in reversed(addrs[max(0, k - 6):k]):
+                j = body[b]
+                if j.mnemonic == "call" and getter is None:
+                    getter = STATIC_GETTERS.get(int(j.op_str, 16)) if re.fullmatch(r"0x[0-9a-f]+", j.op_str) else None
+                    if getter is None:
+                        break
+                elif getter is not None and j.mnemonic == "mov" and j.op_str.startswith("ecx, ") \
+                        and re.fullmatch(r"(0x[0-9a-f]+|\d+)", j.op_str[5:]):
+                    ecx = int(j.op_str[5:], 0)
+                    break
+                elif getter is not None and j.op_str == "ecx, ecx" and j.mnemonic == "xor":
+                    ecx = 0
+                    break
+            if getter is not None and ecx is not None:
+                out[(c["site"], c["name"])] = x.u32(getter + 4 * ecx)
+            break
+    return out
+
+
+def write_json(path, records, consts, tables=None, phase=None, static=None):
+    """The catalogue as data, from the XBE only (no script-derived field)."""
+    def hx(v):
+        return None if v is None else "0x%06X" % v
+    bindings = []
+    for r in records:
+        bindings.append(dict(
+            table=r["table"], name=r["name"], func=hx(r["func"]),
+            crc=None if r["crc"] is None else "0x%08X" % r["crc"], selector=r["selector"],
+            group=hx(r["group"]), registered_in=hx(r["registered_in"]), shared=r["shared"],
+            again=r["again"], kind=r["kind"], takes_object=r["takes_object"],
+            component=hx(r["component"]), args=r["args"], rest=r["rest"],
+            returns=r["returns"], returns_unknown=r["returns_unknown"], pushes=r["pushes"],
+            phase=(phase or {}).get(r["registered_in"])))
+    groups = collections.defaultdict(list)
+    for b in bindings:
+        if b["group"]:
+            groups[b["group"]].append(b["name"])
+    tables = {"0x%06X" % k: v for k, v in (tables or {}).items()}
+    doc = dict(
+        source="tools/lua_api_scan.py --json: the retail XBE only, no script data",
+        object_table=OBJECT,
+        bindings=bindings,
+        groups=[dict(registered_in=g, tables=tables.get(g, []), names=n)
+                for g, n in sorted(groups.items())],
+        constants=[dict(table=c["path"], name=c["name"], value=c["value"], set_in=hx(c["site"]),
+                        inferred=bool(c.get("inferred")), phase=(phase or {}).get(c["site"]),
+                        static_value=(static or {}).get((c["site"], c["name"])))
+                   for c in sorted(consts, key=lambda c: (str(c["path"]), c["name"]))])
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(doc, f, indent=1)
+        f.write("\n")
+    print("wrote %s: %d bindings, %d groups, %d constants" % (
+        path, len(bindings), len(groups), len(doc["constants"])))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--xbe", default="game_files/default.xbe")
     ap.add_argument("--bytecode", default="game_files/scripts")
     ap.add_argument("--write", metavar="DOC")
+    ap.add_argument("--json", metavar="PATH", nargs="?", const="game_files/lua_api.json",
+                    help="write the engine-side catalogue as JSON (default %(const)s)")
     a = ap.parse_args()
     sys.setrecursionlimit(20000)
     x = XBE(a.xbe)
@@ -610,7 +888,8 @@ def main():
     regs = registrations(x, consts)
     std = std_names(x)
     calls, methods, nscripts, refs = usage(a.bytecode)
-    readable = {int(r["va"], 16): r["name"] for r in json.load(open("src/readable/manifest.json"))["routines"]}
+    readable = {int(r["va"], 16): r["name"] for r in json.load(open("src/readable/manifest.json"))["routines"]
+                if r.get("name")}                  # a claimed entry has no name yet
     share = collections.Counter(r["func"] for r in regs)
     tables = {r["path"] for r in regs if r["path"] and r["path"] != OBJECT}
     # per-object bindings are reached as <an object's table>.<name>: pool those calls
@@ -625,26 +904,42 @@ def main():
             t["nargs"] |= u["nargs"]
             t["nret"] |= u["nret"]
     code = Code(x)
-    rows, seen = [], set()
+    rows, seen, records = [], set(), []
     for r in regs:
         where = code.entry(r["func"], r["crc"])
         first = [code.body(r["func"])[q] for q in sorted(code.body(r["func"]))[:2]]
+        rec = dict(kind="ok", args=[], rest=[], returns=[], returns_unknown=False,
+                   pushes=[], takes_object=False, component=None)
+        records.append(rec)
         if [(i.mnemonic, i.op_str) for i in first] == [("xor", "eax, eax"), ("ret", "")]:
             reads, rets = "(empty: does nothing)", "0"
+            rec.update(kind="empty", returns=[0])
         elif where is None:
             reads, rets = "(no handler)", ""
+            rec.update(kind="no_handler")
         else:
             rd, ts, pu, rt = code.walk(*where)
+            if r["func"] in DELEGATE:
+                d = DELEGATE[r["func"]]
+                drd, dts, _, _ = code.walk(d, d)
+                for k, v in drd.items():
+                    rd[k] |= v
+                for k, v in dts.items():
+                    ts[k] |= v
             reads = describe(rd, ts)
+            rec["args"], rec["rest"] = structured(rd, ts)
             n = sorted(v for v in rt if v is not None)
+            rec.update(returns=n, returns_unknown=None in rt, pushes=sorted(set(pu)))
             kinds = "/".join(sorted(set(pu)))
             rets = "/".join(str(v) for v in n) + ("?" if None in rt else "")
             if kinds and n != [0]:
                 rets += " (%s)" % kinds
             if code.takes_object(r["func"]) or code.takes_object(where[0]):
                 reads = "[obj]" + (" " + reads if reads else "")
+                rec["takes_object"] = True
             if where[0] != r["func"]:
                 reads = (reads + " " if reads else "") + "[component `0x%06X`]" % where[0]
+                rec["component"] = where[0]
         full = (r["path"] + "." if r["path"] else "") + r["name"]
         u = by_tail.get(r["name"]) if r["path"] == OBJECT else calls.get(full)
         crc = r["crc"]
@@ -656,6 +951,10 @@ def main():
             sel = "crc(table.name)"
         else:
             sel = "0x%08X" % crc
+        rec.update(table=r["path"], name=r["name"], func=r["func"], crc=crc,
+                   selector={"": None, "crc(name)": "name", "crc(table.name)": "table.name"}.get(sel, "other"),
+                   group=r["site"] if r["path"] == OBJECT else None, registered_in=r["site"],
+                   shared=share[r["func"]], again=full in seen)
         rows.append((full if r["path"] != OBJECT else "%s.%s" % (OBJECT, r["name"]),
                      r["func"], share[r["func"]], sel, reads, rets,
                      u["calls"] if u else 0, len(u["scripts"]) if u else 0,
@@ -693,17 +992,31 @@ def main():
     def covered(reads):
         if "... " in reads:
             return 99
-        n = len(re.findall(r"(?:^|; |\] )\d+ ", reads))
+        n = max([int(v) for v in re.findall(r"(?:^|; |\] )(\d+) ", reads)] + [0])   # the highest read
         return n + (1 if reads.startswith("[obj]") else 0)
 
-    stats.append("numeric constants the engine sets: %d (%d read by scripts; %d computed at run time)" % (
+    static = static_values(x, code, consts)
+    stats.append("numeric constants the engine sets: %d (%d read by scripts; %d computed at run "
+                 "time, %d of them read from a static table)" % (
         len(consts), sum(1 for c in consts if refs.get("%s.%s" % (c["path"], c["name"]), 0) > 0),
-        sum(1 for c in consts if c["value"] is None)))
+        sum(1 for c in consts if c["value"] is None), len(static)))
     called = [r for r in rows if r[6]]
-    stats.append("called bindings with a known engine read: %d of %d; scripts pass more "
-                 "arguments than the reads found (unfollowed code, or ignored by the engine): %d" % (
-                     sum(1 for r in called if r[4] and not r[4].startswith("(")), len(called),
-                     sum(1 for r in called if most_args(r[8]) > covered(r[4]))))
+    def accounted(r):                          # every argument the scripts pass is explained
+        if r[4].startswith("("):               # empty function, or no handler: nothing is read
+            return True
+        return most_args(r[8]) <= covered(r[4])
+    stats.append("called bindings: %d; arguments accounted for: %d (%d read nothing and are "
+                 "passed nothing; %d do nothing); scripts pass more arguments than the reads "
+                 "found (unfollowed code, or ignored by the engine): %d" % (
+                     len(called), sum(1 for r in called if accounted(r)),
+                     sum(1 for r in called if not r[4] and most_args(r[8]) == 0),
+                     sum(1 for r in called if r[4].startswith("(")),
+                     sum(1 for r in called if not accounted(r))))
+    if a.json:
+        write_json(a.json, records, consts,
+                   group_tables(x, code, {r["site"] for r in regs if r["path"] == OBJECT}),
+                   phases(x, code, {r["site"] for r in regs} | {c["site"] for c in consts}),
+                   static)
     if not a.write:
         print("\n".join(stats))
         return 0
@@ -733,12 +1046,15 @@ def main():
             c or "", sc or "", na, nr, rd))
     out += ["", "### Constants", "",
             "Numbers the engine stores in its tables (`0x139890` with a path, `0x1395C0` into "
-            "the open table). *computed*: the value comes from a call at run time.", "",
+            "the open table). *computed*: the value comes from a call at run time; "
+            "*static N*: that call reads N from an initialised table nothing writes.", "",
             "| constant | value | set in | script references |", "|---|---:|---|---:|"]
     for c in sorted(consts, key=lambda c: (str(c["path"]), c["name"])):
         full = "%s.%s" % (c["path"], c["name"])
         out.append("| `%s` | %s | `0x%06X`%s | %s |" % (
-            full, "*computed*" if c["value"] is None else c["value"], c["site"],
+            full, c["value"] if c["value"] is not None
+            else "*static %d*" % static[(c["site"], c["name"])] if (c["site"], c["name"]) in static
+            else "*computed*", c["site"],
             " (table inferred)" if c.get("inferred") else "", refs.get(full, 0) or ""))
     out += ["", END]
     doc = open(a.write).read()
