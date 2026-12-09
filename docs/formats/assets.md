@@ -7,10 +7,11 @@ checks are `web/assets/tools/inspect.ts` (the whole disc) and `tools/verify-gpu.
 (against what the recompiled game gives the GPU). The package compression itself is
 in `pkg.md`.
 
-Status (2026-12-09): directory, blocks, textures, the two kinds of geometry buffer and
-their draw groups are decoded and checked. What places things in the world and which
-material each draw group uses are **not yet known**; what is known about them is under
-"Scene graph".
+Status (2026-12-10): directory, blocks, textures, the two kinds of geometry buffer and
+their draw groups are decoded and checked. Placement of the static level (terrain) is
+decoded and checked; which material a draw group uses is decoded for nearly all draws;
+a material's texture only partly. Game objects are not placed by the disc at all: the
+scripts spawn them. Details under "Scene graph", gaps under "Not yet known".
 
 ## `<group>.dir`
 
@@ -156,41 +157,85 @@ The colour input of model draws (input 3) is a per-draw constant, not vertex dat
   Draws from other programs are not disc geometry: 2D screen-space UI, geometry
   made every frame, and skinned characters (`skin` records, not yet decoded).
 
-## Scene graph (partly known)
+## Scene graph
 
+Ground truth here comes from `DAH_SCENE_TRACE=<file>` (`src/dah_scene_trace.c`, off
+by default): it logs what the game's draw methods are given, for the mesh section draw
+(`0x0E6E20`: the node, its material list, each group's material and texture stages),
+the `Lod` draw (`0x0F6F70`) and the mesh draw (`0x0EFF80`), with their render state.
+Every check below is the farm route, 200 s, 0 `Warning:` lines.
+
+- **Records stay in place.** A block is loaded as it is and records are used where
+  they sit (a material's slot is at `+0x8C` from the material in memory, as on disc).
+  Pointer fields are **zero on disc** and set at load: the mesh's material list
+  (`+0xC0`), a `Lod`'s children (words 40-49), a `meshdata`'s list (`+0x08`), a
+  material's four texture stages (`+0x6C`). Where the loader gets those pointers from
+  is not found (not in the `.dir` sections, which are hash tables, nor in the block
+  descriptors).
+- **A record's own name** is its second word. For `Lod`, `terrain` and most other
+  types it is the directory name; for `mesh` and `material` it often is not (a
+  material's is an id shared by its copies: 760 ids over 1,448 farm materials).
 - **Loaders.** `0x0E1300` and `0x0E9800` register a factory per record class, keyed
-  by the CRC in the record's first word (`mesh`, `terrain`, `Lod`, `skin`, `material`,
-  `0x2C84BEFF`, a dozen unnamed). The mesh class's load method (`0x0E6C90`) reads the
-  geometry buffer's name at record `+0xEC`, a section count at `+0xF0` and a
-  `0x646ACFCB` record's name at `+0xF4`; the base class (`0x0F3A20`) reads a
-  material list (pointer `+0xC0`, count `+0xC4`) and three more lists. Those pointers
-  are zero on the disc and every mesh's material count is 0: materials come from the
-  node that draws the mesh.
-- **Who names whom** (farm): the `world` record's trailing data names 118 terrain/`Lod`
-  pairs and all 90 `instances`; `Lod` records name the other 118 terrain records
-  (each place has two levels of detail) and 70 meshes; `type` records name meshes and
-  `Lod`s. No record names a material.
-- **Placement entries.** After the `world` record, 64-byte entries: words 0-4 zero,
-  5-7 a position (farm: x 700-1000, y 300-700, z 10-35), then a class CRC and a name.
-  `web/assets/src/world.ts` reads them.
-- **What the GPU shows** (`DAH_GPU_INPUT_LOG` with all 192 constant registers;
-  `DAH_GPU_INPUT_ALL` logs every batch in draw order): terrain draws keep the
-  world-view-projection in registers 36-39, and within a frame only its fourth column
-  changes between pieces, so terrain pieces are placed by translation alone, on a grid
-  of about 100 units. Solved from the GPU, those translations do **not** yet match the
-  placement entries: matching drawn vertices to terrain records by position gives a
-  record for most draws, but only 8 of 65 such records resolve to a placement through
-  the entries and `Lod` names, and 1 of the 8 agrees. Which record a terrain draw comes
-  from is the first thing to settle next.
+  by the CRC in the record's first word. Vtable slot 1 is the load method: mesh
+  `0x0E6C90`, `0x2C84BEFF` `0x0F71D0`, `meshdata` `0x0E6990`; slot 4 the draw: mesh
+  `0x0EFF80`, `Lod` `0x0F6F70`. Material: `0x0E5AA0` and `0x0E60A0`.
+
+### Placement
+
+After the `world` record, a run of 64-byte entries:
+
+| offset | |
+|---|---|
+| +0 | class CRC, `0xE3554C44` in every entry seen |
+| +4 | name: a `Lod` (and its top-detail terrain, of the same name) or an `instances` record |
+| +8 | five words, zero |
+| +28 | position, 3 f32, world space |
+| +40 | three words; `+52` 1.0f, 1.0f; `+60` `0x2000` |
+
+An entry places its `Lod` by translation: the terrain piece's local vertices plus the
+entry's position. Checked two ways:
+- every `Lod` node the game draws, converted to world space within one view, sits at
+  its entry's position: 193,347 of 193,349 consecutive same-view draws agree, worst
+  0.088 (the two misses straddle a camera move);
+- the GPU's terrain translations (`DAH_GPU_INPUT_LOG` constants, registers 36-39, 150 s
+  capture) differ pair by pair exactly as the entries do: 321,923 of 321,923
+  same-frame pairs.
+
+Every entry in all six levels names a `Lod` with its terrain or an `instances` record
+(farm 118 + 90, santa 56 + 358, union 55 + 43, rockwell 121 + 341, capitol 98 + 261,
+area42 92 + 654); positions are checked against the game on the farm only. What an `instances`
+record draws is a load-time pointer (above), not found. **Game objects are not in the
+entries**: the 24 `Lod`s the game drew without an entry (the windmill, fences, animals,
+...) appear at several positions each and some move, so the scripts spawn them, from
+`type` records (which name their meshes and `Lod`s). Placing them is the headless
+engine's job (`docs/lua-engine-plan.md`).
+
+### Materials
+
+A draw group's material index counts into a run of consecutive `material` records:
+- a mesh drawn under a `Lod` uses the run after the `Lod`'s top-detail mesh (the mesh
+  whose own name is the `Lod`'s), shared by every level of detail; its `meshdata` (16
+  bytes: type, name, a list pointer, a count) gives the run's length. All 31 `Lod`
+  lists the game used match.
+- a part of a model (a `0x2C84BEFF` record, whose last word counts the part meshes that
+  follow it) uses the first run after the part: 122 of 133 parts match. For the other
+  11 (1,014 of 27,270 section draws) the run is elsewhere.
+- `meshdata` records sit next to their run: 143 of 197 farm `meshdata` are followed by
+  exactly `count` materials, 52 preceded by them.
+
+A material's texture stages are texture indices once loaded (`0x0E6840` converts the
+slot pointer and caches the index in slot word 5's low half; the table at `0x27E73C`
+has 20-byte entries, the slot pointer at `+4`). Stage 0 is the slot right after the
+material for 75 of 157 textured materials seen; for 36 more, the slot after another
+material with the same id; the other 46 point at a slot after a different material,
+with no link found in either record. 22 materials use a second stage.
 
 ## Not yet known
 
-- **Placement**, above. The `mesh`, `terrain`, `Lod` and `instances` records begin
-  alike: type, name, a 3x4 matrix with a box and a sphere (bounds), then a second 3x4
-  matrix; in `instances` the second has rotations. What an instance draws is not found.
-- **Materials.** No record names a material, and the materials that follow a mesh in
-  its block are not always the ones its draws use (checked against the game's draws).
-  A draw group's material index points into a list the drawing node supplies.
+- **The load-time pointers** (Scene graph): with them, what an `instances` record
+  draws, a `Lod`'s lower levels, the 11 part lists and the 46 texture links would
+  follow. Next step: hook the block loader and watch those fields get written.
 - **Terrain textures.** A terrain piece's draw groups are its passes, each with its
-  own texture on stage 0; which texture is the material-list question again.
+  own texture on stage 0; terrain is not drawn through `0x0E6E20`, so its material
+  list is not in the trace yet.
 - **`skin`**, the stride-20 layout, slot words 4, 5 and 8, the 6 oddly sized textures.

@@ -213,9 +213,12 @@ against what the recompiled game uploads to the GPU (`docs/formats/`). Then a th
 - **Done:** `web/assets` decodes the directory, blocks, textures and geometry with its
   draw groups, checked against the game's own GPU uploads
   (`docs/formats/assets.md`). `web/render` shows them, one asset at a time.
-- **Blocking a level view:** placement (which record a terrain draw comes from, and
-  what an instance draws) and the material each draw group uses.
-- **Not started:** driving the view from the headless engine's state.
+- **Done (2026-12-10):** the static level's placement (terrain, checked against the
+  game) and the material lists of nearly all draws; `web/render`'s level mode shows
+  the farm's terrain in place.
+- **Open:** the load-time pointers (what `instances` draw, the rest of the texture
+  links); game objects are spawned by the scripts, so placing them **is** the
+  headless engine's state driving the view, the next step.
 
 ## How the work is split
 

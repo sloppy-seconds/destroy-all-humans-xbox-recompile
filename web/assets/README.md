@@ -8,7 +8,8 @@ the player's own disc. Holds no game data. The formats: `docs/formats/assets.md`
 - `src/texture.ts`: texture slots and data; NV2A swizzle, DXT1/5 and the 16/32-bit
   formats to RGBA8
 - `src/geometry.ts`: geometry buffers and terrain pieces, their draw groups
-- `src/world.ts`: the world record's placement entries (not yet checked)
+- `src/world.ts`: the world record's placement entries (checked)
+- `src/material.ts`: which materials a mesh's draw groups use; a material's texture
 
 ```
 npm test                                   # synthetic data only

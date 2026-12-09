@@ -1,0 +1,105 @@
+/*
+ * Debug only: what the game's draw methods are given (docs/formats/assets.md,
+ * "Scene graph"). Off unless DAH_SCENE_TRACE=<file> is set; then the three methods
+ * below are routed through here. <flip> is the GPU thread's flip count, which runs
+ * apart from the game thread: group lines by their render state, not by it.
+ *
+ *   M <flip> <this> <arg1> <arg2> <list> w <node words 0..0x5F> ret <return address>
+ *     ctx <arg1 words 0..0x7F> own <owner words 0..0x7F> m <s:idx:material:type:id
+ *     :stage0..3>...
+ *       0x0E6E20, a mesh node's section draw (thiscall, 2 stack args). For each draw
+ *       group it looks the group's material index up in a list: arg1+4, else
+ *       [arg1]+0x40 (the owner, a meshdata object), else this+0x3C. Each stage is
+ *       index/slot/texturedata name, from the texture table (0x27E73C, 20 bytes).
+ *   L <flip> <this> <rs> t <node words 0..0x5F> rs <render state words 0..0x13F>
+ *       0x0F6F70, a Lod node's draw. Render state +0x00: the node's world-view
+ *       matrix, rows, translation in the fourth row.
+ *   D <flip> <this> <rs> t ... rs ...      0x0EFF80, a mesh node's draw, the same.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "readable/readable.h"
+
+void sub_000E6E20(void);
+void sub_000F6F70(void);
+void sub_000EFF80(void);
+extern unsigned long dah_gpu_flips;
+
+static int s_state;
+static FILE *s_out;
+
+int dah_scene_trace_armed(void)
+{
+    if (!s_state) {
+        const char *p = getenv("DAH_SCENE_TRACE");
+        s_state = 2;
+        if (p && *p && (s_out = fopen(p, "w"))) {
+            setvbuf(s_out, NULL, _IOFBF, 1 << 20);
+            s_state = 1;
+        }
+    }
+    return s_state == 1;
+}
+
+void dah_scene_trace_draw(void)
+{
+    uint32_t self = g_ecx, a1 = GUEST_U32(g_esp + 4), a2 = GUEST_U32(g_esp + 8);
+    uint32_t list = 0, i;
+    if (a1) {
+        list = GUEST_U32(a1 + 4);
+        if (!list && GUEST_U32(a1)) list = GUEST_U32(GUEST_U32(a1) + 0x40);
+    }
+    if (!list) list = GUEST_U32(self + 0x3C);
+    fprintf(s_out, "M %lu %08X %08X %08X %08X w", dah_gpu_flips, self, a1, a2, list);
+    for (i = 0; i < 0x60; i += 4)
+        fprintf(s_out, " %08X", GUEST_U32(self + i));
+    fprintf(s_out, " ret %08X ctx", GUEST_U32(g_esp));
+    for (i = 0; i < 0x80; i += 4)
+        fprintf(s_out, " %08X", GUEST_U32(a1 + i));
+    fprintf(s_out, " own");
+    for (i = 0; i < 0x80; i += 4)
+        fprintf(s_out, " %08X", GUEST_U32(GUEST_U32(a1) + i));
+    fprintf(s_out, " m");
+    {
+        uint32_t secs = GUEST_U32(self + 0x4C);
+        int n = (int)GUEST_U32(self + 0x50), s, k;
+        for (s = 0; secs && list && s < n && s < 16; s++) {
+            uint32_t items = GUEST_U32(secs + 32u * s + 0x1C);
+            int ng = *GUEST(volatile int16_t, secs + 32u * s + 0x18);
+            for (k = 0; items && k < ng && k < 64; k++) {
+                int idx = *GUEST(volatile int16_t, items + 12u * k + 8);
+                uint32_t m = GUEST_U32(list + 4u * idx);
+                fprintf(s_out, " %d:%d:%08X:%08X:%08X", s, idx, m, m ? GUEST_U32(m) : 0, m ? GUEST_U32(m + 4) : 0);
+                /* the four texture stages (record +0x6C): index, slot, texturedata name */
+                for (int st = 0; m && st < 4; st++) {
+                    /* a texture index once loaded (0x0E6840); its slot is in the texture
+                     * table, 20-byte entries, slot pointer at 0x27E740 */
+                    int32_t ti = (int32_t)GUEST_U32(m + 0x6C + 4u * st);
+                    uint32_t sp = (ti >= 0 && ti < 0x400) ? GUEST_U32(0x27E740u + 20u * (uint32_t)ti) : 0;
+                    fprintf(s_out, ":%d/%08X/%08X", ti, sp, sp ? GUEST_U32(sp + 24) : 0);
+                }
+            }
+        }
+    }
+    fputc('\n', s_out);
+    sub_000E6E20();
+}
+
+/* L <flip> <this> <rs> t <this words 0..0x5F> rs <render state words 0..0x13F>:
+ * the Lod node's draw (0x0F6F70, thiscall, the render state on the stack), and the
+ * same for the mesh node's draw (0x0EFF80) as D. */
+static void dump_node(char tag, void (*orig)(void))
+{
+    uint32_t self = g_ecx, rs = GUEST_U32(g_esp + 4), i;
+    fprintf(s_out, "%c %lu %08X %08X t", tag, dah_gpu_flips, self, rs);
+    for (i = 0; i < 0x60; i += 4)
+        fprintf(s_out, " %08X", GUEST_U32(self + i));
+    fprintf(s_out, " rs");
+    for (i = 0; i < 0x140; i += 4)
+        fprintf(s_out, " %08X", GUEST_U32(rs + i));
+    fputc('\n', s_out);
+    orig();
+}
+void dah_scene_trace_lod(void)  { dump_node('L', sub_000F6F70); }
+void dah_scene_trace_mesh(void) { dump_node('D', sub_000EFF80); }

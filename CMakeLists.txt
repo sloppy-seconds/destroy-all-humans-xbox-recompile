@@ -164,6 +164,7 @@ set(GAME_SOURCES
     src/dah_fb_stub.c
     src/dah_lua_selftest.c
     src/dah_lua_trace.c
+    src/dah_scene_trace.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
     # src/custom_renderer.c

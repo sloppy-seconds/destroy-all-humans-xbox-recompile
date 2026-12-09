@@ -1,11 +1,13 @@
-// A viewer for what web/assets decodes: a level's terrain, its meshes one at a time,
-// and its textures. Placement and materials are not decoded yet, so meshes are not
-// put in the level and their draw groups are shaded by material index.
+// A viewer for what web/assets decodes: a level (terrain and meshes at their
+// placement entries, meshes textured by the material rules), its meshes and terrain
+// pieces one at a time, and its textures. See docs/formats/assets.md for what is
+// checked against the game and what is not.
 
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { type Disc, servedDisc, pickedDisc } from "./disc.ts";
-import { terrainPiece, mesh, texture } from "./build.ts";
+import { terrainPiece, mesh, texture, TextureCache } from "./build.ts";
+import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
 import { T } from "../../assets/src/types.ts";
 import { textureSlots, pixelFormat } from "../../assets/src/texture.ts";
@@ -79,12 +81,42 @@ async function show() {
   const g = group;
   const mode = ($("mode") as HTMLSelectElement).value;
   const lit = ($("lit") as HTMLInputElement).checked;
-  if (mode === "mesh" || mode === "terrain") {
+  if (mode === "level") {
+    const ps = placements(g);
+    const mats = new Materials(g);
+    const tex = new TextureCache(g);
+    let nt = 0, nm = 0, ni = 0, nx = 0;
+    for (const p of ps) {
+      const at = new THREE.Vector3(...p.position);
+      const te = g.find(T.terrain, p.name);
+      if (te) {
+        // the terrain record names its geometry in its last word
+        const r = g.bytes(te);
+        const geoName = new DataView(r.buffer, r.byteOffset, r.byteLength).getUint32(r.length - 4, true);
+        const ge = g.find(T.terrainGeometry, geoName);
+        if (ge) { const o = terrainPiece(g, ge, { lit }); o.position.copy(at); world.add(o); nt++; continue; }
+      }
+      const me = mats.mesh(p.name);
+      if (me) {
+        const o = mesh(g, me, mats, tex, me);
+        if (o) { o.position.copy(at); world.add(o); nm++; continue; }
+      }
+      if (p.kinds.includes("instances")) ni++; else nx++;
+      const mk = new THREE.Mesh(new THREE.OctahedronGeometry(3), new THREE.MeshBasicMaterial({ color: 0xff9933, wireframe: true }));
+      mk.position.copy(at); world.add(mk);
+    }
+    world.updateMatrixWorld(true);
+    frame(world);
+    status(`${path}: ${ps.length} placement entries: ${nt} terrain pieces, ${nm} meshes placed;\n` +
+           `${ni} instances and ${nx} others not decoded yet (orange markers).`);
+  } else if (mode === "mesh" || mode === "terrain") {
     const items: Entry[] = mode === "mesh" ? g.ofType(T.mesh) : g.ofType(T.terrainGeometry);
+    const mats = mode === "mesh" ? new Materials(g) : undefined;
+    const tex = mode === "mesh" ? new TextureCache(g) : undefined;
     const list = $("list");
     const pick = (i: number) => {
       for (const c of [...world.children]) world.remove(c);
-      const o = mode === "mesh" ? mesh(g, items[i]) : terrainPiece(g, items[i], { lit });
+      const o = mode === "mesh" ? mesh(g, items[i], mats, tex) : terrainPiece(g, items[i], { lit });
       list.querySelectorAll("div").forEach((d, k) => d.classList.toggle("on", k === i));
       if (!o) { status(`${i}: its geometry is not in this group`); return; }
       world.add(o);
@@ -92,7 +124,7 @@ async function show() {
       frame(world);
       const m = (o as THREE.Mesh).material;
       const n = Array.isArray(m) ? m.length : 1;
-      status(`${mode} ${i + 1} of ${items.length}: ${n} draw group(s)` + (mode === "mesh" ? ", shaded by material index" : ""));
+      status(`${mode} ${i + 1} of ${items.length}: ${n} draw group(s)` + (mode === "mesh" ? ", textured by the material rules (grey: none found)" : ""));
     };
     items.forEach((e, i) => {
       const d = document.createElement("div");
@@ -115,7 +147,7 @@ async function show() {
     world.add(new THREE.GridHelper(2000, 20, 0x445566, 0x334455).rotateX(Math.PI / 2));
     world.updateMatrixWorld(true);
     frame(world.children[0]);
-    status(`${path}: ${ps.length} placement entries from the world record (orange: instances, green: Lod/terrain).\nPositions only; not yet checked against the game.`);
+    status(`${path}: ${ps.length} placement entries from the world record (orange: instances, green: Lod/terrain).`);
   } else {
     const box = $("textures");
     box.style.display = "block";
