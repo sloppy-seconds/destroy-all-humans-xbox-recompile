@@ -473,9 +473,18 @@ void memory_glue_heap_free(void)
     guest_return(4);
 }
 
+int memory_heap_free_writes(GuestRange *out, int max, uint32_t p);
+
 int memory_writes_heap_free(GuestRange *out, int max)
 {
-    uint32_t p = guest_arg(0);
+    return memory_heap_free_writes(out, max, guest_arg(0));
+}
+
+/* The write set of a free of `p`, split out so 0x0006B710 -- which reaches this
+ * routine through a vtable slot -- can declare the same thing once it has
+ * checked that the slot really points here. */
+int memory_heap_free_writes(GuestRange *out, int max, uint32_t p)
+{
     if (p == 0)
         return 0;                       /* frees nothing, writes nothing */
     uint32_t blk_va = heap_block_of(p);
@@ -491,5 +500,41 @@ int memory_writes_heap_free(GuestRange *out, int max)
                                            + 4u * bucket, 4);
     if (n < 0) return -1;
     return add_write_range(out, max, n, heap_va + (uint32_t)offsetof(Heap, free_bytes), 4);
+}
+
+/* 0x0006B710. The game's free(): ask the current allocator context which
+ * routine owns deallocation, and call it with p. The whole of this routine is
+ * that choice, so what it writes is whatever the chosen routine writes -- here
+ * that is heap_free, and anything else is declined rather than guessed at.
+ *
+ * The context is read the same way 0x000D8110 reads it, rather than by calling
+ * that routine: the writes function runs before either version does, and it
+ * should not be executing guest code to work out what to snapshot. */
+static uint32_t heap_dealloc_target(void)
+{
+    uint32_t ctx = context_stack()->current;
+    if (ctx == 0)
+        return 0;
+    return GUEST_U32(GUEST_U32(ctx) + HEAP_FREE_SLOT);
+}
+
+void memory_glue_heap_dealloc(void)
+{
+    uint32_t ctx = context_stack()->current;
+    /* context_current's result is left in the result register and stays there
+     * unless the deallocator overwrites it -- free(0) returns at once, so a
+     * null free hands back the context pointer. */
+    g_eax = ctx;
+    /* the deallocator's own result passes straight through */
+    g_eax = guest_call(heap_dealloc_target(), ctx, 0, 1,
+                       &(uint32_t){ guest_arg(0) });
+    guest_return(0);
+}
+
+int memory_writes_heap_dealloc(GuestRange *out, int max)
+{
+    if (heap_dealloc_target() != HEAP_FREE_VA)
+        return -1;                      /* some other deallocator: unknown */
+    return memory_heap_free_writes(out, max, guest_arg(0));
 }
 

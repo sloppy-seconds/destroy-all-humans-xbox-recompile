@@ -51,4 +51,10 @@ _Static_assert(offsetof(Heap, bucket_head) == 0x14, "Heap layout");
  * the next block and 1 when `b` is the previous one. */
 #define HEAP_MERGE_VA 0x000DA220u
 
+/* The deallocator the game's free() dispatches to, and the vtable slot it
+ * lives in: 0x0006B710 reads the current allocator context, takes its vtable,
+ * and calls slot 2 with the pointer. */
+#define HEAP_FREE_VA  0x000DA760u
+#define HEAP_FREE_SLOT 0x08u
+
 #endif /* DAH_READABLE_TYPES_HEAP_H */

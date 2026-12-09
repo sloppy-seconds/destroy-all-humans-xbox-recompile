@@ -177,6 +177,7 @@ void sub_00132020(void);
 void sub_00132050(void);
 void sub_000D8330(void);
 void sub_000DA760(void);
+void sub_0006B710(void);
 void sub_000D8660(void);
 void sub_000D87A0(void);
 void sub_000D8850(void);
@@ -895,6 +896,8 @@ void memory_glue_bitstream_read(void);
 int memory_writes_ecx_5(GuestRange *, int);
 void memory_glue_heap_free(void);
 int memory_writes_heap_free(GuestRange *, int);
+void memory_glue_heap_dealloc(void);
+int memory_writes_heap_dealloc(GuestRange *, int);
 void sub_000B8080(void);
 void leaves_glue_zero16_arg1(void);
 int leaves_writes_arg1_16b(GuestRange *, int);
@@ -1826,6 +1829,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000FD780u, "dword_stack_dd0_top", sub_000FD780, arrays_glue_dword_stack_dd0_top, RET_INT, leaves_writes_none },
     { 0x000F8110u, "bitstream_read", sub_000F8110, memory_glue_bitstream_read, RET_INT, memory_writes_ecx_5 },
     { 0x000DA760u, "heap_free", sub_000DA760, memory_glue_heap_free, RET_INT, memory_writes_heap_free },
+    { 0x0006B710u, "heap_dealloc", sub_0006B710, memory_glue_heap_dealloc, RET_INT, memory_writes_heap_dealloc },
     { 0x000B8080u, "zero16_arg1", sub_000B8080, leaves_glue_zero16_arg1, RET_INT, leaves_writes_arg1_16b },
     { 0x000B80A0u, "zero_vectors", sub_000B80A0, leaves_glue_zero_vectors, RET_INT, leaves_writes_zero_vectors },
     { 0x000B80D0u, "zero16", sub_000B80D0, leaves_glue_zero16, RET_INT, leaves_writes_arg0_16b },
