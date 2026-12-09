@@ -64,6 +64,13 @@ export class Pointers {
     return m?.get(offset);
   }
 
+  /** Every relocated field of a block: field offset -> target. */
+  all(block: number): ReadonlyMap<number, Target> {
+    let m = this.cache.get(block);
+    if (m === undefined) { m = relocations(this.g, block); this.cache.set(block, m); }
+    return m ?? new Map();
+  }
+
   /** `count` consecutive pointer fields from `offset`; missing ones are undefined. */
   array(block: number, offset: number, count: number): (Target | undefined)[] {
     return Array.from({ length: count }, (_, i) => this.at(block, offset + 4 * i));

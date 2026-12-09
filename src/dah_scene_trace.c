@@ -18,6 +18,9 @@
  *   R <record> <words 0..0x8B>
  *       a material record as its factory (0x0E01B0, record in ecx) receives it,
  *       already relocated: compare with the disc bytes.
+ *   O <flip> <object> <words 0..0xFF>
+ *       a game object, the first time its per-frame visibility check (0x0AAE80)
+ *       runs on it.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +31,7 @@ void sub_000E6E20(void);
 void sub_000F6F70(void);
 void sub_000EFF80(void);
 void sub_000E01B0(void);
+void sub_000AAE80(void);
 extern unsigned long dah_gpu_flips;
 
 static int s_state;
@@ -119,4 +123,22 @@ void dah_scene_trace_matload(void)
         fprintf(s_out, " %08X", GUEST_U32(r + i));
     fputc('\n', s_out);
     sub_000E01B0();
+}
+
+/* O <flip> <object> <words 0..0xFF>: each game object the first time its per-frame
+ * visibility check (0x0AAE80, thiscall) runs on it. */
+#define SEEN_SLOTS 4096
+static uint32_t s_seen[SEEN_SLOTS];
+void dah_scene_trace_object(void)
+{
+    uint32_t o = g_ecx, h = (o >> 4) & (SEEN_SLOTS - 1), i;
+    while (s_seen[h] && s_seen[h] != o) h = (h + 1) & (SEEN_SLOTS - 1);
+    if (!s_seen[h]) {
+        s_seen[h] = o;
+        fprintf(s_out, "O %lu %08X", dah_gpu_flips, o);
+        for (i = 0; i < 0x100; i += 4)
+            fprintf(s_out, " %08X", GUEST_U32(o + i));
+        fputc('\n', s_out);
+    }
+    sub_000AAE80();
 }

@@ -245,6 +245,7 @@ void dah_scene_trace_draw(void);
 void dah_scene_trace_lod(void);
 void dah_scene_trace_mesh(void);
 void dah_scene_trace_matload(void);
+void dah_scene_trace_object(void);
 
 void dah_coverage_hit(uint32_t va);
 
@@ -272,10 +273,11 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
              : xbox_va == 0x000DB450u ? dah_lua_trace_frame : dah_lua_trace_group;
     /* Debug only: DAH_SCENE_TRACE=<file> logs what the mesh draw method is given. */
     if ((xbox_va == 0x000E6E20u || xbox_va == 0x000F6F70u || xbox_va == 0x000EFF80u
-         || xbox_va == 0x000E01B0u) && dah_scene_trace_armed())
+         || xbox_va == 0x000E01B0u || xbox_va == 0x000AAE80u) && dah_scene_trace_armed())
         return xbox_va == 0x000E6E20u ? dah_scene_trace_draw
              : xbox_va == 0x000F6F70u ? dah_scene_trace_lod
-             : xbox_va == 0x000EFF80u ? dah_scene_trace_mesh : dah_scene_trace_matload;
+             : xbox_va == 0x000EFF80u ? dah_scene_trace_mesh
+             : xbox_va == 0x000E01B0u ? dah_scene_trace_matload : dah_scene_trace_object;
     /*
      * TODO: Add your overrides here. Examples:
      *

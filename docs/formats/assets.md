@@ -238,7 +238,7 @@ Every entry in all six levels names a `Lod` with its terrain or an `instances` r
 area42 92 + 654); positions are checked against the game on the farm only. An `instances` entry places
 its record's instances ("Instances"). **Game objects are not in the entries**: the 24
 `Lod`s the game drew without one appear at several positions each and some move. They
-are referenced by `type` records ("What places the rest").
+are referenced by `type` records ("Objects").
 
 ### Materials
 
@@ -290,27 +290,48 @@ appear where the game has them, along the road and around the fields):
 Several records share one mesh. They draw through their own path, not the mesh or
 `Lod` draw methods.
 
-### What places the rest (open)
+### Objects
 
-- The scripts do **not** spawn objects: the farm route's 147,045 binding calls
-  include no `Spawn` / `SpawnType` (an earlier note here guessed they did). They call
-  `instance.StartLayer`, `SetDirectedSpawnLevel` and the like.
-- The `Lod`s drawn without a placement entry are referenced by `type` records (object
-  types; 22 of 24) or by `0x1A8F3D2D` containers (2). `0x1A8F3D2D` (7 on the farm)
-  hold `0xE3554C44` entries with zero positions and runs of 40-byte records with
-  world positions (probably AI paths). `0xFE55FFAF` (one) lists types and 89
-  `0xBC1CE62D` records.
-- Matching the game's model draws to disc geometry and following the relocations
-  upward, the roots are `type` records and that `0xFE55FFAF` record. Where a placed
-  object's position comes from (trees, fences, buildings are objects in this game:
-  they can be destroyed) is the next question; the method that settles it is a hook
-  on the engine's object creation.
+Trees, bushes, rocks, buildings and actors are **objects**: 84-byte records on disc,
+in the unnamed data after other records (so no directory entry names them), used in
+place once loaded. `web/assets/src/objects.ts` reads them.
+
+| offset | content |
+|---|---|
+| +0x00 | 0 on disc (the class's vtable once loaded) |
+| +0x04 | a number; +0x08, +0x0C two words |
+| +0x10 | position, 3 f32, world space |
+| +0x1C | rotation: unit quaternion, 4 x int16 / 32767, order x y z w |
+| +0x24 | uniform scale, f32 |
+| +0x3C | pointer (relocated) to its `type` record |
+
+A type record holds a relocated pointer to the `Lod` that draws it.
+
+How it was found: a watchpoint on a type's relocated `Lod` pointer caught its readers;
+one of them, `0x0AAE80` (thiscall), is each object's per-frame visibility check, and a
+hook there (`DAH_SCENE_TRACE`, `O` lines) logged every object it ran on. Checked on the
+farm route (150 s, 0 `Warning:` lines):
+
+- the 746 objects the game ran are all such records on disc, byte for byte;
+- located in world space (relative to a terrain draw in the same view), every Lod draw
+  of theirs sits on one: 9,872 of 9,872, with the rotation and scale above;
+- whole level, by structure (type pointer at +0x3C, a unit quaternion, a finite
+  position): farm 808, santa 2,362, union 1,801, rockwell 1,288, capitol 2,113, area42
+  2,609. On the farm every object's type has a `Lod`; its top detail is a `mesh` for
+  659 (scenery), a `model` for 65 and a `skin` for 84. Other levels have types with no
+  `Lod` (union 397), not yet looked at.
+
+Other records seen on the way:
+- The scripts do **not** spawn objects: the farm route's 147,045 binding calls include
+  no `Spawn` / `SpawnType`.
+- `0x1A8F3D2D` (7 on the farm) hold `0xE3554C44` entries with zero positions and runs
+  of 40-byte records with world positions (probably AI paths). `0xFE55FFAF` (one)
+  lists types and 89 `0xBC1CE62D` records.
 
 ## Not yet known
 
-- **Object placement**: "What places the rest", above.
+- **Objects**: the words at +0x04..+0x0C and after +0x28; the types with no `Lod`;
+  drawing `model` and `skin` objects.
 - **The 31 part lists** the run rule misses: the caller's list is not on the part.
-- **Terrain textures.** A terrain piece's draw groups are its passes, each with its
-  own texture on stage 0; terrain is not drawn through `0x0E6E20`, so its material
-  list is not in the trace yet.
+- **Terrain passes**: the blend and combiner setup of passes after the first.
 - **`skin`**, the stride-20 layout, slot words 4, 5 and 8, the 6 oddly sized textures.

@@ -1,8 +1,8 @@
 # web/render
 
 A three.js viewer (three 0.187.0, pinned) for what `web/assets` decodes: a level's
-textured terrain and its instance sets (fences, ground cover) at their placement
-entries, its meshes and terrain pieces one at a time, its textures. `?cam=ex,ey,ez,
+textured terrain, instance sets (fences, ground cover) and scenery objects (trees,
+bushes, rocks) where the game places them, its meshes and terrain pieces one at a time, its textures. `?cam=ex,ey,ez,
 tx,ty,tz` sets the camera in game coordinates. Reads the player's own disc; holds no
 game data.
 

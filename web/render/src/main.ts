@@ -6,6 +6,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { type Disc, servedDisc, pickedDisc } from "./disc.ts";
+import { objects, lodTop } from "../../assets/src/objects.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
@@ -120,11 +121,28 @@ async function show() {
       const mk = new THREE.Mesh(new THREE.OctahedronGeometry(3), new THREE.MeshBasicMaterial({ color: 0xff9933, wireframe: true }));
       mk.position.copy(at); world.add(mk);
     }
+    // placed game objects: each type's Lod, its top-detail child (meshes only so far)
+    const os = objects(g, mats.ptr);
+    const built = new Map<number, THREE.Object3D | null>();
+    let no = 0, nskip = 0;
+    for (const ob of os) {
+      const top = ob.lod && lodTop(g, mats.ptr, ob.lod);
+      if (!top || top.type !== T.mesh) { nskip++; continue; }
+      if (!built.has(top.index)) built.set(top.index, mesh(g, top, mats, tex));
+      const proto = built.get(top.index);
+      if (!proto) { nskip++; continue; }
+      const o = proto.clone();
+      o.position.set(...ob.position);
+      o.quaternion.set(...ob.rotation);
+      o.scale.setScalar(ob.scale);
+      world.add(o); no++;
+    }
     world.updateMatrixWorld(true);
     frame(world);
-    status(`${path}: ${ps.length} placement entries: ${nt} terrain pieces, ${ni} instance sets` +
+    status(`${path}: ${os.length} objects, ${no} drawn (${nskip} actors and others not yet); ` +
+           `${ps.length} placement entries: ${nt} terrain pieces, ${ni} instance sets` +
            (nm ? `, ${nm} meshes` : "") + (nx ? `; ${nx} not drawn (orange markers)` : "") +
-           `.\nGame objects (buildings, trees, actors) are not placed yet.`);
+           `.`);
   } else if (mode === "mesh" || mode === "terrain") {
     const items: Entry[] = mode === "mesh" ? g.ofType(T.mesh) : g.ofType(T.terrainGeometry);
     const mats = mode === "mesh" ? new Materials(g) : undefined;
