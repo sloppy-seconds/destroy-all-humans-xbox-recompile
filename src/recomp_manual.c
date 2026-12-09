@@ -236,6 +236,10 @@ static void dah_XInputOpen(void)
 recomp_func_t dah_readable_lookup(uint32_t va);   /* src/readable/registry.c */
 int dah_lua_selftest_armed(void);                 /* src/dah_lua_selftest.c */
 void dah_lua_selftest_open(void);
+int dah_lua_trace_armed(void);                    /* src/dah_lua_trace.c */
+void dah_lua_trace_ccall(void);
+void dah_lua_trace_frame(void);
+void dah_lua_trace_group(void);
 
 void dah_coverage_hit(uint32_t va);
 
@@ -256,6 +260,11 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     /* Debug only: DAH_LUA_SELFTEST=<dir> runs Lua test chunks through the lifted
      * VM at the game's first lua_open (docs/lua-vm-validation.md). */
     if (xbox_va == 0x00192480u && dah_lua_selftest_armed()) return dah_lua_selftest_open;
+    /* Debug only: DAH_LUA_TRACE=<file> logs every binding call from Lua. */
+    if ((xbox_va == 0x00192850u || xbox_va == 0x000DB450u || xbox_va == 0x000DC160u)
+        && dah_lua_trace_armed())
+        return xbox_va == 0x00192850u ? dah_lua_trace_ccall
+             : xbox_va == 0x000DB450u ? dah_lua_trace_frame : dah_lua_trace_group;
     /*
      * TODO: Add your overrides here. Examples:
      *

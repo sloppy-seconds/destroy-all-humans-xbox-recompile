@@ -155,6 +155,46 @@ browser too.
 
 **Done when:** verification 1 to 3 pass, and 4 passes or its gap is written down.
 
+### Verification 4, result (2026-12-09)
+
+**How.** `DAH_LUA_TRACE=<file>` (`src/dah_lua_trace.c`, debug only) wraps Lua's
+`callCclosure` (`0x192850`): every call from Lua into C, with the C function, the
+closure's selector upvalue and the argument count, plus markers from the per-frame
+routine (`0x0DB450`) and the group switch (`0x0DC160`). `tools/lua_trace_compare.py`
+names the calls through the binding catalogue and compares them with the headless
+engine's call log, over the same group and number of frames.
+
+**Run.** The game on `tools/routes/farm_from_title.txt` for 300 s (title, LOAD GAME,
+the farm entered at frame 2195, then the route's inputs), 0 `Warning:` lines; the
+headless engine entering `sites/farm` with progress from the player's save, for the
+same 7,881 frames. 96% of the game's calls name a catalogued binding by (function,
+selector); the rest are Lua's own libraries. `camera.GetCurrent`/`GetDebug` and the 14
+names on the empty function `0x0C7CA0` cannot be told apart by a trace (their upvalue
+is not a selector) and are counted together.
+
+| | |
+|---|---|
+| opening | **the first 435 calls after entering the group are identical, in order, with the same argument counts.** Call 436: the game asks `gui.display.GetSafeArea`, the headless engine goes on to `mission.RegisterType` |
+| bindings called | game 142, headless 106; **every binding the headless engine calls, the game calls too** |
+| call counts | 77 of the 106 shared bindings are called exactly as often |
+| first use | 103 of the 106 in the same relative order |
+
+**The gap, written down.** Per frame the game makes about 27 binding calls, the headless
+engine 6. The six are the same start of the frame (input access, focus, axes,
+`player.Move`); after that the game runs work the headless engine does not:
+- **input.** The route presses buttons; the headless engine has no pad, so scripts take
+  other branches (`gui.input.GetAnalog`, `player.SendWeaponEvent`, ...).
+- **callbacks the engine calls from C every frame:** the HUD and weapon handlers
+  (`camera.GetCurrent` then `camera.SetParam`, twice a frame; `gui.display.Call` and
+  `CallRemote`; `playerCharacter.GetHealthFrac`). The headless frame loop ticks threads
+  and layers only.
+36 bindings are game-only for these reasons; none of them is a binding the headless
+engine lacks.
+
+**Next, for the headless engine:** a scripted pad (the same route file), and the
+engine's per-frame callbacks into scripts (which C code calls which registered Lua
+function each frame), then re-run this comparison.
+
 ## Phase 4 (later, not started): renderer
 
 Babylon.js or three.js, decided against the verified headless engine. Not part of this
