@@ -15,13 +15,51 @@ export interface GeometryBuffer {
   readonly stride: number;
   /** high half of header word 5, not yet read (0 or 3 seen) */
   readonly flags: number;
-  /** header word 6: draw groups (index ranges) in the buffer */
+  /** header word 6, low half: draw groups (the draw code reads it as a short) */
   readonly groups: number;
   /** offsets in the block */
   readonly indexOffset: number;
   readonly vertexOffset: number;
   readonly indices: Uint16Array;
   readonly vertices: Uint8Array;
+  /** the draw groups, or null where the items were not found where expected */
+  readonly drawGroups: readonly DrawGroup[] | null;
+}
+
+/** One draw: a run of the strip, drawn with one material. Read from the 12-byte
+ *  items after the vertices (six u16); the draw code reads the material index at
+ *  +8 (0x0E6E20) and indexes the list of materials the drawing node supplies. */
+export interface DrawGroup {
+  readonly vertexStart: number;
+  readonly vertexCount: number;
+  /** a run of `indices`; the indices in it are absolute */
+  readonly indexStart: number;
+  readonly indexCount: number;
+  readonly material: number;
+  readonly primitives: number;
+}
+
+/** Group items: right after the vertices, or at the first alignment where the
+ *  items' index runs tile the strip exactly and their vertex ranges lie in the
+ *  buffer. */
+function readGroups(b: Uint8Array, end: number, n: number, nv: number, ni: number): DrawGroup[] | null {
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  for (const a of [4, 16, 32, 64, 128]) {
+    const o = align(end, a);
+    if (o + 12 * n > b.length) continue;
+    const out: DrawGroup[] = [];
+    let vs = 0, is = 0;
+    for (let k = 0; k < n; k++) {
+      const h = (i: number) => dv.getUint16(o + 12 * k + 2 * i, true);
+      const gr = { vertexStart: h(0), vertexCount: h(1), indexStart: h(2), indexCount: h(3), material: h(4), primitives: h(5) };
+      // index runs tile the strip; vertex ranges lie in the buffer (groups may share)
+      if (gr.indexStart !== is || gr.vertexStart + gr.vertexCount > nv) break;
+      vs = Math.max(vs, gr.vertexStart + gr.vertexCount); is += gr.indexCount;
+      out.push(gr);
+    }
+    if (out.length === n && is === ni && vs <= nv) return out;
+  }
+  return null;
 }
 
 const align = (v: number, a: number) => Math.ceil(v / a) * a;
@@ -37,14 +75,15 @@ export function geometryBuffer(g: Group, e: Entry): GeometryBuffer {
   const w = (i: number) => dv.getUint32(o + 4 * i, true);
   const vertexCount = terrain ? w(2) : w(3), indexCount = terrain ? w(3) : w(4);
   const stride = terrain ? 24 : w(5) & 0xffff, flags = terrain ? 0 : w(5) >>> 16;
-  const groups = terrain ? w(4) : w(6);
+  const groups = (terrain ? w(4) : w(6)) & 0xffff;   // a short: the draw code reads +0x18 as one
   const indexOffset = align(o + (terrain ? 24 : 32), 128);
   const vertexOffset = align(indexOffset + 2 * indexCount, 128);
   if (vertexOffset + vertexCount * stride > b.length) throw new Error(`geometry ${e.name.toString(16)} runs past its block`);
   const indices = new Uint16Array(indexCount);
   for (let i = 0; i < indexCount; i++) indices[i] = dv.getUint16(indexOffset + 2 * i, true);
+  const end = vertexOffset + vertexCount * stride;
   return { entry: e, vertexCount, indexCount, stride, flags, groups, indexOffset, vertexOffset, indices,
-           vertices: b.subarray(vertexOffset, vertexOffset + vertexCount * stride) };
+           vertices: b.subarray(vertexOffset, end), drawGroups: readGroups(b, end, groups, vertexCount, indexCount) };
 }
 
 export interface Attributes {

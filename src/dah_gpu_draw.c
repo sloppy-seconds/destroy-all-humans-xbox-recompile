@@ -2681,12 +2681,16 @@ static int ddg_prog_upload(SDL_GPUCommandBuffer *cmd, const Nv2aProgramBatch *pb
 
 /* Debug only: DAH_GPU_INPUT_LOG=<file> records each distinct vertex-program
  * batch (by its first vertex's inputs) once: program hash, counts, the texture
- * stages (format, size, levels, first bytes) and the first vertices' sixteen
- * inputs as the executor fetched them. The ground truth for the disc's vertex and
+ * stages (format, size, levels, first bytes), all 192 vertex program constant registers, and
+ * the first vertices' sixteen inputs as the executor fetched them. With
+ * DAH_GPU_INPUT_ALL set it logs every batch instead, in draw order, in a short form
+ * (frame, registers 28-39, first vertex position). The ground truth for the disc's vertex and
  * texture formats (docs/formats/assets.md): a decoded buffer is right when its
  * vertices reproduce these inputs. */
+extern unsigned long dah_gpu_flips;      /* dah_gpu_sdl3.c */
 static FILE *ddg_input_log;
 static int ddg_input_log_state;          /* 0 unknown, 1 on, 2 off */
+static int ddg_input_all;                /* DAH_GPU_INPUT_ALL: every batch, short form */
 #define DDG_INPUT_SEEN 65536u
 static uint64_t ddg_input_seen[DDG_INPUT_SEEN];
 
@@ -2715,9 +2719,19 @@ static void ddg_input_record(const Nv2aProgramBatch *pb)
         ddg_input_log_state = 2;
         if (f && f[0] && (ddg_input_log = fopen(f, "w")))
             ddg_input_log_state = 1;
+        ddg_input_all = getenv("DAH_GPU_INPUT_ALL") != NULL;
     }
     if (ddg_input_log_state != 1)
         return;
+    if (ddg_input_all) {
+        /* every batch, in draw order: frame, registers 28-39, first vertex position */
+        fprintf(ddg_input_log, "A %lu %016llx", dah_gpu_flips, (unsigned long long)pb->program_hash);
+        for (i = 28; pb->constants && i < 40; i++)
+            fprintf(ddg_input_log, " %.9g,%.9g,%.9g,%.9g", pb->constants[i][0], pb->constants[i][1],
+                    pb->constants[i][2], pb->constants[i][3]);
+        fprintf(ddg_input_log, " v %a,%a,%a\n", pb->inputs[0][0][0], pb->inputs[0][0][1], pb->inputs[0][0][2]);
+        return;
+    }
     for (i = 0; i < sizeof(float) * 16 * 4; i++)
         h = (h ^ v0[i]) * 1099511628211ull;
     h |= 1;
@@ -2728,12 +2742,19 @@ static void ddg_input_record(const Nv2aProgramBatch *pb)
             break;
     }
     ddg_input_seen[slot] = h;
-    fprintf(ddg_input_log, "B prog=%016llx inputs=%u indices=%u\n",
-            (unsigned long long)pb->program_hash, pb->input_count, pb->index_count);
+    fprintf(ddg_input_log, "B prog=%016llx inputs=%u indices=%u frame=%lu\n",
+            (unsigned long long)pb->program_hash, pb->input_count, pb->index_count, dah_gpu_flips);
     ddg_input_tex("0", pb->base.texture);
     ddg_input_tex("1", pb->base.texture1);
     ddg_input_tex("2", pb->base.texture2);
     ddg_input_tex("3", pb->base.texture3);
+    if (pb->constants) {
+        fprintf(ddg_input_log, "C");
+        for (i = 0; i < 192; i++)
+            fprintf(ddg_input_log, " %.9g,%.9g,%.9g,%.9g", pb->constants[i][0], pb->constants[i][1],
+                    pb->constants[i][2], pb->constants[i][3]);
+        fputc('\n', ddg_input_log);
+    }
     nv = pb->input_count < 4 ? pb->input_count : 4;
     for (i = 0; i < nv; i++) {
         fprintf(ddg_input_log, "V %u", i);

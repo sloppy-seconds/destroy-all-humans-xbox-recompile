@@ -60,12 +60,13 @@ for (const dir of groups(root)) {
   add("textures sized as their chain", sized); add("textures decoded", decoded);
 
   let geo = 0, geoOk = 0;
-  for (const e of g.ofType(T.geometry)) {
+  for (const e of [...g.ofType(T.geometry), ...g.ofType(T.terrainGeometry)]) {
     geo++;
     try {
       const gb = geometryBuffer(g, e);
       strides[gb.stride] = (strides[gb.stride] ?? 0) + 1;
       if (gb.indices.every((i) => i < gb.vertexCount)) geoOk++;
+      add(gb.drawGroups ? "geometry with draw groups read" : "geometry with draw groups not found");
     } catch { /* counted */ }
   }
   add("geometry buffers", geo); add("geometry buffers in range", geoOk);

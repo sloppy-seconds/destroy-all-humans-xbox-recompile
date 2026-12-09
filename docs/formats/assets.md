@@ -7,9 +7,10 @@ checks are `web/assets/tools/inspect.ts` (the whole disc) and `tools/verify-gpu.
 (against what the recompiled game gives the GPU). The package compression itself is
 in `pkg.md`.
 
-Status (2026-12-09): directory, blocks, textures and the two kinds of geometry
-buffer are decoded and checked. What places meshes in the world and which material
-each mesh's draw groups use are **not yet known** (see the end).
+Status (2026-12-09): directory, blocks, textures, the two kinds of geometry buffer and
+their draw groups are decoded and checked. What places things in the world and which
+material each draw group uses are **not yet known**; what is known about them is under
+"Scene graph".
 
 ## `<group>.dir`
 
@@ -117,8 +118,15 @@ A geometry buffer (`0x5B99558D`, 32-byte header) or a terrain patch's (`0x5EE233
 - terrain patch: 0, 0, vertices, indices, draw groups, 0; the stride is 24.
 
 Then the 16-bit indices, at the next 128-byte boundary in the block, and the
-vertices at the next 128-byte boundary after them. The indices are one triangle
-strip, runs joined by degenerate triangles.
+vertices at the next 128-byte boundary after them. The indices are triangle strips,
+runs joined by degenerate triangles. **Draw groups** follow the vertices: 12 bytes
+each, six u16: vertex start, vertex count, index start, index count, material index,
+primitive count. Each group is one draw, with absolute indices; the draw code
+(`0x0E6E20`) reads the material index at `+8` and looks it up in the material list
+the drawing node supplies. The group count is a 16-bit value (the draw code reads
+`+0x18` as a short; the high half holds something else). Read this way for 4,973 of
+6,411 buffers on the disc; for the rest the items are not where expected (zeros, mostly
+in separately streamed blocks), and the whole strip is drawn as one.
 
 | layout | bytes | vertex program input |
 |---|---|---|
@@ -126,7 +134,7 @@ strip, runs joined by degenerate triangles.
 | | uv, 2 f32 | 2 |
 | | normal, 3 s16 normalised by 32767 | 1 |
 | | 2 bytes not yet read | |
-| terrain, stride 24 | position, 3 f32, in world space | 0 |
+| terrain, stride 24 | position, 3 f32, local to the piece | 0 |
 | | uv, 2 f32 | 1 |
 | | colour, ARGB8 | 2 |
 | stride 20 (39 buffers) | not yet checked | |
@@ -148,15 +156,41 @@ The colour input of model draws (input 3) is a per-draw constant, not vertex dat
   Draws from other programs are not disc geometry: 2D screen-space UI, geometry
   made every frame, and skinned characters (`skin` records, not yet decoded).
 
+## Scene graph (partly known)
+
+- **Loaders.** `0x0E1300` and `0x0E9800` register a factory per record class, keyed
+  by the CRC in the record's first word (`mesh`, `terrain`, `Lod`, `skin`, `material`,
+  `0x2C84BEFF`, a dozen unnamed). The mesh class's load method (`0x0E6C90`) reads the
+  geometry buffer's name at record `+0xEC`, a section count at `+0xF0` and a
+  `0x646ACFCB` record's name at `+0xF4`; the base class (`0x0F3A20`) reads a
+  material list (pointer `+0xC0`, count `+0xC4`) and three more lists. Those pointers
+  are zero on the disc and every mesh's material count is 0: materials come from the
+  node that draws the mesh.
+- **Who names whom** (farm): the `world` record's trailing data names 118 terrain/`Lod`
+  pairs and all 90 `instances`; `Lod` records name the other 118 terrain records
+  (each place has two levels of detail) and 70 meshes; `type` records name meshes and
+  `Lod`s. No record names a material.
+- **Placement entries.** After the `world` record, 64-byte entries: words 0-4 zero,
+  5-7 a position (farm: x 700-1000, y 300-700, z 10-35), then a class CRC and a name.
+  `web/assets/src/world.ts` reads them.
+- **What the GPU shows** (`DAH_GPU_INPUT_LOG` with all 192 constant registers;
+  `DAH_GPU_INPUT_ALL` logs every batch in draw order): terrain draws keep the
+  world-view-projection in registers 36-39, and within a frame only its fourth column
+  changes between pieces, so terrain pieces are placed by translation alone, on a grid
+  of about 100 units. Solved from the GPU, those translations do **not** yet match the
+  placement entries: matching drawn vertices to terrain records by position gives a
+  record for most draws, but only 8 of 65 such records resolve to a placement through
+  the entries and `Lod` names, and 1 of the 8 agrees. Which record a terrain draw comes
+  from is the first thing to settle next.
+
 ## Not yet known
 
-- **Placement.** The `mesh`, `terrain`, `Lod` and `instances` records begin alike:
-  type, name, a 3x4 matrix with a box and a sphere (bounds), then a second 3x4 matrix.
-  In `instances` the second matrix has rotations, so it is a placement transform.
-  What links an instance to its mesh is not found yet.
-- **Materials.** No record names a material, and the materials that follow a mesh
-  in its block are not always the ones its draws use (checked against the game's
-  draws). The link is made by the mesh's loader (`0x0E00B0`) at load time.
-- **Terrain textures.** Terrain is drawn in several passes per patch, each with its
-  own texture on stage 0; the terrain record does not name them.
+- **Placement**, above. The `mesh`, `terrain`, `Lod` and `instances` records begin
+  alike: type, name, a 3x4 matrix with a box and a sphere (bounds), then a second 3x4
+  matrix; in `instances` the second has rotations. What an instance draws is not found.
+- **Materials.** No record names a material, and the materials that follow a mesh in
+  its block are not always the ones its draws use (checked against the game's draws).
+  A draw group's material index points into a list the drawing node supplies.
+- **Terrain textures.** A terrain piece's draw groups are its passes, each with its
+  own texture on stage 0; which texture is the material-list question again.
 - **`skin`**, the stride-20 layout, slot words 4, 5 and 8, the 6 oddly sized textures.

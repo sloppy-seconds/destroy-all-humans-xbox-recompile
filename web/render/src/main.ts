@@ -1,0 +1,158 @@
+// A viewer for what web/assets decodes: a level's terrain, its meshes one at a time,
+// and its textures. Placement and materials are not decoded yet, so meshes are not
+// put in the level and their draw groups are shaded by material index.
+
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { type Disc, servedDisc, pickedDisc } from "./disc.ts";
+import { terrainPiece, mesh, texture } from "./build.ts";
+import type { Group } from "../../assets/src/group.ts";
+import { T } from "../../assets/src/types.ts";
+import { textureSlots, pixelFormat } from "../../assets/src/texture.ts";
+import { placements } from "../../assets/src/world.ts";
+import type { Entry } from "../../assets/src/dir.ts";
+
+const $ = <E extends HTMLElement>(id: string) => document.getElementById(id) as E;
+const status = (s: string) => ($("status").textContent = s);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.domElement.className = "three";
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x202830);
+scene.add(new THREE.HemisphereLight(0xddeeff, 0x332211, 1.2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(1, 2, 1);
+scene.add(sun);
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 20000);
+camera.position.set(0, 200, 300);
+const controls = new OrbitControls(camera, renderer.domElement);
+// the game is z up; three is y up
+const world = new THREE.Group();
+world.rotation.x = -Math.PI / 2;
+scene.add(world);
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+
+let disc: Disc | null = null;
+let group: Group | null = null;
+
+function clear() {
+  for (const c of [...world.children]) {
+    world.remove(c);
+    c.traverse((o) => {
+      if (o instanceof THREE.Mesh) {
+        o.geometry.dispose();
+        for (const m of Array.isArray(o.material) ? o.material : [o.material]) m.dispose();
+      }
+    });
+  }
+  $("list").innerHTML = "";
+  $("textures").innerHTML = "";
+  $("textures").style.display = "none";
+}
+
+function frame(obj: THREE.Object3D) {
+  const box = new THREE.Box3().setFromObject(obj);
+  if (box.isEmpty()) return;
+  const c = box.getCenter(new THREE.Vector3()), r = box.getSize(new THREE.Vector3()).length() / 2;
+  controls.target.copy(c);
+  camera.position.copy(c).add(new THREE.Vector3(0.6, 0.5, 0.8).normalize().multiplyScalar(r * 2.6));
+  camera.near = r / 500; camera.far = r * 50; camera.updateProjectionMatrix();
+}
+
+async function show() {
+  if (!disc) return;
+  clear();
+  const path = ($("group") as HTMLSelectElement).value;
+  status(`reading ${path}...`);
+  group?.drop();
+  group = await disc.open(path);
+  const g = group;
+  const mode = ($("mode") as HTMLSelectElement).value;
+  const lit = ($("lit") as HTMLInputElement).checked;
+  if (mode === "mesh" || mode === "terrain") {
+    const items: Entry[] = mode === "mesh" ? g.ofType(T.mesh) : g.ofType(T.terrainGeometry);
+    const list = $("list");
+    const pick = (i: number) => {
+      for (const c of [...world.children]) world.remove(c);
+      const o = mode === "mesh" ? mesh(g, items[i]) : terrainPiece(g, items[i], { lit });
+      list.querySelectorAll("div").forEach((d, k) => d.classList.toggle("on", k === i));
+      if (!o) { status(`${i}: its geometry is not in this group`); return; }
+      world.add(o);
+      world.updateMatrixWorld(true);
+      frame(world);
+      const m = (o as THREE.Mesh).material;
+      const n = Array.isArray(m) ? m.length : 1;
+      status(`${mode} ${i + 1} of ${items.length}: ${n} draw group(s)` + (mode === "mesh" ? ", shaded by material index" : ""));
+    };
+    items.forEach((e, i) => {
+      const d = document.createElement("div");
+      d.textContent = `${String(i).padStart(4)} ${(e.name >>> 0).toString(16).padStart(8, "0")}`;
+      d.onclick = () => pick(i);
+      list.appendChild(d);
+    });
+    if (items.length) pick(0);
+  } else if (mode === "places") {
+    const ps = placements(g);
+    const pos = new Float32Array(ps.length * 3), col = new Float32Array(ps.length * 3);
+    ps.forEach((p, i) => {
+      pos.set(p.position, 3 * i);
+      col.set(p.kinds.includes("instances") ? [1, 0.6, 0.2] : [0.4, 0.9, 0.5], 3 * i);
+    });
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
+    world.add(new THREE.Points(geo, new THREE.PointsMaterial({ size: 6, vertexColors: true, sizeAttenuation: false })));
+    world.add(new THREE.GridHelper(2000, 20, 0x445566, 0x334455).rotateX(Math.PI / 2));
+    world.updateMatrixWorld(true);
+    frame(world.children[0]);
+    status(`${path}: ${ps.length} placement entries from the world record (orange: instances, green: Lod/terrain).\nPositions only; not yet checked against the game.`);
+  } else {
+    const box = $("textures");
+    box.style.display = "block";
+    const slots = [...textureSlots(g).values()];
+    let n = 0;
+    for (const s of slots) {
+      const t = texture(g, s);
+      if (!t) continue;
+      const img = t.image as { data: Uint8Array; width: number; height: number };
+      const cv = document.createElement("canvas");
+      cv.width = img.width; cv.height = img.height;
+      cv.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(img.data), img.width, img.height), 0, 0);
+      t.dispose();
+      const fig = document.createElement("figure");
+      const cap = document.createElement("figcaption");
+      cap.textContent = `${pixelFormat(s.format)?.name} ${s.width}x${s.height}`;
+      fig.append(cv, cap);
+      box.appendChild(fig);
+      if (++n % 50 === 0) await new Promise((r) => setTimeout(r));
+    }
+    status(`${path}: ${n} textures`);
+  }
+}
+
+async function start(d: Disc) {
+  disc = d;
+  const sel = $("group") as HTMLSelectElement;
+  sel.innerHTML = d.groups.map((g) => `<option>${g}</option>`).join("");
+  await show();
+}
+
+for (const id of ["group", "mode", "lit"]) $(id).addEventListener("change", () => void show().catch((e) => status(String(e))));
+$("folder").addEventListener("change", (ev) => {
+  const files = (ev.target as HTMLInputElement).files;
+  if (files) void start(pickedDisc(files)).catch((e) => status(String(e)));
+});
+
+const served = await servedDisc();
+if (served) await start(served);
+else { $("pick").style.display = "block"; status("no disc served (DAH_DISC); pick the folder"); }

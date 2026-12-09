@@ -5,6 +5,15 @@ all committed (`fe59741`..`8514099`). Each one: shadow 300 s on
 `tools/routes/farm_from_title.txt`, 0 mismatches, 0 new `Warning:` lines, a negative
 control that flagged, and a `DAH_READABLE=on` run reaching the same frame counter.
 
+## Branch `feat/typescript` (2026-12-09, latest)
+
+Lua engine, disc formats and the three.js viewer: `docs/lua-engine-plan.md` (status at
+the end of Phase 4), `docs/formats/assets.md` (formats, what is checked, what is not).
+Next there: which terrain record a terrain draw comes from (the GPU solve in
+"Scene graph"), then the material lists. Tools: `web/assets/tools/inspect.ts`,
+`verify-gpu.ts`; captures with `DAH_GPU_INPUT_LOG` / `DAH_GPU_INPUT_ALL`;
+`DAH_LUA_TRACE` for binding calls.
+
 ## What went in
 
 | VA | name | compared | grade |

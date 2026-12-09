@@ -1241,8 +1241,11 @@ static void gamma_apply_locked(void)
     }
 }
 
+unsigned long dah_gpu_flips;      /* flips the executor has reached (debug logs) */
+
 static void dah_flip(void)
 {
+    dah_gpu_flips++;
     /* The executor thread only raises a flag. Window, swapchain and event
      * pumping all live on one thread; presenting from the executor thread
      * stalled the title at 56 flips in D3D_BlockOnTime. But the pixel copy

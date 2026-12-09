@@ -209,6 +209,14 @@ Before any renderer: the disc formats for textures and geometry, decoded and che
 against what the recompiled game uploads to the GPU (`docs/formats/`). Then a thin
 `web/render` package reading the headless engine's state.
 
+**Status (2026-12-09).**
+- **Done:** `web/assets` decodes the directory, blocks, textures and geometry with its
+  draw groups, checked against the game's own GPU uploads
+  (`docs/formats/assets.md`). `web/render` shows them, one asset at a time.
+- **Blocking a level view:** placement (which record a terrain draw comes from, and
+  what an instance draws) and the material each draw group uses.
+- **Not started:** driving the view from the headless engine's state.
+
 ## How the work is split
 
 The first three agents run in parallel, on disjoint files:
