@@ -1,3 +1,90 @@
+# Status (2026-12-09): the slot-pool class and the heap free are lifted; indirect calls have a pattern
+
+**Read this section first.** Seven routines went in this session, 564 -> 571 verified,
+all committed (`fe59741`..`8514099`). Each one: shadow 300 s on
+`tools/routes/farm_from_title.txt`, 0 mismatches, 0 new `Warning:` lines, a negative
+control that flagged, and a `DAH_READABLE=on` run reaching the same frame counter.
+
+## What went in
+
+| VA | name | compared | grade |
+|---|---|---|---|
+| `0x000D8660` | `slot_pool_release` | 197 | R3? |
+| `0x00111590` | `slot_object_destroy` | 169 | R3? |
+| `0x000D87A0` | `slot_pool_take` | 406 | R3? |
+| `0x000D8850` | `slot_pool_acquire` | 406 | R3? |
+| `0x00111620` | `slot_object_construct` | 406 | R3? |
+| `0x000DA760` | `heap_free` | 18,509 | R2 |
+| `0x0006B710` | `heap_dealloc` | 8,157 | R3 |
+
+New headers: `src/readable/types/slot_pool.h` (SlotPool/SlotBlock/SlotLink/SlotObject,
+pool global at `0x0028676C`) and `src/readable/types/heap.h` (HeapBlock/Heap, the
+free-list buckets, the merge and free VAs). `highest_bit` (`0x000DA190`) is no longer
+static -- the free needs it, and it is declared in `readable.h` alongside the other
+cross-file helpers rather than duplicated.
+
+## The reusable finding: how to verify an indirect call
+
+`0x0006B710` is the game's `free`: read the allocator context, take vtable slot 2,
+call it. It shows `callers 632` and had never been picked because the target is not a
+literal. **The harness needed no change.** The writes function checks the target at run
+time and only then declares the callee's write set:
+
+```c
+int memory_writes_heap_dealloc(GuestRange *out, int max)
+{
+    if (heap_dealloc_target() != HEAP_FREE_VA)
+        return -1;                      /* some other deallocator: unknown */
+    return memory_heap_free_writes(out, max, guest_arg(0));
+}
+```
+
+Two prerequisites, both cheap: the callee must itself be readable with its own `writes()`
+(so factor it out and take the pointer as a parameter -- see `memory_heap_free_writes`),
+and the target must be pinned from measurement, not guessed. `RECOMP_ICALL_FEEDBACK=1`
+is already compiled in dev builds (`CMakeLists.txt:46`) and dumps
+`analysis/icall_sites.dump`; site `0x0006B71E` resolves to exactly one target with no
+`[+]` truncation marker, which is what makes the equality check honest. A site that fans
+out to several targets is not this pattern -- model each, or decline.
+
+**0 of the previously verified routines had an indirect call**, so this was untested
+terrain. It is now a template.
+
+## Correct the rule you may have internalised about `skipped=`
+
+`registry.c:2174` increments `skipped` for **two** reasons: `writes()` returning `-1`,
+*and* shadow nesting past `SHADOW_DEPTH` (8). So a large `skipped` does not mean the
+writes function is declining a lot, and the compared count moves between runs of an
+identical binary (heap_free: 27,984 then 18,509) because it depends on how deep each
+call landed. The valid direction is the narrow one: `skipped=0` proves neither fired,
+which is still how we know `slot_pool_take`'s buy-a-block path never ran on this route.
+
+## Unblocked, and what is owed
+
+- **`0x001115E0`, the deleting destructor, is next.** It was blocked on `0x0006B710`,
+  which is now verified. It calls the free through the wrapper, so the write set should
+  come from the same helper.
+- **`heap_free`'s fold path is a declared debt, not a blind spot.** `0x000DA220` writes
+  across two blocks, two buckets and the byte counters -- more than the free can name,
+  so `writes()` returns `-1` whenever a neighbour reads free. Merge ran ~33k times in
+  the window, so the path is real and exercised, by the original alone. Making it
+  comparable means lifting `0x000DA220` itself (75 insns, cdecl 3p, calls `highest_bit`
+  and `bucket_unlink`, both already verified).
+- **`heap_free` grades R2 for a reason outside itself**: the only finding is a machine
+  word in a comment inside its callee `highest_bit` (`small.c`), which is arguably
+  correct documentation of a register convention. Either clean that comment or teach
+  the grader that a callee's prose is not the caller's grade.
+- **`slot_pool_take`'s grow/rebuild branches** need a route that allocates enough slots
+  to force them. Route-authoring task, not a code task.
+
+## Working tree
+
+All routine work is committed. The uncommitted changes in `git status` are unrelated Lua
+work (`docs/lua-*`, `tools/lua_*`, `web/`, and the `CMakeLists.txt` /
+`src/recomp_manual.c` edits that go with it). Do not sweep them into a routine commit.
+
+---
+
 # Status (2026-12-07, overnight): readable-C plan Part 7, steps 1, 4, 6 done; 5 started
 
 **Read this section first.** Nothing from tonight is committed (commit only when asked).
