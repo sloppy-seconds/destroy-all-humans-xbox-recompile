@@ -197,8 +197,17 @@ function each frame), then re-run this comparison.
 
 ## Phase 4 (later, not started): renderer
 
-Babylon.js or three.js, decided against the verified headless engine. Not part of this
-plan's work.
+**three.js** (decided 2026-12-09). The headless engine already owns the frame loop,
+scene state and bindings, so what is needed is something that draws, not a second
+engine; the look comes from custom shaders matching the NV2A's combiners and vertex
+programs, which three.js takes as raw shader materials. Babylon.js was the alternative:
+a full engine whose loop, physics and GUI would duplicate or compete with the game's own
+logic. Fallback, if three.js's abstractions get in the way of matching the shaders: our
+own WebGPU renderer. Pin the three.js version and upgrade deliberately.
+
+Before any renderer: the disc formats for textures and geometry, decoded and checked
+against what the recompiled game uploads to the GPU (`docs/formats/`). Then a thin
+`web/render` package reading the headless engine's state.
 
 ## How the work is split
 
