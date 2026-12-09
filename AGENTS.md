@@ -186,5 +186,6 @@ sequences**.
 | `docs/routines/README.md` | readable-C work plan: procedure, per-routine checklists, shadow harness (`src/readable/`) |
 | `docs/release-builds-plan.md` | self-contained Linux/Windows/macOS releases: only the OS, a GPU driver and the player's disc |
 | `docs/graphics-improvement-plan.md` | mipmaps, anisotropic filtering, internal resolution, MSAA, post, LOD: each a switch, off = today's output |
+| `docs/lua-engine-plan.md` | stock Lua 4.0 check, Lua 4.0 to wasm, headless TypeScript engine: phases, contract, rules |
 | `docs/macos-build-plan.md` | Apple Silicon build: what already works, phases with checklists |
 | `docs/HANDOFF.md` | where things stand when a session ends |
