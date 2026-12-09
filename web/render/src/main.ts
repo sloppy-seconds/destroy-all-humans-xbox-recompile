@@ -3,9 +3,11 @@
 // pieces one at a time, and its textures. See docs/formats/assets.md for what is
 // checked against the game and what is not.
 
+import { clone as cloneSkinned } from "three/examples/jsm/utils/SkeletonUtils.js";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { type Disc, servedDisc, pickedDisc } from "./disc.ts";
+import { clips, samplePos, sampleRot, type Clip } from "../../assets/src/anim.ts";
 import { objects, lodTop, modelParts } from "../../assets/src/objects.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
@@ -43,7 +45,23 @@ addEventListener("resize", () => {
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
 });
-renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+// skins playing a clip: each frame, every track sets its bone's local transform
+const animators: { bones: Map<number, THREE.Bone>; clip: Clip; phase: number }[] = [];
+const fixedT = Number(new URLSearchParams(location.search).get("t") ?? NaN);
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const t = Number.isNaN(fixedT) ? clock.getElapsedTime() : fixedT;
+  for (const a of animators) {
+    const f = ((t + a.phase) % a.clip.duration) * 60;
+    for (const tr of a.clip.tracks) {
+      const b = a.bones.get(tr.node);
+      if (!b) continue;
+      if (tr.pos.length) b.position.fromArray(samplePos(tr.pos, f));
+      if (tr.rot.length) b.quaternion.fromArray(sampleRot(tr.rot, f)).normalize();
+    }
+  }
+  controls.update(); renderer.render(scene, camera);
+});
 
 let disc: Disc | null = null;
 let group: Group | null = null;
@@ -124,13 +142,14 @@ async function show() {
     // placed game objects: each type's Lod, its top-detail child (meshes, models, skins at rest pose)
     const os = objects(g, mats.ptr);
     const built = new Map<number, THREE.Object3D | null>();
+    const clipsOf = new Map<number, Clip[]>();
     let no = 0, nskip = 0;
     for (const ob of os) {
       const top = ob.lod && lodTop(g, mats.ptr, ob.lod);
       if (!top || (top.type !== T.mesh && top.type !== T.model && top.type !== T.skin)) { nskip++; continue; }
       if (!built.has(top.index)) {
         if (top.type === T.mesh) built.set(top.index, mesh(g, top, mats, tex));
-        else if (top.type === T.skin) built.set(top.index, skinned(g, top, mats, tex));
+        else if (top.type === T.skin) built.set(top.index, skinned(g, top, mats, tex)?.obj ?? null);
         else {
           // a model: its parts at their nodes' rest poses
           const grp = new THREE.Group();
@@ -146,11 +165,21 @@ async function show() {
       }
       const proto = built.get(top.index);
       if (!proto) { nskip++; continue; }
-      const o = proto.clone();
+      const o = top.type === T.skin ? cloneSkinned(proto) : proto.clone();
       o.position.set(...ob.position);
       o.quaternion.set(...ob.rotation);
       o.scale.setScalar(ob.scale);
       world.add(o); no++;
+      if (top.type === T.skin) {
+        // play one of the skin's clips (they cycle through the skin's objects)
+        if (!clipsOf.has(top.index)) clipsOf.set(top.index, clips(g, mats.ptr, top).filter((c) => c.duration > 0.3 && c.tracks.length > 4));
+        const cs = clipsOf.get(top.index)!;
+        if (cs.length) {
+          const bones = new Map<number, THREE.Bone>();
+          o.traverse((x) => { if ((x as THREE.Bone).isBone && x.name.startsWith("n")) bones.set(parseInt(x.name.slice(1), 16), x as THREE.Bone); });
+          animators.push({ bones, clip: cs[(Number(new URLSearchParams(location.search).get("clip") ?? 0) + no) % cs.length], phase: (no * 0.37) % 1 });
+        }
+      }
     }
     world.updateMatrixWorld(true);
     frame(world);

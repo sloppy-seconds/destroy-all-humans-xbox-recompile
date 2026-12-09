@@ -10,6 +10,7 @@ import { type TextureSlot, pixelFormat, levels, decodeLevel, textureData } from 
 import type { Materials } from "../../assets/src/material.ts";
 import { instances } from "../../assets/src/instances.ts";
 import { skinSections, hierarchyMaterials } from "../../assets/src/skin.ts";
+import { hierarchy } from "../../assets/src/objects.ts";
 
 /** A slot's texture as a three.js texture, every mip level decoded to RGBA8. */
 export function texture(g: Group, s: TextureSlot): THREE.DataTexture | null {
@@ -149,21 +150,47 @@ export function mesh(g: Group, e: Entry, mats?: Materials, tex?: TextureCache): 
   return new THREE.Mesh(geo, out);
 }
 
-/** A skin at its rest pose (positions as stored; the bones are not applied): one
- *  mesh per section, a three.js group per batch, textured from the skin's own
- *  material list. */
-export function skinned(g: Group, e: Entry, mats: Materials, tex: TextureCache): THREE.Object3D | null {
+/** A skin as a three.js SkinnedMesh on its skeleton: one bone per hierarchy node
+ *  (local position, quaternion and scale from the node), each vertex bound to up to
+ *  four bones through its batch's palette (bone byte / 6), weights / 255. The
+ *  vertices are the rest pose in object space, so the bind matrices are the inverse
+ *  rest poses. Returns the bones by node name, for animation. */
+export function skinned(g: Group, e: Entry, mats: Materials, tex: TextureCache, top?: Entry): { obj: THREE.Object3D; bones: Map<number, THREE.Bone> } | null {
   const secs = skinSections(g, mats.ptr, e);
   if (!secs) return null;
-  const list = hierarchyMaterials(g, mats.ptr, e).map((t) => (t ? mats.entryAt(t) : undefined));
+  const owner = top ?? e;  // lower detail levels use the top skin's hierarchy
+  const nodes = hierarchy(g, mats.ptr, owner);
+  const list = hierarchyMaterials(g, mats.ptr, owner).map((t) => (t ? mats.entryAt(t) : undefined));
+  const bones = nodes.map(() => new THREE.Bone());
+  const byName = new Map<number, THREE.Bone>();
+  const index = new Map(nodes.map((n, i) => [n.name, i]));
+  const roots: THREE.Bone[] = [];
+  nodes.forEach((n, i) => {
+    const m = new THREE.Matrix4().set(...(n.local as M16));
+    m.decompose(bones[i].position, bones[i].quaternion, bones[i].scale);
+    bones[i].name = "n" + n.name.toString(16);
+    byName.set(n.name, bones[i]);
+    const pi = n.parent ? index.get(n.parent) : undefined;
+    if (pi !== undefined && pi !== i) bones[pi].add(bones[i]); else roots.push(bones[i]);
+  });
   const out = new THREE.Group();
+  for (const r of roots) out.add(r);
+  out.updateMatrixWorld(true);
+  const skeleton = new THREE.Skeleton(bones);
   for (const s of secs) {
+    const nv = s.position.length / 3;
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.BufferAttribute(s.position, 3));
     geo.setAttribute("normal", new THREE.BufferAttribute(s.normal, 3));
     geo.setAttribute("uv", new THREE.BufferAttribute(s.uv, 2));
+    const si = new Uint16Array(4 * nv), sw = new Float32Array(4 * nv);
     const all: number[] = [], ms: THREE.Material[] = [];
     for (const b of s.batches) {
+      for (let v = b.vertexStart; v < b.vertexStart + b.vertexCount; v++) for (let k = 0; k < 4; k++) {
+        const w = s.weights[4 * v + k], pal = b.bones[s.bones[4 * v + k] / 6];
+        if (!w || !pal) continue;
+        si[4 * v + k] = index.get(nodes[pal[0]]?.name ?? -1) ?? 0; sw[4 * v + k] = w / 255;
+      }
       const tri = stripToList(s.indices.subarray(b.indexStart, b.indexStart + b.indexCount));
       geo.addGroup(all.length, tri.length, ms.length);
       for (const i of tri) all.push(i);
@@ -172,8 +199,14 @@ export function skinned(g: Group, e: Entry, mats: Materials, tex: TextureCache):
       const map = slot ? tex.get(slot) : null;
       ms.push(new THREE.MeshBasicMaterial({ map, color: map ? 0xffffff : 0x999999, side: THREE.DoubleSide, alphaTest: 0.5 }));
     }
+    geo.setAttribute("skinIndex", new THREE.BufferAttribute(si, 4));
+    geo.setAttribute("skinWeight", new THREE.BufferAttribute(sw, 4));
     geo.setIndex(all);
-    out.add(new THREE.Mesh(geo, ms));
+    const sm = new THREE.SkinnedMesh(geo, ms);
+    sm.bind(skeleton, new THREE.Matrix4());  // bind at the rest pose just built
+    out.add(sm);
   }
-  return out;
+  return { obj: out, bones: byName };
 }
+
+type M16 = [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number];

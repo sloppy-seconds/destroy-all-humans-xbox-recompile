@@ -11,3 +11,4 @@ export * from "./reloc.ts";
 export * from "./instances.ts";
 export * from "./objects.ts";
 export * from "./skin.ts";
+export * from "./anim.ts";

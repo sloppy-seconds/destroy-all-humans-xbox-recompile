@@ -10,9 +10,9 @@ control that flagged, and a `DAH_READABLE=on` run reaching the same frame counte
 Lua engine, disc formats and the three.js viewer: `docs/lua-engine-plan.md` (status at
 the end of Phase 4), `docs/formats/assets.md` (formats, what is checked, what is not).
 Objects, models and skins are decoded (`assets.md`, "Objects", "Models", "Skins");
-the viewer draws all 808 farm objects, skins at rest pose. Next there: posing skins
-from skeleton + animations, blend modes (lamp glows, terrain passes), then actors
-driven by the headless engine.
+animation clips too ("Animation"): the viewer draws all 808 farm objects and plays
+clips on the skins. Next there: blend modes (lamp glows, terrain passes), which clip
+an object plays, then actors driven by the headless engine.
 Tools: `web/assets/tools/inspect.ts`, `verify-gpu.ts`; captures with
 `DAH_SCENE_TRACE` (what the draw methods get), `DAH_GPU_INPUT_LOG` /
 `DAH_GPU_INPUT_ALL`; `DAH_LUA_TRACE` for binding calls.

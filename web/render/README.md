@@ -3,8 +3,9 @@
 A three.js viewer (three 0.187.0, pinned) for what `web/assets` decodes: a level's
 textured terrain, instance sets (fences, ground cover) and its objects where the game
 places them (trees, rocks, vehicles assembled from their parts, characters and
-animals at their rest pose), its meshes and terrain pieces one at a time, its textures. `?cam=ex,ey,ez,
-tx,ty,tz` sets the camera in game coordinates. Reads the player's own disc; holds no
+animals playing their clips), its meshes and terrain pieces one at a time, its textures. `?cam=ex,ey,ez,
+tx,ty,tz` sets the camera in game coordinates, `?t=` freezes the animation clock,
+`?clip=` offsets which clip each skin plays. Reads the player's own disc; holds no
 game data.
 
 ```

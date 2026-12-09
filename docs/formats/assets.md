@@ -361,7 +361,9 @@ method is `0x0F0B50` (vtable `0x234220`, factory `0x0E1290`).
   `+0x08` a second stream (some sections, not read), `+0x10` vertex count, `+0x14`
   index count, `+0x18` stride (u16, 40), `+0x1A` batch count, `+0x1C` the batches.
 - Vertex, 40 bytes: position 3 f32, normal 3 f32, 4 weight bytes (sum 254 or 255),
-  4 bone bytes (multiples of 6: palette register offsets, not yet read), uv 2 f32.
+  4 bone bytes, uv 2 f32. A bone byte / 6 is the entry in the batch's palette (all
+  multiples of 6, all below 6 x the palette size, in all 136 farm batches); the
+  palette entry gives the node.
 - Batch, 142 bytes: a bone count, up to 32 (node, palette slot) u16 pairs, then six
   u16: vertex start, vertex count, index start, index count, primitives, material.
 - A Lod's lower-detail skins have no hierarchy of their own (`+0xC0` none): they use
@@ -370,8 +372,36 @@ method is `0x0F0B50` (vtable `0x234220`, factory `0x0E1290`).
 Checked on disc (`web/assets/src/skin.ts`): farm 45, santa 48, area42 32 skins with
 geometry; in each, the batches tile the strip exactly, every index is below the
 vertex count, every vertex's weights sum to 1, and every material index fits the
-list. The viewer draws them at their rest pose (arms out); posing them from the
-skeleton and the animations is not done, and the bone bytes are not read.
+list. Bound to their skeleton (bind matrices = inverse rest poses) they draw
+unchanged at rest, so the positions are the rest pose in object space.
+
+### Animation
+
+A skin's `+0xC4` is a hash table: a mask, then (name, clip) pairs; the skin's load
+method hands it to `0x0CE770`, which files it in a global table by skin name. The
+key decoders were read from the code: `0x0CD0B0` (positions), `0x0CCFF0` (rotation
+unpacking), `0x0D5B00` (slerp). Reader: `web/assets/src/anim.ts`.
+
+- Clip: `+0x04` tracks, `+0x08` count; `+0x0C` 80-byte event items, `+0x10` count;
+  `+0x30` duration in seconds. Key times are u16 frames at 60 Hz (`0x232960` = 1/60).
+- Track, 36 bytes: the node's name; `+0x04` position keys, `+0x08` count; `+0x0C`
+  rotation keys, `+0x10` count; `+0x14`..`+0x20` two more (pointer, count) channels,
+  used by few tracks, not read.
+- Position key, 20 bytes: frame, then value, in-tangent, out-tangent, each three
+  int16 x 0.001. Between keys a cubic Hermite with the first key's out-tangent and
+  the second's in-tangent.
+- Rotation key, 8 bytes: frame, then four 12-bit signed values x 0.0005 packed in six
+  bytes: x the low 12 bits of the first u16, z and w those of the second and third,
+  y the three top nibbles (first, second, third, low to high). A quaternion x y z w.
+- Values replace the node's local transform.
+
+Checked on disc: of the 1,647 farm clips with tracks, every clip with a duration ends
+its last key at exactly duration x 60 (1,624 of 1,624); every rotation track's frames
+rise; all 746,469 rotation keys on farm and santa are unit length (within 0.004). Bones
+below the root keep their rest length in 97% of position keys (20,854 of 21,505); the
+rest are the root, which moves. The cow's root key 0 equals its rest pose. The viewer
+plays clips on the farm's skins: cows stand and trot, the officer walks. **Not checked
+against the game**: which clip an object plays, and the pose the game computes.
 
 Other records seen on the way:
 - The scripts do **not** spawn objects: the farm route's 147,045 binding calls include
@@ -384,7 +414,8 @@ Other records seen on the way:
 
 - **Objects**: the words at +0x04..+0x0C and after +0x28; the types with no `Lod`.
 - **Models**: part placement against the game's draws (the hooks do not reach them).
-- **Skins**: the bone bytes, the second vertex stream, animations, the `+0xD0` kind.
+- **Skins**: the second vertex stream, the `+0xD0` kind, clip names and events, the
+  two unread track channels; poses against the game.
 - **The 31 part lists** the run rule misses: the caller's list is not on the part.
 - **Terrain passes**: the blend and combiner setup of passes after the first.
 - The stride-20 layout, slot words 4, 5 and 8, the 6 oddly sized textures.

@@ -14,6 +14,7 @@ the player's own disc. Holds no game data. The formats: `docs/formats/assets.md`
 - `src/instances.ts`: `instances` records (fences, ground cover)
 - `src/objects.ts`: placed game objects (position, rotation, scale, type, Lod); model hierarchies and parts
 - `src/skin.ts`: skinned geometry (sections, 40-byte vertices, bone batches)
+- `src/anim.ts`: animation clips (Hermite positions, packed quaternions)
 
 ```
 npm test                                   # synthetic data only
