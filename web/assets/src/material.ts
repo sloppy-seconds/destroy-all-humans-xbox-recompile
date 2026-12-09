@@ -50,6 +50,11 @@ export class Materials {
     return new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(e.offset + o, true);
   }
 
+  private f32(e: { block: number; offset: number }, o: number): number {
+    const b = this.g.block(e.block);
+    return new DataView(b.buffer, b.byteOffset, b.byteLength).getFloat32(e.offset + o, true);
+  }
+
   /** The record that starts where a pointer points. */
   entryAt(t: Target): Entry | undefined {
     return this.at.get(`${t.block}:${t.offset}`);
@@ -91,6 +96,29 @@ export class Materials {
     const l = this.ptr.at(terrain.block, terrain.offset + 0xb4);
     if (!l || n > 64) return [];
     return this.ptr.array(l.block, l.offset, n).map((t) => (t ? this.entryAt(t) : undefined));
+  }
+
+  /** How the game draws a material (0x0EA010): its blend class, from the flags at
+   *  +0x7C, the opacity at +0x68 and its stage-0 texture's alpha kind (slot word 4:
+   *  2 a cutout, 3 a full alpha channel).
+   *  - "special": flag 0x80000 (class 8, a pass through a render target);
+   *  - "opaque" / "cutout": no 0x700 flags, opacity 1, and the texture has no full
+   *    alpha (or flag 0x40000); a cutout texture is alpha-tested;
+   *  - "blend-test": flag 0x800 (class 0: blended and alpha-tested);
+   *  - "blend": everything else (class 6: source alpha over).
+   *  Also: flag 0x4000 turns culling off (0x0E5C00). */
+  blend(m: Entry): { kind: "special" | "opaque" | "cutout" | "blend-test" | "blend" | "additive"; twoSided: boolean; opacity: number } {
+    const flags = this.u32(m, 0x7c);
+    const opacity = this.f32(m, 0x68);
+    const twoSided = (flags & 0x4000) !== 0;
+    if (flags & 0x80000) return { kind: "special", twoSided, opacity };
+    const alpha = this.stages(m)[0]?.word4 ?? 0;
+    if ((alpha !== 3 || (flags & 0x40000)) && !(flags & 0x700) && opacity >= 1)
+      return { kind: alpha === 2 ? "cutout" : "opaque", twoSided, opacity };
+    if (flags & 0x800) return { kind: "blend-test", twoSided, opacity };
+    if (!(flags & 0x700) && alpha === 2) return { kind: "cutout", twoSided, opacity };
+    // flag 0x100: drawn ONE/ONE (measured against the game's draws: tools/verify-blend.ts)
+  return { kind: flags & 0x100 ? "additive" : "blend", twoSided, opacity };
   }
 
   /** Texture slots of a material's four stages (undefined: stage unused). */

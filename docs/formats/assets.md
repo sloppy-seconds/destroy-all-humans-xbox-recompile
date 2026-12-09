@@ -262,9 +262,69 @@ copies and not every copy's stage is the one drawn).
 
 Terrain: `+0xB4` its material list, `+0xB8` the count. A terrain draw group's material
 word is the index in its low byte and the pass in its high byte (`0x201`: material 1,
-pass 2). The viewer draws pass 0 opaque and blends later passes by texture alpha; the
-game's blend and combiner setup for those passes is not decoded, and it shows
-(blue-grey patches).
+pass 2). Pass 0 is opaque. In the game's frame, the later passes are drawn with
+source-alpha blending and no depth write: 47 of the 73 draws whose material is
+drawn in a later pass somewhere; the other 26 are not blended, not yet explained
+(some of those materials are pass 0 in other pieces). The viewer
+weights them by vertex alpha × texture alpha (shader 0, below): pass 0's vertex alpha
+is all 1; the later passes carry their weight there. Pass 3, and some of passes 1 and
+2, use dark, mostly transparent textures (flags `0x3000`). About 13% of terrain vertices have a
+blue-tinted colour (the colours equal what the game's draws fetch: `verify-gpu.ts`).
+Doubled, as shader 0 does, they show as blue-grey patches the game does not show. The
+terrain's vertex program or combiner, not yet found, must account for that.
+
+#### Blending
+
+`0x0E5C00` applies a material:
+
+| field | content |
+|---|---|
+| `+0x7C` | flags: `0x4000` no culling; `0x1000`/`0x2000` texture address modes |
+| `+0x84` | pixel shader: an index into the shader table at `0x27DEFC` |
+| `+0x68` | opacity, and the cutout alpha reference: 256 − 255 × opacity |
+| `+0x1C` | reflection strength, PS constant c0.w |
+
+The pixel shaders (240-byte `D3DPIXELSHADERDEF`s, created at `0x0E5870`):
+
+| shader | computes |
+|---|---|
+| 0 | colour 2 × vertex × texture; alpha vertex × texture |
+| 1 | vertex colour |
+| 3 | shader 0 plus a reflection map on stage 1, scaled by c0.w² |
+| 4 | the reflection, masked by texture alpha |
+
+`0x0EA010` picks the blend class from the flags, the opacity and the stage-0 texture's
+alpha (slot word 4: 2 cutout, 3 full alpha). `0x0EAAE0` turns the class into GPU
+state. `Materials.blend()` gives the result:
+
+| kind | rule | the game draws it |
+|---|---|---|
+| special | flags `0x80000` | a pass through a render target |
+| opaque | word 4 ≠ 3 (or flags `0x40000`), no `0x700` flags, opacity ≥ 1 | no blend, alpha test at `0x40`, depth write |
+| cutout | the same with word 4 = 2, or no `0x700` flags and word 4 = 2 | no blend, alpha test, depth write |
+| blend-test | flags `0x800` | source alpha |
+| additive | otherwise, with flag `0x100` | ONE + ONE, no depth write |
+| blend | otherwise | source alpha, no depth write |
+
+Opaque and cutout with opacity < 1 become blended at queue time (`0x0E9ED0`).
+
+Against the game's draws in one frame of the farm (`web/assets/tools/verify-blend.ts`:
+each draw's texture is found on the disc by its bytes, then the materials that use it;
+a draw counts only when all of them have the same kind):
+
+| kind | game draws |
+|---|---|
+| opaque | 72 no blend; 40 source alpha; 1 no blend, no depth write |
+| opaque, terrain pass 0 | 70 no blend |
+| cutout | 66 no blend; 8 source alpha |
+| additive | 34 additive, 34 of 34 |
+| blend | 22 source alpha, 22 of 22 |
+
+The 48 opaque and cutout draws that the game blends have not been explained. Neither
+the flags nor the textures account for them; a per-object fade is a guess, not
+checked. Where the `0x100` flag turns into ONE/ONE was measured against the game, not
+found in the code. The lamp quads on the vehicles are additive glows: their nearly
+black texture adds little.
 
 Draw lists, against the game (same tool): a mesh with a `meshdata` uses its list, 26 of
 26. A model's parts have none: the caller supplies their list at draw time; the run of
@@ -342,7 +402,7 @@ farm vehicle assembles: wheels in the wheel wells, beds and tarps in place.
 **Not checked against the game's draws**: the parts are built at load (`0x0F71D0`
 reads the parts list once per object), and their per-frame draws are not reached by
 the scene hooks, which see indirect calls only. The large flat quads at the lamps are
-glow sprites whose blending is not decoded.
+additive glows ("Blending").
 
 ### Skins
 
@@ -417,5 +477,8 @@ Other records seen on the way:
 - **Skins**: the second vertex stream, the `+0xD0` kind, clip names and events, the
   two unread track channels; poses against the game.
 - **The 31 part lists** the run rule misses: the caller's list is not on the part.
-- **Terrain passes**: the blend and combiner setup of passes after the first.
+- **Terrain colour**: the vertex program or combiner that keeps blue-tinted vertex
+  colours from showing.
+- **Blending**: the opaque and cutout draws the game blends; where flag `0x100`
+  becomes ONE/ONE in the code.
 - The stride-20 layout, slot words 4, 5 and 8, the 6 oddly sized textures.

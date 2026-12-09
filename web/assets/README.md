@@ -20,6 +20,7 @@ the player's own disc. Holds no game data. The formats: `docs/formats/assets.md`
 npm test                                   # synthetic data only
 node tools/inspect.ts [game_files/blocks]  # every check, the whole disc, counts only
 node tools/verify-gpu.ts <capture dir>     # against what the game gave the GPU
+node tools/verify-blend.ts <capture dir>   # material blending against the game's draws
 node tools/verify-scene.ts <scene.txt>     # material lists and textures against DAH_SCENE_TRACE
 ```
 

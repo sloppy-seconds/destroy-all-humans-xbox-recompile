@@ -57,6 +57,27 @@ export function geometry(g: Group, e: Entry): { geo: THREE.BufferGeometry; group
   return { geo, groups: mats };
 }
 
+/** Set a material up as the game draws it (Materials.blend; docs/formats/assets.md,
+ *  "Blending"): opaque draws alpha-test at 0x40, cutouts at 256 - 255 x opacity,
+ *  blended ones (source alpha over, or added with flag 0x100) write no depth. Class 8 (a pass
+ *  through a render target) is shown faint. */
+export function applyBlend(m: THREE.Material, mats: Materials, me: Entry | undefined): void {
+  if (!me) return;
+  const b = mats.blend(me);
+  switch (b.kind) {
+    case "opaque": m.alphaTest = 0x40 / 255; break;
+    case "cutout": m.alphaTest = Math.min(1, Math.max(0, 0x100 - b.opacity * 255) / 255); break;
+    case "blend": case "blend-test":
+      m.transparent = true; m.depthWrite = false; m.alphaTest = 1 / 255;
+      if (b.opacity < 1) m.opacity = b.opacity;
+      break;
+    case "additive":
+      m.transparent = true; m.depthWrite = false; m.blending = THREE.AdditiveBlending;
+      break;
+    case "special": m.transparent = true; m.depthWrite = false; m.opacity = 0.25; break;
+  }
+}
+
 /** Shade a basic material by the vertex colour, doubled (the colours are dark,
  *  0.03-0.3; the game's combiner setup for terrain is not decoded). */
 function vertexLit(m: THREE.MeshBasicMaterial) {
@@ -68,7 +89,8 @@ function vertexLit(m: THREE.MeshBasicMaterial) {
 
 /** One terrain piece: geometry entry `ge`; with `terrain` (its record) and `mats`, each
  *  draw group gets its material's stage-0 texture. Pass 0 is opaque; later passes
- *  (the group's material word's high byte) are blended over it by texture alpha. */
+ *  (the group's material word's high byte) are blended over it by vertex alpha x
+ *  texture alpha. */
 export function terrainPiece(g: Group, ge: Entry, opts: { lit: boolean; terrain?: Entry; mats?: Materials; tex?: TextureCache }): THREE.Object3D {
   const { geo, groups } = geometry(g, ge);
   const list = opts.terrain && opts.mats ? opts.mats.forTerrain(opts.terrain) : [];
@@ -78,11 +100,13 @@ export function terrainPiece(g: Group, ge: Entry, opts: { lit: boolean; terrain?
     const map = slot && opts.tex ? opts.tex.get(slot) : null;
     const pass = word >>> 8;
     const m = new THREE.MeshBasicMaterial({ map, color: map ? 0xffffff : 0x88aa66, side: THREE.DoubleSide });
+    // shader 0: colour = 2 x vertex x texture, alpha = vertex alpha x texture alpha;
+    // pass 0's vertex alpha is 1, later passes carry their blend weight there
     if (pass > 0) {
       m.transparent = true; m.depthWrite = false;
       m.polygonOffset = true; m.polygonOffsetFactor = -pass; m.polygonOffsetUnits = -pass;
     }
-    if (opts.lit) vertexLit(m);
+    if (opts.lit || pass > 0) vertexLit(m);
     return m;
   });
   return new THREE.Mesh(geo, out);
@@ -99,7 +123,8 @@ export function instanced(g: Group, e: Entry, mats: Materials, tex: TextureCache
   const me = r.material && mats.entryAt(r.material);
   const slot = me && mats.stages(me)[0];
   const map = slot ? tex.get(slot) : null;
-  const mat = new THREE.MeshBasicMaterial({ map, color: 0xffffff, side: THREE.DoubleSide, alphaTest: 0.5 });
+  const mat = new THREE.MeshBasicMaterial({ map, color: 0xffffff, side: THREE.DoubleSide });
+  applyBlend(mat, mats, me);
   const im = new THREE.InstancedMesh(geo, mat, r.transforms.length);
   const m = new THREE.Matrix4(), c = new THREE.Color();
   r.transforms.forEach((t, i) => {
@@ -143,9 +168,11 @@ export function mesh(g: Group, e: Entry, mats?: Materials, tex?: TextureCache): 
     const me = run[m];
     const slot = me && mats.stages(me)[0];
     const map = slot ? tex.get(slot) : null;
-    return map
-      ? new THREE.MeshLambertMaterial({ map, side: THREE.DoubleSide, alphaTest: 0.5, transparent: false })
+    const mm = map
+      ? new THREE.MeshLambertMaterial({ map, side: THREE.DoubleSide })
       : new THREE.MeshLambertMaterial({ color: 0x9a9a9a, side: THREE.DoubleSide });
+    applyBlend(mm, mats, me);
+    return mm;
   });
   return new THREE.Mesh(geo, out);
 }
@@ -197,7 +224,9 @@ export function skinned(g: Group, e: Entry, mats: Materials, tex: TextureCache, 
       const me = list[b.material];
       const slot = me && mats.stages(me)[0];
       const map = slot ? tex.get(slot) : null;
-      ms.push(new THREE.MeshBasicMaterial({ map, color: map ? 0xffffff : 0x999999, side: THREE.DoubleSide, alphaTest: 0.5 }));
+      const mm = new THREE.MeshBasicMaterial({ map, color: map ? 0xffffff : 0x999999, side: THREE.DoubleSide });
+      applyBlend(mm, mats, me);
+      ms.push(mm);
     }
     geo.setAttribute("skinIndex", new THREE.BufferAttribute(si, 4));
     geo.setAttribute("skinWeight", new THREE.BufferAttribute(sw, 4));
