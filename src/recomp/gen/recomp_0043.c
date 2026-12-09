@@ -1,11 +1,83 @@
 /**
  * dah - Recompiled code chunk 43
- * Functions: 250 (0x001AC8B6 - 0x001AD623)
+ * Functions: 250 (0x001AC888 - 0x001AD5F8)
  */
 
 #define RECOMP_GENERATED_CODE
 #include "recomp_funcs.h"
 #include <math.h>
+
+/**
+ * sub_001AC888
+ * Original: 0x001AC888 - 0x001AC892 (10 bytes, 2 insns)
+ * CC: cdecl, 0 params, returns int_or_void
+ * Frame: fpo_leaf
+ */
+void sub_001AC888(void)
+{
+    uint32_t ebp = 0;
+    ebp = g_ebp;  /* frameless: caller's frame */
+    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
+
+loc_001AC888: ;
+    eax = 0x2423BC;
+    g_seh_ebp = ebp; CxxFrameHandler(); return; /* tail jmp 0x0013A961 */
+
+}
+
+/**
+ * sub_001AC8A0
+ * Original: 0x001AC8A0 - 0x001AC8AB (11 bytes, 5 insns)
+ * CC: cdecl, 0 params, returns int_or_void
+ * Frame: fpo_leaf
+ */
+void sub_001AC8A0(void)
+{
+    uint32_t ebp = 0;
+    ebp = g_ebp;  /* frameless: caller's frame */
+    int _cf = 0; /* carry flag */
+    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
+
+loc_001AC8A0: ;
+    eax = MEM32(ebp + 4);
+    PUSH32(esp, eax);
+    g_ebp = ebp; /* frame stays current across calls */
+    g_seh_ebp = ebp;
+    PUSH32(esp, 0x001AC8A9u); RECOMP_ABI_CALL(0x0014D7A0u, sub_0014D7A0); /* call 0x0014D7A0 */
+    _cf = g_eflags & 1u; /* callee carry */
+
+loc_001AC8A9: ;
+    POP32(esp, ecx);
+    g_ebp = ebp; g_seh_ebp = ebp; esp += 4; return; /* ret */
+
+}
+
+/**
+ * sub_001AC8AB
+ * Original: 0x001AC8AB - 0x001AC8B6 (11 bytes, 5 insns)
+ * CC: cdecl, 0 params, returns int_or_void
+ * Frame: fpo_leaf
+ */
+void sub_001AC8AB(void)
+{
+    uint32_t ebp = 0;
+    ebp = g_ebp;  /* frameless: caller's frame */
+    int _cf = 0; /* carry flag */
+    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
+
+loc_001AC8AB: ;
+    eax = MEM32(ebp + 4);
+    PUSH32(esp, eax);
+    g_ebp = ebp; /* frame stays current across calls */
+    g_seh_ebp = ebp;
+    PUSH32(esp, 0x001AC8B4u); RECOMP_ABI_CALL(0x0014D7A0u, sub_0014D7A0); /* call 0x0014D7A0 */
+    _cf = g_eflags & 1u; /* callee carry */
+
+loc_001AC8B4: ;
+    POP32(esp, ecx);
+    g_ebp = ebp; g_seh_ebp = ebp; esp += 4; return; /* ret */
+
+}
 
 /**
  * sub_001AC8B6
@@ -5081,69 +5153,6 @@ void sub_001AD5F8(void)
 
 loc_001AD5F8: ;
     eax = 0x243330;
-    g_seh_ebp = ebp; CxxFrameHandler(); return; /* tail jmp 0x0013A961 */
-
-}
-
-/**
- * sub_001AD610
- * Original: 0x001AD610 - 0x001AD61B (11 bytes, 5 insns)
- * CC: cdecl, 0 params, returns int_or_void
- * Frame: fpo_leaf
- */
-void sub_001AD610(void)
-{
-    uint32_t ebp = 0;
-    ebp = g_ebp;  /* frameless: caller's frame */
-    int _cf = 0; /* carry flag */
-    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
-
-loc_001AD610: ;
-    eax = MEM32(ebp + -16);
-    PUSH32(esp, eax);
-    g_ebp = ebp; /* frame stays current across calls */
-    g_seh_ebp = ebp;
-    PUSH32(esp, 0x001AD619u); RECOMP_ABI_CALL(0x00186FC0u, sub_00186FC0); /* call 0x00186FC0 */
-    _cf = g_eflags & 1u; /* callee carry */
-
-loc_001AD619: ;
-    POP32(esp, ecx);
-    g_ebp = ebp; g_seh_ebp = ebp; esp += 4; return; /* ret */
-
-}
-
-/**
- * sub_001AD61B
- * Original: 0x001AD61B - 0x001AD623 (8 bytes, 2 insns)
- * CC: cdecl, 0 params, returns int_or_void
- * Frame: fpo_leaf
- */
-void sub_001AD61B(void)
-{
-    uint32_t ebp = 0;
-    ebp = g_ebp;  /* frameless: caller's frame */
-    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
-
-loc_001AD61B: ;
-    ecx = ebp + -20;
-    g_seh_ebp = ebp; sub_000B9D10(); return; /* tail jmp 0x000B9D10 */
-
-}
-
-/**
- * sub_001AD623
- * Original: 0x001AD623 - 0x001AD62D (10 bytes, 2 insns)
- * CC: cdecl, 0 params, returns int_or_void
- * Frame: fpo_leaf
- */
-void sub_001AD623(void)
-{
-    uint32_t ebp = 0;
-    ebp = g_ebp;  /* frameless: caller's frame */
-    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
-
-loc_001AD623: ;
-    eax = 0x24335C;
     g_seh_ebp = ebp; CxxFrameHandler(); return; /* tail jmp 0x0013A961 */
 
 }

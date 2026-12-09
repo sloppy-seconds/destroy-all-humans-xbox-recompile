@@ -1,11 +1,150 @@
 /**
  * dah - Recompiled code chunk 41
- * Functions: 250 (0x001AA3E0 - 0x001ABB40)
+ * Functions: 250 (0x001AA300 - 0x001ABB00)
  */
 
 #define RECOMP_GENERATED_CODE
 #include "recomp_funcs.h"
 #include <math.h>
+
+/**
+ * sub_001AA300
+ * Original: 0x001AA300 - 0x001AA322 (34 bytes, 6 insns)
+ * Category: game_vtable
+ * CC: cdecl, 1 params, returns int_or_void
+ * Frame: fpo_leaf
+ */
+void sub_001AA300(void)
+{
+    int _cf = 0; /* carry flag */
+
+loc_001AA300: ;
+    eax = MEM32(esp + 4);
+    MEM32(eax) = 0;
+    MEM32(eax + 8) = 0x44;
+    MEM32(eax + 4) = 0x110;
+    MEM32(eax + 0xC) = 7;
+    esp += 8; return; /* ret 4 */
+
+}
+
+/**
+ * sub_001AA330
+ * Original: 0x001AA330 - 0x001AA337 (7 bytes, 2 insns)
+ * Category: game_vtable
+ * CC: thiscall, 0 params, returns int_or_void
+ * Frame: fpo_leaf
+ */
+void sub_001AA330(void)
+{
+    int _cf = 0; /* carry flag */
+
+loc_001AA330: ;
+    eax = ecx + 0x90;
+    esp += 4; return; /* ret */
+
+}
+
+/**
+ * sub_001AA340
+ * Original: 0x001AA340 - 0x001AA3DC (156 bytes, 48 insns)
+ * Category: game_vtable
+ * CC: thiscall, 1 params, returns int_or_void
+ * Frame: fpo_leaf
+ */
+void sub_001AA340(void)
+{
+    uint32_t ebp = 0;
+    ebp = g_ebp;  /* frameless: caller's frame */
+    uint32_t _fa = 0, _fb = 0;
+    int32_t _fas = 0, _fbs = 0;
+    (void)_fa; (void)_fb; (void)_fas; (void)_fbs;
+    int _cf = 0; /* carry flag */
+    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
+
+loc_001AA340: ;
+    PUSH32(esp, 0xFFFFFFFFu);
+    PUSH32(esp, 0x1AE2F8);
+    eax = MEM32(XBOX_FS_BASE);
+    PUSH32(esp, eax);
+    MEM32(XBOX_FS_BASE) = esp;
+    PUSH32(esp, ecx);
+    PUSH32(esp, esi);
+    PUSH32(esp, edi);
+    edi = MEM32(esp + 0x1C);
+    esi = ecx;
+    PUSH32(esp, edi);
+    MEM32(esp + 0xC) = esi;
+    g_ebp = ebp; /* frame stays current across calls */
+    g_seh_ebp = ebp;
+    PUSH32(esp, 0x001AA368u); RECOMP_ABI_CALL(0x000C7E90u, sub_000C7E90); /* call 0x000C7E90 */
+
+loc_001AA368: ;
+    _cf = 0; /* xor clears CF */
+    ecx = 0; /* xor self */
+    _fa = (uint32_t)(ecx) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* xor result */
+    MEM32(esi) = 0x240704;
+    MEM32(esi + 8) = 0x240734;
+    MEM32(esi + 0x90) = ecx;
+    MEM32(esi + 0x94) = ecx;
+    eax = esi + 0x90;
+    MEM32(eax + 8) = ecx;
+    MEM32(eax + 0xC) = ecx;
+    _fb = (uint32_t)(8) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
+    _cf = (int)((((uint64_t)(eax) + (uint64_t)(8)) >> 32) & 1);
+    eax = eax + 8;
+    _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* add result */
+    MEM32(eax + 8) = ecx;
+    MEM32(eax + 0xC) = ecx;
+    _fb = (uint32_t)(8) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
+    _cf = (int)((((uint64_t)(eax) + (uint64_t)(8)) >> 32) & 1);
+    eax = eax + 8;
+    _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* add result */
+    _fb = (uint32_t)(8) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
+    _cf = (int)((((uint64_t)(eax) + (uint64_t)(8)) >> 32) & 1);
+    eax = eax + 8;
+    _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* add result */
+    MEM32(eax) = ecx;
+    MEM32(eax + 4) = ecx;
+    _fb = (uint32_t)(8) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
+    _cf = (int)((((uint64_t)(eax) + (uint64_t)(8)) >> 32) & 1);
+    eax = eax + 8;
+    _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* add result */
+    MEM32(eax) = ecx;
+    MEM32(eax + 4) = ecx;
+    _fb = (uint32_t)(8) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
+    _cf = (int)((((uint64_t)(eax) + (uint64_t)(8)) >> 32) & 1);
+    eax = eax + 8;
+    _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* add result */
+    MEM32(eax) = ecx;
+    MEM32(eax + 4) = ecx;
+    _fb = (uint32_t)(8) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
+    _cf = (int)((((uint64_t)(eax) + (uint64_t)(8)) >> 32) & 1);
+    eax = eax + 8;
+    _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* add result */
+    MEM32(esp + 0x14) = ecx;
+    MEM32(eax) = ecx;
+    MEM32(eax + 4) = ecx;
+    PUSH32(esp, edi);
+    ecx = esi;
+    g_ebp = ebp; /* frame stays current across calls */
+    g_seh_ebp = ebp;
+    PUSH32(esp, 0x001AA3C7u); RECOMP_ABI_CALL(0x001AA200u, sub_001AA200); /* call 0x001AA200 */
+
+loc_001AA3C7: ;
+    ecx = MEM32(esp + 0xC);
+    POP32(esp, edi);
+    eax = esi;
+    POP32(esp, esi);
+    MEM32(XBOX_FS_BASE) = ecx;
+    _fb = (uint32_t)(0x10) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
+    _cf = (int)((((uint64_t)(esp) + (uint64_t)(0x10)) >> 32) & 1);
+    esp = esp + 0x10;
+    _fa = (uint32_t)(esp) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* add result */
+    g_eflags = (g_eflags & ~0x8C5u) | ((_cf) ? 0x1u : 0u) | ((RECOMP_PARITY8(_fa)) ? 0x4u : 0u) | (((_fa == 0)) ? 0x40u : 0u) | (((_fas < 0)) ? 0x80u : 0u) | ((((((uint32_t)(((uint32_t)~((uint32_t)((_fa - _fb)) ^ (uint32_t)(_fb))) & ((uint32_t)((_fa - _fb)) ^ (uint32_t)(_fa)))) >> 31) != 0)) ? 0x800u : 0u); /* flags across call boundary */
+    g_ebp = ebp; g_seh_ebp = ebp; esp += 8; return; /* ret 4 */
+
+}
 
 /**
  * sub_001AA3E0
@@ -6405,83 +6544,6 @@ void sub_001ABB00(void)
     ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
 
 loc_001ABB00: ;
-    ecx = MEM32(ebp + -16);
-    g_seh_ebp = ebp; sub_000B6DE0(); return; /* tail jmp 0x000B6DE0 */
-
-}
-
-/**
- * sub_001ABB08
- * Original: 0x001ABB08 - 0x001ABB2F (39 bytes, 9 insns)
- * CC: cdecl, 0 params, returns int_or_void
- * Frame: fpo_leaf
- */
-void sub_001ABB08(void)
-{
-    uint32_t ebp = 0;
-    ebp = g_ebp;  /* frameless: caller's frame */
-    int _flags = 0; /* fallback flag var */
-    uint32_t _fa = 0, _fb = 0;
-    int32_t _fas = 0, _fbs = 0;
-    (void)_fa; (void)_fb; (void)_fas; (void)_fbs;
-    int _cf = 0; /* carry flag */
-    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
-
-loc_001ABB08: ;
-    _fa = (uint32_t)(MEM32(ebp + -16)) & 0xFFFFFFFFu; _fb = (uint32_t)(0) & 0xFFFFFFFFu;
-    _fas = (int32_t)(int32_t)(_fa); _fbs = (int32_t)(int32_t)(_fb); /* cmp MEM32(ebp + -16), 0 (32-bit) */
-    _cf = 0; /* nothing borrows from zero */
-    if (CMP_EQ(_fa, _fb)) goto loc_001ABB20; /* je: equal / zero */
-
-loc_001ABB12: ;
-    eax = MEM32(ebp + -16);
-    _fb = (uint32_t)(8) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
-    _cf = (int)((((uint64_t)(eax) + (uint64_t)(8)) >> 32) & 1);
-    eax = eax + 8;
-    _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* add result */
-    MEM32(ebp + -20) = eax;
-    goto loc_001ABB27;
-
-loc_001ABB20: ;
-    MEM32(ebp + -20) = 0;
-
-loc_001ABB27: ;
-    ecx = MEM32(ebp + -20);
-    g_seh_ebp = ebp; sub_000AF580(); return; /* tail jmp 0x000AF580 */
-
-}
-
-/**
- * sub_001ABB2F
- * Original: 0x001ABB2F - 0x001ABB39 (10 bytes, 2 insns)
- * CC: cdecl, 0 params, returns int_or_void
- * Frame: fpo_leaf
- */
-void sub_001ABB2F(void)
-{
-    uint32_t ebp = 0;
-    ebp = g_ebp;  /* frameless: caller's frame */
-    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
-
-loc_001ABB2F: ;
-    eax = 0x241450;
-    g_seh_ebp = ebp; CxxFrameHandler(); return; /* tail jmp 0x0013A961 */
-
-}
-
-/**
- * sub_001ABB40
- * Original: 0x001ABB40 - 0x001ABB48 (8 bytes, 2 insns)
- * CC: cdecl, 0 params, returns int_or_void
- * Frame: fpo_leaf
- */
-void sub_001ABB40(void)
-{
-    uint32_t ebp = 0;
-    ebp = g_ebp;  /* frameless: caller's frame */
-    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
-
-loc_001ABB40: ;
     ecx = MEM32(ebp + -16);
     g_seh_ebp = ebp; sub_000B6DE0(); return; /* tail jmp 0x000B6DE0 */
 

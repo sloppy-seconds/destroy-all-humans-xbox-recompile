@@ -1,11 +1,88 @@
 /**
  * dah - Recompiled code chunk 42
- * Functions: 250 (0x001ABB48 - 0x001AC8AB)
+ * Functions: 250 (0x001ABB08 - 0x001AC880)
  */
 
 #define RECOMP_GENERATED_CODE
 #include "recomp_funcs.h"
 #include <math.h>
+
+/**
+ * sub_001ABB08
+ * Original: 0x001ABB08 - 0x001ABB2F (39 bytes, 9 insns)
+ * CC: cdecl, 0 params, returns int_or_void
+ * Frame: fpo_leaf
+ */
+void sub_001ABB08(void)
+{
+    uint32_t ebp = 0;
+    ebp = g_ebp;  /* frameless: caller's frame */
+    int _flags = 0; /* fallback flag var */
+    uint32_t _fa = 0, _fb = 0;
+    int32_t _fas = 0, _fbs = 0;
+    (void)_fa; (void)_fb; (void)_fas; (void)_fbs;
+    int _cf = 0; /* carry flag */
+    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
+
+loc_001ABB08: ;
+    _fa = (uint32_t)(MEM32(ebp + -16)) & 0xFFFFFFFFu; _fb = (uint32_t)(0) & 0xFFFFFFFFu;
+    _fas = (int32_t)(int32_t)(_fa); _fbs = (int32_t)(int32_t)(_fb); /* cmp MEM32(ebp + -16), 0 (32-bit) */
+    _cf = 0; /* nothing borrows from zero */
+    if (CMP_EQ(_fa, _fb)) goto loc_001ABB20; /* je: equal / zero */
+
+loc_001ABB12: ;
+    eax = MEM32(ebp + -16);
+    _fb = (uint32_t)(8) & 0xFFFFFFFFu; _fbs = (int32_t)(int32_t)(_fb); /* add source, before the write */
+    _cf = (int)((((uint64_t)(eax) + (uint64_t)(8)) >> 32) & 1);
+    eax = eax + 8;
+    _fa = (uint32_t)(eax) & 0xFFFFFFFFu; _fas = (int32_t)(int32_t)(_fa); /* add result */
+    MEM32(ebp + -20) = eax;
+    goto loc_001ABB27;
+
+loc_001ABB20: ;
+    MEM32(ebp + -20) = 0;
+
+loc_001ABB27: ;
+    ecx = MEM32(ebp + -20);
+    g_seh_ebp = ebp; sub_000AF580(); return; /* tail jmp 0x000AF580 */
+
+}
+
+/**
+ * sub_001ABB2F
+ * Original: 0x001ABB2F - 0x001ABB39 (10 bytes, 2 insns)
+ * CC: cdecl, 0 params, returns int_or_void
+ * Frame: fpo_leaf
+ */
+void sub_001ABB2F(void)
+{
+    uint32_t ebp = 0;
+    ebp = g_ebp;  /* frameless: caller's frame */
+    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
+
+loc_001ABB2F: ;
+    eax = 0x241450;
+    g_seh_ebp = ebp; CxxFrameHandler(); return; /* tail jmp 0x0013A961 */
+
+}
+
+/**
+ * sub_001ABB40
+ * Original: 0x001ABB40 - 0x001ABB48 (8 bytes, 2 insns)
+ * CC: cdecl, 0 params, returns int_or_void
+ * Frame: fpo_leaf
+ */
+void sub_001ABB40(void)
+{
+    uint32_t ebp = 0;
+    ebp = g_ebp;  /* frameless: caller's frame */
+    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
+
+loc_001ABB40: ;
+    ecx = MEM32(ebp + -16);
+    g_seh_ebp = ebp; sub_000B6DE0(); return; /* tail jmp 0x000B6DE0 */
+
+}
 
 /**
  * sub_001ABB48
@@ -4792,77 +4869,5 @@ void sub_001AC880(void)
 loc_001AC880: ;
     ecx = ebp + -24;
     g_seh_ebp = ebp; sub_00137CA0(); return; /* tail jmp 0x00137CA0 */
-
-}
-
-/**
- * sub_001AC888
- * Original: 0x001AC888 - 0x001AC892 (10 bytes, 2 insns)
- * CC: cdecl, 0 params, returns int_or_void
- * Frame: fpo_leaf
- */
-void sub_001AC888(void)
-{
-    uint32_t ebp = 0;
-    ebp = g_ebp;  /* frameless: caller's frame */
-    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
-
-loc_001AC888: ;
-    eax = 0x2423BC;
-    g_seh_ebp = ebp; CxxFrameHandler(); return; /* tail jmp 0x0013A961 */
-
-}
-
-/**
- * sub_001AC8A0
- * Original: 0x001AC8A0 - 0x001AC8AB (11 bytes, 5 insns)
- * CC: cdecl, 0 params, returns int_or_void
- * Frame: fpo_leaf
- */
-void sub_001AC8A0(void)
-{
-    uint32_t ebp = 0;
-    ebp = g_ebp;  /* frameless: caller's frame */
-    int _cf = 0; /* carry flag */
-    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
-
-loc_001AC8A0: ;
-    eax = MEM32(ebp + 4);
-    PUSH32(esp, eax);
-    g_ebp = ebp; /* frame stays current across calls */
-    g_seh_ebp = ebp;
-    PUSH32(esp, 0x001AC8A9u); RECOMP_ABI_CALL(0x0014D7A0u, sub_0014D7A0); /* call 0x0014D7A0 */
-    _cf = g_eflags & 1u; /* callee carry */
-
-loc_001AC8A9: ;
-    POP32(esp, ecx);
-    g_ebp = ebp; g_seh_ebp = ebp; esp += 4; return; /* ret */
-
-}
-
-/**
- * sub_001AC8AB
- * Original: 0x001AC8AB - 0x001AC8B6 (11 bytes, 5 insns)
- * CC: cdecl, 0 params, returns int_or_void
- * Frame: fpo_leaf
- */
-void sub_001AC8AB(void)
-{
-    uint32_t ebp = 0;
-    ebp = g_ebp;  /* frameless: caller's frame */
-    int _cf = 0; /* carry flag */
-    ebp = g_seh_ebp; /* fpo_leaf: inherit caller's frame */
-
-loc_001AC8AB: ;
-    eax = MEM32(ebp + 4);
-    PUSH32(esp, eax);
-    g_ebp = ebp; /* frame stays current across calls */
-    g_seh_ebp = ebp;
-    PUSH32(esp, 0x001AC8B4u); RECOMP_ABI_CALL(0x0014D7A0u, sub_0014D7A0); /* call 0x0014D7A0 */
-    _cf = g_eflags & 1u; /* callee carry */
-
-loc_001AC8B4: ;
-    POP32(esp, ecx);
-    g_ebp = ebp; g_seh_ebp = ebp; esp += 4; return; /* ret */
 
 }

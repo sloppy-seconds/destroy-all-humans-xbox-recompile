@@ -421,6 +421,10 @@ scratch; do not re-apply the archived change.** See `boot-freeze-bink-audio.md` 
   `/var/tmp/gen_working_snapshot` if any need re-inserting.
 - `scripts/rerun_with_seeds.sh analysis/seeds_none.json` reproduces `gen/` **byte-for-byte** (verified
   2026-12-02). `seeds_all`/`seeds_d3d`/`seeds_tailjmp` are obsolete workarounds.
+  **Superseded 2026-12-09:** the current seed is `analysis/seeds_crt_dispatch.json` (the CRT
+  `fmod` handlers, `docs/lua-vm-validation.md`), and the script now installs
+  `analysis/icall_sites_lifted.json` as the guarded-call database; without it the re-lift
+  is not byte-identical.
 - Parent `486c270`, submodule `38bd9aa` on branch `local-diag-hooks` (diagnostic hooks only).
   **Both trees clean.**
 - Open upstream PR from branch `posix-port-fixes` (`a4fcd4d`). `local-diag-hooks` carries a

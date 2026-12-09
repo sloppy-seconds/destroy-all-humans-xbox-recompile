@@ -1627,7 +1627,8 @@ Independent confirmation: `tools/verify_lift.sh` re-lifted from the *new* `funct
 
 Two notes for whoever runs this next:
 
-- **`seeds_none.json` is the current seed.** `seeds_all`, `seeds_d3d` and `seeds_tailjmp` are documented
+- **`seeds_none.json` is the current seed** (superseded 2026-12-09 by `seeds_crt_dispatch.json`, see
+  `docs/HANDOFF.md` section 10). `seeds_all`, `seeds_d3d` and `seeds_tailjmp` are documented
   as obsolete workarounds in `docs/posix-nv2a-port.md`; the empty seed list matches the timestamp on the
   `functions.json` the pipeline had been using.
 - **The script took a seed path relative to `$TOOL_DIR`, not the caller's cwd**, so the documented usage

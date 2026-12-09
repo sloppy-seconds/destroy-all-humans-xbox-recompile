@@ -87,6 +87,13 @@ echo "== 5/6 rename guest symbols that would shadow host libc"
 "$PY" "$GAME_DIR/scripts/rename_libc_collisions.py" --functions "$FUNCS"
 
 echo "== 6/6 recompile"
+# The guarded indirect calls in gen/ ("/* indirect call, guarded N */") come from
+# tools/recomp/output/icall_sites.json, which is gitignored. analysis/icall_sites_lifted.json
+# holds exactly the sites gen/ was lifted with (rebuilt from gen/ itself, 2026-12-09), so
+# a re-lift reproduces gen/ byte for byte. To take in new runtime observations instead,
+# merge them (python -m tools.recomp.icall_feedback merge ...) and update that file on
+# purpose: it changes the guarded calls in gen/.
+cp "$GAME_DIR/analysis/icall_sites_lifted.json" "$TOOL_DIR/tools/recomp/output/icall_sites.json"
 "$PY" -m tools.recomp "$XBE" --all --split 250 \
     --gen-dir "$GAME_DIR/src/recomp/gen" --game-name dah
 
