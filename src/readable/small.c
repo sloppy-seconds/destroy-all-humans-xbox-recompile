@@ -566,8 +566,12 @@ void small_glue_copy_16(void) { g_eax = copy_16(GUEST(uint32_t, g_ecx), GUEST(ui
 int small_writes_ecx_16(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 16; return 1; }
 
 /* 0x000DA190: the index of the highest set bit, found by halving; 0 for 0
- * (the same as for 1). The argument comes in eax. */
-static uint32_t highest_bit(uint32_t v)
+ * (the same as for 1). The argument comes in eax.
+ *
+ * Not static: the heap's free (0x000DA760) picks its size class with this, and
+ * duplicating verified bit-twiddling across two files is worse than one
+ * declaration in readable.h. */
+uint32_t highest_bit(uint32_t v)
 {
     uint32_t mask = 0xFFFF0000u, shift = 16, r = 31;
     if (!v)

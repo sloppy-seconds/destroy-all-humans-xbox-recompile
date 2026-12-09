@@ -8,6 +8,7 @@
  */
 #include "readable.h"
 #include "types/globals.h"
+#include "types/heap.h"
 #include "types/nodes.h"
 #include "types/objects.h"
 #include <float.h>
@@ -391,3 +392,104 @@ void memory_glue_string_starts_with(void)
     g_eax = out;
     guest_return(8);
 }
+
+/* ------------------------------------------------------------- the heap free */
+
+/* The header of the block that owns user pointer `p`. Filler dwords of -1 sit
+ * immediately below the user pointer when the header was pushed further back,
+ * so walk over them; the dword the walk stops on is the owning heap, which is
+ * where the header's heap field lands once the walk has settled. */
+static uint32_t heap_block_of(uint32_t p)
+{
+    uint32_t blk_va = p - HEAP_BLOCK_USER;
+    while (GUEST_U32(blk_va + (uint32_t)offsetof(HeapBlock, heap)) == (uint32_t)-1)
+        blk_va -= (uint32_t)sizeof(uint32_t);
+    return blk_va;
+}
+
+/* Would freeing this block fold it into a neighbour? Read-only, so the writes
+ * function can ask before the call happens: 0x000DA220 does surgery on two
+ * blocks, two buckets and the byte counters, which is more than this routine
+ * can honestly name. */
+static int heap_free_folds(uint32_t blk_va, uint32_t size)
+{
+    HeapBlock *blk = GUEST(HeapBlock, blk_va);
+    Heap *heap = GUEST(Heap, blk->heap);
+    uint32_t next = blk_va + size + HEAP_BLOCK_USER;
+    if (next < heap->end && (GUEST(HeapBlock, next)->size_flags & HEAP_FREE_BIT))
+        return 1;
+    uint32_t prev = blk->prev;
+    return prev != 0 && (GUEST(HeapBlock, prev)->size_flags & HEAP_FREE_BIT);
+}
+
+/* 0x000DA760. Hand p back to the heap that owns it: mark its block free, fold
+ * it into a free neighbour if it has one (0x000DA220, which keeps the lower
+ * address), and otherwise push it on the free list for its size class and
+ * count the bytes as available.
+ *
+ * The two folds are not exclusive: a block free on both sides folds forward
+ * first, re-reads its now-larger size, then folds backward, so the previous
+ * block ends up owning the whole run. Returns 1 with *result_out set when the
+ * block went on a list -- that total is what the original hands back. On the
+ * other paths it leaves whatever the caller or the merge routine left. */
+static int heap_free(uint32_t p, uint32_t *result_out)
+{
+    if (p == 0)
+        return 0;
+    uint32_t blk_va = heap_block_of(p);
+    HeapBlock *blk = GUEST(HeapBlock, blk_va);
+    uint32_t heap_va = blk->heap;
+    Heap *heap = GUEST(Heap, heap_va);
+
+    uint32_t size = blk->size_flags;
+    blk->size_flags = size | HEAP_FREE_BIT;
+
+    uint32_t next = blk_va + size + HEAP_BLOCK_USER;
+    if (next < heap->end && (GUEST(HeapBlock, next)->size_flags & HEAP_FREE_BIT)) {
+        uint32_t args[3] = { blk_va, next, 0 };
+        guest_call(HEAP_MERGE_VA, heap_va, 0, 3, args);
+        size = blk->size_flags & ~HEAP_FREE_BIT;
+    }
+    uint32_t prev = blk->prev;
+    if (prev != 0 && (GUEST(HeapBlock, prev)->size_flags & HEAP_FREE_BIT)) {
+        uint32_t args[3] = { prev, blk_va, 1 };
+        guest_call(HEAP_MERGE_VA, heap_va, 0, 3, args);
+        return 0;
+    }
+
+    uint32_t bucket = highest_bit(size);
+    blk->next_free = heap->bucket_head[bucket];
+    heap->bucket_head[bucket] = blk_va;
+    heap->free_bytes += size;
+    *result_out = heap->free_bytes;
+    return 1;
+}
+
+void memory_glue_heap_free(void)
+{
+    uint32_t result = 0;
+    if (heap_free(guest_arg(0), &result))
+        g_eax = result;
+    guest_return(4);
+}
+
+int memory_writes_heap_free(GuestRange *out, int max)
+{
+    uint32_t p = guest_arg(0);
+    if (p == 0)
+        return 0;                       /* frees nothing, writes nothing */
+    uint32_t blk_va = heap_block_of(p);
+    HeapBlock *blk = GUEST(HeapBlock, blk_va);
+    if (heap_free_folds(blk_va, blk->size_flags))
+        return -1;
+    uint32_t heap_va = blk->heap;
+    uint32_t bucket = highest_bit(blk->size_flags);
+    /* the whole header, not just the two fields that change */
+    int n = add_write_range(out, max, 0, blk_va, 0x10);
+    if (n < 0) return -1;
+    n = add_write_range(out, max, n, heap_va + (uint32_t)offsetof(Heap, bucket_head)
+                                           + 4u * bucket, 4);
+    if (n < 0) return -1;
+    return add_write_range(out, max, n, heap_va + (uint32_t)offsetof(Heap, free_bytes), 4);
+}
+

@@ -1,0 +1,54 @@
+/*
+ * The bucketed heap: the arena header, a block inside it, and the free lists.
+ * Reached through a vtable slot rather than by name -- 0x0006B710 is the game's
+ * `free`, and it dispatches to 0x000DA760 through the current allocator
+ * context. 0x000DA760 frees, 0x000DA220 merges neighbours, 0x000DA1C0 unlinks
+ * from a bucket and 0x000DA190 picks the bucket.
+ *
+ * Partial layouts: unknown_0xNN is padding; every named field has an offsetof
+ * assert so a wrong guess fails the build, not the harness.
+ */
+#ifndef DAH_READABLE_TYPES_HEAP_H
+#define DAH_READABLE_TYPES_HEAP_H
+
+#include "../readable.h"
+#include <stddef.h>
+
+/* A block's user pointer is the address just past its header, so a bare
+ * malloc'd pointer p has its header at p - HEAP_BLOCK_USER. */
+#define HEAP_BLOCK_USER 0x0cu
+/* Bit 0 of size_flags: the block is on a free list. Sizes are dword-aligned,
+ * which is what frees the bit. */
+#define HEAP_FREE_BIT   1u
+
+typedef struct {
+    uint32_t prev;             /* +0x00  previous block, or 0 for the first */
+    uint32_t size_flags;       /* +0x04  size | HEAP_FREE_BIT when free */
+    uint32_t heap;             /* +0x08  the Heap that owns this block */
+    uint32_t next_free;        /* +0x0c  free-list link; also the user pointer */
+} HeapBlock;
+_Static_assert(offsetof(HeapBlock, heap) == 0x08, "HeapBlock layout");
+_Static_assert(offsetof(HeapBlock, next_free) == 0x0c, "HeapBlock layout");
+
+/* One free list per size class, the class being the index of the highest set
+ * bit of the size (0x000DA190), so 32 of them covers a 32-bit size. */
+#define HEAP_BUCKETS 32
+
+typedef struct {
+    uint8_t  unknown_0x00[0x08];
+    uint32_t end;              /* +0x08  first address past the last block */
+    uint32_t last_block;       /* +0x0c  the highest block, when it is free */
+    uint32_t free_bytes;       /* +0x10  bytes currently on the free lists */
+    uint32_t bucket_head[HEAP_BUCKETS]; /* +0x14  one list head per size class */
+} Heap;
+_Static_assert(offsetof(Heap, end) == 0x08, "Heap layout");
+_Static_assert(offsetof(Heap, last_block) == 0x0c, "Heap layout");
+_Static_assert(offsetof(Heap, free_bytes) == 0x10, "Heap layout");
+_Static_assert(offsetof(Heap, bucket_head) == 0x14, "Heap layout");
+
+/* 0x000DA220: fold two adjacent free blocks into one, keeping the lower one's
+ * address. `dir` says which side the absorbed block came from: 0 when `b` is
+ * the next block and 1 when `b` is the previous one. */
+#define HEAP_MERGE_VA 0x000DA220u
+
+#endif /* DAH_READABLE_TYPES_HEAP_H */

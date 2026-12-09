@@ -172,6 +172,11 @@ double x87_fsin(double value);
 typedef void (*guest_fn)(void);
 
 /* A guest memory range a routine may write, for the shadow comparison. */
+/* ---- helpers shared between readable source files ----
+ * Implemented in whichever subsystem file owns them; declared here so a second
+ * user does not re-implement verified code. */
+uint32_t highest_bit(uint32_t v);   /* small.c, 0x000DA190 */
+
 typedef struct { uint32_t va, len; } GuestRange;
 
 /* Declare [va, va + len) in ranges of at most 512 bytes, from out[n] on.
