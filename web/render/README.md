@@ -5,8 +5,10 @@ textured terrain, instance sets (fences, ground cover) and its objects where the
 places them (trees, rocks, vehicles assembled from their parts, characters and
 animals playing their clips), its meshes and terrain pieces one at a time, its textures. `?cam=ex,ey,ez,
 tx,ty,tz` sets the camera in game coordinates, `?t=` freezes the animation clock,
-`?clip=` offsets which clip each skin plays. Reads the player's own disc; holds no
-game data.
+`?clip=` offsets which clip each skin plays (and ignores a capture). A skin plays the
+clip the game was seen playing on it, or on its kind, when the dev server serves
+`captures/<group>.clips.json` from the disc folder (`web/assets/tools/clips-from-trace.ts`);
+otherwise one of its clips. Reads the player's own disc; holds no game data.
 
 ```
 npm install

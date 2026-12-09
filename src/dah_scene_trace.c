@@ -21,6 +21,16 @@
  *   O <flip> <object> <words 0..0xFF>
  *       a game object, the first time its per-frame visibility check (0x0AAE80)
  *       runs on it.
+ *   C <flip> <animator> <clip> <arg2> <channel> <arg4> <arg5> s <stack words 0..0x7F>
+ *     a <animator words 0x1C0..0x1DF>
+ *       0x0CC780, a clip started on one of an animator's four channels (thiscall,
+ *       5 stack args; the floats as hex). The stack words give the callers.
+ *   A <flip> <this> <name> <channel> w <this words 0..0x7F>
+ *       0x0FAF70, a clip started by name on an instance (thiscall, 6 stack args);
+ *       the C line that follows, if any, is the start it makes.
+ *   P <flip> <this> <name> <channel> w <this words 0..0x1F> o <[this] words 0..0xFF>
+ *       0x108EA0, a clip started by name through a controller (thiscall, 5 stack
+ *       args): [this] is its owner (+0x18 a hierarchy), this+8 the animator.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +42,9 @@ void sub_000F6F70(void);
 void sub_000EFF80(void);
 void sub_000E01B0(void);
 void sub_000AAE80(void);
+void sub_000CC780(void);
+void sub_000FAF70(void);
+void sub_00108EA0(void);
 extern unsigned long dah_gpu_flips;
 
 static int s_state;
@@ -141,4 +154,44 @@ void dah_scene_trace_object(void)
         fputc('\n', s_out);
     }
     sub_000AAE80();
+}
+
+void dah_scene_trace_clip(void)
+{
+    uint32_t a = g_ecx, sp = g_esp, i;
+    fprintf(s_out, "C %lu %08X %08X %08X %08X %08X %08X s", dah_gpu_flips, a,
+            GUEST_U32(sp + 4), GUEST_U32(sp + 8), GUEST_U32(sp + 12),
+            GUEST_U32(sp + 16), GUEST_U32(sp + 20));
+    for (i = 0; i < 0x80; i += 4)
+        fprintf(s_out, " %08X", GUEST_U32(sp + i));
+    fputs(" a", s_out);
+    for (i = 0x1C0; i < 0x1E0; i += 4)
+        fprintf(s_out, " %08X", GUEST_U32(a + i));
+    fputc('\n', s_out);
+    sub_000CC780();
+}
+
+void dah_scene_trace_play(void)
+{
+    uint32_t t = g_ecx, sp = g_esp, i;
+    fprintf(s_out, "A %lu %08X %08X %08X w", dah_gpu_flips, t, GUEST_U32(sp + 4),
+            GUEST_U32(sp + 8));
+    for (i = 0; i < 0x80; i += 4)
+        fprintf(s_out, " %08X", GUEST_U32(t + i));
+    fputc('\n', s_out);
+    sub_000FAF70();
+}
+
+void dah_scene_trace_ctl(void)
+{
+    uint32_t t = g_ecx, sp = g_esp, o = GUEST_U32(g_ecx), i;
+    fprintf(s_out, "P %lu %08X %08X %08X w", dah_gpu_flips, t, GUEST_U32(sp + 4),
+            GUEST_U32(sp + 12));
+    for (i = 0; i < 0x20; i += 4)
+        fprintf(s_out, " %08X", GUEST_U32(t + i));
+    fputs(" o", s_out);
+    for (i = 0; i < 0x100; i += 4)
+        fprintf(s_out, " %08X", o ? GUEST_U32(o + i) : 0u);
+    fputc('\n', s_out);
+    sub_00108EA0();
 }

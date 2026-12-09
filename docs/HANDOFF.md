@@ -12,8 +12,10 @@ the end of Phase 4), `docs/formats/assets.md` (formats, what is checked, what is
 Objects, models and skins are decoded (`assets.md`, "Objects", "Models", "Skins");
 animation clips too ("Animation"): the viewer draws all 808 farm objects and plays
 clips on the skins, with each material's blending ("Blending", checked against the
-game: `verify-blend.ts`). Open there: the terrain's blue-tinted vertex colours. Next:
-which clip an object plays, then actors driven by the headless engine.
+game: `verify-blend.ts`). Open there: the terrain's blue-tinted vertex colours. Clips
+the game plays are captured per object and per skin (`clips-from-trace.ts`, "Which
+clip plays"): 25 of 84 placed skin objects in a 200 s run. Next: actors driven by the
+headless engine.
 Tools: `web/assets/tools/inspect.ts`, `verify-gpu.ts`; captures with
 `DAH_SCENE_TRACE` (what the draw methods get), `DAH_GPU_INPUT_LOG` /
 `DAH_GPU_INPUT_ALL`; `DAH_LUA_TRACE` for binding calls.

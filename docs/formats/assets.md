@@ -470,12 +470,52 @@ Other records seen on the way:
   of 40-byte records with world positions (probably AI paths). `0xFE55FFAF` (one)
   lists types and 89 `0xBC1CE62D` records.
 
+### Which clip plays
+
+Clip tables are registered at load in a global registry (`0x002745B4`), keyed by name:
+256 names at `+0x2C04`, their hash tables at `+0x3404`. Three loaders register:
+- skins (`0x0F0850`, the table at `+0xC4`);
+- models (`0x0F71D0`);
+- an actor record (`0x0F2F10`), whose table is a separate record of type
+  `0xBAB1E5A5`, named at its `+0xE4`.
+
+A clip starts on one of an animator's four channels at `0x0CC780` (thiscall: clip,
+name, channel, two floats). Two callers look the clip up by name first:
+- `0x108EA0`, through a controller: `+0` the owner, a skin instance (its `+4` the
+  skin's name, its `+0x18` the hierarchy, its `+0x20` the position), `+8` the
+  animator;
+- `0x0FAF70`, on a scene node.
+
+`DAH_SCENE_TRACE` logs all three (`C`, `P`, `A` lines; `src/dah_scene_trace.c`).
+`web/assets/tools/clips-from-trace.ts` matches each controller's owner to the placed
+object with the same skin at the same position (within 0.01). It writes, per object
+and per skin, the clip started most often, as JSON under `game_files/captures/`. The
+viewer reads `captures/<group>.clips.json` if the dev server serves one.
+
+Farm, one run of `tools/routes/farm_from_title.txt`, 200 s, 0 `Warning:` lines:
+
+| | count |
+|---|---|
+| clip starts (`C`) | 5,344 |
+| through a controller (`P`) | 428 |
+| on a farm skin, the name in its table | 363 (4 not in it, 61 not a farm skin) |
+| skin instances | 8, 7 matched to a placed object |
+| placed skin objects with a clip seen | 25 of 84: 7 by object, 18 by their kind |
+
+The other 59 placed skin objects started no clip through either caller in that
+window. Whether they animate later, through another path, or not at all is not
+known. The instances not matched had moved before their first clip. Starts on
+models and on characters that are not placed in the level make up most of the rest.
+4,726 of the 4,758 starts through `0x0FAF70` are on one scene node; what it is has
+not been worked out.
+
 ## Not yet known
 
 - **Objects**: the words at +0x04..+0x0C and after +0x28; the types with no `Lod`.
 - **Models**: part placement against the game's draws (the hooks do not reach them).
-- **Skins**: the second vertex stream, the `+0xD0` kind, clip names and events, the
-  two unread track channels; poses against the game.
+- **Skins**: the second vertex stream, the `+0xD0` kind, clip events, the two unread
+  track channels; poses against the game. Clips for the 59 placed skin objects
+  that started none in the captured window ("Which clip plays").
 - **The 31 part lists** the run rule misses: the caller's list is not on the part.
 - **Terrain colour**: the vertex program or combiner that keeps blue-tinted vertex
   colours from showing.

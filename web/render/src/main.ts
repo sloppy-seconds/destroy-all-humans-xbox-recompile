@@ -143,7 +143,11 @@ async function show() {
     const os = objects(g, mats.ptr);
     const built = new Map<number, THREE.Object3D | null>();
     const clipsOf = new Map<number, Clip[]>();
-    let no = 0, nskip = 0;
+    // the clips the game was seen playing (web/assets/tools/clips-from-trace.ts), if captured
+    type Seen = Record<string, { clip: number; channel: number }>;
+    const seen: { byObject: Seen; bySkin: Seen } | null =
+      await fetch(`/disc/captures/${path}.clips.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    let no = 0, nskip = 0, nByObject = 0, nBySkin = 0, nGuess = 0;
     for (const ob of os) {
       const top = ob.lod && lodTop(g, mats.ptr, ob.lod);
       if (!top || (top.type !== T.mesh && top.type !== T.model && top.type !== T.skin)) { nskip++; continue; }
@@ -171,13 +175,20 @@ async function show() {
       o.scale.setScalar(ob.scale);
       world.add(o); no++;
       if (top.type === T.skin) {
-        // play one of the skin's clips (they cycle through the skin's objects)
-        if (!clipsOf.has(top.index)) clipsOf.set(top.index, clips(g, mats.ptr, top).filter((c) => c.duration > 0.3 && c.tracks.length > 4));
-        const cs = clipsOf.get(top.index)!;
-        if (cs.length) {
+        // the clip the game played on this object, else on this skin, else one of the
+        // skin's clips (they cycle through the skin's objects)
+        if (!clipsOf.has(top.index)) clipsOf.set(top.index, clips(g, mats.ptr, top));
+        const all = clipsOf.get(top.index)!;
+        const cs = all.filter((c) => c.duration > 0.3 && c.tracks.length > 4);
+        const want = seen && !new URLSearchParams(location.search).has("clip")
+          ? seen.byObject[`${ob.at.block}:${ob.at.offset}`] ?? seen.bySkin[String(top.name)] : undefined;
+        const found = want && all.find((c) => c.name === want.clip);
+        const clip = found ?? (cs.length ? cs[(Number(new URLSearchParams(location.search).get("clip") ?? 0) + no) % cs.length] : undefined);
+        if (found) { if (seen!.byObject[`${ob.at.block}:${ob.at.offset}`]) nByObject++; else nBySkin++; } else if (clip) nGuess++;
+        if (clip) {
           const bones = new Map<number, THREE.Bone>();
           o.traverse((x) => { if ((x as THREE.Bone).isBone && x.name.startsWith("n")) bones.set(parseInt(x.name.slice(1), 16), x as THREE.Bone); });
-          animators.push({ bones, clip: cs[(Number(new URLSearchParams(location.search).get("clip") ?? 0) + no) % cs.length], phase: (no * 0.37) % 1 });
+          animators.push({ bones, clip, phase: (no * 0.37) % 1 });
         }
       }
     }
@@ -186,7 +197,8 @@ async function show() {
     status(`${path}: ${os.length} objects, ${no} drawn (${nskip} not decoded yet); ` +
            `${ps.length} placement entries: ${nt} terrain pieces, ${ni} instance sets` +
            (nm ? `, ${nm} meshes` : "") + (nx ? `; ${nx} not drawn (orange markers)` : "") +
-           `.`);
+           `. Skins: ${nByObject} play the clip the game played on them, ${nBySkin} the one it played ` +
+           `on their kind, ${nGuess} one picked by the viewer` + (seen ? "." : " (no capture served)."));
   } else if (mode === "mesh" || mode === "terrain") {
     const items: Entry[] = mode === "mesh" ? g.ofType(T.mesh) : g.ofType(T.terrainGeometry);
     const mats = mode === "mesh" ? new Materials(g) : undefined;
