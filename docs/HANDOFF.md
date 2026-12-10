@@ -24,8 +24,10 @@ now runs objectives' per-frame `Process`, keeps the player's focus, and reads pa
 (a route file in `npm run verify -- --route ... --route-at L`, the keyboard in the
 viewer). In the viewer a stand-in player starts at the game's
 entry position with a follow camera (`web/render/src/player.ts`; stand-in movement
-and camera, labelled as such). Next: the GUI input objects (`0x0FDFD0`), which receive the pad events and
-make most of the remaining per-frame calls (`docs/lua-api.md`, "Input").
+and camera, labelled as such). The GUI input objects are modelled (`web/headless/src/systems/gui.ts`): on the farm
+the headless engine makes 174,219 binding calls against the game's 205,089 over 7,881
+frames. Next: `cin.IsReadyToPlay` / `cin.Play` (the game starts 21 objectives, the
+headless engine 11), then the GUI display tree (`gui.display.Call` / `CallRemote`).
 Tools: `web/assets/tools/inspect.ts`, `verify-gpu.ts`; captures with
 `DAH_SCENE_TRACE` (what the draw methods get), `DAH_GPU_INPUT_LOG` /
 `DAH_GPU_INPUT_ALL`; `DAH_LUA_TRACE` for binding calls.

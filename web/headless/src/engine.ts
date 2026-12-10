@@ -29,6 +29,7 @@ import { Layers } from "./systems/layers.ts";
 import { Radar } from "./systems/radar.ts";
 import { Player } from "./systems/player.ts";
 import { Input, type PadSource } from "./systems/input.ts";
+import { GuiInput } from "./systems/gui.ts";
 import { SoundCategories } from "./systems/sound.ts";
 import { Driver } from "./systems/driver.ts";
 
@@ -90,6 +91,7 @@ export class Engine implements Host {
   readonly radar = new Radar();
   readonly player = new Player();
   readonly input: Input;
+  readonly gui: GuiInput;
   readonly sound = new SoundCategories();
   readonly driver: Driver;
   readonly systems: System[];
@@ -109,12 +111,14 @@ export class Engine implements Host {
     this.input = new Input(opts.pad);
     this.threads = new Threads(this);
     this.missions = new Missions(this);
+    this.gui = new GuiInput(this, () => this.player.focus, () => Math.floor(this.time * 1000),
+      () => this.input.devices.flatMap((d) => d.events));
     this.tags = new Tags(() => this.frame);
     this.driver = new Driver({
       resolveGroup: (arg) => groupOf(arg, this.opts.scripts.groups()),
       createGameMode: () => this.install("game"),
     });
-    this.systems = [this.driver, this.threads, this.missions, this.progress, this.tags, this.layers, this.radar, this.sound, this.player, this.input];
+    this.systems = [this.driver, this.threads, this.missions, this.progress, this.tags, this.layers, this.radar, this.sound, this.player, this.input, this.gui];
     for (const s of this.systems) for (const [k, f] of Object.entries(s.bindings())) this.impls.set(k, f);
   }
 

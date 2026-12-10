@@ -21,6 +21,14 @@
  *                                        loops since the first pad poll,
  *                                        dah_route_loop(); -1 before it)
  *       P <frame> <x> <y> <z>            what player.GetPos returned
+ *       U <frame> <ret> <object> <name> <active> <type> <port> <button> <handled>
+ *                                        a GUI input object given an event
+ *                                        (0x0FDFD0, thiscall, the event the first
+ *                                        arg: +4 type, +8 handled, +0xC port,
+ *                                        +0x10 button); name at object +0x0C,
+ *                                        active +0x04. <handled> is after the call
+ *       I <frame> <ret> <object> <oname> <name>  a GUI input object's function run
+ *                                        by name (0x0FD8F0; oname at +0x0C)
  *       O <frame> <ret> <object> <name>  the engine runs a script object's function
  *                                        by name (0x6DD60 mission objects, 0xF8E50
  *                                        GUI objects; thiscall, name the first arg)
@@ -46,7 +54,9 @@ void sub_000DB450(void);   /* per-frame script work */
 void sub_000DC160(void);   /* group switch */
 void sub_00139210(void);
 void sub_0006DD60(void);
-void sub_000F8E50(void);   /* the engine's lua_call(L, nargs) wrapper (thiscall) */
+void sub_000F8E50(void);
+void sub_000FDFD0(void);
+void sub_000FD8F0(void);   /* the engine's lua_call(L, nargs) wrapper (thiscall) */
 
 #define LUA_TUSERDATA 0
 
@@ -132,6 +142,32 @@ static void named_call(void (*orig)(void))
             n ? (const char *)GUEST(char, n) : "?");
     orig();
 }
+void dah_lua_trace_guievent(void)
+{
+    uint32_t o = g_ecx, e = GUEST_U32(g_esp + 4), ret = GUEST_U32(g_esp);
+    unsigned long fr = s_frame;
+    char name[33];
+    uint32_t i;
+    for (i = 0; i < 32; i++) {
+        name[i] = *GUEST(volatile char, o + 0x0C + i);
+        if (!name[i]) break;
+    }
+    name[i < 32 ? i : 32] = 0;
+    uint32_t act = *GUEST(volatile uint8_t, o + 4), ty = GUEST_U32(e + 4);
+    uint32_t port = GUEST_U32(e + 0x0C), btn = GUEST_U32(e + 0x10);
+    sub_000FDFD0();
+    fprintf(s_out, "U %lu 0x%06X %08X %s %u %u %u %u %u\n", fr, ret, o, name[0] ? name : "-",
+            act, ty, port, btn, (unsigned)*GUEST(volatile uint8_t, e + 8));
+}
+
+void dah_lua_trace_inputcall(void)
+{
+    uint32_t o = g_ecx, n = GUEST_U32(g_esp + 4);
+    fprintf(s_out, "I %lu 0x%06X %08X %.32s %.80s\n", s_frame, GUEST_U32(g_esp), o,
+            (const char *)GUEST(char, o + 0x0C), n ? (const char *)GUEST(char, n) : "?");
+    sub_000FD8F0();
+}
+
 void dah_lua_trace_objcall(void) { named_call(sub_0006DD60); }
 void dah_lua_trace_guicall(void) { named_call(sub_000F8E50); }
 

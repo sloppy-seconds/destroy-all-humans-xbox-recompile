@@ -240,6 +240,8 @@ int dah_lua_trace_armed(void);                    /* src/dah_lua_trace.c */
 void dah_lua_trace_ccall(void);
 void dah_lua_trace_call(void);
 void dah_lua_trace_objcall(void);
+void dah_lua_trace_guievent(void);
+void dah_lua_trace_inputcall(void);
 void dah_lua_trace_guicall(void);
 void dah_lua_trace_frame(void);
 void dah_lua_trace_group(void);
@@ -276,10 +278,13 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     if (xbox_va == 0x00192480u && dah_lua_selftest_armed()) return dah_lua_selftest_open;
     /* Debug only: DAH_LUA_TRACE=<file> logs every binding call from Lua. */
     if ((xbox_va == 0x00192850u || xbox_va == 0x000DB450u || xbox_va == 0x000DC160u
-         || xbox_va == 0x00139210u || xbox_va == 0x0006DD60u || xbox_va == 0x000F8E50u)
+         || xbox_va == 0x00139210u || xbox_va == 0x0006DD60u || xbox_va == 0x000F8E50u
+         || xbox_va == 0x000FDFD0u || xbox_va == 0x000FD8F0u)
         && dah_lua_trace_armed())
         return xbox_va == 0x00192850u ? dah_lua_trace_ccall
              : xbox_va == 0x0006DD60u ? dah_lua_trace_objcall
+             : xbox_va == 0x000FDFD0u ? dah_lua_trace_guievent
+             : xbox_va == 0x000FD8F0u ? dah_lua_trace_inputcall
              : xbox_va == 0x000F8E50u ? dah_lua_trace_guicall
              : xbox_va == 0x00139210u ? dah_lua_trace_call
              : xbox_va == 0x000DB450u ? dah_lua_trace_frame : dah_lua_trace_group;

@@ -503,10 +503,19 @@ keys, which no tool here should hold. A new engine can use its own container.
   (the value), `GetDigital(port, button)` (pressed), `GetConnected(port)`,
   `SetEventDisableTime(port, button, s)` (`0x0FF220`).
 
-The events go to the GUI's input objects (`0x0FDFD0`). It calls the function
-referenced at `[0x258440]` with the object's table, the event type, the port, and
-`button + 1` (`0x1009A0`), and a non-nil result marks the event handled. The headless
-engine does not have this path yet.
+**GUI input objects.** The events go to a tree of input objects built by `gui.Load`
+from its first table. An object's handler (its table's `Handler`) is called as
+`Handler(gui.input, self, type, index, port + 1)`; `[0x258440]` holds `gui.input`,
+and `0x1009A0` adds the 1. A non-nil result marks the event handled. Event types:
+- 9 activate and 10 deactivate;
+- 11-14 move the focus child: `Set`, `Push`, `Pop`, `PopDispose`;
+- 15 PROCESS, 16 READ_BUTTON, 17 READ_AXIS;
+- 18 ACTIVATED, 19 DEACTIVATED, 20 TIMER.
+
+`SetTimerEvent(s)` arms a TIMER s x 1000 ms ahead. Each frame the root gets the pads'
+events, READ_BUTTON 14 and 15, READ_AXIS 0-3, and PROCESS, after the missions'
+process. The full model, with what was read from code and what was traced, is in
+`web/headless/src/systems/gui.ts`.
 
 **Objectives' per-frame process.** Each frame (`0x06C550` -> `0x070980`), the active
 mission's objectives that are ACTIVE and due run their class's process method
