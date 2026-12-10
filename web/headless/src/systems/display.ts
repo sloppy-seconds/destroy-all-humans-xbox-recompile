@@ -18,7 +18,8 @@
 // The handler runs as Handler(gui.display, self, type) on 11, 12, 14, and on 8 when
 // flag 0x100 is set.
 //
-// Layout (event 6), in screen units: size = SetSize's (w, h), plus the parent's size
+// Layout (event 6), in screen units: size = SetSize's (w, h) (0 until set), plus the
+// parent's size (the root's parent is the 640x480 screen)
 // where flagged (0x20 width, 0x40 height), negatives clamped to 0, times the scale
 // (+0x80, +0x84). Position = parent position + SetPos's (x, y), then aligned in the
 // parent: flag 8 centre / 2 right horizontally, 0x10 middle / 4 bottom vertically;
@@ -113,7 +114,6 @@ export class GuiDisplay implements System {
       props: new Map(),
     };
     if (parent && !parent.parent) o.flags &= ~F_ACTIVATE_WITH_PARENT;
-    if (!parent) { o.size = [SCREEN_W, SCREEN_H]; }
     for (let e = vm.next(t, undefined); e; e = vm.next(t, e[0])) {
       const [k, v] = e;
       if (typeof k !== "string" || !isTable(v)) continue;
@@ -252,7 +252,6 @@ export class GuiDisplay implements System {
     const pe = p ? p.extent : [SCREEN_W, SCREEN_H];
     const pa = p ? p.at : [0, 0];
     let w = o.size[0], h = o.size[1];
-    if (!p) { w = SCREEN_W; h = SCREEN_H; }
     if (o.flags & 0x20) w += pe[0];
     if (o.flags & 0x40) h += pe[1];
     w = Math.max(0, w) * o.scale[0]; h = Math.max(0, h) * o.scale[1];

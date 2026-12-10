@@ -24,7 +24,11 @@ follow camera at the game camera's offset and pitch (`src/player.ts`). It walks 
 the left stick as the engine reads it; the right stick turns and tilts the camera; the
 engine's `player.GetPos` answers its position. It is a stand-in: a plain marker, not
 the game's model; a fixed speed over the terrain height, no collision; a simple camera
-rig. "follow the stand-in player" in the panel switches back to the free camera. Without it:
+rig. "follow the stand-in player" in the panel switches back to the free camera. The
+engine's GUI display tree is drawn over the view at the game's 640x480 (`src/hud.ts`):
+images from the level's materials, text from its fonts, at the positions and sizes the
+scripts give. The native HUD classes (radar, weapon, bars) and the 3D read-outs are not
+drawn: "outline the objects it does not draw" shows their boxes. Without the engine:
 the layers a capture saw the game start (`captures/<group>/layers.json`,
 `web/assets/tools/layers-from-trace.ts`), else all. Reads the player's own disc; holds
 no game data.

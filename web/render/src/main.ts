@@ -11,6 +11,7 @@ import { clips, samplePos, sampleRot, type Clip } from "../../assets/src/anim.ts
 import { objects, lodTop, modelParts } from "../../assets/src/objects.ts";
 import { layers } from "../../assets/src/layers.ts";
 import { startEngine, type PageEngine } from "./engine.ts";
+import { HudOverlay } from "./hud.ts";
 import { KeyboardPad } from "./pad.ts";
 import { StandInPlayer, type PlayerStart } from "./player.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned } from "./build.ts";
@@ -58,6 +59,10 @@ scene.add(world);
 // view sized to the game's 4:3 with the game's image over it
 const matchName = new URLSearchParams(location.search).get("match");
 let matching = false;
+// the HUD and menus from the engine's display tree (src/hud.ts)
+let hud: HudOverlay | null = null;
+const hudOn = () => ($("hudon") as HTMLInputElement).checked;
+$("hudframes").addEventListener("change", () => { if (hud) hud.frames = ($("hudframes") as HTMLInputElement).checked; });
 function layout() {
   if (!matching) {
     camera.aspect = innerWidth / innerHeight;
@@ -76,6 +81,7 @@ function layout() {
       opacity: side ? "1" : String(Number(($("mix") as HTMLInputElement).value) / 100) });
   }
   camera.updateProjectionMatrix();
+  hud?.place(renderer.domElement.getBoundingClientRect());
 }
 addEventListener("resize", layout);
 
@@ -155,6 +161,7 @@ renderer.setAnimationLoop(() => {
   }
   if (!matching && !following()) controls.update();
   renderer.render(scene, camera);
+  hud?.draw(hudOn() ? pageEngine?.engine.display : undefined);
 });
 
 let disc: Disc | null = null;
@@ -205,6 +212,7 @@ async function show() {
   if (!disc) return;
   const gen = ++showGen;
   pageEngine = null;
+  hud?.dispose(); hud = null;
   clear();
   const path = ($("group") as HTMLSelectElement).value;
   status(`reading ${path}...`);
@@ -336,6 +344,12 @@ async function show() {
       lbox.appendChild(lab);
     }
     pageEngine = started;   // the switches exist now: the next frame sets them
+    if (started && group) {
+      hud = new HudOverlay(group);
+      hud.frames = ($("hudframes") as HTMLInputElement).checked;
+      $("hudui").style.display = "block";
+      layout();
+    }
     if (started) {
       const start: PlayerStart | null =
         await fetch(`/disc/captures/${path}/player.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);

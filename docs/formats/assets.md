@@ -109,6 +109,31 @@ x first, while both dimensions have bits left. Each mip level is swizzled on its
   textures: two 640x448 render targets, whose first bytes happen to equal one, and a
   1x256 generated table.
 
+## Fonts
+
+A `font` record (`web/assets/src/font.ts`) is a glyph table and the materials of its
+pages. The HUD's `SetFont` names it by the CRC of the name, in the level's own group.
+
+| offset | meaning |
+|---|---|
+| +0 | pointer to the page list at the record's end: one material pointer per page |
+| +4 | pages (2 or 3 in the fonts seen) |
+| +8 | not yet read |
+| +12 | u16 line height (the high half has held the same value in every font) |
+| +16 | `0x1FF`, the table's mask |
+| +20 | 512 slots of 16 bytes |
+
+A glyph sits in slot `code & 0x1FF`; the slot's first word is its code (0: empty; the
+empty slots hold leftover pointer-shaped words). The other three words: x0, y0 (u16
+each), x1, y1, then advance (u8), an unread byte, the glyph's top below the line's
+top (u8), and the page index (u8). Codes run from `0x20` to the private-use
+`0xE000`-`0xE00E`, the button icons, on page 1.
+
+**Checked**: the two fonts in every group that has them (12 groups): 239 or 240 glyphs
+each, every glyph in its slot, every glyph's box inside its page's texture. A page is
+a linear texture 128 texels wide (128x480, 128x368, ...). Not yet compared against
+the game's text draws.
+
 ## Geometry
 
 A geometry buffer (`0x5B99558D`, 32-byte header) or a terrain patch's (`0x5EE233E1`,
