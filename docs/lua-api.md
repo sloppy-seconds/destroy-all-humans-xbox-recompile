@@ -546,8 +546,16 @@ streaming and answers true, and the scripts then show the cinematic screen and p
 false 98 frames after the load and true 101 frames after it. `Play` follows. A skip is
 the scripts' own (a button release, then `cin.Stop`); the engine then calls the
 handler table's `Finished(name)` from the cinematic update (`0x111FF5`), the same
-frame. The natural length is not read: unskipped, the headless engine ends a cinematic
-after 30 s.
+frame. Unskipped, the headless engine ends a cinematic at its record's length (the
+level data's type `0x1A8F3D2D` record under the name `Load` is given, `+0x30`;
+`web/assets/src/cinematic.ts`), or after 30 s when no record is at hand; that the game
+calls `Finished` at that length is assumed, not traced. The record also holds the
+camera shots, the cuts between them and the other tracks' paths, which the viewer
+plays (`web/render/src/main.ts`, stand-in markers for the tracks).
+
+**Safe area.** `gui.display.GetSafeArea` (`0x0FE830`) answers 48 and 36 (the floats at
+`0x258468` and `0x25846C`; `GetSafeAreaX` and `Y` one each), and the HUD scripts lay
+their objects out inside those margins.
 
 **Built-in objective classes** (`web/headless/src/systems/objectives.ts`): timer
 (`0x5AB44811`), tag in region (`0x8AD88446`), tag destroyed (`0x57BEC451`) and player

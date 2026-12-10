@@ -15,6 +15,9 @@ import { HudOverlay, type RadarView } from "./hud.ts";
 import { Hud3D } from "./hud3d.ts";
 import { StringTable } from "../../assets/src/strings.ts";
 import { readRegions } from "../../assets/src/regions.ts";
+import { readCinematic, shotAt, sampleScalar, type Cinematic } from "../../assets/src/cinematic.ts";
+import { Pointers } from "../../assets/src/reloc.ts";
+import { stringCrc } from "../../headless/src/crc.ts";
 import { KeyboardPad } from "./pad.ts";
 import { StandInPlayer, type PlayerStart } from "./player.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned } from "./build.ts";
@@ -158,7 +161,8 @@ const tick = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(tick.getDelta(), 0.1);
   syncEngine(dt);
-  if (standIn && pageEngine && following()) {
+  const inCinematic = playCinematic();
+  if (standIn && pageEngine && following() && !inCinematic) {
     standIn.update(dt, pageEngine.engine.input.devices[0].axes);
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
     standIn.aim(camera);
@@ -180,6 +184,70 @@ renderer.setAnimationLoop(() => {
   hud?.draw(hudOn() ? pageEngine?.engine.display : undefined);
   hud?.effects(hudOn() ? pageEngine?.engine.display : undefined, renderer.domElement);
 });
+
+// The in-engine cinematics (src/../assets/src/cinematic.ts): while the engine plays
+// one, the camera follows its shots and each of its other tracks is a neutral
+// stand-in marker on its keyed path (the tracks' models are not resolved; no
+// character models are drawn). Timed from the engine's clock, at 60 key frames a
+// second from the cinematic's start.
+const cinematics = new Map<string, Cinematic | null>();
+let cinPointers: Pointers | null = null;
+const cinMarkers = new THREE.Group();
+scene.add(cinMarkers);
+function cinematicNamed(name: string): Cinematic | undefined {
+  if (!group) return undefined;
+  if (!cinematics.has(name)) {
+    let c: Cinematic | null = null;
+    try { c = readCinematic(group, (cinPointers ??= new Pointers(group)), stringCrc(name) >>> 0) ?? null; } catch { c = null; }
+    cinematics.set(name, c);
+  }
+  return cinematics.get(name) ?? undefined;
+}
+const gv = (x: number, y: number, z: number) => new THREE.Vector3(x, z, -y);   // game -> viewer
+/** drive the camera and markers from the playing cinematic; false when none plays */
+function playCinematic(): boolean {
+  const e = pageEngine?.engine;
+  const p = e?.cin.playing;
+  const c = p ? cinematicNamed(p.name) : undefined;
+  if (!e || !p || !c || !c.shots.length || matching || !following()) {
+    if (cinMarkers.visible) { cinMarkers.visible = false; camera.fov = 55; camera.updateProjectionMatrix(); }
+    if (standIn) standIn.marker.visible = true;
+    return false;
+  }
+  const t = e.time - p.started, frame = t * 60;
+  const shot = shotAt(c, frame);
+  const cam = shot?.track;
+  if (cam && cam.pos.length && cam.rot.length) {
+    const [x, y, z] = samplePos(cam.pos, frame);
+    const q = new THREE.Quaternion(...(sampleRot(cam.rot, frame) as [number, number, number, number])).normalize();
+    const fw = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+    const up = new THREE.Vector3(0, 0, 1).applyAxisAngle(new THREE.Vector3(0, 1, 0), sampleScalar(shot.roll, frame) ?? 0).applyQuaternion(q);
+    camera.position.copy(gv(x, y, z));
+    camera.up.copy(gv(up.x, up.y, up.z));
+    camera.lookAt(gv(x + fw.x, y + fw.y, z + fw.z));
+    // the shot's field of view, taken as vertical (which axis it spans is not read)
+    const fov = sampleScalar(shot.fov, frame);
+    const deg = fov ? (fov * 180) / Math.PI : 55;
+    if (camera.fov !== deg) { camera.fov = deg; camera.updateProjectionMatrix(); }
+  }
+  const shotTracks = new Set(c.shots.map((s) => s.track));
+  const others = c.tracks.filter((k) => !shotTracks.has(k) && k.pos.length);
+  while (cinMarkers.children.length < others.length) {
+    const m = new THREE.Mesh(new THREE.CapsuleGeometry(0.25, 0.8, 4, 8), new THREE.MeshStandardMaterial({ color: 0xa0aec0, roughness: 0.7 }));
+    m.geometry.translate(0, 0.65, 0);
+    cinMarkers.add(m);
+  }
+  cinMarkers.children.forEach((m, i) => {
+    const k = others[i];
+    m.visible = !!k;
+    if (!k) return;
+    const [x, y, z] = samplePos(k.pos, frame);
+    m.position.copy(gv(x, y, z));
+  });
+  cinMarkers.visible = true;
+  if (standIn) standIn.marker.visible = false;
+  return true;
+}
 
 let disc: Disc | null = null;
 let group: Group | null = null;
@@ -361,10 +429,11 @@ async function show() {
       }
     }
     pageEngine = null; shownLayers = ""; layerRows = new Map();
+    cinematics.clear(); cinPointers = null;
     let started: PageEngine | null = null;
     if (useEngine) {
       status(`${path}: starting the headless engine...`);
-      started = await startEngine(path, keyboardPad ? () => keyboardPad.state() : undefined, (regions = regionsOf(group))).catch((e) => { status(`engine: ${e}`); return null; });
+      started = await startEngine(path, keyboardPad ? () => keyboardPad.state() : undefined, (regions = regionsOf(group)), (n) => cinematicNamed(n)?.length).catch((e) => { status(`engine: ${e}`); return null; });
     }
     if (gen !== showGen) return;
     const lbox = $("layers");

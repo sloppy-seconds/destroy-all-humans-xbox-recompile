@@ -23,6 +23,9 @@ import { Engine, type CallRecord } from "../src/engine.ts";
 import type { Value, VM } from "../src/vm.ts";
 import { openGroup } from "../../assets/src/node.ts";
 import { readRegions } from "../../assets/src/regions.ts";
+import { readCinematic } from "../../assets/src/cinematic.ts";
+import { Pointers } from "../../assets/src/reloc.ts";
+import { stringCrc } from "../src/crc.ts";
 
 const repo = (p: string) => fileURLToPath(new URL("../../../" + p, import.meta.url));
 const argv = process.argv.slice(2);
@@ -77,6 +80,11 @@ async function main(): Promise<number> {
   }
 
   const regionsOf = new Map<string, ReturnType<typeof readRegions>>();
+  const groupsOf = new Map<string, Awaited<ReturnType<typeof openGroup>>>();
+  const cinLength = (group: string, name: string) => {
+    const g = groupsOf.get(group);
+    return g ? readCinematic(g, new Pointers(g), stringCrc(name) >>> 0)?.length : undefined;
+  };
   const runEngine = async (label: string, group: string, frames: number) => {
     const log = createWriteStream(`${outDir}/${label}.calls.jsonl`);
     const route = opt("route", "");
@@ -86,13 +94,18 @@ async function main(): Promise<number> {
       createVM: vmf, scripts,
       pad: play ? (port, frame) => (port === 0 ? play(at + frame) : undefined) : undefined,
       regions: (g) => regionsOf.get(g),
+      cinematicLength: cinLength,
       logger: (r: CallRecord) => log.write(JSON.stringify({ ...r, args: r.args.map(summarize) }) + "\n"),
     });
     const save = opt("save", "");
     if (save && label.startsWith("3")) engine.progress.loadSaveFile(readFileSync(save));
     let switches = 0;
     const blocks = repo("game_files/blocks/" + group);
-    if (existsSync(blocks)) regionsOf.set(group, readRegions(await openGroup(blocks)));
+    if (existsSync(blocks)) {
+      const og = await openGroup(blocks);
+      groupsOf.set(group, og);
+      regionsOf.set(group, readRegions(og));
+    }
     await engine.enter(group);
     const afterIgnition = engine.failures.length;
     for (let i = 0; i < frames; i++) { const g = engine.group; await engine.step(); if (engine.group !== g) switches++; }

@@ -23,7 +23,7 @@
 // across: its widest x either side of the origin fills half the rectangle, and the
 // vertical scale follows the game's rule above, but never under 0.56 of the across
 // scale. That floor is measured from a capture of the game (the bar frames: 4.56
-// units across by 0.45 down show as about 190 by 12 pixels); for the bars' 670 x 25
+// units across by 0.45 down show as about 190 by 12 pixels); for the bars' 574 x 25
 // box the rule as read gives 0.05, which the capture rules out, so some part of the
 // read is wrong or missing. The origin is the rectangle's centre, as in the game,
 // except that a model with the bar attach point is centred on it vertically (also
@@ -50,7 +50,6 @@ import { modelParts, locators, hierarchy, poses } from "../../assets/src/objects
 import { T } from "../../assets/src/types.ts";
 import { stringCrc } from "../../headless/src/crc.ts";
 import { mesh, applyBlend, type TextureCache } from "./build.ts";
-import { SAFE_AREA } from "./hud.ts";
 
 const MODEL_CLASSES = new Set(["3D", "HUD::HealthAndConcentration3D"]);
 const num = (v: unknown, d = 0) => (typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : d);
@@ -226,8 +225,7 @@ export class Hud3D {
   }
 
   private one(o: DisplayObject, b: Built, sx: number, sy: number, H: number): void {
-    const a = SAFE_AREA;
-    const x = a.x + o.at[0] * a.scale, y = a.y + o.at[1] * a.scale, w = o.extent[0] * a.scale, h = o.extent[1] * a.scale;
+    const [x, y] = o.at, [w, h] = o.extent;
     if (w <= 0 || h <= 0) return;
     const axis = o.props.get("SetProcessRotationAxis");
     const deg = num(o.props.get("SetProcessRotation")?.[0]);

@@ -32,13 +32,6 @@ import type { DisplayObject, GuiDisplay } from "../../headless/src/systems/displ
 import { SCREEN_W, SCREEN_H } from "../../headless/src/systems/display.ts";
 
 
-/** Where the game's 640 x 480 GUI lands on screen. A capture of the game (the farm,
- *  in play) has every HUD element inside 544 x 408 at (48, 36), the full layout
- *  scaled by 0.85 about the centre: the radar and the fear icons land within a couple
- *  of pixels of it this way. The code that does this is not found: the GUI's screen
- *  size (0xF8D40) is the full back buffer and its layout adds no margin. So it is
- *  applied here, as measured, to everything but Fullscreen (the title card). */
-export const SAFE_AREA = { x: 48, y: 36, scale: 0.85 } as const;
 
 /** What the radar shows, set by the page each frame: the player's position and the
  *  camera's look direction in the game's xy plane, and the radar lists' items that
@@ -196,11 +189,8 @@ export class HudOverlay {
     ctx.globalAlpha = 1;
     ctx.clearRect(0, 0, SCREEN_W, SCREEN_H);
     if (!d) return;
-    const a = SAFE_AREA;
     for (const o of d.visible()) {
       if (!o.parent) continue;
-      if (o.type === "Fullscreen") ctx.setTransform(1, 0, 0, 1, 0, 0);
-      else ctx.setTransform(a.scale, 0, 0, a.scale, a.x, a.y);
       switch (o.type) {
         case "Image": case "Fullscreen": this.image(o, 1); break;
         case "Bar": this.image(o, Math.max(0, Math.min(1, o.barValue))); break;
@@ -215,7 +205,6 @@ export class HudOverlay {
           }
       }
     }
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
   }
 

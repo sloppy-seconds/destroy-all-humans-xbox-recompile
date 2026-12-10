@@ -67,6 +67,9 @@ export interface EngineOptions {
   /** a group's trigger regions by name CRC (the level data's `regions` records,
    *  web/assets/src/regions.ts); none = objectives testing regions never pass */
   regions?: (group: string) => ReadonlyMap<number, RegionBox> | undefined;
+  /** a cinematic's length in seconds, by the name cin.Load was given (the level
+   *  data's cinematic record, web/assets/src/cinematic.ts); none = the fallback */
+  cinematicLength?: (group: string, name: string) => number | undefined;
 }
 
 /** The tags the engine itself refills every frame (0x06C6A0): the player's
@@ -137,6 +140,7 @@ export class Engine implements Host {
     };
     this.display = new GuiDisplay(this, () => Math.floor(this.time * 1000));
     this.cin = new Cinematics(this);
+    this.cin.lengthOf = (n) => (this.group === undefined ? undefined : this.opts.cinematicLength?.(this.group, n));
     this.gui = new GuiInput(this, () => this.player.focus, () => Math.floor(this.time * 1000),
       () => this.input.devices.flatMap((d) => d.events), this.display);
     this.tags = new Tags(() => this.frame);

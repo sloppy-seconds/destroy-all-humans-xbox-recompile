@@ -11,10 +11,11 @@
 // * Play(name, handler) starts it. In both runs the route released A 63 frames into
 //   the opening cinematic and Stop followed one frame later: the scripts' own skip
 //   handling calls Stop. The engine then calls the handler's Finished(name) from the
-//   cinematic update (0x111FF5, the same frame, after the input objects). The
-//   cinematic's natural length is not read; unskipped, this
-//   engine ends it after FALLBACK_SECONDS by calling the handler's Finished(name)
-//   (the handler's callbacks: FadeIn, FadeOut, Finished, SetSubtitle).
+//   cinematic update (0x111FF5, the same frame, after the input objects). Unskipped,
+//   this engine ends it at its record's length (web/assets/src/cinematic.ts, +0x30;
+//   that the game calls Finished then is assumed, not traced), or after
+//   FALLBACK_SECONDS when the length is not known, by calling the handler's
+//   Finished(name) (the handler's callbacks: FadeIn, FadeOut, Finished, SetSubtitle).
 import { str, type Host, type Impl, type System } from "../system.ts";
 import type { Value } from "../vm.ts";
 import { isFunc, isTable, lbool } from "../vm.ts";
@@ -29,6 +30,8 @@ export class Cinematics implements System {
   /** stopped or ended this frame: Finished is called from the update */
   private finishing: { name: string; handler: Value }[] = [];
   private readonly host: Host;
+  /** a cinematic's length in seconds, when the level data is at hand */
+  lengthOf: ((name: string) => number | undefined) | undefined;
   constructor(host: Host) { this.host = host; }
 
   bindings(): Record<string, Impl> {
@@ -60,7 +63,7 @@ export class Cinematics implements System {
 
   tick(): void {
     const p = this.playing;
-    if (p && this.host.time - p.started >= FALLBACK_SECONDS) { this.playing = undefined; this.finishing.push(p); }
+    if (p && this.host.time - p.started >= (this.lengthOf?.(p.name) ?? FALLBACK_SECONDS)) { this.playing = undefined; this.finishing.push(p); }
     const done = this.finishing;
     this.finishing = [];
     for (const d of done) {

@@ -40,6 +40,9 @@ import { isFunc, isTable, lbool } from "../vm.ts";
 import { num, str, type Host, type Impl, type System } from "../system.ts";
 
 export const SCREEN_W = 640, SCREEN_H = 480;
+/** the title-safe margins the scripts lay the HUD out inside (GetSafeArea, 0x0FE830:
+ *  the floats at 0x258468 and 0x25846C) */
+export const SAFE_X = 48, SAFE_Y = 36;
 
 /** natives of the display classes besides the base's, as seen in the game's trace */
 export const SUBCLASS_NATIVES: ReadonlySet<string> = new Set([
@@ -185,6 +188,9 @@ export class GuiDisplay implements System {
       },
       // 0x0FE7C0: the display settings ([0x250E60] +0x228, +0x22C), the back buffer
       "gui.display.GetScreenSize": () => [SCREEN_W, SCREEN_H],
+      "gui.display.GetSafeArea": () => [SAFE_X, SAFE_Y],
+      "gui.display.GetSafeAreaX": () => [SAFE_X],
+      "gui.display.GetSafeAreaY": () => [SAFE_Y],
     };
   }
 

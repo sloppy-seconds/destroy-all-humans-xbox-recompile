@@ -17,8 +17,10 @@ export interface PageEngine {
 
 /** Load `group`'s scripts and enter it, or null when none are served. `pad` is
  *  port 1's state, read once a frame (the keyboard, src/pad.ts). `regions` are the
- *  level's trigger boxes, which objectives test the player against. */
-export async function startEngine(group: string, pad?: () => RawPad, regions?: ReadonlyMap<number, RegionBox>): Promise<PageEngine | null> {
+ *  level's trigger boxes, which objectives test the player against; `cinematicLength`
+ *  a cinematic's length from the level data, by name. */
+export async function startEngine(group: string, pad?: () => RawPad, regions?: ReadonlyMap<number, RegionBox>,
+  cinematicLength?: (name: string) => number | undefined): Promise<PageEngine | null> {
   const list: string[] = await fetch("/disc-scripts").then((r) => (r.ok ? r.json() : [])).catch(() => []);
   const mine = list.filter((p) => p.toLowerCase().startsWith(group.toLowerCase() + "/"));
   if (!mine.length) return null;
@@ -34,6 +36,7 @@ export async function startEngine(group: string, pad?: () => RawPad, regions?: R
     createVM: () => createVM({ modulePath: new URL("/lua4wasm/lua4.mjs", location.href) }),
     pad: pad ? (port) => (port === 0 ? pad() : undefined) : undefined,
     regions: () => regions,
+    cinematicLength: (_g, n) => cinematicLength?.(n),
   });
   await engine.enter(group);
   const dt = 1 / 30;
