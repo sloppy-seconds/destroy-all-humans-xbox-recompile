@@ -15,7 +15,7 @@ import { HudOverlay, type RadarView } from "./hud.ts";
 import { Hud3D } from "./hud3d.ts";
 import { StringTable } from "../../assets/src/strings.ts";
 import { readRegions } from "../../assets/src/regions.ts";
-import { readCinematic, shotAt, sampleScalar, type Cinematic } from "../../assets/src/cinematic.ts";
+import { readCinematic, shotAt, sampleScalar, EV_SET_ANIM, EV_HIDE, EV_UNHIDE, type Cinematic, type CinTrack } from "../../assets/src/cinematic.ts";
 import { Pointers } from "../../assets/src/reloc.ts";
 import { stringCrc } from "../../headless/src/crc.ts";
 import { KeyboardPad } from "./pad.ts";
@@ -186,14 +186,71 @@ renderer.setAnimationLoop(() => {
 });
 
 // The in-engine cinematics (src/../assets/src/cinematic.ts): while the engine plays
-// one, the camera follows its shots and each of its other tracks is a neutral
-// stand-in marker on its keyed path (the tracks' models are not resolved; no
-// character models are drawn). Timed from the engine's clock, at 60 key frames a
-// second from the cinematic's start.
+// one, the camera follows its shots, and each of its other tracks shows its model on
+// its keyed path, playing the clips its SetAnim events name and hidden by its Hide
+// events; the player character is the stand-in. Timed from the engine's clock, at 60
+// key frames a second from the cinematic's start.
 const cinematics = new Map<string, Cinematic | null>();
 let cinPointers: Pointers | null = null;
-const cinMarkers = new THREE.Group();
-scene.add(cinMarkers);
+const cinMarkers = new THREE.Group();   // in `world`: game coordinates
+world.add(cinMarkers);
+/** what the level's objects were built from, for the cinematic's models */
+let cinAssets: { g: Group; mats: Materials; tex: TextureCache } | null = null;
+/** the player character's skin, which this viewer does not draw: the one skin the
+ *  game animated in play on the farm with no placed object behind it (the farm
+ *  capture's clips, captures/sites/farm.clips.json); a cinematic track using it gets
+ *  the stand-in instead */
+const PLAYER_SKIN = 0xadae0249;
+interface CinActor { track: CinTrack; obj: THREE.Object3D; bones: Map<number, THREE.Bone>; clips: Clip[] }
+const cinBuilt = new Map<Cinematic, CinActor[]>();
+/** one object per track that has a path: its model (mesh, model or skin, as the
+ *  level's placed objects are built), the stand-in for the player character's skin,
+ *  a grey marker when the model is missing */
+function cinActors(c: Cinematic): CinActor[] {
+  const have = cinBuilt.get(c);
+  if (have) return have;
+  const shotTracks = new Set(c.shots.map((s) => s.track));
+  const out: CinActor[] = [];
+  for (const k of c.tracks) {
+    if (shotTracks.has(k) || !k.pos.length) continue;
+    let obj: THREE.Object3D | null = null, clipList: Clip[] = [];
+    const A = cinAssets;
+    const top = A && k.lod ? lodTop(A.g, A.mats.ptr, k.lod) : undefined;
+    if (A && top) {
+      if (top.type === T.skin && top.name >>> 0 === PLAYER_SKIN) obj = standInFigure();
+      else if (top.type === T.skin) { obj = skinned(A.g, top, A.mats, A.tex)?.obj ?? null; clipList = clips(A.g, A.mats.ptr, top); }
+      else if (top.type === T.mesh) obj = mesh(A.g, top, A.mats, A.tex);
+      else if (top.type === T.model) {
+        const grp = new THREE.Group();
+        for (const part of modelParts(A.g, A.mats.ptr, top)) {
+          const o = mesh(A.g, part.mesh, A.mats, A.tex);
+          if (!o) continue;
+          o.matrixAutoUpdate = false;
+          o.matrix.set(...(part.pose as [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number]));
+          grp.add(o);
+        }
+        obj = grp.children.length ? grp : null;
+      }
+    }
+    if (!obj) {
+      const m = new THREE.Mesh(new THREE.CapsuleGeometry(0.25, 0.8, 4, 8), new THREE.MeshStandardMaterial({ color: 0xa0aec0, roughness: 0.7 }));
+      m.geometry.rotateX(Math.PI / 2); m.geometry.translate(0, 0, 0.65);
+      obj = m;
+    }
+    const bones = new Map<number, THREE.Bone>();
+    obj.traverse((x) => { if ((x as THREE.Bone).isBone && x.name.startsWith("n")) bones.set(parseInt(x.name.slice(1), 16), x as THREE.Bone); });
+    cinMarkers.add(obj);
+    out.push({ track: k, obj, bones, clips: clipList });
+  }
+  cinBuilt.set(c, out);
+  return out;
+}
+/** the stand-in's look (src/player.ts), upright in game coordinates (z up) */
+function standInFigure(): THREE.Object3D {
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.9, 6, 12), new THREE.MeshStandardMaterial({ color: 0x4fd1c5, roughness: 0.5 }));
+  body.geometry.rotateX(Math.PI / 2); body.geometry.translate(0, 0, 0.73);
+  return body;
+}
 function cinematicNamed(name: string): Cinematic | undefined {
   if (!group) return undefined;
   if (!cinematics.has(name)) {
@@ -230,20 +287,30 @@ function playCinematic(): boolean {
     const deg = fov ? (fov * 180) / Math.PI : 55;
     if (camera.fov !== deg) { camera.fov = deg; camera.updateProjectionMatrix(); }
   }
-  const shotTracks = new Set(c.shots.map((s) => s.track));
-  const others = c.tracks.filter((k) => !shotTracks.has(k) && k.pos.length);
-  while (cinMarkers.children.length < others.length) {
-    const m = new THREE.Mesh(new THREE.CapsuleGeometry(0.25, 0.8, 4, 8), new THREE.MeshStandardMaterial({ color: 0xa0aec0, roughness: 0.7 }));
-    m.geometry.translate(0, 0.65, 0);
-    cinMarkers.add(m);
-  }
-  cinMarkers.children.forEach((m, i) => {
-    const k = others[i];
-    m.visible = !!k;
-    if (!k) return;
+  const actors = cinActors(c);
+  for (const a of actors) {
+    const k = a.track;
+    let shown = true;
+    for (const ev of k.events) if (ev.frame <= frame && (ev.kind === EV_HIDE || ev.kind === EV_UNHIDE)) shown = ev.kind === EV_UNHIDE;
+    a.obj.visible = shown;
+    if (!shown) continue;
     const [x, y, z] = samplePos(k.pos, frame);
-    m.position.copy(gv(x, y, z));
-  });
+    a.obj.position.set(x, y, z);
+    if (k.rot.length) a.obj.quaternion.set(...(sampleRot(k.rot, frame) as [number, number, number, number])).normalize();
+    // the clip of the latest SetAnim, from its event's frame, looping
+    let anim: { frame: number; value: number } | undefined;
+    for (const ev of k.events) if (ev.kind === EV_SET_ANIM && ev.frame <= frame) anim = ev;
+    const clip = anim && a.clips.find((cl) => cl.name >>> 0 === anim!.value);
+    if (clip && a.bones.size) {
+      const f = (frame - anim!.frame) % Math.max(1, clip.duration * 60);
+      for (const tr of clip.tracks) {
+        const b = a.bones.get(tr.node);
+        if (!b) continue;
+        if (tr.pos.length) b.position.fromArray(samplePos(tr.pos, f));
+        if (tr.rot.length) b.quaternion.fromArray(sampleRot(tr.rot, f)).normalize();
+      }
+    }
+  }
   cinMarkers.visible = true;
   if (standIn) standIn.marker.visible = false;
   return true;
@@ -282,6 +349,7 @@ function clear() {
       }
     });
   }
+  world.add(cinMarkers); cinBuilt.clear(); cinAssets = null;
   $("list").innerHTML = "";
   $("layers").innerHTML = "";
   $("textures").innerHTML = "";
@@ -338,6 +406,7 @@ async function show() {
     const ps = placements(g);
     const mats = new Materials(g);
     const tex = new TextureCache(g);
+    cinAssets = { g, mats, tex };
     let nt = 0, nm = 0, ni = 0, nx = 0;
     for (const p of ps) {
       const at = new THREE.Vector3(...p.position);
@@ -429,7 +498,7 @@ async function show() {
       }
     }
     pageEngine = null; shownLayers = ""; layerRows = new Map();
-    cinematics.clear(); cinPointers = null;
+    cinematics.clear(); cinPointers = null; cinBuilt.clear(); cinMarkers.clear();
     let started: PageEngine | null = null;
     if (useEngine) {
       status(`${path}: starting the headless engine...`);

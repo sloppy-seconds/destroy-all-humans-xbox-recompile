@@ -18,10 +18,11 @@
 // event kinds (0xD890A634, whose values are not string-table keys; 0xCE0418E9,
 // 0xCB7A9E63, 0xD46275DF) are not interpreted.
 //
-// A track: +0x00 the node's descriptor (its name at +4); +0x04 its last key's time,
-// in seconds; +0x08 a CRC, not resolved; +0x0C position keys, +0x10 their count;
-// +0x14 rotation keys, +0x18 their count; +0x24 / +0x28 one more (pointer, count)
-// list, on the tracks that are not shots, not read.
+// A track: +0x00 the node's descriptor (its name at +4, its model's `lod` at +0x14);
+// +0x04 its last key's time, in seconds; +0x08 a CRC, not resolved; +0x0C position
+// keys, +0x10 their count; +0x14 rotation keys, +0x18 their count; +0x24 / +0x28 its
+// events, laid out as the record's (kinds: the CRCs of SetAnim, with a clip name's
+// CRC, of Hide, and of another the display code pairs with Hide; others not read).
 //
 //   position key, 40 bytes: the frame (u16; the next u16 is not used), then value,
 //     in-tangent and out-tangent, each three floats: the float form of the animation
@@ -34,6 +35,7 @@
 // not read from the game's code; it is taken to be the clips' Hermite.
 import type { Group } from "./group.ts";
 import type { Pointers } from "./reloc.ts";
+import type { Entry } from "./dir.ts";
 import { unpackQuat, type PosKey, type RotKey } from "./anim.ts";
 
 export const T_CINEMATIC = 0x1a8f3d2d;
@@ -46,7 +48,16 @@ export interface CinTrack {
   readonly crc: number;
   readonly pos: PosKey[];
   readonly rot: RotKey[];
+  /** the model the track moves: its node descriptor's +0x14, a `lod` */
+  readonly lod?: Entry;
+  /** the track's own events (+0x24 list), frame and (kind CRC, value) */
+  readonly events: { frame: number; kind: number; value: number }[];
 }
+
+/** track event kinds: the CRCs of the display/object natives' names */
+export const EV_SET_ANIM = 0x7879b5b4;   // SetAnim, the value a clip name's CRC
+export const EV_HIDE = 0x2769c38a;       // Hide (0x0FA2F0 sets flag 0x20)
+export const EV_UNHIDE = 0x55b18329;     // its counterpart (0x0FA2F0 clears the flag)
 
 export interface ScalarKey { readonly frame: number; readonly v: number; readonly tin: number; readonly tout: number }
 
@@ -92,6 +103,22 @@ export function readCinematic(g: Group, p: Pointers, name: number): Cinematic | 
   const length = rv.getFloat32(e.offset + 0x30, true);
   const tl = p.at(e.block, e.offset + 4), nt = rv.getUint32(e.offset + 8, true);
   const tracks: CinTrack[] = [];
+  /** a (pointer, count) list of 12-byte events: frame (u16), then (pointer, count) of
+   *  8-byte (kind, value) pairs; the record's own list and each track's share it */
+  const events = (blk: number, at: number) => {
+    const out: { frame: number; kind: number; value: number }[] = [];
+    const el = p.at(blk, at), ne = view(g, blk).getUint32(at + 4, true);
+    if (!el || ne > 4096) return out;
+    const ev = view(g, el.block);
+    for (let i = 0; i < ne; i++) {
+      const o = el.offset + 12 * i;
+      const it = p.at(el.block, o + 4), n = ev.getUint32(o + 8, true);
+      if (!it || n > 64) continue;
+      const iv = view(g, it.block);
+      for (let k = 0; k < n; k++) out.push({ frame: ev.getUint16(o, true), kind: iv.getUint32(it.offset + 8 * k, true) >>> 0, value: iv.getUint32(it.offset + 8 * k + 4, true) >>> 0 });
+    }
+    return out;
+  };
   if (tl && nt < 1024) {
     const lv = view(g, tl.block);
     for (let i = 0; i < nt; i++) {
@@ -115,7 +142,9 @@ export function readCinematic(g: Group, p: Pointers, name: number): Cinematic | 
           rot.push({ frame: v.getUint16(ko, true), q: unpackQuat(v.getUint16(ko + 2, true), v.getUint16(ko + 4, true), v.getUint16(ko + 6, true)) });
         }
       }
-      tracks.push({ node: node >>> 0, time: lv.getFloat32(o + 4, true), crc: lv.getUint32(o + 8, true), pos, rot });
+      const sub = nd && p.at(nd.block, nd.offset + 0x14);
+      const lod = sub ? g.sortedIn(sub.block).find((x) => x.offset === sub.offset) : undefined;
+      tracks.push({ node: node >>> 0, time: lv.getFloat32(o + 4, true), crc: lv.getUint32(o + 8, true), pos, rot, lod, events: events(tl.block, o + 36) });
     }
   }
   const scalars = (blk: number, at: number): ScalarKey[] => {
@@ -137,19 +166,6 @@ export function readCinematic(g: Group, p: Pointers, name: number): Cinematic | 
       if (t) shots.push({ track: t, roll: scalars(sl.block, o + 4), fov: scalars(sl.block, o + 12) });
     }
   }
-  const cuts: { frame: number; node: number }[] = [];
-  const el = p.at(e.block, e.offset + 0x24), ne = rv.getUint32(e.offset + 0x28, true);
-  if (el && ne < 4096) {
-    const ev = view(g, el.block);
-    for (let i = 0; i < ne; i++) {
-      const o = el.offset + 12 * i;
-      const it = p.at(el.block, o + 4), n = ev.getUint32(o + 8, true);
-      if (!it || n > 64) continue;
-      const iv = view(g, it.block);
-      for (let k = 0; k < n; k++) {
-        if (iv.getUint32(it.offset + 8 * k, true) >>> 0 === CUT) cuts.push({ frame: ev.getUint16(o, true), node: iv.getUint32(it.offset + 8 * k + 4, true) >>> 0 });
-      }
-    }
-  }
+  const cuts = events(e.block, e.offset + 0x24).filter((x) => x.kind === CUT).map((x) => ({ frame: x.frame, node: x.value }));
   return { name: name >>> 0, length, tracks, shots, cuts };
 }
