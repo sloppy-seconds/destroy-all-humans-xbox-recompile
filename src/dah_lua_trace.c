@@ -17,6 +17,9 @@
  *     general: read them with the disassembly). <what> is "L <source> <line>" for
  *     a Lua function (Proto: lineDefined +0x3C, source +0x40, a TString with its
  *     text at +0x14), "C 0x<f>" for a C function, else "T<ttype>".
+ *       R <frame> <loop>                 after each G: the route's clock (title
+ *                                        loops since the first pad poll,
+ *                                        dah_route_loop(); -1 before it)
  *       O <frame> <ret> <object> <name>  the engine runs a script object's function
  *                                        by name (0x6DD60 mission objects, 0xF8E50
  *                                        GUI objects; thiscall, name the first arg)
@@ -127,9 +130,11 @@ void dah_lua_trace_frame(void)
     sub_000DB450();
 }
 
+long dah_route_loop(void);   /* src/dah_route.c */
+
 void dah_lua_trace_group(void)
 {
-    fprintf(s_out, "G %lu\n", s_frame);
+    fprintf(s_out, "G %lu\nR %lu %ld\n", s_frame, s_frame, dah_route_loop());
     fflush(s_out);
     sub_000DC160();
 }

@@ -13,7 +13,10 @@ screenshot in `captures/<group>/` (`web/assets/tools/camera-from-capture.ts`), w
 game's frame over the view (a slider, from 0: the viewer only) or beside it; the panel folds to its title line (remembered). Objects in a layer show while their
 layer's switch is on. With `?engine=1` the level's mission runs in the headless
 engine (`web/headless`, on the wasm Lua VM, from the extracted scripts the dev server
-lists at `/disc-scripts`), and the layers it starts turn the switches on. Without it:
+lists at `/disc-scripts`), and the layers it starts turn the switches on. The keyboard is pad 1, with the
+recompiled game's layout (`src/pad.ts`): WASD left stick, IJKL right stick, Z X C V
+A B X Y, Q/E White/Black, 1/3 the triggers, arrows the d-pad, Enter START,
+Backspace BACK. The panel shows what the engine reads. Without it:
 the layers a capture saw the game start (`captures/<group>/layers.json`,
 `web/assets/tools/layers-from-trace.ts`), else all. Reads the player's own disc; holds
 no game data.

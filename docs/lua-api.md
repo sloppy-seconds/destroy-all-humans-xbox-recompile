@@ -486,6 +486,42 @@ keys, which no tool here should hold. A new engine can use its own container.
 | `<object>.GetID([obj])` | the integer at `+0x2C` of the object |
 | `<object>.SetParam(name, value...)` | in every implementation read, a switch on `string_crc(name)`: each case reads one or more numbers (sometimes an integer) and stores them in a tuning field. For the building group (`0x49B60`) it is `0x48FD0`: 25 parameters, written to the **global** destruction settings at `[0x25AB74]` (`+0x10` to `+0x7C`), not to the object. One name is in the executable: `gravity`, three numbers at `+0x18`. The group registered by `0x84BB0` uses `0x82660`, with 86 parameters stored in the object (its compare tree continues at `0x82C66`, which the function list splits off); the group registered by `0x11E400` uses `0x11DFE0`, with 12 (one, `debug`, is named). Unknown names do nothing. The scripts set 23 distinct parameter names; hashed, each matches a case in one of these implementations or in `camera.SetParam` or `environment.SetParam`, so no script sets a parameter the engine lacks. The names themselves come from the scripts and are not listed here |
 
+**Input** (`gui.input`, polled). One 0x248-byte device per port at `[0x258544]`;
+`0x0FF520` updates each from its XInput state once a frame.
+- **Buttons.** 16, 0x14 bytes each from `+0x0C`: pressed, value, repeat time,
+  event-disable time. The table at `0x258478` (8 bytes each: analog?, threshold, mask
+  or analog slot) says what each reads: 0-3 A B X Y, 4 START, 5 BACK, 6 Black,
+  7 White, 8-11 d-pad up/down/left/right, 12-13 the stick clicks, 14-15 the triggers.
+  A digital button's value is 1 while held. An analog one's is byte/255 once the
+  byte exceeds 255 / threshold (8 for the face buttons, 2 for the triggers), else 0.
+- **Events,** at most 10 a frame: press (2), repeat (3) 500 ms after the press and
+  every 100 ms after that, release (4). A d-pad press also posts 5-8. No press or
+  repeat while the button's event-disable time (counted down by dt) is above 0.0001.
+- **Axes,** 4 from `+0x14C`, 0x0C bytes each: raw / 32767. Inside +/-0.25 it reads
+  0; outside, (v -/+ 0.25) x 4/3, clamped to [-1, 1].
+- **Bindings,** port 1-based: `GetAxis(port, axis)`, `GetAnalog(port, button)`
+  (the value), `GetDigital(port, button)` (pressed), `GetConnected(port)`,
+  `SetEventDisableTime(port, button, s)` (`0x0FF220`).
+
+The events go to the GUI's input objects (`0x0FDFD0`). It calls the function
+referenced at `[0x258440]` with the object's table, the event type, the port, and
+`button + 1` (`0x1009A0`), and a non-nil result marks the event handled. The headless
+engine does not have this path yet.
+
+**Objectives' per-frame process.** Each frame (`0x06C550` -> `0x070980`), the active
+mission's objectives that are ACTIVE and due run their class's process method
+(vtable slot 4). "Due" (`0x06DC80`) means game time - last >= interval; last is set
+to the game time when it runs. The interval is at `+0x54`, 1 s by default; the native
+handler every script object has (`0x06DCB0`) sets it for the name CRC `0xEF56903C`.
+Only type `0x05FB83BE` (vtable `0x22B8EC`, `0x06E0A0`) has a scripted process: it
+calls the table's `Process` (no arguments, one result), and a non-nil result stops the
+objective as TRUE.
+
+**Player focus.** `player.GetFocus` returns `!(focus == ship)` (`0x082550`; the player
+object keeps the focused body at `+0x30` and the ship at `+0x34`), so 0 means the
+ship and 1 the character. `SetFocusShip` (`0x085280`) and `SetFocusCharacter`
+(`0x085410`) move it.
+
 **Radar** (`hud.radar`, the radar object at `[0x25B160]`).
 
 | binding | effect |

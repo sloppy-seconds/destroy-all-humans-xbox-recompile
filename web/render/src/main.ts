@@ -11,6 +11,7 @@ import { clips, samplePos, sampleRot, type Clip } from "../../assets/src/anim.ts
 import { objects, lodTop, modelParts } from "../../assets/src/objects.ts";
 import { layers } from "../../assets/src/layers.ts";
 import { startEngine, type PageEngine } from "./engine.ts";
+import { KeyboardPad } from "./pad.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
@@ -104,6 +105,7 @@ const clock = new THREE.Clock();
 // drive the layer switches
 const useEngine = new URLSearchParams(location.search).get("engine") === "1";
 let pageEngine: PageEngine | null = null;
+const keyboardPad = useEngine ? new KeyboardPad() : null;
 let layerRows = new Map<number, { box: HTMLInputElement; apply: () => void }>();
 let shownLayers = "";
 function syncEngine(seconds: number) {
@@ -117,8 +119,13 @@ function syncEngine(seconds: number) {
       for (const [crc, r] of layerRows) { r.box.checked = on.has(crc >>> 0); r.apply(); }
     }
     const st = document.getElementById("enginestate");
-    if (st) st.textContent = `engine frame ${e.frame}, ${on.size} layer(s) started, ` +
-      `Lua errors ${e.failures.length}`;
+    if (st) {
+      const d = e.input.devices[0];
+      const held = d.buttons.flatMap((b, i) => (b.pressed ? [i] : []));
+      st.textContent = `engine frame ${e.frame}, ${on.size} layer(s) started, ` +
+        `Lua errors ${e.failures.length}\npad 1: keys ${keyboardPad?.describe()}; engine reads axes ` +
+        d.axes.map((v) => v.toFixed(2)).join(" ") + `, buttons ${held.length ? held.join(" ") : "none"}`;
+    }
   });
 }
 const tick = new THREE.Clock();
@@ -292,7 +299,7 @@ async function show() {
     let started: PageEngine | null = null;
     if (useEngine) {
       status(`${path}: starting the headless engine...`);
-      started = await startEngine(path).catch((e) => { status(`engine: ${e}`); return null; });
+      started = await startEngine(path, keyboardPad ? () => keyboardPad.state() : undefined).catch((e) => { status(`engine: ${e}`); return null; });
     }
     if (gen !== showGen) return;
     const lbox = $("layers");
@@ -300,7 +307,7 @@ async function show() {
       : useEngine ? "the engine could not start (no scripts served?); "
         + (startedLayers ? "on: the ones the game started in the capture" : "all on")
       : startedLayers ? "on: the ones the game started in the capture" : "all on: no capture served";
-    lbox.innerHTML = ls.length ? `layers (${source}):<div id="enginestate"></div>` : "";
+    lbox.innerHTML = ls.length ? `layers (${source}):<div id="enginestate" style="white-space: pre-wrap"></div>` : "";
     for (const l of ls) {
       const on = started ? false : startedLayers ? startedLayers.started.includes(l.name) : true;
       const lab = document.createElement("label");

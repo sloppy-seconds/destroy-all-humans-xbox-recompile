@@ -6,6 +6,7 @@
 import { Engine } from "../../headless/src/engine.ts";
 import { MapScriptSource } from "../../headless/src/scripts.ts";
 import { createVM } from "../../lua4/src/index.ts";
+import type { RawPad } from "../../headless/src/systems/input.ts";
 
 export interface PageEngine {
   readonly engine: Engine;
@@ -13,8 +14,9 @@ export interface PageEngine {
   advance(seconds: number): Promise<void>;
 }
 
-/** Load `group`'s scripts and enter it, or null when none are served. */
-export async function startEngine(group: string): Promise<PageEngine | null> {
+/** Load `group`'s scripts and enter it, or null when none are served. `pad` is
+ *  port 1's state, read once a frame (the keyboard, src/pad.ts). */
+export async function startEngine(group: string, pad?: () => RawPad): Promise<PageEngine | null> {
   const list: string[] = await fetch("/disc-scripts").then((r) => (r.ok ? r.json() : [])).catch(() => []);
   const mine = list.filter((p) => p.toLowerCase().startsWith(group.toLowerCase() + "/"));
   if (!mine.length) return null;
@@ -28,6 +30,7 @@ export async function startEngine(group: string): Promise<PageEngine | null> {
   const engine = new Engine({
     scripts,
     createVM: () => createVM({ modulePath: new URL("/lua4wasm/lua4.mjs", location.href) }),
+    pad: pad ? (port) => (port === 0 ? pad() : undefined) : undefined,
   });
   await engine.enter(group);
   const dt = 1 / 30;

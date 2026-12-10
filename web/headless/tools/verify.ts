@@ -1,4 +1,7 @@
 // npm run verify [-- --group sites/<g>] [--frames N] [--boot-frames N] [--save 004-00N.bin]
+//   [--route tools/routes/<r>.txt --route-at L]  pad 1 plays the route; the mission's
+//   frame 0 is route loop L (the game's Lua trace gives it: the R line after the
+//   group switch)
 // --save seeds the progress store for step 3 from a save file (the player's own).
 //
 // Verification 1-3 of docs/lua-engine-plan.md, Phase 3, on the real Lua 4.0 VM:
@@ -15,6 +18,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, createWriteStream } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DirScriptSource } from "../src/scripts-node.ts";
+import { parseRoute } from "../src/systems/input.ts";
 import { Engine, type CallRecord } from "../src/engine.ts";
 import type { Value, VM } from "../src/vm.ts";
 
@@ -72,8 +76,12 @@ async function main(): Promise<number> {
 
   const runEngine = async (label: string, group: string, frames: number) => {
     const log = createWriteStream(`${outDir}/${label}.calls.jsonl`);
+    const route = opt("route", "");
+    const at = Number(opt("route-at", "0"));
+    const play = route && label.startsWith("3") ? parseRoute(readFileSync(route, "utf8")) : undefined;
     const engine = new Engine({
       createVM: vmf, scripts,
+      pad: play ? (port, frame) => (port === 0 ? play(at + frame) : undefined) : undefined,
       logger: (r: CallRecord) => log.write(JSON.stringify({ ...r, args: r.args.map(summarize) }) + "\n"),
     });
     const save = opt("save", "");

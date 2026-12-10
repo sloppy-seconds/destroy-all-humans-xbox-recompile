@@ -28,6 +28,7 @@ import { Tags } from "./systems/tags.ts";
 import { Layers } from "./systems/layers.ts";
 import { Radar } from "./systems/radar.ts";
 import { Player } from "./systems/player.ts";
+import { Input, type PadSource } from "./systems/input.ts";
 import { SoundCategories } from "./systems/sound.ts";
 import { Driver } from "./systems/driver.ts";
 
@@ -56,6 +57,8 @@ export interface EngineOptions {
   discardAfterIgnition?: boolean;
   /** whether a group's level data has a layer table (the engine then starts its
    *  "default" layer); default: the groups under sites/, which all have one */
+  /** the pads: state of a port (0-based) at an engine frame; none = no pads */
+  pad?: PadSource;
   hasLayerTable?: (group: string) => boolean;
 }
 
@@ -86,6 +89,7 @@ export class Engine implements Host {
   readonly layers = new Layers();
   readonly radar = new Radar();
   readonly player = new Player();
+  readonly input: Input;
   readonly sound = new SoundCategories();
   readonly driver: Driver;
   readonly systems: System[];
@@ -102,6 +106,7 @@ export class Engine implements Host {
     this.dt = opts.dt ?? 1 / 30;
     this.specs = opts.bindings ?? BINDINGS;
     this.consts = opts.constants ?? CONSTANTS;
+    this.input = new Input(opts.pad);
     this.threads = new Threads(this);
     this.missions = new Missions(this);
     this.tags = new Tags(() => this.frame);
@@ -109,7 +114,7 @@ export class Engine implements Host {
       resolveGroup: (arg) => groupOf(arg, this.opts.scripts.groups()),
       createGameMode: () => this.install("game"),
     });
-    this.systems = [this.driver, this.threads, this.missions, this.progress, this.tags, this.layers, this.radar, this.sound, this.player];
+    this.systems = [this.driver, this.threads, this.missions, this.progress, this.tags, this.layers, this.radar, this.sound, this.player, this.input];
     for (const s of this.systems) for (const [k, f] of Object.entries(s.bindings())) this.impls.set(k, f);
   }
 
@@ -258,6 +263,7 @@ export class Engine implements Host {
       d.switchRequested = false;
       await this.enter(g);
     } else {
+      this.input.poll(this.frame, this.dt);
       if (d.processFunc !== undefined) this.callLua(d.processFunc, [], 0, "process");
       for (const s of this.systems) s.tick?.(this.dt);
     }
