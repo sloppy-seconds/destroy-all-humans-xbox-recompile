@@ -12,6 +12,7 @@ import { objects, lodTop, modelParts } from "../../assets/src/objects.ts";
 import { layers } from "../../assets/src/layers.ts";
 import { startEngine, type PageEngine } from "./engine.ts";
 import { HudOverlay } from "./hud.ts";
+import { Hud3D } from "./hud3d.ts";
 import { StringTable } from "../../assets/src/strings.ts";
 import { readRegions } from "../../assets/src/regions.ts";
 import { KeyboardPad } from "./pad.ts";
@@ -63,6 +64,8 @@ const matchName = new URLSearchParams(location.search).get("match");
 let matching = false;
 // the HUD and menus from the engine's display tree (src/hud.ts)
 let hud: HudOverlay | null = null;
+/** the HUD's models (src/hud3d.ts), under the 2D layer */
+let hud3d: Hud3D | null = null;
 const hudOn = () => ($("hudon") as HTMLInputElement).checked;
 $("hudframes").addEventListener("change", () => { if (hud) hud.frames = ($("hudframes") as HTMLInputElement).checked; });
 function layout() {
@@ -84,6 +87,7 @@ function layout() {
   }
   camera.updateProjectionMatrix();
   hud?.place(renderer.domElement.getBoundingClientRect());
+  if (hud && hud3d) hud3d.place(hud.canvas.style);
 }
 addEventListener("resize", layout);
 
@@ -171,6 +175,7 @@ renderer.setAnimationLoop(() => {
   }
   if (!matching && !following()) controls.update();
   renderer.render(scene, camera);
+  hud3d?.draw(hudOn() ? pageEngine?.engine.display : undefined);
   hud?.draw(hudOn() ? pageEngine?.engine.display : undefined);
   hud?.effects(hudOn() ? pageEngine?.engine.display : undefined, renderer.domElement);
 });
@@ -233,7 +238,7 @@ async function show() {
   if (!disc) return;
   const gen = ++showGen;
   pageEngine = null;
-  hud?.dispose(); hud = null; renderer.domElement.style.filter = "";
+  hud?.dispose(); hud = null; hud3d?.dispose(); hud3d = null; renderer.domElement.style.filter = "";
   clear();
   const path = ($("group") as HTMLSelectElement).value;
   status(`reading ${path}...`);
@@ -367,6 +372,8 @@ async function show() {
     pageEngine = started;   // the switches exist now: the next frame sets them
     if (started && group) {
       hud = new HudOverlay(group);
+      hud3d = new Hud3D(group, new Materials(group), new TextureCache(group));
+      hud.canvas.before(hud3d.canvas);
       hud.strings = await loadStrings();
       if (gen !== showGen) return;
       hud.frames = ($("hudframes") as HTMLInputElement).checked;

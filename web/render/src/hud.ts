@@ -17,8 +17,8 @@
 //   Fullscreen       its SetSourceMaterial material over its box (0x104150), coloured
 //                    and faded the same way (the title card)
 //   Bar              its source, cropped to SetBarValue's fraction of the width
-//   everything else  an outline of its box when "frames" is on: the classes that draw
-//                    models (3D, the HUD's 3D read-outs) stay empty frames by design
+//   everything else  an outline of its box when "frames" is on (the classes that draw
+//                    models are drawn underneath by hud3d.ts)
 
 import type { Group } from "../../assets/src/group.ts";
 import type { Entry } from "../../assets/src/dir.ts";
