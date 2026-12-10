@@ -260,6 +260,15 @@ group registered by `0x6ABA0`, both call the layer manager at `[0x25B164]`
   manager's current slice count (`+0x20`) at `+8`.
 - **Unknown names** do nothing.
 
+**The engine starts one layer itself.** Creating a level's layer manager (`0x65950`,
+from the level set-up `0x5CB60`) loads the layer table (type `0xFE55FFAF`, name
+`0x59CE7BCB`; `docs/formats/assets.md`, "Layers"). If there is one, it starts the
+layer whose CRC is the constant `0x8F651465`, `string_crc("default")`, with `n` = 0.75.
+No script call is involved, so the binding trace does not show it. Every level group
+on the disc has a table with a `default` layer. On the farm, the game's layer starts
+are this one, then the ignition's `instance.StartLayer`, in the same frame. The
+headless engine does the same on entering a level group (`Layers.levelLoaded`).
+
 **What `n` does: the inner edge of where new objects appear.** Each frame the manager
 (`0x65E00` → `0x65B50` → `0x65470`) offers every entry of every active layer to that
 entry's test, `[vtable + 0xC](camera position, mgr + 0x10, n)`. The entry class read

@@ -18,8 +18,9 @@ clip plays"): 25 of 84 placed skin objects in a 200 s run. Next: actors driven b
 headless engine.
 Side by side with the game: `camera-from-capture.ts` and the viewer's `?match=` ("Camera").
 Placed objects in layers appear only when a script starts the layer ("Layers",
-`layers-from-trace.ts`); the headless engine's layer system should drive the viewer's
-switches next.
+`layers-from-trace.ts`). The headless engine runs in the viewer (`?engine=1`) and its
+started layers drive the switches: on the farm the same 2 as the game. Next: the
+engine's per-frame callbacks and a scripted pad, so later layer starts follow the game.
 Tools: `web/assets/tools/inspect.ts`, `verify-gpu.ts`; captures with
 `DAH_SCENE_TRACE` (what the draw methods get), `DAH_GPU_INPUT_LOG` /
 `DAH_GPU_INPUT_ALL`; `DAH_LUA_TRACE` for binding calls.

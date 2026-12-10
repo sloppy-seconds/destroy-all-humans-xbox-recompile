@@ -14,7 +14,7 @@
 // names) go to game_files/headless/ (gitignored).
 import { existsSync, mkdirSync, readFileSync, writeFileSync, createWriteStream } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { DirScriptSource } from "../src/scripts.ts";
+import { DirScriptSource } from "../src/scripts-node.ts";
 import { Engine, type CallRecord } from "../src/engine.ts";
 import type { Value, VM } from "../src/vm.ts";
 
@@ -87,6 +87,7 @@ async function main(): Promise<number> {
     writeFileSync(`${outDir}/${label}.json`, JSON.stringify({
       group, frames, failures: engine.failures, messages: engine.messages, counts,
       finalGroup: engine.group,
+      activeLayers: engine.layers.active.map((l) => ({ crc: (l.crc >>> 0).toString(16), n: l.n })),
     }, null, 1));
     const calls = [...engine.counts.values()].reduce((a, b) => a + b, 0);
     // an error inside dofile (or any protected call) does not propagate: Lua hands it to
@@ -96,7 +97,8 @@ async function main(): Promise<number> {
     console.log(`${label}: ignition ${afterIgnition ? "FAILED" : "ok"}; ${frames} frames; ` +
       `Lua errors ${engine.failures.length} raised + ${caught.length} caught by dofile; binding calls ${calls} over ${engine.counts.size} bindings ` +
       `(${real} with real implementations); script messages ${engine.messages.length}; ` +
-      `${engine.group === group ? "no switch" : `switched groups (${switches})`}; log in game_files/headless/${label}.*`);
+      `${engine.group === group ? "no switch" : `switched groups (${switches})`}; layers active ${engine.layers.active.length}; ` +
+      `log in game_files/headless/${label}.*`);
     const kinds = new Map<string, number>();
     for (const m of caught) kinds.set(`caught: ${mask(m.text)}`, (kinds.get(`caught: ${mask(m.text)}`) ?? 0) + 1);
     for (const f of engine.failures) kinds.set(`${f.where}: ${mask(f.message)}`, (kinds.get(`${f.where}: ${mask(f.message)}`) ?? 0) + 1);

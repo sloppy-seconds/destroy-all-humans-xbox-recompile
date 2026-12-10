@@ -53,6 +53,9 @@ export interface EngineOptions {
   constants?: readonly ConstantSpec[];
   /** release the group's scripts after its ignition ran, as the engine does (default true) */
   discardAfterIgnition?: boolean;
+  /** whether a group's level data has a layer table (the engine then starts its
+   *  "default" layer); default: the groups under sites/, which all have one */
+  hasLayerTable?: (group: string) => boolean;
 }
 
 /** My own wording of the engine's built-in chunk (0x238488): a recursive table copy. */
@@ -141,6 +144,8 @@ export class Engine implements Host {
       return b;
     };
     this.note(`enter group`);
+    // a level's layer manager starts its "default" layer (src/systems/layers.ts)
+    if (this.opts.hasLayerTable?.(group) ?? group.startsWith("sites/")) this.layers.levelLoaded();
     this.prelude();
     this.install("state");
     const ignition = this.opts.scripts.find(group, "ignition");

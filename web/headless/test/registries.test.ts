@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { gameRig } from "./helpers.ts";
+import { gameRig, rig } from "./helpers.ts";
 import { FLT_MAX, RADAR_CAPACITY } from "../src/systems/radar.ts";
-import { MISSION_DEFAULT_N } from "../src/systems/layers.ts";
+import { MISSION_DEFAULT_N, DEFAULT_LAYER } from "../src/systems/layers.ts";
 import { categoryMask } from "../src/systems/sound.ts";
 import { stringCrc } from "../src/crc.ts";
 
@@ -44,6 +44,17 @@ test("layers: StartLayer defaults, refresh, stop, defined names", async () => {
   assert.equal(l.active[1].n, MISSION_DEFAULT_N);
   l.cameraJump();
   assert.ok(l.active.every((x) => x.n === 0));
+});
+
+test("layers: a level group starts its default layer before its ignition runs", async () => {
+  let seen: number[] = [];
+  const r = rig({ "sites/x": () => { seen = r.engine.layers.active.map((l) => l.crc); }, "shell/y": () => {} });
+  await r.engine.enter("sites/x");
+  assert.deepEqual(seen, [stringCrc(DEFAULT_LAYER)]);
+  assert.equal((stringCrc(DEFAULT_LAYER) >>> 0), 0x8f651465);
+  assert.equal(r.engine.layers.active[0].n, MISSION_DEFAULT_N);
+  await r.engine.enter("shell/y");
+  assert.equal(r.engine.layers.active.length, 0);
 });
 
 test("radar: capacity 10, duplicates ignored, defaults, remove", async () => {

@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DirScriptSource, MapScriptSource, groupOf } from "../src/scripts.ts";
+import { MapScriptSource, groupOf } from "../src/scripts.ts";
+import { DirScriptSource } from "../src/scripts-node.ts";
 
 const REAL = fileURLToPath(new URL("../../../game_files/scripts", import.meta.url));
 

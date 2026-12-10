@@ -10,6 +10,7 @@ import { type Disc, servedDisc, pickedDisc } from "./disc.ts";
 import { clips, samplePos, sampleRot, type Clip } from "../../assets/src/anim.ts";
 import { objects, lodTop, modelParts } from "../../assets/src/objects.ts";
 import { layers } from "../../assets/src/layers.ts";
+import { startEngine, type PageEngine } from "./engine.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
@@ -90,7 +91,30 @@ for (const id of ["mix", "side"]) $(id).addEventListener("input", layout);
 const animators: { bones: Map<number, THREE.Bone>; clip: Clip; phase: number }[] = [];
 const fixedT = Number(new URLSearchParams(location.search).get("t") ?? NaN);
 const clock = new THREE.Clock();
+// ?engine=1: the level's mission runs in the headless engine; its started layers
+// drive the layer switches
+const useEngine = new URLSearchParams(location.search).get("engine") === "1";
+let pageEngine: PageEngine | null = null;
+let layerRows = new Map<number, { box: HTMLInputElement; apply: () => void }>();
+let shownLayers = "";
+function syncEngine(seconds: number) {
+  if (!pageEngine) return;
+  void pageEngine.advance(seconds).then(() => {
+    const e = pageEngine!.engine;
+    const on = new Set(e.layers.active.map((l) => l.crc >>> 0));
+    const key = [...on].join(",");
+    if (key !== shownLayers) {
+      shownLayers = key;
+      for (const [crc, r] of layerRows) { r.box.checked = on.has(crc >>> 0); r.apply(); }
+    }
+    const st = document.getElementById("enginestate");
+    if (st) st.textContent = `engine frame ${e.frame}, ${on.size} layer(s) started, ` +
+      `Lua errors ${e.failures.length}`;
+  });
+}
+const tick = new THREE.Clock();
 renderer.setAnimationLoop(() => {
+  syncEngine(tick.getDelta());
   const t = Number.isNaN(fixedT) ? clock.getElapsedTime() : fixedT;
   for (const a of animators) {
     const f = ((t + a.phase) % a.clip.duration) * 60;
@@ -145,13 +169,19 @@ function frame(obj: THREE.Object3D) {
   camera.near = r / 500; camera.far = r * 50; camera.updateProjectionMatrix();
 }
 
+let showGen = 0;
 async function show() {
   if (!disc) return;
+  const gen = ++showGen;
+  pageEngine = null;
   clear();
   const path = ($("group") as HTMLSelectElement).value;
   status(`reading ${path}...`);
   group?.drop();
   group = await disc.open(path);
+  // every await below can let a newer show() start (a select changed): the older one
+  // stops at its next await, before it adds anything the newer one's clear() missed
+  if (gen !== showGen) return;
   const g = group;
   const mode = ($("mode") as HTMLSelectElement).value;
   const lit = ($("lit") as HTMLInputElement).checked;
@@ -190,6 +220,7 @@ async function show() {
     type Seen = Record<string, { clip: number; channel: number }>;
     const seen: { byObject: Seen; bySkin: Seen } | null =
       await fetch(`/disc/captures/${path}.clips.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    if (gen !== showGen) return;
     let no = 0, nskip = 0, nByObject = 0, nBySkin = 0, nGuess = 0;
     // layers: an object in a layer shows only while its layer is on. On by default:
     // the layers a capture saw the game start (captures/<group>/layers.json), else all
@@ -200,6 +231,7 @@ async function show() {
     for (const l of ls) for (const t of l.objects) layerOf.set(objKey(t), l.name);
     const startedLayers: { started: number[] } | null =
       await fetch(`/disc/captures/${path}/layers.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    if (gen !== showGen) return;
     const byLayer = new Map<number, THREE.Object3D[]>();
     for (const ob of os) {
       const top = ob.lod && lodTop(g, mats.ptr, ob.lod);
@@ -247,10 +279,21 @@ async function show() {
         }
       }
     }
+    pageEngine = null; shownLayers = ""; layerRows = new Map();
+    let started: PageEngine | null = null;
+    if (useEngine) {
+      status(`${path}: starting the headless engine...`);
+      started = await startEngine(path).catch((e) => { status(`engine: ${e}`); return null; });
+    }
+    if (gen !== showGen) return;
     const lbox = $("layers");
-    lbox.innerHTML = ls.length ? `layers (${startedLayers ? "on: the ones the game started in the capture" : "all on: no capture served"}):` : "";
+    const source = started ? "on: the ones the headless engine has started"
+      : useEngine ? "the engine could not start (no scripts served?); "
+        + (startedLayers ? "on: the ones the game started in the capture" : "all on")
+      : startedLayers ? "on: the ones the game started in the capture" : "all on: no capture served";
+    lbox.innerHTML = ls.length ? `layers (${source}):<div id="enginestate"></div>` : "";
     for (const l of ls) {
-      const on = startedLayers ? startedLayers.started.includes(l.name) : true;
+      const on = started ? false : startedLayers ? startedLayers.started.includes(l.name) : true;
       const lab = document.createElement("label");
       lab.style.display = "block";
       lab.innerHTML = `<input type="checkbox"${on ? " checked" : ""}> ${(l.name >>> 0).toString(16).padStart(8, "0")}: ${l.objects.length} objects` + (l.others ? `, ${l.others} other entries` : "");
@@ -258,8 +301,10 @@ async function show() {
       const apply = () => { for (const o of byLayer.get(l.name) ?? []) o.visible = box.checked; };
       box.addEventListener("change", apply);
       apply();
+      layerRows.set(l.name, { box, apply });
       lbox.appendChild(lab);
     }
+    pageEngine = started;   // the switches exist now: the next frame sets them
     world.updateMatrixWorld(true);
     if (!(await applyMatch(path))) frame(world);
     status(`${path}: ${os.length} objects, ${no} drawn (${nskip} not decoded yet); ` +

@@ -501,8 +501,10 @@ Checked against the game (`web/assets/tools/layers-from-trace.ts`). The scene tr
 logs every layer start at `0x065630` (`Y` lines, with the defined list) and every
 object the visibility pass reaches (`V` lines). Farm, one run of
 `tools/routes/farm_from_title.txt`, 200 s, 0 `Warning:` lines:
-- **Layers:** 10 defined. The game started 2, both found on the disc by name. One
-  holds 43 objects; the other holds 13 entries of the other class.
+- **Layers:** 10 defined. The game started 2, both found on the disc by name:
+  - `default`, which the engine starts itself (`docs/lua-api.md`, "Layers"), with 43
+    objects;
+  - one the ignition script starts, with 13 entries of the other class.
 - **Placed objects, by layer:**
 
   | placed objects | count | live |
@@ -516,8 +518,12 @@ object the visibility pass reaches (`V` lines). Farm, one run of
 - **Unexplained:** the 2 in no layer that never went live.
 
 The tool writes the started layers to `game_files/captures/<group>/layers.json`. The
-viewer shows an object in a layer only while its layer is on: those, when served,
-otherwise all; each layer has a switch.
+viewer shows an object in a layer only while its layer is on, and each layer has a
+switch. Which layers are on:
+- with `?engine=1`, the ones the headless engine has started, running the level's
+  mission in the page;
+- otherwise, a served capture's;
+- otherwise, all.
 
 ### Which clip plays
 

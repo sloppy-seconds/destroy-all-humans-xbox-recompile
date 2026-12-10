@@ -11,6 +11,12 @@ import { stringCrc } from "../crc.ts";
 import { num, str, type Impl, type System } from "../system.ts";
 
 export const MISSION_DEFAULT_N = 0.75;
+/** The layer the engine itself starts when it creates a level's layer manager
+ *  (0x65950, from the level set-up 0x5CB60): the CRC 0x8F651465 is a constant in
+ *  the code, string_crc("default"), started with n 0.75 if the level has a layer
+ *  table. Every level group on the disc (the seven under sites/) has one, and a
+ *  layer by that name. */
+export const DEFAULT_LAYER = "default";
 export const SLICES = 4;
 
 export interface ActiveLayer { crc: number; n: number; stamp: number }
@@ -62,4 +68,7 @@ export class Layers implements System {
   cameraJump(): void { for (const l of this.active) l.n = 0; }
 
   reset(): void { this.active.length = 0; this.slice = 0; }
+
+  /** what the engine does on creating a level's layer manager, before any script runs */
+  levelLoaded(): void { this.start(DEFAULT_LAYER, MISSION_DEFAULT_N); }
 }
