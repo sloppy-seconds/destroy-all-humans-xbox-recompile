@@ -15,7 +15,15 @@
 //   Scripts usually pass none, so the handlers get just their table.
 // * An object's function runs native-handler-first (0x06DD60); this engine has no
 //   native objective classes, so the script function always runs. While it runs the
-//   object is on the current-object stack (0x24888C) that mission.Call uses.
+//   object is on the current-object stack (0x24888C) that mission.Call uses. The one
+//   native handler every script object has (0x06DCB0, vtable slot 0) takes the name
+//   CRC 0xEF56903C and sets the object's process interval to its first argument.
+// * Each frame (0x06C550 -> 0x070980) the active mission's objectives that are ACTIVE
+//   and due run their class's process method. The one class that has a script one
+//   is type 0x05FB83BE (vtable 0x22B8EC, slot 4 = 0x06E0A0): it calls the table's
+//   `Process` (no arguments, one result) and a non-nil result stops the objective as
+//   TRUE. "Due" (0x06DC80): game time - last >= interval (default 1 s, last 0 at
+//   creation); when due, last = game time.
 import type { Table, Value } from "../vm.ts";
 import { isFunc, isTable, luaEquals } from "../vm.ts";
 import { stringCrc } from "../crc.ts";
@@ -31,7 +39,16 @@ export const OBJECTIVE_TYPES: ReadonlySet<number> = new Set([
 ]);
 
 export interface ScriptObject { name: string; crc: number; table: Table }
-export interface Objective extends ScriptObject { state: number; type: number }
+export interface Objective extends ScriptObject {
+  state: number; type: number;
+  /** process interval and the game time it last ran (object +0x54, +0x58) */
+  interval: number; last: number;
+}
+
+/** the objective type whose process method calls the script's Process (0x06CAC0) */
+export const SCRIPTED_PROCESS_TYPE = 0x05FB83BE;
+/** the name CRC of the native "set process interval" function (0x06DCB0) */
+const SET_PROCESS_INTERVAL = 0xEF56903C;
 export interface Mission extends ScriptObject { objectives: Objective[]; started: boolean }
 
 export class Missions implements System {
@@ -76,7 +93,7 @@ export class Missions implements System {
       if (typeof k !== "string" || !isTable(v)) continue;
       const type = vm.get(v, "type");
       if (typeof type !== "string" || !OBJECTIVE_TYPES.has(stringCrc(type))) continue;
-      m.objectives.push({ name: k, crc: stringCrc(k), table: v, state: IDLE, type: stringCrc(type) });
+      m.objectives.push({ name: k, crc: stringCrc(k), table: v, state: IDLE, type: stringCrc(type), interval: 1, last: 0 });
     }
     this.missions.push(m);
     return m;
@@ -148,6 +165,12 @@ export class Missions implements System {
 
   /** 0x06DD60: tbl[func](tbl, forwarded...), all results, with the object on the stack. */
   runFunction(o: ScriptObject, func: string, forward: Value[]): Value[] {
+    if ((stringCrc(func) >>> 0) === SET_PROCESS_INTERVAL) {
+      const n = forward[0];
+      const v = typeof n === "number" ? n : typeof n === "string" && n.trim() !== "" ? Number(n) : 0;
+      (o as Partial<Objective>).interval = Number.isFinite(v) ? Math.fround(v) : 0;
+      return [];
+    }
     const f = this.host.vm.get(o.table, func);
     if (!isFunc(f)) return [];
     this.running.push(o);
@@ -155,6 +178,25 @@ export class Missions implements System {
       return this.host.callLua(f, [o.table, ...forward], -1, `${func}`) ?? [];
     } finally {
       this.running.pop();
+    }
+  }
+
+  /** 0x070980, once a frame: process the active mission's due ACTIVE objectives. */
+  tick(): void {
+    const m = this.active;
+    if (!m) return;
+    const now = Math.fround(this.host.time);
+    for (const o of m.objectives) {
+      if (o.state !== ACTIVE || o.type !== SCRIPTED_PROCESS_TYPE) continue;
+      if (now - o.last < o.interval) continue;
+      o.last = now;
+      const f = this.host.vm.get(o.table, "Process");
+      let r: Value[] | undefined = [];
+      if (isFunc(f)) {
+        this.running.push(o);
+        try { r = this.host.callLua(f, [o.table], 1, "Process"); } finally { this.running.pop(); }
+      }
+      if (r && r[0] !== undefined) this.stopObj(o, true, []);   // 0x06DF50, unconditionally
     }
   }
 

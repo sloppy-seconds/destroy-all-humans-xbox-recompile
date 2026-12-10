@@ -10,6 +10,16 @@
  *   DAH_LUA_TRACE=<file>     one line per event:
  *       C <frame> <func> <sel> <nargs>   a call into a C function from Lua
  *       G <frame>                       a group switch starts (0x0DC160)
+ *       E <frame> <ret> <nargs> <what>   the engine calls a function (0x139210,
+ *                                        its lua_call wrapper; 31 call sites)
+ *     <ret> is the return address into the calling site, then the two above it
+ *     (the caller's own stack words at +4 and +8 are not return addresses in
+ *     general: read them with the disassembly). <what> is "L <source> <line>" for
+ *     a Lua function (Proto: lineDefined +0x3C, source +0x40, a TString with its
+ *     text at +0x14), "C 0x<f>" for a C function, else "T<ttype>".
+ *       O <frame> <ret> <object> <name>  the engine runs a script object's function
+ *                                        by name (0x6DD60 mission objects, 0xF8E50
+ *                                        GUI objects; thiscall, name the first arg)
  *     <frame> counts the engine's per-frame routine (0x0DB450); <func> is the C
  *     function's address; <sel> its selector, the closure's last upvalue when that
  *     is userdata (a CRC for the dispatchers, docs/lua-api.md), else "-"; <nargs>
@@ -30,6 +40,9 @@
 void sub_00192850(void);   /* callCclosure */
 void sub_000DB450(void);   /* per-frame script work */
 void sub_000DC160(void);   /* group switch */
+void sub_00139210(void);
+void sub_0006DD60(void);
+void sub_000F8E50(void);   /* the engine's lua_call(L, nargs) wrapper (thiscall) */
 
 #define LUA_TUSERDATA 0
 
@@ -75,6 +88,38 @@ void dah_lua_trace_ccall(void)
     }
     sub_00192850();
 }
+
+void dah_lua_trace_call(void)
+{
+    uint32_t L = g_ecx, sp = g_esp;
+    int32_t nargs = (int32_t)GUEST_U32(sp + 4);
+    uint32_t fo = GUEST_U32(L) - 8u * (uint32_t)(nargs + 1);
+    uint32_t tt = GUEST_U32(fo), cl = GUEST_U32(fo + 4);
+
+    fprintf(s_out, "E %lu 0x%06X %d ", s_frame, GUEST_U32(sp), nargs);
+    if (tt == 5 && cl) {                        /* LUA_TFUNCTION */
+        if (*GUEST(volatile int16_t, cl + 0x0C)) {
+            fprintf(s_out, "C 0x%06X\n", GUEST_U32(cl));
+        } else {
+            uint32_t pr = GUEST_U32(cl), src = pr ? GUEST_U32(pr + 0x40) : 0;
+            const char *t = src ? (const char *)GUEST(char, src + 0x14) : "?";
+            fprintf(s_out, "L %.200s %d\n", t, pr ? (int)GUEST_U32(pr + 0x3C) : -1);
+        }
+    } else {
+        fprintf(s_out, "T%u\n", tt);
+    }
+    sub_00139210();
+}
+
+static void named_call(void (*orig)(void))
+{
+    uint32_t n = GUEST_U32(g_esp + 4);
+    fprintf(s_out, "O %lu 0x%06X %08X %.80s\n", s_frame, GUEST_U32(g_esp), g_ecx,
+            n ? (const char *)GUEST(char, n) : "?");
+    orig();
+}
+void dah_lua_trace_objcall(void) { named_call(sub_0006DD60); }
+void dah_lua_trace_guicall(void) { named_call(sub_000F8E50); }
 
 void dah_lua_trace_frame(void)
 {

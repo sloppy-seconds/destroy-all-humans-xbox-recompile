@@ -27,6 +27,7 @@ import { Progress } from "./systems/progress.ts";
 import { Tags } from "./systems/tags.ts";
 import { Layers } from "./systems/layers.ts";
 import { Radar } from "./systems/radar.ts";
+import { Player } from "./systems/player.ts";
 import { SoundCategories } from "./systems/sound.ts";
 import { Driver } from "./systems/driver.ts";
 
@@ -84,6 +85,7 @@ export class Engine implements Host {
   readonly tags: Tags;
   readonly layers = new Layers();
   readonly radar = new Radar();
+  readonly player = new Player();
   readonly sound = new SoundCategories();
   readonly driver: Driver;
   readonly systems: System[];
@@ -107,7 +109,7 @@ export class Engine implements Host {
       resolveGroup: (arg) => groupOf(arg, this.opts.scripts.groups()),
       createGameMode: () => this.install("game"),
     });
-    this.systems = [this.driver, this.threads, this.missions, this.progress, this.tags, this.layers, this.radar, this.sound];
+    this.systems = [this.driver, this.threads, this.missions, this.progress, this.tags, this.layers, this.radar, this.sound, this.player];
     for (const s of this.systems) for (const [k, f] of Object.entries(s.bindings())) this.impls.set(k, f);
   }
 
