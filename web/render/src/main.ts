@@ -22,6 +22,15 @@ import type { Entry } from "../../assets/src/dir.ts";
 const $ = <E extends HTMLElement>(id: string) => document.getElementById(id) as E;
 const status = (s: string) => ($("status").textContent = s);
 
+// the panel folds down to its title line; remembered across visits
+function fold(folded: boolean) {
+  $("uibody").style.display = folded ? "none" : "";
+  $("fold").innerHTML = folded ? "+" : "&minus;";
+  localStorage.setItem("dah-render-folded", folded ? "1" : "");
+}
+$("fold").addEventListener("click", () => fold($("uibody").style.display !== "none"));
+fold(localStorage.getItem("dah-render-folded") === "1");
+
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(devicePixelRatio);
 renderer.setSize(innerWidth, innerHeight);
