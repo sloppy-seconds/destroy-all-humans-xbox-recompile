@@ -16,7 +16,15 @@ engine (`web/headless`, on the wasm Lua VM, from the extracted scripts the dev s
 lists at `/disc-scripts`), and the layers it starts turn the switches on. The keyboard is pad 1, with the
 recompiled game's layout (`src/pad.ts`): WASD left stick, IJKL right stick, Z X C V
 A B X Y, Q/E White/Black, 1/3 the triggers, arrows the d-pad, Enter START,
-Backspace BACK. The panel shows what the engine reads. Without it:
+Backspace BACK. The panel shows what the engine reads.
+
+When `captures/<group>/player.json` is served (`web/assets/tools/player-from-trace.ts`),
+a stand-in player starts where the game's player stood on entering the level, with a
+follow camera at the game camera's offset and pitch (`src/player.ts`). It walks with
+the left stick as the engine reads it; the right stick turns and tilts the camera; the
+engine's `player.GetPos` answers its position. It is a stand-in: a plain marker, not
+the game's model; a fixed speed over the terrain height, no collision; a simple camera
+rig. "follow the stand-in player" in the panel switches back to the free camera. Without it:
 the layers a capture saw the game start (`captures/<group>/layers.json`,
 `web/assets/tools/layers-from-trace.ts`), else all. Reads the player's own disc; holds
 no game data.

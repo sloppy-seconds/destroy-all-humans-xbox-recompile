@@ -12,6 +12,7 @@ import { objects, lodTop, modelParts } from "../../assets/src/objects.ts";
 import { layers } from "../../assets/src/layers.ts";
 import { startEngine, type PageEngine } from "./engine.ts";
 import { KeyboardPad } from "./pad.ts";
+import { StandInPlayer, type PlayerStart } from "./player.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
@@ -106,6 +107,11 @@ const clock = new THREE.Clock();
 const useEngine = new URLSearchParams(location.search).get("engine") === "1";
 let pageEngine: PageEngine | null = null;
 const keyboardPad = useEngine ? new KeyboardPad() : null;
+// the stand-in player (src/player.ts) and the terrain it stands on
+let standIn: StandInPlayer | null = null;
+let terrainObjs: THREE.Object3D[] = [];
+const following = () => !!standIn && !matching && ($("follow") as HTMLInputElement).checked;
+$("follow").addEventListener("change", () => { controls.enabled = !following(); });
 let layerRows = new Map<number, { box: HTMLInputElement; apply: () => void }>();
 let shownLayers = "";
 function syncEngine(seconds: number) {
@@ -130,7 +136,13 @@ function syncEngine(seconds: number) {
 }
 const tick = new THREE.Clock();
 renderer.setAnimationLoop(() => {
-  syncEngine(tick.getDelta());
+  const dt = Math.min(tick.getDelta(), 0.1);
+  syncEngine(dt);
+  if (standIn && pageEngine && following()) {
+    standIn.update(dt, pageEngine.engine.input.devices[0].axes);
+    pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
+    standIn.aim(camera);
+  }
   const t = Number.isNaN(fixedT) ? clock.getElapsedTime() : fixedT;
   for (const a of animators) {
     const f = ((t + a.phase) % a.clip.duration) * 60;
@@ -141,7 +153,7 @@ renderer.setAnimationLoop(() => {
       if (tr.rot.length) b.quaternion.fromArray(sampleRot(tr.rot, f)).normalize();
     }
   }
-  if (!matching) controls.update();
+  if (!matching && !following()) controls.update();
   renderer.render(scene, camera);
 });
 
@@ -149,6 +161,9 @@ let disc: Disc | null = null;
 let group: Group | null = null;
 
 function clear() {
+  if (standIn) { scene.remove(standIn.marker); standIn = null; }
+  terrainObjs = [];
+  $("followui").style.display = "none";
   for (const c of [...world.children]) {
     world.remove(c);
     c.traverse((o) => {
@@ -214,7 +229,7 @@ async function show() {
         const r = g.bytes(te);
         const geoName = new DataView(r.buffer, r.byteOffset, r.byteLength).getUint32(r.length - 4, true);
         const ge = g.find(T.terrainGeometry, geoName);
-        if (ge) { const o = terrainPiece(g, ge, { lit, terrain: te, mats, tex }); o.position.copy(at); world.add(o); nt++; continue; }
+        if (ge) { const o = terrainPiece(g, ge, { lit, terrain: te, mats, tex }); o.position.copy(at); world.add(o); terrainObjs.push(o); nt++; continue; }
       }
       const me = mats.mesh(p.name);
       if (me) {
@@ -321,6 +336,18 @@ async function show() {
       lbox.appendChild(lab);
     }
     pageEngine = started;   // the switches exist now: the next frame sets them
+    if (started) {
+      const start: PlayerStart | null =
+        await fetch(`/disc/captures/${path}/player.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+      if (gen !== showGen) return;
+      if (start) {
+        world.updateMatrixWorld(true);
+        standIn = new StandInPlayer(start, () => terrainObjs);
+        scene.add(standIn.marker);
+        $("followui").style.display = "block";
+        controls.enabled = !following();
+      }
+    }
     world.updateMatrixWorld(true);
     if (!(await applyMatch(path))) frame(world);
     status(`${path}: ${os.length} objects, ${no} drawn (${nskip} not decoded yet); ` +

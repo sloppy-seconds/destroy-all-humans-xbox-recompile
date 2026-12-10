@@ -20,6 +20,7 @@
  *       R <frame> <loop>                 after each G: the route's clock (title
  *                                        loops since the first pad poll,
  *                                        dah_route_loop(); -1 before it)
+ *       P <frame> <x> <y> <z>            what player.GetPos returned
  *       O <frame> <ret> <object> <name>  the engine runs a script object's function
  *                                        by name (0x6DD60 mission objects, 0xF8E50
  *                                        GUI objects; thiscall, name the first arg)
@@ -78,18 +79,28 @@ void dah_lua_trace_ccall(void)
     int nup = *GUEST(volatile int16_t, cl + 0x0E);
     uint32_t top = GUEST_U32(L);
     long nargs = ((long)top - (long)base) / 8;
+    uint32_t sel = 0;
 
     if (nup > 0) {
         uint32_t uv = cl + 0x10 + 8u * (uint32_t)(nup - 1);
-        if (GUEST_U32(uv) == LUA_TUSERDATA)
-            fprintf(s_out, "C %lu 0x%06X 0x%08X %ld\n", s_frame, f,
-                    GUEST_U32(GUEST_U32(uv + 4) + 4), nargs);
+        if (GUEST_U32(uv) == LUA_TUSERDATA) {
+            sel = GUEST_U32(GUEST_U32(uv + 4) + 4);
+            fprintf(s_out, "C %lu 0x%06X 0x%08X %ld\n", s_frame, f, sel, nargs);
+        }
         else
             fprintf(s_out, "C %lu 0x%06X - %ld\n", s_frame, f, nargs);
     } else {
         fprintf(s_out, "C %lu 0x%06X - %ld\n", s_frame, f, nargs);
     }
     sub_00192850();
+    /* player.GetPos (0x083A50, selector 0x81F68F5F): its three results, still on
+     * top of the stack as Lua 4.0 TObjects {ttype, float}; LUA_TNUMBER is 2 */
+    if (f == 0x083A50u && sel == 0x81F68F5Fu) {
+        uint32_t t = GUEST_U32(L) - 24;
+        if (GUEST_U32(t) == 2 && GUEST_U32(t + 8) == 2 && GUEST_U32(t + 16) == 2)
+            fprintf(s_out, "P %lu %.4f %.4f %.4f\n", s_frame, *GUEST(volatile float, t + 4),
+                    *GUEST(volatile float, t + 12), *GUEST(volatile float, t + 20));
+    }
 }
 
 void dah_lua_trace_call(void)

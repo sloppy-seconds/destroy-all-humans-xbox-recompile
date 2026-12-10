@@ -1,0 +1,106 @@
+// A stand-in player and a camera that follows it (?engine=1, a level with
+// captures/<group>/player.json). NOT the game's movement or camera:
+// - the marker is a plain capsule with a pointer for its facing, not the game's model;
+// - it walks at a fixed speed over the terrain's height (a ray down onto the terrain
+//   pieces), with no collision, slopes or animation;
+// - the camera is a simple third-person rig: behind the player at the capture's
+//   offset, along the camera heading, pitched as the capture's view direction; the
+//   right stick turns it (X) and tilts it (Y).
+// What is the game's: the start position (player.GetPos on entering the group), the
+// camera's starting offset from it (a capture's eye), and the stick values, which are
+// read from the headless engine's pad 1 after its dead zone (web/headless input.ts).
+// The headless engine's player.GetPos answers this position.
+
+import * as THREE from "three";
+
+/** game (x, y, z), z up, to the viewer's (x, z, -y) */
+const g2t = (x: number, y: number, z: number) => new THREE.Vector3(x, z, -y);
+
+export const WALK_SPEED = 5;           // game units per second at full stick (a stand-in)
+const TURN_SPEED = 2.5;                // camera, radians per second at full right stick
+
+export interface PlayerStart { pos: number[]; camera?: number[]; forward?: number[] }
+
+export class StandInPlayer {
+  readonly marker = new THREE.Group();
+  /** game coordinates, z up */
+  readonly pos: THREE.Vector3;
+  private facing: number;              // radians in the game's xy plane
+  private heading: number;             // the camera's look direction, same plane
+  private distance: number;
+  private height: number;
+  /** the camera's pitch (radians, negative = down), from the capture's view direction */
+  private pitch: number;
+  private readonly ray = new THREE.Raycaster();
+  private readonly ground: () => THREE.Object3D[];
+
+  constructor(start: PlayerStart, ground: () => THREE.Object3D[]) {
+    this.ground = ground;
+    this.pos = new THREE.Vector3(...(start.pos as [number, number, number]));
+    const off = start.camera ?? [-3, 0, 1.6];
+    this.distance = Math.max(1.5, Math.hypot(off[0], off[1]));
+    this.height = off[2];
+    this.heading = Math.atan2(-off[1], -off[0]);   // looking from the eye toward the player
+    this.facing = this.heading;
+    const fw = start.forward;
+    this.pitch = fw ? Math.atan2(fw[2], Math.hypot(fw[0], fw[1])) : -0.25;
+
+    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.9, 6, 12),
+      new THREE.MeshStandardMaterial({ color: 0x4fd1c5, roughness: 0.5 }));
+    body.position.y = 0.73;
+    const nose = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.35, 12),
+      new THREE.MeshStandardMaterial({ color: 0xf6ad55 }));
+    nose.rotation.x = Math.PI / 2;     // points along +z of the marker
+    nose.position.set(0, 1.05, 0.3);
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.35, 0.45, 24),
+      new THREE.MeshBasicMaterial({ color: 0x4fd1c5, side: THREE.DoubleSide, transparent: true, opacity: 0.6 }));
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.02;
+    this.marker.add(body, nose, ring);
+    this.snap();
+    this.place();
+  }
+
+  /** one step: `axes` are LX LY RX RY in [-1, 1], +Y up */
+  update(dt: number, axes: readonly number[]): void {
+    const [lx, ly, rx, ry] = axes;
+    this.heading -= rx * TURN_SPEED * dt;
+    this.pitch = THREE.MathUtils.clamp(this.pitch + ry * 1.2 * dt, -1.2, 0.6);
+    const f = new THREE.Vector2(Math.cos(this.heading), Math.sin(this.heading));
+    const r = new THREE.Vector2(f.y, -f.x);                       // forward x up
+    const move = f.multiplyScalar(ly).add(r.multiplyScalar(lx));
+    const len = Math.min(1, move.length());
+    if (len > 0.001) {
+      this.facing = Math.atan2(move.y, move.x);
+      this.pos.x += (move.x / move.length()) * len * WALK_SPEED * dt;
+      this.pos.y += (move.y / move.length()) * len * WALK_SPEED * dt;
+      this.snap();
+    }
+    this.place();
+  }
+
+  /** put the feet on the terrain below (or keep the height if there is none) */
+  private snap(): void {
+    const from = g2t(this.pos.x, this.pos.y, this.pos.z + 50);
+    this.ray.set(from, new THREE.Vector3(0, -1, 0));
+    this.ray.far = 200;
+    const hit = this.ray.intersectObjects(this.ground(), true)[0];
+    if (hit) this.pos.z = hit.point.y;
+  }
+
+  private place(): void {
+    this.marker.position.copy(g2t(this.pos.x, this.pos.y, this.pos.z));
+    // the marker's +z (its nose) along the facing; game angle a -> viewer (cos a, -sin a) in xz
+    this.marker.rotation.set(0, Math.PI / 2 + this.facing, 0);
+  }
+
+  /** the follow camera, behind the player along the camera heading */
+  aim(camera: THREE.PerspectiveCamera): void {
+    const eye = g2t(this.pos.x - Math.cos(this.heading) * this.distance,
+      this.pos.y - Math.sin(this.heading) * this.distance, this.pos.z + this.height);
+    camera.position.copy(eye);
+    camera.up.set(0, 1, 0);
+    const c = Math.cos(this.pitch);
+    camera.lookAt(eye.clone().add(g2t(Math.cos(this.heading) * c, Math.sin(this.heading) * c, Math.sin(this.pitch))));
+  }
+}

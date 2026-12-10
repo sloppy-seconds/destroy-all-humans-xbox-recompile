@@ -22,7 +22,9 @@ Placed objects in layers appear only when a script starts the layer ("Layers",
 started layers drive the switches: on the farm the same 2 as the game. The headless engine
 now runs objectives' per-frame `Process`, keeps the player's focus, and reads pads
 (a route file in `npm run verify -- --route ... --route-at L`, the keyboard in the
-viewer). Next: the GUI input objects (`0x0FDFD0`), which receive the pad events and
+viewer). In the viewer a stand-in player starts at the game's
+entry position with a follow camera (`web/render/src/player.ts`; stand-in movement
+and camera, labelled as such). Next: the GUI input objects (`0x0FDFD0`), which receive the pad events and
 make most of the remaining per-frame calls (`docs/lua-api.md`, "Input").
 Tools: `web/assets/tools/inspect.ts`, `verify-gpu.ts`; captures with
 `DAH_SCENE_TRACE` (what the draw methods get), `DAH_GPU_INPUT_LOG` /
