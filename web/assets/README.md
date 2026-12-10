@@ -23,6 +23,7 @@ node tools/verify-gpu.ts <capture dir>     # against what the game gave the GPU
 node tools/verify-blend.ts <capture dir>   # material blending against the game's draws
 node tools/clips-from-trace.ts <scene.txt> <group dir> <out.json>   # clips the game played
 node tools/camera-from-capture.ts <capture dir> <group dir> <out dir>  # the game's camera per screenshot
+node tools/layers-from-trace.ts <scene.txt> <group dir> <out.json>     # the layers the game started
 node tools/verify-scene.ts <scene.txt>     # material lists and textures against DAH_SCENE_TRACE
 ```
 

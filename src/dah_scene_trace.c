@@ -31,6 +31,15 @@
  *   P <flip> <this> <name> <channel> w <this words 0..0x1F> o <[this] words 0..0xFF>
  *       0x108EA0, a clip started by name through a controller (thiscall, 5 stack
  *       args): [this] is its owner (+0x18 a hierarchy), this+8 the animator.
+ *   V <flip> <object> <flags +0x08> <mask> <+0x4C>
+ *       0x0AAFF0, the per-frame visibility pass on an object (thiscall, through its
+ *       vtable), the first time it runs on it; <mask> is the global [0x25B164]+0x4C
+ *       its flags are tested against.
+ *   Y <flip> <name crc> <n> Z <defined layer crcs ...>
+ *       0x065630, the layer manager starting a layer (thiscall: &crc, n as a float's
+ *       bits): what mission.StartLayer and <object>.StartLayer reach. Z lists the
+ *       level's layer definitions ([this+0x50]: +4 count, +8 pointers, each +0 crc)
+ *       and each one's address.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +54,8 @@ void sub_000AAE80(void);
 void sub_000CC780(void);
 void sub_000FAF70(void);
 void sub_00108EA0(void);
+void sub_000AAFF0(void);
+void sub_00065630(void);
 extern unsigned long dah_gpu_flips;
 
 static int s_state;
@@ -194,4 +205,33 @@ void dah_scene_trace_ctl(void)
         fprintf(s_out, " %08X", o ? GUEST_U32(o + i) : 0u);
     fputc('\n', s_out);
     sub_00108EA0();
+}
+
+static uint32_t s_vseen[SEEN_SLOTS];
+void dah_scene_trace_vis(void)
+{
+    uint32_t o = g_ecx, h = (o >> 4) & (SEEN_SLOTS - 1);
+    while (s_vseen[h] && s_vseen[h] != o) h = (h + 1) & (SEEN_SLOTS - 1);
+    if (!s_vseen[h]) {
+        uint32_t g = GUEST_U32(0x0025B164u);
+        s_vseen[h] = o;
+        fprintf(s_out, "V %lu %08X %08X %08X %08X\n", dah_gpu_flips, o, GUEST_U32(o + 8),
+                g ? GUEST_U32(g + 0x4C) : 0u, GUEST_U32(o + 0x4C));
+    }
+    sub_000AAFF0();
+}
+
+void dah_scene_trace_layer(void)
+{
+    uint32_t m = g_ecx, d = GUEST_U32(g_ecx + 0x50), n = 0, i;
+    fprintf(s_out, "Y %lu %08X %08X Z", dah_gpu_flips, GUEST_U32(GUEST_U32(g_esp + 4)),
+            GUEST_U32(g_esp + 8));
+    if (d) n = GUEST_U32(d + 4);
+    for (i = 0; i < n && i < 512; i++) {
+        uint32_t e = GUEST_U32(d + 8 + 4 * i);
+        fprintf(s_out, " %08X@%08X", e ? GUEST_U32(e) : 0u, e);
+    }
+    fputc('\n', s_out);
+    (void)m;
+    sub_00065630();
 }

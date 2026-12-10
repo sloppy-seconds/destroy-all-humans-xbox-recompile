@@ -10,7 +10,9 @@ clip the game was seen playing on it, or on its kind, when the dev server serves
 `captures/<group>.clips.json` from the disc folder (`web/assets/tools/clips-from-trace.ts`);
 otherwise one of its clips. `?match=<shot>` renders from the game's camera for a
 screenshot in `captures/<group>/` (`web/assets/tools/camera-from-capture.ts`), with the
-game's frame over the view (slider) or beside it. Reads the player's own disc; holds
+game's frame over the view (slider) or beside it. Objects in a layer show while their
+layer's switch is on: by default the layers a capture saw the game start
+(`captures/<group>/layers.json`, `web/assets/tools/layers-from-trace.ts`), else all. Reads the player's own disc; holds
 no game data.
 
 ```

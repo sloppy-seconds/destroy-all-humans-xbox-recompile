@@ -467,8 +467,57 @@ Other records seen on the way:
 - The scripts do **not** spawn objects: the farm route's 147,045 binding calls include
   no `Spawn` / `SpawnType`.
 - `0x1A8F3D2D` (7 on the farm) hold `0xE3554C44` entries with zero positions and runs
-  of 40-byte records with world positions (probably AI paths). `0xFE55FFAF` (one)
-  lists types and 89 `0xBC1CE62D` records.
+  of 40-byte records with world positions (probably AI paths). `0xFE55FFAF` (one) is
+  the layer table ("Layers").
+
+### Layers
+
+Not every placed object is in the level from the start. On the farm, 62 of 808 never
+reach the per-frame visibility pass (`0x0AAFF0`, the vtable slot at `0x22AF14`, which
+calls the check at `0x0AAE80`). That pass runs on every live object, so these 62 are
+never put in the live list at all. They are the police, army and extra vehicles and
+people the viewer used to draw. What keeps them out is **layers**, which mission
+scripts start by name (`mission.StartLayer`, `<object>.StartLayer`; the layer manager
+at `[0x25B164]`, `docs/lua-api.md` "Layers").
+
+`web/assets/src/layers.ts`. The level's layer table is the record of type `0xFE55FFAF`
+(one on the farm), the manager's `[+0x50]`:
+
+| offset | |
+|---|---|
+| +4 | the layer count |
+| +8 | that many relocated pointers to layer definitions |
+
+A definition:
+
+| offset | |
+|---|---|
+| +0 | the name's CRC |
+| +4, +8 | `n` and the slice stamp, written when the layer starts |
+| +0x14 | the entry count |
+| +0x18 | the entries, relocated pointers: placed objects, or records of another class (not read) |
+
+Checked against the game (`web/assets/tools/layers-from-trace.ts`). The scene trace
+logs every layer start at `0x065630` (`Y` lines, with the defined list) and every
+object the visibility pass reaches (`V` lines). Farm, one run of
+`tools/routes/farm_from_title.txt`, 200 s, 0 `Warning:` lines:
+- **Layers:** 10 defined. The game started 2, both found on the disc by name. One
+  holds 43 objects; the other holds 13 entries of the other class.
+- **Placed objects, by layer:**
+
+  | placed objects | count | live |
+  |---|---|---|
+  | in no layer | 711 | 709 |
+  | in the started layers | 43 | 37 |
+  | in the 8 layers not started | 54 | 0 |
+
+- **Not live yet:** the 6 in a started layer are consistent with the manager's range
+  and spawn-chance test (`docs/lua-api.md`), not checked.
+- **Unexplained:** the 2 in no layer that never went live.
+
+The tool writes the started layers to `game_files/captures/<group>/layers.json`. The
+viewer shows an object in a layer only while its layer is on: those, when served,
+otherwise all; each layer has a switch.
 
 ### Which clip plays
 
@@ -548,6 +597,8 @@ player and the HUD are not drawn.
 - **The 31 part lists** the run rule misses: the caller's list is not on the part.
 - **Terrain colour**: the vertex program or combiner that keeps blue-tinted vertex
   colours from showing.
+- **Layers**: the second entry class; the 2 farm objects in no layer that never go
+  live; the layer table's word at +0 (15 on the farm).
 - **Blending**: the opaque and cutout draws the game blends; where flag `0x100`
   becomes ONE/ONE in the code.
 - The stride-20 layout, slot words 4, 5 and 8, the 6 oddly sized textures.

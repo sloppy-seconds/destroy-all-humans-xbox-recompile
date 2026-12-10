@@ -9,6 +9,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { type Disc, servedDisc, pickedDisc } from "./disc.ts";
 import { clips, samplePos, sampleRot, type Clip } from "../../assets/src/anim.ts";
 import { objects, lodTop, modelParts } from "../../assets/src/objects.ts";
+import { layers } from "../../assets/src/layers.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
@@ -118,6 +119,7 @@ function clear() {
     });
   }
   $("list").innerHTML = "";
+  $("layers").innerHTML = "";
   $("textures").innerHTML = "";
   $("textures").style.display = "none";
 }
@@ -189,6 +191,16 @@ async function show() {
     const seen: { byObject: Seen; bySkin: Seen } | null =
       await fetch(`/disc/captures/${path}.clips.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
     let no = 0, nskip = 0, nByObject = 0, nBySkin = 0, nGuess = 0;
+    // layers: an object in a layer shows only while its layer is on. On by default:
+    // the layers a capture saw the game start (captures/<group>/layers.json), else all
+    const objKey = (t: { block: number; offset: number }) => `${t.block}:${t.offset}`;
+    const objKeys = new Set(os.map((o) => objKey(o.at)));
+    const ls = layers(g, mats.ptr, (t) => objKeys.has(objKey(t)));
+    const layerOf = new Map<string, number>();
+    for (const l of ls) for (const t of l.objects) layerOf.set(objKey(t), l.name);
+    const startedLayers: { started: number[] } | null =
+      await fetch(`/disc/captures/${path}/layers.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    const byLayer = new Map<number, THREE.Object3D[]>();
     for (const ob of os) {
       const top = ob.lod && lodTop(g, mats.ptr, ob.lod);
       if (!top || (top.type !== T.mesh && top.type !== T.model && top.type !== T.skin)) { nskip++; continue; }
@@ -215,6 +227,8 @@ async function show() {
       o.quaternion.set(...ob.rotation);
       o.scale.setScalar(ob.scale);
       world.add(o); no++;
+      const lay = layerOf.get(objKey(ob.at));
+      if (lay !== undefined) byLayer.set(lay, [...(byLayer.get(lay) ?? []), o]);
       if (top.type === T.skin) {
         // the clip the game played on this object, else on this skin, else one of the
         // skin's clips (they cycle through the skin's objects)
@@ -232,6 +246,19 @@ async function show() {
           animators.push({ bones, clip, phase: (no * 0.37) % 1 });
         }
       }
+    }
+    const lbox = $("layers");
+    lbox.innerHTML = ls.length ? `layers (${startedLayers ? "on: the ones the game started in the capture" : "all on: no capture served"}):` : "";
+    for (const l of ls) {
+      const on = startedLayers ? startedLayers.started.includes(l.name) : true;
+      const lab = document.createElement("label");
+      lab.style.display = "block";
+      lab.innerHTML = `<input type="checkbox"${on ? " checked" : ""}> ${(l.name >>> 0).toString(16).padStart(8, "0")}: ${l.objects.length} objects` + (l.others ? `, ${l.others} other entries` : "");
+      const box = lab.querySelector("input")!;
+      const apply = () => { for (const o of byLayer.get(l.name) ?? []) o.visible = box.checked; };
+      box.addEventListener("change", apply);
+      apply();
+      lbox.appendChild(lab);
     }
     world.updateMatrixWorld(true);
     if (!(await applyMatch(path))) frame(world);
