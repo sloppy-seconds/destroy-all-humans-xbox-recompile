@@ -36,10 +36,10 @@ test("stubs log their calls and return type-plausible defaults", async () => {
   await r.engine.enter("startup/e");
   r.engine.install("game");
   const vm = r.vm();
-  assert.deepEqual(vm.invoke("gui.display.GetScreenSize"), [0, 0]);
+  assert.deepEqual(vm.invoke("gui.display.GetScreenSizeY"), [0]);
   assert.deepEqual(vm.invoke("graphics.GetMode"), [""]);
   assert.deepEqual(vm.invoke("camera.Shake"), []);
-  assert.equal(r.engine.counts.get("gui.display.GetScreenSize"), 1);
+  assert.equal(r.engine.counts.get("gui.display.GetScreenSizeY"), 1);
   const rec = r.log.find((x) => x.key === "graphics.GetMode")!;
   assert.equal(rec.real, false);
   assert.equal(vm.invoke("driver.GetPlatform")[0], "Xbox");

@@ -517,6 +517,29 @@ events, READ_BUTTON 14 and 15, READ_AXIS 0-3, and PROCESS, after the missions'
 process. The full model, with what was read from code and what was traced, is in
 `web/headless/src/systems/gui.ts`.
 
+**GUI display objects** (`gui.display`; `web/headless/src/systems/display.ts`). `gui.Load`
+(`0x0F85E0`) builds two trees: the display tree from its second table (`0x0FEE40` ->
+`0x0F9090`, root at `[0x258470]`; a child is a string key whose table has a `type`), then
+the input tree; then it activates the display root (`0x0FEE80`), then runs the input
+objects' `Init`. Each display object's `Init(gui.display, self)` runs, parent first,
+when the tree is built. Display events (`0x0F93F0`): 0 init, 1 activate (only under an
+active parent; lays out, runs the handler with 11, then sends 5 to the children), 2
+deactivate (handler 12, then 2 to the children), 3/4 set/clear flag `0x80` ("activate
+with the parent"), 5 activate if flag `0x80`, 6 lay out, 7 lay out this and its active
+children, 8 per frame (animations; the timer, handler 14; handler 8 if flag `0x100`).
+The handler is `Handler(gui.display, self, type)`. A function call (`0x0F8E50`) tries
+the class's natives first (base natives `0x0F99F0`: activation, sorting, size,
+position and alignment flags, scale, translation, flags, timer, and getters), then the
+table's own function with `(gui.display, self, ...)`. Layout is in 640x480 units:
+size from `SetSize`, plus the parent's where flagged, times the scale; position is the
+parent's plus `SetPos`, aligned in the parent by the flags, plus the translation.
+
+`gui.input.SetAccess` / `GetAccess` / `ClearAccess` (`0x100B80`, `0x100BD0`,
+`0x100940`) keep a list from a name's CRC to a pad port at `[0x258474]`; `GetAccess`
+answers nil for a name not listed. A level entered without the title screen has no
+entry, and the scripts then show the no-controller screen; the headless engine seeds
+port 1 under the name the scripts read for the playing pad.
+
 **Objectives' per-frame process.** Each frame (`0x06C550` -> `0x070980`), the active
 mission's objectives that are ACTIVE and due run their class's process method
 (vtable slot 4). "Due" (`0x06DC80`) means game time - last >= interval; last is set

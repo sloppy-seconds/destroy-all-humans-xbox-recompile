@@ -48,6 +48,7 @@ import { isFunc, isTable } from "../vm.ts";
 import { num, str, type Host, type Impl, type System } from "../system.ts";
 import type { PadEvent } from "./input.ts";
 import { FOCUS_SHIP } from "./player.ts";
+import type { GuiDisplay } from "./display.ts";
 
 export const ACTIVATE = 9, DEACTIVATE = 10, SET_FOCUS = 11, PUSH = 12, POP = 13, DISCARD = 14;
 export const PROCESS = 15, READ_BUTTON = 16, READ_AXIS = 17, ACTIVATED = 18, DEACTIVATED = 19, TIMER = 20;
@@ -78,8 +79,11 @@ export class GuiInput implements System {
   private readonly ms: () => number;
   /** this frame's pad events, all ports */
   private readonly padEvents: () => readonly PadEvent[];
-  constructor(host: Host, playerFocus: () => number, ms: () => number, padEvents: () => readonly PadEvent[]) {
+  private readonly display: GuiDisplay | undefined;
+  constructor(host: Host, playerFocus: () => number, ms: () => number, padEvents: () => readonly PadEvent[],
+    display?: GuiDisplay) {
     this.host = host; this.playerFocus = playerFocus; this.ms = ms; this.padEvents = padEvents;
+    this.display = display;
   }
 
   /** per frame, after the missions' process (traced order) */
@@ -87,7 +91,15 @@ export class GuiInput implements System {
 
   bindings(): Record<string, Impl> {
     return {
-      "gui.Load": (a) => { if (isTable(a[0])) this.load(a[0]); return []; },
+      // 0x0F85E0: the display tree (0x0FEE40), the input tree (0x0FFDC0), the display
+      // root activated (0x0FEE80), then the input objects' Init and activation (0x0FFE00)
+      "gui.Load": (a) => {
+        if (isTable(a[1])) this.display?.load(a[1]);
+        if (isTable(a[0])) this.build0(a[0]);
+        this.display?.activateRoot();
+        this.init0();
+        return [];
+      },
       "gui.input.Call": (a) => {
         const top = this.running[this.running.length - 1];
         if (!top) return this.callRemote(a);
@@ -100,9 +112,10 @@ export class GuiInput implements System {
   private gi(): Value { return this.host.vm.getGlobal("gui") !== undefined && isTable(this.host.vm.getGlobal("gui"))
     ? this.host.vm.get(this.host.vm.getGlobal("gui") as Table, "input") : undefined; }
 
-  load(t: Table): void {
-    this.root = this.build("", t, undefined);
-    this.queue.length = 0;
+  load(t: Table): void { this.build0(t); this.init0(); }
+  private build0(t: Table): void { this.root = this.build("", t, undefined); this.queue.length = 0; }
+  private init0(): void {
+    if (!this.root) return;
     const init = (o: InputObject) => { this.run(o, "Init", []); o.children.forEach(init); };
     init(this.root);
     this.send(this.root, ACTIVATE);

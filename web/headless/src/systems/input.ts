@@ -19,8 +19,17 @@
 // GetAxis(port, axis) the axis value; GetAnalog(port, button) the value;
 // GetDigital(port, button) the pressed flag; GetConnected(port) whether a device is
 // open. SetEventDisableTime(port, button, seconds) sets +0x18 (0x0FF220).
+//
+// Access (0x100B80 SetAccess, 0x100BD0 GetAccess, 0x100940 ClearAccess): a list at
+// [0x258474] from a name's CRC to a port, which the scripts use to remember which
+// pad plays. GetAccess of a name not listed answers nil
+// (0x0FEF00 finds no entry; the scripts test it with `not`).
+// The title screen stores the pad START was pressed on; a level entered directly
+// (the headless engine's usual case) gets port 1 under the name CRC 0x590E4150 (read by the scripts as the playing pad), the pad the
+// route and the keyboard drive. That seed is this engine's, not the game's.
 import { lbool, type Value } from "../vm.ts";
-import { num, type Impl, type System } from "../system.ts";
+import { num, str, type Impl, type System } from "../system.ts";
+import { stringCrc } from "../crc.ts";
 
 /** One XInput gamepad state: wButtons, the 8 analog bytes (A B X Y Black White LT RT),
  *  and the thumbs LX LY RX RY (int16, +Y up). */
@@ -105,8 +114,15 @@ export class Input implements System {
   readonly devices = [0, 1, 2, 3].map((p) => new Device(p));
   source: PadSource | undefined;
   private ms = 0;
+  /** name CRC -> port (1-based, as the scripts pass it) */
+  readonly access = new Map<number, number>();
 
-  constructor(source?: PadSource) { this.source = source; }
+  constructor(source?: PadSource) {
+    this.source = source;
+    if (source) this.access.set(0x590E4150, 1);
+    // a pad is connected from the start, before the first frame's poll
+    for (const d of this.devices) d.connected = source?.(d.port, 0) !== undefined;
+  }
 
   /** before the frame's scripts run */
   poll(frame: number, dt: number): void {
@@ -130,6 +146,9 @@ export class Input implements System {
       "gui.input.GetAnalog": (a) => [this.dev(a[0])?.buttons[idx(a[1])]?.value ?? 0],
       "gui.input.GetDigital": (a) => [lbool(!!this.dev(a[0])?.buttons[idx(a[1])]?.pressed)],
       "gui.input.GetConnected": (a) => [lbool(!!this.dev(a[0])?.connected)],
+      "gui.input.SetAccess": (a) => { this.access.set(stringCrc(str(a[0]) ?? ""), idx(a[1])); return []; },
+      "gui.input.GetAccess": (a) => [this.access.get(stringCrc(str(a[0]) ?? ""))],
+      "gui.input.ClearAccess": (a) => { this.access.delete(stringCrc(str(a[0]) ?? "")); return []; },
       "gui.input.SetEventDisableTime": (a) => {
         const b = this.dev(a[0])?.buttons[idx(a[1])];
         if (b) b.disable = f32(num(a[2]) ?? 0);
