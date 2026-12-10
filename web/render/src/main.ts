@@ -137,10 +137,18 @@ function syncEngine(seconds: number) {
       const d = e.input.devices[0];
       const held = d.buttons.flatMap((b, i) => (b.pressed ? [i] : []));
       st.textContent = `engine frame ${e.frame}, ${on.size} layer(s) started, ` +
-        `Lua errors ${e.failures.length}\npad 1: keys ${keyboardPad?.describe()}; engine reads axes ` +
+        `Lua errors ${e.failures.length}\n${objectiveLine(e)}\npad 1: keys ${keyboardPad?.describe()}; engine reads axes ` +
         d.axes.map((v) => v.toFixed(2)).join(" ") + `, buttons ${held.length ? held.join(" ") : "none"}`;
     }
   });
+}
+/** the active mission's objectives by state (no names: they come from the scripts) */
+function objectiveLine(e: PageEngine["engine"]): string {
+  const m = e.missions.active;
+  if (!m) return "no mission active";
+  const n = [0, 0, 0, 0];
+  for (const o of m.objectives) n[o.state]++;
+  return `mission objectives: ${n[1]} active, ${n[2]} done, ${n[3]} failed, ${n[0]} not started`;
 }
 const tick = new THREE.Clock();
 renderer.setAnimationLoop(() => {
