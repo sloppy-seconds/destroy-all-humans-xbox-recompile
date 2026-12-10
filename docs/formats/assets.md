@@ -134,6 +134,26 @@ each, every glyph in its slot, every glyph's box inside its page's texture. A pa
 a linear texture 128 texels wide (128x480, 128x368, ...). Not yet compared against
 the game's text draws.
 
+## String table
+
+The text the GUI shows for a `#key` (`web/assets/src/strings.ts`): one record of type
+`0xD2BB2C13` in the language group (`startup/e`), loaded by `0x0F81E0`, read by
+`0x0F84A0` / `0x0F8250`.
+
+- `+0` the mask (`0x1FFF`), then `mask + 1` slots of 8 bytes: the key's CRC (0 empty)
+  and a pointer to the value. Lookup `0x19E6E0`: slot `crc & mask`, then linear
+  probing. The key is the text after `#`.
+- A value is 2 bytes, then the encoded text. Bits are read low bit first: a 16-bit
+  decoded length, then tokens until it is reached: `0` and 5 bits (+1) of 8-bit
+  literal bytes, or `1`, 5 bits (+4) and a 15-bit position: bytes copied from the
+  dictionary, the value under the key `0xBC1CE7A7` (from its `+2`). When that value's
+  bytes `+3` or `+5` are not 0, each decoded byte is one character; otherwise the
+  bytes are UTF-16.
+
+**Checked** (counts only): 3,437 strings decode to their header's length; 99.8% of the
+characters are printable ASCII, 2 are control characters, and every character has a
+glyph in the farm's font. The farm's scripts use 33 keys; all 33 are in the table.
+
 ## Geometry
 
 A geometry buffer (`0x5B99558D`, 32-byte header) or a terrain patch's (`0x5EE233E1`,

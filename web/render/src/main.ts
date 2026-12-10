@@ -12,6 +12,7 @@ import { objects, lodTop, modelParts } from "../../assets/src/objects.ts";
 import { layers } from "../../assets/src/layers.ts";
 import { startEngine, type PageEngine } from "./engine.ts";
 import { HudOverlay } from "./hud.ts";
+import { StringTable } from "../../assets/src/strings.ts";
 import { KeyboardPad } from "./pad.ts";
 import { StandInPlayer, type PlayerStart } from "./player.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned } from "./build.ts";
@@ -207,6 +208,14 @@ function frame(obj: THREE.Object3D) {
   camera.near = r / 500; camera.far = r * 50; camera.updateProjectionMatrix();
 }
 
+// the string table (startup/e, the language group), opened once from the disc
+let strings: Promise<StringTable | undefined> | null = null;
+function loadStrings(): Promise<StringTable | undefined> {
+  if (!disc) return Promise.resolve(undefined);
+  strings ??= disc.open("startup/e").then((g) => new StringTable(g)).catch(() => undefined);
+  return strings;
+}
+
 let showGen = 0;
 async function show() {
   if (!disc) return;
@@ -346,6 +355,8 @@ async function show() {
     pageEngine = started;   // the switches exist now: the next frame sets them
     if (started && group) {
       hud = new HudOverlay(group);
+      hud.strings = await loadStrings();
+      if (gen !== showGen) return;
       hud.frames = ($("hudframes") as HTMLInputElement).checked;
       $("hudui").style.display = "block";
       layout();

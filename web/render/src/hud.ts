@@ -7,7 +7,8 @@
 //   Image            its SetSource material, cropped to the source rectangle
 //                    (x, y, w, h in texels; w or h below 1 a fraction of the texture;
 //                    0x100110), tinted by its colour (0..255, 0x0F87A0) and opacity
-//   Text, TextWrap   SetText in its SetFont font, aligned by AlignText (0x101A00:
+//   Text, TextWrap   SetText in its SetFont font ("#key": the string table's text,
+//                    web/assets/src/strings.ts), aligned by AlignText (0x101A00:
 //                    0 left, 1 centre, 2 right); vertical alignment is not yet read
 //                    (drawn from the top); TextWrap is not wrapped yet
 //   Bar              its source, cropped to SetBarValue's fraction of the width
@@ -19,6 +20,7 @@ import type { Group } from "../../assets/src/group.ts";
 import type { Entry } from "../../assets/src/dir.ts";
 import { Materials } from "../../assets/src/material.ts";
 import { readFont, type Font } from "../../assets/src/font.ts";
+import type { StringTable } from "../../assets/src/strings.ts";
 import { T } from "../../assets/src/types.ts";
 import { stringCrc } from "../../assets/src/crc.ts";
 import { pixelFormat, textureData, decodeLevel, levels } from "../../assets/src/texture.ts";
@@ -40,6 +42,8 @@ export class HudOverlay {
   private readonly fonts = new Map<number, Font | null>();                // font name CRC
   private readonly scratch = document.createElement("canvas");
   frames = false;
+  /** the string table (startup/<language>), for "#key" text */
+  strings: StringTable | undefined;
 
   constructor(g: Group, mats?: Materials) {
     this.g = g;
@@ -173,7 +177,8 @@ export class HudOverlay {
 
   private text(o: DisplayObject): void {
     const t = o.props.get("SetText"), fa = o.props.get("SetFont");
-    const str = t && (typeof t[0] === "number" ? String(t[0]) : s(t[0]));
+    const raw = t && (typeof t[0] === "number" ? String(t[0]) : s(t[0]));
+    const str = raw?.startsWith("#") ? this.strings?.get(raw) ?? raw : raw;
     const fname = fa && s(fa[0]);
     if (!str || !fname) return;
     const f = this.font(fname);
@@ -181,7 +186,7 @@ export class HudOverlay {
     const al = o.props.get("AlignText");
     const align = al ? ALIGN[stringCrc(s(al[0]) ?? "") >>> 0] ?? 0 : 0;
     const rgb = this.colour(o), alpha = this.opacity(o);
-    const lines = str.split("\n");
+    const lines = str.split(/\r?\n/);
     let y = o.at[1];
     for (const line of lines) {
       const cps = [...line].map((ch) => ch.codePointAt(0)!);
