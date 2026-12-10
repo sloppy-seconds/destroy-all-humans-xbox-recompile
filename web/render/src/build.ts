@@ -4,6 +4,8 @@
 import * as THREE from "three";
 import type { Group } from "../../assets/src/group.ts";
 import type { Entry } from "../../assets/src/dir.ts";
+import type { Target } from "../../assets/src/reloc.ts";
+import type { Water } from "../../assets/src/world.ts";
 import { T } from "../../assets/src/types.ts";
 import { geometryBuffer, attributes, stripToList } from "../../assets/src/geometry.ts";
 import { type TextureSlot, pixelFormat, levels, decodeLevel, textureData } from "../../assets/src/texture.ts";
@@ -61,7 +63,7 @@ export function geometry(g: Group, e: Entry): { geo: THREE.BufferGeometry; group
  *  "Blending"): opaque draws alpha-test at 0x40, cutouts at 256 - 255 x opacity,
  *  blended ones (source alpha over, or added with flag 0x100) write no depth. Class 8 (a pass
  *  through a render target) is shown faint. */
-export function applyBlend(m: THREE.Material, mats: Materials, me: Entry | undefined): void {
+export function applyBlend(m: THREE.Material, mats: Materials, me: Target | undefined): void {
   if (!me) return;
   const b = mats.blend(me);
   switch (b.kind) {
@@ -239,3 +241,33 @@ export function skinned(g: Group, e: Entry, mats: Materials, tex: TextureCache, 
 }
 
 type M16 = [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number];
+
+/** The level's water: a flat sheet at its height over `bounds` (x0, y0, x1, y1, the
+ *  terrain's extent), one sheet per water material, each with its stage-0 texture
+ *  and blend. The terrain's depth hides it wherever the ground is higher. Not decoded:
+ *  how the game tiles and scrolls the textures (the viewer repeats them every
+ *  TILE units, the second layer at its record's own 2x scale) and its stage-1
+ *  reflection; the sheets are still. */
+const WATER_TILE = 16;
+export function waterSurface(g: Group, w: Water, mats: Materials, tex: TextureCache, bounds: [number, number, number, number]): THREE.Object3D {
+  const [x0, y0, x1, y1] = bounds;
+  const out = new THREE.Group();
+  w.materials.forEach((me, i) => {
+    const geo = new THREE.PlaneGeometry(x1 - x0, y1 - y0);
+    const b = g.block(me.block);
+    const scale = new DataView(b.buffer, b.byteOffset, b.byteLength).getFloat32(me.offset + 0x10, true) || 1;
+    const uv = geo.getAttribute("uv") as THREE.BufferAttribute;
+    for (let k = 0; k < uv.count; k++)
+      uv.setXY(k, uv.getX(k) * (x1 - x0) * scale / WATER_TILE, uv.getY(k) * (y1 - y0) * scale / WATER_TILE);
+    const slot = mats.stages(me)[0];
+    const map = slot ? tex.get(slot) : null;
+    const m = new THREE.MeshBasicMaterial({ map, color: map ? 0xffffff : 0x335566, side: THREE.DoubleSide });
+    applyBlend(m, mats, me);
+    if (i > 0) { m.polygonOffset = true; m.polygonOffsetFactor = -i; m.polygonOffsetUnits = -i; }
+    const mesh = new THREE.Mesh(geo, m);
+    mesh.position.set((x0 + x1) / 2, (y0 + y1) / 2, w.height);
+    mesh.renderOrder = i;
+    out.add(mesh);
+  });
+  return out;
+}

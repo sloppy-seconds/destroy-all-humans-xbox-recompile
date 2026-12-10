@@ -638,6 +638,24 @@ The viewer's `?match=<image>` renders from that camera, with the game's frame ov
 grass, fences, trees. Vehicles and people stand where the level places them, the
 player and the HUD are not drawn.
 
+## Water
+
+`world.GetWaterHeight` (`0x114C60`, selector `0x805C8C78`) returns `+0x34` of the object at
+the world object's `+0x30` (`0x4F590`), or -1000 when there is none. On disc that comes from
+a settings block the `world` record points to at `+0x20` (`web/assets/src/world.ts`, `water`):
+
+| offset | contents |
+| --- | --- |
+| `+0x00` | `0x6ADE7843`, the CRC of `water`; the block after it (`+0xFC`) is the fog's |
+| `+0xB4`, `+0xB8` | relocated pointers to two material records: an opaque ripple layer; a half-opaque one at 2x scale with a reflection texture on stage 1 |
+| `+0xCC` | the water height, world z |
+
+One height per level: the level is water wherever its terrain is lower. Farm 8, Santa 10,
+Capitol 2.6, Rockwell and Union -1 (under the terrain), Area 42 has no block.
+Checked on the farm: the running game's water object (read from memory, `RECOMP_PEEK`-style,
+at the farm) holds 8.0, which is this block's `+0xCC`, the only 8.0 in it. Not decoded: the
+other words from `+0x90` (the runtime copy reorders them), how the textures tile and scroll.
+
 ## Not yet known
 
 - **Objects**: the words at +0x04..+0x0C and after +0x28; the types with no `Lod`.

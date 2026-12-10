@@ -22,12 +22,12 @@ import { Pointers } from "../../assets/src/reloc.ts";
 import { stringCrc } from "../../headless/src/crc.ts";
 import { KeyboardPad } from "./pad.ts";
 import { StandInPlayer, type PlayerStart } from "./player.ts";
-import { terrainPiece, mesh, texture, TextureCache, instanced, skinned } from "./build.ts";
+import { terrainPiece, mesh, texture, TextureCache, instanced, skinned, waterSurface } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
 import { T } from "../../assets/src/types.ts";
 import { textureSlots, pixelFormat } from "../../assets/src/texture.ts";
-import { placements } from "../../assets/src/world.ts";
+import { placements, water } from "../../assets/src/world.ts";
 import type { Entry } from "../../assets/src/dir.ts";
 
 const $ = <E extends HTMLElement>(id: string) => document.getElementById(id) as E;
@@ -474,6 +474,18 @@ async function show() {
       nx++;
       const mk = new THREE.Mesh(new THREE.OctahedronGeometry(3), new THREE.MeshBasicMaterial({ color: 0xff9933, wireframe: true }));
       mk.position.copy(at); world.add(mk);
+    }
+    // the level's water, over the terrain's extent, at the height its world record gives
+    const wat = water(g, mats.ptr);
+    if (wat && terrainObjs.length) {
+      // in the game's coordinates (z up): each piece's own box, moved by its placement
+      const box = new THREE.Box3();
+      for (const o of terrainObjs) {
+        const geo = (o as THREE.Mesh).geometry;
+        geo.computeBoundingBox();
+        box.union(geo.boundingBox!.clone().translate(o.position));
+      }
+      world.add(waterSurface(g, wat, mats, tex, [box.min.x, box.min.y, box.max.x, box.max.y]));
     }
     // placed game objects: each type's Lod, its top-detail child (meshes, models, skins at rest pose)
     const os = objects(g, mats.ptr);

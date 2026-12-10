@@ -13,6 +13,7 @@
 
 import type { Group } from "./group.ts";
 import { T } from "./types.ts";
+import type { Pointers, Target } from "./reloc.ts";
 
 export const PLACEMENT_CLASS = 0xe3554c44;
 
@@ -59,4 +60,34 @@ export function recordName(g: Group, e: { block: number; offset: number; size: n
   if (e.size < 8) return 0;
   const b = g.block(e.block);
   return new DataView(b.buffer, b.byteOffset + e.offset, 8).getUint32(4, true);
+}
+
+/** The level's water (`world.GetWaterHeight`, 0x114C60 -> 0x4F590). The world record's
+ *  +0x20 points to a settings block whose first word is the CRC of "water"; the
+ *  height is its +0xCC and two material records are at +0xB4 and +0xB8 (relocated
+ *  pointers: a ripple layer, and a half-opaque ripple layer with a reflection
+ *  texture on stage 1). The level is flooded to that one height: wherever the
+ *  terrain lies lower, there is water.
+ *  Checked on the farm: the running game's water object (the world object's +0x30,
+ *  read from memory at the farm) holds 8.0, this block's +0xCC; no other word in the
+ *  block is 8.0. Levels with no water store -1, under their terrain. */
+export const WATER_NAME = 0x6ade7843;
+
+export interface Water {
+  readonly height: number;
+  /** material records, as Materials.blend/stages take them */
+  readonly materials: readonly Target[];
+}
+
+export function water(g: Group, p: Pointers): Water | null {
+  const w = g.ofType(T.world)[0];
+  if (!w || w.size < 0x24) return null;
+  const t = p.at(w.block, w.offset + 0x20);
+  if (!t) return null;
+  const b = g.block(t.block);
+  if (t.offset + 0xd0 > b.length) return null;
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  if (dv.getUint32(t.offset, true) !== WATER_NAME) return null;
+  const materials = [0xb4, 0xb8].map((o) => p.at(t.block, t.offset + o)).filter((m): m is Target => !!m);
+  return { height: dv.getFloat32(t.offset + 0xcc, true), materials };
 }

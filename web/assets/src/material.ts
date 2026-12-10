@@ -107,7 +107,7 @@ export class Materials {
    *  - "blend-test": flag 0x800 (class 0: blended and alpha-tested);
    *  - "blend": everything else (class 6: source alpha over).
    *  Also: flag 0x4000 turns culling off (0x0E5C00). */
-  blend(m: Entry): { kind: "special" | "opaque" | "cutout" | "blend-test" | "blend" | "additive"; twoSided: boolean; opacity: number } {
+  blend(m: Target): { kind: "special" | "opaque" | "cutout" | "blend-test" | "blend" | "additive"; twoSided: boolean; opacity: number } {
     const flags = this.u32(m, 0x7c);
     const opacity = this.f32(m, 0x68);
     const twoSided = (flags & 0x4000) !== 0;
@@ -122,7 +122,7 @@ export class Materials {
   }
 
   /** Texture slots of a material's four stages (undefined: stage unused). */
-  stages(m: Entry): (TextureSlot | undefined)[] {
+  stages(m: Target): (TextureSlot | undefined)[] {
     return this.ptr.array(m.block, m.offset + 0x6c, 4).map((t) => {
       if (!t) return undefined;
       return readSlot(this.g, t.block, this.g.block(t.block), t.offset, this.texData) ?? undefined;
