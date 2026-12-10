@@ -540,6 +540,15 @@ answers nil for a name not listed. A level entered without the title screen has 
 entry, and the scripts then show the no-controller screen; the headless engine seeds
 port 1 under the name the scripts read for the playing pad.
 
+**Cinematics** (`cin`; `web/headless/src/systems/cinematics.ts`). `cin.Load` starts
+streaming and answers true, and the scripts then show the cinematic screen and poll
+`IsReadyToPlay` from its input object's `Process`: in both traced farm runs it answered
+false 98 frames after the load and true 101 frames after it. `Play` follows. A skip is
+the scripts' own (a button release, then `cin.Stop`); the engine then calls the
+handler table's `Finished(name)` from the cinematic update (`0x111FF5`), the same
+frame. The natural length is not read: unskipped, the headless engine ends a cinematic
+after 30 s.
+
 **Objectives' per-frame process.** Each frame (`0x06C550` -> `0x070980`), the active
 mission's objectives that are ACTIVE and due run their class's process method
 (vtable slot 4). "Due" (`0x06DC80`) means game time - last >= interval; last is set

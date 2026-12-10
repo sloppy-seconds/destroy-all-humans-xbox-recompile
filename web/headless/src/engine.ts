@@ -31,6 +31,7 @@ import { Player } from "./systems/player.ts";
 import { Input, type PadSource } from "./systems/input.ts";
 import { GuiInput } from "./systems/gui.ts";
 import { GuiDisplay } from "./systems/display.ts";
+import { Cinematics } from "./systems/cinematics.ts";
 import { SoundCategories } from "./systems/sound.ts";
 import { Driver } from "./systems/driver.ts";
 
@@ -94,6 +95,7 @@ export class Engine implements Host {
   readonly input: Input;
   readonly gui: GuiInput;
   readonly display: GuiDisplay;
+  readonly cin: Cinematics;
   readonly sound = new SoundCategories();
   readonly driver: Driver;
   readonly systems: System[];
@@ -114,6 +116,7 @@ export class Engine implements Host {
     this.threads = new Threads(this);
     this.missions = new Missions(this);
     this.display = new GuiDisplay(this, () => Math.floor(this.time * 1000));
+    this.cin = new Cinematics(this);
     this.gui = new GuiInput(this, () => this.player.focus, () => Math.floor(this.time * 1000),
       () => this.input.devices.flatMap((d) => d.events), this.display);
     this.tags = new Tags(() => this.frame);
@@ -121,7 +124,7 @@ export class Engine implements Host {
       resolveGroup: (arg) => groupOf(arg, this.opts.scripts.groups()),
       createGameMode: () => this.install("game"),
     });
-    this.systems = [this.driver, this.threads, this.missions, this.progress, this.tags, this.layers, this.radar, this.sound, this.player, this.input, this.gui, this.display];
+    this.systems = [this.driver, this.threads, this.missions, this.progress, this.tags, this.layers, this.radar, this.sound, this.player, this.input, this.gui, this.display, this.cin];
     for (const s of this.systems) for (const [k, f] of Object.entries(s.bindings())) this.impls.set(k, f);
   }
 
