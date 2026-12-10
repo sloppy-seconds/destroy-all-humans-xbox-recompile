@@ -56,3 +56,11 @@ test("player body: InShip waits for the ship focus", () => {
   assert.equal(builtinProcess(T_PLAYER_BODY, s, 0, world(null, 1), () => {}), 1);
   assert.equal(builtinProcess(T_PLAYER_BODY, s, 0, world(null, 0), () => {}), 2);
 });
+
+test("a thought compares as the engine pushes CRCs: none read never matches a name", async () => {
+  const { crcText } = await import("../src/systems/missions.ts");
+  const { stringCrc } = await import("../src/crc.ts");
+  assert.equal(crcText(0), "00000000");
+  assert.equal(crcText(0x036e864e), "036e864e");
+  assert.notEqual(crcText(0), crcText(stringCrc("anything")));
+});

@@ -52,6 +52,9 @@ export interface Objective extends ScriptObject {
 export const SCRIPTED_PROCESS_TYPE = 0x05FB83BE;
 /** the name CRC of the native "set process interval" function (0x06DCB0) */
 const SET_PROCESS_INTERVAL = 0xEF56903C;
+/** 0x139160: a CRC as the engine pushes it back to Lua, "%08x" */
+export const crcText = (crc: number) => (crc >>> 0).toString(16).padStart(8, "0");
+
 export interface Mission extends ScriptObject { objectives: Objective[]; started: boolean }
 
 export class Missions implements System {
@@ -64,6 +67,10 @@ export class Missions implements System {
   /** what the built-in objective classes read (the engine sets it) */
   world: ObjectiveWorld = { tag: () => undefined, region: () => undefined, focus: () => 0 };
   private readonly host: Host;
+  /** the CRC of the last thought the player read from a mind (player object +0x108;
+   *  0 = none). Nothing in this engine reads minds yet, so it stays 0 and objectives
+   *  waiting on a thought keep running. */
+  lastThought = 0;
   constructor(host: Host) { this.host = host; }
 
   bindings(): Record<string, Impl> {
@@ -74,6 +81,12 @@ export class Missions implements System {
       "mission.Start": (a) => { this.start(str(a[0]) ?? ""); return []; },
       "mission.Stop": () => { this.stopActive(); return []; },
       "mission.GetActive": () => this.active ? [this.active.name, this.active.table] : [undefined, undefined],
+      // 0x073990 / 0x0739E0: the last thought, pushed by 0x139160 as "%08x" of its
+      // CRC (0x235C6C); game.CrcStr (0x114C60, CRC 0x036E864E) pushes a name's CRC the
+      // same way, so the scripts compare the two strings
+      "mission.GetLastTypeThought": () => [crcText(this.lastThought)],
+      "mission.ClearLastTypeThought": () => { this.lastThought = 0; return []; },
+      "game.CrcStr": (a) => [crcText(stringCrc(str(a[0]) ?? ""))],
       "mission.StartObjective": (a) => { this.startObjective(str(a[0]) ?? "", a.slice(1)); return []; },
       "mission.StopObjective": (a) => {
         // the absent/nil distinction is the engine's (0x1394B0 "absent", then 0x139490 "nil")
@@ -222,6 +235,7 @@ export class Missions implements System {
   }
 
   reset(): void {
+    this.lastThought = 0;
     this.missions.length = 0; this.types.clear(); this.active = undefined; this.running.length = 0;
   }
 
