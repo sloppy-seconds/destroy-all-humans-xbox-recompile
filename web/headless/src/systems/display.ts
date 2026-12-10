@@ -342,7 +342,12 @@ export class GuiDisplay implements System {
       [0, 1, 2].map((i) => Math.fround((num(a[i]) ?? 0) * (1 / 255))) as [number, number, number];
     const textual = o.type === "Text" || o.type === "TextWrap";
     switch (func) {
-      case "SetColor": o.colourStart = rgb(); o.colourEnd = [...o.colourStart]; break;
+      case "SetColor":
+        o.colourStart = rgb(); o.colourEnd = [...o.colourStart];
+        // Fullscreen (0x104150): r, g, b and an alpha taken as given (0x0F8800)
+        if (o.type === "Fullscreen" && typeof a[3] === "number") o.opacity = a[3];
+        break;
+      case "SetSourceMaterial": if (o.type !== "Fullscreen") return undefined; o.material = str(a[0]); break;
       case "SetColorStart": o.colourStart = rgb(); break;
       case "SetColorEnd": o.colourEnd = rgb(); break;
       case "SetOpacity": o.opacity = num(a[0]) ?? 0; break;

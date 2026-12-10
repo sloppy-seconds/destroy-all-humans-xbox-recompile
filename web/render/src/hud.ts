@@ -14,6 +14,8 @@
 //                    (0x101A00: 0 left, 1 centre (default), 2 right); vertical
 //                    alignment by the same names SetPos uses (inferred); TextWrap
 //                    wraps greedily at word breaks (the game's wrap rule not read)
+//   Fullscreen       its SetSourceMaterial material over its box (0x104150), coloured
+//                    and faded the same way (the title card)
 //   Bar              its source, cropped to SetBarValue's fraction of the width
 //   everything else  an outline of its box when "frames" is on: the classes that draw
 //                    models (3D, the HUD's 3D read-outs) stay empty frames by design
@@ -176,7 +178,7 @@ export class HudOverlay {
     for (const o of d.visible()) {
       if (!o.parent) continue;
       switch (o.type) {
-        case "Image": this.image(o, 1); break;
+        case "Image": case "Fullscreen": this.image(o, 1); break;
         case "Bar": this.image(o, Math.max(0, Math.min(1, o.barValue))); break;
         case "Text": case "TextWrap": this.text(o, o.type === "TextWrap"); break;
         default:
