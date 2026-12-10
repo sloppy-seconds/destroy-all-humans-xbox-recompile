@@ -549,6 +549,13 @@ handler table's `Finished(name)` from the cinematic update (`0x111FF5`), the sam
 frame. The natural length is not read: unskipped, the headless engine ends a cinematic
 after 30 s.
 
+**Built-in objective classes** (`web/headless/src/systems/objectives.ts`): timer
+(`0x5AB44811`), tag in region (`0x8AD88446`), tag destroyed (`0x57BEC451`) and player
+body (`0x469B47B9`), each a native handler plus a process method (1 keep running,
+2 stop TRUE). The tag the engine refills with the player's character is
+`0xFFE2D424` (`0x06C6A0`). Regions come from the level's `regions` records
+(`web/assets/src/regions.ts`).
+
 **Objectives' per-frame process.** Each frame (`0x06C550` -> `0x070980`), the active
 mission's objectives that are ACTIVE and due run their class's process method
 (vtable slot 4). "Due" (`0x06DC80`) means game time - last >= interval; last is set

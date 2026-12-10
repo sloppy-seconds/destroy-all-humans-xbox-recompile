@@ -21,6 +21,8 @@ import { DirScriptSource } from "../src/scripts-node.ts";
 import { parseRoute } from "../src/systems/input.ts";
 import { Engine, type CallRecord } from "../src/engine.ts";
 import type { Value, VM } from "../src/vm.ts";
+import { openGroup } from "../../assets/src/node.ts";
+import { readRegions } from "../../assets/src/regions.ts";
 
 const repo = (p: string) => fileURLToPath(new URL("../../../" + p, import.meta.url));
 const argv = process.argv.slice(2);
@@ -74,6 +76,7 @@ async function main(): Promise<number> {
     vm.close?.();
   }
 
+  const regionsOf = new Map<string, ReturnType<typeof readRegions>>();
   const runEngine = async (label: string, group: string, frames: number) => {
     const log = createWriteStream(`${outDir}/${label}.calls.jsonl`);
     const route = opt("route", "");
@@ -82,11 +85,14 @@ async function main(): Promise<number> {
     const engine = new Engine({
       createVM: vmf, scripts,
       pad: play ? (port, frame) => (port === 0 ? play(at + frame) : undefined) : undefined,
+      regions: (g) => regionsOf.get(g),
       logger: (r: CallRecord) => log.write(JSON.stringify({ ...r, args: r.args.map(summarize) }) + "\n"),
     });
     const save = opt("save", "");
     if (save && label.startsWith("3")) engine.progress.loadSaveFile(readFileSync(save));
     let switches = 0;
+    const blocks = repo("game_files/blocks/" + group);
+    if (existsSync(blocks)) regionsOf.set(group, readRegions(await openGroup(blocks)));
     await engine.enter(group);
     const afterIgnition = engine.failures.length;
     for (let i = 0; i < frames; i++) { const g = engine.group; await engine.step(); if (engine.group !== g) switches++; }

@@ -28,6 +28,7 @@ import type { Table, Value } from "../vm.ts";
 import { isFunc, isTable, luaEquals } from "../vm.ts";
 import { stringCrc } from "../crc.ts";
 import { flagArg, str, type Host, type Impl, type System } from "../system.ts";
+import { BUILTIN_TYPES, builtinNative, builtinProcess, builtinStart, newState, type BuiltinState, type ObjectiveWorld } from "./objectives.ts";
 
 export const IDLE = 0, ACTIVE = 1, TRUE = 2, FALSE = 3; // mission.OBJECIVE_* (engine spelling)
 
@@ -43,6 +44,8 @@ export interface Objective extends ScriptObject {
   state: number; type: number;
   /** process interval and the game time it last ran (object +0x54, +0x58) */
   interval: number; last: number;
+  /** a built-in class's own fields (objectives.ts) */
+  builtin?: BuiltinState;
 }
 
 /** the objective type whose process method calls the script's Process (0x06CAC0) */
@@ -58,6 +61,8 @@ export class Missions implements System {
   active: Mission | undefined;
   /** the current-object stack (0x24888C): top = the object whose code runs now */
   readonly running: ScriptObject[] = [];
+  /** what the built-in objective classes read (the engine sets it) */
+  world: ObjectiveWorld = { tag: () => undefined, region: () => undefined, focus: () => 0 };
   private readonly host: Host;
   constructor(host: Host) { this.host = host; }
 
@@ -93,7 +98,9 @@ export class Missions implements System {
       if (typeof k !== "string" || !isTable(v)) continue;
       const type = vm.get(v, "type");
       if (typeof type !== "string" || !OBJECTIVE_TYPES.has(stringCrc(type))) continue;
-      m.objectives.push({ name: k, crc: stringCrc(k), table: v, state: IDLE, type: stringCrc(type), interval: 1, last: 0 });
+      const t = stringCrc(type) >>> 0;
+      m.objectives.push({ name: k, crc: stringCrc(k), table: v, state: IDLE, type: t, interval: 1, last: 0,
+        builtin: BUILTIN_TYPES.has(t) ? newState() : undefined });
     }
     this.missions.push(m);
     return m;
@@ -138,6 +145,7 @@ export class Missions implements System {
     if (!o || o.state === ACTIVE) return;
     o.state = ACTIVE;
     this.runFunction(o, "Start", forward);
+    if (o.builtin) builtinStart(o.type, o.builtin, Math.fround(this.host.time));
     this.host.note("objective event 0x84EBAEED");
   }
 
@@ -165,6 +173,8 @@ export class Missions implements System {
 
   /** 0x06DD60: tbl[func](tbl, forwarded...), all results, with the object on the stack. */
   runFunction(o: ScriptObject, func: string, forward: Value[]): Value[] {
+    const b = (o as Partial<Objective>).builtin;
+    if (b && builtinNative((o as Objective).type, b, stringCrc(func) >>> 0, forward, this.world)) return [];
     if ((stringCrc(func) >>> 0) === SET_PROCESS_INTERVAL) {
       const n = forward[0];
       const v = typeof n === "number" ? n : typeof n === "string" && n.trim() !== "" ? Number(n) : 0;
@@ -187,9 +197,14 @@ export class Missions implements System {
     if (!m) return;
     const now = Math.fround(this.host.time);
     for (const o of m.objectives) {
-      if (o.state !== ACTIVE || o.type !== SCRIPTED_PROCESS_TYPE) continue;
+      if (o.state !== ACTIVE || (o.type !== SCRIPTED_PROCESS_TYPE && !o.builtin)) continue;
       if (now - o.last < o.interval) continue;
       o.last = now;
+      if (o.builtin) {
+        const r = builtinProcess(o.type, o.builtin, now, this.world, (x, y) => { this.runFunction(o, "Changed", [x, y]); });
+        if (r !== 1 && o.state === ACTIVE) this.stopObj(o, r === 2, []);
+        continue;
+      }
       const f = this.host.vm.get(o.table, "Process");
       let r: Value[] | undefined = [];
       if (isFunc(f)) {

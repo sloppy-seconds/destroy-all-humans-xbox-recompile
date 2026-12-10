@@ -23,6 +23,7 @@ import type { Host, Impl, System } from "./system.ts";
 import { groupOf, type ScriptSource } from "./scripts.ts";
 import { Threads } from "./systems/threads.ts";
 import { Missions } from "./systems/missions.ts";
+import type { RegionBox, Vec3 } from "./systems/objectives.ts";
 import { Progress } from "./systems/progress.ts";
 import { Tags } from "./systems/tags.ts";
 import { Layers } from "./systems/layers.ts";
@@ -63,7 +64,14 @@ export interface EngineOptions {
   /** the pads: state of a port (0-based) at an engine frame; none = no pads */
   pad?: PadSource;
   hasLayerTable?: (group: string) => boolean;
+  /** a group's trigger regions by name CRC (the level data's `regions` records,
+   *  web/assets/src/regions.ts); none = objectives testing regions never pass */
+  regions?: (group: string) => ReadonlyMap<number, RegionBox> | undefined;
 }
+
+/** The tags the engine itself refills every frame (0x06C6A0): the player's
+ *  character while the player is on foot, and the ship. */
+export const TAG_PLAYER_CHARACTER = 0xFFE2D424, TAG_PLAYER_SHIP = 0xDB9690FF;
 
 /** My own wording of the engine's built-in chunk (0x238488): a recursive table copy. */
 export const PRELUDE = "function CopyTable(t) local c = {} for k, v in t do " +
@@ -105,6 +113,7 @@ export class Engine implements Host {
   private readonly specs: readonly BindingSpec[];
   private readonly consts: readonly ConstantSpec[];
   private discarded = false;
+  private regionBoxes: ReadonlyMap<number, RegionBox> | undefined;
   private seq = 0;
 
   constructor(opts: EngineOptions) {
@@ -115,6 +124,17 @@ export class Engine implements Host {
     this.input = new Input(opts.pad);
     this.threads = new Threads(this);
     this.missions = new Missions(this);
+    this.missions.world = {
+      tag: (crc) => {
+        const pos: Vec3 = [this.player.pos[0], this.player.pos[1], this.player.pos[2]];
+        const own = this.tags.tags.get(crc)?.members.map(() => null) ?? [];
+        if (crc === TAG_PLAYER_CHARACTER) return this.player.focus === 1 ? [pos, ...own] : own;
+        if (crc === TAG_PLAYER_SHIP) return [this.player.focus === 0 ? pos : null, ...own];
+        return this.tags.tags.has(crc) ? own : undefined;
+      },
+      region: (crc) => this.regionBoxes?.get(crc >>> 0),
+      focus: () => this.player.focus,
+    };
     this.display = new GuiDisplay(this, () => Math.floor(this.time * 1000));
     this.cin = new Cinematics(this);
     this.gui = new GuiInput(this, () => this.player.focus, () => Math.floor(this.time * 1000),
@@ -147,6 +167,7 @@ export class Engine implements Host {
   async enter(group: string): Promise<void> {
     for (const s of this.systems) s.reset?.();
     this.group = group;
+    this.regionBoxes = this.opts.regions?.(group);
     this.discarded = false;
     this.installed.clear();
     const vm = await this.opts.createVM();

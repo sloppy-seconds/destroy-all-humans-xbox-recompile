@@ -13,6 +13,7 @@ import { layers } from "../../assets/src/layers.ts";
 import { startEngine, type PageEngine } from "./engine.ts";
 import { HudOverlay } from "./hud.ts";
 import { StringTable } from "../../assets/src/strings.ts";
+import { readRegions } from "../../assets/src/regions.ts";
 import { KeyboardPad } from "./pad.ts";
 import { StandInPlayer, type PlayerStart } from "./player.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned } from "./build.ts";
@@ -168,6 +169,8 @@ renderer.setAnimationLoop(() => {
 
 let disc: Disc | null = null;
 let group: Group | null = null;
+/** the level's trigger regions, for the engine's objectives (none when the group has none) */
+const regionsOf = (g: Group | null) => { try { return g ? readRegions(g) : undefined; } catch { return undefined; } };
 
 function clear() {
   if (standIn) { scene.remove(standIn.marker); standIn = null; }
@@ -332,7 +335,7 @@ async function show() {
     let started: PageEngine | null = null;
     if (useEngine) {
       status(`${path}: starting the headless engine...`);
-      started = await startEngine(path, keyboardPad ? () => keyboardPad.state() : undefined).catch((e) => { status(`engine: ${e}`); return null; });
+      started = await startEngine(path, keyboardPad ? () => keyboardPad.state() : undefined, regionsOf(group)).catch((e) => { status(`engine: ${e}`); return null; });
     }
     if (gen !== showGen) return;
     const lbox = $("layers");
