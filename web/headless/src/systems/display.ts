@@ -74,6 +74,9 @@ export interface DisplayObject {
   at: [number, number]; extent: [number, number];
   /** the class natives' last arguments, by name */
   props: Map<string, Value[]>;
+  /** AddIcon's arguments by the icon kind's CRC (the radar's icon table; a kind added
+   *  again replaces its entry) */
+  icons?: Map<number, Value[]>;
   /** Image / Text colours (0..1; top edge = start, bottom = end) and opacity: 0.5, 1 */
   colourStart: [number, number, number]; colourEnd: [number, number, number]; opacity: number;
   /** the source material's name (the first set is kept, 0x1000C0) and texel rectangle
@@ -329,6 +332,7 @@ export class GuiDisplay implements System {
     if (v) return v;
     if (SUBCLASS_NATIVES.has(func)) {
       if (func === "IsLoaded") return [1];
+      if (func === "AddIcon") (o.icons ??= new Map()).set(stringCrc(str(a[0]) ?? "") >>> 0, a);
       o.props.set(func, a);
       return [];
     }

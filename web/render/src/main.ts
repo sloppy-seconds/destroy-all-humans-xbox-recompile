@@ -11,7 +11,7 @@ import { clips, samplePos, sampleRot, type Clip } from "../../assets/src/anim.ts
 import { objects, lodTop, modelParts } from "../../assets/src/objects.ts";
 import { layers } from "../../assets/src/layers.ts";
 import { startEngine, type PageEngine } from "./engine.ts";
-import { HudOverlay } from "./hud.ts";
+import { HudOverlay, type RadarView } from "./hud.ts";
 import { Hud3D } from "./hud3d.ts";
 import { StringTable } from "../../assets/src/strings.ts";
 import { readRegions } from "../../assets/src/regions.ts";
@@ -176,6 +176,7 @@ renderer.setAnimationLoop(() => {
   if (!matching && !following()) controls.update();
   renderer.render(scene, camera);
   hud3d?.draw(hudOn() ? pageEngine?.engine.display : undefined);
+  if (hud) hud.radarView = radarView();
   hud?.draw(hudOn() ? pageEngine?.engine.display : undefined);
   hud?.effects(hudOn() ? pageEngine?.engine.display : undefined, renderer.domElement);
 });
@@ -184,6 +185,21 @@ let disc: Disc | null = null;
 let group: Group | null = null;
 /** the level's trigger regions, for the engine's objectives (none when the group has none) */
 const regionsOf = (g: Group | null) => { try { return g ? readRegions(g) : undefined; } catch { return undefined; } };
+/** the level's regions, kept for the radar */
+let regions: ReturnType<typeof readRegions> | undefined;
+
+/** the radar's view (hud.ts, RadarView): the stand-in player, its camera, and the
+ *  radar lists' regions (tags and groups have no positions in this engine yet) */
+function radarView(): RadarView | undefined {
+  const e = pageEngine?.engine;
+  if (!e || !standIn) return undefined;
+  const items: RadarView["items"] = [];
+  for (const it of e.radar.lists.region) {
+    const c = regions?.get(it.crc >>> 0)?.centre;
+    if (c) items.push({ pos: [c[0], c[1]], kind: it.kind >>> 0, flag: it.flag });
+  }
+  return { pos: [standIn.pos.x, standIn.pos.y], forward: [Math.cos(standIn.look), Math.sin(standIn.look)], items };
+}
 
 function clear() {
   if (standIn) { scene.remove(standIn.marker); standIn = null; }
@@ -348,7 +364,7 @@ async function show() {
     let started: PageEngine | null = null;
     if (useEngine) {
       status(`${path}: starting the headless engine...`);
-      started = await startEngine(path, keyboardPad ? () => keyboardPad.state() : undefined, regionsOf(group)).catch((e) => { status(`engine: ${e}`); return null; });
+      started = await startEngine(path, keyboardPad ? () => keyboardPad.state() : undefined, (regions = regionsOf(group))).catch((e) => { status(`engine: ${e}`); return null; });
     }
     if (gen !== showGen) return;
     const lbox = $("layers");

@@ -32,6 +32,26 @@ import type { DisplayObject, GuiDisplay } from "../../headless/src/systems/displ
 import { SCREEN_W, SCREEN_H } from "../../headless/src/systems/display.ts";
 
 
+/** Where the game's 640 x 480 GUI lands on screen. A capture of the game (the farm,
+ *  in play) has every HUD element inside 544 x 408 at (48, 36), the full layout
+ *  scaled by 0.85 about the centre: the radar and the fear icons land within a couple
+ *  of pixels of it this way. The code that does this is not found: the GUI's screen
+ *  size (0xF8D40) is the full back buffer and its layout adds no margin. So it is
+ *  applied here, as measured, to everything but Fullscreen (the title card). */
+export const SAFE_AREA = { x: 48, y: 36, scale: 0.85 } as const;
+
+/** What the radar shows, set by the page each frame: the player's position and the
+ *  camera's look direction in the game's xy plane, and the radar lists' items that
+ *  have a position (regions: their box centre). */
+export interface RadarView {
+  pos: readonly [number, number];
+  forward: readonly [number, number];
+  items: { pos: readonly [number, number]; kind: number; flag: boolean }[];
+}
+
+/** the icon at the radar's centre: see HudOverlay.radar */
+const CENTRE_ICON: readonly [number, number] = [48, 80];
+
 export class HudOverlay {
   readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
@@ -41,6 +61,7 @@ export class HudOverlay {
   private readonly fonts = new Map<number, Font | null>();                // font name CRC
   private readonly scratch = document.createElement("canvas");
   frames = false;
+  radarView: RadarView | undefined;
   /** the string table (startup/<language>), for "#key" text */
   strings: StringTable | undefined;
 
@@ -175,12 +196,16 @@ export class HudOverlay {
     ctx.globalAlpha = 1;
     ctx.clearRect(0, 0, SCREEN_W, SCREEN_H);
     if (!d) return;
+    const a = SAFE_AREA;
     for (const o of d.visible()) {
       if (!o.parent) continue;
+      if (o.type === "Fullscreen") ctx.setTransform(1, 0, 0, 1, 0, 0);
+      else ctx.setTransform(a.scale, 0, 0, a.scale, a.x, a.y);
       switch (o.type) {
         case "Image": case "Fullscreen": this.image(o, 1); break;
         case "Bar": this.image(o, Math.max(0, Math.min(1, o.barValue))); break;
         case "Text": case "TextWrap": this.text(o, o.type === "TextWrap"); break;
+        case "HUD::Radar": this.radar(o); break;
         default:
           if (this.frames && o.extent[0] > 0 && o.extent[1] > 0) {
             ctx.globalAlpha = 0.6;
@@ -190,6 +215,7 @@ export class HudOverlay {
           }
       }
     }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
   }
 
@@ -206,6 +232,50 @@ export class HudOverlay {
     if (sw < 1) sw *= pg.width;
     if (sh < 1) sh *= pg.height;
     this.quad(pg, src[0], src[1], sw * frac, sh, x, y, w * frac, h, o.colourStart, o.colourEnd, o.opacity);
+  }
+
+  /** HUD::Radar (0x607E0; draw 0x61110, items 0x60CA0 and 0x60890). The radius is
+   *  half the box's width times SetRadiusModifier, and SetRange world units span it.
+   *  An item is placed by its offset from the player turned so that the camera's
+   *  look direction points up; one past the radius is pinned to the rim and its icon
+   *  scaled by SetOffScreenScale. Its icon is AddIcon's entry for its kind: a texel
+   *  rectangle of SetSourceMaterial, centred on the point, tinted by the entry's
+   *  colour (128 taken as the texture's own colour). Not drawn yet: the pulse of
+   *  flagged items, the fade near SetItemRange's distance, and the items the game
+   *  takes from its own object list (0x25AB54), which the engine does not model.
+   *  The player's marker is one of those, and its kind is not read: the centre shows
+   *  the icon at texels (48, 80), which a capture of the game shows there. */
+  private radar(o: DisplayObject): void {
+    const v = this.radarView;
+    const mat = o.props.get("SetSourceMaterial")?.[0];
+    const pg = typeof mat === "string" ? this.page(this.material(mat)) : null;
+    if (!v || !pg) return;
+    const n = (k: string, i: number, d: number) => { const a = o.props.get(k)?.[i]; return typeof a === "number" ? a : d; };
+    const r = o.extent[0] * 0.5 * n("SetRadiusModifier", 0, 1);
+    const scale = r / n("SetRange", 0, 100);
+    const off = [n("SetOffScreenScale", 0, 0.5), n("SetOffScreenScale", 1, 0.5)];
+    const cx = o.at[0] + o.extent[0] / 2, cy = o.at[1] + o.extent[1] / 2;
+    const [fx, fy] = v.forward;
+    const icon = (e: readonly unknown[] | undefined, px: number, py: number, sx: number, sy: number) => {
+      if (!e) return;
+      const q = (i: number, d: number) => (typeof e[i] === "number" ? e[i] as number : d);
+      const w = q(3, 16), h = q(4, 16);
+      const tint = [q(5, 128), q(6, 128), q(7, 128)].map((c) => Math.min(1, c / 128));
+      const dw = w * sx, dh = h * sy;
+      this.quad(pg, q(1, 0), q(2, 0), w, h, px - dw / 2, py - dh / 2, dw, dh, tint, tint, 1);
+    };
+    for (const it of v.items) {
+      const e = o.icons?.get(it.kind);
+      if (!e) continue;
+      const dx = it.pos[0] - v.pos[0], dy = it.pos[1] - v.pos[1];
+      let x = (dx * fy - dy * fx) * scale, y = -(dx * fx + dy * fy) * scale;
+      let sx = 1, sy = 1;
+      const d = Math.hypot(x, y);
+      if (d > r) { x *= r / d; y *= r / d; sx = off[0]; sy = off[1]; }
+      icon(e, cx + x, cy + y, sx, sy);
+    }
+    const centre = [...(o.icons?.values() ?? [])].find((e) => e[1] === CENTRE_ICON[0] && e[2] === CENTRE_ICON[1]);
+    icon(centre, cx, cy, 1, 1);
   }
 
   private width(f: Font, line: string): number {

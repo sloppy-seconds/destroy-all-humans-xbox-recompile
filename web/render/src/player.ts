@@ -27,6 +27,8 @@ export class StandInPlayer {
   readonly pos: THREE.Vector3;
   private facing: number;              // radians in the game's xy plane
   private heading: number;             // the camera's look direction, same plane
+  /** the camera's look direction (radians in the game's xy plane) */
+  get look(): number { return this.heading; }
   private distance: number;
   private height: number;
   /** the camera's pitch (radians, negative = down), from the capture's view direction */

@@ -152,6 +152,38 @@ export function modelParts(g: Group, p: Pointers, model: Entry): { mesh: Entry; 
   return out;
 }
 
+/** A model's attach points (the hierarchy record's +0x18 list, count +0x1C; 0x44-byte
+ *  items): name CRC, the node it hangs from (+6, a short), a 3x4 row-major matrix
+ *  with the translation in the last column (+8), and a size (+0x38 width, +0x3C
+ *  height, +0x40 depth). The HUD's bar code finds one by name and lays its blips
+ *  along it (0x5FE50, 0x5F840). */
+export interface Locator {
+  readonly name: number;
+  readonly node: number;
+  readonly matrix: Mat4;
+  readonly size: readonly [number, number, number];
+}
+
+export function locators(g: Group, p: Pointers, rec: Entry): Locator[] {
+  const h = p.at(rec.block, rec.offset + 0xc0);
+  if (!h) return [];
+  const n = view(g, h.block).getUint32(h.offset + 0x1c, true);
+  const list = p.at(h.block, h.offset + 0x18);
+  if (!list || n > 256) return [];
+  const v = view(g, list.block);
+  const out: Locator[] = [];
+  for (let i = 0; i < n; i++) {
+    const o = list.offset + 0x44 * i;
+    const f = (k: number) => v.getFloat32(o + 8 + 4 * k, true);
+    out.push({
+      name: v.getUint32(o, true), node: v.getInt16(o + 6, true),
+      matrix: [f(0), f(1), f(2), f(3), f(4), f(5), f(6), f(7), f(8), f(9), f(10), f(11), 0, 0, 0, 1],
+      size: [f(12), f(13), f(14)],
+    });
+  }
+  return out;
+}
+
 function view(g: Group, block: number): DataView {
   const b = g.block(block);
   return new DataView(b.buffer, b.byteOffset, b.byteLength);
