@@ -19,10 +19,16 @@
 // bar frames are authored tall to allow for it.
 //
 // What is the viewer's. The depth that puts a model in front of the camera is not
-// found (the models sit about their own origin). Each model is therefore fitted
-// across: its widest x either side of the origin fills half the rectangle, and the
-// vertical scale follows the game's rule above, but never under 0.56 of the across
-// scale. That floor is measured from a capture of the game (the bar frames: 4.56
+// found (the models sit about their own origin). The scale across is therefore
+// measured: 48 screen units per model unit. Fitting each model's widest x to half its
+// box gave 48.2 for the radar (a 120-wide box) and 47.8 for the bar frames (574
+// wide), both matching a capture of the game; the same 48 puts the objective help
+// screen's panel (a 640 x 480 box) round its title and text boxes, and its dimming
+// backdrop past every screen edge. Models are not cut at their boxes: at this scale
+// the weapon panel reaches 53 units left of its 135-wide box, and cutting it there
+// (as a viewport would) cut it in half, while the radar, uncut, keeps the round
+// outline a capture shows. The vertical scale follows the game's rule above,
+// but never under 0.56 of the across scale. That floor is measured from a capture of the game (the bar frames: 4.56
 // units across by 0.45 down show as about 190 by 12 pixels); for the bars' 574 x 25
 // box the rule as read gives 0.05, which the capture rules out, so some part of the
 // read is wrong or missing. The origin is the rectangle's centre, as in the game,
@@ -61,6 +67,8 @@ const BLIPS = 20;
 /** the value rows 1 and 2 show, in blips (0..40); see the header */
 const BAR_VALUE = 20;
 const BAR_RATE = 0.2;
+/** screen units (of 640 x 480) per model unit, across (see the header) */
+const ACROSS = 48;
 /** the least vertical scale, as a fraction of the across one (see the header) */
 const MIN_DOWN = 0.56;
 
@@ -96,11 +104,22 @@ export class Hud3D {
     document.body.appendChild(this.canvas);
   }
 
-  place(style: CSSStyleDeclaration): void {
-    Object.assign(this.canvas.style, { left: style.left, top: style.top, width: style.width, height: style.height });
-    const w = Math.max(1, Math.round(parseFloat(style.width) * devicePixelRatio));
-    const h = Math.max(1, Math.round(parseFloat(style.height) * devicePixelRatio));
+  /** where the game's 640 x 480 screen is, in canvas pixels: its corner and scale */
+  private frame = { x: 0, y: 0, k: 1 };
+
+  /** cover `view` (the 3D view) and put the game's screen where `frame` (the 2D
+   *  HUD's 4:3 canvas) is. Models are not cut at their boxes' edges (see the header),
+   *  so one past the screen's edge reaches the view's, as it would a TV's */
+  place(frame: CSSStyleDeclaration, view: { left: number; top: number; width: number; height: number }): void {
+    Object.assign(this.canvas.style, { left: `${view.left}px`, top: `${view.top}px`, width: `${view.width}px`, height: `${view.height}px` });
+    const w = Math.max(1, Math.round(view.width * devicePixelRatio));
+    const h = Math.max(1, Math.round(view.height * devicePixelRatio));
     if (this.canvas.width !== w || this.canvas.height !== h) this.renderer.setSize(w, h, false);
+    this.frame = {
+      x: (parseFloat(frame.left) - view.left) * devicePixelRatio,
+      y: (parseFloat(frame.top) - view.top) * devicePixelRatio,
+      k: (parseFloat(frame.width) * devicePixelRatio) / SCREEN_W,
+    };
   }
 
   dispose(): void { this.renderer.dispose(); this.canvas.remove(); }
@@ -211,20 +230,18 @@ export class Hud3D {
     r.setScissorTest(false);
     r.clear();
     if (!d) return;
-    const W = this.canvas.width, H = this.canvas.height;
-    const sx = W / SCREEN_W, sy = H / SCREEN_H;
     for (const o of d.visible()) {
       if (!MODEL_CLASSES.has(o.type)) continue;
       const geo = o.props.get("SetGeometry")?.[0];
       if (typeof geo !== "string") continue;
       const m = this.model(geo);
       if (!m) continue;
-      this.one(o, m, sx, sy, H);
+      this.one(o, m);
     }
     r.setScissorTest(false);
   }
 
-  private one(o: DisplayObject, b: Built, sx: number, sy: number, H: number): void {
+  private one(o: DisplayObject, b: Built): void {
     const [x, y] = o.at, [w, h] = o.extent;
     if (w <= 0 || h <= 0) return;
     const axis = o.props.get("SetProcessRotationAxis");
@@ -247,14 +264,16 @@ export class Hud3D {
     root.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(b.obj);
     if (!box.isEmpty()) {
-      // fitted across (see the header); down by the game's aspect rule
-      const half = Math.max(Math.abs(box.min.x), Math.abs(box.max.x)) || 1;
-      const across = (w / 2) / half;                          // pixels per unit, across
-      const down = across * Math.max((4 / 3) * (h / w), MIN_DOWN);
+      // a fixed scale across (see the header); down by the game's aspect rule
+      const down = ACROSS * Math.max((4 / 3) * (h / w), MIN_DOWN);
       const mid = b.bar ? new THREE.Vector3().copy(b.bar.base).applyMatrix4(root.matrix).y : 0;
+      // the box's centre in canvas pixels; the camera spans the whole canvas
+      const { x: fx, y: fy, k } = this.frame;
+      const CW = this.canvas.width, CH = this.canvas.height;
+      const cx = fx + (x + w / 2) * k, cy = fy + (y + h / 2) * k;
       const c = this.camera;
-      c.left = -half; c.right = half;
-      c.top = mid + (h / 2) / down; c.bottom = mid - (h / 2) / down;
+      c.left = -cx / (k * ACROSS); c.right = (CW - cx) / (k * ACROSS);
+      c.top = mid + cy / (k * down); c.bottom = mid - (CH - cy) / (k * down);
       c.position.set(0, 0, box.max.z + 10); c.near = 0; c.far = box.max.z - box.min.z + 20;
       c.updateProjectionMatrix(); c.updateMatrixWorld();
       const amb = o.props.get("SetLightAmbient");
@@ -264,10 +283,8 @@ export class Hud3D {
       this.sun.position.copy(dir);
       const lc = o.props.get("SetLightColor");
       this.sun.color.setRGB(lc ? num(lc[0]) / 255 : 1, lc ? num(lc[1]) / 255 : 1, lc ? num(lc[2]) / 255 : 1);
-      const vx = Math.round(x * sx), vy = Math.round(H - (y + h) * sy), vw = Math.round(w * sx), vh = Math.round(h * sy);
-      this.renderer.setViewport(vx, vy, vw, vh);
-      this.renderer.setScissor(vx, vy, vw, vh);
-      this.renderer.setScissorTest(true);
+      this.renderer.setViewport(0, 0, CW, CH);
+      this.renderer.setScissorTest(false);
       this.renderer.render(this.scene, c);
     }
     this.scene.remove(root);

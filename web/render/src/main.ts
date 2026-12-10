@@ -92,7 +92,7 @@ function layout() {
   }
   camera.updateProjectionMatrix();
   hud?.place(renderer.domElement.getBoundingClientRect());
-  if (hud && hud3d) hud3d.place(hud.canvas.style);
+  if (hud && hud3d) hud3d.place(hud.canvas.style, renderer.domElement.getBoundingClientRect());
 }
 addEventListener("resize", layout);
 
@@ -159,6 +159,8 @@ function objectiveLine(e: PageEngine["engine"]): string {
   for (const o of m.objectives) n[o.state]++;
   return `mission objectives: ${n[1]} active, ${n[2]} done, ${n[3]} failed, ${n[0]} not started`;
 }
+// for test drivers: put the stand-in at a game position
+(globalThis as { dahTeleport?: unknown }).dahTeleport = (x: number, y: number, z: number) => { standIn?.pos.set(x, y, z); };
 const tick = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(tick.getDelta(), 0.1);
@@ -568,6 +570,7 @@ async function show() {
       lbox.appendChild(lab);
     }
     pageEngine = started;   // the switches exist now: the next frame sets them
+    (globalThis as { dahEngine?: unknown }).dahEngine = started?.engine;   // for test drivers
     if (started && group) {
       hud = new HudOverlay(group);
       hud3d = new Hud3D(group, new Materials(group), new TextureCache(group));
