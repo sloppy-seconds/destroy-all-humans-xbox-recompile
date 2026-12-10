@@ -49,7 +49,7 @@ for await (const line of createInterface({ input: createReadStream(trace) })) {
   if (skin === undefined) { n.notFarmSkin++; continue; }
   if (!name) { n.zeroName++; continue; }
   if (clipNames.get(skin)!.has(name)) n.nameInTable++; else { n.nameNotInTable++; continue; }
-  const i = inst.get(owner) ?? { skin, starts: new Map() };
+  const i: Inst = inst.get(owner) ?? { skin, starts: new Map() };
   if (!i.object) {
     const q = [f32(ow[8]), f32(ow[9]), f32(ow[10])];
     const hit = placed.find((x) => x.top!.index === skin && x.o.position.every((v, k) => Math.abs(v - q[k]) < 0.01));

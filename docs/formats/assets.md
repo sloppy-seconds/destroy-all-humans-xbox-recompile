@@ -509,6 +509,35 @@ models and on characters that are not placed in the level make up most of the re
 4,726 of the 4,758 starts through `0x0FAF70` are on one scene node; what it is has
 not been worked out.
 
+### Camera
+
+What the vertex programs do with the camera (read from their GLSL translation:
+`DAH_GPU_VSH_DUMP=<dir>` saves each program the GPU path compiles): clip = c36..c39 ×
+position, then divided by w, scaled by c2 and offset by c1 to the screen. So c36–c39
+are projection × view × the draw's own placement. For a draw placed without
+rotation:
+- c36 = fx × right;
+- c37 = fy × up;
+- c39 = forward;
+- the fourth column is that frame applied to (placement − eye).
+
+c28–c30 hold the camera's world matrix in most draws, but the terrain program does not
+read it.
+
+`web/assets/tools/camera-from-capture.ts` takes a capture with `DAH_SHOT_AT` (the log
+now says which flip each image is), `DAH_GPU_INPUT_LOG` and `DAH_GPU_INPUT_ALL`. For
+each image it writes the camera as JSON next to a copy of the image, under
+`game_files/captures/<group>/`. The eye is found from the terrain draws: each draw's
+first vertex finds its piece on the disc, the piece its placement.
+
+Farm at 130, 160 and 190 s: 260 of about 472 draws are unrotated, and 113 terrain draws
+give the same eye to within 0.0001. Vertical field of view 55.41°, aspect 4:3.
+
+The viewer's `?match=<image>` renders from that camera, with the game's frame over it
+(a slider) or beside it. The static scenery lines up with the game's frame: terrain,
+grass, fences, trees. Vehicles and people stand where the level places them, the
+player and the HUD are not drawn.
+
 ## Not yet known
 
 - **Objects**: the words at +0x04..+0x0C and after +0x28; the types with no `Lod`.

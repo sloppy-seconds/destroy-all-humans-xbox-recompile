@@ -577,6 +577,8 @@ static void shot_save_locked(const char *name)
     }
 }
 
+extern unsigned long dah_gpu_flips;
+
 static void shot_maybe_locked(void)
 {
     double t = now_s() - s_t0;
@@ -584,6 +586,8 @@ static void shot_maybe_locked(void)
         char name[64];
         snprintf(name, sizeof name, "shot%g", s_shot_at[s_shot_next]);
         s_shot_next++;
+        /* the flip count ties the image to per-draw logs (DAH_GPU_INPUT_ALL) */
+        fprintf(stderr, "[SHOT] %s at flip %lu\n", name, dah_gpu_flips);
         shot_save_locked(name);
     }
     while (s_loop_next < s_nloops && dah_route_loop() >= s_shot_loop[s_loop_next]) {

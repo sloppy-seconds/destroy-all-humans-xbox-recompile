@@ -16,6 +16,7 @@ game: `verify-blend.ts`). Open there: the terrain's blue-tinted vertex colours. 
 the game plays are captured per object and per skin (`clips-from-trace.ts`, "Which
 clip plays"): 25 of 84 placed skin objects in a 200 s run. Next: actors driven by the
 headless engine.
+Side by side with the game: `camera-from-capture.ts` and the viewer's `?match=` ("Camera").
 Tools: `web/assets/tools/inspect.ts`, `verify-gpu.ts`; captures with
 `DAH_SCENE_TRACE` (what the draw methods get), `DAH_GPU_INPUT_LOG` /
 `DAH_GPU_INPUT_ALL`; `DAH_LUA_TRACE` for binding calls.

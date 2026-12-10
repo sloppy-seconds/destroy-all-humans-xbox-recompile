@@ -2572,6 +2572,16 @@ static SDL_GPUShader *ddg_prog_shader(const Nv2aProgramBatch *pb)
         return NULL;
     }
     snprintf(src, sizeof src, "%s%s%s", ddg_prog_head, body, ddg_prog_tail);
+    {   /* Debug only: DAH_GPU_VSH_DUMP=<dir> saves each translated program's body. */
+        const char *dd = getenv("DAH_GPU_VSH_DUMP");
+        if (dd && *dd) {
+            char path[512];
+            FILE *f;
+            snprintf(path, sizeof path, "%s/%016llx.glsl", dd,
+                     (unsigned long long)pb->program_hash);
+            if ((f = fopen(path, "w"))) { fputs(body, f); fclose(f); }
+        }
+    }
     ubos = ddg_compile_ubos;
     ddg_compile_ubos = 1;
     if (ddg_compile(SDL_GPU_SHADERSTAGE_VERTEX, src, 0, &ddg_vsh[k].vs) && ddg_vsh[k].vs)

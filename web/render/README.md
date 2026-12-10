@@ -8,7 +8,10 @@ tx,ty,tz` sets the camera in game coordinates, `?t=` freezes the animation clock
 `?clip=` offsets which clip each skin plays (and ignores a capture). A skin plays the
 clip the game was seen playing on it, or on its kind, when the dev server serves
 `captures/<group>.clips.json` from the disc folder (`web/assets/tools/clips-from-trace.ts`);
-otherwise one of its clips. Reads the player's own disc; holds no game data.
+otherwise one of its clips. `?match=<shot>` renders from the game's camera for a
+screenshot in `captures/<group>/` (`web/assets/tools/camera-from-capture.ts`), with the
+game's frame over the view (slider) or beside it. Reads the player's own disc; holds
+no game data.
 
 ```
 npm install

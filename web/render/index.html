@@ -25,10 +25,13 @@
   <div><select id="group"></select>
     <select id="mode"><option value="level">level</option><option value="mesh">meshes</option><option value="terrain">terrain pieces</option><option value="places">placements</option><option value="textures">textures</option></select></div>
   <label><input type="checkbox" id="lit" checked> vertex colour / lighting</label>
+  <div id="matchui" style="display:none">game frame <input type="range" id="mix" min="0" max="100" value="50">
+    <label><input type="checkbox" id="side"> side by side</label></div>
   <div id="list"></div>
   <div id="status"></div>
 </div>
 <div id="textures"></div>
+<img id="gameshot" alt="" style="position:absolute; pointer-events:none; z-index:1">
 <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

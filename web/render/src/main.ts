@@ -40,11 +40,51 @@ const world = new THREE.Group();
 world.rotation.x = -Math.PI / 2;
 scene.add(world);
 
-addEventListener("resize", () => {
-  camera.aspect = innerWidth / innerHeight;
+// ?match=<shot>: the game's camera and frame from a capture (web/assets/tools/
+// camera-from-capture.ts, served from the disc folder's captures/<group>/), the
+// view sized to the game's 4:3 with the game's image over it
+const matchName = new URLSearchParams(location.search).get("match");
+let matching = false;
+function layout() {
+  if (!matching) {
+    camera.aspect = innerWidth / innerHeight;
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.domElement.style.position = "";
+  } else {
+    const side = ($("side") as HTMLInputElement).checked;
+    const aw = side ? innerWidth / 2 : innerWidth;
+    const w = Math.min(aw, innerHeight * 4 / 3), h = w * 3 / 4;
+    const left = side ? aw - w : (innerWidth - w) / 2, top = (innerHeight - h) / 2;
+    camera.aspect = 4 / 3;
+    renderer.setSize(w, h);
+    Object.assign(renderer.domElement.style, { position: "absolute", left: `${left}px`, top: `${top}px` });
+    const img = $("gameshot") as HTMLImageElement;
+    Object.assign(img.style, { left: `${side ? aw : left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px`,
+      opacity: side ? "1" : String(Number(($("mix") as HTMLInputElement).value) / 100) });
+  }
   camera.updateProjectionMatrix();
-  renderer.setSize(innerWidth, innerHeight);
-});
+}
+addEventListener("resize", layout);
+
+async function applyMatch(path: string): Promise<boolean> {
+  if (!matchName) return false;
+  const base = `/disc/captures/${path}/`;
+  const cam = await fetch(base + matchName + ".json").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (!cam) { status(`no capture ${base}${matchName}.json`); return false; }
+  const g2t = (v: number[]) => new THREE.Vector3(v[0], v[2], -v[1]);  // world rotated -90 deg about x
+  camera.position.copy(g2t(cam.eye));
+  camera.up.copy(g2t(cam.up));
+  camera.lookAt(g2t(cam.eye.map((x: number, i: number) => x + cam.forward[i])));
+  camera.fov = 2 * Math.atan(1 / cam.fy) * 180 / Math.PI;
+  camera.near = 0.1; camera.far = 5000;
+  controls.enabled = false;
+  matching = true;
+  ($("gameshot") as HTMLImageElement).src = base + cam.image;
+  $("matchui").style.display = "block";
+  layout();
+  return true;
+}
+for (const id of ["mix", "side"]) $(id).addEventListener("input", layout);
 // skins playing a clip: each frame, every track sets its bone's local transform
 const animators: { bones: Map<number, THREE.Bone>; clip: Clip; phase: number }[] = [];
 const fixedT = Number(new URLSearchParams(location.search).get("t") ?? NaN);
@@ -60,7 +100,8 @@ renderer.setAnimationLoop(() => {
       if (tr.rot.length) b.quaternion.fromArray(sampleRot(tr.rot, f)).normalize();
     }
   }
-  controls.update(); renderer.render(scene, camera);
+  if (!matching) controls.update();
+  renderer.render(scene, camera);
 });
 
 let disc: Disc | null = null;
@@ -193,7 +234,7 @@ async function show() {
       }
     }
     world.updateMatrixWorld(true);
-    frame(world);
+    if (!(await applyMatch(path))) frame(world);
     status(`${path}: ${os.length} objects, ${no} drawn (${nskip} not decoded yet); ` +
            `${ps.length} placement entries: ${nt} terrain pieces, ${ni} instance sets` +
            (nm ? `, ${nm} meshes` : "") + (nx ? `; ${nx} not drawn (orange markers)` : "") +
