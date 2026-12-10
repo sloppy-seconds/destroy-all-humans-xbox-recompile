@@ -15,8 +15,9 @@
 // The camera is the first shot until an event of kind 0xF4356EC8 names another
 // shot's track; it stays on that one until the next such event (in both of the
 // farm's records the first shot is the one the events never name first). Other
-// event kinds (0xD890A634, whose values are not string-table keys; 0xCE0418E9,
-// 0xCB7A9E63, 0xD46275DF) are not interpreted.
+// event kinds: 0xD890A634 plays a sound cue, its value the cue's name CRC (every one
+// in the farm's opening names a cue of the audio group, web/assets/src/audio.ts);
+// 0xCE0418E9, 0xCB7A9E63 and 0xD46275DF are not interpreted.
 //
 // A track: +0x00 the node's descriptor (its name at +4, its model's `lod` at +0x14);
 // +0x04 its last key's time, in seconds; +0x08 a CRC, not resolved; +0x0C position
@@ -39,6 +40,8 @@ import type { Entry } from "./dir.ts";
 import { unpackQuat, type PosKey, type RotKey } from "./anim.ts";
 
 export const T_CINEMATIC = 0x1a8f3d2d;
+/** the event kind that plays a sound cue */
+export const EV_SOUND = 0xd890a634;
 /** the event kind that cuts to a shot */
 const CUT = 0xf4356ec8;
 
@@ -71,6 +74,8 @@ export interface Cinematic {
   readonly shots: Shot[];
   /** camera cuts: from `frame` on, the shot whose track has this node name */
   readonly cuts: { frame: number; node: number }[];
+  /** sound cues to start: at `frame`, the cue named `cue` */
+  readonly sounds: { frame: number; cue: number }[];
 }
 
 /** the shot in use at `frame` */
@@ -166,6 +171,8 @@ export function readCinematic(g: Group, p: Pointers, name: number): Cinematic | 
       if (t) shots.push({ track: t, roll: scalars(sl.block, o + 4), fov: scalars(sl.block, o + 12) });
     }
   }
-  const cuts = events(e.block, e.offset + 0x24).filter((x) => x.kind === CUT).map((x) => ({ frame: x.frame, node: x.value }));
-  return { name: name >>> 0, length, tracks, shots, cuts };
+  const own = events(e.block, e.offset + 0x24);
+  const cuts = own.filter((x) => x.kind === CUT).map((x) => ({ frame: x.frame, node: x.value }));
+  const sounds = own.filter((x) => x.kind === EV_SOUND).map((x) => ({ frame: x.frame, cue: x.value }));
+  return { name: name >>> 0, length, tracks, shots, cuts, sounds };
 }

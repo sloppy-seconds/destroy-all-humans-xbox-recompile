@@ -15,6 +15,8 @@ import { HudOverlay, type RadarView } from "./hud.ts";
 import { Hud3D } from "./hud3d.ts";
 import { StringTable } from "../../assets/src/strings.ts";
 import { readRegions } from "../../assets/src/regions.ts";
+import { GameAudio, type Playing } from "./audio.ts";
+import type { CallRecord } from "../../headless/src/engine.ts";
 import { readCinematic, shotAt, sampleScalar, EV_SET_ANIM, EV_HIDE, EV_UNHIDE, type Cinematic, type CinTrack } from "../../assets/src/cinematic.ts";
 import { Pointers } from "../../assets/src/reloc.ts";
 import { stringCrc } from "../../headless/src/crc.ts";
@@ -262,6 +264,8 @@ function cinematicNamed(name: string): Cinematic | undefined {
 }
 const gv = (x: number, y: number, z: number) => new THREE.Vector3(x, z, -y);   // game -> viewer
 /** drive the camera and markers from the playing cinematic; false when none plays */
+/** the cinematic whose sound events have been played up to `cinSoundFrame` */
+let cinSoundsOf: unknown = null, cinSoundFrame = -1;
 function playCinematic(): boolean {
   const e = pageEngine?.engine;
   const p = e?.cin.playing;
@@ -272,6 +276,10 @@ function playCinematic(): boolean {
     return false;
   }
   const t = e.time - p.started, frame = t * 60;
+  // its sound events, each once, as the frames pass them
+  if (cinSoundsOf !== p) { cinSoundsOf = p; cinSoundFrame = -1; }
+  if (audio) for (const s of c.sounds) if (s.frame > cinSoundFrame && s.frame <= frame) audio.play(s.cue);
+  cinSoundFrame = frame;
   const shot = shotAt(c, frame);
   const cam = shot?.track;
   if (cam && cam.pos.length && cam.rot.length) {
@@ -317,6 +325,41 @@ function playCinematic(): boolean {
 }
 
 let disc: Disc | null = null;
+/** the disc's sounds (src/audio.ts), once the disc is open */
+let audio: GameAudio | null = null;
+/** what the level's scripts started that runs until stopped: ambient loops, the
+ *  music one-shot; stopped when the level changes */
+let levelSounds: Playing[] = [];
+let musicOneShot: Playing | null = null;
+/** the scripts' sound calls, as the engine logs them (src/engine.ts onCall). A name is
+ *  a cue's name; its CRC finds the cue. Played without position. */
+function soundCall(r: CallRecord): void {
+  if (!audio) return;
+  const name = typeof r.args[0] === "string" ? r.args[0] : undefined;
+  switch (r.key) {
+    case "sound.PlayUnattached":
+      if (name) audio.play(stringCrc(name));
+      break;
+    case "sound.AddNonPositionalAmbient": {
+      const p = name && audio.play(stringCrc(name), { loop: true });
+      if (p) levelSounds.push(p);
+      break;
+    }
+    case "dynamicMusic.PlayOneShot":
+      musicOneShot?.stop();
+      musicOneShot = name ? audio.play(stringCrc(name)) : null;
+      break;
+    case "dynamicMusic.StopOneShot":
+      musicOneShot?.stop(); musicOneShot = null;
+      break;
+  }
+}
+function stopLevelSounds(): void {
+  for (const p of levelSounds) p.stop();
+  levelSounds = [];
+  musicOneShot?.stop(); musicOneShot = null;
+  audio?.stopAll();
+}
 let group: Group | null = null;
 /** the level's trigger regions, for the engine's objectives (none when the group has none) */
 const regionsOf = (g: Group | null) => { try { return g ? readRegions(g) : undefined; } catch { return undefined; } };
@@ -502,7 +545,8 @@ async function show() {
     let started: PageEngine | null = null;
     if (useEngine) {
       status(`${path}: starting the headless engine...`);
-      started = await startEngine(path, keyboardPad ? () => keyboardPad.state() : undefined, (regions = regionsOf(group)), (n) => cinematicNamed(n)?.length).catch((e) => { status(`engine: ${e}`); return null; });
+      stopLevelSounds();
+      started = await startEngine(path, keyboardPad ? () => keyboardPad.state() : undefined, (regions = regionsOf(group)), (n) => cinematicNamed(n)?.length, soundCall).catch((e) => { status(`engine: ${e}`); return null; });
     }
     if (gen !== showGen) return;
     const lbox = $("layers");
@@ -618,6 +662,7 @@ async function show() {
 
 async function start(d: Disc) {
   disc = d;
+  void GameAudio.open(d).then((a) => { audio = a; (globalThis as { dahAudio?: GameAudio | null }).dahAudio = a; });
   const sel = $("group") as HTMLSelectElement;
   sel.innerHTML = d.groups.map((g) => `<option>${g}</option>`).join("");
   await show();

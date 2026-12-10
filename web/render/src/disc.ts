@@ -7,6 +7,10 @@ export interface Disc {
   /** group paths under blocks/, e.g. "sites/farm" */
   readonly groups: string[];
   open(path: string): Promise<Group>;
+  /** `length` bytes of a file under the disc folder, from `start` */
+  range(path: string, start: number, length: number): Promise<Uint8Array>;
+  /** a whole file under the disc folder */
+  read(path: string): Promise<Uint8Array>;
 }
 
 const GROUPS = ["sites/farm", "sites/union", "sites/rockwell", "sites/capitol", "sites/santa", "sites/area42",
@@ -25,7 +29,12 @@ export async function servedDisc(): Promise<Disc | null> {
     const r = await fetch(`/disc/blocks/${g}/${g.split("/")[1]}.dir`, { method: "HEAD" });
     if (r.ok) groups.push(g);
   }
-  return { groups, open: (p) => openWith(p, read) };
+  const range = async (p: string, start: number, length: number) => {
+    const r = await fetch("/disc/" + p, { headers: { Range: `bytes=${start}-${start + length - 1}` } });
+    if (r.status !== 206) throw new Error(`${p}: no range (${r.status})`);
+    return new Uint8Array(await r.arrayBuffer());
+  };
+  return { groups, open: (p) => openWith(p, read), range, read };
 }
 
 export function pickedDisc(files: FileList): Disc {
@@ -40,8 +49,13 @@ export function pickedDisc(files: FileList): Disc {
     if (!f) throw new Error(`${p} not in the picked folder`);
     return new Uint8Array(await f.arrayBuffer());
   };
+  const range = async (p: string, start: number, length: number) => {
+    const f = byPath.get(p);
+    if (!f) throw new Error(`${p} not in the picked folder`);
+    return new Uint8Array(await f.slice(start, start + length).arrayBuffer());
+  };
   const groups = GROUPS.filter((g) => byPath.has(`blocks/${g}/${g.split("/")[1]}.dir`));
-  return { groups, open: (p) => openWith(p, read) };
+  return { groups, open: (p) => openWith(p, read), range, read };
 }
 
 async function openWith(path: string, read: (p: string) => Promise<Uint8Array>): Promise<Group> {

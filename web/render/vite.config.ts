@@ -16,6 +16,18 @@ function disc(): Plugin {
         const f = join(root, rel);
         if (!f.startsWith(root) || !existsSync(f) || !statSync(f).isFile()) return next();
         res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Accept-Ranges", "bytes");
+        // one byte range (the audio's streamed sounds are read a block at a time)
+        const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
+        const size = statSync(f).size;
+        if (m && +m[1] <= +m[2] && +m[1] < size) {
+          const start = +m[1], end = Math.min(+m[2], size - 1);
+          res.statusCode = 206;
+          res.setHeader("Content-Range", `bytes ${start}-${end}/${size}`);
+          res.setHeader("Content-Length", String(end - start + 1));
+          createReadStream(f, { start, end }).pipe(res);
+          return;
+        }
         createReadStream(f).pipe(res);
       });
       // the extracted scripts (game_files/scripts, tools/lua_decompile.sh), listed for

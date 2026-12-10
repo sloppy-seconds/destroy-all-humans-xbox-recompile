@@ -3,7 +3,7 @@
 // (served under /disc/scripts/, listed at /disc-scripts). The viewer reads its state;
 // for now, which layers are started.
 
-import { Engine } from "../../headless/src/engine.ts";
+import { Engine, type CallRecord } from "../../headless/src/engine.ts";
 import { MapScriptSource } from "../../headless/src/scripts.ts";
 import { createVM } from "../../lua4/src/index.ts";
 import type { RawPad } from "../../headless/src/systems/input.ts";
@@ -18,9 +18,10 @@ export interface PageEngine {
 /** Load `group`'s scripts and enter it, or null when none are served. `pad` is
  *  port 1's state, read once a frame (the keyboard, src/pad.ts). `regions` are the
  *  level's trigger boxes, which objectives test the player against; `cinematicLength`
- *  a cinematic's length from the level data, by name. */
+ *  a cinematic's length from the level data, by name; `onCall` sees every binding
+ *  call the scripts make (the viewer plays the sound calls, src/audio.ts). */
 export async function startEngine(group: string, pad?: () => RawPad, regions?: ReadonlyMap<number, RegionBox>,
-  cinematicLength?: (name: string) => number | undefined): Promise<PageEngine | null> {
+  cinematicLength?: (name: string) => number | undefined, onCall?: (r: CallRecord) => void): Promise<PageEngine | null> {
   const list: string[] = await fetch("/disc-scripts").then((r) => (r.ok ? r.json() : [])).catch(() => []);
   const mine = list.filter((p) => p.toLowerCase().startsWith(group.toLowerCase() + "/"));
   if (!mine.length) return null;
@@ -37,6 +38,7 @@ export async function startEngine(group: string, pad?: () => RawPad, regions?: R
     pad: pad ? (port) => (port === 0 ? pad() : undefined) : undefined,
     regions: () => regions,
     cinematicLength: (_g, n) => cinematicLength?.(n),
+    logger: onCall,
   });
   await engine.enter(group);
   const dt = 1 / 30;

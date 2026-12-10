@@ -653,3 +653,19 @@ player and the HUD are not drawn.
 - **Blending**: the opaque and cutout draws the game blends; where flag `0x100`
   becomes ONE/ONE in the code.
 - The stride-20 layout, slot words 4, 5 and 8, the 6 oddly sized textures.
+
+## Audio
+
+The audio group (`blocks/audio/e`) holds every sound; levels hold none. Reader and
+decoder: `web/assets/src/audio.ts`.
+
+| type | what |
+|---|---|
+| `0x1520E7AF` cue | named by the CRC of the name scripts and cinematics pass. `+0x04` its sound list (pointers, at `+0x10`), `+0x0A` a volume percentage, `+0x0B` sound count << 2 |
+| `0xDCC321D2` sound | `+0x04` i16 gain in hundredths of a dB, `+0x06` sample rate, `+0x14` channels, `+0x20` wave CRC, `+0x28` wave length |
+| `0x270248B1` wave | Xbox ADPCM: per channel per 36-byte block, a 4-byte header (i16 sample, u8 step index) and 64 codes; stereo interleaves the codes in 4-byte runs |
+
+185 waves are in the resident package; 5,208 are raw blocks of `soundstr.pkg`, one
+per block, read by byte range. All 3,291 cues resolve: 5,729 sounds, every wave
+present and its length matching the sound's. Cinematic event kind `0xD890A634` plays
+the cue its value names.
