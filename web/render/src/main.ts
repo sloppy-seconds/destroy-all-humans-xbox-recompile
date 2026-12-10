@@ -163,6 +163,7 @@ renderer.setAnimationLoop(() => {
   if (!matching && !following()) controls.update();
   renderer.render(scene, camera);
   hud?.draw(hudOn() ? pageEngine?.engine.display : undefined);
+  hud?.effects(hudOn() ? pageEngine?.engine.display : undefined, renderer.domElement);
 });
 
 let disc: Disc | null = null;
@@ -221,7 +222,7 @@ async function show() {
   if (!disc) return;
   const gen = ++showGen;
   pageEngine = null;
-  hud?.dispose(); hud = null;
+  hud?.dispose(); hud = null; renderer.domElement.style.filter = "";
   clear();
   const path = ($("group") as HTMLSelectElement).value;
   status(`reading ${path}...`);

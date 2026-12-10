@@ -53,6 +53,17 @@ export const SUBCLASS_NATIVES: ReadonlySet<string> = new Set([
   "SetMaterialBlips", "SetItemRange", "IsLoaded",
 ]);
 
+/** a key table registered by gui.display.RegisterKeyTable (0x0FCFF0): keys sorted by time,
+ *  each [time, 1 / (time - previous time) (0 for the first), ...values] */
+export interface Curve { keys: number[][] }
+
+/** a running animation (0x0FC6D0): phase 0..1 advanced by rate * dt; at an end the
+ *  rate reverses (0x060C10), or stops when `left` is 1; `left` counts down (0: forever) */
+export interface Anim { curve: Curve; rate: number; phase: number; left: number }
+
+/** no value at this key: keep the current one (FLT_MAX, 0x225C2C) */
+export const KEEP = 3.4028234663852886e38;
+
 export interface DisplayObject {
   name: string; crc: number; type: string; table: Table; handler: Value;
   parent?: DisplayObject; children: DisplayObject[];
@@ -63,7 +74,20 @@ export interface DisplayObject {
   at: [number, number]; extent: [number, number];
   /** the class natives' last arguments, by name */
   props: Map<string, Value[]>;
+  /** Image / Text colours (0..1; top edge = start, bottom = end) and opacity: 0.5, 1 */
+  colourStart: [number, number, number]; colourEnd: [number, number, number]; opacity: number;
+  /** the source material's name (the first set is kept, 0x1000C0) and texel rectangle
+   *  [x, y, w, h] (w, h below 1: a fraction of the texture; undefined: all of it) */
+  material?: string; source?: [number, number, number?, number?];
+  /** Text: SetText's string, SetFont's name, AlignText (0 left, 1 centre (default),
+   *  2 right), VerticalAlignText (0 top, 1 middle, 2 bottom) */
+  text?: string; font?: string; align: number; valign: number;
+  barValue: number;
+  scaleAnim?: Anim; translationAnim?: Anim; colourAnimStart?: Anim; colourAnimEnd?: Anim;
 }
+
+const ALIGN_H: Record<number, number> = { 0xBA190163: 0, 0xC67BE434: 1, 0xE2DDD72B: 2 };
+const ALIGN_V: Record<number, number> = { 0x239B3316: 0, 0xC67BE434: 1, 0x5270B6BD: 2 };
 
 const F_ACTIVATE_WITH_PARENT = 0x80, F_PROCESS = 0x100;
 
@@ -75,7 +99,75 @@ export class GuiDisplay implements System {
   private draining = false;
   private readonly host: Host;
   private readonly ms: () => number;
+  /** the key tables: two values (scale, translation) and colours (0x258424, +0x10) */
+  readonly curves2 = new Map<number, Curve>();
+  readonly curvesColour = new Map<number, Curve>();
+  private lastMs = -1;
   constructor(host: Host, ms: () => number) { this.host = host; this.ms = ms; }
+
+  /** 0x0FCBA0 / 0x0FCD60: keys from a table of tables; a key's time must be later than
+   *  the previous one's, or it is dropped */
+  private registerKeys(kind: number, name: string, t: Value): void {
+    if (!isTable(t)) return;
+    const vm = this.host.vm;
+    const colour = kind === 0xC908780F;
+    if (!colour && kind !== 0xB1C041A3) return;
+    const keys: number[][] = [];
+    for (let i = 1; ; i++) {
+      const k = vm.get(t, i);
+      if (!isTable(k)) break;
+      const at = (j: number) => { const v = vm.get(k, j); return typeof v === "number" ? v : undefined; };
+      const time = at(1) ?? 0;
+      const prev = keys[keys.length - 1];
+      if (prev && !(prev[0] < time)) continue;
+      const inv = prev ? Math.fround(1 / (time - prev[0])) : 0;
+      if (colour) {
+        const c = (j: number) => { const v = at(j); return v === undefined ? KEEP : Math.fround(v * (1 / 255)); };
+        keys.push([time, inv, c(2), c(3), c(4), at(5) ?? KEEP]);
+      } else keys.push([time, inv, at(2) ?? 0, at(3) ?? 0]);
+    }
+    (colour ? this.curvesColour : this.curves2).set(stringCrc(name) >>> 0, { keys });
+  }
+
+  /** 0x060740 / 0x0FA330: the value at `phase`, linear between keys */
+  static sample(c: Curve, phase: number): number[] {
+    const ks = c.keys;
+    if (!ks.length) return [];
+    if (ks[0][0] < phase) {
+      for (let i = 1; i < ks.length; i++) {
+        if (phase <= ks[i][0]) {
+          const f = (phase - ks[i - 1][0]) * ks[i][1];
+          return ks[i].slice(2).map((v, j) => {
+            const a = ks[i - 1][2 + j];
+            return a === KEEP || v === KEEP ? KEEP : a + (v - a) * f;
+          });
+        }
+      }
+      return ks[ks.length - 1].slice(2);
+    }
+    return ks[0].slice(2);
+  }
+
+  /** 0x060C10: advance; false when the animation is stopped (rate 0) */
+  static advance(a: Anim, dt: number): number[] | undefined {
+    if (a.rate === 0) return undefined;
+    a.phase += dt * a.rate;
+    if (a.phase > 1 || a.phase < 0) {
+      a.phase = a.phase > 1 ? 1 : 0;
+      a.rate = a.left === 1 ? 0 : -a.rate;
+      if (a.left !== 0) a.left--;
+    }
+    return GuiDisplay.sample(a.curve, a.phase);
+  }
+
+  /** 0x0FC6D0: (name, duration = 0.5, mode = 2) */
+  private anim(table: Map<number, Curve>, name: string, a: Value[], from: number): Anim | undefined {
+    const c = table.get(stringCrc(name) >>> 0);
+    if (!c) return undefined;
+    const dur = typeof a[from] === "number" ? a[from] as number : 0.5;
+    const left = typeof a[from + 1] === "number" ? Math.trunc(a[from + 1] as number) : 2;
+    return { curve: c, rate: Math.fround(1 / dur), phase: 0, left };
+  }
 
   bindings(): Record<string, Impl> {
     return {
@@ -84,6 +176,10 @@ export class GuiDisplay implements System {
         return top ? this.run(top, str(a[0]) ?? "", a.slice(1)) : this.callRemote(a);
       },
       "gui.display.CallRemote": (a) => this.callRemote(a),
+      "gui.display.RegisterKeyTable": (a) => {
+        this.registerKeys(stringCrc(str(a[0]) ?? "") >>> 0, str(a[1]) ?? "", a[2]);
+        return [];
+      },
       // 0x0FE7C0: the display settings ([0x250E60] +0x228, +0x22C), the back buffer
       "gui.display.GetScreenSize": () => [SCREEN_W, SCREEN_H],
     };
@@ -112,6 +208,8 @@ export class GuiDisplay implements System {
       children: [], active: false, flags: 0xE1, timer: 0,
       size: [0, 0], pos: [0, 0], scale: [1, 1], translation: [0, 0], at: [0, 0], extent: [0, 0],
       props: new Map(),
+      colourStart: [0.5, 0.5, 0.5], colourEnd: [0.5, 0.5, 0.5], opacity: 1,
+      align: type === "Text" || type === "TextWrap" ? 1 : 0, valign: 0, barValue: 1,
     };
     if (parent && !parent.parent) o.flags &= ~F_ACTIVATE_WITH_PARENT;
     for (let e = vm.next(t, undefined); e; e = vm.next(t, e[0])) {
@@ -197,14 +295,22 @@ export class GuiDisplay implements System {
         if (o.active) this.post(o, 7);
         return [];
       }
+      // SetScale / SetTranslation(name, duration, mode): a key table (a number is looked
+      // up as a name too, and is not one); with no argument: back to 1 / 0
       case 0xF562B583:                                                      // SetScale
-        o.props.set("SetScale", a);
-        if (a.length && typeof a[0] === "string") return [];                // animated: not modelled
-        o.scale = [1, 1]; if (o.active) this.post(o, 7); return [];
+        if (a[0] !== undefined && a[0] !== null) {
+          const an = this.anim(this.curves2, str(a[0]) ?? String(a[0]), a, 1);
+          if (an) o.scaleAnim = an;
+          return [];
+        }
+        o.scaleAnim = undefined; o.scale = [1, 1]; if (o.active) this.post(o, 7); return [];
       case 0xA5331C65:                                                      // SetTranslation
-        o.props.set("SetTranslation", a);
-        if (a.length && typeof a[0] === "string") return [];
-        o.translation = [0, 0]; if (o.active) this.post(o, 7); return [];
+        if (a[0] !== undefined && a[0] !== null) {
+          const an = this.anim(this.curves2, str(a[0]) ?? String(a[0]), a, 1);
+          if (an) o.translationAnim = an;
+          return [];
+        }
+        o.translationAnim = undefined; o.translation = [0, 0]; if (o.active) this.post(o, 7); return [];
       case 0xC2888755: {                                                    // SetFlag
         const h = stringCrc(str(a[0]) ?? "") >>> 0;
         const bit = h === 0x304B6C7C ? 0x100 : h === 0x2CA50047 ? 1 : h === 0x2F07D8C0 ? 0x400
@@ -215,12 +321,51 @@ export class GuiDisplay implements System {
       case 0xCE90E478: o.timer = this.ms() + Math.trunc(Math.fround(n(0) * 1000)); return [];
       case 0xCB1AE0F4: o.timer = 0; return [];
     }
+    // a Container has the base natives only (0x0F99F0); for the other classes the
+    // class natives below are modelled by name, and a function of the same name in the
+    // object's own table is taken to mean the class has no such native
+    if (o.type === "Container" || isFunc(this.host.vm.get(o.table, func))) return undefined;
+    const v = this.visualNative(o, func, a);
+    if (v) return v;
     if (SUBCLASS_NATIVES.has(func)) {
       if (func === "IsLoaded") return [1];
       o.props.set(func, a);
       return [];
     }
     return undefined;
+  }
+
+  /** the Image (0x100480) and Text (0x101A00) natives: colours (0..255 -> 0..1,
+   *  0x0F87A0), opacity, colour animations, source, text */
+  private visualNative(o: DisplayObject, func: string, a: Value[]): Value[] | undefined {
+    const rgb = (): [number, number, number] =>
+      [0, 1, 2].map((i) => Math.fround((num(a[i]) ?? 0) * (1 / 255))) as [number, number, number];
+    const textual = o.type === "Text" || o.type === "TextWrap";
+    switch (func) {
+      case "SetColor": o.colourStart = rgb(); o.colourEnd = [...o.colourStart]; break;
+      case "SetColorStart": o.colourStart = rgb(); break;
+      case "SetColorEnd": o.colourEnd = rgb(); break;
+      case "SetOpacity": o.opacity = num(a[0]) ?? 0; break;
+      case "SetColorAnim": {
+        const n = str(a[0]);
+        if (n === undefined) { o.colourAnimStart = o.colourAnimEnd = undefined; break; }
+        o.colourAnimStart = this.anim(this.curvesColour, n + ".start", a, 1);
+        o.colourAnimEnd = this.anim(this.curvesColour, n + ".end", a, 1);
+        break;
+      }
+      case "SetSource":
+        o.material ??= str(a[0]);
+        o.source = [num(a[1]) ?? 0, num(a[2]) ?? 0, num(a[3]), num(a[4])];
+        break;
+      case "SetText": if (!textual) return undefined; o.text = typeof a[0] === "number" ? String(a[0]) : str(a[0]); break;
+      case "SetFont": if (!textual) return undefined; o.font = str(a[0]); break;
+      case "AlignText": o.align = ALIGN_H[stringCrc(str(a[0]) ?? "") >>> 0] ?? o.align; break;
+      case "VerticalAlignText": o.valign = ALIGN_V[stringCrc(str(a[0]) ?? "") >>> 0] ?? o.valign; break;
+      case "SetBarValue": o.barValue = num(a[0]) ?? 0; break;
+      default: return undefined;
+    }
+    o.props.set(func, a);
+    return [];
   }
 
   /** 0x0F9350 */
@@ -293,7 +438,25 @@ export class GuiDisplay implements System {
         walk(o);
         return;
       }
-      case 8:
+      case 8: {
+        const dt = this.dt;
+        if (o.scaleAnim) {
+          const v = GuiDisplay.advance(o.scaleAnim, dt);
+          if (v) { o.scale = [v[0], v[1]]; this.event(o, 7); }
+        }
+        if (o.translationAnim) {
+          const v = GuiDisplay.advance(o.translationAnim, dt);
+          if (v) { o.translation = [v[0], v[1]]; this.event(o, 7); }
+        }
+        // 0x100790: each value at or below 1 replaces the colour / opacity
+        for (const [an, which] of [[o.colourAnimStart, "start"], [o.colourAnimEnd, "end"]] as const) {
+          const v = an && GuiDisplay.advance(an, dt);
+          if (!v) continue;
+          const c = which === "start" ? o.colourStart : o.colourEnd;
+          for (let i = 0; i < 3; i++) if (v[i] <= 1) c[i] = v[i];
+          if (v[3] <= 1) o.opacity = v[3];
+        }
+      }
         if (o.timer !== 0 && o.timer < this.ms()) { o.timer = 0; this.handler(o, 14); }
         if (o.flags & F_PROCESS) this.handler(o, 8);
         return;
@@ -307,10 +470,15 @@ export class GuiDisplay implements System {
     try { this.host.callLua(f, [this.gd(), o.table], 0, "Init"); } finally { this.running.pop(); }
   }
 
+  private dt = 0;
+
   /** per frame, after the input objects: event 8 to every active object */
   tick(): void {
     const r = this.root;
     if (!r) return;
+    const now = this.ms();
+    this.dt = this.lastMs < 0 ? 0 : (now - this.lastMs) / 1000;
+    this.lastMs = now;
     const walk = (o: DisplayObject) => {
       if (!o.active) return;
       this.post(o, 8);
@@ -328,5 +496,5 @@ export class GuiDisplay implements System {
     return out;
   }
 
-  reset(): void { this.root = undefined; this.running.length = 0; this.queue.length = 0; }
+  reset(): void { this.curves2.clear(); this.curvesColour.clear(); this.lastMs = -1; this.root = undefined; this.running.length = 0; this.queue.length = 0; }
 }

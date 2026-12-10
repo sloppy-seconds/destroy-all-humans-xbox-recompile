@@ -4,17 +4,19 @@
 // docs/formats/assets.md, "Fonts").
 //
 // What is drawn, by class (the table's `type`):
-//   Image            its SetSource material, cropped to the source rectangle
-//                    (x, y, w, h in texels; w or h below 1 a fraction of the texture;
-//                    0x100110), tinted by its colour (0..255, 0x0F87A0) and opacity
+//   Image            one quad (0x0F89A0): its source material cropped to the source
+//                    rectangle (texels; w or h below 1 a fraction of the texture;
+//                    0x100110), times a vertical gradient from the start colour (top)
+//                    to the end colour (bottom), default 0.5, and the opacity; with
+//                    no material, a solid quad of those colours
 //   Text, TextWrap   SetText in its SetFont font ("#key": the string table's text,
-//                    web/assets/src/strings.ts), aligned by AlignText (0x101A00:
-//                    0 left, 1 centre, 2 right); vertical alignment is not yet read
-//                    (drawn from the top); TextWrap is not wrapped yet
+//                    web/assets/src/strings.ts), coloured the same way; AlignText
+//                    (0x101A00: 0 left, 1 centre (default), 2 right); vertical
+//                    alignment by the same names SetPos uses (inferred); TextWrap
+//                    wraps greedily at word breaks (the game's wrap rule not read)
 //   Bar              its source, cropped to SetBarValue's fraction of the width
 //   everything else  an outline of its box when "frames" is on: the classes that draw
 //                    models (3D, the HUD's 3D read-outs) stay empty frames by design
-// Defaults not read from the game: colour white, opacity 1.
 
 import type { Group } from "../../assets/src/group.ts";
 import type { Entry } from "../../assets/src/dir.ts";
@@ -27,11 +29,6 @@ import { pixelFormat, textureData, decodeLevel, levels } from "../../assets/src/
 import type { DisplayObject, GuiDisplay } from "../../headless/src/systems/display.ts";
 import { SCREEN_W, SCREEN_H } from "../../headless/src/systems/display.ts";
 
-const ALIGN: Record<number, number> = { 0xBA190163: 0, 0xC67BE434: 1, 0xE2DDD72B: 2 };
-
-type Value = unknown;
-const num = (v: Value, d: number) => (typeof v === "number" ? v : d);
-const s = (v: Value) => (typeof v === "string" ? v : undefined);
 
 export class HudOverlay {
   readonly canvas: HTMLCanvasElement;
@@ -64,7 +61,7 @@ export class HudOverlay {
     });
   }
 
-  dispose(): void { this.canvas.remove(); }
+  dispose(): void { this.canvas.remove(); this.svg?.remove(); }
 
   private material(name: string): Entry | undefined { return this.g.find(T.material, stringCrc(name) >>> 0); }
 
@@ -96,18 +93,30 @@ export class HudOverlay {
     return f;
   }
 
-  /** draw `src` (sx, sy, sw, sh) to (dx, dy, dw, dh), multiplied by rgb and alpha */
-  private blit(src: CanvasImageSource, sx: number, sy: number, sw: number, sh: number,
-    dx: number, dy: number, dw: number, dh: number, rgb: [number, number, number], alpha: number): void {
-    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || alpha <= 0) return;
+  /** draw `src` (sx, sy, sw, sh) to (dx, dy, dw, dh), multiplied by a vertical colour
+   *  gradient (0..1, top -> bottom; 0x0F89A0) and alpha; no source: a solid quad */
+  private quad(src: CanvasImageSource | null, sx: number, sy: number, sw: number, sh: number,
+    dx: number, dy: number, dw: number, dh: number,
+    top: readonly number[], bottom: readonly number[], alpha: number): void {
+    if (dw <= 0 || dh <= 0 || alpha <= 0) return;
     const ctx = this.ctx;
     ctx.globalAlpha = Math.min(1, alpha);
-    if (rgb[0] >= 255 && rgb[1] >= 255 && rgb[2] >= 255) {
-      ctx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
+    const css = (c: readonly number[]) =>
+      `rgb(${Math.round(Math.min(1, c[0]) * 255)},${Math.round(Math.min(1, c[1]) * 255)},${Math.round(Math.min(1, c[2]) * 255)})`;
+    const fill = (c: CanvasRenderingContext2D, y0: number, y1: number) => {
+      if (top.every((v, i) => v === bottom[i])) return css(top);
+      const g = c.createLinearGradient(0, y0, 0, y1);
+      g.addColorStop(0, css(top)); g.addColorStop(1, css(bottom));
+      return g;
+    };
+    if (!src) {
+      ctx.fillStyle = fill(ctx, dy, dy + dh);
+      ctx.fillRect(dx, dy, dw, dh);
       return;
     }
+    if (sw <= 0 || sh <= 0) return;
     const t = this.scratch;
-    const w = Math.max(1, Math.ceil(sw)), h = Math.max(1, Math.ceil(sh));
+    const w = Math.max(1, Math.ceil(dw)), h = Math.max(1, Math.ceil(dh));
     if (t.width < w) t.width = w;
     if (t.height < h) t.height = h;
     const tc = t.getContext("2d")!;
@@ -115,7 +124,7 @@ export class HudOverlay {
     tc.globalCompositeOperation = "source-over";
     tc.drawImage(src, sx, sy, sw, sh, 0, 0, w, h);
     tc.globalCompositeOperation = "multiply";
-    tc.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+    tc.fillStyle = fill(tc, 0, h);
     tc.fillRect(0, 0, w, h);
     tc.globalCompositeOperation = "destination-in";
     tc.drawImage(src, sx, sy, sw, sh, 0, 0, w, h);
@@ -123,14 +132,39 @@ export class HudOverlay {
     ctx.drawImage(t, 0, 0, w, h, dx, dy, dw, dh);
   }
 
-  private colour(o: DisplayObject): [number, number, number] {
-    const c = o.props.get("SetColor") ?? o.props.get("SetColorStart");
-    return c ? [num(c[0], 255), num(c[1], 255), num(c[2], 255)] : [255, 255, 255];
-  }
+  private grade = "";
+  private svg: SVGSVGElement | undefined;
 
-  private opacity(o: DisplayObject): number {
-    const v = o.props.get("SetOpacity");
-    return v ? num(v[0], 1) : 1;
+  /** Effect::GreyScale (BuildGradiant(lo, hi, r0, g0, b0, a0, r1, g1, b1, a1), 0x104480):
+   *  the view's brightness through a two-colour gradient (0x1A3400 builds a 256-entry
+   *  table; drawn here as lo..hi linear between the colours, alphas not applied) */
+  effects(d: GuiDisplay | undefined, view: HTMLElement): void {
+    const fx = d?.visible().find((o) => o.type === "Effect::GreyScale");
+    const g = fx?.props.get("BuildGradiant");
+    const key = g ? g.join(",") : "";
+    if (key === this.grade) return;
+    this.grade = key;
+    if (!g) { view.style.filter = ""; return; }
+    const n = (i: number) => (typeof g[i] === "number" ? g[i] as number : 0);
+    const lo = n(0) / 255, hi = Math.max(n(1) / 255, lo + 1e-3);
+    const table = (c0: number, c1: number) => Array.from({ length: 33 }, (_, i) => {
+      const t = Math.min(1, Math.max(0, (i / 32 - lo) / (hi - lo)));
+      return ((c0 + (c1 - c0) * t) / 255).toFixed(4);
+    }).join(" ");
+    if (!this.svg) {
+      this.svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      Object.assign(this.svg.style, { position: "absolute", width: "0", height: "0" });
+      document.body.appendChild(this.svg);
+    }
+    const L = "0.299 0.587 0.114 0 0";
+    this.svg.innerHTML = `<filter id="dah-grade" color-interpolation-filters="sRGB">
+      <feColorMatrix type="matrix" values="${L} ${L} ${L} 0 0 0 1 0"/>
+      <feComponentTransfer>
+        <feFuncR type="table" tableValues="${table(n(2), n(6))}"/>
+        <feFuncG type="table" tableValues="${table(n(3), n(7))}"/>
+        <feFuncB type="table" tableValues="${table(n(4), n(8))}"/>
+      </feComponentTransfer></filter>`;
+    view.style.filter = "url(#dah-grade)";
   }
 
   draw(d: GuiDisplay | undefined): void {
@@ -143,12 +177,8 @@ export class HudOverlay {
       if (!o.parent) continue;
       switch (o.type) {
         case "Image": this.image(o, 1); break;
-        case "Bar": {
-          const v = o.props.get("SetBarValue");
-          this.image(o, v ? Math.max(0, Math.min(1, num(v[0], 1))) : 1);
-          break;
-        }
-        case "Text": case "TextWrap": this.text(o); break;
+        case "Bar": this.image(o, Math.max(0, Math.min(1, o.barValue))); break;
+        case "Text": case "TextWrap": this.text(o, o.type === "TextWrap"); break;
         default:
           if (this.frames && o.extent[0] > 0 && o.extent[1] > 0) {
             ctx.globalAlpha = 0.6;
@@ -162,41 +192,58 @@ export class HudOverlay {
   }
 
   private image(o: DisplayObject, frac: number): void {
-    const a = o.props.get("SetSource");
-    const name = a && s(a[0]);
-    if (!name) return;
-    const pg = this.page(this.material(name));
+    const [x, y] = o.at, [w, h] = o.extent;
+    if (!o.material) {
+      this.quad(null, 0, 0, 0, 0, x, y, w * frac, h, o.colourStart, o.colourEnd, o.opacity);
+      return;
+    }
+    const pg = this.page(this.material(o.material));
     if (!pg) return;
-    const sx = num(a![1], 0), sy = num(a![2], 0);
-    let sw = num(a![3], pg.width), sh = num(a![4], pg.height);
+    const src = o.source ?? [0, 0, undefined, undefined];
+    let sw = src[2] ?? pg.width, sh = src[3] ?? pg.height;
     if (sw < 1) sw *= pg.width;
     if (sh < 1) sh *= pg.height;
-    const [x, y] = o.at, [w, h] = o.extent;
-    this.blit(pg, sx, sy, sw * frac, sh, x, y, w * frac, h, this.colour(o), this.opacity(o));
+    this.quad(pg, src[0], src[1], sw * frac, sh, x, y, w * frac, h, o.colourStart, o.colourEnd, o.opacity);
   }
 
-  private text(o: DisplayObject): void {
-    const t = o.props.get("SetText"), fa = o.props.get("SetFont");
-    const raw = t && (typeof t[0] === "number" ? String(t[0]) : s(t[0]));
+  private width(f: Font, line: string): number {
+    let w = 0;
+    for (const ch of line) w += f.glyphs.get(ch.codePointAt(0)!)?.advance ?? 0;
+    return w;
+  }
+
+  /** greedy word wrap to `max` (TextWrap) */
+  private wrap(f: Font, text: string, max: number): string[] {
+    const out: string[] = [];
+    for (const para of text.split(/\r?\n/)) {
+      let line = "";
+      for (const word of para.split(" ")) {
+        const next = line ? line + " " + word : word;
+        if (line && this.width(f, next) > max) { out.push(line); line = word; } else line = next;
+      }
+      out.push(line);
+    }
+    return out;
+  }
+
+  private text(o: DisplayObject, wrap: boolean): void {
+    const raw = o.text;
     const str = raw?.startsWith("#") ? this.strings?.get(raw) ?? raw : raw;
-    const fname = fa && s(fa[0]);
-    if (!str || !fname) return;
-    const f = this.font(fname);
+    if (!str || !o.font) return;
+    const f = this.font(o.font);
     if (!f) return;
-    const al = o.props.get("AlignText");
-    const align = al ? ALIGN[stringCrc(s(al[0]) ?? "") >>> 0] ?? 0 : 0;
-    const rgb = this.colour(o), alpha = this.opacity(o);
-    const lines = str.split(/\r?\n/);
-    let y = o.at[1];
+    const lines = wrap && o.extent[0] > 0 ? this.wrap(f, str, o.extent[0]) : str.split(/\r?\n/);
+    const total = lines.length * f.lineHeight;
+    let y = o.at[1] + (o.valign === 1 ? (o.extent[1] - total) / 2 : o.valign === 2 ? o.extent[1] - total : 0);
     for (const line of lines) {
-      const cps = [...line].map((ch) => ch.codePointAt(0)!);
-      const width = cps.reduce((w, c) => w + (f.glyphs.get(c)?.advance ?? 0), 0);
-      let x = o.at[0] + (align === 1 ? (o.extent[0] - width) / 2 : align === 2 ? o.extent[0] - width : 0);
-      for (const c of cps) {
-        const gl = f.glyphs.get(c);
+      const width = this.width(f, line);
+      let x = o.at[0] + (o.align === 1 ? (o.extent[0] - width) / 2 : o.align === 2 ? o.extent[0] - width : 0);
+      for (const ch of line) {
+        const gl = f.glyphs.get(ch.codePointAt(0)!);
         if (!gl) continue;
         const pg = this.page(f.pages[gl.page]);
-        if (pg) this.blit(pg, gl.x0, gl.y0, gl.x1 - gl.x0, gl.y1 - gl.y0, x, y + gl.top, gl.x1 - gl.x0, gl.y1 - gl.y0, rgb, alpha);
+        const gw = gl.x1 - gl.x0, gh = gl.y1 - gl.y0;
+        if (pg) this.quad(pg, gl.x0, gl.y0, gw, gh, x, y + gl.top, gw, gh, o.colourStart, o.colourEnd, o.opacity);
         x += gl.advance;
       }
       y += f.lineHeight;
