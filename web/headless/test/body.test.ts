@@ -1,14 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Body, STEP, THRUST_TIME } from "../src/body.ts";
+import { Body, STEP, THRUST_TIME, CLIMB_SPEED, JET_SPEED, AIR_SPEED, RUN_SPEED } from "../src/body.ts";
 import { Player } from "../src/systems/player.ts";
 
 /** frames of A: `held(f)` per 1/30 s step; returns the body after `n` steps */
-function fly(held: (f: number) => boolean, n: number, enable = true) {
-  const b = new Body(0);
-  const zs: number[] = [], phases: string[] = [];
-  for (let f = 0; f < n; f++) { b.update(STEP, 0, held(f), enable); zs.push(b.z); phases.push(b.phase); }
-  return { b, zs, phases };
+function fly(held: (f: number) => boolean, n: number, enable = true, wish: (f: number) => [number, number] = () => [0, 0]) {
+  const b = new Body(0, 0, 0);
+  const zs: number[] = [], phases: string[] = [], vs: number[] = [], hs: number[] = [];
+  for (let f = 0; f < n; f++) {
+    b.update(STEP, () => 0, held(f), enable, wish(f));
+    zs.push(b.z); phases.push(b.phase); vs.push(b.vz); hs.push(Math.hypot(b.vx, b.vy));
+  }
+  return { b, zs, phases, vs, hs };
 }
 
 test("a jump's apex is the measured 1.737", () => {
@@ -36,6 +39,34 @@ test("releasing A ends the thrust; a disabled jetpack never starts", () => {
   assert.equal(short.phases[25], "coast");
   const off = fly((f) => f === 0 || f >= 2, 60, false);
   assert.ok(!off.phases.includes("thrust"));
+});
+
+test("A again while coasting thrusts again, from the speed it has, without overshoot", () => {
+  // press 2..20, coast 20..35, press 35..
+  const { phases, vs } = fly((f) => f === 0 || (f >= 2 && f < 20) || f >= 35, 200);
+  assert.equal(phases[30], "coast");
+  assert.equal(phases[40], "thrust");
+  assert.ok(vs[34] > 0 && vs[34] < CLIMB_SPEED);
+  assert.ok(Math.max(...vs.slice(36, 90)) <= CLIMB_SPEED + 1e-9);
+  assert.ok(Math.abs(vs[60] - CLIMB_SPEED) < 1e-9);
+});
+
+test("one thrust supply per flight: separate presses add up to 3.2 s; it refills on landing", () => {
+  const held = (f: number) => f === 0 || (f >= 2 && f < 30) || (f >= 40 && f < 70) || (f >= 80 && f < 400);
+  const { phases } = fly(held, 400);
+  const thrust = phases.filter((p) => p === "thrust").length;
+  assert.ok(Math.abs(thrust * STEP - THRUST_TIME) < 3 * STEP);
+  const land = phases.indexOf("ground", 80);
+  assert.ok(land > 0);
+});
+
+test("sideways: run 6 on the ground, up to 10.45 thrusting, 3.0 falling", () => {
+  const { hs, phases } = fly((f) => f >= 30 && (f === 30 || f >= 32), 400, true, () => [1, 0]);
+  assert.ok(Math.abs(hs[10] - RUN_SPEED) < 1e-9);
+  const lastThrust = phases.lastIndexOf("thrust");
+  assert.ok(Math.abs(hs[lastThrust] - JET_SPEED) < 0.01);
+  const land = phases.indexOf("ground", lastThrust);
+  assert.ok(Math.abs(hs[land - 1] - AIR_SPEED) < 0.01);
 });
 
 test("player.SetJetPackEnable: nil disables, anything else enables; with or without the handle", () => {

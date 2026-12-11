@@ -160,7 +160,7 @@ function objectiveLine(e: PageEngine["engine"]): string {
   return `mission objectives: ${n[1]} active, ${n[2]} done, ${n[3]} failed, ${n[0]} not started`;
 }
 // for test drivers: put the stand-in at a game position
-(globalThis as { dahTeleport?: unknown }).dahTeleport = (x: number, y: number, z: number) => { standIn?.pos.set(x, y, z); if (standIn) standIn.body.z = z; };
+(globalThis as { dahTeleport?: unknown }).dahTeleport = (x: number, y: number, z: number) => { standIn?.teleport(x, y, z); };
 const tick = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(tick.getDelta(), 0.1);
