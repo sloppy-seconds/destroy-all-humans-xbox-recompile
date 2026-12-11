@@ -160,14 +160,15 @@ function objectiveLine(e: PageEngine["engine"]): string {
   return `mission objectives: ${n[1]} active, ${n[2]} done, ${n[3]} failed, ${n[0]} not started`;
 }
 // for test drivers: put the stand-in at a game position
-(globalThis as { dahTeleport?: unknown }).dahTeleport = (x: number, y: number, z: number) => { standIn?.pos.set(x, y, z); };
+(globalThis as { dahTeleport?: unknown }).dahTeleport = (x: number, y: number, z: number) => { standIn?.pos.set(x, y, z); if (standIn) standIn.body.z = z; };
 const tick = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(tick.getDelta(), 0.1);
   syncEngine(dt);
   const inCinematic = playCinematic();
   if (standIn && pageEngine && following() && !inCinematic) {
-    standIn.update(dt, pageEngine.engine.input.devices[0].axes);
+    const pad = pageEngine.engine.input.devices[0];
+    standIn.update(dt, pad.axes, pad.buttons[0].value > 0, pageEngine.engine.player.jetPackEnable);
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
     standIn.aim(camera);
   }

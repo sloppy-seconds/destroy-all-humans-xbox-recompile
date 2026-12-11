@@ -3,6 +3,9 @@
 // - the marker is a plain capsule with a pointer for its facing, not the game's model;
 // - it walks at a fixed speed over the terrain's height (a ray down onto the terrain
 //   pieces), with no collision, slopes or animation;
+// - its height is the headless engine's Body (web/headless/src/body.ts): A jumps, A
+//   again in the air starts the jetpack while the scripts leave it enabled. That model
+//   is fitted to the game's measured motion; the flame under the marker is a stand-in;
 // - the camera is a simple third-person rig: behind the player at the capture's
 //   offset, along the camera heading, pitched as the capture's view direction; the
 //   right stick turns it (X) and tilts it (Y).
@@ -12,6 +15,7 @@
 // The headless engine's player.GetPos answers this position.
 
 import * as THREE from "three";
+import { Body } from "../../headless/src/body.ts";
 
 /** game (x, y, z), z up, to the viewer's (x, z, -y) */
 const g2t = (x: number, y: number, z: number) => new THREE.Vector3(x, z, -y);
@@ -35,6 +39,9 @@ export class StandInPlayer {
   private pitch: number;
   private readonly ray = new THREE.Raycaster();
   private readonly ground: () => THREE.Object3D[];
+  /** vertical motion: ground, jump, jetpack */
+  readonly body: Body;
+  private readonly flame: THREE.Mesh;
 
   constructor(start: PlayerStart, ground: () => THREE.Object3D[]) {
     this.ground = ground;
@@ -58,13 +65,20 @@ export class StandInPlayer {
       new THREE.MeshBasicMaterial({ color: 0x4fd1c5, side: THREE.DoubleSide, transparent: true, opacity: 0.6 }));
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = 0.02;
-    this.marker.add(body, nose, ring);
-    this.snap();
+    this.flame = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.6, 12),
+      new THREE.MeshBasicMaterial({ color: 0xffa040, transparent: true, opacity: 0.8 }));
+    this.flame.rotation.x = Math.PI;   // the tip points down
+    this.flame.position.y = 0.05;
+    this.flame.visible = false;
+    this.marker.add(body, nose, ring, this.flame);
+    this.body = new Body(this.groundZ() ?? this.pos.z);
+    this.pos.z = this.body.z;
     this.place();
   }
 
-  /** one step: `axes` are LX LY RX RY in [-1, 1], +Y up */
-  update(dt: number, axes: readonly number[]): void {
+  /** one step: `axes` are LX LY RX RY in [-1, 1], +Y up; `jump`: A held;
+   *  `jetPackEnable`: the scripts' player.SetJetPackEnable flag */
+  update(dt: number, axes: readonly number[], jump = false, jetPackEnable = true): void {
     const [lx, ly, rx, ry] = axes;
     this.heading -= rx * TURN_SPEED * dt;
     this.pitch = THREE.MathUtils.clamp(this.pitch + ry * 1.2 * dt, -1.2, 0.6);
@@ -76,18 +90,21 @@ export class StandInPlayer {
       this.facing = Math.atan2(move.y, move.x);
       this.pos.x += (move.x / move.length()) * len * WALK_SPEED * dt;
       this.pos.y += (move.y / move.length()) * len * WALK_SPEED * dt;
-      this.snap();
     }
+    this.body.update(dt, this.groundZ(), jump, jetPackEnable);
+    this.pos.z = this.body.z;
+    this.flame.visible = this.body.jetting;
+    this.flame.scale.setScalar(0.8 + 0.3 * Math.random());
     this.place();
   }
 
-  /** put the feet on the terrain below (or keep the height if there is none) */
-  private snap(): void {
+  /** the terrain's height under the feet, or null where there is none */
+  private groundZ(): number | null {
     const from = g2t(this.pos.x, this.pos.y, this.pos.z + 50);
     this.ray.set(from, new THREE.Vector3(0, -1, 0));
     this.ray.far = 200;
     const hit = this.ray.intersectObjects(this.ground(), true)[0];
-    if (hit) this.pos.z = hit.point.y;
+    return hit ? hit.point.y : null;
   }
 
   private place(): void {

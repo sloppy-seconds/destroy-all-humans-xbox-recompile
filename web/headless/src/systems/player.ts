@@ -13,7 +13,14 @@
 // * Until a script sets the focus this engine answers 0 (the ship), as the stubs did.
 //   On every level entry traced so far the scripts set it first, so that answer is
 //   never read.
+// * SetJetPackEnable (0x47A92D5E, 0x084102) writes the character's (+0x38) byte
+//   +0x360: 1 when its argument is not nil, else 0. The argument is the first after
+//   an optional object handle (the dispatcher's argument base). GetJetPackEnable
+//   (0x0B8E1978, 0x083B8D) pushes that byte as a boolean (1 or nil). The character's
+//   constructor (0x07F490) sets it to 1. The one reader (0x05501E, the jump button's
+//   handler) lets the jetpack start only while it is set.
 import type { Impl, System } from "../system.ts";
+import { type Value, lbool, truthy } from "../vm.ts";
 
 export const FOCUS_SHIP = 0, FOCUS_CHARACTER = 1;
 
@@ -22,6 +29,8 @@ export class Player implements System {
   focus = FOCUS_SHIP;
   /** game coordinates, z up */
   pos: [number, number, number] = [0, 0, 0];
+  /** the character's +0x360: may the jetpack start */
+  jetPackEnable = true;
 
   bindings(): Record<string, Impl> {
     return {
@@ -29,8 +38,14 @@ export class Player implements System {
       "player.GetPos": () => this.pos.map(Math.fround),
       "player.SetFocusShip": () => { this.focus = FOCUS_SHIP; return []; },
       "player.SetFocusCharacter": () => { this.focus = FOCUS_CHARACTER; return []; },
+      "player.SetJetPackEnable": (a) => { this.jetPackEnable = truthy(afterHandle(a)[0]); return []; },
+      "player.GetJetPackEnable": () => [lbool(this.jetPackEnable)],
     };
   }
 
-  reset(): void { this.focus = FOCUS_SHIP; }
+  reset(): void { this.focus = FOCUS_SHIP; this.jetPackEnable = true; }
 }
+
+/** the arguments after an optional leading object handle (userdata) */
+const afterHandle = (a: Value[]): Value[] =>
+  typeof a[0] === "object" && a[0] !== null && a[0].kind === "userdata" ? a.slice(1) : a;
