@@ -41,6 +41,8 @@
 // flies about 0.8 higher than the game; starting the thrust while falling (not seen);
 // running off a ledge (the stand-in keeps to the terrain).
 
+import { Health } from "./health.ts";
+
 export const STEP = 1 / 30;
 export const GRAVITY = 9.8;
 export const JUMP_SPEED = 6;
@@ -70,8 +72,17 @@ export class Body {
   private coastT = 0;
   private wasHeld = false;
   private carry = 0;
+  /** the last four steps' vertical speeds (the game's ring at +0x2DC, for fall damage) */
+  private readonly recent = [0, 0, 0, 0];
+  private ri = 0;
+  /** game seconds stepped */
+  time = 0;
+  /** the character's health; the owner may swap in the engine's (Player.health) */
+  health: Health;
 
-  constructor(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z; }
+  constructor(x: number, y: number, z: number, health = new Health()) {
+    this.x = x; this.y = y; this.z = z; this.health = health;
+  }
 
   get jetting(): boolean { return this.phase === "thrust"; }
   /** the thrust left, 0..1 */
@@ -84,6 +95,8 @@ export class Body {
     while (this.carry >= STEP) {
       this.carry -= STEP;
       this.step(ground, held, jetPackEnable, wish);
+      this.time += STEP;
+      this.health.update(STEP, this.time);
     }
   }
 
@@ -127,6 +140,7 @@ export class Body {
       this.vz -= (COAST_GRAVITY + (GRAVITY - COAST_GRAVITY) * k) * STEP;
     }
     this.vz = Math.max(this.vz, -MAX_FALL);
+    this.recent[this.ri] = this.vz; this.ri = (this.ri + 1) & 3;
     // sideways in the air: toward the stick's speed for this phase
     const top = this.phase === "thrust" ? JET_SPEED : AIR_SPEED;
     const dx = wish[0] * top - this.vx, dy = wish[1] * top - this.vy;
@@ -136,6 +150,8 @@ export class Body {
     const g = groundAt(this.x, this.y);
     if (g !== null && this.z <= g && this.vz <= 0) {
       this.z = g; this.vz = 0; this.phase = "ground"; this.thrustUsed = 0;
+      this.health.land(Math.min(...this.recent), this.time);
+      this.recent.fill(0);
     }
   }
 }

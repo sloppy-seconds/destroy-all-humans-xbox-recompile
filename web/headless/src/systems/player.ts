@@ -21,6 +21,7 @@
 //   handler) lets the jetpack start only while it is set.
 import type { Impl, System } from "../system.ts";
 import { type Value, lbool, truthy } from "../vm.ts";
+import { Health } from "../health.ts";
 
 export const FOCUS_SHIP = 0, FOCUS_CHARACTER = 1;
 
@@ -31,6 +32,8 @@ export class Player implements System {
   pos: [number, number, number] = [0, 0, 0];
   /** the character's +0x360: may the jetpack start */
   jetPackEnable = true;
+  /** the character's health (src/health.ts); the owner's Body updates it */
+  health = new Health();
 
   bindings(): Record<string, Impl> {
     return {
@@ -40,10 +43,13 @@ export class Player implements System {
       "player.SetFocusCharacter": () => { this.focus = FOCUS_CHARACTER; return []; },
       "player.SetJetPackEnable": (a) => { this.jetPackEnable = truthy(afterHandle(a)[0]); return []; },
       "player.GetJetPackEnable": () => [lbool(this.jetPackEnable)],
+      // component 0x0496B0: the damage component's vtable +8 (health) and its fraction
+      "playerCharacter.GetHealth": () => [Math.fround(this.health.value)],
+      "playerCharacter.GetHealthFrac": () => [Math.fround(this.health.frac)],
     };
   }
 
-  reset(): void { this.focus = FOCUS_SHIP; this.jetPackEnable = true; }
+  reset(): void { this.focus = FOCUS_SHIP; this.jetPackEnable = true; this.health = new Health(); }
 }
 
 /** the arguments after an optional leading object handle (userdata) */

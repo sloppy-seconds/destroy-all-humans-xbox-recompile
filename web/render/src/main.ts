@@ -168,6 +168,7 @@ renderer.setAnimationLoop(() => {
   const inCinematic = playCinematic();
   if (standIn && pageEngine && following() && !inCinematic) {
     const pad = pageEngine.engine.input.devices[0];
+    standIn.body.health = pageEngine.engine.player.health;
     standIn.update(dt, pad.axes, pad.buttons[0].value > 0, pageEngine.engine.player.jetPackEnable);
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
     standIn.aim(camera);

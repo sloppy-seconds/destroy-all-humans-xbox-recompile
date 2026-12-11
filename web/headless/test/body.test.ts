@@ -82,3 +82,35 @@ test("player.SetJetPackEnable: nil disables, anything else enables; with or with
   p.reset();
   assert.equal(p.jetPackEnable, true);
 });
+
+test("health: a landing at 10 or faster costs 20; regeneration 7 s later at half the bar a second", async () => {
+  const { Health, FALL_DAMAGE, MAX_HEALTH } = await import("../src/health.ts");
+  const { b, phases } = fly((f) => f === 0 || f >= 2, 480);
+  const land = phases.indexOf("ground", 10);
+  assert.ok(land > 0 && land + 7 / STEP + 20 < 480);
+  // the landing took 20; 7 s later it refilled at 1 a frame
+  assert.equal(b.health.value, MAX_HEALTH);
+  const h = new Health();
+  h.land(-9.99, 0);
+  assert.equal(h.value, MAX_HEALTH);          // a jump's landing (about 6 per second) is free
+  h.land(-10, 1);
+  assert.equal(h.value, MAX_HEALTH - FALL_DAMAGE);
+  for (let t = 1 + STEP; t <= 9; t += STEP) h.update(STEP, t);   // 7 s wait, then 1 s of regeneration
+  assert.equal(h.value, MAX_HEALTH);
+  const g = new Health();
+  g.land(-10.5, 0);
+  let t = 0; for (; t < 7; t += STEP) g.update(STEP, t);
+  assert.equal(g.value, MAX_HEALTH - FALL_DAMAGE);
+  g.update(STEP, 7.02);
+  assert.ok(Math.abs(g.value - (MAX_HEALTH - FALL_DAMAGE + 1)) < 1e-9);  // 60 x 1/30 x 0.5 = 1 a frame
+  g.add(-1000);
+  assert.equal(g.value, 0);
+  assert.equal(g.frac, 0);
+});
+
+test("a jetpack landing (10.5) takes 20 in the body", () => {
+  const { b, phases } = fly((f) => f === 0 || f >= 2, 200);
+  const land = phases.indexOf("ground", 10);
+  assert.ok(land > 0 && land < 200);
+  assert.equal(b.health.value, 40);
+});
