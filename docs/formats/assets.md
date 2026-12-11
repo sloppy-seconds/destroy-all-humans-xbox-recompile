@@ -403,7 +403,7 @@ place once loaded. `web/assets/src/objects.ts` reads them.
 
 | offset | content |
 |---|---|
-| +0x00 | 0 on disc (the class's vtable once loaded) |
+| +0x00 | 0 or 1 on disc (the class's vtable once loaded); see below |
 | +0x04 | a number; +0x08, +0x0C two words |
 | +0x10 | position, 3 f32, world space |
 | +0x1C | rotation: unit quaternion, 4 x int16 / 32767, order x y z w |
@@ -425,6 +425,16 @@ farm route (150 s, 0 `Warning:` lines):
   2,609. On the farm every object's type has a `Lod`; its top detail is a `mesh` for
   659 (scenery), a `model` for 65 and a `skin` for 84. Other levels have types with no
   `Lod` (union 397), not yet looked at.
+
+**+0x00 is 1 for a few objects** (farm 20, santa 110, capitol 75, rockwell 68, union
+122, area42 65, cptlboss 56; no other value occurs). These are the farm's buildings:
+the barns, the house, the boathouse with its dock on the pond. Thirteen of the farm's
+are a layer's entries (the "other entries" a layer listed before this was known). They
+never run through the visibility check above (none of the 746 `O` lines), but the game
+draws them: on the farm route, three of them that came into view (types `53CE403D`,
+`20C431BC`, `B4C5ABCA`) have `Lod` draws located in world space at their records'
+positions, within 0.3 (mean over the frames drawn). The others did not come into view on that route; their rotation
+is read as for the rest and was checked only by eye. What 1 selects is not known.
 
 ### Models
 

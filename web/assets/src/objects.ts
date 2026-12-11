@@ -1,7 +1,7 @@
 // Placed game objects (docs/formats/assets.md, "Objects"): buildings, trees, props.
 // Each is an 84-byte record, used in place, in unnamed data after other records:
 //
-//   +0x00  0 on disc (the class's vtable once loaded)
+//   +0x00  0 or 1 on disc (the class's vtable once loaded); see `kind`
 //   +0x04  a number, +0x08 and +0x0C two words (0x5FC on the farm)
 //   +0x10  position, 3 f32, world space
 //   +0x1C  rotation: a unit quaternion, 4 x int16 / 32767, x y z w
@@ -23,6 +23,9 @@ export interface GameObject {
   readonly position: [number, number, number];
   readonly rotation: [number, number, number, number];
   readonly scale: number;
+  /** the record's +0x00 on disc: 0 for most; 1 for a few (20 on the farm) that the
+   *  game draws but never runs through the per-frame visibility check of the rest */
+  readonly kind: 0 | 1;
   readonly type: Entry;
   /** the Lod the type points to, if any */
   readonly lod?: Entry;
@@ -54,12 +57,13 @@ export function objects(g: Group, p: Pointers): GameObject[] {
       const type = byAt.get(`${tgt.block}:${tgt.offset}`);
       if (!type || type.type !== T.type) continue;
       const s = field - 0x3c;
-      if (s < 0 || s + 84 > b.length || dv.getUint32(s, true) !== 0) continue;
+      if (s < 0 || s + 84 > b.length || dv.getUint32(s, true) > 1) continue;
       const q = [0, 1, 2, 3].map((k) => dv.getInt16(s + 0x1c + 2 * k, true) / 32767) as [number, number, number, number];
       if (Math.abs(Math.hypot(...q) - 1) > 0.01) continue;
       const position = [0, 1, 2].map((k) => dv.getFloat32(s + 0x10 + 4 * k, true)) as [number, number, number];
       if (!position.every((v) => Number.isFinite(v) && Math.abs(v) < 1e5)) continue;
-      out.push({ at: { block: bi, offset: s }, position, rotation: q, scale: dv.getFloat32(s + 0x24, true), type, lod: lodOf(type) });
+      out.push({ at: { block: bi, offset: s }, position, rotation: q, scale: dv.getFloat32(s + 0x24, true),
+                kind: dv.getUint32(s, true) as 0 | 1, type, lod: lodOf(type) });
     }
   }
   return out;
