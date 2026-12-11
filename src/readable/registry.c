@@ -406,6 +406,9 @@ int containers_writes_list_message(GuestRange *, int);
 int small_writes_ecx_16(GuestRange *, int);
 int small_writes_ecx_1c_4(GuestRange *, int);
 int small_writes_none(GuestRange *, int);
+void sub_00106280(void);
+void health_glue_change(void);
+int health_writes_pool(GuestRange *, int);
 int objects_writes_pool_entry(GuestRange *, int);
 int objects_writes_entry_pool_add(GuestRange *, int);
 int containers_writes_make_room(GuestRange *, int);
@@ -1497,6 +1500,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D5010u, "vec3_normalize", sub_000D5010, vecmath_glue_normalize, RET_VOID, vecmath_writes_ecx_vec },
     { 0x0010E3F0u, "hash_get_value", sub_0010E3F0, hash_get_value_glue, RET_INT, hash_writes_none },
     { 0x00109F70u, "global_table_get_value", sub_00109F70, global_table_get_value_glue, RET_INT, hash_writes_none },
+    { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },
     { 0x000D4270u, "rng_next", sub_000D4270, rng_glue_next, RET_INT, rng_writes },
