@@ -1,3 +1,33 @@
+# Status (2026-12-12): gameplay -- health, weapons, damage, the zap gun's arc
+
+**Read this section first.** Branch `feat/typescript`, all committed. Each readable
+routine: shadow 300 s, 0 mismatches, 0 `Warning:` lines, a negative control that
+flagged every call, and a `DAH_READABLE=on` run showing the same frames.
+
+- Routes and chunks: `tools/routes/farm_zap.txt` (the alien weapon fired in four
+  bursts; equip with `tools/routes/make_weapon_eval.py`, `--finite` for a draining
+  meter), `farm_jetpack.txt` + `farm_jetpack_health.eval`, `farm_pk.txt` /
+  `farm_lt_buttons.txt` with `make_unlock_eval.py` (every weapon/ability key),
+  `farm_fear.txt` + `lua/fear_max.lua` (alert held at the top level). Generators write
+  game data to `/var/tmp/dah-eval` only and print counts.
+- `DAH_LUA_EVAL` chunks can report back: a global `OUT` is printed after the chunk
+  (`lua/report_health.lua`, `lua/report_pos.lua`).
+- Harness: `RET_AL` compares only al (a bool whose upper eax bits are callee leftovers).
+- Readable C: weapons.c (arc angles, the weapon message handler with the power
+  recharge), damage.c (take-damage leaves), vecmath.c (spline, UV transform, vec3
+  keyframe curve), view.c (frustum sphere test), anim.c (step/curve tracks, texture
+  animation, its player). TS: `web/headless/src/weapon.ts` (power meter, matches the
+  game's frame-by-frame writes) next to `health.ts`.
+- Findings: the zap meter drains 0.25/s, recharges 0.6/s after release, needs a full
+  meter to start; `0x7E8B0`'s damage component is the player's alone (one instance in
+  a dump), so its gauge/hit-vector leaves (written, not verified) need the player to
+  be shot -- at the top alert level nobody reached the farm's start in 100 s.
+  Psychokinesis works with every key unlocked and a target under the lock (LT, then Y),
+  but the lock depends on what wanders in front, so it is not yet a reliable route.
+- Next: the arc update `0x093480` (T4; callees left: `0x015600`, `0x015620`,
+  `0x04A350`, `0x0112E0`); a reliable target for the lock (place the player with
+  `playerCharacter.SetPos` near something); enemies that reach the player.
+
 # Status (2026-12-09): the slot-pool class and the heap free are lifted; indirect calls have a pattern
 
 **Read this section first.** Seven routines went in this session, 564 -> 571 verified,
