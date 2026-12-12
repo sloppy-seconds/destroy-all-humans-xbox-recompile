@@ -163,3 +163,40 @@ owner (vt+0x64). Clear (`0x9FED0`): unhighlight, tell the owner (vt+0x68), id `+
    scan's states (`0xA16C0` first state, `0xA1AF0` the scan, `0xA1850` update: an
    energy meter at the character's `+0x368`, config `+0x1E4` / `+0x1E8`), the input
    handler `0x9ECF0`; then the radius `+0x6C` (who writes it) and the flick `0xA0800`.
+
+## Follow-ups: where the page still differs from the game
+
+Each is an input the page gives the ported update (`web/render/src/lock.ts`), not the
+port itself. Close one by porting the game's side (readable C, verified, then TS) or by
+giving the page the real data; then remove its line from the gaps list in `lock.ts`.
+
+- [ ] **Line of sight** (`0xA77F0`, called with the component's `+0x40`). The page has
+  no collision world and answers "in sight" for everything. It matters: in the 300 s
+  trace, some candidates were out of sight in 6,114 of 7,403 frames. Start: what
+  `0xA77F0` tests (a ray against the world's collision, a cached answer, or both), and
+  whether the disc's collision data can be read for the page.
+- [ ] **An object's radius** (`+0x6C`; vtable `+0x28` returns it, `+0x2C` returns 0.8 of
+  it via `0x225DCC`). Computed by the game at run time: not in the type or model record
+  as-is, and the cows are spawned, not placed. The page uses half its model box's
+  diagonal. Start: a write watch (`RECOMP_WATCH`) on one object's `+0x6C` to find the
+  writer, then port it.
+- [ ] **The abilities around the update**, now run as probed, not as ported (step 8):
+  - the lock ability's LT handling: `0x9A6C0` (waits for the body within 0.3 of the
+    ground, else state `0xD08C8E0B`), `0x97C90` begin, `0x97D70`, `0x98050` end, and
+    what LT's release does (not probed yet);
+  - the scan's states: `0xA16C0` first state (measured 0.5 s; its code drains an energy
+    meter at the character's `+0x368`, config `+0x1E4` / `+0x1E8`, and may end
+    differently), `0xA1AF0` the scan (measured 1.0 s), `0xA1850` its update;
+  - the input handler `0x9ECF0` (which sub-ids reach the component and when).
+- [ ] **The right-stick flick** `0xA0800`: not ported. The update sets the flag and
+  calls `notify.flick` where the game calls it; the page never pushes the stick there.
+  Not reached on `farm_scan_cows`: needs a route that flicks while locked.
+- [ ] **The movement state** (`0x817C0`): the page passes 0. Only states `0x1E`-`0x21`
+  and `0x23` change the pick (the facing list's best); none occurred on the route.
+  Needs the player's movement states in the headless engine, or proof the page never
+  enters them.
+- [ ] **The order of the world's sphere query** (`0x1104A0`): the page lists objects in
+  its own order. It decides only ties between equal scores, but is not the game's.
+- [ ] **The pose test** (`0x82550`, the component's `+0x38`): the page passes false. It was
+  false in every traced frame; when true, the filter skips the half-unit eye lift and
+  set_mode takes the request as given.

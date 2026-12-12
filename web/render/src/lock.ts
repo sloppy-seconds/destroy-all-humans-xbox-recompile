@@ -7,7 +7,7 @@
 //   - the objects: placed objects whose type record has bit 0 of +0x14 set (the farm's
 //     cows, smaller animals, a vehicle, some props), while they are shown;
 //   - the configs: the lock's and the scan's type records, read from the disc.
-// What the page cannot give exactly (docs/targeting-plan.md, "The page"):
+// What the page cannot give exactly (each a checkbox under "Follow-ups" in docs/targeting-plan.md):
 //   - line of sight: there is no collision world, so every object is in sight;
 //   - an object's radius (its +0x6C, computed by the game at run time; not found on the
 //     disc yet): here half its model's box diagonal, scaled; the TargetRef's radius is

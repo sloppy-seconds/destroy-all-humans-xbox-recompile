@@ -16,6 +16,7 @@
   height. Its stated gaps are inputs: line of sight, an object's radius (`+0x6C`), and
   the abilities around the update (LT's ground check, the scan's 0.5 s / 1.0 s states),
   which run as probed, not yet as ported. Step 8 of the plan ports them.
+  Every gap is a checkbox under "Follow-ups" in `docs/targeting-plan.md`.
 - Driving the page: `?engine=1`, two A presses past the loading screens, then
   `dahTeleport(945, 530, 11)` puts the stand-in by the cows; A dismisses the tutorial
   popup; LT is key 1, A is Z. `globalThis.dahLock` is the lock view for test drivers.
