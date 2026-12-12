@@ -1137,3 +1137,55 @@ int vecmath_writes_spline_path_point(GuestRange *out, int max)
         n = add_write_range(out, max, n, guest_arg(2), sizeof(Vec3));
     return add_write_range(out, max, n, CONTROL_WORD_SCRATCH_VA, 2);
 }
+
+/* ================================================================ batch 5: texture transforms */
+
+/* A 2D texture transform: offset, scale and rotation, and the matrix rows
+ * built from them (read by mat_map_point2, 0xE5B00). */
+typedef struct {
+    uint8_t unknown_0x00[0x08];
+    float   offset_u;            /* +0x08 */
+    float   offset_v;            /* +0x0C */
+    float   scale_u;             /* +0x10 */
+    float   scale_v;             /* +0x14 */
+    float   angle;               /* +0x18 radians */
+    uint32_t unknown_0x1C;
+    Vec4    row2;                /* +0x20 x, y, (z kept), w */
+    Vec4    row3;                /* +0x30 */
+} UvTransform;
+_Static_assert(offsetof(UvTransform, angle) == 0x18, "UvTransform.angle");
+_Static_assert(offsetof(UvTransform, row2) == 0x20, "UvTransform.row2");
+_Static_assert(offsetof(UvTransform, row3) == 0x30, "UvTransform.row3");
+
+#define HALF_VA 0x00225C3Cu      /* 0.5 */
+
+/* 0x000E5970: build the rows: scale, rotate by the angle, and translate so
+ * that the rotation turns about (0.5, 0.5) shifted by the offset. */
+static void uv_transform_build(UvTransform *t)
+{
+    float scratch;
+    float c = fast_cos(t->angle, &scratch);
+    float s = fast_sin(t->angle);
+    const float half = *GUEST(const float, HALF_VA);
+    float pu = t->offset_u + half, pv = t->offset_v + half;
+
+    t->row2.y = t->scale_v * s;
+    t->row2.x = t->scale_u * c;
+    t->row2.w = 0.0f - ((t->row2.y * pv + t->row2.x * pu) - half);
+    t->row3.x = 0.0f - t->scale_u * s;
+    t->row3.y = t->scale_v * c;
+    t->row3.w = 0.0f - ((t->row3.y * pv + t->row3.x * pu) - half);
+}
+
+void vecmath_glue_uv_transform_build(void)
+{
+    uv_transform_build(GUEST(UvTransform, g_ecx));
+    guest_return(0);
+}
+
+int vecmath_writes_uv_transform(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + 0x20u, 8);
+    n = add_write_range(out, max, n, g_ecx + 0x2Cu, 12);
+    return add_write_range(out, max, n, g_ecx + 0x3Cu, 4);
+}
