@@ -234,3 +234,15 @@ int abilities_writes_pk_steer(GuestRange *out, int max)
     uint32_t target = pk_steered_object(w);
     return target ? add_write_range(out, max, 0, target + 0x3Cu, 8) : 0;
 }
+
+/* ---------------------------------------------------------------- queries */
+
+/* 0x000112E0: the dword at +0x18 of what the object's vtable +0x110 method
+ * returns (a sub-object query, then one field). */
+void abilities_glue_sub_0x110_field_18(void)
+{
+    uint32_t obj = g_ecx;
+    uint32_t sub = guest_call(GUEST_U32(GUEST_U32(obj) + 0x110u), obj, g_edx, 0, NULL);
+    g_eax = GUEST_U32(sub + 0x18u);
+    guest_return(0);
+}
