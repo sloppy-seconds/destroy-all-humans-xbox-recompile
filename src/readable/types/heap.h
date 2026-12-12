@@ -48,6 +48,8 @@ _Static_assert(offsetof(Heap, last_block) == 0x0c, "Heap layout");
 _Static_assert(offsetof(Heap, free_bytes) == 0x10, "Heap layout");
 _Static_assert(offsetof(Heap, bucket_head) == 0x14, "Heap layout");
 
+uint32_t bucket_unlink(Heap *heap, uint32_t block, uint32_t size, uint32_t bucket);   /* small.c, 0x000DA1C0 */
+
 /* 0x000DA220: fold two adjacent free blocks into one, keeping the lower one's
  * address. `dir` says which side the absorbed block came from: 0 when `b` is
  * the next block and 1 when `b` is the previous one. */

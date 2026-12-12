@@ -420,6 +420,51 @@ static int heap_free_folds(uint32_t blk_va, uint32_t size)
     return prev != 0 && (GUEST(HeapBlock, prev)->size_flags & HEAP_FREE_BIT);
 }
 
+/* 0x000DA220. Fold the free block `upper` into the free block `lower` just
+ * below it: lower grows by upper's size plus one header, the block after
+ * them points back at lower, and the heap's last block moves down if it was
+ * upper. With `refile` set, lower is moved to the list of its new size class
+ * when that changed; without it, upper is taken off its list (lower stays on
+ * the list of its old size: kept, it is how the game does it).
+ * Returns what the free-byte bookkeeping returned: the new free total, the
+ * growth, or bucket_unlink's result.
+ * Two argument slots are scratch (kept: the harness compares them): the
+ * first ends up holding the merged size, the third (with `refile`) lower's
+ * old size class. */
+static uint32_t heap_merge(Heap *heap, uint32_t lower_va, uint32_t upper_va,
+                           uint32_t *merged_slot, uint32_t *refile_slot)
+{
+    HeapBlock *lower = GUEST(HeapBlock, lower_va);
+    const HeapBlock *upper = GUEST(HeapBlock, upper_va);
+    uint32_t upper_size = upper->size_flags & ~HEAP_FREE_BIT;
+    uint32_t lower_size = lower->size_flags & ~HEAP_FREE_BIT;
+    uint32_t merged = upper_size + lower_size + HEAP_BLOCK_USER;
+    bool refile = (*refile_slot & 0xFFu) != 0;
+
+    *merged_slot = merged;
+    lower->size_flags = merged | HEAP_FREE_BIT;
+    if (heap->last_block == upper_va)
+        heap->last_block = lower_va;
+    uint32_t after = upper_va + upper_size + HEAP_BLOCK_USER;
+    if (after < heap->end)
+        GUEST(HeapBlock, after)->prev = lower_va;
+
+    if (!refile)
+        return bucket_unlink(heap, upper_va, upper_size, highest_bit(upper_size));
+
+    uint32_t old_class = highest_bit(lower_size), new_class = highest_bit(merged);
+    *refile_slot = old_class;
+    if (old_class == new_class) {
+        heap->free_bytes += merged - lower_size;
+        return merged - lower_size;
+    }
+    bucket_unlink(heap, lower_va, lower_size, old_class);
+    lower->next_free = heap->bucket_head[new_class];
+    heap->bucket_head[new_class] = lower_va;
+    heap->free_bytes += merged;
+    return heap->free_bytes;
+}
+
 /* 0x000DA2E0. Set a heap up over the region [start, end): all of it one free
  * block, on the free list of its size class. Returns false for an empty
  * region (nothing touched), and also when the region is too small to hold a
@@ -582,5 +627,35 @@ int memory_writes_heap_init(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(Heap));
     if (end - start >= sizeof(HeapBlock))
         n = add_write_range(out, max, n, start, (uint32_t)sizeof(HeapBlock));
+    return n;
+}
+
+void memory_glue_heap_merge(void)
+{
+    g_eax = heap_merge(GUEST(Heap, g_ecx), guest_arg(0), guest_arg(1),
+                       GUEST(uint32_t, g_esp + 4u), GUEST(uint32_t, g_esp + 12u));
+    guest_return(12);
+}
+
+/* The heap header, both block headers, the next block's back-link, the list
+ * links bucket_unlink may touch, and the argument slots. */
+int memory_writes_heap_merge(GuestRange *out, int max)
+{
+    uint32_t heap = g_ecx, lower = guest_arg(0), upper = guest_arg(1);
+    uint32_t upper_size = GUEST(HeapBlock, upper)->size_flags & ~HEAP_FREE_BIT;
+    uint32_t after = upper + upper_size + HEAP_BLOCK_USER;
+    int n = add_write_range(out, max, 0, heap, (uint32_t)sizeof(Heap));
+    n = add_write_range(out, max, n, lower, (uint32_t)sizeof(HeapBlock));
+    n = add_write_range(out, max, n, after, 4u);
+    n = add_write_range(out, max, n, g_esp + 4u, 12u);
+    /* bucket_unlink rewrites the link that pointed at the block it removes:
+     * a list head (inside the Heap, declared) or a previous block's next_free */
+    for (int k = 0; k < 2 && n >= 0; k++) {
+        uint32_t node = k ? lower : upper;
+        uint32_t size = GUEST(HeapBlock, node)->size_flags & ~HEAP_FREE_BIT;
+        uint32_t prev = 0, b = GUEST(Heap, heap)->bucket_head[highest_bit(size)];
+        for (; b && b != node; b = GUEST(HeapBlock, b)->next_free) prev = b;
+        if (b && prev) n = add_write_range(out, max, n, prev + (uint32_t)offsetof(HeapBlock, next_free), 4u);
+    }
     return n;
 }

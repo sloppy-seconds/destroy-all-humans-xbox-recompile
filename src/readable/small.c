@@ -10,6 +10,7 @@
  * Part 7).
  */
 #include "readable.h"
+#include "types/heap.h"
 #include "types/globals.h"
 #include "types/objects.h"
 #include <stdbool.h>
@@ -735,26 +736,16 @@ int small_writes_handle_ac_4(GuestRange *out, int max)
 
 /* ---------------------------------------------------------------- hash buckets */
 
-/* Buckets of singly linked nodes (next at +0x0C), heads from +0x14, with the
- * total size of what they hold at +0x10. */
-typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t next; } BucketNode;   /* +0x0C */
-typedef struct {
-    uint8_t  unknown_0x00[0x10];
-    uint32_t total_size;         /* +0x10 */
-    uint32_t head[];             /* +0x14 */
-} SizedBuckets;
-_Static_assert(offsetof(BucketNode, next) == 0x0C, "BucketNode layout");
-_Static_assert(offsetof(SizedBuckets, head) == 0x14, "SizedBuckets layout");
-
-/* 0x000DA1C0: unlink `node` from bucket `bucket` and take `size` off the
- * total. Returns size, or 0 when the node is not in that bucket. */
-static uint32_t bucket_unlink(SizedBuckets *t, uint32_t node, uint32_t size, uint32_t bucket)
+/* 0x000DA1C0: unlink a free block from its heap's size-class list `bucket`
+ * and take `size` off the heap's free bytes. Returns size, or 0 when the
+ * block is not on that list. */
+uint32_t bucket_unlink(Heap *heap, uint32_t block, uint32_t size, uint32_t bucket)
 {
-    uint32_t *link = &t->head[bucket];
-    for (uint32_t n = *link; n; link = &GUEST(BucketNode, n)->next, n = *link) {
-        if (n == node) {
-            *link = GUEST(BucketNode, n)->next;
-            t->total_size -= size;
+    uint32_t *link = &heap->bucket_head[bucket];
+    for (uint32_t n = *link; n; link = &GUEST(HeapBlock, n)->next_free, n = *link) {
+        if (n == block) {
+            *link = GUEST(HeapBlock, n)->next_free;
+            heap->free_bytes -= size;
             return size;
         }
     }
@@ -763,19 +754,20 @@ static uint32_t bucket_unlink(SizedBuckets *t, uint32_t node, uint32_t size, uin
 
 void small_glue_bucket_unlink(void)
 {
-    g_eax = bucket_unlink(GUEST(SizedBuckets, g_ecx), guest_arg(0), guest_arg(1), guest_arg(2));
+    g_eax = bucket_unlink(GUEST(Heap, g_ecx), guest_arg(0), guest_arg(1), guest_arg(2));
     guest_return(12);
 }
 
 int small_writes_bucket_unlink(GuestRange *out, int max)
 {
-    uint32_t node = guest_arg(0), head_slot = g_ecx + 0x14 + 4u * guest_arg(2), prev = 0, n;
+    uint32_t node = guest_arg(0), prev = 0, n;
+    uint32_t head_slot = g_ecx + (uint32_t)offsetof(Heap, bucket_head) + 4u * guest_arg(2);
     if (max < 2) return -1;
-    out[0].va = g_ecx + 0x10; out[0].len = 4;
-    for (n = GUEST_U32(head_slot); n && n != node; n = GUEST_U32(n + 0x0C))
+    out[0].va = g_ecx + (uint32_t)offsetof(Heap, free_bytes); out[0].len = 4;
+    for (n = GUEST_U32(head_slot); n && n != node; n = GUEST(HeapBlock, n)->next_free)
         prev = n;
     if (!n) return 1;
-    out[1].va = prev ? prev + 0x0C : head_slot; out[1].len = 4;
+    out[1].va = prev ? prev + (uint32_t)offsetof(HeapBlock, next_free) : head_slot; out[1].len = 4;
     return 2;
 }
 

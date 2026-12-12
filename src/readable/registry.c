@@ -407,6 +407,9 @@ int small_writes_ecx_16(GuestRange *, int);
 int small_writes_ecx_1c_4(GuestRange *, int);
 int small_writes_none(GuestRange *, int);
 void sub_00106280(void);
+void sub_000DA220(void);
+void memory_glue_heap_merge(void);
+int memory_writes_heap_merge(GuestRange *, int);
 void sub_000D81B0(void);
 void globals_glue_context_take(void);
 int globals_writes_context_range(GuestRange *, int);
@@ -1518,6 +1521,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0010F010u, "damage_multiplier", sub_0010F010, resources_glue_damage_multiplier, RET_ST0, small_writes_none },
     { 0x000D81B0u, "context_take", sub_000D81B0, globals_glue_context_take, RET_INT, globals_writes_context_range },
     { 0x000DA2E0u, "heap_init", sub_000DA2E0, memory_glue_heap_init, RET_INT, memory_writes_heap_init },
+    { 0x000DA220u, "heap_merge", sub_000DA220, memory_glue_heap_merge, RET_INT, memory_writes_heap_merge },
     { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },
