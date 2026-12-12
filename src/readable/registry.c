@@ -431,6 +431,8 @@ void sub_000A5600(void); void sub_0008C290(void); void sub_000A56C0(void); void 
 void abilities_glue_pk_is_kind(void); int abilities_writes_none(GuestRange *, int); void abilities_glue_as_kind_b1401582(void);
 void abilities_glue_pk_mode_allows(void); void abilities_glue_pk_mode_count(void); void abilities_glue_sign_of(void);
 void sub_000A58A0(void); void abilities_glue_pk_steer(void); int abilities_writes_pk_steer(GuestRange *, int);
+void sub_0006E7D0(void); void sub_0006E970(void); void containers_glue_sorted_ids_lower_bound(void); int containers_writes_arg0_word(GuestRange *, int);
+void containers_glue_sorted_ids_subtract(void); int containers_writes_sorted_ids_subtract(GuestRange *, int);
 void sub_00092C90(void); void sub_000A8260(void);
 void weapons_glue_weapon_message(void); int weapons_writes_weapon_message(GuestRange *, int); void sub_00093260(void); void sub_000932C0(void);
 void vecmath_glue_vec4_mul_in_place(void); int vecmath_writes_ecx_vec4(GuestRange *, int);
@@ -1598,6 +1600,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000A56F0u, "pk_mode_count", sub_000A56F0, abilities_glue_pk_mode_count, RET_INT, abilities_writes_none },
     { 0x0003F8D0u, "sign_of", sub_0003F8D0, abilities_glue_sign_of, RET_ST0, abilities_writes_none },
     { 0x000A58A0u, "pk_steer", sub_000A58A0, abilities_glue_pk_steer, RET_VOID, abilities_writes_pk_steer },
+    { 0x0006E7D0u, "sorted_ids_lower_bound", sub_0006E7D0, containers_glue_sorted_ids_lower_bound, RET_INT, containers_writes_arg0_word },
+    { 0x0006E970u, "sorted_ids_subtract", sub_0006E970, containers_glue_sorted_ids_subtract, RET_VOID, containers_writes_sorted_ids_subtract },
     { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },

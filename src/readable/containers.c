@@ -1146,3 +1146,90 @@ int containers_writes_slot_object_destroy(GuestRange *out, int max)
     if (add_range(out, &n, max, pool_va + 0x44u, 8)) return -1;
     return n;
 }
+
+/* ---------------------------------------------------------------- sorted id arrays */
+
+/* A growable array of ids kept in ascending order (count +0, data +8), as
+ * dword_array_erase_b (0x00011C50) treats it. Found under the alien weapon's
+ * damage tick. */
+
+/* 0x0006E7D0: where `key` is or would go: a binary search, then one step
+ * past a smaller neighbour. *out = that element's address (the data pointer
+ * itself for an empty array). Returns `out` (eax). */
+static void sorted_ids_lower_bound(uint32_t self, uint32_t out, int32_t key)
+{
+    int32_t count = (int32_t)GUEST_U32(self);
+    uint32_t data = GUEST_U32(self + 8u);
+    if (count == 0) {
+        GUEST_U32(out) = data;
+        return;
+    }
+    int32_t lo = 0, hi = count - 1, mid = 0;
+    while (lo <= hi) {
+        mid = (lo + hi) / 2;
+        int32_t v = (int32_t)GUEST_U32(data + (uint32_t)mid * 4u);
+        if (v > key)
+            hi = mid - 1;
+        else if (v < key)
+            lo = mid + 1;
+        else {
+            GUEST_U32(out) = data + (uint32_t)mid * 4u;
+            return;
+        }
+    }
+    if ((int32_t)GUEST_U32(data + (uint32_t)mid * 4u) < key)
+        mid++;
+    GUEST_U32(out) = data + (uint32_t)mid * 4u;
+}
+
+void containers_glue_sorted_ids_lower_bound(void)
+{
+    uint32_t out = guest_arg(0);
+    sorted_ids_lower_bound(g_ecx, out, (int32_t)GUEST_U32(guest_arg(1)));
+    g_eax = out;
+    guest_return(8);
+}
+
+int containers_writes_arg0_word(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 4); }
+
+/* 0x0006E970: remove from this array every id that is also in `other`
+ * (fastcall: ecx = this, edx = other), walking both in step; each match is
+ * erased with dword_array_erase_b, whose end the walk re-reads. */
+static void sorted_ids_subtract(uint32_t self, uint32_t other)
+{
+    uint32_t a = GUEST_U32(self + 8u);
+    uint32_t b = GUEST_U32(other + 8u);
+    while (a != GUEST_U32(self + 8u) + GUEST_U32(self) * 4u &&
+           b != GUEST_U32(other + 8u) + GUEST_U32(other) * 4u) {
+        int32_t x = (int32_t)GUEST_U32(a), y = (int32_t)GUEST_U32(b);
+        if (y > x)
+            a += 4;
+        else if (y < x)
+            b += 4;
+        else {
+            dword_array_erase(self, 0, 8, a, a + 4u);
+            b += 4;
+        }
+    }
+}
+
+void containers_glue_sorted_ids_subtract(void)
+{
+    sorted_ids_subtract(g_ecx, g_edx);
+    guest_return(0);
+}
+
+int containers_writes_sorted_ids_subtract(GuestRange *out, int max)
+{
+    uint32_t bytes = GUEST_U32(g_ecx) * 4u, va = GUEST_U32(g_ecx + 8u);
+    int n = add_write_range(out, max, 0, g_ecx, 4);
+    if (bytes > 64u * 1024u)
+        return -1;
+    while (bytes) {
+        uint32_t len = bytes < 512 ? bytes : 512;
+        if (n >= max) return -1;
+        n = add_write_range(out, max, n, va, len);
+        va += len; bytes -= len;
+    }
+    return n;
+}
