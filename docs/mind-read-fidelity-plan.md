@@ -34,14 +34,18 @@ ports invented values.
 | 16 | player position, facing, height over ground | the page's stand-in | the character's movement | character, collision |
 | 17 | which objects exist, and the query's order | the disc's placed objects; page order | live objects (spawners), `0x1104A0` | spawning, world grid |
 | 18 | the thought's random pick | `GameRng` in TS: not yet checked against the game's sequence | `0x96CF0`, the game's RNG state | RNG state |
+| 19 | whether A jumps | the page passes the pad's A straight to the jump (`render/src/main.ts`), so A jumps during LT+A and in menus | the game turns the pad into input messages (`0x1E8B523C`, sub-id `0x998414B8` with a button index reaches the lock); who decides jump vs ability vs GUI is not read yet | none |
+| 20 | the player's motion itself | `headless/src/body.ts` is a model fitted to measurements, not the game's code | the character's movement code | character |
 
 ## Order
 
 Pure code with no new data first, then disc data, then whole systems.
 
-1. **Phase A, the abilities' own wiring (6, 7, 8, 9):** read and port `0x9ECF0`, the
+1. **Phase A, the abilities' own wiring (6, 7, 8, 9, 19):** read and port `0x9ECF0`, the
    lock's and scan's message paths, the update order, and the clock. This removes every
-   assumption in `powers.ts`. Verify: on-run comparison of `DAH_POWERS_LOG` plus a
+   assumption in `powers.ts`. For 19: find where the pad becomes input messages, and
+   what routes A to the jump, to a slot ability, or to the GUI; probe it on
+   `farm_scan_cows` (A held under LT: the game does not jump) and in a menu. Verify: on-run comparison of `DAH_POWERS_LOG` plus a
    predict check of the input handler, on `farm_scan_cows` and `farm_pk_cows`.
 2. **Phase B, per-object answers (1-4):** port the class methods for the farm's target
    classes (cow vtables `0x226BE8`, `0x22EC78`, `0x225FE0`, and the others in the trace),
@@ -51,7 +55,7 @@ Pure code with no new data first, then disc data, then whole systems.
 4. **Phase D, RNG (18):** check `GameRng` against the game's sequence on a trace.
 5. **Phase E, disc data (11, 12):** find the radius writer; parse the collision data and
    port the cast. Verify against the trace's `r28` and `los` fields.
-6. **Phase F, systems (5, 13-17):** the character (movement, state machine, energy),
+6. **Phase F, systems (5, 13-17, 20):** the character (movement, state machine, energy),
    the camera, spawning and the world grid. These are the engine itself and belong with
    `docs/lua-engine-plan.md` and the reimplementation work; each is its own plan.
 
