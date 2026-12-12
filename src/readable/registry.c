@@ -422,6 +422,8 @@ void vecmath_glue_spline_eval_at(void); int vecmath_writes_spline_eval_at(GuestR
 void vecmath_glue_spline_path_point(void); int vecmath_writes_spline_path_point(GuestRange *, int);
 void sub_000DFED0(void); void view_glue_frustum_sphere_test(void); int view_writes_frustum_sphere_test(GuestRange *, int);
 void sub_000E5970(void); void vecmath_glue_uv_transform_build(void); int vecmath_writes_uv_transform(GuestRange *, int);
+void sub_000CE410(void); void sub_000CDF40(void);
+void anim_glue_step_track_sample(void); void anim_glue_curve_track_sample(void); int anim_writes_arg1_word(GuestRange *, int);
 void sub_00092C90(void); void sub_000A8260(void);
 void weapons_glue_weapon_message(void); int weapons_writes_weapon_message(GuestRange *, int); void sub_00093260(void); void sub_000932C0(void);
 void vecmath_glue_vec4_mul_in_place(void); int vecmath_writes_ecx_vec4(GuestRange *, int);
@@ -1578,6 +1580,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x00092330u, "spline_path_point", sub_00092330, vecmath_glue_spline_path_point, RET_VOID, vecmath_writes_spline_path_point },
     { 0x000DFED0u, "frustum_sphere_test", sub_000DFED0, view_glue_frustum_sphere_test, RET_AL, view_writes_frustum_sphere_test },
     { 0x000E5970u, "uv_transform_build", sub_000E5970, vecmath_glue_uv_transform_build, RET_VOID, vecmath_writes_uv_transform },
+    { 0x000CE410u, "step_track_sample", sub_000CE410, anim_glue_step_track_sample, RET_INT, anim_writes_arg1_word },
+    { 0x000CDF40u, "curve_track_sample", sub_000CDF40, anim_glue_curve_track_sample, RET_INT, anim_writes_arg1_word },
     { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },

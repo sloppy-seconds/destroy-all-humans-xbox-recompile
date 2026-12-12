@@ -145,6 +145,7 @@ set(GAME_SOURCES
     src/readable/weapons.c
     src/readable/damage.c
     src/readable/view.c
+    src/readable/anim.c
     src/readable/x87.c
     src/readable/memstr.c
     src/readable/matrix.c
