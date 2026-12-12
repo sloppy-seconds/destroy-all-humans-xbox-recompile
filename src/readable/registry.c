@@ -407,6 +407,12 @@ int small_writes_ecx_16(GuestRange *, int);
 int small_writes_ecx_1c_4(GuestRange *, int);
 int small_writes_none(GuestRange *, int);
 void sub_00106280(void);
+void sub_00106A00(void);
+void sub_00106A80(void);
+void health_glue_character_change(void);
+void health_glue_character_set_fraction(void);
+int health_writes_character_change(GuestRange *, int);
+int health_writes_character_set_fraction(GuestRange *, int);
 void sub_000DA3A0(void);
 void memory_glue_heap_grow(void);
 int memory_writes_heap_grow(GuestRange *, int);
@@ -1526,6 +1532,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000DA2E0u, "heap_init", sub_000DA2E0, memory_glue_heap_init, RET_INT, memory_writes_heap_init },
     { 0x000DA220u, "heap_merge", sub_000DA220, memory_glue_heap_merge, RET_INT, memory_writes_heap_merge },
     { 0x000DA3A0u, "heap_grow", sub_000DA3A0, memory_glue_heap_grow, RET_INT, memory_writes_heap_grow },
+    { 0x00106A00u, "character_change_health", sub_00106A00, health_glue_character_change, RET_VOID, health_writes_character_change },
+    { 0x00106A80u, "character_set_health_fraction", sub_00106A80, health_glue_character_set_fraction, RET_VOID, health_writes_character_set_fraction },
     { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },

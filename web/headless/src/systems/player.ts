@@ -46,6 +46,9 @@ export class Player implements System {
       // component 0x0496B0: the damage component's vtable +8 (health) and its fraction
       "playerCharacter.GetHealth": () => [Math.fround(this.health.value)],
       "playerCharacter.GetHealthFrac": () => [Math.fround(this.health.frac)],
+      // the dispatcher acts on the player's character whatever is passed; a leading
+      // reference is skipped. The fraction is clamped (0x106A80).
+      "playerCharacter.SetHealth": (a) => { const f = afterHandle(a)[0]; this.health.setFraction(typeof f === "number" ? f : 0); return []; },
     };
   }
 

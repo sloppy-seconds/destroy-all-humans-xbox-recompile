@@ -114,3 +114,20 @@ test("a jetpack landing (10.5) takes 20 in the body", () => {
   assert.ok(land > 0 && land < 200);
   assert.equal(b.health.value, 40);
 });
+
+test("SetHealth takes a fraction: clamped to [0, 1]; lowering is damage, raising is not", async () => {
+  const { Health } = await import("../src/health.ts");
+  const h = new Health();
+  h.update(STEP, 10);
+  h.setFraction(31);                      // clamped to 1: no change
+  assert.equal(h.value, 60);
+  assert.equal(h.lastDamage, -Infinity);
+  h.setFraction(0.5);                     // 30: a loss, so damage at the current time
+  assert.equal(h.value, 30);
+  assert.equal(h.lastDamage, 10);
+  h.setFraction(0.9);                     // 54: a gain, the damage time stays
+  assert.equal(h.value, 54);
+  assert.equal(h.lastDamage, 10);
+  h.setFraction(NaN);                     // NaN counts as 0
+  assert.equal(h.value, 0);
+});

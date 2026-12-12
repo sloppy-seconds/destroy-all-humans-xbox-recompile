@@ -6,6 +6,13 @@
 //   traced yet).
 // * Changing it (0x106280): health + amount, clamped to [0, max]; a result below
 //   0.0001 is set to 0.
+// * Changing it by an amount (0x106A00, readable C character_change_health): a
+//   gain goes straight onto the pool; a loss is sent through the take-damage
+//   chain as a hit, so it restarts the regeneration wait. Zero or NaN does nothing.
+// * SetHealth from the scripts (0x106A80, character_set_health_fraction) takes a
+//   fraction of the maximum, clamped to [0, 1] (NaN as 0), and changes health by
+//   fraction x max - health.
+// * Clamping (0x106280) is readable C health_change, verified by the shadow harness.
 // * Fall damage (0x051BE0, on landing): the movement keeps the last four frames'
 //   vertical speeds (a ring at +0x2DC, stride 12). If the most negative of them, and
 //   0, is at or below -[type +0x2A0] (10 for Crypto), it damages by [type +0x2A8] +
@@ -28,6 +35,8 @@ export class Health {
   max: number;
   /** game time of the last damage */
   lastDamage = -Infinity;
+  /** the game time update() last saw: when a binding changes health */
+  now = 0;
 
   constructor(max = MAX_HEALTH) { this.max = max; this.value = max; }
 
@@ -47,6 +56,19 @@ export class Health {
     this.lastDamage = now;
   }
 
+  /** 0x106A00: a gain heals, a loss is damage (through the take-damage chain in the
+   *  game; its type multiplier is 1 for everything that reaches here so far) */
+  change(amount: number, now = this.now): void {
+    if (amount > 0) this.add(amount);
+    else if (amount < 0) this.damage(-amount, now);
+  }
+
+  /** 0x106A80: what the scripts' SetHealth does */
+  setFraction(fraction: number, now = this.now): void {
+    const f = fraction > 0 ? Math.min(fraction, 1) : 0;
+    this.change(Math.fround(Math.fround(f * this.max) - this.value), now);
+  }
+
   /** a landing whose fastest fall over the last four frames was `fall` (negative) */
   land(fall: number, now: number): void {
     if (Math.min(fall, 0) <= -FALL_DAMAGE_SPEED) this.damage(FALL_DAMAGE, now);
@@ -54,6 +76,7 @@ export class Health {
 
   /** 0x085A60, once a frame */
   update(dt: number, now: number): void {
+    this.now = now;
     if (this.value < this.max && now - this.lastDamage > REGEN_DELAY) this.add(this.max * dt * REGEN_RATE);
   }
 }
