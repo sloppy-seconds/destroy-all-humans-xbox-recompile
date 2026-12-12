@@ -281,7 +281,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     if (xbox_va == 0x00192480u && dah_lua_selftest_armed()) return dah_lua_selftest_open;
     /* Debug only: DAH_LUA_EVAL=<loop>:<file>;... runs Lua chunks in the game's
      * script state at route loops (src/dah_lua_eval.c). Takes the two routines
-     * DAH_LUA_TRACE also hooks: not both at once. */
+     * DAH_LUA_TRACE also hooks; with both set it chains to the trace's hooks. */
     if ((xbox_va == 0x00192850u || xbox_va == 0x000DB450u) && dah_lua_eval_armed())
         return xbox_va == 0x00192850u ? dah_lua_eval_ccall : dah_lua_eval_frame;
     /* Debug only: DAH_LUA_TRACE=<file> logs every binding call from Lua. */

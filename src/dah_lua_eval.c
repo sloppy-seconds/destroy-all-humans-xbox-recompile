@@ -36,6 +36,11 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
 long dah_route_loop(void);
 void sub_00192850(void);                /* callCclosure */
 void sub_000DB450(void);                /* per-frame script work */
+/* DAH_LUA_TRACE hooks the same two routines (src/recomp_manual.c gives them to this
+ * file first): with both set, these hooks run the trace's, which run the originals. */
+int dah_lua_trace_armed(void);
+void dah_lua_trace_ccall(void);
+void dah_lua_trace_frame(void);
 
 #define LUA_DOBUFFER_VA 0x00192B10u     /* (L, buff: edx, [size, name]) -> status */
 #define LUA_GETTOP_VA   0x00190AD0u     /* (L) -> n */
@@ -94,7 +99,7 @@ void dah_lua_eval_ccall(void)
         fprintf(stderr, "[LUA-EVAL] state 0x%08X seen (loop %ld)\n", g_esi, dah_route_loop());
         s_L = g_esi;         /* the newest state: the level's, once one is loaded */
     }
-    sub_00192850();
+    if (dah_lua_trace_armed()) dah_lua_trace_ccall(); else sub_00192850();
 }
 
 static int run_chunk(const Eval *e)
@@ -157,5 +162,5 @@ void dah_lua_eval_frame(void)
             }
         }
     }
-    sub_000DB450();
+    if (dah_lua_trace_armed()) dah_lua_trace_frame(); else sub_000DB450();
 }
