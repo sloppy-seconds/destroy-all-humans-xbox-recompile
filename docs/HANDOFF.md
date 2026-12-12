@@ -22,11 +22,21 @@ flagged every call, and a `DAH_READABLE=on` run showing the same frames.
   meter to start; `0x7E8B0`'s damage component is the player's alone (one instance in
   a dump), so its gauge/hit-vector leaves (written, not verified) need the player to
   be shot -- at the top alert level nobody reached the farm's start in 100 s.
-  Psychokinesis works with every key unlocked and a target under the lock (LT, then Y),
-  but the lock depends on what wanders in front, so it is not yet a reliable route.
+- Targets: nothing lockable is near the start. `lua/place_by_cows.lua` puts the player
+  beside the cows (A dismisses the tutorial that brings up); there the lock (LT) finds
+  a cow every time. `farm_pk_cows.txt` / `farm_pk_sticks.txt` (Y: psychokinesis),
+  `farm_zap_cows.txt` (RT: the weapon; its damage tick `0xA8E80` runs, 39 calls),
+  `farm_scan_cows.txt` (A: the scan -- starts the tutorial cutscene, so its coverage
+  is mostly cutscene and mission code).
+- Psychokinesis is a weapon class at `0xA5xxx` and its beam is the zap arc.
+  abilities.c: kind checks, mode queries, `pk_steer` (stick -> held object: direct axis
+  past 0.0001, else 10 sign(b) ((|b| - 0.2) 1.25)^3); TS `psychokinesis.ts`.
+- Harness: `shadow_call` restores the entry registers after the writes function, so a
+  writes function may `guest_call` pure queries (pk_steer finds its target that way).
 - Next: the arc update `0x093480` (T4; callees left: `0x015600`, `0x015620`,
-  `0x04A350`, `0x0112E0`); a reliable target for the lock (place the player with
-  `playerCharacter.SetPos` near something); enemies that reach the player.
+  `0x04A350`, `0x0112E0`); the damage tick `0xA8E80` and the PK update `0xA5AF0`
+  (both ~290 instructions); a scan on a cow outside the tutorial; enemies that reach
+  the player.
 
 # Status (2026-12-09): the slot-pool class and the heap free are lifted; indirect calls have a pattern
 
