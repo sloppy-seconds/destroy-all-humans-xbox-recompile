@@ -7,8 +7,9 @@
  * mind-read's thought lookup (0x00097200) picks a target type's thoughts the
  * same way. Both draw from the game's shared generator at 0x00278A58 (rng.c).
  *
- * Evidence: src/recomp/gen (sub_00096CF0, sub_000D17F0).
+ * Evidence: src/recomp/gen (sub_00096CF0, sub_000D17F0, sub_00097200).
  */
+#include <stdbool.h>
 #include <string.h>
 #include "readable.h"
 
@@ -131,5 +132,134 @@ int sounds_writes_cue_pick(GuestRange *out, int max)
 {
     int n = add_write_range(out, max, 0, g_ecx, 4);
     n = add_write_range(out, max, n, g_ecx + 0x0Cu, 1);
+    return add_write_range(out, max, n, RNG_VA, 4);
+}
+
+/* ---- the mind read's thought lookup ----
+ *
+ * The thoughts record's tables (web/assets/src/thoughts.ts) map a key -- a
+ * target type's name CRC, or an instance tag -- to a node: { key, options,
+ * number map }. Options are a count, then (cue CRC, line CRC) pairs. The number
+ * map lists extra options by a number the caller gives (mapped first by
+ * 0x00096E20). Each key has a play state in the caller's list (12 bytes:
+ * { played mask, count, last, -, key }), made on first use. */
+#define FIND_NODE_VA    0x00096CA0u   /* table, &out node, &key; 0xA00FA00F: none */
+#define MAP_NUMBER_VA   0x00096E20u
+#define FIND_STATE_VA   0x00096C30u   /* list, &out iterator, &state */
+#define STATE_SPOT_VA   0x00096D90u   /* list, &in/out position, &state */
+#define STATE_INSERT_VA 0x00097050u   /* list, &out iterator, position, &state */
+#define PICK_UNPLAYED_VA 0x00096CF0u
+#define NO_NODE         0xA00FA00Fu
+
+typedef struct {
+    uint32_t count;       /* +0x00 */
+    uint32_t pad;         /* +0x04 */
+    uint32_t states;      /* +0x08 -> count entries of 12 bytes */
+} StateList;
+
+/* 0x00097200 -- the thought to play for `key`: its cue into *cue_out and its
+ * line into *line_out; false when the table has no such key. The original
+ * reuses its argument slots as scratch: the found node goes into the first, then
+ * the option count; the play state's iterator into the second. `E` is the entry
+ * esp, the slots' and the locals' base. */
+static bool thought_lookup(uint32_t self, uint32_t E)
+{
+    /* the arguments, read from the entry esp (the glue has moved esp) */
+    const uint32_t table = GUEST_U32(E + 4u), key = GUEST_U32(E + 8u), number = GUEST_U32(E + 0x0Cu);
+    const uint32_t cue_out = GUEST_U32(E + 0x10u), line_out = GUEST_U32(E + 0x14u), list = GUEST_U32(E + 0x18u);
+    const uint32_t node_slot = E + 4u, iter_slot = E + 8u;
+    const uint32_t state = E - 0x0Cu, extra_slot = E - 0x10u;   /* locals */
+    uint32_t args[2], node, options, numbers, n, mapped, extra = 0, it, idx;
+    uint8_t total;
+
+    args[0] = node_slot; args[1] = iter_slot;                /* the key is in the second slot */
+    guest_call(FIND_NODE_VA, table, g_edx, 2, args);
+    node = GUEST_U32(node_slot);
+    if (node == NO_NODE)
+        return false;
+    options = GUEST_U32(node + 4u);
+    numbers = GUEST_U32(node + 8u);
+    n = GUEST_U32(options);
+    GUEST_U32(node_slot) = n;
+    GUEST_U32(extra_slot) = 0;
+
+    /* extra options for the caller's number */
+    mapped = guest_call(MAP_NUMBER_VA, self, g_edx, 1, &number);
+    for (uint32_t i = 0; i < GUEST_U32(numbers); i++) {
+        uint32_t e = numbers + 4u + 8u * i;
+        if (GUEST_U32(e) == mapped) {
+            extra = GUEST_U32(GUEST_U32(e + 4u));
+            GUEST_U32(extra_slot) = e;
+            break;
+        }
+    }
+
+    /* the key's play state, made on first use */
+    GUEST_U32(state) = 0; *GUEST(uint8_t, state + 4u) = 0; *GUEST(uint8_t, state + 5u) = 0;
+    GUEST_U32(state + 8u) = key;
+    args[0] = iter_slot; args[1] = state;
+    guest_call(FIND_STATE_VA, list, g_edx, 2, args);
+    it = GUEST_U32(iter_slot);
+    if (it == GUEST(StateList, list)->states + GUEST(StateList, list)->count * 12u) {
+        uint32_t esp0 = g_esp;
+        GUEST_U32(E - 0x24u) = state;
+        GUEST_U32(E - 0x28u) = it;                           /* the position, in and out */
+        g_esp = E - 0x28u;
+        args[0] = E - 0x28u; args[1] = state;
+        guest_call(STATE_SPOT_VA, list, g_edx, 2, args);
+        guest_call(STATE_INSERT_VA, list, g_edx, 1, &iter_slot);   /* + the two above */
+        g_esp = esp0;
+        it = GUEST_U32(iter_slot);
+    }
+
+    /* pick among the options and the extras */
+    total = (uint8_t)(n + extra);
+    *GUEST(uint8_t, it + 4u) = total;
+    if (total <= 1) {
+        *GUEST(uint8_t, it + 5u) = 0;
+        idx = 0;
+    } else {
+        args[0] = it + 4u; args[1] = it + 5u;
+        idx = guest_call(PICK_UNPLAYED_VA, it, g_edx, 2, args) & 0xFFu;
+        *GUEST(uint8_t, it + 5u) = (uint8_t)idx;
+    }
+    if (idx < n) {
+        GUEST_U32(cue_out) = GUEST_U32(options + 8u * idx + 4u);
+        GUEST_U32(line_out) = GUEST_U32(options + 8u * idx + 8u);
+    } else {
+        uint32_t extras = GUEST_U32(GUEST_U32(extra_slot) + 4u), off = 8u * (idx - n);
+        GUEST_U32(cue_out) = GUEST_U32(extras + off + 4u);
+        GUEST_U32(line_out) = GUEST_U32(extras + off + 8u);
+    }
+    return true;
+}
+
+void sounds_glue_thought_lookup(void)
+{
+    uint32_t E = g_esp;
+    bool found;
+    g_esp = E - 0x20u;                       /* 0x10 of locals, ebx ebp esi edi */
+    found = thought_lookup(g_ecx, E);
+    g_esp = E;
+    g_eax = (g_eax & ~0xFFu) | (found ? 1u : 0u);
+    guest_return(0x18);
+}
+
+/* The two outputs, the key's play state (mask, count, last) and the generator.
+ * A key with no play state yet gets one inserted into a heap array, which the
+ * shadow run cannot restore between its two runs: then the original runs alone
+ * (-1). The state list is searched here as a plain scan of the keys at +8. */
+int sounds_writes_thought_lookup(GuestRange *out, int max)
+{
+    uint32_t E = g_esp, list = GUEST_U32(E + 0x18u), key = GUEST_U32(E + 8u), it = 0;
+    const StateList *L = GUEST(const StateList, list);
+    int n;
+    for (uint32_t i = 0; i < L->count; i++)
+        if (GUEST_U32(L->states + 12u * i + 8u) == key) { it = L->states + 12u * i; break; }
+    if (!it)
+        return -1;
+    n = add_write_range(out, max, 0, GUEST_U32(E + 0x10u), 4);
+    n = add_write_range(out, max, n, GUEST_U32(E + 0x14u), 4);
+    n = add_write_range(out, max, n, it, 6);
     return add_write_range(out, max, n, RNG_VA, 4);
 }
