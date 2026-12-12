@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { GameRng } from "../src/pick.ts";
 import { candidateOk, screenScore, Targeting, ThoughtPicker, FARM_PARAMS, type View, type Candidate, type Vec3 } from "../src/targeting.ts";
 
 /** a view looking along +x from behind the player, level; a simple pinhole projection */
@@ -53,10 +54,10 @@ test("the lock keeps its target while LT is held and in range, then lets go afte
   assert.equal(t.update(view(), [a, b], false, 3).locked, false);
 });
 
-test("thoughts: each played once before any repeats", () => {
-  const p = new ThoughtPicker(new Map([[7, ["w", "x", "y", "z"]]]), () => 0.99);
-  const seen = [p.pick(7), p.pick(7), p.pick(7), p.pick(7)];
-  assert.deepEqual([...seen].sort(), ["w", "x", "y", "z"]);
-  assert.ok(p.pick(7) !== undefined);
+test("thoughts: each played once before any repeats, and never the same twice running", () => {
+  const p = new ThoughtPicker(new Map([[7, ["w", "x", "y", "z"]]]), new GameRng(12345));
+  const seen = Array.from({ length: 40 }, () => p.pick(7)!);
+  assert.deepEqual(seen.slice(0, 4).sort(), ["w", "x", "y", "z"]);   // later rounds: the other 3
+  for (let k = 1; k < seen.length; k++) assert.notEqual(seen[k], seen[k - 1]);
   assert.equal(p.pick(8), undefined);
 });

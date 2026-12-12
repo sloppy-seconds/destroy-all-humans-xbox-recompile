@@ -446,6 +446,8 @@ void sub_00063320(void); void sub_00063510(void); void sub_00063580(void);
 void progression_glue_step(void); void progression_glue_event(void); void progression_glue_name(void);
 int progression_writes_decline(GuestRange *, int);
 void sub_000A0120(void); void targeting_glue_candidate_ok(void); int targeting_writes_candidate_ok(GuestRange *, int);
+void sub_00096CF0(void); void sounds_glue_pick_unplayed(void); int sounds_writes_pick_unplayed(GuestRange *, int);
+void sub_000D17F0(void); void sounds_glue_cue_pick(void); int sounds_writes_cue_pick(GuestRange *, int);
 int movie_writes_none(GuestRange *, int); int movie_writes_decline(GuestRange *, int); int movie_writes_lua_push(GuestRange *, int);
 void sub_00092C90(void); void sub_000A8260(void);
 void weapons_glue_weapon_message(void); int weapons_writes_weapon_message(GuestRange *, int); void sub_00093260(void); void sub_000932C0(void);
@@ -1629,6 +1631,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x00122850u, "movie_stop", sub_00122850, movie_glue_stop, RET_VOID, movie_writes_decline },
     { 0x00122B00u, "lua_movie_stop", sub_00122B00, movie_glue_lua_stop, RET_INT, movie_writes_decline },
     { 0x000A0120u, "lock_candidate_ok", sub_000A0120, targeting_glue_candidate_ok, RET_AL, targeting_writes_candidate_ok },
+    { 0x00096CF0u, "pick_unplayed", sub_00096CF0, sounds_glue_pick_unplayed, RET_INT, sounds_writes_pick_unplayed },
+    { 0x000D17F0u, "cue_pick", sub_000D17F0, sounds_glue_cue_pick, RET_INT, sounds_writes_cue_pick },
     { 0x00063320u, "progression_step", sub_00063320, progression_glue_step, RET_VOID, progression_writes_decline },
     { 0x00063510u, "progression_event", sub_00063510, progression_glue_event, RET_INT, progression_writes_decline },
     { 0x00063580u, "progression_name", sub_00063580, progression_glue_name, RET_INT, progression_writes_decline },

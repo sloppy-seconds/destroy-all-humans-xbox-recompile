@@ -12,6 +12,7 @@ import { Pointers } from "../../assets/src/reloc.ts";
 import { readCues, decodeXboxAdpcm, T_WAVE, type Cue, type Sound } from "../../assets/src/audio.ts";
 import type { Entry } from "../../assets/src/dir.ts";
 import type { Disc } from "./disc.ts";
+import { GameRng, cuePick, type Played } from "../../headless/src/pick.ts";
 
 const BASE = "blocks/audio/e/";
 
@@ -25,6 +26,9 @@ export class GameAudio {
   readonly out = this.ctx.createGain();
   private readonly buffers = new Map<number, Promise<AudioBuffer | null>>();
   private readonly playing = new Set<Playing>();
+  /** each cue's pick state (the game's +0x00 and +0x0C), and the generator */
+  private readonly picks = new Map<number, Played>();
+  private readonly rng = new GameRng();
   /** sounds started, and cues asked for that could not play (unknown, unreadable) */
   readonly stats = { started: 0, failed: 0 };
 
@@ -78,12 +82,14 @@ export class GameAudio {
     return b;
   }
 
-  /** Start the cue named by `crc`: one of its sounds at random, as the cue lists them
-   *  more than one. Null when the cue is unknown. */
+  /** Start the cue named by `crc`: one of its sounds, picked by the cue's mode as the
+   *  game picks (headless/src/pick.ts). Null when the cue is unknown. */
   play(crc: number, opts: { loop?: boolean; volume?: number } = {}): Playing | null {
     const cue = this.cues.get(crc >>> 0);
     if (!cue || !cue.sounds.length) { this.stats.failed++; return null; }
-    const s = cue.sounds[Math.floor(Math.random() * cue.sounds.length)];
+    let st = this.picks.get(cue.name);
+    if (!st) { st = { played: 0, last: 0 }; this.picks.set(cue.name, st); }
+    const s = cue.sounds[Math.min(cue.sounds.length - 1, cuePick(st, cue.sounds.length, cue.mode, this.rng))];
     let src: AudioBufferSourceNode | null = null, stopped = false, finish!: () => void;
     const done = new Promise<void>((r) => { finish = r; });
     const p: Playing = {

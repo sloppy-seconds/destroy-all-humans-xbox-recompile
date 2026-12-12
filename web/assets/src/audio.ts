@@ -5,7 +5,9 @@
 //   T_CUE   (0x1520E7AF) a cue, named by the CRC of the name the scripts and the
 //           cinematics pass: +0x04 a pointer to its list of sounds (at +0x10),
 //           +0x0A a volume percentage (100 in most), +0x0B the count of sounds << 2
-//           (the low two bits are flags, not read), +0x0C a word not read.
+//           | how one is picked (0 at random, 1 in order, 2 without repeats, 3 the
+//           first: 0x0D17F0; web/headless/src/pick.ts), +0x00 and +0x0C the pick's
+//           state at run time.
 //   T_SOUND (0xDCC321D2) a sound: +0x04 an i16 gain in hundredths of a dB (-300 is
 //           -3 dB; as the XDK's DirectSound volumes count), +0x06 the sample rate,
 //           +0x14 the channel count, +0x20 its wave's name CRC, +0x28 the wave's length.
@@ -39,6 +41,8 @@ export interface Cue {
   readonly name: number;
   readonly volume: number;
   readonly sounds: Sound[];
+  /** how a sound is picked: 0 at random, 1 in order, 2 without repeats, 3 the first */
+  readonly mode: number;
 }
 
 const view = (g: Group, b: number) => { const x = g.block(b); return new DataView(x.buffer, x.byteOffset, x.byteLength); };
@@ -71,7 +75,7 @@ export function readCues(g: Group, p: Pointers): Map<number, Cue> {
       const se = s && at.get(`${s.block}:${s.offset}`);
       if (se) sounds.push(readSound(g, se));
     }
-    out.set(e.name >>> 0, { name: e.name >>> 0, volume: v.getUint8(e.offset + 0x0a) / 100, sounds });
+    out.set(e.name >>> 0, { name: e.name >>> 0, volume: v.getUint8(e.offset + 0x0a) / 100, sounds, mode: v.getUint8(e.offset + 0x0b) & 3 });
   }
   return out;
 }

@@ -15,6 +15,8 @@
 // in sight), the second parameter set (set B: off on the farm), the facing-scored list
 // the game prefers in some movement states, the right-stick flick to the next target.
 
+import { GameRng, pickUnplayed, type Played } from "./pick.ts";
+
 export type Vec3 = readonly [number, number, number];
 
 /** a parameter set of the targeting config (component +0x58 -> +0x10) */
@@ -150,23 +152,21 @@ export class Targeting {
 }
 
 /** A target type's thoughts, picked as 0x097200 does: at random among those not yet
- *  played, all of them again once each has been (0x096CF0). */
+ *  played, then all again, but never the one just played (pick.ts). The extra options
+ *  a number can add (the record's number map) are not read. */
 export class ThoughtPicker<T> {
-  private readonly used = new Map<number, Set<number>>();
+  private readonly state = new Map<number, Played>();
   private readonly lists: ReadonlyMap<number, readonly T[]>;
-  private readonly random: () => number;
-  constructor(lists: ReadonlyMap<number, readonly T[]>, random: () => number = Math.random) {
-    this.lists = lists; this.random = random;
+  private readonly rng: GameRng;
+  constructor(lists: ReadonlyMap<number, readonly T[]>, rng: GameRng = new GameRng()) {
+    this.lists = lists; this.rng = rng;
   }
 
   pick(key: number): T | undefined {
     const list = this.lists.get(key);
     if (!list?.length) return undefined;
-    let used = this.used.get(key);
-    if (!used || used.size >= list.length) { used = new Set(); this.used.set(key, used); }
-    const free = list.map((_, i) => i).filter((i) => !used!.has(i));
-    const i = free[Math.min(free.length - 1, Math.floor(this.random() * free.length))];
-    used.add(i);
-    return list[i];
+    let st = this.state.get(key);
+    if (!st) { st = { played: 0, last: 0 }; this.state.set(key, st); }
+    return list[list.length > 1 ? pickUnplayed(st, list.length, this.rng) : 0];
   }
 }
