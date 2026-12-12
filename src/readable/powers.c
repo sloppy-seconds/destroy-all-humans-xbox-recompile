@@ -241,6 +241,16 @@ static bool lock_try_begin(uint32_t abil)
         return false;
     }
     begin_target(abil);
+    if (s_log < 0) s_log = getenv("DAH_POWERS_LOG") != NULL;
+    if (s_log > 0) {                          /* once: the abilities in the lock's four slots */
+        static int shown;
+        if (!shown++)
+            for (int i = 0; i < 4; i++) {
+                uint32_t sl = GUEST_U32(abil + 0x68u + 12u * i);
+                fprintf(stderr, "[POWERS] lock slot %d: ability %08X vtable %08X enabled %u\n", i, sl,
+                        sl ? GUEST_U32(sl) : 0, gb(abil + 0x6Cu + 12u * i));
+            }
+    }
     for (int i = 0; i < 4; i++)
         *GUEST(uint8_t, abil + 0x6Cu + 12u * i) = 0;
     state_go(abil + 0x50u, abil, ST_ACTIVE);

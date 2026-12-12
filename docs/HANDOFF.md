@@ -1,4 +1,22 @@
-# Status (2026-12-13, latest): the lock is the game's own, ported exactly
+# Status (2026-12-13, latest): the lock and the scan abilities are ported; PK started
+
+**Read this section first.** Branch `feat/typescript`.
+
+- `docs/targeting-plan.md`: steps 1-8 done. Step 8 ported the abilities that own the
+  lock: readable C `src/readable/powers.c` (12 routines; `DAH_POWERS_LOG=1` prints every
+  state change and the lock's slot abilities, `DAH_POWERS_BREAK=1` is the negative
+  control), TS `web/headless/src/powers.ts` (test replays `farm_scan_cows`' pad and gets
+  the game's loops), used by `web/render/src/lock.ts` with the timing read from the disc.
+- Follow-ups there, each with what was found and the next step: line of sight (a ray
+  through the collision world; needs the disc's collision data), the object radius
+  (per instance, set at spawn; its writer not found yet, and `RECOMP_WATCH` caught no
+  write at these heap addresses, not even a known one), the flick (read; the new route
+  `farm_scan_flick.txt` flicks but never switches targets), and three that need systems
+  the page does not have (movement state, the sphere query's order, the pose test).
+- `docs/pk-plan.md`: psychokinesis is the lock's slot 3 (vtable `0x0022FF50`), a class of
+  its own; what is established and four steps.
+
+# Status (2026-12-13): the lock is the game's own, ported exactly
 
 **Read this section first.** Branch `feat/typescript`. Plan and findings:
 `docs/targeting-plan.md` (steps 1-7 done, 8 next).
