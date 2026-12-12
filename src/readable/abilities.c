@@ -33,27 +33,34 @@ void abilities_glue_pk_is_kind(void)
 
 int abilities_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
 
-#define CAST_KIND_B1401582 0xB1401582u
-
-/* 0x0008C290: the object itself if it answers to class id 0xB1401582 (its
- * vtable +0 is the kind check), else 0. */
-static uint32_t as_kind_b1401582(uint32_t obj)
+/* The engine's checked casts: the object itself if its kind check (a vtable
+ * method taking a class id, answering in al) accepts `id`, else 0; 0 stays
+ * 0. They differ only in the id and in which vtable slot holds the check. */
+static uint32_t cast_by_kind(uint32_t obj, uint32_t vt_off, uint32_t id)
 {
     if (!obj)
         return 0;
-    uint32_t id = CAST_KIND_B1401582;
-    uint32_t yes = guest_call(GUEST_U32(GUEST_U32(obj)), obj, g_edx, 1, &id) & 0xFFu;
+    uint32_t yes = guest_call(GUEST_U32(GUEST_U32(obj) + vt_off), obj, g_edx, 1, &id) & 0xFFu;
     return yes ? obj : 0;
 }
 
-void abilities_glue_as_kind_b1401582(void)
+/* thiscall, plain ret, esi saved: one glue for every cast */
+static void cast_glue(uint32_t vt_off, uint32_t id)
 {
     uint32_t entry = g_esp;
     g_esp = entry - 4u;                  /* esi saved */
-    g_eax = as_kind_b1401582(g_ecx);
+    g_eax = cast_by_kind(g_ecx, vt_off, id);
     g_esp = entry;
     guest_return(0);
 }
+
+/* 0x0008C290: kind check at vtable +0 */
+void abilities_glue_as_kind_b1401582(void) { cast_glue(0x00u, 0xB1401582u); }
+/* 0x00015600, 0x00015620, 0x0004A350: kind check at vtable +0x1C (the arc
+ * update's casts) */
+void abilities_glue_as_kind_1975bced(void) { cast_glue(0x1Cu, 0x1975BCEDu); }
+void abilities_glue_as_kind_54473a6e(void) { cast_glue(0x1Cu, 0x54473A6Eu); }
+void abilities_glue_as_kind_6e347c52(void) { cast_glue(0x1Cu, 0x6E347C52u); }
 
 /* ---------------------------------------------------------------- modes */
 
