@@ -141,6 +141,7 @@ set(GAME_SOURCES
     src/readable/vecmath.c
     src/readable/small.c
     src/readable/health.c
+    src/readable/resources.c
     src/readable/x87.c
     src/readable/memstr.c
     src/readable/matrix.c

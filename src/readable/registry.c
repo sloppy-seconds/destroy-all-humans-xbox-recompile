@@ -407,6 +407,13 @@ int small_writes_ecx_16(GuestRange *, int);
 int small_writes_ecx_1c_4(GuestRange *, int);
 int small_writes_none(GuestRange *, int);
 void sub_00106280(void);
+void sub_000DC6B0(void);
+void sub_000DB500(void);
+void sub_0010F010(void);
+void resources_glue_find(void);
+void resources_glue_manager_find(void);
+void resources_glue_damage_multiplier(void);
+int resources_writes_arg_slots(GuestRange *, int);
 void health_glue_change(void);
 int health_writes_pool(GuestRange *, int);
 int objects_writes_pool_entry(GuestRange *, int);
@@ -1500,6 +1507,9 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D5010u, "vec3_normalize", sub_000D5010, vecmath_glue_normalize, RET_VOID, vecmath_writes_ecx_vec },
     { 0x0010E3F0u, "hash_get_value", sub_0010E3F0, hash_get_value_glue, RET_INT, hash_writes_none },
     { 0x00109F70u, "global_table_get_value", sub_00109F70, global_table_get_value_glue, RET_INT, hash_writes_none },
+    { 0x000DC6B0u, "resource_find", sub_000DC6B0, resources_glue_find, RET_INT, resources_writes_arg_slots },
+    { 0x000DB500u, "resource_manager_find", sub_000DB500, resources_glue_manager_find, RET_INT, resources_writes_arg_slots },
+    { 0x0010F010u, "damage_multiplier", sub_0010F010, resources_glue_damage_multiplier, RET_ST0, small_writes_none },
     { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },

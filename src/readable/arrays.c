@@ -15,6 +15,7 @@
 #include <string.h>
 #include "types/lists.h"
 #include "types/arrays.h"
+#include "types/resources.h"
 
 
 /* 0x00172640: the address of element i (argument) of an array of 48-byte
@@ -227,10 +228,9 @@ int arrays_writes_map_insert(GuestRange *out, int max)
 
 /* 0x000DB950: is the value among the four in the list, a -1 ending it
  * early? *last = the last one read (left in eax under the answer). */
-typedef struct { uint8_t unknown_0x000[0xBE8]; uint32_t list[4]; } List4BE8;     /* +0xBE8 */
-_Static_assert(offsetof(List4BE8, list) == 0xBE8, "List4BE8 layout");
+_Static_assert(offsetof(List4BE8, list) == 0xBE8, "List4BE8 layout");     /* types/resources.h */
 
-static bool in_list4_be8(const List4BE8 *o, uint32_t key, uint32_t *last)
+bool in_list4_be8(const List4BE8 *o, uint32_t key, uint32_t *last)
 {
     for (int i = 0; i < 4; i++) {
         *last = o->list[i];

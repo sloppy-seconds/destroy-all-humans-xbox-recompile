@@ -12,6 +12,7 @@
  */
 #include "readable.h"
 #include "types/slot_pool.h"
+#include "types/resources.h"
 
 /* ---------------------------------------------------------------- ValueList */
 
@@ -319,7 +320,6 @@ int containers_writes_erase_133f50(GuestRange *out, int max) { return dword_arra
  * {key, value} that follows its mask, probing linearly from key & mask; key
  * 0 marks an empty slot. *out = the entry, or the marker 0xA00FA00F when
  * absent. Returns out. */
-#define PROBE_NOT_FOUND 0xA00FA00Fu
 
 typedef struct {
     int32_t  mask;               /* capacity - 1 */
@@ -327,7 +327,7 @@ typedef struct {
 } ProbeTable;
 _Static_assert(offsetof(ProbeTable, entry) == 4, "ProbeTable layout");
 
-static uint32_t probe_table_find(uint32_t table_va, uint32_t key)
+uint32_t probe_table_find(uint32_t table_va, uint32_t key)
 {
     const ProbeTable *t = GUEST(ProbeTable, table_va);
     int32_t mask = t->mask;
