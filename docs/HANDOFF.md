@@ -33,10 +33,13 @@ flagged every call, and a `DAH_READABLE=on` run showing the same frames.
   past 0.0001, else 10 sign(b) ((|b| - 0.2) 1.25)^3); TS `psychokinesis.ts`.
 - Harness: `shadow_call` restores the entry registers after the writes function, so a
   writes function may `guest_call` pure queries (pk_steer finds its target that way).
-- Next: the arc update `0x093480` (T4; callees left: `0x015600`, `0x015620`,
-  `0x04A350`, `0x0112E0`); the damage tick `0xA8E80` and the PK update `0xA5AF0`
-  (both ~290 instructions); a scan on a cow outside the tutorial; enemies that reach
-  the player.
+- The arc update `0x093480` now has every callee verified (three checked casts and
+  `0x112E0`); it is ~1.6 KB with a `_chkstk` vertex buffer. Under the damage tick:
+  `best_slot_offer`, `tagged_reset`, and the heap's allocator `heap_alloc` (`0xDA4D0`,
+  all five paths seen) -- the heap now has both alloc and free in readable C.
+- Next: `0x093480` itself; the damage tick `0xA8E80` and the PK update `0xA5AF0` (both
+  ~290 instructions; `0xA8E80`'s callees `0x0D97F0` and `0x191F80` still have undone
+  children); a scan on a cow outside the tutorial; enemies that reach the player.
 
 # Status (2026-12-09): the slot-pool class and the heap free are lifted; indirect calls have a pattern
 
