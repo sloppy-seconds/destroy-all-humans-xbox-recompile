@@ -35,12 +35,14 @@ _Static_assert(offsetof(HeapBlock, next_free) == 0x0c, "HeapBlock layout");
 #define HEAP_BUCKETS 32
 
 typedef struct {
-    uint8_t  unknown_0x00[0x08];
+    uint32_t unknown_0x00;
+    uint32_t first_block;      /* +0x04  the region's start: its lowest block */
     uint32_t end;              /* +0x08  first address past the last block */
     uint32_t last_block;       /* +0x0c  the highest block, when it is free */
     uint32_t free_bytes;       /* +0x10  bytes currently on the free lists */
     uint32_t bucket_head[HEAP_BUCKETS]; /* +0x14  one list head per size class */
 } Heap;
+_Static_assert(offsetof(Heap, first_block) == 0x04, "Heap layout");
 _Static_assert(offsetof(Heap, end) == 0x08, "Heap layout");
 _Static_assert(offsetof(Heap, last_block) == 0x0c, "Heap layout");
 _Static_assert(offsetof(Heap, free_bytes) == 0x10, "Heap layout");

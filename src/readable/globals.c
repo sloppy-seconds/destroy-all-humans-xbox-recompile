@@ -125,6 +125,28 @@ void globals_glue_global_250a9c_span(void)
     guest_return(0);
 }
 
+/* 0x000D81B0: take n bytes from the context owner's range, from the bottom
+ * or the top (span_take); 0 when the range is too short. */
+static uint32_t context_take(uint32_t n, bool from_bottom)
+{
+    return span_take(GUEST(Span8, context_owner() + (uint32_t)offsetof(ContextStack, span_start)), n, from_bottom);
+}
+
+void globals_glue_context_take(void)
+{
+    const ContextStack *c = context_stack();
+    uint32_t n = g_ecx, lo = c->range_start, hi = c->range_end;
+    bool from_bottom = (g_edx & 0xFFu) != 0;
+    g_eax = context_take(n, from_bottom);
+    g_edx = (n <= hi - lo && from_bottom) ? lo + n : hi;      /* residue, as span_take leaves it */
+    guest_return(0);
+}
+
+int globals_writes_context_range(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, context_owner() + (uint32_t)offsetof(ContextStack, range_start), 8u);
+}
+
 /* 0x0004C060: follow *0x0025FCEC -> +0x38 -> +0x30 to a value at +0x134; 0
  * when either of the first two links is null. */
 #define CHAIN_25FCEC_HOLDER 0x0025FCECu

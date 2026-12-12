@@ -104,9 +104,7 @@ int memory_writes_memcpy_cdecl(GuestRange *out, int max)
 /* 0x000D99A0: take n bytes from a span [lo, hi): from the bottom (returns
  * the old lo) or from the top (returns the new hi); 0 when n exceeds what
  * is left. */
-typedef struct { uint32_t unknown_0x00[2]; uint32_t lo, hi; } Span8;              /* +0x08, +0x0C */
-
-static uint32_t span_take(Span8 *s, uint32_t n, bool from_bottom)
+uint32_t span_take(Span8 *s, uint32_t n, bool from_bottom)
 {
     uint32_t r;
     if (n > s->hi - s->lo)
@@ -422,6 +420,35 @@ static int heap_free_folds(uint32_t blk_va, uint32_t size)
     return prev != 0 && (GUEST(HeapBlock, prev)->size_flags & HEAP_FREE_BIT);
 }
 
+/* 0x000DA2E0. Set a heap up over the region [start, end): all of it one free
+ * block, on the free list of its size class. Returns false for an empty
+ * region (nothing touched), and also when the region is too small to hold a
+ * block header (kept: the heap's fields and bucket are still set, from a
+ * usable size that has wrapped below zero). */
+static bool heap_init(Heap *heap, uint32_t heap_va, uint32_t start, uint32_t end)
+{
+    uint32_t size = end - start;
+    if (size == 0)
+        return false;
+
+    uint32_t usable = (size - HEAP_BLOCK_USER) & ~3u;
+    heap->first_block = start;
+    heap->end = start + usable + HEAP_BLOCK_USER;
+    heap->last_block = start;
+    heap->free_bytes = usable;
+    memset(heap->bucket_head, 0, sizeof heap->bucket_head);
+    heap->bucket_head[highest_bit(usable)] = start;
+    if (size < sizeof(HeapBlock))
+        return false;
+
+    HeapBlock *block = GUEST(HeapBlock, start);
+    block->size_flags = usable | HEAP_FREE_BIT;
+    block->heap = heap_va;
+    block->prev = 0;
+    block->next_free = 0;
+    return true;
+}
+
 /* 0x000DA760. Hand p back to the heap that owns it: mark its block free, fold
  * it into a free neighbour if it has one (0x000DA220, which keeps the lower
  * address), and otherwise push it on the free list for its size class and
@@ -538,3 +565,22 @@ int memory_writes_heap_dealloc(GuestRange *out, int max)
     return memory_heap_free_writes(out, max, guest_arg(0));
 }
 
+
+void memory_glue_heap_init(void)
+{
+    uint32_t start = guest_arg(0), end = guest_arg(1);
+    bool ok = heap_init(GUEST(Heap, g_ecx), g_ecx, start, end);
+    /* residue: the empty-region exit clears only al; otherwise eax held the
+     * size class (below 32) when al was set */
+    g_eax = end == start ? (g_eax & ~0xFFu) : (uint32_t)ok;
+    guest_return(8);
+}
+
+int memory_writes_heap_init(GuestRange *out, int max)
+{
+    uint32_t start = guest_arg(0), end = guest_arg(1);
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(Heap));
+    if (end - start >= sizeof(HeapBlock))
+        n = add_write_range(out, max, n, start, (uint32_t)sizeof(HeapBlock));
+    return n;
+}
