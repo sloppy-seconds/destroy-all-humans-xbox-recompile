@@ -439,6 +439,10 @@ void sub_000112E0(void); void abilities_glue_sub_0x110_field_18(void);
 void sub_0001E330(void); void sub_0001E3C0(void); void damage_glue_best_slot_offer(void); int damage_writes_best_slot_offer(GuestRange *, int);
 void damage_glue_tagged_reset(void); int damage_writes_tagged_reset(GuestRange *, int);
 void sub_000DA4D0(void); void memory_glue_heap_alloc(void); int memory_writes_heap_alloc(GuestRange *, int);
+void sub_001226A0(void); void sub_00122910(void); void sub_00122780(void); void sub_00122AB0(void); void sub_00122850(void); void sub_00122B00(void);
+void movie_glue_is_playing(void); void movie_glue_lua_is_playing(void); void movie_glue_full_screen(void); void movie_glue_lua_full_screen(void);
+void movie_glue_stop(void); void movie_glue_lua_stop(void);
+int movie_writes_none(GuestRange *, int); int movie_writes_decline(GuestRange *, int); int movie_writes_lua_push(GuestRange *, int);
 void sub_00092C90(void); void sub_000A8260(void);
 void weapons_glue_weapon_message(void); int weapons_writes_weapon_message(GuestRange *, int); void sub_00093260(void); void sub_000932C0(void);
 void vecmath_glue_vec4_mul_in_place(void); int vecmath_writes_ecx_vec4(GuestRange *, int);
@@ -1614,6 +1618,12 @@ static const ReadableRoutine k_routines[] = {
     { 0x000112E0u, "sub_0x110_field_18", sub_000112E0, abilities_glue_sub_0x110_field_18, RET_INT, abilities_writes_none },
     { 0x0001E330u, "best_slot_offer", sub_0001E330, damage_glue_best_slot_offer, RET_INT, damage_writes_best_slot_offer },
     { 0x0001E3C0u, "tagged_reset", sub_0001E3C0, damage_glue_tagged_reset, RET_INT, damage_writes_tagged_reset },
+    { 0x001226A0u, "movie_is_playing", sub_001226A0, movie_glue_is_playing, RET_INT, movie_writes_none },
+    { 0x00122910u, "lua_movie_is_playing", sub_00122910, movie_glue_lua_is_playing, RET_INT, movie_writes_lua_push },
+    { 0x00122780u, "movie_full_screen", sub_00122780, movie_glue_full_screen, RET_AL, movie_writes_decline },
+    { 0x00122AB0u, "lua_movie_full_screen", sub_00122AB0, movie_glue_lua_full_screen, RET_INT, movie_writes_decline },
+    { 0x00122850u, "movie_stop", sub_00122850, movie_glue_stop, RET_VOID, movie_writes_decline },
+    { 0x00122B00u, "lua_movie_stop", sub_00122B00, movie_glue_lua_stop, RET_INT, movie_writes_decline },
     { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },

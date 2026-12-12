@@ -15,7 +15,7 @@
 // no real VM it prints SKIP and exits 0: MockVM cannot run Lua.
 // Prints counts only. The full call log and the error texts (which quote script
 // names) go to game_files/headless/ (gitignored).
-import { existsSync, mkdirSync, readFileSync, writeFileSync, createWriteStream } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, createWriteStream, openSync, readSync, closeSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DirScriptSource } from "../src/scripts-node.ts";
 import { parseRoute } from "../src/systems/input.ts";
@@ -26,6 +26,7 @@ import { readRegions } from "../../assets/src/regions.ts";
 import { readCinematic } from "../../assets/src/cinematic.ts";
 import { Pointers } from "../../assets/src/reloc.ts";
 import { stringCrc } from "../src/crc.ts";
+import { binkFrameCount } from "../src/systems/movies.ts";
 
 const repo = (p: string) => fileURLToPath(new URL("../../../" + p, import.meta.url));
 const argv = process.argv.slice(2);
@@ -95,6 +96,14 @@ async function main(): Promise<number> {
       pad: play ? (port, frame) => (port === 0 ? play(at + frame) : undefined) : undefined,
       regions: (g) => regionsOf.get(g),
       cinematicLength: cinLength,
+      movieFrames: (path) => {
+        const f = repo("game_files/" + path.replace(/\\/g, "/"));
+        if (!existsSync(f)) return undefined;
+        const fd = openSync(f, "r"), b = new Uint8Array(12);
+        readSync(fd, b, 0, 12, 0);
+        closeSync(fd);
+        return binkFrameCount(b);
+      },
       logger: (r: CallRecord) => log.write(JSON.stringify({ ...r, args: r.args.map(summarize) }) + "\n"),
     });
     const save = opt("save", "");

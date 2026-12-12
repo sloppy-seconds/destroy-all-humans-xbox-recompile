@@ -33,6 +33,7 @@ import { Input, type PadSource } from "./systems/input.ts";
 import { GuiInput } from "./systems/gui.ts";
 import { GuiDisplay } from "./systems/display.ts";
 import { Cinematics } from "./systems/cinematics.ts";
+import { Movies } from "./systems/movies.ts";
 import { SoundCategories } from "./systems/sound.ts";
 import { Driver } from "./systems/driver.ts";
 
@@ -70,6 +71,10 @@ export interface EngineOptions {
   /** a cinematic's length in seconds, by the name cin.Load was given (the level
    *  data's cinematic record, web/assets/src/cinematic.ts); none = the fallback */
   cinematicLength?: (group: string, name: string) => number | undefined;
+  /** a full-screen movie's frame count by the path the scripts give (relative to the
+   *  disc, e.g. under movies/), or undefined when the disc does not have it; none = no
+   *  movie opens (src/systems/movies.ts) */
+  movieFrames?: (path: string) => number | undefined;
 }
 
 /** The tags the engine itself refills every frame (0x06C6A0): the player's
@@ -107,6 +112,7 @@ export class Engine implements Host {
   readonly gui: GuiInput;
   readonly display: GuiDisplay;
   readonly cin: Cinematics;
+  readonly movies: Movies;
   readonly sound = new SoundCategories();
   readonly driver: Driver;
   readonly systems: System[];
@@ -140,6 +146,8 @@ export class Engine implements Host {
     };
     this.display = new GuiDisplay(this, () => Math.floor(this.time * 1000));
     this.cin = new Cinematics(this);
+    this.movies = new Movies(this);
+    this.movies.framesOf = (p) => this.opts.movieFrames?.(p);
     this.cin.lengthOf = (n) => (this.group === undefined ? undefined : this.opts.cinematicLength?.(this.group, n));
     this.gui = new GuiInput(this, () => this.player.focus, () => Math.floor(this.time * 1000),
       () => this.input.devices.flatMap((d) => d.events), this.display);
@@ -148,7 +156,7 @@ export class Engine implements Host {
       resolveGroup: (arg) => groupOf(arg, this.opts.scripts.groups()),
       createGameMode: () => this.install("game"),
     });
-    this.systems = [this.driver, this.threads, this.missions, this.progress, this.tags, this.layers, this.radar, this.sound, this.player, this.input, this.gui, this.display, this.cin];
+    this.systems = [this.driver, this.threads, this.missions, this.progress, this.tags, this.layers, this.radar, this.sound, this.player, this.input, this.gui, this.display, this.cin, this.movies];
     for (const s of this.systems) for (const [k, f] of Object.entries(s.bindings())) this.impls.set(k, f);
   }
 
