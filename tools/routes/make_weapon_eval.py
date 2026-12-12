@@ -18,6 +18,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--slot", type=int, default=1, help="1-based index in the site's alien weapon list")
 ap.add_argument("--loop", type=int, default=3400, help="route loop at which the chunk runs")
 ap.add_argument("--list", type=int, default=2, help="which list table in the script (1-based); 2 is Crypto's")
+ap.add_argument("--finite", action="store_true",
+                help="leave ammo finite, so the power meter drains and recharges (files get a _finite suffix)")
 a = ap.parse_args()
 
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "game_files", "scripts_src")
@@ -45,12 +47,15 @@ if not keys:
     sys.exit(f"slot {a.slot}: no progress key unlocks it; wrong list?")
 out = "/var/tmp/dah-eval"
 os.makedirs(out, exist_ok=True)
-chunk = os.path.join(out, f"alien_weapon_{a.slot}.lua")
+tag = f"{a.slot}_finite" if a.finite else f"{a.slot}"
+chunk = os.path.join(out, f"alien_weapon_{tag}.lua")
 with open(chunk, "w") as o:
     for k in sorted(keys):
         o.write(f'progress.AddKey("{k}")\n')
     o.write(f'if playerCharacter.SetWeapon("{name}") then playerCharacter.SetHealth(0.25) '
-            f'else playerCharacter.SetHealth(0.75) end\nplayerCharacter.SetInfiniteWeaponAmmo(1)\n')
-with open(os.path.join(out, f"alien_weapon_{a.slot}.eval"), "w") as o:
+            f'else playerCharacter.SetHealth(0.75) end\n')
+    if not a.finite:
+        o.write('playerCharacter.SetInfiniteWeaponAmmo(1)\n')
+with open(os.path.join(out, f"alien_weapon_{tag}.eval"), "w") as o:
     o.write(f"{a.loop}:{chunk}\n")
 print(f"{len(items)} alien weapons, slot {a.slot}: {len(keys)} progress key(s); chunk and eval spec written under {out}")

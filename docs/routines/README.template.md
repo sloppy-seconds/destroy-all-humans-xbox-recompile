@@ -303,7 +303,8 @@ grep -c 'Warning:' $OUT/log
   script state when the route clock reaches `<loop>`: the way to reach a routine that only a
   script call triggers (e.g. `tools/routes/lua/health_*.lua`, scheduled by
   `tools/routes/farm_jetpack_health.eval`). Chunks are inputs like the route: commit them,
-  and use only engine binding names in them.
+  and use only engine binding names in them. A chunk that leaves a string or number in
+  the global `OUT` gets it printed as `[LUA-EVAL] OUT ...` (read game state back).
 - `DAH_READABLE_ONLY=0xA,0xB` restricts the harness to those routines (the others run the
   generated code).
 - Always state the window with the result ("0 mismatches, 1.2 M calls, 300 s farm route").

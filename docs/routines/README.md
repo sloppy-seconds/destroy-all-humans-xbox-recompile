@@ -17,7 +17,7 @@ Any agent or person can pick a routine, claim it, do it, verify it and mark it d
 coordinating beyond the claim. This file is the procedure; the checklist files are the
 inventory.
 
-12676 routines lifted · readable C: 587 verified (readability: R1 1, R2 375, R3? 211, R3 1, from `tools/routine_grade.py --write`), 2 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3299, T2 995, T3 7028, T4 104 (generated 2026-12-09)
+12676 routines lifted · readable C: 588 verified (readability: R2 2, R2 375, R3? 211, R3 1, from `tools/routine_grade.py --write`), 2 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3299, T2 995, T3 7028, T4 104 (generated 2026-12-09)
 
 ## The procedure for one routine
 
@@ -303,7 +303,8 @@ grep -c 'Warning:' $OUT/log
   script state when the route clock reaches `<loop>`: the way to reach a routine that only a
   script call triggers (e.g. `tools/routes/lua/health_*.lua`, scheduled by
   `tools/routes/farm_jetpack_health.eval`). Chunks are inputs like the route: commit them,
-  and use only engine binding names in them.
+  and use only engine binding names in them. A chunk that leaves a string or number in
+  the global `OUT` gets it printed as `[LUA-EVAL] OUT ...` (read game state back).
 - `DAH_READABLE_ONLY=0xA,0xB` restricts the harness to those routines (the others run the
   generated code).
 - Always state the window with the result ("0 mismatches, 1.2 M calls, 300 s farm route").

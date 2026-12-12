@@ -20,6 +20,9 @@
  * which is outside any Lua call. The chunk goes through the recompiled
  * lua_dobuffer (0x192B10) and the stack is put back to where it was.
  *
+ * A chunk can report back: a string or number it leaves in the global OUT is
+ * printed to the log after it runs ("[LUA-EVAL] OUT ...").
+ *
  * Not for verification runs of routines the chunk itself changes: it is input,
  * like DAH_ROUTE, and the log says what ran and with what status.
  */
@@ -37,6 +40,10 @@ void sub_000DB450(void);                /* per-frame script work */
 #define LUA_DOBUFFER_VA 0x00192B10u     /* (L, buff: edx, [size, name]) -> status */
 #define LUA_GETTOP_VA   0x00190AD0u     /* (L) -> n */
 #define LUA_SETTOP_VA   0x00190AE0u     /* (L, idx: edx) */
+#define LUA_GETGLOBAL_VA 0x00191020u    /* (L, name: edx) */
+#define LUA_TYPE_VA     0x00190BD0u     /* (L, idx: edx) -> type */
+#define LUA_TOSTRING_VA 0x00190DC0u     /* (L, idx: edx) -> const char* */
+#define LUA_STRLEN_VA   0x00190E00u     /* (L, idx: edx) -> size_t */
 #define SCRATCH_SIZE    (256u << 10)
 #define MAX_EVALS       32
 
@@ -109,6 +116,19 @@ static int run_chunk(const Eval *e)
     args[0] = (uint32_t)sz;
     args[1] = s_scratch;
     st = (int)guest_call(LUA_DOBUFFER_VA, s_L, s_scratch + 256, 2, args);
+    guest_call(LUA_SETTOP_VA, s_L, top, 0, NULL);
+    /* A chunk can report: a string or number left in the global OUT is printed. */
+    memcpy(GUEST(char, s_scratch), "OUT", 4);
+    guest_call(LUA_GETGLOBAL_VA, s_L, s_scratch, 0, NULL);
+    {
+        uint32_t t = guest_call(LUA_TYPE_VA, s_L, (uint32_t)-1, 0, NULL);
+        if (t == 3 || t == 2) {          /* LUA_TSTRING, LUA_TNUMBER */
+            uint32_t str = guest_call(LUA_TOSTRING_VA, s_L, (uint32_t)-1, 0, NULL);
+            uint32_t len = guest_call(LUA_STRLEN_VA, s_L, (uint32_t)-1, 0, NULL);
+            if (str && len < 4096)
+                fprintf(stderr, "[LUA-EVAL] OUT %.*s\n", (int)len, GUEST(char, str));
+        }
+    }
     guest_call(LUA_SETTOP_VA, s_L, top, 0, NULL);
     return st;
 }
