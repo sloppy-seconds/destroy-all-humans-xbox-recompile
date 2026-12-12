@@ -177,11 +177,11 @@ export class GuiInput implements System {
   private progressionName(o: InputObject, crc: number, args: Value[]): boolean {
     const st = this.storage, p = this.pstate(o), now = this.ms();
     switch (crc) {
-      case 0xCD634517: st?.index(now); break;                                  // Index
+      case 0xCD634517: st?.index(); break;                                  // Index
       case 0xCCB3995F: {                                                       // Load(slot 1..3)
         const slot = Math.trunc(num(args[0]) ?? 0) - 1;
         if (slot < 0 || slot >= 3) return true;                               // 0x089850 says no: not busy
-        st?.load(slot, now);
+        st?.load(slot);
         break;
       }
       case 0xCE8900E1: {                                                       // SetAnswer(1 | 2), not while busy
@@ -190,8 +190,8 @@ export class GuiInput implements System {
         if (n === 1 || n === 2) st?.answer(n - 1);
         break;
       }
-      case 0xD639420D: st?.boot(now); break;                                   // Boot
-      case 0xF786A569: st?.save(now); break;                                   // Save(kind, ...)
+      case 0xD639420D: st?.boot(); break;                                   // Boot
+      case 0xF786A569: st?.save(Math.trunc(num(args[0]) ?? 0) - 1); break;     // Save(slot, how)
       default: return false;
     }
     p.busy = true;
@@ -213,7 +213,7 @@ export class GuiInput implements System {
     const st = this.storage;
     if (!st) return;
     const p = this.pstate(o), now = this.ms();
-    const r = st.status(now);
+    const r = st.status();
     if (r.message !== p.last) this.hook(o, "UpdateDisplay", [r.message, r.number, r.text1, r.text2]);
     p.last = r.message;
     p.busy = true;

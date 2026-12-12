@@ -1,4 +1,4 @@
-# Status (2026-12-12, later): the front end in the headless engine -- intro, title, Load Game
+# Status (2026-12-12, later): the front end in the headless engine -- title to level
 
 **Read this section first.** Branch `feat/typescript`.
 
@@ -12,18 +12,30 @@
   `0x063510`, poll `0x063320`) drives a storage flow whose status record comes from
   `0x0898E0`. TS: `systems/storage.ts` + the class in `systems/gui.ts`; readable C:
   `progression.c` (calls script hooks, so shadow declines it: checked with
-  `DAH_READABLE=on` -- same hook sequence on `farm_from_title`, 300 s; a negative
-  control answering "abort" diverged at the first step and the load retried).
-  Records measured with a probe on `0x0898E0`: Boot and Index finish at the next
-  poll, result 1; a load works for 3.2-4.0 s (800 ms polls) then finishes. Save and
-  the player questions are not on a traced route (modelled minimally).
+  `DAH_READABLE=on`, 300 s, on both Load Game and New Game -- the same hook sequence,
+  the level reached at the same group frame; a negative control answering "abort"
+  diverged at the first step and the load retried).
+- Records measured with a probe on `0x0898E0`: each step is one poll (the work is done
+  by the next one). Boot, Index: done at once. Load: working (800 ms), done. Save:
+  working (1100 ms), working, a one-answer question, done after the answer.
+- **New Game**: `farm_from_title.txt` with an **empty `DAH_SAVE_DIR`** (no saves: the
+  menu's default item is New). Never run a New Game route against the player's save
+  folder: with slot 1 used the save asks to overwrite, and a "yes" would replace their
+  save. Headless verify without `--saves` is the same path.
+- The game's ms clock `0xD83E0` is wall time (`rdtsc` at 733 MHz). An unpaced headless
+  recomp run goes ~277 frames per wall second, so its traces put wall-clock delays at
+  ~4x too many frames (the save's 1100 ms is ~300 frames there, 66 at 60 fps); the
+  headless engine's 60 fps clock is the real hardware's rate. Expect those spots to
+  differ in frames, not in order.
 - Result: `npm run verify -- --boot-frames 2300 --boot-route
-  ../../tools/routes/farm_from_title.txt --saves <UDATA>` reaches the farm from the
-  title through Load Game with 0 Lua errors; the farm's first 3000 calls match the
-  game's in order (`lua_trace_compare.py --group 4`).
-- Next: New Game (`tools/run_newgame.sh`'s keys as a route); the intro's input
-  (START during the movies) and its timing; hook `movie.FullScreen` to the page
-  player. Pre-existing: `3-mission` fails at ignition (2 Lua errors) -- not new.
+  ../../tools/routes/farm_from_title.txt --saves <UDATA>` reaches the farm through Load
+  Game, 0 Lua errors, the farm's first 3000 calls in the game's order
+  (`lua_trace_compare.py --group 4`); without `--saves` (`--boot-frames 2700`) New Game
+  reaches the level, 0 Lua errors. Pre-existing: the menu group differs at call 411
+  (game `actor.SetAnim`, headless `mesh.SetAnim`).
+- Next: the intro's input (START during the movies) and its timing; hook
+  `movie.FullScreen` to the page player; the save file itself (Save writes nothing
+  yet). Pre-existing: `3-mission` fails at ignition (2 Lua errors) -- not new.
 
 # Status (2026-12-12): gameplay -- health, weapons, damage, the zap gun's arc
 
