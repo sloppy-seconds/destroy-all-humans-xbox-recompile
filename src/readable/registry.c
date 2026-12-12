@@ -446,6 +446,10 @@ void sub_00063320(void); void sub_00063510(void); void sub_00063580(void);
 void progression_glue_step(void); void progression_glue_event(void); void progression_glue_name(void);
 int progression_writes_decline(GuestRange *, int);
 void sub_000A0120(void); void targeting_glue_candidate_ok(void); int targeting_writes_candidate_ok(GuestRange *, int);
+void sub_000A0AB0(void); void lockon_glue_update(void);
+void sub_0009FFF0(void); void sub_0009FF70(void); void sub_0009FED0(void);
+void lockon_glue_set_mode(void); void lockon_glue_select(void); void lockon_glue_clear(void);
+int lockon_writes_decline(GuestRange *, int);
 void sub_000A04E0(void); void targeting_glue_candidates_sort(void); int targeting_writes_candidates_sort(GuestRange *, int);
 void sub_00096CF0(void); void sounds_glue_pick_unplayed(void); int sounds_writes_pick_unplayed(GuestRange *, int);
 void sub_000D17F0(void); void sounds_glue_cue_pick(void); int sounds_writes_cue_pick(GuestRange *, int);
@@ -1632,6 +1636,10 @@ static const ReadableRoutine k_routines[] = {
     { 0x00122AB0u, "lua_movie_full_screen", sub_00122AB0, movie_glue_lua_full_screen, RET_INT, movie_writes_decline },
     { 0x00122850u, "movie_stop", sub_00122850, movie_glue_stop, RET_VOID, movie_writes_decline },
     { 0x00122B00u, "lua_movie_stop", sub_00122B00, movie_glue_lua_stop, RET_INT, movie_writes_decline },
+    { 0x000A0AB0u, "lockon_update", sub_000A0AB0, lockon_glue_update, RET_VOID, lockon_writes_decline },
+    { 0x0009FFF0u, "lockon_set_mode", sub_0009FFF0, lockon_glue_set_mode, RET_VOID, lockon_writes_decline },
+    { 0x0009FF70u, "lockon_select", sub_0009FF70, lockon_glue_select, RET_VOID, lockon_writes_decline },
+    { 0x0009FED0u, "lockon_clear", sub_0009FED0, lockon_glue_clear, RET_VOID, lockon_writes_decline },
     { 0x000A0120u, "lock_candidate_ok", sub_000A0120, targeting_glue_candidate_ok, RET_AL, targeting_writes_candidate_ok },
     { 0x000A04E0u, "candidates_sort", sub_000A04E0, targeting_glue_candidates_sort, RET_VOID, targeting_writes_candidates_sort },
     { 0x00096CF0u, "pick_unplayed", sub_00096CF0, sounds_glue_pick_unplayed, RET_INT, sounds_writes_pick_unplayed },

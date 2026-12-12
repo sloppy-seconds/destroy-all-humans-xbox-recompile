@@ -86,6 +86,31 @@ once all are, only the last stays marked, so none repeats back to back. A cue pi
 sound by the mode in its `+0x0B` low bits (`0xD17F0`): 0 at random, 1 in order, 2 the
 same no-repeat pick, 3 the first.
 
+## The runtime sequence (probed on `farm_scan_cows`, game clock 30 Hz)
+
+Logged by wrapping the routines below (route loop, game clock, arguments):
+
+| loop | event |
+|---|---|
+| 3896 | LT pressed. From 3897, input sub-id `0x92389A8B` every frame while held: `0x9D440` makes the **lock ability** (vtable `0x22F478`) the targeting component's owner (`+0x58`) and copies its line-of-sight range (config `+0x180` -> LOS `+0x28`). |
+| 3897-3942 | The lock waits: `0x9A6C0` begins targeting only when the body's height over the ground (`[char+0x130]+0x20`) is at most 0.3 (`0x225C40`); otherwise the ability's state machine goes to `0xD08C8E0B`. Here the player was in a jump (body states 150-190) from the A press at 3888. |
+| 3943 | Landed (body state back to 20): `0x9A6C0` -> `0x97C90` begin targeting: owner `+0x34` = 1 (config `+0xC5` or `+0xC8` by a camera flag), mode request 1 (config `+0xB9`; `+0xBA` gives 2) -> mode 3 (`0x9FFF0`: 1 becomes 3, 4 or 5 by config `+0xBB`/`+0xBC`); the ability's state becomes `0x12067E39`. |
+| 4196 | A pressed while locked: input `0x998414B8`; the **scan ability** (vtable `0x22F9E0`) begins targeting (mode request 2) and enters its first state (handler `0xA16C0`): messages enter `0x9E7EDF34`, then update `0xBDF7C019` with dt each frame. |
+| 4204 | A released: input `0x37D3BB78`. |
+| 4212 | After 15 frames (0.5 s) the first state exits (`0x37EC8C25`) and the scan state (handler `0xA1AF0`) enters: the thought lookup, the voice, the beam; mode request 0 (`0x97D70`), then the update's tail requests 2 again next frame. |
+| 4243 | After 30 frames (1.0 s) the scan ends: `0x98050` ends targeting (mode 0); LT still held, the lock ability begins again at once (mode 3). |
+
+The scan's state handlers are installed by a static table at `0x24A888` (written at
+`0x1AE7A0`): `0xA1A90`, `0xA16C0`, `0xA1AF0`, `0xA1850`. Input sub-ids handled by the
+targeting component (`0x9ECF0`): `0x2FC1CD5D` / `0x2B00D0EA` the right stick into
+`+0x1B4` / `+0x1B8`; `0xD0FD9F42` / `0xFBC87C3E` request mode 1 / 0 and set / clear
+`+0x1C0`; others queue actions on the ability slots `+0x4C` / `+0x50` / `+0x54`.
+
+Select (`0x9FF70`): if not already selected, unhighlight the old one (vt+0x18(0)), set
+`+0x108`, `+0x1A4` = now, `+0x1A8` = 0, `+0x1AC` = 1, highlight (vt+0x18(1)), tell the
+owner (vt+0x64). Clear (`0x9FED0`): unhighlight, tell the owner (vt+0x68), id `+0x118`
+= -1, timers and flags `+0x1A4..+0x1B8` reset, `+0x1AD` = (config `+0x178` > 0).
+
 ## Steps
 
 1. [x] Find the component, its config, the candidate source, the filter.
