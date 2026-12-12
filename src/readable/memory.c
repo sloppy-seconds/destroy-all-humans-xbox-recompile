@@ -494,6 +494,71 @@ static bool heap_init(Heap *heap, uint32_t heap_va, uint32_t start, uint32_t end
     return true;
 }
 
+/* Put a free block on the list of its size class and count its bytes free. */
+static void heap_list_block(Heap *heap, uint32_t block_va, uint32_t size)
+{
+    uint32_t cls = highest_bit(size);
+    GUEST(HeapBlock, block_va)->next_free = heap->bucket_head[cls];
+    heap->bucket_head[cls] = block_va;
+    heap->free_bytes += size;
+}
+
+/* 0x000DA3A0. Give a heap more memory: the region [start, end). An empty heap
+ * is simply set up over it. Otherwise the region must sit directly above the
+ * heap's last block or directly below its first, and hold more than a block
+ * header; it becomes one free block, folded into a free neighbour. Returns
+ * whether the region was taken. `merge_result` gets heap_merge's result when
+ * the region was folded into the block below it (0 otherwise). */
+static bool heap_grow(Heap *heap, uint32_t heap_va, uint32_t start, uint32_t end, uint32_t *merge_result)
+{
+    uint32_t size = end - start;
+    *merge_result = 0;
+    if (heap->first_block == 0)
+        return heap_init(heap, heap_va, start, end);
+
+    HeapBlock *block = GUEST(HeapBlock, start);
+    if (heap->end == start) {                          /* above the heap */
+        if (size < sizeof(HeapBlock))
+            return false;
+        size -= HEAP_BLOCK_USER;
+        heap->end = start + size + HEAP_BLOCK_USER;
+        uint32_t below = heap->last_block;
+        heap->last_block = start;
+        block->prev = below;
+        block->heap = heap_va;
+        block->size_flags = size | HEAP_FREE_BIT;
+        block->next_free = 0;
+        if (below && (GUEST(HeapBlock, below)->size_flags & HEAP_FREE_BIT)) {
+            uint32_t merged_slot = below, refile_slot = 1;
+            *merge_result = heap_merge(heap, below, start, &merged_slot, &refile_slot);
+            return true;
+        }
+        heap_list_block(heap, start, size);
+        return true;
+    }
+
+    if (end == heap->first_block) {                    /* below the heap */
+        if (size < sizeof(HeapBlock))
+            return false;
+        size -= HEAP_BLOCK_USER;
+        heap->first_block = start;
+        GUEST(HeapBlock, end)->prev = start;
+        block->size_flags = size | HEAP_FREE_BIT;
+        block->heap = heap_va;
+        block->prev = 0;
+        block->next_free = 0;
+        uint32_t above = start + size + HEAP_BLOCK_USER;
+        if (above < heap->end && (GUEST(HeapBlock, above)->size_flags & HEAP_FREE_BIT)) {
+            uint32_t merged_slot = start, refile_slot = 0;
+            heap_merge(heap, start, above, &merged_slot, &refile_slot);
+            size = block->size_flags & ~HEAP_FREE_BIT;
+        }
+        heap_list_block(heap, start, size);
+        return true;
+    }
+    return false;
+}
+
 /* 0x000DA760. Hand p back to the heap that owns it: mark its block free, fold
  * it into a free neighbour if it has one (0x000DA220, which keeps the lower
  * address), and otherwise push it on the free list for its size class and
@@ -655,6 +720,48 @@ int memory_writes_heap_merge(GuestRange *out, int max)
         uint32_t size = GUEST(HeapBlock, node)->size_flags & ~HEAP_FREE_BIT;
         uint32_t prev = 0, b = GUEST(Heap, heap)->bucket_head[highest_bit(size)];
         for (; b && b != node; b = GUEST(HeapBlock, b)->next_free) prev = b;
+        if (b && prev) n = add_write_range(out, max, n, prev + (uint32_t)offsetof(HeapBlock, next_free), 4u);
+    }
+    return n;
+}
+
+void memory_glue_heap_grow(void)
+{
+    uint32_t heap_va = g_ecx, start = guest_arg(0), end = guest_arg(1), merged;
+    Heap *heap = GUEST(Heap, heap_va);
+    bool was_empty = heap->first_block == 0, above = !was_empty && heap->end == start;
+    uint32_t eax_in = g_eax & ~0xFFu;
+    bool ok = heap_grow(heap, heap_va, start, end, &merged);
+    /* residue: al is the result; the bits above it are what eax held last --
+     * the caller's (al cleared) on a refusal or an empty region, heap_merge's
+     * result when the region was folded into the block below it, else 0 */
+    if (!ok)
+        g_eax = was_empty && end != start ? 0u : eax_in;
+    else if (above && merged)
+        g_eax = (merged & ~0xFFu) | 1u;
+    else
+        g_eax = 1u;
+    guest_return(8);
+}
+
+/* The heap header, the new block, the neighbours it is linked to or merged
+ * with, and the list links heap_merge may rewrite. */
+int memory_writes_heap_grow(GuestRange *out, int max)
+{
+    uint32_t heap = g_ecx, start = guest_arg(0), end = guest_arg(1);
+    const Heap *h = GUEST(Heap, heap);
+    int n = add_write_range(out, max, 0, heap, (uint32_t)sizeof(Heap));
+    n = add_write_range(out, max, n, start, (uint32_t)sizeof(HeapBlock));
+    if (h->first_block && h->end == start && h->last_block)
+        n = add_write_range(out, max, n, h->last_block, (uint32_t)sizeof(HeapBlock));
+    if (h->first_block && end == h->first_block)
+        n = add_write_range(out, max, n, end, (uint32_t)sizeof(HeapBlock));
+    /* a merged neighbour leaves its list: the link before it may be another block's */
+    uint32_t nb = h->first_block && h->end == start ? h->last_block : (h->first_block && end == h->first_block ? end : 0);
+    if (nb && n >= 0) {
+        uint32_t size = GUEST(HeapBlock, nb)->size_flags & ~HEAP_FREE_BIT, prev = 0;
+        uint32_t b = h->bucket_head[highest_bit(size)];
+        for (; b && b != nb; b = GUEST(HeapBlock, b)->next_free) prev = b;
         if (b && prev) n = add_write_range(out, max, n, prev + (uint32_t)offsetof(HeapBlock, next_free), 4u);
     }
     return n;
