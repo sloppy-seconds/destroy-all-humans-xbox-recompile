@@ -25,9 +25,10 @@ engine reads and which controller it found.
 On foot, the nearest targetable thing in front of the player has a thin ring on it
 (grey); hold LT (key 1) to lock on (blue), and press A (key Z) while locked to read
 its mind (red, with a line from the player's head): the target type's thought plays
-from the disc's audio, and the mission's scripts see the read, as in the game
-(`src/lock.ts`, choosing in `web/headless/src/targeting.ts`). The ring and the line are
-our own drawing. No lock or read while a popup or a loading screen has the pad.
+from the disc's audio, its line shows in a box (the disc's string table), and the
+mission's scripts see the read, as in the game
+(`src/lock.ts`, choosing in `web/headless/src/targeting.ts`). The ring, the line and
+the box are our own drawing. No lock or read while a popup or a loading screen has the pad.
 
 When `captures/<group>/player.json` is served (`web/assets/tools/player-from-trace.ts`),
 a stand-in player starts where the game's player stood on entering the level, with a

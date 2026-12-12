@@ -5,8 +5,9 @@
 // layer that has not started hides its objects).
 //
 // The marker and the beam are drawn here as plain shapes of our own -- a thin ring with
-// four ticks, a line -- not the game's art. A scan plays the target type's thought (its
-// cue, assets/src/thoughts.ts) through the page's audio.
+// four ticks, a line, a plain text box -- not the game's art. A scan plays the target
+// type's thought (its cue, assets/src/thoughts.ts) through the page's audio, and shows
+// its line (the disc's string table) while the voice plays.
 
 import * as THREE from "three";
 import type { Group } from "../../assets/src/group.ts";
@@ -51,8 +52,15 @@ export class LockView {
   private lastA = false;
   /** the last scan, for the panel and test drivers: the thought's line CRC, or null */
   lastThought: number | null = null;
-  /** start a cue by name CRC; false when it could not (no audio, an unknown cue) */
-  playCue: (crc: number) => boolean = () => false;
+  /** start a cue by name CRC: a promise that settles when it ends, or null when it
+   *  could not start (no audio, an unknown cue) */
+  playCue: (crc: number) => Promise<void> | null = () => null;
+  /** a thought line's text (the string table, by the line's CRC) */
+  lineText: (crc: number) => string | undefined = () => undefined;
+  /** the thought's text box over the canvas: our own plain box (attach()) */
+  private textBox: HTMLDivElement | null = null;
+  private canvas: HTMLElement | null = null;
+  private textToken = 0;
   /** a scan read the target type's thought: the type's name CRC (what the scan keeps
    *  at +0x108 for mission.GetLastTypeThought) */
   onScan: (typeName: number) => void = () => {};
@@ -96,7 +104,7 @@ export class LockView {
     this.tracked.push({ key, obj, typeName, centre, radius });
   }
 
-  clear(): void { this.tracked.length = 0; this.targeting.target = undefined; this.targeting.locked = false; this.marker.visible = false; this.beam.visible = false; }
+  clear(): void { if (this.textBox) this.textBox.style.display = "none"; this.textToken++; this.tracked.length = 0; this.targeting.target = undefined; this.targeting.locked = false; this.marker.visible = false; this.beam.visible = false; }
 
   get count(): number { return this.tracked.length; }
 
@@ -129,7 +137,12 @@ export class LockView {
     if (a && !this.lastA && st.locked && target && now >= this.scanUntil) {
       const th = this.picker?.pick(target.typeName);
       this.lastThought = th ? th.line : null;
-      if (th) { this.onScan(target.typeName); if (this.playCue(th.cue)) this.cuesPlayed++; }
+      if (th) {
+        this.onScan(target.typeName);
+        const voice = this.playCue(th.cue);
+        if (voice) this.cuesPlayed++;
+        this.showText(this.lineText(th.line), voice, SCAN_SECONDS);
+      }
       this.scanUntil = now + SCAN_SECONDS;
       this.scanTarget = target.key;
     }
@@ -153,6 +166,36 @@ export class LockView {
       pos.setXYZ(1, at.x, at.y, at.z);
       pos.needsUpdate = true;
     }
+  }
+
+  /** put the thought's text box over `canvas` (the renderer's) */
+  attach(canvas: HTMLElement): void {
+    this.canvas = canvas;
+    const b = document.createElement("div");
+    b.style.cssText = "position: fixed; display: none; pointer-events: none; z-index: 5; max-width: 46%;"
+      + " padding: 8px 16px; border-radius: 14px; border: 1px solid rgba(120, 200, 255, 0.55);"
+      + " background: rgba(6, 18, 32, 0.62); color: #e8f4ff; font: 600 15px/1.35 system-ui, sans-serif;"
+      + " text-align: center; transform: translate(-50%, -50%); white-space: pre-wrap;";
+    document.body.appendChild(b);
+    this.textBox = b;
+  }
+
+  detach(): void { this.textBox?.remove(); this.textBox = null; this.canvas = null; }
+
+  /** show a thought's text until its voice ends (at least `min` seconds) */
+  private showText(text: string | undefined, voice: Promise<void> | null, min: number): void {
+    const b = this.textBox, c = this.canvas;
+    if (!b || !c || !text) return;
+    const token = ++this.textToken;
+    const r = c.getBoundingClientRect();
+    b.textContent = text;
+    b.style.left = `${r.left + r.width / 2}px`;
+    b.style.top = `${r.top + r.height * 0.76}px`;
+    b.style.display = "block";
+    const atLeast = new Promise<void>((res) => setTimeout(res, min * 1000));
+    void Promise.all([atLeast, voice ?? Promise.resolve()]).then(() => {
+      if (token === this.textToken) b.style.display = "none";
+    });
   }
 
   /** for the panel */

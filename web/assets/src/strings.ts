@@ -83,6 +83,13 @@ export class StringTable {
     return v === undefined ? undefined : this.decode(v);
   }
 
+  /** the text whose key's CRC is `crc` (a thought's line: assets/src/thoughts.ts) */
+  byCrc(crc: number): string | undefined {
+    const s = this.slot(crc >>> 0);
+    const v = s >= 0 ? this.values.get(s) : undefined;
+    return v === undefined ? undefined : this.decode(v);
+  }
+
   /** decode the value at `v` (every slot: for checks) */
   decodeSlot(s: number): string | undefined {
     const v = this.values.get(s);

@@ -8,8 +8,9 @@
 // empty), a pointer to its options, a pointer to a number map (GetTypeThought(type, n);
 // not read). A slot is found at (crc & mask), probing on to the next slot.
 // Options: a count, then that many pairs of words: a cue's name CRC (the voice; the
-// audio group's cues, assets/src/audio.ts) and the thought's own CRC (what the
-// mission's "last thought" queries report).
+// audio group's cues, assets/src/audio.ts) and the line's: the CRC of a string table
+// key (assets/src/strings.ts; the startup table holds 164 of the farm's 169), the text
+// the game shows in a box while the voice plays.
 //
 // Checked on the farm: one record, a types table of 64 slots, a tags table of 32; the
 // cow's type has 4 options, all on one cue of 10 sounds.
@@ -22,7 +23,7 @@ export const T_THOUGHTS = 0xed5f16b8;
 export interface Thought {
   /** the voice: a cue's name CRC */
   readonly cue: number;
-  /** the thought itself, as the scripts' "last thought" queries name it */
+  /** the thought's line: a key of the string table (startup/e) by its CRC */
   readonly line: number;
 }
 

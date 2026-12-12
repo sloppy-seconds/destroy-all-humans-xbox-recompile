@@ -394,7 +394,7 @@ function radarView(): RadarView | undefined {
 
 function clear() {
   if (standIn) { scene.remove(standIn.marker); standIn = null; }
-  if (lockView) { scene.remove(lockView.group); lockView = null; }
+  if (lockView) { scene.remove(lockView.group); lockView.detach(); lockView = null; }
   terrainObjs = [];
   $("followui").style.display = "none";
   for (const c of [...world.children]) {
@@ -547,7 +547,9 @@ async function show() {
       o.scale.setScalar(ob.scale);
       world.add(o); no++;
       if (!lockView) {
-        lockView = new LockView(readThoughts(g, mats.ptr)); lockView.playCue = (c) => !!audio?.play(c); scene.add(lockView.group);
+        lockView = new LockView(readThoughts(g, mats.ptr)); lockView.playCue = (c) => audio?.play(c)?.done ?? null;
+        lockView.attach(renderer.domElement);
+        void loadStrings().then((t) => { if (t && lockView) lockView.lineText = (c) => t.byCrc(c); }); scene.add(lockView.group);
         (globalThis as { dahLock?: unknown }).dahLock = lockView;   // for test drivers
         lockView.onScan = (t) => { if (pageEngine) pageEngine.engine.missions.lastThought = t; };
       }
