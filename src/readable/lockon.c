@@ -333,7 +333,7 @@ static void trace_obj(FILE *f, uint32_t self, uint32_t obj, bool full)
         kind = guest_call(0x0004A350u, vcall(obj, 0x10, 0, NULL), g_edx, 0, NULL);
         if (kind) kindok = (guest_call(0x0008C190u, kind, g_edx, 0, NULL) & 0xFFu) != 0;
         los = (guest_call(LINE_OF_SIGHT_VA, GUEST_U32(self + T_SIGHT), g_edx, 1, &obj) & 0xFFu) != 0;
-        fprintf(f, ",\"flags\":%u,\"accept\":%d,\"kind\":%d,\"los\":%d,\"vt\":%u,\"f28\":%u,\"f2c\":%u", flags, accept, kindok, los,
+        fprintf(f, ",\"obj\":%u,\"flags\":%u,\"accept\":%d,\"kind\":%d,\"los\":%d,\"vt\":%u,\"f28\":%u,\"f2c\":%u", obj, flags, accept, kindok, los,
                 GUEST_U32(obj), GUEST_U32(GUEST_U32(obj) + 0x28u), GUEST_U32(GUEST_U32(obj) + 0x2Cu));
     }
     fputc('}', f);

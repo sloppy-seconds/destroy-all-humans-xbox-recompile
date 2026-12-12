@@ -183,14 +183,24 @@ giving the page the real data; then remove its line from the gaps list in `lock.
 
 - [ ] **Line of sight** (`0xA77F0`, called with the component's `+0x40`). The page has
   no collision world and answers "in sight" for everything. It matters: in the 300 s
-  trace, some candidates were out of sight in 6,114 of 7,403 frames. Start: what
-  `0xA77F0` tests (a ray against the world's collision, a cached answer, or both), and
-  whether the disc's collision data can be read for the page.
+  trace, some candidates were out of sight in 6,114 of 7,403 frames. Read: the eye
+  (`+0x68`) is copied to `+0xB4`; closer than the float at `0x230174` to the object's
+  position (vtable `+0x1C`) is in sight at once; otherwise a ray from the eye to the
+  object goes through the collision world (the object at `+0x14`: vtable `+0x60`, `+0x18`,
+  then `0x9D4B0`, `0x16950`, the cast `0x1242E0`), and a hit (`0xA74D0` keeps it at
+  `+0xD0`) on anything other than the target (`+0x88`, resolved by `0xA6F60`) means out of
+  sight. Next: the collision data on the disc (what `0x1242E0` walks), then the cast.
 - [ ] **An object's radius** (`+0x6C`; vtable `+0x28` returns it, `+0x2C` returns 0.8 of
-  it via `0x225DCC`). Computed by the game at run time: not in the type or model record
-  as-is, and the cows are spawned, not placed. The page uses half its model box's
-  diagonal. Start: a write watch (`RECOMP_WATCH`) on one object's `+0x6C` to find the
-  writer, then port it.
+  it via `0x225DCC`). The page uses half its model box's diagonal. Found so far
+  (`farm_scan_cows`, 160 s, `obj` now in `DAH_LOCKON_TRACE`): constant per object from
+  its first traced frame; differs between cows of one type (1.96, 2.09, 2.62) whose
+  placement scale is 1, so it is not the type's value times the placement's scale. Not
+  written by any of the 163 functions with a direct `fst`/`fstp`/`mov` to `[reg+0x6C]`,
+  nor through `memmove_000B9BE0` / `memmove_00139DE0` (each wrapped, a change of the
+  scanned cow's word checked around every call: no hit). `RECOMP_WATCH` arms but reports
+  no write here, not even a known one (the lock's state word at `0x82E6A21C`, which
+  changes at loop 3943), at the `0x8xxxxxxx` address or its 64 MB alias. Next: wrap the
+  object's construction path (the spawn at loop 3600) and test the word after each call.
 - [x] **The abilities around the update**: ported (step 8). What the page still
   answers for them: every target is a creature (kind `0x54473A6E`) whose own machine
   does not refuse (`+0xBC` vtable `+0x48`); the energy meter (character `+0x370`,
