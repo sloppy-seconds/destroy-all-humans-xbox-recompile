@@ -446,6 +446,14 @@ void sub_00063320(void); void sub_00063510(void); void sub_00063580(void);
 void progression_glue_step(void); void progression_glue_event(void); void progression_glue_name(void);
 int progression_writes_decline(GuestRange *, int);
 void sub_000A0120(void); void targeting_glue_candidate_ok(void); int targeting_writes_candidate_ok(GuestRange *, int);
+void sub_000991A0(void); void sub_00097C90(void); void sub_00098050(void); void sub_00099120(void);
+void sub_0004F6B0(void); void sub_0009A6C0(void); void sub_0009A760(void); void sub_00097D70(void);
+void sub_000A19F0(void); void sub_000A1A30(void); void sub_00098FA0(void); void sub_000A3C90(void);
+void powers_glue_state_request(void); void powers_glue_state_tick(void); void powers_glue_begin_target(void);
+void powers_glue_end_target(void); void powers_glue_drop_lock(void); void powers_glue_lock_try_begin(void);
+void powers_glue_lock_end(void); void powers_glue_scan_goto(void); void powers_glue_scan_counter(void);
+void powers_glue_scan_finish(void); void powers_glue_scan_end(void); void powers_glue_scan_try_begin(void);
+int powers_writes_state_request(GuestRange *, int); int powers_writes_decline(GuestRange *, int);
 void sub_000A0AB0(void); void lockon_glue_update(void);
 void sub_0009FFF0(void); void sub_0009FF70(void); void sub_0009FED0(void);
 void lockon_glue_set_mode(void); void lockon_glue_select(void); void lockon_glue_clear(void);
@@ -1636,6 +1644,18 @@ static const ReadableRoutine k_routines[] = {
     { 0x00122AB0u, "lua_movie_full_screen", sub_00122AB0, movie_glue_lua_full_screen, RET_INT, movie_writes_decline },
     { 0x00122850u, "movie_stop", sub_00122850, movie_glue_stop, RET_VOID, movie_writes_decline },
     { 0x00122B00u, "lua_movie_stop", sub_00122B00, movie_glue_lua_stop, RET_INT, movie_writes_decline },
+    { 0x0004F6B0u, "state_request", sub_0004F6B0, powers_glue_state_request, RET_INT, powers_writes_state_request },
+    { 0x000991A0u, "state_tick", sub_000991A0, powers_glue_state_tick, RET_VOID, powers_writes_decline },
+    { 0x00097C90u, "begin_target", sub_00097C90, powers_glue_begin_target, RET_AL, powers_writes_decline },
+    { 0x00098050u, "end_target", sub_00098050, powers_glue_end_target, RET_VOID, powers_writes_decline },
+    { 0x00097D70u, "drop_lock", sub_00097D70, powers_glue_drop_lock, RET_VOID, powers_writes_decline },
+    { 0x0009A6C0u, "lock_try_begin", sub_0009A6C0, powers_glue_lock_try_begin, RET_AL, powers_writes_decline },
+    { 0x0009A760u, "lock_end", sub_0009A760, powers_glue_lock_end, RET_VOID, powers_writes_decline },
+    { 0x000A19F0u, "scan_goto", sub_000A19F0, powers_glue_scan_goto, RET_VOID, powers_writes_decline },
+    { 0x00099120u, "scan_counter", sub_00099120, powers_glue_scan_counter, RET_VOID, powers_writes_decline },
+    { 0x00098FA0u, "scan_finish", sub_00098FA0, powers_glue_scan_finish, RET_VOID, powers_writes_decline },
+    { 0x000A1A30u, "scan_end", sub_000A1A30, powers_glue_scan_end, RET_VOID, powers_writes_decline },
+    { 0x000A3C90u, "scan_try_begin", sub_000A3C90, powers_glue_scan_try_begin, RET_AL, powers_writes_decline },
     { 0x000A0AB0u, "lockon_update", sub_000A0AB0, lockon_glue_update, RET_VOID, lockon_writes_decline },
     { 0x0009FFF0u, "lockon_set_mode", sub_0009FFF0, lockon_glue_set_mode, RET_VOID, lockon_writes_decline },
     { 0x0009FF70u, "lockon_select", sub_0009FF70, lockon_glue_select, RET_VOID, lockon_writes_decline },

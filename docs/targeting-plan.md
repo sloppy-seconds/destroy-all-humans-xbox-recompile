@@ -158,11 +158,22 @@ owner (vt+0x64). Clear (`0x9FED0`): unhighlight, tell the owner (vt+0x68), id `+
    candidates_sort (10,101), `0xA0AB0` the update with `0x9FFF0` / `0x9FF70` /
    `0x9FED0` (predict-checked: 7,200 frames, 19,740 list entries, 0 mismatches; a
    one-ulp score change is caught; on-run: the same cow locked and scanned).
-8. [ ] Next, the abilities around the update, in readable C and then TS: the lock
-   ability's LT handling (`0x9A6C0`, `0x97C90` begin, `0x97D70`, `0x98050` end), the
-   scan's states (`0xA16C0` first state, `0xA1AF0` the scan, `0xA1850` update: an
-   energy meter at the character's `+0x368`, config `+0x1E4` / `+0x1E8`), the input
-   handler `0x9ECF0`; then the radius `+0x6C` (who writes it) and the flick `0xA0800`.
+8. [x] The abilities around the update, in readable C (`src/readable/powers.c`) and
+   then TS (`web/headless/src/powers.ts`, used by `web/render/src/lock.ts`): the state
+   machine every ability and effect runs (`0x4F6B0` request, `0x991A0` tick), begin and
+   end targeting (`0x97C90`, `0x98050`, `0x97D70`), the lock (`0x9A6C0`, `0x9A760`) and
+   the scan (`0xA19F0`, `0x99120`, `0x98FA0`, `0xA1A30`, `0xA3C90`). Verified on
+   `farm_scan_cows`, 200 s: with all twelve readable, the state changes logged by
+   `DAH_POWERS_LOG` are the original's (24 of 24 from loop 3900: lock, scan and both
+   effects); `0x4F6B0` also in the shadow harness (105 calls, 0 mismatches); a broken
+   counter (`DAH_POWERS_BREAK`) loses the read and 7 changes.
+   The scan's timing, as read: the windup's counter is the target type's `+0x508`
+   (the farm's cows: 1); a pulse (an effect whose tween runs at the rate of the record
+   named by config `+0x1EC`: 2, so 15 frames) takes config `+0x1E0` off it; A held
+   fires another pulse every config `+0x1E4` s, a tap fires one at once, the release
+   stops them; at zero the read, whose beam runs at the rate of config `+0x244`'s
+   record (1: 30 frames); one update after it the scan ends and the lock begins again.
+   The TS test replays the route's pad and gets the game's loops for every change.
 
 ## Follow-ups: where the page still differs from the game
 
@@ -180,14 +191,14 @@ giving the page the real data; then remove its line from the gaps list in `lock.
   as-is, and the cows are spawned, not placed. The page uses half its model box's
   diagonal. Start: a write watch (`RECOMP_WATCH`) on one object's `+0x6C` to find the
   writer, then port it.
-- [ ] **The abilities around the update**, now run as probed, not as ported (step 8):
-  - the lock ability's LT handling: `0x9A6C0` (waits for the body within 0.3 of the
-    ground, else state `0xD08C8E0B`), `0x97C90` begin, `0x97D70`, `0x98050` end, and
-    what LT's release does (not probed yet);
-  - the scan's states: `0xA16C0` first state (measured 0.5 s; its code drains an energy
-    meter at the character's `+0x368`, config `+0x1E4` / `+0x1E8`, and may end
-    differently), `0xA1AF0` the scan (measured 1.0 s), `0xA1850` its update;
-  - the input handler `0x9ECF0` (which sub-ids reach the component and when).
+- [x] **The abilities around the update**: ported (step 8). What the page still
+  answers for them: every target is a creature (kind `0x54473A6E`) whose own machine
+  does not refuse (`+0xBC` vtable `+0x48`); the energy meter (character `+0x370`,
+  changed by config `+0x1E8` through `0x59560`) is full; LT's release ends the owner,
+  not forced, and the lock begins again after a scan while LT is held (the game's
+  route is the input handler `0x9ECF0` and the lock's `+0x9C`, not read); A on a
+  target that is not a creature keeps the lock (the game hands over and the scan
+  fails to begin; what gives the component back is not read).
 - [ ] **The right-stick flick** `0xA0800`: not ported. The update sets the flag and
   calls `notify.flick` where the game calls it; the page never pushes the stick there.
   Not reached on `farm_scan_cows`: needs a route that flicks while locked.

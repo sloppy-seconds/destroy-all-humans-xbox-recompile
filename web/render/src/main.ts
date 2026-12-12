@@ -555,7 +555,7 @@ async function show() {
         lockView.onScan = (t) => { if (pageEngine) pageEngine.engine.missions.lastThought = t; };
       }
       const ti = typeInfo(g, ob);
-      if (ti.targetable) lockView.add(objKey(ob.at), o, ti.name);
+      if (ti.targetable) lockView.add(objKey(ob.at), o, ti.name, ti.resistance);
       const lay = layerOf.get(objKey(ob.at));
       if (lay !== undefined) byLayer.set(lay, [...(byLayer.get(lay) ?? []), o]);
       if (top.type === T.skin) {
