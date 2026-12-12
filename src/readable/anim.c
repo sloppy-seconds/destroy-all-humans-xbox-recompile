@@ -7,11 +7,7 @@
  * later than t whose predecessor is not: key i-1 holds at t.
  */
 #include "readable.h"
-
-typedef struct {
-    uint32_t keys_va;            /* +0x00 */
-    int32_t  count;              /* +0x04 */
-} KeyTrack;
+#include "types/anim.h"
 
 /* A key that holds a value until the next. */
 typedef struct {
@@ -31,11 +27,8 @@ typedef struct {
 _Static_assert(sizeof(StepKey) == 8, "StepKey size");
 _Static_assert(sizeof(CurveKey) == 16, "CurveKey size");
 
-#define SECONDS_PER_TICK_VA 0x00232960u      /* 1/60 */
 #define TWO_VA              0x00226194u
 #define THREE_VA            0x00226190u
-
-static float tick_time(int16_t tick) { return (float)tick * *GUEST(const float, SECONDS_PER_TICK_VA); }
 
 /* 0x000CE410: the held value at t. Returns the index found (count when t is
  * past the last key, whose value then holds). Comparisons are false for a

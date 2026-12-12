@@ -18,6 +18,7 @@
  * the callee. The scalar ones are __stdcall. Float results come back in ST0.
  */
 #include "readable.h"
+#include "types/anim.h"
 
 #include <math.h>
 #include <string.h>
@@ -1189,3 +1190,78 @@ int vecmath_writes_uv_transform(GuestRange *out, int max)
     n = add_write_range(out, max, n, g_ecx + 0x2Cu, 12);
     return add_write_range(out, max, n, g_ecx + 0x3Cu, 4);
 }
+
+/* ================================================================ batch 6: vec3 keyframe tracks */
+
+/* A key of a vec3 curve: value, slope in and slope out, each three 16-bit
+ * integers in thousandths. */
+typedef struct {
+    int16_t tick;                /* +0x00 time in 1/60 s */
+    int16_t value[3];            /* +0x02 */
+    int16_t slope_in[3];         /* +0x08 */
+    int16_t slope_out[3];        /* +0x0E */
+} Vec3Key;
+_Static_assert(sizeof(Vec3Key) == 20, "Vec3Key size");
+
+#define VEC3_KEY_UNIT_VA 0x00226178u   /* 0.001 */
+
+static Vec3 vec3_key_unpack(const int16_t v[3])
+{
+    const float unit = *GUEST(const float, VEC3_KEY_UNIT_VA);
+    Vec3 r = { (float)v[0] * unit, (float)v[1] * unit, (float)v[2] * unit };
+    return r;
+}
+
+/* 0x000CD0B0: a vec3 curve's value at t: the same search as the scalar
+ * curve (curve_track_sample, from a start index), then a cubic Hermite
+ * between key i-1 (its value p0, out slope m0) and key i (value p1, in
+ * slope m1), built from the vector helpers in the original's order:
+ *   c3 = (m0 + m1) - 2 p1 + 2 p0,  c2 = -m1 - 2 m0 + 3 p1 - 3 p0,
+ *   out = ((c3 u + c2) u + m0) u + p0.
+ * Past the last key, its value. Returns the index; u is left in the time
+ * argument's slot (`t_slot`), as the original does. */
+static int32_t vec3_track_sample(const KeyTrack *tr, float *t_slot, Vec3 *out, int32_t start)
+{
+    const Vec3Key *k = GUEST(const Vec3Key, tr->keys_va);
+    float t = *t_slot;
+    int32_t i;
+    for (i = start; i < tr->count; i++)
+        if (t >= tick_time(k[i - 1].tick) && tick_time(k[i].tick) > t)
+            break;
+    if (i == tr->count) {
+        *out = vec3_key_unpack(k[tr->count - 1].value);
+        return i;
+    }
+    const Vec3Key *a = &k[i - 1], *b = &k[i];
+    Vec3 p0 = vec3_key_unpack(a->value), m0 = vec3_key_unpack(a->slope_out);
+    Vec3 p1 = vec3_key_unpack(b->value), m1 = vec3_key_unpack(b->slope_in);
+    Vec3 c3, c2;
+    vec3_add(&c3, &m0, &m1);
+    vec3_add_scaled(&c3, &p1, -2.0f);
+    vec3_add_scaled(&c3, &p0, 2.0f);
+    vec3_scale(&c2, &m1, -1.0f);
+    vec3_add_scaled(&c2, &m0, -2.0f);
+    vec3_add_scaled(&c2, &p1, 3.0f);
+    vec3_add_scaled(&c2, &p0, -3.0f);
+
+    float t0 = tick_time(a->tick);
+    float u = (t - t0) / (tick_time(b->tick) - t0);
+    *t_slot = u;
+    vec3_scale(out, &c3, u);
+    vec3_add(out, out, &c2);
+    vec3_scale_by(out, u);
+    vec3_add_to(out, &m0);
+    vec3_scale_by(out, u);
+    vec3_add_to(out, &p0);
+    return i;
+}
+
+void vecmath_glue_vec3_track_sample(void)
+{
+    float *t_slot = GUEST(float, g_esp + 4u);
+    g_eax = (uint32_t)vec3_track_sample(GUEST(const KeyTrack, g_ecx), t_slot,
+                                        GUEST(Vec3, guest_arg(1)), (int32_t)guest_arg(2));
+    guest_return(12);
+}
+
+int vecmath_writes_arg1_vec3(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(1), sizeof(Vec3)); }
