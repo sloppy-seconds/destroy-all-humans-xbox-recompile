@@ -67,9 +67,9 @@ export class Missions implements System {
   /** what the built-in objective classes read (the engine sets it) */
   world: ObjectiveWorld = { tag: () => undefined, region: () => undefined, focus: () => 0 };
   private readonly host: Host;
-  /** the CRC of the last thought the player read from a mind (player object +0x108;
-   *  0 = none). Nothing in this engine reads minds yet, so it stays 0 and objectives
-   *  waiting on a thought keep running. */
+  /** the last mind read's type: the target type's name CRC, kept by the scan (0x0A1AF0)
+   *  at its +0x108 when it played a type thought; 0 = none. The page sets it on a scan
+   *  (web/render/src/lock.ts); the headless runs read no minds, so it stays 0 there. */
   lastThought = 0;
   constructor(host: Host) { this.host = host; }
 

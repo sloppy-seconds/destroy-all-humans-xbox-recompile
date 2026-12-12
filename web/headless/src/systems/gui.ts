@@ -332,6 +332,13 @@ export class GuiInput implements System {
     return handled;
   }
 
+  /** the player has control: the root's focus chain reaches an active HUD::Main (a
+   *  popup or a loading screen takes the root's focus away from it) */
+  inGameplay(): boolean {
+    for (let o = this.root; o; o = o.focus) if (o.type === "HUD::Main" && o.active) return true;
+    return false;
+  }
+
   /** traced: HUD::Main focuses its mode child by the player's focus */
   private hudMode(o: InputObject): void {
     const want = stringCrc(this.playerFocus() === FOCUS_SHIP ? "ufo" : "alien");

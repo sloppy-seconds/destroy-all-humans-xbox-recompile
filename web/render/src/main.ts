@@ -30,6 +30,8 @@ import { T } from "../../assets/src/types.ts";
 import { textureSlots, pixelFormat } from "../../assets/src/texture.ts";
 import { placements, water } from "../../assets/src/world.ts";
 import type { Entry } from "../../assets/src/dir.ts";
+import { readThoughts } from "../../assets/src/thoughts.ts";
+import { LockView, typeInfo } from "./lock.ts";
 
 const $ = <E extends HTMLElement>(id: string) => document.getElementById(id) as E;
 const status = (s: string) => ($("status").textContent = s);
@@ -127,6 +129,8 @@ let pageEngine: PageEngine | null = null;
 const keyboardPad = useEngine ? new KeyboardPad() : null;
 // the stand-in player (src/player.ts) and the terrain it stands on
 let standIn: StandInPlayer | null = null;
+/** the lock (LT) and the mind read (LT+A): src/lock.ts */
+let lockView: LockView | null = null;
 let terrainObjs: THREE.Object3D[] = [];
 const following = () => !!standIn && !matching && ($("follow") as HTMLInputElement).checked;
 $("follow").addEventListener("change", () => { controls.enabled = !following(); });
@@ -148,7 +152,8 @@ function syncEngine(seconds: number) {
       const held = d.buttons.flatMap((b, i) => (b.pressed ? [i] : []));
       st.textContent = `engine frame ${e.frame}, ${on.size} layer(s) started, ` +
         `Lua errors ${e.failures.length}\n${objectiveLine(e)}\npad 1: keys ${keyboardPad?.describe()}, controller ${gamepadName()}; engine reads axes ` +
-        d.axes.map((v) => v.toFixed(2)).join(" ") + `, buttons ${held.length ? held.join(" ") : "none"}`;
+        d.axes.map((v) => v.toFixed(2)).join(" ") + `, buttons ${held.length ? held.join(" ") : "none"}` +
+        (lockView ? `\nlock (LT, A to read a mind): ${lockView.describe()}${e.gui.inGameplay() ? "" : " (no control: a popup or loading)"}` : "");
     }
   });
 }
@@ -173,7 +178,10 @@ renderer.setAnimationLoop(() => {
     standIn.update(dt, pad.axes, pad.buttons[0].value > 0, pageEngine.engine.player.jetPackEnable);
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
     standIn.aim(camera);
-  }
+    lockView?.update([standIn.pos.x, standIn.pos.y, standIn.pos.z], camera, pad, tick.elapsedTime,
+      renderer.domElement.clientWidth, renderer.domElement.clientHeight, pageEngine.engine.gui.inGameplay());
+  } else if (lockView) lockView.group.visible = false;
+  if (lockView && standIn && pageEngine && following() && !inCinematic) lockView.group.visible = true;
   const t = Number.isNaN(fixedT) ? clock.getElapsedTime() : fixedT;
   for (const a of animators) {
     const f = ((t + a.phase) % a.clip.duration) * 60;
@@ -386,6 +394,7 @@ function radarView(): RadarView | undefined {
 
 function clear() {
   if (standIn) { scene.remove(standIn.marker); standIn = null; }
+  if (lockView) { scene.remove(lockView.group); lockView = null; }
   terrainObjs = [];
   $("followui").style.display = "none";
   for (const c of [...world.children]) {
@@ -537,6 +546,13 @@ async function show() {
       o.quaternion.set(...ob.rotation);
       o.scale.setScalar(ob.scale);
       world.add(o); no++;
+      if (!lockView) {
+        lockView = new LockView(readThoughts(g, mats.ptr)); lockView.playCue = (c) => !!audio?.play(c); scene.add(lockView.group);
+        (globalThis as { dahLock?: unknown }).dahLock = lockView;   // for test drivers
+        lockView.onScan = (t) => { if (pageEngine) pageEngine.engine.missions.lastThought = t; };
+      }
+      const ti = typeInfo(g, ob);
+      if (ti.targetable) lockView.add(objKey(ob.at), o, ti.name);
       const lay = layerOf.get(objKey(ob.at));
       if (lay !== undefined) byLayer.set(lay, [...(byLayer.get(lay) ?? []), o]);
       if (top.type === T.skin) {
