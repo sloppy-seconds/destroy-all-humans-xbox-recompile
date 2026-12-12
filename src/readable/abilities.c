@@ -6,6 +6,8 @@
  */
 #include "readable.h"
 
+#include <string.h>
+
 /* ---------------------------------------------------------------- kinds */
 
 /* 0x000A5600 (a vtable method): is this one of the class ids the object
@@ -111,4 +113,117 @@ void abilities_glue_sign_of(void)
     double r = sign_of(*GUEST(float, g_esp + 4u));
     guest_return(4);
     guest_return_st0(r);
+}
+
+/* ---------------------------------------------------------------- steering */
+
+/* The psychokinesis weapon, as far as the steering reads it. */
+typedef struct {
+    uint8_t  unknown_0x00[0x20];
+    uint32_t owner_va;           /* +0x20 the character holding it */
+    uint8_t  unknown_0x24[0x10];
+    uint8_t  active;             /* +0x34 */
+    uint8_t  unknown_0x35[0x17B];
+    float    input_curved;       /* +0x1B0 an axis that goes through the response curve */
+    float    input_direct;       /* +0x1B4 an axis used as it is */
+    float    input_second;       /* +0x1B8 passed through to the second output */
+} PkWeapon;
+_Static_assert(offsetof(PkWeapon, active) == 0x34, "PkWeapon.active");
+_Static_assert(offsetof(PkWeapon, input_curved) == 0x1B0, "PkWeapon.input_curved");
+_Static_assert(offsetof(PkWeapon, input_second) == 0x1B8, "PkWeapon.input_second");
+
+#define PK_LOOKUP_VA        0x000A6F60u   /* a handle table lookup */
+#define AS_KIND_B1401582_VA 0x0008C290u
+#define SCALAR_ABS_VA       0x000D41A0u
+#define SIGN_OF_VA          0x0003F8D0u
+#define PK_KIND_883240FC    0x883240FCu
+#define PK_DIRECT_DEADZONE_VA 0x0022FF44u /* 0.0001 */
+#define PK_CURVE_DEADZONE_VA  0x0024AC00u /* 0.2 */
+#define PK_CURVE_GAIN_VA      0x0024ACA0u /* 1.25 */
+#define PK_CURVE_SCALE_VA     0x0024ACA4u /* 10 */
+
+/* The object being steered: through the owner's component at +0x138, its
+ * +0x11C handle, then two vtable queries (+0x58 nonzero, +0x14 the object)
+ * and a kind check (0x883240FC); the target is that object's +0x10C cast
+ * to kind 0xB1401582. 0 when any step fails. Queries only. */
+static uint32_t pk_steered_object(const PkWeapon *w)
+{
+    uint32_t handle = GUEST_U32(w->owner_va + 0x138u) + 0x11Cu;
+    uint32_t obj = guest_call(PK_LOOKUP_VA, handle, g_edx, 0, NULL);
+    if (!obj || !guest_call(GUEST_U32(GUEST_U32(obj) + 0x58u), obj, g_edx, 0, NULL))
+        return 0;
+    obj = guest_call(GUEST_U32(GUEST_U32(obj) + 0x14u), obj, g_edx, 0, NULL);
+    if (!obj)
+        return 0;
+    uint32_t kind = PK_KIND_883240FC;
+    if (!(guest_call(GUEST_U32(GUEST_U32(obj) + 0x1Cu), obj, g_edx, 1, &kind) & 0xFFu))
+        return 0;
+    return guest_call(AS_KIND_B1401582_VA, GUEST_U32(obj + 0x10Cu), g_edx, 0, NULL);
+}
+
+static double abs_via_guest(float v)
+{
+    uint32_t bits;
+    memcpy(&bits, &v, 4);
+    guest_call(SCALAR_ABS_VA, g_ecx, g_edx, 1, &bits);
+    return guest_pop_st0();
+}
+
+/* 0x000A58A0: steer the held object from the inputs: its +0x3C gets the
+ * direct axis when that is past a tiny dead zone, otherwise the curved axis
+ * through a dead zone of 0.2 and a cubic response,
+ *   sign(b) x ((|b| - 0.2) x 1.25)^3 x 10   (0 inside the dead zone);
+ * its +0x40 gets the second input. `scratch` is the original's local (the
+ * curve value, 0 until set); `frame` where its calls go out from. */
+static void pk_steer(const PkWeapon *w, uint32_t scratch, uint32_t frame)
+{
+    if (!w->active)
+        return;
+    g_esp = frame;
+    uint32_t target = pk_steered_object(w);
+    if (!target)
+        return;
+    float *out = GUEST(float, target + 0x3Cu);
+    GUEST_U32(scratch) = 0;
+    g_esp = frame;
+    if (!(x87_compare(abs_via_guest(w->input_direct), *GUEST(const float, PK_DIRECT_DEADZONE_VA)) & (X87_C0 | X87_C3))) {
+        out[0] = w->input_direct;                                  /* |a| > dead zone */
+        out[1] = w->input_second;
+        return;
+    }
+    g_esp = frame;
+    double b = abs_via_guest(w->input_curved);
+    const float dz = *GUEST(const float, PK_CURVE_DEADZONE_VA);
+    if (!(x87_compare(b, dz) & (X87_C0 | X87_C3))) {               /* |b| > dead zone */
+        float v = (float)x87_mul(x87_sub(b, dz), *GUEST(const float, PK_CURVE_GAIN_VA));
+        *GUEST(float, scratch) = v;
+        uint32_t bits;
+        memcpy(&bits, &w->input_curved, 4);
+        g_esp = frame;
+        guest_call(SIGN_OF_VA, g_ecx, g_edx, 1, &bits);
+        double s = guest_pop_st0();
+        double cube = x87_mul(x87_mul(v, v), v);
+        out[0] = (float)x87_mul(x87_mul(s, cube), *GUEST(const float, PK_CURVE_SCALE_VA));
+    } else {
+        out[0] = *GUEST(float, scratch);                           /* 0 */
+    }
+    out[1] = w->input_second;
+}
+
+void abilities_glue_pk_steer(void)
+{
+    uint32_t entry = g_esp;
+    /* frame: the scratch slot (push ecx) at entry-4, edi and esi saved */
+    pk_steer(GUEST(const PkWeapon, g_ecx), entry - 4u, entry - 12u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int abilities_writes_pk_steer(GuestRange *out, int max)
+{
+    const PkWeapon *w = GUEST(const PkWeapon, g_ecx);
+    if (!w->active)
+        return 0;
+    uint32_t target = pk_steered_object(w);
+    return target ? add_write_range(out, max, 0, target + 0x3Cu, 8) : 0;
 }

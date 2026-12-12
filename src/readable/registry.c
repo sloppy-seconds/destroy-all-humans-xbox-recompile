@@ -430,6 +430,7 @@ void sub_000933E0(void); void anim_glue_texture_anim_player_update(void); int an
 void sub_000A5600(void); void sub_0008C290(void); void sub_000A56C0(void); void sub_000A56F0(void); void sub_0003F8D0(void);
 void abilities_glue_pk_is_kind(void); int abilities_writes_none(GuestRange *, int); void abilities_glue_as_kind_b1401582(void);
 void abilities_glue_pk_mode_allows(void); void abilities_glue_pk_mode_count(void); void abilities_glue_sign_of(void);
+void sub_000A58A0(void); void abilities_glue_pk_steer(void); int abilities_writes_pk_steer(GuestRange *, int);
 void sub_00092C90(void); void sub_000A8260(void);
 void weapons_glue_weapon_message(void); int weapons_writes_weapon_message(GuestRange *, int); void sub_00093260(void); void sub_000932C0(void);
 void vecmath_glue_vec4_mul_in_place(void); int vecmath_writes_ecx_vec4(GuestRange *, int);
@@ -1596,6 +1597,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000A56C0u, "pk_mode_allows", sub_000A56C0, abilities_glue_pk_mode_allows, RET_INT, abilities_writes_none },
     { 0x000A56F0u, "pk_mode_count", sub_000A56F0, abilities_glue_pk_mode_count, RET_INT, abilities_writes_none },
     { 0x0003F8D0u, "sign_of", sub_0003F8D0, abilities_glue_sign_of, RET_ST0, abilities_writes_none },
+    { 0x000A58A0u, "pk_steer", sub_000A58A0, abilities_glue_pk_steer, RET_VOID, abilities_writes_pk_steer },
     { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },
@@ -2288,6 +2290,7 @@ static void shadow_call(int i)
 
     regs_save(&in);
     pre.n = rt->writes ? rt->writes(pre.r, MAX_RANGES - 1) : 0;
+    regs_load(&in);              /* a writes function may query guest code (guest_call) */
     if (pre.n < 0) {
         /* The writes function says this call writes more than the snapshots
          * can hold. Running both versions would leave the unsnapshotted part
