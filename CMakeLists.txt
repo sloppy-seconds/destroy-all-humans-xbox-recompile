@@ -149,6 +149,7 @@ set(GAME_SOURCES
     src/readable/abilities.c
     src/readable/movie.c
     src/readable/progression.c
+    src/readable/targeting.c
     src/readable/x87.c
     src/readable/memstr.c
     src/readable/matrix.c
