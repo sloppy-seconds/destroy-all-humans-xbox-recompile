@@ -211,7 +211,16 @@ giving the page the real data; then remove its line from the gaps list in `lock.
   fails to begin; what gives the component back is not read).
 - [ ] **The right-stick flick** `0xA0800`: not ported. The update sets the flag and
   calls `notify.flick` where the game calls it; the page never pushes the stick there.
-  Not reached on `farm_scan_cows`: needs a route that flicks while locked.
+  Read: for each candidate in the list but the current target, `0xA0120` (the candidate
+  test, with the flick's arguments) must pass; then the angle from the current target
+  to it (`0xD4680`, `0x10EE10`), on the side the stick points to, within the owner
+  config's `+0x188` (1.396 rad on the farm, both configs) and compared with the
+  run-time float at `0x24A7B8`; the smallest wins and is selected (`0x9FF70`, the ref at
+  `+0x11C` by `0xA7050`). Route `tools/routes/farm_scan_flick.txt` (LT held, nine right-
+  stick flicks; trace 200 s): the flag set on every flick, the stub's result matched the
+  game on all 4,694 frames, because no flick switched targets there (up to nine valid
+  candidates each time). Next: a route where a flick switches (another target within 80°
+  on the flicked side), then readable C, a predict check over the switches, then TS.
 - [ ] **The movement state** (`0x817C0`): the page passes 0. Only states `0x1E`-`0x21`
   and `0x23` change the pick (the facing list's best); none occurred on the route.
   Needs the player's movement states in the headless engine, or proof the page never
