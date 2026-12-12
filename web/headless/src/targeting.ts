@@ -36,7 +36,9 @@ export interface TargetParams {
 }
 
 const DEG = Math.PI / 180;
-/** set A on the farm, as the game's config holds it (a probe on 0x0A0AB0) */
+/** set A on the farm. range, eyeBack and the bands were read from the game's config by
+ *  a probe; grace and keepExtra were NOT read -- placeholders until the port from the
+ *  readable C of 0x0A0AB0 replaces this (docs/targeting-plan.md step 7) */
 export const FARM_PARAMS: TargetParams = {
   range: 16, eyeBack: 2, yawLo: -25 * DEG, yawHi: 25 * DEG, pitchLo: -15 * DEG, pitchHi: 40 * DEG,
   grace: 0.5, keepExtra: 0,
