@@ -21,7 +21,7 @@ import type { CallRecord } from "../../headless/src/engine.ts";
 import { readCinematic, shotAt, sampleScalar, EV_SET_ANIM, EV_HIDE, EV_UNHIDE, type Cinematic, type CinTrack } from "../../assets/src/cinematic.ts";
 import { Pointers } from "../../assets/src/reloc.ts";
 import { stringCrc } from "../../headless/src/crc.ts";
-import { KeyboardPad } from "./pad.ts";
+import { KeyboardPad, gamepadState, gamepadName, mergePads } from "./pad.ts";
 import { StandInPlayer, type PlayerStart } from "./player.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned, waterSurface } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
@@ -147,7 +147,7 @@ function syncEngine(seconds: number) {
       const d = e.input.devices[0];
       const held = d.buttons.flatMap((b, i) => (b.pressed ? [i] : []));
       st.textContent = `engine frame ${e.frame}, ${on.size} layer(s) started, ` +
-        `Lua errors ${e.failures.length}\n${objectiveLine(e)}\npad 1: keys ${keyboardPad?.describe()}; engine reads axes ` +
+        `Lua errors ${e.failures.length}\n${objectiveLine(e)}\npad 1: keys ${keyboardPad?.describe()}, controller ${gamepadName()}; engine reads axes ` +
         d.axes.map((v) => v.toFixed(2)).join(" ") + `, buttons ${held.length ? held.join(" ") : "none"}`;
     }
   });
@@ -563,7 +563,7 @@ async function show() {
     if (useEngine) {
       status(`${path}: starting the headless engine...`);
       stopLevelSounds();
-      started = await startEngine(path, keyboardPad ? () => keyboardPad.state() : undefined, (regions = regionsOf(group)), (n) => cinematicNamed(n)?.length, soundCall).catch((e) => { status(`engine: ${e}`); return null; });
+      started = await startEngine(path, keyboardPad ? () => mergePads(keyboardPad.state(), gamepadState()) : undefined, (regions = regionsOf(group)), (n) => cinematicNamed(n)?.length, soundCall).catch((e) => { status(`engine: ${e}`); return null; });
     }
     if (gen !== showGen) return;
     const lbox = $("layers");

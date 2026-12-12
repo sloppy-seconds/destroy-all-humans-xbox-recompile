@@ -62,3 +62,54 @@ export class KeyboardPad {
   /** what is held, for the panel */
   describe(): string { return [...this.down].sort().join(" ") || "nothing"; }
 }
+
+// A pad from a real controller, through the browser's Gamepad API, laid out as the
+// recompiled game does (third_party/xboxrecomp/src/input/xinput_device.c): LB is
+// Black, RB is White. Only "standard"-mapped pads are read (the browser has
+// recognised the layout; every Xbox pad on current Chrome, Edge, Safari and Firefox).
+// A browser exposes a pad only after one of its buttons is pressed while the page is
+// open (a privacy rule, not ours).
+//
+//   standard index  0 A  1 B  2 X  3 Y  4 LB  5 RB  6 LT  7 RT  8 View  9 Menu
+//                   10 L3  11 R3  12-15 d-pad up down left right
+//   axes            0 LX  1 LY (+ down)  2 RX  3 RY (+ down)
+
+const PAD_BUTTON: Record<number, number> = { 12: 0x01, 13: 0x02, 14: 0x04, 15: 0x08, 9: 0x10, 8: 0x20, 10: 0x40, 11: 0x80 };
+// standard index -> slot in the analog bytes (A B X Y Black White LT RT)
+const PAD_ANALOG: Record<number, number> = { 0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7 };
+
+const stick = (v: number) => Math.max(-32768, Math.min(32767, Math.round(v * (v < 0 ? 32768 : 32767))));
+
+/** the first connected standard pad's state, or undefined */
+export function gamepadState(): RawPad | undefined {
+  const g = (navigator.getGamepads?.() ?? []).find((p) => p && p.connected && p.mapping === "standard");
+  if (!g) return undefined;
+  const p: RawPad = { buttons: 0, analog: [0, 0, 0, 0, 0, 0, 0, 0], sticks: [0, 0, 0, 0] };
+  g.buttons.forEach((b, i) => {
+    if (i in PAD_BUTTON && b.pressed) p.buttons |= PAD_BUTTON[i];
+    if (i in PAD_ANALOG) p.analog[PAD_ANALOG[i]] = Math.round(Math.max(b.value, b.pressed ? 1 : 0) * 255);
+  });
+  const a = g.axes;
+  p.sticks = [stick(a[0] ?? 0), stick(-(a[1] ?? 0)), stick(a[2] ?? 0), stick(-(a[3] ?? 0))];
+  return p;
+}
+
+/** the pad's name, for the panel */
+export function gamepadName(): string {
+  const all = (navigator.getGamepads?.() ?? []).filter((p) => p && p.connected);
+  if (!all.length) return "none (press a button on it)";
+  const s = all.find((p) => p!.mapping === "standard");
+  return s ? s.id : `${all[0]!.id} (not a standard layout, not read)`;
+}
+
+/** the keyboard and a controller together: buttons or'd, the larger of each analog
+ *  value, a stick from the controller unless it is near centre (rest drift; the game's
+ *  own dead zone is 0.25, input.ts axisValue) */
+export function mergePads(k: RawPad, g: RawPad | undefined): RawPad {
+  if (!g) return k;
+  return {
+    buttons: k.buttons | g.buttons,
+    analog: k.analog.map((v, i) => Math.max(v, g.analog[i])),
+    sticks: k.sticks.map((v, i) => (Math.abs(g.sticks[i]) > 0.15 * 32767 ? g.sticks[i] : v)),
+  };
+}

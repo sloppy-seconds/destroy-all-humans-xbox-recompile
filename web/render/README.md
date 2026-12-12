@@ -16,7 +16,11 @@ engine (`web/headless`, on the wasm Lua VM, from the extracted scripts the dev s
 lists at `/disc-scripts`), and the layers it starts turn the switches on. The keyboard is pad 1, with the
 recompiled game's layout (`src/pad.ts`): WASD left stick, IJKL right stick, Z X C V
 A B X Y, Q/E White/Black, 1/3 the triggers, arrows the d-pad, Enter START,
-Backspace BACK. The panel shows what the engine reads.
+Backspace BACK. A controller works too, together with the keyboard (the browser's
+Gamepad API, "standard" layout: Menu START, View BACK, LB Black, RB White, as the
+recompiled game maps them). Browsers hide a controller until one of its buttons is
+pressed with the page open, so press one after loading. The panel shows what the
+engine reads and which controller it found.
 
 When `captures/<group>/player.json` is served (`web/assets/tools/player-from-trace.ts`),
 a stand-in player starts where the game's player stood on entering the level, with a
