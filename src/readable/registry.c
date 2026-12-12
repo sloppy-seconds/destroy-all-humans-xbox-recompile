@@ -416,6 +416,10 @@ void damage_glue_linked_flag_bit1(void);
 void damage_glue_set_0xe8_unless_state(void); int damage_writes_0xe8(GuestRange *, int);
 void damage_glue_remember_hit_vector(void); int damage_writes_hit_vector(GuestRange *, int);
 void damage_glue_gauge_set(void); void damage_glue_gauge_drain(void); int damage_writes_gauge(GuestRange *, int);
+void sub_000D8E80(void); void sub_000D8FF0(void); void sub_00092330(void);
+void vecmath_glue_spline_eval(void); int vecmath_writes_spline_eval(GuestRange *, int);
+void vecmath_glue_spline_eval_at(void); int vecmath_writes_spline_eval_at(GuestRange *, int);
+void vecmath_glue_spline_path_point(void); int vecmath_writes_spline_path_point(GuestRange *, int);
 void sub_00092C90(void); void sub_000A8260(void);
 void weapons_glue_weapon_message(void); int weapons_writes_weapon_message(GuestRange *, int); void sub_00093260(void); void sub_000932C0(void);
 void vecmath_glue_vec4_mul_in_place(void); int vecmath_writes_ecx_vec4(GuestRange *, int);
@@ -1567,6 +1571,9 @@ static const ReadableRoutine k_routines[] = {
     { 0x00050E70u, "remember_hit_vector", sub_00050E70, damage_glue_remember_hit_vector, RET_INT, damage_writes_hit_vector },
     { 0x00059560u, "gauge_set", sub_00059560, damage_glue_gauge_set, RET_INT, damage_writes_gauge },
     { 0x0007E880u, "gauge_drain", sub_0007E880, damage_glue_gauge_drain, RET_INT, damage_writes_gauge },
+    { 0x000D8E80u, "spline_eval", sub_000D8E80, vecmath_glue_spline_eval, RET_VOID, vecmath_writes_spline_eval },
+    { 0x000D8FF0u, "spline_eval_at", sub_000D8FF0, vecmath_glue_spline_eval_at, RET_VOID, vecmath_writes_spline_eval_at },
+    { 0x00092330u, "spline_path_point", sub_00092330, vecmath_glue_spline_path_point, RET_VOID, vecmath_writes_spline_path_point },
     { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },

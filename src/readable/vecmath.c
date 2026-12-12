@@ -966,3 +966,174 @@ void vecmath_glue_mat_map_point2_in_place(void)
 }
 
 int vecmath_writes_edx_vec2(GuestRange *out, int max) { return add_write_range(out, max, 0, g_edx, sizeof(Vec2)); }
+
+/* ================================================================ batch 4: splines (the zap gun's arc) */
+
+/* A piecewise cubic curve: `segments` pieces over u in [0, 1], each
+ * `segment_span` (= 1/segments) long. Piece i has three coefficient rows
+ * (x, y, z), each (a, b, c, d) for t^3, t^2, t, 1. Placed in the world by
+ * a rotation and an origin; time maps to u by u = time x u_rate + u_offset. */
+typedef struct { Vec4 x, y, z; } SplineSegment;
+
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t segments_va;        /* +0x0C SplineSegment[] */
+    int32_t  segments;           /* +0x10 */
+    float    segment_span;       /* +0x14 */
+    uint32_t present;            /* +0x18 0: no curve */
+    uint8_t  unknown_0x1C[0x58];
+    Vec3     origin;             /* +0x74 */
+    uint8_t  unknown_0x80[0x0C];
+    Vec4     rotation;           /* +0x8C unit quaternion */
+    uint32_t unknown_0x9C;
+    float    u_offset;           /* +0xA0 */
+    float    u_rate;             /* +0xA4 */
+} SplinePath;
+_Static_assert(sizeof(SplineSegment) == 0x30, "SplineSegment size");
+_Static_assert(offsetof(SplinePath, segment_span) == 0x14, "SplinePath.segment_span");
+_Static_assert(offsetof(SplinePath, origin) == 0x74, "SplinePath.origin");
+_Static_assert(offsetof(SplinePath, rotation) == 0x8C, "SplinePath.rotation");
+_Static_assert(offsetof(SplinePath, u_rate) == 0xA4, "SplinePath.u_rate");
+
+#define SPLINE_THREE_VA     0x00226190u   /* 3.0 */
+#define SPLINE_TWO_VA       0x00226194u   /* 2.0 */
+#define SPLINE_MIN_LENGTH_VA 0x002337E0u  /* 0.0001 */
+#define ONE_VA              0x00225C28u   /* 1.0 */
+#define FLOAT_TO_INT_CHOP_VA 0x000D4080u
+#define VEC3_ROTATE_BY_QUAT_VA 0x000D5D30u
+#define VEC3_ADD_VA         0x000D4770u
+
+/* 0x000D8E80: the point at t in piece `segment`; with `tangent`, also the
+ * direction there (the derivative 3a t^2 + 2b t + c, normalised unless
+ * shorter than 0.0001). Returns the tangent's length (the original leaves it
+ * in its own argument slot), or t when no tangent is asked for. */
+static float spline_eval(const SplinePath *s, int32_t segment, float t, Vec3 *pos, Vec3 *tangent)
+{
+    const SplineSegment *seg = &GUEST(const SplineSegment, s->segments_va)[segment];
+    float t2 = t * t;
+    Vec4 powers = { t2 * t, t2, t, *GUEST(const float, ONE_VA) };
+    pos->x = (float)vec4_dot_wzyx(&powers, &seg->x);
+    pos->y = (float)vec4_dot_wzyx(&powers, &seg->y);
+    pos->z = (float)vec4_dot_wzyx(&powers, &seg->z);
+    if (!tangent)
+        return t;
+
+    float k3 = t2 * *GUEST(const float, SPLINE_THREE_VA);         /* 3 t^2 */
+    float k2 = t * *GUEST(const float, SPLINE_TWO_VA);            /* 2 t */
+    tangent->x = (seg->x.y * k2 + seg->x.x * k3) + seg->x.z;
+    tangent->y = (seg->y.y * k2 + seg->y.x * k3) + seg->y.z;
+    tangent->z = (seg->z.x * k3 + seg->z.y * k2) + seg->z.z;
+    float length = (float)vec3_length(tangent);
+    if (length > *GUEST(const float, SPLINE_MIN_LENGTH_VA))
+        vec3_scale(tangent, tangent, *GUEST(const float, ONE_VA) / length);
+    return length;
+}
+
+void vecmath_glue_spline_eval(void)
+{
+    uint32_t entry = g_esp;
+    uint32_t tangent = guest_arg(3);
+    float t = *GUEST(float, entry + 8u);
+    float r = spline_eval(GUEST(const SplinePath, g_ecx), (int32_t)guest_arg(0), t,
+                          GUEST(Vec3, guest_arg(2)), tangent ? GUEST(Vec3, tangent) : NULL);
+    if (tangent)
+        *GUEST(float, entry + 8u) = r;   /* the length, over the t argument */
+    guest_return(16);
+}
+
+int vecmath_writes_spline_eval(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(2), sizeof(Vec3));
+    if (guest_arg(3))
+        n = add_write_range(out, max, n, guest_arg(3), sizeof(Vec3));
+    return n;
+}
+
+/* 0x000D8FF0: the point (and direction) at u in [0, 1] along the whole
+ * curve: the piece is floor(u x segments), clamped to the curve, and t runs
+ * 0..1 across it. `frame` is where the original's frame sits (its calls are
+ * made from there). */
+static void spline_eval_at(const SplinePath *s, uint32_t s_va, float u, uint32_t pos, uint32_t tangent, uint32_t frame)
+{
+    int32_t n = s->segments;
+    float x = (float)n * u;
+    uint32_t xbits;
+    memcpy(&xbits, &x, 4);
+    g_esp = frame;
+    int32_t seg = (int32_t)guest_call(FLOAT_TO_INT_CHOP_VA, g_ecx, g_edx, 1, &xbits);
+    if (seg <= 0)
+        seg = 0;
+    if (seg > n - 1)
+        seg = n - 1;
+    float t = (u - (float)seg * s->segment_span) * (float)n;
+    spline_eval(s, seg, t, GUEST(Vec3, pos), tangent ? GUEST(Vec3, tangent) : NULL);
+    (void)s_va;
+}
+
+void vecmath_glue_spline_eval_at(void)
+{
+    uint32_t entry = g_esp;
+    spline_eval_at(GUEST(const SplinePath, g_ecx), g_ecx, *GUEST(float, entry + 4u),
+                   guest_arg(1), guest_arg(2), entry - 8u);   /* esi, edi saved */
+    g_esp = entry;
+    guest_return(12);
+}
+
+int vecmath_writes_spline_eval_at(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(1), sizeof(Vec3));
+    if (guest_arg(2))
+        n = add_write_range(out, max, n, guest_arg(2), sizeof(Vec3));
+    return add_write_range(out, max, n, CONTROL_WORD_SCRATCH_VA, 2);
+}
+
+/* 0x00092330: the world point (and direction) of the path at `time`:
+ * u = time x u_rate + u_offset, then the curve point rotated and moved to
+ * the origin, the direction rotated. Nothing without a curve. u is left in
+ * the time argument's slot, as the original does. */
+static void spline_path_point(const SplinePath *s, uint32_t s_va, uint32_t time_slot, uint32_t pos, uint32_t tangent, uint32_t frame)
+{
+    float u = (float)x87_add(x87_mul(*GUEST(float, time_slot), s->u_rate), s->u_offset);
+    *GUEST(float, time_slot) = u;
+    /* the original's locals: the curve point at frame+0x08, the direction at +0x14 */
+    uint32_t local_pos = frame + 0x08u, local_tangent = tangent ? frame + 0x14u : 0;
+    uint32_t sp = frame - 0x08u;                                  /* ebx, ebp saved */
+    uint32_t args[3] = { 0, local_pos, local_tangent };
+    memcpy(&args[0], &u, 4);
+    g_esp = sp;
+    guest_call(0x000D8FF0u, s_va, g_edx, 3, args);
+    uint32_t rot = s_va + (uint32_t)offsetof(SplinePath, rotation);
+    uint32_t org = s_va + (uint32_t)offsetof(SplinePath, origin);
+    g_esp = sp;
+    guest_call(VEC3_ROTATE_BY_QUAT_VA, pos, local_pos, 1, &rot);
+    g_esp = sp;
+    guest_call(VEC3_ADD_VA, pos, pos, 1, &org);
+    if (tangent) {
+        g_esp = sp;
+        guest_call(VEC3_ROTATE_BY_QUAT_VA, tangent, local_tangent, 1, &rot);
+    }
+}
+
+void vecmath_glue_spline_path_point(void)
+{
+    uint32_t entry = g_esp;
+    const SplinePath *s = GUEST(const SplinePath, g_ecx);
+    if (s->present) {
+        /* frame: esp after sub 0x18 and esi, edi pushed */
+        spline_path_point(s, g_ecx, entry + 4u, guest_arg(1), guest_arg(2), entry - 0x20u);
+        g_esp = entry;
+    } else {
+        g_eax = 0;
+    }
+    guest_return(12);
+}
+
+int vecmath_writes_spline_path_point(GuestRange *out, int max)
+{
+    if (!GUEST(const SplinePath, g_ecx)->present)
+        return 0;
+    int n = add_write_range(out, max, 0, guest_arg(1), sizeof(Vec3));
+    if (guest_arg(2))
+        n = add_write_range(out, max, n, guest_arg(2), sizeof(Vec3));
+    return add_write_range(out, max, n, CONTROL_WORD_SCRATCH_VA, 2);
+}
