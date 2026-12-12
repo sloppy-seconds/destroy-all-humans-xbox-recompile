@@ -1,6 +1,29 @@
+# Status (2026-12-12, latest): the lock and the mind read in the page
+
+**Read this section first.** Branch `feat/typescript`. Plan and findings:
+`docs/targeting-plan.md` (steps 1-6 done, 7 in progress).
+
+- `web/render` with `?engine=1`: hold LT (key 1, or the controller's LT) to lock onto
+  what is in front (placed objects whose type `+0x14` has bit 0, while shown); A while
+  locked reads its mind -- the thought's cue from the disc's audio, its line in a box
+  from the string table, and the mission sees the read (the farm's tutorial objective
+  completes). Ring, line and box are our own drawing. No lock while a popup or a
+  loading screen has the GUI's focus (`gui.inGameplay()`).
+- TS: `assets/src/thoughts.ts`, `headless/src/targeting.ts` (geometric: no line of
+  sight, no flick, no facing list), `headless/src/pick.ts` (the game's generator and
+  its picks; the page's cues use it), `render/src/lock.ts`.
+- Readable C, shadow-verified: `sounds.c` (`0x96CF0`, `0xD17F0`, `0x97200`),
+  `targeting.c` (`0xA0120`, `0xA04E0`). Owed: `0xA0AB0` (the per-frame update; the TS
+  ports its score), then `0xA72E0`, `0xA0800`.
+- Driving the page: `?engine=1`, two A presses past the loading screens, then
+  `dahTeleport(945, 530, 11)` puts the stand-in by the cows; A dismisses the tutorial
+  popup. `globalThis.dahLock` is the lock view for test drivers.
+- The thought name for a scripts-side eval loop lives only in `/var/tmp/dah-eval/`
+  (`thought_loop.lua`), never in the repo.
+
 # Status (2026-12-12, later): the front end in the headless engine -- title to level
 
-**Read this section first.** Branch `feat/typescript`.
+Branch `feat/typescript`.
 
 - Movies: `web/render` plays the disc's Bink files in the page (unbikit, pure TS;
   `src/movie*.ts`); headless `systems/movies.ts` answers `movie.IsPlaying` from each

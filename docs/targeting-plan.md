@@ -63,9 +63,28 @@ player's head to the target, and a thought plays (one `sound.Play`, then
 `sound.IsPlaying` polls). Over in under 4 s.
 
 **Thoughts.** A script module `thoughts` (registered by `0x97560`, dispatcher `0x97400`):
-`Load(name)` reads a named record from the level's group (`0x970C0(crc)`);
-`GetTypeThought(type, n)` / `GetTagThought(tag, n)` look up `(crc, n)` in the store at
-`[0x265CB0]` (types `+0`, tags `+4`) through `0x97200` and return two strings.
+`Load(name)` reads a named record (type `0xED5F16B8`) from the level's group
+(`0x970C0(crc)`); `GetTypeThought(type, n)` / `GetTagThought(tag, n)` look up the key in
+the store at `[0x265CB0]` (types `+0`, tags `+4`) through `0x97200` and return two
+strings. The record (`web/assets/src/thoughts.ts`): a types table and a tags table,
+each slot `{key CRC, options, number map}`; options are a count, then pairs (cue CRC,
+line CRC). On the farm: 18 types, 3 tags; the cow's type has 4 options on one cue.
+
+**The scan** is native: the component's message handler `0xA1AF0`, message `0x9E7EDF34`.
+It tries a tag thought for the target (`0x10E420` on `[0x286774]`, then `0x973C0`),
+else the type thought keyed by the type record's `+0x08` (`0x97380`), and keeps the key
+at `+0x108` (type) / `+0x10C` (tag) -- what `mission.GetLastTypeThought` reads (through
+`0x738C0`). The cue goes through the cue pick (`0xD1870` finds the cue in
+`[0x24B87C]`, `0xD17F0` picks its sound); the line CRC is copied beside the target's id
+(`+0x104` / `+0x100`) for the box the HUD shows below the player. **The line CRC is a
+key of the startup string table** (164 of the farm's 169 lines are there).
+
+**Which sound or thought.** The thought lookup `0x97200` keeps a play state per key
+`{played mask, count, last, -, key}` (made on first use) and picks with `0x96CF0`: at
+random (the shared generator `0xD4290` at `0x278A58`) among entries not yet played;
+once all are, only the last stays marked, so none repeats back to back. A cue picks its
+sound by the mode in its `+0x0B` low bits (`0xD17F0`): 0 at random, 1 in order, 2 the
+same no-repeat pick, 3 the first.
 
 ## Steps
 
@@ -74,14 +93,24 @@ player's head to the target, and a thought plays (one `sound.Play`, then
    300 s; negative control 36,708/36,708 flagged. Paths not seen on the farm: null
    object, owner refusal, kind flag, top edge, yaw below the band, the vertical band,
    line of sight failing.
-3. [ ] The thoughts record format (`0x970C0`), the lookup (`0x97200`), and how the scan
-   picks the type and plays the line (the native scan: find it from the beam or from
-   the thought lookup's callers).
-4. [ ] TS `web/headless/src/targeting.ts`: the filter and the scoring/selection, from
-   placed objects (bit 0, live) and the camera; tests from the probe's frames.
-5. [ ] TS thoughts: load the record, look up a type's thought, play the sound and show
-   the line.
-6. [ ] `web/render`: LT (held) locks, a marker on the target (our own drawing, not the
-   game's art), LT+A scans: the beam, the thought.
-7. [ ] Readable C for what step 4/5 port beyond the filter (`0xA0AB0` with lists and
-   allocation: checked with `DAH_READABLE=on`; `0x97200`).
+3. [x] The thoughts record (`assets/src/thoughts.ts`), the lookup, the scan's handler
+   and what it keeps (above).
+4. [x] TS `web/headless/src/targeting.ts`: the filter's tests and `0xA0AB0`'s on-screen
+   score as geometry (plain floating point), the lock with its grace time; tests.
+   Not modelled: line of sight, parameter set B, the facing-scored list and the
+   movement states that prefer it, the right-stick flick (`0xA0800`), tag thoughts.
+5. [x] TS thoughts and picks: `web/headless/src/pick.ts` (the generator, the no-repeat
+   pick, the cue pick); `ThoughtPicker`; the page's audio picks a cue's sound by its mode.
+6. [x] `web/render/src/lock.ts`: targetable placed objects (type `+0x14` bit 0, while
+   shown), a ring of our own (grey / blue locked / red scanning), LT locks, A while
+   locked scans: a line from the head, the thought's cue, its line in a plain box from
+   the string table, and `mission.GetLastTypeThought` set (the farm's tutorial
+   objective completes). No lock or scan while a popup or loading screen has the GUI's
+   focus. Checked in the page: the target picked by the cows is the object at the
+   game's own target position.
+7. [~] Readable C, all shadow-verified on `farm_scan_cows` 300 s with negative controls
+   and on-runs: `0x96CF0` pick_unplayed (245 calls), `0xD17F0` cue_pick (204),
+   `0x97200` thought_lookup (753; first uses run the original alone: heap insert),
+   `0xA04E0` candidates_sort (10,101). **Next: `0xA0AB0`** itself (568 instructions,
+   x87, the lists' allocation: check with `DAH_READABLE=on`), then `0xA72E0` (the
+   candidate query) and `0xA0800` (the flick; not reached on the routes).
