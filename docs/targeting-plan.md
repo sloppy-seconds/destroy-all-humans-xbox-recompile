@@ -120,22 +120,46 @@ owner (vt+0x64). Clear (`0x9FED0`): unhighlight, tell the owner (vt+0x68), id `+
    line of sight failing.
 3. [x] The thoughts record (`assets/src/thoughts.ts`), the lookup, the scan's handler
    and what it keeps (above).
-4. [x] TS `web/headless/src/targeting.ts`: the filter's tests and `0xA0AB0`'s on-screen
-   score as geometry (plain floating point), the lock with its grace time; tests.
-   Not modelled: line of sight, parameter set B, the facing-scored list and the
-   movement states that prefer it, the right-stick flick (`0xA0800`), tag thoughts.
+4. [x] TS `web/headless/src/targeting.ts`, **ported from the readable C** (it replaces a
+   geometric approximation that was written before the C and did not match the game):
+   the update `0xA0AB0`, set_mode / select / clear, the filter `0xA0120`, the sort
+   `0xA04E0`, the query's own test `0xA72E0`, the projection `0xE1660`, and the fast
+   maths in `fastmath.ts` (table cosine and sine, arccos, the angle of a 2-vector, the
+   vector helpers; every step rounded to a float as the x87 at single precision does).
+   The tables are built the way the game builds them (`0xD4390`) and match its 97
+   entries bit for bit. The configs are read from the disc: the lock's type record
+   (name CRC `0x711032DF`) and the scan's (`0x98FBC022`). Checked by
+   `web/headless/tools/lockon-replay.ts` on a trace of the game (`DAH_LOCKON_TRACE`,
+   predict mode): `farm_scan_cows` 300 s, 7,403 frames, 20,548 list entries, 5,123
+   frames with a selection, 1,845 locked: **0 mismatches** in every field and list
+   entry; a one-ulp change to the aim point (negative control) gives 1,468.
+   Not ported: the flick `0xA0800` (not reached on the route; the flag is set and
+   `notify.flick` called where the game calls it).
 5. [x] TS thoughts and picks: `web/headless/src/pick.ts` (the generator, the no-repeat
    pick, the cue pick); `ThoughtPicker`; the page's audio picks a cue's sound by its mode.
-6. [x] `web/render/src/lock.ts`: targetable placed objects (type `+0x14` bit 0, while
-   shown), a ring of our own (grey / blue locked / red scanning), LT locks, A while
-   locked scans: a line from the head, the thought's cue, its line in a plain box from
-   the string table, and `mission.GetLastTypeThought` set (the farm's tutorial
-   objective completes). No lock or scan while a popup or loading screen has the GUI's
-   focus. Checked in the page: the target picked by the cows is the object at the
-   game's own target position.
-7. [~] Readable C, all shadow-verified on `farm_scan_cows` 300 s with negative controls
-   and on-runs: `0x96CF0` pick_unplayed (245 calls), `0xD17F0` cue_pick (204),
-   `0x97200` thought_lookup (753; first uses run the original alone: heap insert),
-   `0xA04E0` candidates_sort (10,101). **Next: `0xA0AB0`** itself (568 instructions,
-   x87, the lists' allocation: check with `DAH_READABLE=on`), then `0xA72E0` (the
-   candidate query) and `0xA0800` (the flick; not reached on the routes).
+6. [x] `web/render/src/lock.ts` drives the port. It gives the game's inputs from the
+   page: the camera as the game's (its backward axis `+0x60`, confirmed on the trace:
+   the character lies against it in 149 of 149 sampled frames; a viewport matrix with
+   view x left, y up, z ahead), targetable placed objects (type `+0x14` bit 0, while
+   shown), the body's facing and its height over the ground. Checked in the page (the
+   Playwright driver): LT locks (mode 3), LT+A reads and voices a thought, a second scan
+   picks another, the farm's objectives complete. Our own ring (grey / blue locked /
+   red scanning), beam and text box.
+   **The page's stated gaps** (inputs, not the port): line of sight (no collision
+   world: always in sight); an object's radius (the game's `+0x6C`, computed at run
+   time and not found on the disc yet: the page uses half its model box's diagonal;
+   the TargetRef's 0.8 of it is the game's); the order of the world's sphere query
+   (ties only); the movement state (never one of the facing states on the route); and
+   the abilities around the update, which run as probed above (LT waits for the body
+   within 0.3 of the ground; the scan's 0.5 s and 1.0 s states), not yet ported.
+7. [x] Readable C, all verified on `farm_scan_cows` 300 s with negative controls and
+   on-runs: `0x96CF0` pick_unplayed (245 calls), `0xD17F0` cue_pick (204), `0x97200`
+   thought_lookup (753; first uses run the original alone: heap insert), `0xA04E0`
+   candidates_sort (10,101), `0xA0AB0` the update with `0x9FFF0` / `0x9FF70` /
+   `0x9FED0` (predict-checked: 7,200 frames, 19,740 list entries, 0 mismatches; a
+   one-ulp score change is caught; on-run: the same cow locked and scanned).
+8. [ ] Next, the abilities around the update, in readable C and then TS: the lock
+   ability's LT handling (`0x9A6C0`, `0x97C90` begin, `0x97D70`, `0x98050` end), the
+   scan's states (`0xA16C0` first state, `0xA1AF0` the scan, `0xA1850` update: an
+   energy meter at the character's `+0x368`, config `+0x1E4` / `+0x1E8`), the input
+   handler `0x9ECF0`; then the radius `+0x6C` (who writes it) and the flick `0xA0800`.

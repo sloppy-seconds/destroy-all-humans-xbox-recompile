@@ -1,6 +1,32 @@
-# Status (2026-12-12, latest): the lock and the mind read in the page
+# Status (2026-12-13, latest): the lock is the game's own, ported exactly
 
 **Read this section first.** Branch `feat/typescript`. Plan and findings:
+`docs/targeting-plan.md` (steps 1-7 done, 8 next).
+
+- The targeting in TS (`web/headless/src/targeting.ts`, `fastmath.ts`) is now ported
+  from the readable C (`src/readable/lockon.c`, `targeting.c`, `vecmath.c`), in single
+  precision, configs read from the disc's type records. It replaced a geometric version
+  that had been written without the C and did not match the game.
+- Checking it: `cd web/headless && node tools/lockon-replay.ts <trace>`. The trace:
+  `DAH_READABLE=on DAH_READABLE_ONLY=0xA0AB0,0x9FFF0,0x9FF70,0x9FED0
+  DAH_LOCKON_PREDICT=1 DAH_LOCKON_TRACE=<file>` on a farm run (runtime state only;
+  keep it out of the repo). 300 s of `farm_scan_cows`: 7,403 frames, 0 mismatches.
+  `DAH_LOCKON_DUMP=1` prints the targeting configs the game uses.
+- The page (`render/src/lock.ts`) feeds the port the page's camera, objects, facing and
+  height. Its stated gaps are inputs: line of sight, an object's radius (`+0x6C`), and
+  the abilities around the update (LT's ground check, the scan's 0.5 s / 1.0 s states),
+  which run as probed, not yet as ported. Step 8 of the plan ports them.
+- Driving the page: `?engine=1`, two A presses past the loading screens, then
+  `dahTeleport(945, 530, 11)` puts the stand-in by the cows; A dismisses the tutorial
+  popup; LT is key 1, A is Z. `globalThis.dahLock` is the lock view for test drivers.
+- The thought name for a scripts-side eval loop lives only in `/var/tmp/dah-eval/`
+  (`thought_loop.lua`), never in the repo.
+
+# Status (2026-12-12): the lock and the mind read in the page
+
+Superseded by the section above: the TS targeting described here was the geometric one.
+
+Branch `feat/typescript`. Plan and findings:
 `docs/targeting-plan.md` (steps 1-6 done, 7 in progress).
 
 - `web/render` with `?engine=1`: hold LT (key 1, or the controller's LT) to lock onto

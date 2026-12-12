@@ -119,6 +119,7 @@ typedef struct {
     HostList list[2];        /* predict: the screen list, the facing list */
     bool unpredictable;      /* predict: reached the flick (not modelled here) */
     int notes;               /* predict: notifications recorded */
+    FILE *trace;             /* DAH_LOCKON_TRACE: this frame's inputs are written here */
 } Ctx;
 
 #define CU(o) (*(uint32_t *)(ctx->c + (o)))
@@ -312,6 +313,103 @@ static uint32_t list_best(Ctx *ctx, int which)
 static float pop(void) { return (float)guest_pop_st0(); }
 
 /* ---- 0x000A0AB0: the update ---- */
+/* ---- DAH_LOCKON_TRACE: each predicted frame as one JSON line, the inputs the
+ * headless port (web/headless/src/targeting.ts) is given and what the original
+ * left, floats as their bits; replayed by web/headless/tools/lockon-replay.ts.
+ * Runtime state only: positions, ids, flags, the clock. */
+long dah_route_loop(void);   /* src/dah_route.c */
+
+static void trace_obj(FILE *f, uint32_t self, uint32_t obj, bool full)
+{
+    uint32_t p = vcall(obj, 0x1C, 0, NULL), id = vcall(obj, 0x44, 0, NULL), r28, r2c;
+    vcall(obj, 0x28, 0, NULL); r28 = f2u(pop());
+    vcall(obj, 0x2C, 0, NULL); r2c = f2u(pop());
+    fprintf(f, "{\"id\":%u,\"pos\":[%u,%u,%u],\"r28\":%u,\"r2c\":%u", id,
+            GUEST_U32(p), GUEST_U32(p + 4u), GUEST_U32(p + 8u), r28, r2c);
+    if (full) {
+        uint32_t owner = GUEST_U32(self + T_OWNER), kind, flags = vcall(obj, 0x38, 0, NULL);
+        bool accept = (vcall(owner, 0x78, 1, &obj) & 0xFFu) != 0;
+        bool kindok = true, los;
+        kind = guest_call(0x0004A350u, vcall(obj, 0x10, 0, NULL), g_edx, 0, NULL);
+        if (kind) kindok = (guest_call(0x0008C190u, kind, g_edx, 0, NULL) & 0xFFu) != 0;
+        los = (guest_call(LINE_OF_SIGHT_VA, GUEST_U32(self + T_SIGHT), g_edx, 1, &obj) & 0xFFu) != 0;
+        fprintf(f, ",\"flags\":%u,\"accept\":%d,\"kind\":%d,\"los\":%d,\"vt\":%u,\"f28\":%u,\"f2c\":%u", flags, accept, kindok, los,
+                GUEST_U32(obj), GUEST_U32(GUEST_U32(obj) + 0x28u), GUEST_U32(GUEST_U32(obj) + 0x2Cu));
+    }
+    fputc('}', f);
+}
+
+static void trace_candidates(Ctx *ctx, uint32_t vec)
+{
+    FILE *f = ctx->trace;
+    uint32_t n = GUEST_U32(vec), d = GUEST_U32(vec + 8u);
+    fprintf(f, ",\"cands\":[");
+    for (uint32_t i = 0; i < n; i++) {
+        if (i) fputc(',', f);
+        trace_obj(f, ctx->self, GUEST_U32(d + 4u * i), true);
+    }
+    fputc(']', f);
+}
+
+/* the frame's inputs other than the candidates: written before the update runs */
+static void trace_inputs(Ctx *ctx)
+{
+    FILE *f = ctx->trace;
+    uint32_t self = ctx->self, chr = GUEST_U32(self + T_CHAR), owner = GUEST_U32(self + T_OWNER);
+    uint32_t vp = GUEST_U32(VIEWPORT_PTR_VA), holder = GUEST_U32(chr + 0x134u), cam = holder ? GUEST_U32(holder + 0x10u) : 0;
+    uint32_t sub = chr + 0x18u, p = guest_call(GUEST_U32(GUEST_U32(sub)), sub, g_edx, 0, NULL), fy, fp;
+    guest_call(FACING_YAW_VA, chr, g_edx, 0, NULL); fy = f2u(pop());
+    guest_call(FACING_PITCH_VA, chr, g_edx, 0, NULL); fp = f2u(pop());
+    fprintf(f, "{\"loop\":%ld,\"comp\":%u,\"now\":%u,\"canTarget\":%d,\"mayLock\":%d,\"samePose\":%d,\"move\":%u",
+            dah_route_loop(), self, GUEST_U32(GUEST_U32(CLOCK_PTR_VA) + 0x0Cu),
+            (int)(vcall(chr, 0x114, 0, NULL) & 0xFFu) != 0, (int)(vcall(chr, 0x118, 0, NULL) & 0xFFu) != 0,
+            (int)(guest_call(SAME_POSE_VA, GUEST_U32(self + T_POSE), g_edx, 0, NULL) & 0xFFu) != 0,
+            guest_call(MOVE_STATE_VA, chr, g_edx, 0, NULL));
+    fprintf(f, ",\"char\":[%u,%u,%u],\"facing\":[%u,%u]", GUEST_U32(p), GUEST_U32(p + 4u), GUEST_U32(p + 8u), fy, fp);
+    if (owner)
+        fprintf(f, ",\"owner\":{\"id\":%u,\"locking\":%u,\"config\":%u}", owner,
+                *GUEST(uint8_t, owner + OWNER_LOCKING), GUEST_U32(config_of(owner) + 8u));
+    fprintf(f, ",\"camera\":%s", holder ? (cam ? "{" : "null") : "\"none\"");
+    if (cam)
+        fprintf(f, "\"flags\":%u,\"fwd\":[%u,%u,%u],\"pos\":[%u,%u,%u]}", *GUEST(uint8_t, cam + 0x2Cu),
+                GUEST_U32(cam + 0x60u), GUEST_U32(cam + 0x64u), GUEST_U32(cam + 0x68u),
+                GUEST_U32(cam + 0x20u), GUEST_U32(cam + 0x24u), GUEST_U32(cam + 0x28u));
+    fprintf(f, ",\"viewport\":{\"m\":[");
+    for (int i = 0; i < 16; i++) fprintf(f, "%s%u", i ? "," : "", GUEST_U32(vp + 0x50u + 4u * i));
+    fprintf(f, "],\"sx\":%u,\"sy\":%u,\"near\":%u,\"w\":%d,\"h\":%d}", GUEST_U32(vp + 0x100u), GUEST_U32(vp + 0x104u),
+            GUEST_U32(vp + 0x108u), (int32_t)GUEST_U32(vp + 0x228u), (int32_t)GUEST_U32(vp + 0x22Cu));
+    fprintf(f, ",\"before\":[");
+    for (uint32_t o = T_CAM_POS; o < T_REQUEST + 4; o += 4) fprintf(f, "%s%u", o > T_CAM_POS ? "," : "", GUEST_U32(self + o));
+    fputc(']', f);
+    /* the objects the two TargetRefs name, as the game resolves them now */
+    fprintf(f, ",\"refs\":[");
+    for (int k = 0; k < 2; k++) {
+        uint32_t o = ref_resolve(ctx, k ? T_CUR : T_SEL);
+        if (k) fputc(',', f);
+        if (o) trace_obj(f, self, o, k == 0);     /* the selection: with its line of sight */
+        else fputs("null", f);
+    }
+    fputc(']', f);
+}
+
+/* what the original left */
+static void trace_outputs(Ctx *ctx)
+{
+    FILE *f = ctx->trace;
+    fprintf(f, ",\"after\":[");
+    for (uint32_t o = T_CAM_POS; o < T_REQUEST + 4; o += 4) fprintf(f, "%s%u", o > T_CAM_POS ? "," : "", GUEST_U32(ctx->self + o));
+    fprintf(f, "],\"lists\":[");
+    for (int k = 0; k < 2; k++) {
+        uint32_t hdr = ctx->self + (k ? T_LIST_FACING : T_LIST_SCREEN), n = GUEST_U32(hdr + 8u), node = GUEST_U32(hdr);
+        fprintf(f, "%s[", k ? "," : "");
+        for (uint32_t i = 0; i < n && node && node != hdr; i++, node = GUEST_U32(node))
+            fprintf(f, "%s[%u,%u,%u,%u]", i ? "," : "", GUEST_U32(node + 8u), GUEST_U32(node + 0xCu),
+                    GUEST_U32(node + 0x10u), vcall(GUEST_U32(node + 0x14u), 0x44, 0, NULL));
+        fputc(']', f);
+    }
+    fprintf(f, "],\"notes\":%d}\n", ctx->notes);
+}
+
 static void update(Ctx *ctx)
 {
     const uint32_t R = ctx->R, self = ctx->self, chr = CU(T_CHAR);
@@ -361,6 +459,8 @@ static void update(Ctx *ctx)
         uint32_t args[2] = { f2u(range), GUEST_U32(cfg + C_QUERY_MASK) };
         guest_call(QUERY_VA, vec, center, 2, args);
     }
+    if (ctx->trace)
+        trace_candidates(ctx, vec);
     cam_holder = GUEST_U32(chr + 0x134u);
     if (!cam_holder)
         goto free_candidates;
@@ -616,6 +716,8 @@ static void dump_config(uint32_t self)
     fprintf(stderr, "[LOCKON] config %08X owner %08X (vt %08X) bytes B8..CA:", cfg, owner, GUEST_U32(owner));
     for (uint32_t o = 0xB8; o <= 0xCA; o++) fprintf(stderr, " %02X", *GUEST(uint8_t, cfg + o));
     fprintf(stderr, "\n");
+    for (uint32_t o = 0; o < 0xB8; o += 4)
+        fprintf(stderr, "[LOCKON]   +%03X %08X\n", o, GUEST_U32(cfg + o));
     for (uint32_t o = 0xCC; o < 0x188; o += 4)
         fprintf(stderr, "[LOCKON]   +%03X %08X %g\n", o, GUEST_U32(cfg + o), gf(cfg + o));
 }
@@ -643,6 +745,29 @@ void lockon_glue_update(void)
     memcpy(ctx->copy, GUEST(uint8_t, self), T_SIZE);
     ctx->c = ctx->copy;
     g_esp = ctx->R;
+    {
+        static FILE *tf;
+        static int tried;
+        if (!tried) {
+            const char *path = getenv("DAH_LOCKON_TRACE");
+            tried = 1;
+            if (path) {
+                tf = fopen(path, "w");
+                if (tf) {   /* the header: the trig tables and the cleared TargetRef, as the game filled them */
+                    fprintf(tf, "{\"cos\":[");
+                    for (int i = 0; i < 33; i++) fprintf(tf, "%s%u", i ? "," : "", GUEST_U32(0x00278B60u + 4u * i));
+                    fprintf(tf, "],\"acos\":[");
+                    for (int i = 0; i < 64; i++) fprintf(tf, "%s%u", i ? "," : "", GUEST_U32(0x00278A60u + 4u * i));
+                    fprintf(tf, "],\"clearedRef\":[");
+                    for (int i = 0; i < 5; i++) fprintf(tf, "%s%u", i ? "," : "", GUEST_U32(0x00278BECu + 4u * i));
+                    fprintf(tf, "]}\n");
+                }
+            }
+        }
+        ctx->trace = tf;
+    }
+    if (ctx->trace)
+        trace_inputs(ctx);
     update(ctx);
     g_esp = E;
     g_ecx = self;
@@ -652,6 +777,10 @@ void lockon_glue_update(void)
         static int brk = -1;
         if (brk < 0) brk = getenv("DAH_LOCKON_BREAK") != NULL;
         if (brk && ctx->list[0].n) ctx->list[0].e[0].score = u2f(f2u(ctx->list[0].e[0].score) + 1u);
+    }
+    if (ctx->trace) {
+        if (ctx->unpredictable) fprintf(ctx->trace, ",\"skip\":1");
+        trace_outputs(ctx);
     }
     if (ctx->unpredictable) s_skipped++;
     else compare(ctx);

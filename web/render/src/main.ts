@@ -31,7 +31,7 @@ import { textureSlots, pixelFormat } from "../../assets/src/texture.ts";
 import { placements, water } from "../../assets/src/world.ts";
 import type { Entry } from "../../assets/src/dir.ts";
 import { readThoughts } from "../../assets/src/thoughts.ts";
-import { LockView, typeInfo } from "./lock.ts";
+import { LockView, typeInfo, readLockConfigs } from "./lock.ts";
 
 const $ = <E extends HTMLElement>(id: string) => document.getElementById(id) as E;
 const status = (s: string) => ($("status").textContent = s);
@@ -178,7 +178,8 @@ renderer.setAnimationLoop(() => {
     standIn.update(dt, pad.axes, pad.buttons[0].value > 0, pageEngine.engine.player.jetPackEnable);
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
     standIn.aim(camera);
-    lockView?.update([standIn.pos.x, standIn.pos.y, standIn.pos.z], camera, pad, tick.elapsedTime,
+    lockView?.update({ pos: [standIn.pos.x, standIn.pos.y, standIn.pos.z], facing: standIn.facingYaw, height: standIn.heightOverGround() },
+      camera, pad, tick.elapsedTime,
       renderer.domElement.clientWidth, renderer.domElement.clientHeight, pageEngine.engine.gui.inGameplay());
   } else if (lockView) lockView.group.visible = false;
   if (lockView && standIn && pageEngine && following() && !inCinematic) lockView.group.visible = true;
@@ -547,7 +548,7 @@ async function show() {
       o.scale.setScalar(ob.scale);
       world.add(o); no++;
       if (!lockView) {
-        lockView = new LockView(readThoughts(g, mats.ptr)); lockView.playCue = (c) => audio?.play(c)?.done ?? null;
+        lockView = new LockView(readThoughts(g, mats.ptr), readLockConfigs(g)); lockView.playCue = (c) => audio?.play(c)?.done ?? null;
         lockView.attach(renderer.domElement);
         void loadStrings().then((t) => { if (t && lockView) lockView.lineText = (c) => t.byCrc(c); }); scene.add(lockView.group);
         (globalThis as { dahLock?: unknown }).dahLock = lockView;   // for test drivers

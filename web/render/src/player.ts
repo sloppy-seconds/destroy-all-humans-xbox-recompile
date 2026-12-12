@@ -32,6 +32,13 @@ export class StandInPlayer {
   private heading: number;             // the camera's look direction, same plane
   /** the camera's look direction (radians in the game's xy plane) */
   get look(): number { return this.heading; }
+  /** the body's facing (radians in the game's xy plane) */
+  get facingYaw(): number { return this.facing; }
+  /** how high the player is over the ground below (0 where there is none) */
+  heightOverGround(): number {
+    const g = this.groundAt(this.pos.x, this.pos.y);
+    return g === null ? 0 : this.pos.z - g;
+  }
   private distance: number;
   private height: number;
   /** the camera's pitch (radians, negative = down), from the capture's view direction */
