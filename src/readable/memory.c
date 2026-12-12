@@ -766,3 +766,174 @@ int memory_writes_heap_grow(GuestRange *out, int max)
     }
     return n;
 }
+
+/* ---------------------------------------------------------------- heap_alloc */
+
+/* The size a request really takes: at least 1 byte, room to slide the user
+ * pointer to the alignment, rounded up to a dword. */
+static uint32_t heap_request_size(uint32_t size, uint32_t align)
+{
+    if (size == 0)
+        size = 1;
+    if (align > 1)
+        size += align - 1;
+    return (size + 3u) & ~3u;
+}
+
+/* First fit: the first free block big enough, searching the request's own
+ * size class first and then every larger one, each list from its head. */
+static bool heap_find_fit(const Heap *h, uint32_t size, uint32_t *bucket, uint32_t *block)
+{
+    for (uint32_t b = highest_bit(size); b < HEAP_BUCKETS; b++)
+        for (uint32_t n = h->bucket_head[b]; n; n = GUEST(const HeapBlock, n)->next_free)
+            if ((GUEST(const HeapBlock, n)->size_flags & ~HEAP_FREE_BIT) >= size) {
+                *bucket = b;
+                *block = n;
+                return true;
+            }
+    return false;
+}
+
+/* A remainder too small for a header and a minimum block stays inside the
+ * allocation. */
+#define HEAP_MIN_SPLIT 0x10u
+
+/* Write the header of a new free block `rest_va` of `rest` bytes that sits
+ * right after `below`, and point the block after it back at it. */
+static void heap_new_free_block(Heap *h, uint32_t heap_va, uint32_t below, uint32_t rest_va, uint32_t rest)
+{
+    HeapBlock *r = GUEST(HeapBlock, rest_va);
+    r->size_flags = rest | HEAP_FREE_BIT;
+    r->heap = heap_va;
+    r->prev = below;
+    uint32_t next = rest_va + rest + HEAP_BLOCK_USER;
+    if (next < h->end)
+        GUEST(HeapBlock, next)->prev = rest_va;
+}
+
+/* 0x000DA4D0. Allocate `*size_slot` bytes aligned to `align` from the
+ * bucketed heap; 0 when nothing fits (or the heap has no region). The
+ * rounded size is written back over the caller's argument, as the original
+ * does. When the fit leaves at least HEAP_MIN_SPLIT spare, the block splits:
+ * `low_end` hands out its bottom and files the top as a new free block;
+ * otherwise the free remainder stays at the bottom (re-filed only when its
+ * size class changed) and the allocation is carved from the top. The user
+ * pointer is then slid up to the alignment, each skipped dword set to
+ * 0xFFFFFFFF. */
+static uint32_t heap_alloc(uint32_t heap_va, uint32_t *size_slot, uint32_t align, bool low_end)
+{
+    Heap *h = GUEST(Heap, heap_va);
+    uint32_t size = heap_request_size(*size_slot, align);
+    if (!h->first_block)
+        return 0;
+    *size_slot = size;
+
+    uint32_t b, block;
+    if (!heap_find_fit(h, size, &b, &block))
+        return 0;
+    HeapBlock *blk = GUEST(HeapBlock, block);
+    uint32_t have = blk->size_flags & ~HEAP_FREE_BIT;
+    uint32_t user;
+
+    if (have - size < HEAP_MIN_SPLIT) {                 /* take it whole */
+        bucket_unlink(h, block, have, b);
+        blk->size_flags = have;
+        user = block + HEAP_BLOCK_USER;
+    } else {
+        uint32_t rest = have - size - HEAP_BLOCK_USER;
+        uint32_t rb = highest_bit(rest);
+        if (low_end) {
+            bucket_unlink(h, block, have, b);
+            uint32_t rest_va = block + size + HEAP_BLOCK_USER;
+            blk->size_flags = size;
+            heap_new_free_block(h, heap_va, block, rest_va, rest);
+            if (h->last_block == block)
+                h->last_block = rest_va;
+            GUEST(HeapBlock, rest_va)->next_free = h->bucket_head[rb];
+            h->bucket_head[rb] = rest_va;
+            h->free_bytes += rest;
+            user = block + HEAP_BLOCK_USER;
+        } else {
+            uint32_t top = block + rest + HEAP_BLOCK_USER;
+            blk->size_flags = rest | HEAP_FREE_BIT;
+            HeapBlock *t = GUEST(HeapBlock, top);
+            t->size_flags = size;
+            t->heap = heap_va;
+            t->prev = block;
+            uint32_t next = top + size + HEAP_BLOCK_USER;
+            if (next < h->end)
+                GUEST(HeapBlock, next)->prev = top;
+            if (h->last_block == block)
+                h->last_block = top;
+            if (rb == b) {
+                h->free_bytes += rest - have;           /* same list, smaller block */
+            } else {
+                bucket_unlink(h, block, have, b);
+                blk->next_free = h->bucket_head[rb];
+                h->bucket_head[rb] = block;
+                h->free_bytes += rest;
+            }
+            user = top + HEAP_BLOCK_USER;
+        }
+    }
+    if (align > 1)
+        while (user & (align - 1)) {
+            GUEST_U32(user) = 0xFFFFFFFFu;
+            user += 4;
+        }
+    return user;
+}
+
+void memory_glue_heap_alloc(void)
+{
+    uint32_t align = guest_arg(1);
+    bool low_end = (guest_arg(2) & 0xFFu) != 0;
+    g_eax = heap_alloc(g_ecx, GUEST(uint32_t, g_esp + 4u), align, low_end);
+    guest_return(12);
+}
+
+#define ADD(va, len) do { n = add_write_range(out, max, n, (va), (len)); if (n < 0) return -1; } while (0)
+
+int memory_writes_heap_alloc(GuestRange *out, int max)
+{
+    const Heap *h = GUEST(const Heap, g_ecx);
+    uint32_t align = guest_arg(1);
+    uint32_t size = heap_request_size(guest_arg(0), align);
+    uint32_t b, block;
+    int n = 0;
+    if (!h->first_block || !heap_find_fit(h, size, &b, &block))
+        return 0;
+    ADD(g_ecx, (uint32_t)sizeof(Heap));
+    ADD(block, 0x10);
+    uint32_t pred = 0;
+    for (uint32_t m = h->bucket_head[b]; m && m != block; m = GUEST(const HeapBlock, m)->next_free)
+        pred = m;
+    if (pred)
+        ADD(pred + (uint32_t)offsetof(HeapBlock, next_free), 4);
+
+    uint32_t have = GUEST(const HeapBlock, block)->size_flags & ~HEAP_FREE_BIT;
+    uint32_t user = block + HEAP_BLOCK_USER;
+    if (have - size >= HEAP_MIN_SPLIT) {
+        uint32_t rest = have - size - HEAP_BLOCK_USER;
+        bool low_end = (guest_arg(2) & 0xFFu) != 0;
+        uint32_t hdr = low_end ? block + size + HEAP_BLOCK_USER : block + rest + HEAP_BLOCK_USER;
+        uint32_t next = hdr + (low_end ? rest : size) + HEAP_BLOCK_USER;
+        ADD(hdr, 0x10);
+        if (next < h->end)
+            ADD(next, 4);
+        if (!low_end)
+            user = hdr + HEAP_BLOCK_USER;
+    }
+    if (align > 1) {
+        uint32_t end = user;
+        while (end & (align - 1))
+            end += 4;
+        for (uint32_t va = user; va < end; ) {
+            uint32_t len = end - va < 512 ? end - va : 512;
+            ADD(va, len);
+            va += len;
+        }
+    }
+    return n;
+}
+#undef ADD
