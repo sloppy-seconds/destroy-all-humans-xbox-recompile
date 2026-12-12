@@ -197,7 +197,9 @@ static inline int add_write_range(GuestRange *out, int max, int n, uint32_t va, 
     return n;
 }
 
-typedef enum { RET_INT, RET_ST0, RET_VOID } ReturnKind;
+/* RET_AL: a bool in al ("mov al, 1" / "xor al, al"); the rest of eax is
+ * whatever the callees left there, so only the low byte is compared. */
+typedef enum { RET_INT, RET_ST0, RET_VOID, RET_AL } ReturnKind;
 
 typedef struct {
     uint32_t va;                /* retail address */

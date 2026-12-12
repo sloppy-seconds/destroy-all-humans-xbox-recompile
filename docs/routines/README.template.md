@@ -312,7 +312,8 @@ grep -c 'Warning:' $OUT/log
 ## What the harness compares, and what it cannot see
 
 Compared on every call: esp after return, the callee-saved registers (ebx, esi, edi, ebp),
-eax for an integer result, ST0 and the x87 stack depth for a float result, every byte of the
+eax for an integer result (only al for RET_AL, a bool whose upper bits are callee leftovers),
+ST0 and the x87 stack depth for a float result, every byte of the
 declared write ranges, and the caller's argument area on the stack. ecx, edx and the flags
 are scratch in every convention the title uses and are not compared.
 

@@ -420,6 +420,7 @@ void sub_000D8E80(void); void sub_000D8FF0(void); void sub_00092330(void);
 void vecmath_glue_spline_eval(void); int vecmath_writes_spline_eval(GuestRange *, int);
 void vecmath_glue_spline_eval_at(void); int vecmath_writes_spline_eval_at(GuestRange *, int);
 void vecmath_glue_spline_path_point(void); int vecmath_writes_spline_path_point(GuestRange *, int);
+void sub_000DFED0(void); void view_glue_frustum_sphere_test(void); int view_writes_frustum_sphere_test(GuestRange *, int);
 void sub_00092C90(void); void sub_000A8260(void);
 void weapons_glue_weapon_message(void); int weapons_writes_weapon_message(GuestRange *, int); void sub_00093260(void); void sub_000932C0(void);
 void vecmath_glue_vec4_mul_in_place(void); int vecmath_writes_ecx_vec4(GuestRange *, int);
@@ -1574,6 +1575,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D8E80u, "spline_eval", sub_000D8E80, vecmath_glue_spline_eval, RET_VOID, vecmath_writes_spline_eval },
     { 0x000D8FF0u, "spline_eval_at", sub_000D8FF0, vecmath_glue_spline_eval_at, RET_VOID, vecmath_writes_spline_eval_at },
     { 0x00092330u, "spline_path_point", sub_00092330, vecmath_glue_spline_path_point, RET_VOID, vecmath_writes_spline_path_point },
+    { 0x000DFED0u, "frustum_sphere_test", sub_000DFED0, view_glue_frustum_sphere_test, RET_AL, view_writes_frustum_sphere_test },
     { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },
@@ -2288,7 +2290,7 @@ static void shadow_call(int i)
     /* Readable first, then the lifted version: the game keeps the latter. */
     rt->glue();
     if (s_break[i]) {            /* negative control: DAH_READABLE_BREAK */
-        if (rt->ret == RET_INT) g_eax ^= 1u;
+        if (rt->ret == RET_INT || rt->ret == RET_AL) g_eax ^= 1u;
         else if (rt->ret == RET_ST0) {   /* flip the lowest bit: visible for 0 too */
             uint64_t bits;
             memcpy(&bits, &g_fp_stack[g_fp_top & 7], 8);
@@ -2311,6 +2313,8 @@ static void shadow_call(int i)
         bad = 1; strcpy(what, "callee-saved registers");
     } else if (rt->ret == RET_INT && a.eax != b.eax) {
         bad = 1; strcpy(what, "eax");
+    } else if (rt->ret == RET_AL && (a.eax & 0xFFu) != (b.eax & 0xFFu)) {
+        bad = 1; strcpy(what, "al");
     } else if (rt->ret == RET_ST0 &&
                (a.fp_top != b.fp_top ||
                 memcmp(&a.fp[a.fp_top & 7], &b.fp[b.fp_top & 7], sizeof(double)))) {

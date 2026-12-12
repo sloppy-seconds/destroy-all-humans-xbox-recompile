@@ -17,7 +17,7 @@ Any agent or person can pick a routine, claim it, do it, verify it and mark it d
 coordinating beyond the claim. This file is the procedure; the checklist files are the
 inventory.
 
-12676 routines lifted · readable C: 595 verified (readability: R2 2, R2 375, R3? 213, R3 1, from `tools/routine_grade.py --write`), 5 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3299, T2 995, T3 7028, T4 104 (generated 2026-12-09)
+12676 routines lifted · readable C: 596 verified (readability: R2 2, R2 375, R3? 213, R3 1, from `tools/routine_grade.py --write`), 5 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3299, T2 995, T3 7028, T4 104 (generated 2026-12-09)
 
 ## The procedure for one routine
 
@@ -312,7 +312,8 @@ grep -c 'Warning:' $OUT/log
 ## What the harness compares, and what it cannot see
 
 Compared on every call: esp after return, the callee-saved registers (ebx, esi, edi, ebp),
-eax for an integer result, ST0 and the x87 stack depth for a float result, every byte of the
+eax for an integer result (only al for RET_AL, a bool whose upper bits are callee leftovers),
+ST0 and the x87 stack depth for a float result, every byte of the
 declared write ranges, and the caller's argument area on the stack. ecx, edx and the flags
 are scratch in every convention the title uses and are not compared.
 
