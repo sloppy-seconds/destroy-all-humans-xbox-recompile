@@ -1,0 +1,164 @@
+/*
+ * Small routines of the take-damage chain (0x0007E8B0, a character's damage
+ * component taking a DamageRecord). Found bottom-up from that routine; verified
+ * on tools/routes/farm_jetpack.txt with the health eval (jetpack falls and
+ * scripted health losses both arrive here).
+ */
+#include "readable.h"
+#include "types/damage.h"
+
+#include <string.h>
+
+/* 0x000472E0: copy a damage record field by field. The padding bytes
+ * (+0x26, +0x27, +0x41..+0x43) are not copied. Returns the destination. */
+static void damage_record_copy(DamageRecord *dst, const DamageRecord *src)
+{
+    dst->amount = src->amount;
+    dst->source_va = src->source_va;
+    dst->kind = src->kind;
+    dst->vec_0x0C = src->vec_0x0C;
+    dst->vec_0x18 = src->vec_0x18;
+    dst->flag_0x24 = src->flag_0x24;
+    dst->flag_0x25 = src->flag_0x25;
+    dst->vec_0x28 = src->vec_0x28;
+    dst->vec_0x34 = src->vec_0x34;
+    dst->flag_0x40 = src->flag_0x40;
+    dst->handle_0x44 = src->handle_0x44;
+    dst->handle_0x48 = src->handle_0x48;
+    dst->handle_va = src->handle_va;
+}
+
+void damage_glue_record_copy(void)
+{
+    uint32_t dst = g_ecx, src = guest_arg(0);
+    damage_record_copy(GUEST(DamageRecord, dst), GUEST(const DamageRecord, src));
+    g_eax = dst;
+    guest_return(4);
+}
+
+int damage_writes_record(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(DamageRecord)); }
+
+/* 0x00018FF0: the first word of the source's +0x18 object, or 0 when there
+ * is no source or it has none. */
+static uint32_t damage_record_source_word(const DamageRecord *r)
+{
+    if (!r->source_va)
+        return 0;
+    uint32_t obj = GUEST_U32(r->source_va + 0x18u);
+    return obj ? GUEST_U32(obj) : 0;
+}
+
+void damage_glue_record_source_word(void)
+{
+    g_eax = damage_record_source_word(GUEST(const DamageRecord, g_ecx));
+    guest_return(0);
+}
+
+int damage_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
+
+/* 0x000508D0: bit 1 of the flags word (+8) of the object at +0x4C; 0 without one. */
+static uint32_t linked_flag_bit1(uint32_t self)
+{
+    uint32_t link = GUEST_U32(self + 0x4Cu);
+    return link ? (GUEST_U32(link + 8u) >> 1) & 1u : 0;
+}
+
+void damage_glue_linked_flag_bit1(void)
+{
+    g_eax = linked_flag_bit1(g_ecx);
+    guest_return(0);
+}
+
+/* 0x0004F7A0: store a value at +0xE8 unless the object's current state (the
+ * id at the head of its +0xD8 object) is one of three. eax is left = the id. */
+static const uint32_t STATES_KEEPING_0xE8[3] = { 0xC164E438u, 0xF1BE7E52u, 0x130F6F1Eu };
+
+static uint32_t set_0xe8_unless_state(uint32_t self, uint32_t value)
+{
+    uint32_t state = GUEST_U32(GUEST_U32(self + 0xD8u));
+    for (int i = 0; i < 3; i++)
+        if (state == STATES_KEEPING_0xE8[i])
+            return state;
+    GUEST_U32(self + 0xE8u) = value;
+    return state;
+}
+
+void damage_glue_set_0xe8_unless_state(void)
+{
+    g_eax = set_0xe8_unless_state(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int damage_writes_0xe8(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0xE8u, 4); }
+
+/* 0x00050E70: remember where a hit came from, a vector at +0x1D0, and start a
+ * timer at +0x1DC from the constant 4.0 (0x247648). */
+#define HIT_MEMORY_SECONDS_VA 0x00247648u
+
+static void remember_hit_vector(uint32_t self, const DamageVec3 *v)
+{
+    *GUEST(DamageVec3, self + 0x1D0u) = *v;
+    GUEST_U32(self + 0x1DCu) = GUEST_U32(HIT_MEMORY_SECONDS_VA);
+}
+
+void damage_glue_remember_hit_vector(void)
+{
+    uint32_t self = g_ecx, v = guest_arg(0);
+    remember_hit_vector(self, GUEST(const DamageVec3, v));
+    g_eax = GUEST_U32(v + 8u);           /* residue: the last word copied */
+    g_edx = GUEST_U32(HIT_MEMORY_SECONDS_VA);
+    guest_return(4);
+}
+
+int damage_writes_hit_vector(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x1D0u, 16); }
+
+/* ---------------------------------------------------------------- the gauge */
+
+/* A value with a ceiling and a lock: while any flag is set it cannot change.
+ * The take-damage chain drains one, and locks it (flag bit 0) once it has
+ * set it to 0 (0x0007E99B). */
+typedef struct {
+    float    drain_scale;        /* +0x00 per unit of damage */
+    uint32_t unknown_0x04;
+    float    value;              /* +0x08 */
+    float    max;                /* +0x0C */
+    uint32_t flags;              /* +0x10 */
+} Gauge;
+_Static_assert(offsetof(Gauge, flags) == 0x10, "Gauge.flags");
+
+/* 0x00059560: value = clamp(v, 0, max) (NaN -> 0), unless locked. Returns what
+ * the original leaves in eax. */
+static uint32_t gauge_set(Gauge *g, float v)
+{
+    if (g->flags)
+        return g->flags;
+    uint32_t max_bits;
+    memcpy(&max_bits, &g->max, 4);
+    double s = ((x87_compare(0.0, v) & (X87_C0 | X87_C2)) != X87_C0) ? 0.0 : v;   /* not 0 < v */
+    uint16_t sw;
+    if (!(x87_compare_pushed(s, s, g->max, &sw) & (X87_C0 | X87_C3)))            /* s > max */
+        s = g->max;
+    g->value = (float)s;
+    return (max_bits & 0xFFFF0000u) | sw;
+}
+
+void damage_glue_gauge_set(void)
+{
+    g_eax = gauge_set(GUEST(Gauge, g_ecx), *GUEST(float, g_esp + 4u));
+    guest_return(4);
+}
+
+/* 0x0007E880: drain it by amount x drain_scale (through gauge_set). */
+static uint32_t gauge_drain(Gauge *g, float amount)
+{
+    float v = (float)x87_sub(g->value, x87_mul(amount, g->drain_scale));
+    return gauge_set(g, v);
+}
+
+void damage_glue_gauge_drain(void)
+{
+    g_eax = gauge_drain(GUEST(Gauge, g_ecx), *GUEST(float, g_esp + 4u));
+    guest_return(4);
+}
+
+int damage_writes_gauge(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(Gauge)); }

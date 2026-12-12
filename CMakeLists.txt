@@ -143,6 +143,7 @@ set(GAME_SOURCES
     src/readable/health.c
     src/readable/resources.c
     src/readable/weapons.c
+    src/readable/damage.c
     src/readable/x87.c
     src/readable/memstr.c
     src/readable/matrix.c

@@ -408,6 +408,14 @@ int small_writes_ecx_1c_4(GuestRange *, int);
 int small_writes_none(GuestRange *, int);
 void sub_00106280(void);
 void sub_000D49A0(void); void sub_000D4DF0(void); void sub_000E5B00(void); void sub_00093290(void);
+void sub_000472E0(void); void sub_00018FF0(void); void sub_000508D0(void); void sub_0004F7A0(void);
+void sub_00050E70(void); void sub_00059560(void); void sub_0007E880(void);
+void damage_glue_record_copy(void); int damage_writes_record(GuestRange *, int);
+void damage_glue_record_source_word(void); int damage_writes_none(GuestRange *, int);
+void damage_glue_linked_flag_bit1(void);
+void damage_glue_set_0xe8_unless_state(void); int damage_writes_0xe8(GuestRange *, int);
+void damage_glue_remember_hit_vector(void); int damage_writes_hit_vector(GuestRange *, int);
+void damage_glue_gauge_set(void); void damage_glue_gauge_drain(void); int damage_writes_gauge(GuestRange *, int);
 void sub_00092C90(void); void sub_000A8260(void);
 void weapons_glue_weapon_message(void); int weapons_writes_weapon_message(GuestRange *, int); void sub_00093260(void); void sub_000932C0(void);
 void vecmath_glue_vec4_mul_in_place(void); int vecmath_writes_ecx_vec4(GuestRange *, int);
@@ -1552,6 +1560,13 @@ static const ReadableRoutine k_routines[] = {
     { 0x00093260u, "nine_counters_reset", sub_00093260, weapons_glue_nine_counters_reset, RET_INT, weapons_writes_nine_counters },
     { 0x000932C0u, "record37_copy", sub_000932C0, weapons_glue_record37_copy, RET_INT, weapons_writes_record37 },
     { 0x000A8260u, "weapon_message", sub_000A8260, weapons_glue_weapon_message, RET_VOID, weapons_writes_weapon_message },
+    { 0x000472E0u, "damage_record_copy", sub_000472E0, damage_glue_record_copy, RET_INT, damage_writes_record },
+    { 0x00018FF0u, "damage_record_source_word", sub_00018FF0, damage_glue_record_source_word, RET_INT, damage_writes_none },
+    { 0x000508D0u, "linked_flag_bit1", sub_000508D0, damage_glue_linked_flag_bit1, RET_INT, damage_writes_none },
+    { 0x0004F7A0u, "set_0xe8_unless_state", sub_0004F7A0, damage_glue_set_0xe8_unless_state, RET_INT, damage_writes_0xe8 },
+    { 0x00050E70u, "remember_hit_vector", sub_00050E70, damage_glue_remember_hit_vector, RET_INT, damage_writes_hit_vector },
+    { 0x00059560u, "gauge_set", sub_00059560, damage_glue_gauge_set, RET_INT, damage_writes_gauge },
+    { 0x0007E880u, "gauge_drain", sub_0007E880, damage_glue_gauge_drain, RET_INT, damage_writes_gauge },
     { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },
