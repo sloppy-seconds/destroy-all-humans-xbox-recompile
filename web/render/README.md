@@ -39,5 +39,12 @@ DAH_DISC=../../game_files npm run dev     # serves the disc at /disc/ for the pa
 npm run dev                               # or pick the folder in the page
 ```
 
+**Movies.** The disc's Bink movies (`movies/*.bik`) play over the page from the
+panel's "movie" list: decoded in a worker by [unbikit](https://github.com/blennies/unbikit)
+(pure TypeScript, MIT or Apache-2.0), YUV to RGB in WebGL2 (BT.601, studio range), sound
+through Web Audio and used as the clock. Any key, click or pad button skips.
+`npm test` checks the decoder against FFmpeg on the disc's movies (skipped without
+them or without `ffmpeg`).
+
 Not shown yet: game objects (buildings, trees, fences, actors: where the engine places
 them is not decoded), skinned characters. See `docs/formats/assets.md`.

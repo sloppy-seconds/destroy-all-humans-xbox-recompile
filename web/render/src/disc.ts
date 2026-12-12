@@ -11,6 +11,10 @@ export interface Disc {
   range(path: string, start: number, length: number): Promise<Uint8Array>;
   /** a whole file under the disc folder */
   read(path: string): Promise<Uint8Array>;
+  /** the Bink movies under movies/, by file name */
+  readonly movies: string[];
+  /** a movie for the player (src/movie.ts): the picked file, or a URL the page can fetch */
+  movie(name: string): Blob | string;
 }
 
 const GROUPS = ["sites/farm", "sites/union", "sites/rockwell", "sites/capitol", "sites/santa", "sites/area42",
@@ -34,7 +38,9 @@ export async function servedDisc(): Promise<Disc | null> {
     if (r.status !== 206) throw new Error(`${p}: no range (${r.status})`);
     return new Uint8Array(await r.arrayBuffer());
   };
-  return { groups, open: (p) => openWith(p, read), range, read };
+  const movies: string[] = await fetch("/disc-movies").then((r) => r.json()).catch(() => []);
+  const movie = (name: string) => new URL("/disc/movies/" + encodeURIComponent(name), location.href).href;
+  return { groups, open: (p) => openWith(p, read), range, read, movies, movie };
 }
 
 export function pickedDisc(files: FileList): Disc {
@@ -43,6 +49,8 @@ export function pickedDisc(files: FileList): Disc {
     const rel = f.webkitRelativePath;
     const i = rel.indexOf("blocks/");
     if (i >= 0) byPath.set(rel.slice(i), f);
+    const m = rel.lastIndexOf("movies/");
+    if (m >= 0 && /\.bik$/i.test(rel)) byPath.set(rel.slice(m), f);
   }
   const read = async (p: string) => {
     const f = byPath.get(p);
@@ -55,7 +63,13 @@ export function pickedDisc(files: FileList): Disc {
     return new Uint8Array(await f.slice(start, start + length).arrayBuffer());
   };
   const groups = GROUPS.filter((g) => byPath.has(`blocks/${g}/${g.split("/")[1]}.dir`));
-  return { groups, open: (p) => openWith(p, read), range, read };
+  const movies = [...byPath.keys()].filter((k) => k.startsWith("movies/")).map((k) => k.slice(7)).sort();
+  const movie = (name: string) => {
+    const f = byPath.get("movies/" + name);
+    if (!f) throw new Error(`movies/${name} not in the picked folder`);
+    return f;
+  };
+  return { groups, open: (p) => openWith(p, read), range, read, movies, movie };
 }
 
 async function openWith(path: string, read: (p: string) => Promise<Uint8Array>): Promise<Group> {

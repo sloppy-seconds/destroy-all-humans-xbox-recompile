@@ -7,6 +7,7 @@ import { clone as cloneSkinned } from "three/examples/jsm/utils/SkeletonUtils.js
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { type Disc, servedDisc, pickedDisc } from "./disc.ts";
+import { playMovie } from "./movie.ts";
 import { clips, samplePos, sampleRot, type Clip } from "../../assets/src/anim.ts";
 import { objects, lodTop, modelParts } from "../../assets/src/objects.ts";
 import { layers } from "../../assets/src/layers.ts";
@@ -677,8 +678,55 @@ async function show() {
   }
 }
 
+// --- the disc's movies: played over the page; any key, click or pad button skips
+let moviePlaying = false;
+async function showMovie(name: string) {
+  if (!disc || moviePlaying) return;
+  moviePlaying = true;
+  ($("playmovie") as HTMLButtonElement).blur();   // so Space skips rather than clicking it again
+  const canvas = $("moviecanvas") as HTMLCanvasElement;
+  const stop = new AbortController();
+  const skip = () => stop.abort();
+  // pad buttons already held when it starts do not count
+  const held = new Set<string>();
+  for (const p of navigator.getGamepads?.() ?? []) p?.buttons.forEach((b, i) => b.pressed && held.add(`${p.index}:${i}`));
+  let poll = 0;
+  const pads = () => {
+    for (const p of navigator.getGamepads?.() ?? []) {
+      p?.buttons.forEach((b, i) => {
+        const k = `${p.index}:${i}`;
+        if (!b.pressed) held.delete(k);
+        else if (!held.has(k)) skip();
+      });
+    }
+    poll = requestAnimationFrame(pads);
+  };
+  canvas.style.display = "block";
+  addEventListener("keydown", skip);
+  canvas.addEventListener("click", skip);
+  poll = requestAnimationFrame(pads);
+  try {
+    if (audio && audio.ctx.state !== "running") await audio.ctx.resume().catch(() => {});
+    const how = await playMovie(disc.movie(name), canvas, stop.signal, audio?.ctx,
+      (i) => status(`${name}: ${i.width}x${i.height}, ${i.fps.toFixed(2)} fps, ${i.frames} frames${i.audio ? `, ${i.audio.rate} Hz x ${i.audio.channels}` : ""}`));
+    status(`${name}: ${how}`);
+  } catch (e) {
+    status(`${name}: ${e}`);
+  } finally {
+    cancelAnimationFrame(poll);
+    removeEventListener("keydown", skip);
+    canvas.removeEventListener("click", skip);
+    canvas.style.display = "none";
+    moviePlaying = false;
+  }
+}
+$("playmovie").addEventListener("click", () => void showMovie(($("movie") as HTMLSelectElement).value));
+
 async function start(d: Disc) {
   disc = d;
+  const ms = $("movie") as HTMLSelectElement;
+  ms.innerHTML = d.movies.map((m) => `<option>${m}</option>`).join("");
+  $("movieui").style.display = d.movies.length ? "block" : "none";
   void GameAudio.open(d).then((a) => { audio = a; (globalThis as { dahAudio?: GameAudio | null }).dahAudio = a; });
   const sel = $("group") as HTMLSelectElement;
   sel.innerHTML = d.groups.map((g) => `<option>${g}</option>`).join("");

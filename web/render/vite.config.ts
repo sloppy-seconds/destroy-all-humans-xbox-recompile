@@ -54,6 +54,13 @@ function disc(): Plugin {
         res.setHeader("Content-Type", name.endsWith(".wasm") ? "application/wasm" : "text/javascript");
         createReadStream(f).pipe(res);
       });
+      // the Bink movies (movies/*.bik), by name, for the movie player
+      server.middlewares.use("/disc-movies", (_req, res) => {
+        const dir = root && join(root, "movies");
+        const out = dir && existsSync(dir) ? readdirSync(dir).filter((n) => /\.bik$/i.test(n)).sort() : [];
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify(out));
+      });
       server.middlewares.use("/disc-config", (_req, res) => {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ served: !!root }));

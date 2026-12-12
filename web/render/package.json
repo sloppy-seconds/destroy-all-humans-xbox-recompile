@@ -7,14 +7,16 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node --test test/*.test.ts"
   },
   "dependencies": {
-    "three": "0.187.0"
+    "three": "0.187.0",
+    "unbikit": "0.10.7"
   },
   "devDependencies": {
-    "@types/three": "0.187.0",
     "@types/node": "^26.6.11",
+    "@types/three": "0.187.0",
     "typescript": "^7.0.2",
     "vite": "8.4.2"
   }
