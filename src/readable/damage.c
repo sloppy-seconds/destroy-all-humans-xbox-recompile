@@ -162,3 +162,92 @@ void damage_glue_gauge_drain(void)
 }
 
 int damage_writes_gauge(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(Gauge)); }
+
+/* ---------------------------------------------------------------- best candidate */
+
+/* A slot that keeps the highest-priority candidate offered to it (found
+ * under the alien weapon's damage tick, 0xA8E80). The values it copies are
+ * tagged 16-byte values (copy_tagged16, 0x1E280: the tag, then three words). */
+typedef struct { uint32_t tag; uint32_t value[3]; } Tagged;
+
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t offered_va;         /* +0x18 the candidate being offered */
+    uint32_t offered_word;       /* +0x1C */
+    Tagged   offered_value;      /* +0x20 */
+    uint8_t  unknown_0x30[0x18];
+    uint32_t best_va;            /* +0x48 the candidate kept, 0 for none */
+    uint32_t best_word;          /* +0x4C */
+    Tagged   best_value;         /* +0x50 */
+    uint8_t  unknown_0x60[0x19];
+    uint8_t  enabled;            /* +0x79 */
+} BestSlot;
+_Static_assert(offsetof(BestSlot, best_va) == 0x48, "BestSlot.best_va");
+_Static_assert(offsetof(BestSlot, best_value) == 0x50, "BestSlot.best_value");
+_Static_assert(offsetof(BestSlot, enabled) == 0x79, "BestSlot.enabled");
+
+/* A candidate: its +8 points at what holds its eligibility (+0x98) and
+ * priority (+0x10); its own byte +0x10 marks it as offered. */
+#define CAND_INFO(c)      GUEST_U32((c) + 8u)
+#define INFO_ELIGIBLE(i)  (*GUEST(const uint8_t, (i) + 0x98u))
+#define INFO_PRIORITY(i)  ((int32_t)GUEST_U32((i) + 0x10u))
+#define CAND_OFFERED(c)   (*GUEST(uint8_t, (c) + 0x10u))
+
+/* 0x0001E330: offer the slot's current candidate: when the slot is enabled
+ * and the candidate eligible, it replaces the kept one unless that has a
+ * higher priority (ties go to the newcomer). Either way the candidate is
+ * marked as offered. */
+static void best_slot_offer(BestSlot *s)
+{
+    if (s->enabled) {
+        uint32_t info = CAND_INFO(s->offered_va);
+        if (INFO_ELIGIBLE(info) &&
+            (!s->best_va || INFO_PRIORITY(info) >= INFO_PRIORITY(CAND_INFO(s->best_va)))) {
+            s->best_va = s->offered_va;
+            s->best_word = s->offered_word;
+            s->best_value.tag = s->offered_value.tag;
+            memcpy(s->best_value.value, s->offered_value.value, sizeof s->best_value.value);
+        }
+    }
+    CAND_OFFERED(s->offered_va) = 1;
+}
+
+void damage_glue_best_slot_offer(void)
+{
+    BestSlot *s = GUEST(BestSlot, g_ecx);
+    best_slot_offer(s);
+    g_eax = s->offered_va;
+    guest_return(0);
+}
+
+int damage_writes_best_slot_offer(GuestRange *out, int max)
+{
+    const BestSlot *s = GUEST(const BestSlot, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + 0x48u, 0x18);
+    return add_write_range(out, max, n, s->offered_va + 0x10u, 1);
+}
+
+/* 0x0001E3C0: reset: the first two words 0, and at +8 a tagged value with
+ * tag 1 (set_first_to_one, 0x41730, on a local) whose three words are
+ * copied from the rest of that local, which nothing sets: the bytes
+ * already on the stack, read here from the same slots. */
+static void tagged_reset(uint32_t self, uint32_t local)
+{
+    GUEST_U32(self + 0u) = 0;
+    GUEST_U32(self + 4u) = 0;
+    GUEST_U32(local) = 1;
+    Tagged *t = GUEST(Tagged, self + 8u);
+    t->tag = 1;
+    memcpy(t->value, GUEST(const uint32_t, local + 4u), sizeof t->value);
+}
+
+void damage_glue_tagged_reset(void)
+{
+    uint32_t entry = g_esp;
+    uint32_t local = entry - 0x10u;      /* sub esp, 0x10; esi pushed below it */
+    tagged_reset(g_ecx, local);
+    g_eax = local + 4u;
+    guest_return(0);
+}
+
+int damage_writes_tagged_reset(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x18); }

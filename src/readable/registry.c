@@ -436,6 +436,8 @@ void containers_glue_sorted_ids_subtract(void); int containers_writes_sorted_ids
 void sub_00015600(void); void sub_00015620(void); void sub_0004A350(void);
 void abilities_glue_as_kind_1975bced(void); void abilities_glue_as_kind_54473a6e(void); void abilities_glue_as_kind_6e347c52(void);
 void sub_000112E0(void); void abilities_glue_sub_0x110_field_18(void);
+void sub_0001E330(void); void sub_0001E3C0(void); void damage_glue_best_slot_offer(void); int damage_writes_best_slot_offer(GuestRange *, int);
+void damage_glue_tagged_reset(void); int damage_writes_tagged_reset(GuestRange *, int);
 void sub_00092C90(void); void sub_000A8260(void);
 void weapons_glue_weapon_message(void); int weapons_writes_weapon_message(GuestRange *, int); void sub_00093260(void); void sub_000932C0(void);
 void vecmath_glue_vec4_mul_in_place(void); int vecmath_writes_ecx_vec4(GuestRange *, int);
@@ -1609,6 +1611,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x00015620u, "as_kind_54473a6e", sub_00015620, abilities_glue_as_kind_54473a6e, RET_INT, abilities_writes_none },
     { 0x0004A350u, "as_kind_6e347c52", sub_0004A350, abilities_glue_as_kind_6e347c52, RET_INT, abilities_writes_none },
     { 0x000112E0u, "sub_0x110_field_18", sub_000112E0, abilities_glue_sub_0x110_field_18, RET_INT, abilities_writes_none },
+    { 0x0001E330u, "best_slot_offer", sub_0001E330, damage_glue_best_slot_offer, RET_INT, damage_writes_best_slot_offer },
+    { 0x0001E3C0u, "tagged_reset", sub_0001E3C0, damage_glue_tagged_reset, RET_INT, damage_writes_tagged_reset },
     { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },
