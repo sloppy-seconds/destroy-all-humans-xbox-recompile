@@ -2,6 +2,11 @@
 
 **Read this section first.** Branch `feat/typescript`.
 
+- **Rule (user, 2026-12-13): no made-up inputs.** The page's mind read runs the game's
+  ported update on invented inputs, and `powers.ts` has assumptions of its own; all are
+  listed in `docs/mind-read-fidelity-plan.md`, which is the plan from here. Nothing gets
+  a placeholder: port the producer, or stop and plan.
+
 - `docs/targeting-plan.md`: steps 1-8 done. Step 8 ported the abilities that own the
   lock: readable C `src/readable/powers.c` (12 routines; `DAH_POWERS_LOG=1` prints every
   state change and the lock's slot abilities, `DAH_POWERS_BREAK=1` is the negative

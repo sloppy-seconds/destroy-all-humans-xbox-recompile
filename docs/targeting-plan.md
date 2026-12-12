@@ -177,6 +177,10 @@ owner (vt+0x64). Clear (`0x9FED0`): unhighlight, tell the owner (vt+0x68), id `+
 
 ## Follow-ups: where the page still differs from the game
 
+**Superseded by `docs/mind-read-fidelity-plan.md`**: no input may be made up; every one
+below, and the assumptions in `web/headless/src/powers.ts`, is listed there with the
+game code that produces it and the order to port it.
+
 Each is an input the page gives the ported update (`web/render/src/lock.ts`), not the
 port itself. Close one by porting the game's side (readable C, verified, then TS) or by
 giving the page the real data; then remove its line from the gaps list in `lock.ts`.
