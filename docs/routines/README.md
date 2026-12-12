@@ -17,7 +17,7 @@ Any agent or person can pick a routine, claim it, do it, verify it and mark it d
 coordinating beyond the claim. This file is the procedure; the checklist files are the
 inventory.
 
-12676 routines lifted · readable C: 602 verified (readability: R2 2, R2 375, R3? 217, R3 1, from `tools/routine_grade.py --write`), 5 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3299, T2 995, T3 7028, T4 104 (generated 2026-12-09)
+12676 routines lifted · readable C: 606 verified (readability: R3 3, R2 375, R3? 219, R3 1, from `tools/routine_grade.py --write`), 6 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3299, T2 995, T3 7028, T4 104 (generated 2026-12-09)
 
 ## The procedure for one routine
 
