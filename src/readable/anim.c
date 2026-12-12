@@ -197,3 +197,92 @@ int anim_writes_texture_anim_eval(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, guest_arg(4) + 0x08u, 0x64u);
     return add_write_range(out, max, n, guest_arg(3), CURSORS * 2u);
 }
+
+/* ---------------------------------------------------------------- playing it */
+
+/* Plays a texture animation on a material (the zap gun's arc has one). */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t instance_va;        /* +0x10 -> +0x0C must be set, +0x10 the clip */
+    uint8_t  unknown_0x14[0x10];
+    uint32_t target_va;          /* +0x24 the material */
+    uint16_t cursors[CURSORS];   /* +0x28 */
+    uint16_t pad_0x3A;
+    float    time;               /* +0x3C seconds into the clip */
+    uint8_t  playing;            /* +0x40 */
+} TextureAnimPlayer;
+_Static_assert(offsetof(TextureAnimPlayer, cursors) == 0x28, "TextureAnimPlayer.cursors");
+_Static_assert(offsetof(TextureAnimPlayer, time) == 0x3C, "TextureAnimPlayer.time");
+_Static_assert(offsetof(TextureAnimPlayer, playing) == 0x40, "TextureAnimPlayer.playing");
+
+/* The clip: its animation at +0x0C, its length at +0x30. */
+#define CLIP_ANIM(clip)   GUEST_U32((clip) + 0x0Cu)
+#define CLIP_PERIOD(clip) (*GUEST(const float, (clip) + 0x30u))
+#define ANIM_CURSORS_RESET_VA  0x00093260u
+#define TEXTURE_ANIM_EVAL_VA   0x000CE9E0u
+
+/* The clip being played, or 0 when there is nothing to play. */
+static uint32_t player_clip(const TextureAnimPlayer *p)
+{
+    if (!p->playing || !p->instance_va || !GUEST_U32(p->instance_va + 0x0Cu))
+        return 0;
+    uint32_t clip = GUEST_U32(p->instance_va + 0x10u);
+    return clip && CLIP_ANIM(clip) ? clip : 0;
+}
+
+/* 0x000933E0: advance by dt; past the clip's end, rewind the cursors and
+ * bring the time back into (.., period] by whole periods. Then evaluate the
+ * animation onto the material, from the previous time to the new. The
+ * original leaves the period in the dt argument's slot (`dt_slot`) and
+ * keeps the previous time at `prev_slot`. */
+static void texture_anim_player_update(TextureAnimPlayer *p, uint32_t p_va, uint32_t dt_slot,
+                                       uint32_t prev_slot, uint32_t frame)
+{
+    uint32_t clip = player_clip(p);
+    if (!clip)
+        return;
+    float period = CLIP_PERIOD(clip);
+    memcpy(GUEST(uint8_t, prev_slot), &p->time, 4);
+    double t = x87_add(*GUEST(float, dt_slot), p->time);
+    p->time = (float)t;
+    memcpy(GUEST(uint8_t, dt_slot), &period, 4);
+    if (!(x87_compare(t, period) & (X87_C0 | X87_C3))) {          /* t > period */
+        g_esp = frame;
+        guest_call(ANIM_CURSORS_RESET_VA, p_va + (uint32_t)offsetof(TextureAnimPlayer, cursors), g_edx, 0, NULL);
+        double w = p->time;
+        do
+            w = x87_sub(w, period);
+        while (!(x87_compare(w, period) & (X87_C0 | X87_C3)));     /* w > period */
+        p->time = (float)w;
+    }
+    uint32_t time_bits, period_bits;
+    memcpy(&time_bits, &p->time, 4);
+    memcpy(&period_bits, &period, 4);
+    uint32_t args[5] = { GUEST_U32(prev_slot), time_bits, period_bits,
+                         p_va + (uint32_t)offsetof(TextureAnimPlayer, cursors), p->target_va };
+    g_esp = frame;
+    guest_call(TEXTURE_ANIM_EVAL_VA, CLIP_ANIM(clip), g_edx, 5, args);
+}
+
+void anim_glue_texture_anim_player_update(void)
+{
+    uint32_t entry = g_esp;
+    /* frame: the scratch slot (push ecx) at entry-4, then esi saved */
+    texture_anim_player_update(GUEST(TextureAnimPlayer, g_ecx), g_ecx, entry + 4u, entry - 4u, entry - 8u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* Writes the cursors and the time, and through texture_anim_eval the
+ * material; with a frame track that is not repeatable (see above). */
+int anim_writes_texture_anim_player_update(GuestRange *out, int max)
+{
+    const TextureAnimPlayer *p = GUEST(const TextureAnimPlayer, g_ecx);
+    uint32_t clip = player_clip(p);
+    if (!clip)
+        return 0;
+    if (GUEST(const TextureAnim, CLIP_ANIM(clip))->frame.count)
+        return -1;
+    int n = add_write_range(out, max, 0, g_ecx + 0x28u, 0x18u);
+    return add_write_range(out, max, n, p->target_va + 0x08u, 0x64u);
+}
