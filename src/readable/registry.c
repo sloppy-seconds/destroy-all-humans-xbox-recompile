@@ -425,6 +425,7 @@ void sub_000E5970(void); void vecmath_glue_uv_transform_build(void); int vecmath
 void sub_000CE410(void); void sub_000CDF40(void);
 void anim_glue_step_track_sample(void); void anim_glue_curve_track_sample(void); int anim_writes_arg1_word(GuestRange *, int);
 void sub_000CD0B0(void); void vecmath_glue_vec3_track_sample(void); int vecmath_writes_arg1_vec3(GuestRange *, int);
+void sub_000CE9E0(void); void anim_glue_texture_anim_eval(void); int anim_writes_texture_anim_eval(GuestRange *, int);
 void sub_00092C90(void); void sub_000A8260(void);
 void weapons_glue_weapon_message(void); int weapons_writes_weapon_message(GuestRange *, int); void sub_00093260(void); void sub_000932C0(void);
 void vecmath_glue_vec4_mul_in_place(void); int vecmath_writes_ecx_vec4(GuestRange *, int);
@@ -432,7 +433,7 @@ void vecmath_glue_vec4_dot_wzyx(void); int vecmath_writes_none(GuestRange *, int
 void vecmath_glue_mat_map_point2(void); int vecmath_writes_arg0_vec2(GuestRange *, int);
 void vecmath_glue_mat_map_point2_in_place(void); int vecmath_writes_edx_vec2(GuestRange *, int);
 void weapons_glue_spin_angles_advance(void); int weapons_writes_spin_angles(GuestRange *, int);
-void weapons_glue_nine_counters_reset(void); int weapons_writes_nine_counters(GuestRange *, int);
+void weapons_glue_anim_cursors_reset(void); int weapons_writes_anim_cursors(GuestRange *, int);
 void weapons_glue_record37_copy(void); int weapons_writes_record37(GuestRange *, int);
 void sub_00106A00(void);
 void sub_00106A80(void);
@@ -1566,7 +1567,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000E5B00u, "mat_map_point2", sub_000E5B00, vecmath_glue_mat_map_point2, RET_INT, vecmath_writes_arg0_vec2 },
     { 0x00093290u, "mat_map_point2_in_place", sub_00093290, vecmath_glue_mat_map_point2_in_place, RET_VOID, vecmath_writes_edx_vec2 },
     { 0x00092C90u, "spin_angles_advance", sub_00092C90, weapons_glue_spin_angles_advance, RET_INT, weapons_writes_spin_angles },
-    { 0x00093260u, "nine_counters_reset", sub_00093260, weapons_glue_nine_counters_reset, RET_INT, weapons_writes_nine_counters },
+    { 0x00093260u, "anim_cursors_reset", sub_00093260, weapons_glue_anim_cursors_reset, RET_INT, weapons_writes_anim_cursors },
     { 0x000932C0u, "record37_copy", sub_000932C0, weapons_glue_record37_copy, RET_INT, weapons_writes_record37 },
     { 0x000A8260u, "weapon_message", sub_000A8260, weapons_glue_weapon_message, RET_VOID, weapons_writes_weapon_message },
     { 0x000472E0u, "damage_record_copy", sub_000472E0, damage_glue_record_copy, RET_INT, damage_writes_record },
@@ -1584,6 +1585,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000CE410u, "step_track_sample", sub_000CE410, anim_glue_step_track_sample, RET_INT, anim_writes_arg1_word },
     { 0x000CDF40u, "curve_track_sample", sub_000CDF40, anim_glue_curve_track_sample, RET_INT, anim_writes_arg1_word },
     { 0x000CD0B0u, "vec3_track_sample", sub_000CD0B0, vecmath_glue_vec3_track_sample, RET_INT, vecmath_writes_arg1_vec3 },
+    { 0x000CE9E0u, "texture_anim_eval", sub_000CE9E0, anim_glue_texture_anim_eval, RET_VOID, anim_writes_texture_anim_eval },
     { 0x00106280u, "health_change", sub_00106280, health_glue_change, RET_INT, health_writes_pool },
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },

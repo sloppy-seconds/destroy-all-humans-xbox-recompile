@@ -9,6 +9,8 @@
 #include "readable.h"
 #include "types/anim.h"
 
+#include <string.h>
+
 /* A key that holds a value until the next. */
 typedef struct {
     int16_t  tick;               /* +0x00 time in 1/60 s */
@@ -88,3 +90,110 @@ void anim_glue_curve_track_sample(void)
 }
 
 int anim_writes_arg1_word(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(1), 4); }
+
+/* ---------------------------------------------------------------- texture animation */
+
+/* A texture animation: nine tracks over time. Two vec3 curves (colours, as
+ * far as the uses show), six scalar curves for a value and the 2D texture
+ * transform, and a step track that picks the texture frame. */
+typedef struct {
+    uint32_t unknown_0x00;
+    KeyTrack colour_a;           /* +0x04 vec3 -> target +0x50 */
+    KeyTrack colour_b;           /* +0x0C vec3 -> target +0x5C */
+    KeyTrack value_68;           /* +0x14 -> target +0x68 */
+    KeyTrack offset_u;           /* +0x1C -> target +0x08 */
+    KeyTrack offset_v;           /* +0x24 -> target +0x0C */
+    KeyTrack scale_u;            /* +0x2C -> target +0x10 */
+    KeyTrack scale_v;            /* +0x34 -> target +0x14 */
+    KeyTrack angle;              /* +0x3C -> target +0x18 */
+    KeyTrack frame;              /* +0x44 step: texture frame */
+} TextureAnim;
+_Static_assert(offsetof(TextureAnim, frame) == 0x44, "TextureAnim.frame");
+
+/* Where each track's search resumes: nine 16-bit indices, all 1 at the start
+ * (weapons.c anim_cursors_reset). */
+enum { CUR_COLOUR_A, CUR_COLOUR_B, CUR_VALUE_68, CUR_OFFSET_U, CUR_OFFSET_V,
+       CUR_SCALE_U, CUR_SCALE_V, CUR_ANGLE, CUR_FRAME, CURSORS };
+
+#define VEC3_TRACK_SAMPLE_VA  0x000CD0B0u
+#define CURVE_TRACK_SAMPLE_VA 0x000CDF40u
+#define STEP_TRACK_SAMPLE_VA  0x000CE410u
+#define SET_TEXTURE_FRAME_VA  0x000E5FF0u
+#define UV_TRANSFORM_BUILD_VA 0x000E5970u
+
+/* Sample one track through its routine; `out` is a guest address. */
+static void sample(uint32_t fn, uint32_t track, uint32_t t_bits, uint32_t out, uint16_t *cursor, uint32_t frame)
+{
+    uint32_t args[3] = { t_bits, out, (uint32_t)(int32_t)(int16_t)*cursor };
+    g_esp = frame;
+    *cursor = (uint16_t)guest_call(fn, track, g_edx, 3, args);
+}
+
+/* 0x000CE9E0: evaluate the animation at time t into `target` (a material:
+ * colours at +0x50/+0x5C, a value at +0x68, the UvTransform at +0x08, the
+ * texture frame), then rebuild the texture transform. Tracks without keys
+ * are left alone. The original uses its own argument slots as scratch: the
+ * scalar outputs for +0x68 and the angle go through the target pointer's
+ * slot (`slot_target`), the frame through the cursors pointer's
+ * (`slot_cursors`), and the vec3s through a local (`local`). */
+static void texture_anim_eval(const TextureAnim *a, uint32_t a_va, uint32_t t_bits, uint16_t *cur,
+                              uint32_t target, uint32_t slot_target, uint32_t slot_cursors,
+                              uint32_t local, uint32_t frame)
+{
+#define TRACK(field) (a_va + (uint32_t)offsetof(TextureAnim, field))
+    if (a->colour_a.count) {
+        sample(VEC3_TRACK_SAMPLE_VA, TRACK(colour_a), t_bits, local, &cur[CUR_COLOUR_A], frame);
+        memcpy(GUEST(uint8_t, target + 0x50u), GUEST(uint8_t, local), 12);
+    }
+    if (a->colour_b.count) {
+        sample(VEC3_TRACK_SAMPLE_VA, TRACK(colour_b), t_bits, local, &cur[CUR_COLOUR_B], frame);
+        memcpy(GUEST(uint8_t, target + 0x5Cu), GUEST(uint8_t, local), 12);
+    }
+    if (a->value_68.count) {
+        sample(CURVE_TRACK_SAMPLE_VA, TRACK(value_68), t_bits, slot_target, &cur[CUR_VALUE_68], frame);
+        GUEST_U32(target + 0x68u) = GUEST_U32(slot_target);
+    }
+    if (a->offset_u.count)
+        sample(CURVE_TRACK_SAMPLE_VA, TRACK(offset_u), t_bits, target + 0x08u, &cur[CUR_OFFSET_U], frame);
+    if (a->offset_v.count)
+        sample(CURVE_TRACK_SAMPLE_VA, TRACK(offset_v), t_bits, target + 0x0Cu, &cur[CUR_OFFSET_V], frame);
+    if (a->angle.count) {
+        sample(CURVE_TRACK_SAMPLE_VA, TRACK(angle), t_bits, slot_target, &cur[CUR_ANGLE], frame);
+        GUEST_U32(target + 0x18u) = GUEST_U32(slot_target);
+    }
+    if (a->scale_u.count)
+        sample(CURVE_TRACK_SAMPLE_VA, TRACK(scale_u), t_bits, target + 0x10u, &cur[CUR_SCALE_U], frame);
+    if (a->scale_v.count)
+        sample(CURVE_TRACK_SAMPLE_VA, TRACK(scale_v), t_bits, target + 0x14u, &cur[CUR_SCALE_V], frame);
+    if (a->frame.count) {
+        sample(STEP_TRACK_SAMPLE_VA, TRACK(frame), t_bits, slot_cursors, &cur[CUR_FRAME], frame);
+        uint32_t args[2] = { 0, GUEST_U32(slot_cursors) };
+        g_esp = frame;
+        guest_call(SET_TEXTURE_FRAME_VA, target, g_edx, 2, args);
+    }
+    g_esp = frame;
+    guest_call(UV_TRANSFORM_BUILD_VA, target, g_edx, 0, NULL);
+#undef TRACK
+}
+
+void anim_glue_texture_anim_eval(void)
+{
+    uint32_t entry = g_esp;
+    uint32_t t_bits = guest_arg(1), cursors = guest_arg(3), target = guest_arg(4);
+    /* frame: sub 0xC, then ebx, ebp, esi, edi saved */
+    texture_anim_eval(GUEST(const TextureAnim, g_ecx), g_ecx, t_bits, GUEST(uint16_t, cursors), target,
+                      entry + 0x14u, entry + 0x10u, entry - 0x0Cu, entry - 0x1Cu);
+    g_esp = entry;
+    guest_return(20);
+}
+
+/* The frame switch changes texture reference counts (0xE6430 / 0xE6410):
+ * not repeatable, so animations with a frame track run the original alone. */
+int anim_writes_texture_anim_eval(GuestRange *out, int max)
+{
+    const TextureAnim *a = GUEST(const TextureAnim, g_ecx);
+    if (a->frame.count)
+        return -1;
+    int n = add_write_range(out, max, 0, guest_arg(4) + 0x08u, 0x64u);
+    return add_write_range(out, max, n, guest_arg(3), CURSORS * 2u);
+}

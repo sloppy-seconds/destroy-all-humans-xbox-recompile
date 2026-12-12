@@ -68,24 +68,25 @@ int weapons_writes_spin_angles(GuestRange *out, int max)
 
 /* ---------------------------------------------------------------- small records */
 
-/* Nine 16-bit fields that start at 1. */
-typedef struct { uint16_t value[9]; } NineCounters;
+/* A texture animation's nine track cursors (anim.c texture_anim_eval): the
+ * key index each track's search resumes from; 1 is the start. */
+typedef struct { uint16_t value[9]; } AnimCursors;
 
-/* 0x00093260: set all nine to 1, last first. */
-static void nine_counters_reset(NineCounters *c)
+/* 0x00093260: rewind all nine to the start, last first. */
+static void anim_cursors_reset(AnimCursors *c)
 {
     for (int i = 8; i >= 0; i--)
         c->value[i] = 1;
 }
 
-void weapons_glue_nine_counters_reset(void)
+void weapons_glue_anim_cursors_reset(void)
 {
-    nine_counters_reset(GUEST(NineCounters, g_ecx));
+    anim_cursors_reset(GUEST(AnimCursors, g_ecx));
     g_eax = 1;                           /* residue */
     guest_return(0);
 }
 
-int weapons_writes_nine_counters(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(NineCounters)); }
+int weapons_writes_anim_cursors(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(AnimCursors)); }
 
 /* A 37-byte record: nine dwords and a byte. */
 #define RECORD37_BYTES 0x25u
