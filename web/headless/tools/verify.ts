@@ -1,4 +1,7 @@
 // npm run verify [-- --group sites/<g>] [--frames N] [--boot-frames N] [--save 004-00N.bin]
+//   [--boot-route tools/routes/<r>.txt --boot-route-group shell/main --boot-route-at L]
+//   pad 1 plays a route in the boot from that group's entry (route loop L there)
+//   [--saves <dir>]  the save slots from the player's saves (004-00N.bin under dir)
 //   [--route tools/routes/<r>.txt --route-at L]  pad 1 plays the route; the mission's
 //   frame 0 is route loop L (the game's Lua trace gives it: the R line after the
 //   group switch)
@@ -15,10 +18,10 @@
 // no real VM it prints SKIP and exits 0: MockVM cannot run Lua.
 // Prints counts only. The full call log and the error texts (which quote script
 // names) go to game_files/headless/ (gitignored).
-import { existsSync, mkdirSync, readFileSync, writeFileSync, createWriteStream, openSync, readSync, closeSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, createWriteStream, openSync, readSync, closeSync, readdirSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DirScriptSource } from "../src/scripts-node.ts";
-import { parseRoute } from "../src/systems/input.ts";
+import { parseRoute, NEUTRAL } from "../src/systems/input.ts";
 import { Engine, type CallRecord } from "../src/engine.ts";
 import type { Value, VM } from "../src/vm.ts";
 import { openGroup } from "../../assets/src/node.ts";
@@ -91,9 +94,25 @@ async function main(): Promise<number> {
     const route = opt("route", "");
     const at = Number(opt("route-at", "0"));
     const play = route && label.startsWith("3") ? parseRoute(readFileSync(route, "utf8")) : undefined;
+    // the boot: pad 1 plays --boot-route from the entry of --boot-route-group, at the
+    // route loop the game was at when it entered that group (its Lua trace's R line)
+    const bootRoute = opt("boot-route", "");
+    const bootPlay = bootRoute && label.startsWith("2") ? parseRoute(readFileSync(bootRoute, "utf8")) : undefined;
+    const bootGroup = opt("boot-route-group", "shell/main").toLowerCase();
+    const bootAt = Number(opt("boot-route-at", "813"));
+    let seenGroup: string | undefined, enteredAt = 0;
+    let current: Engine | undefined;            // set once constructed: Input asks at frame 0, from the constructor
+    const bootPad = bootPlay ? (port: number, frame: number) => {
+      const g = current?.group;
+      if (g !== seenGroup) { seenGroup = g; enteredAt = frame; }
+      if (port !== 0) return undefined;
+      // connected from the start (Input decides that at frame 0), idle until the group
+      if (!seenGroup?.toLowerCase().startsWith(bootGroup)) return NEUTRAL;
+      return bootPlay(bootAt + frame - enteredAt);
+    } : undefined;
     const engine = new Engine({
       createVM: vmf, scripts,
-      pad: play ? (port, frame) => (port === 0 ? play(at + frame) : undefined) : undefined,
+      pad: play ? (port, frame) => (port === 0 ? play(at + frame) : undefined) : bootPad,
       regions: (g) => regionsOf.get(g),
       cinematicLength: cinLength,
       movieFrames: (path) => {
@@ -106,6 +125,21 @@ async function main(): Promise<number> {
       },
       logger: (r: CallRecord) => log.write(JSON.stringify({ ...r, args: r.args.map(summarize) }) + "\n"),
     });
+    current = engine;
+    // --saves <dir>: the save slots from the player's own saves (found anywhere under dir)
+    const savesDir = opt("saves", "");
+    if (savesDir) {
+      const files: (Uint8Array | undefined)[] = [];
+      const walk = (d: string) => {
+        for (const e of readdirSync(d, { withFileTypes: true })) {
+          if (e.isDirectory()) walk(`${d}/${e.name}`);
+          const m = /^004-00([0-2])\.bin$/i.exec(e.name);
+          if (m && e.isFile()) files[Number(m[1])] = readFileSync(`${d}/${e.name}`);
+        }
+      };
+      walk(savesDir);
+      engine.progress.loadSlots(files);
+    }
     const save = opt("save", "");
     if (save && label.startsWith("3")) engine.progress.loadSaveFile(readFileSync(save));
     let switches = 0;

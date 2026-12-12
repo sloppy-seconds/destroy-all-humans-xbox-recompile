@@ -134,6 +134,20 @@ export class Progress implements System {
     this.deserialize(f.subarray(32, 32 + BLOCK_SIZE));
   }
 
+  /** The slot records from the player's save files, one per slot (0-based; the
+   *  game's files are named 004-00N.bin): a file of the save size is "used" with its
+   *  header's a, b and time, a missing one "empty". Signatures are not checked, so
+   *  nothing is "corrupt" here. */
+  loadSlots(files: readonly (Uint8Array | undefined)[]): void {
+    for (let i = 0; i < SLOTS; i++) {
+      const f = files[i];
+      if (!f) { this.slots[i] = { state: SLOT_EMPTY, a: 0, b: 0, time: 0 }; continue; }
+      if (f.length !== 0x2264) { this.slots[i] = { state: SLOT_CORRUPT, a: 0, b: 0, time: 0 }; continue; }
+      const dv = new DataView(f.buffer, f.byteOffset, f.byteLength);
+      this.slots[i] = { state: SLOT_USED, a: dv.getInt32(0, true), b: dv.getInt32(4, true), time: dv.getUint32(8, true) };
+    }
+  }
+
   formatDate(time: number): string {
     const d = new Date(time * 1000);
     const p = (n: number) => String(n).padStart(2, "0");
