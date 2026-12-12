@@ -299,6 +299,11 @@ grep -c 'Warning:' $OUT/log
   to that directory.
 - `DAH_COVERAGE` writes `VA<TAB>calls` for every routine the run called; feed it to
   `tools/routine_plan.py --coverage <file>` to refresh the `route calls` column.
+- `DAH_LUA_EVAL=<loop>:<file>;...` (src/dah_lua_eval.c) runs a Lua chunk in the level's
+  script state when the route clock reaches `<loop>`: the way to reach a routine that only a
+  script call triggers (e.g. `tools/routes/lua/health_*.lua`, scheduled by
+  `tools/routes/farm_jetpack_health.eval`). Chunks are inputs like the route: commit them,
+  and use only engine binding names in them.
 - `DAH_READABLE_ONLY=0xA,0xB` restricts the harness to those routines (the others run the
   generated code).
 - Always state the window with the result ("0 mismatches, 1.2 M calls, 300 s farm route").
