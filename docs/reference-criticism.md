@@ -103,3 +103,22 @@ been looked up yet. Two tells that the answer is written down somewhere: a probe
 returns something physically impossible — a store to a writable page that reads
 back zero — or the symptom is one a title would only hit if the runtime were doing
 something it knows not to do.
+
+## Toolkit docs per symptom (moved from AGENTS.md)
+
+| doc | would have answered |
+| --- | --- |
+| `technical/lessons-learned.md` | read before any GPU or kernel work |
+| `technical/d3d8ltcg-device-context.md` | the fence wait (`D3D_BlockOnTime`) is meant to be **replaced**, not wrapped; bounded at 250 ms |
+| `technical/pushbuffer-executor.md` | fence and semaphore, `set_semaphore_target`, the contiguous window |
+| `technical/register-model.md` | where NV2A register state actually lives |
+| `technical/memory-layout.md` | apertures, mirrors, the contiguous window |
+| `technical/xemu-debugging.md` | hardware watchpoints against real hardware |
+| `xbox_memory_layout.c` tables | `NV2A_ACK` / `NV2A_IDLE` / PFIFO `DMA_PUT→GET`: the sanctioned fix for a GPU handshake spin |
+
+## Audio counters (moved from AGENTS.md)
+
+**Audio counters:** `RECOMP_AUDIO_HOST=1` (or `RECOMP_APU_TRACE`) prints
+`[AUDIO-HOST]` once a second. Those fields are **cumulative** — read the delta
+between lines, never a single snapshot. `pending_ms` negative means the device
+still has data; positive and climbing means it is running dry.

@@ -91,6 +91,12 @@ my_xbox_game/
 12. **Check the reference before writing a probe, in this order:** toolkit docs →
     toolkit env switches → handshake tables → `references/xemu-src` →
     xboxdevwiki. Detail and reliability notes: `docs/reference-criticism.md`.
+13. **Never give a port an input you made up.** Every value a translated routine
+    consumes comes from the game: its producer ported (readable C verified, then TS
+    from the C) or the disc read as the game reads it. No defaults, no "always true",
+    no approximation, no probe-inferred behaviour shipped as the port. Producer not
+    ported: stop and plan it (`docs/mind-read-fidelity-plan.md`). Replaying the game's
+    recorded inputs is sound; a page running a port on its own world is not.
 
 ## Debugging — before you write a probe
 
@@ -123,9 +129,8 @@ RECOMP_WATCHDOG_SECS=20 ./build/dah_recomp
 anything is stuck, then `_exit(3)`s the process. Its dump is a snapshot at N s, and
 any run with it set ends at N s, so set it longer than the hang takes to appear and
 never leave it on a measurement run (one session read three 20 s snapshots as hangs).
-One run names the register being spun on. A whole session spent ~50 retractions
-histogramming an aperture offset this would have named immediately, then built
-three fixes at the wrong layer for it.
+One run names the register being spun on; a session that skipped it built three
+fixes at the wrong layer.
 
 **Find the data-driven extension points.** Many handshakes are table-driven, and a
 table is invisible to both greps above:
@@ -146,22 +151,8 @@ handshake and it belongs in a table, not in `nv2a_mmio_read` or a write handler.
 Choosing the layer by instinct instead of by class produced three consecutive no-op
 fixes: each was correct at its layer and inert for that reason.
 
-**Audio counters:** `RECOMP_AUDIO_HOST=1` (or `RECOMP_APU_TRACE`) prints
-`[AUDIO-HOST]` once a second. Those fields are **cumulative** — read the delta
-between lines, never a single snapshot. `pending_ms` negative means the device
-still has data; positive and climbing means it is running dry.
-
-### Toolkit docs that would have answered it already
-
-| doc | would have answered |
-| --- | --- |
-| `technical/lessons-learned.md` | read before any GPU or kernel work |
-| `technical/d3d8ltcg-device-context.md` | the fence wait (`D3D_BlockOnTime`) is meant to be **replaced**, not wrapped; bounded at 250 ms |
-| `technical/pushbuffer-executor.md` | fence and semaphore, `set_semaphore_target`, the contiguous window |
-| `technical/register-model.md` | where NV2A register state actually lives |
-| `technical/memory-layout.md` | apertures, mirrors, the contiguous window |
-| `technical/xemu-debugging.md` | hardware watchpoints against real hardware |
-| `xbox_memory_layout.c` tables | `NV2A_ACK` / `NV2A_IDLE` / PFIFO `DMA_PUT→GET`: the sanctioned fix for a GPU handshake spin |
+**Toolkit docs per symptom** (which doc would have answered what), and the audio
+counters' reading: `docs/reference-criticism.md`.
 
 ## Running the game
 
