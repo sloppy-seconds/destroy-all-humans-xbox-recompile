@@ -884,3 +884,85 @@ void vecmath_glue_vec3_no_nan(void)
 }
 
 int vecmath_writes_arg0_byte(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(0); out[0].len = 1; return 1; }
+
+/* ================================================================ batch 3: the zap gun's maths */
+
+/* 0x000D49A0: a *= b, component by component (SSE). */
+static void vec4_mul_in_place(Vec4 *a, const Vec4 *b)
+{
+    a->x = a->x * b->x; a->y = b->y * a->y; a->z = b->z * a->z; a->w = b->w * a->w;
+}
+
+void vecmath_glue_vec4_mul_in_place(void)
+{
+    vec4_mul_in_place(GUEST(Vec4, g_ecx), GUEST(const Vec4, g_edx));
+    guest_return(0);
+}
+
+
+/* 0x000D4DF0: the 4-component dot product, summed from w down to x (x87). */
+static double vec4_dot_wzyx(const Vec4 *a, const Vec4 *b)
+{
+    /* ((aw bw + az bz) + ay by) + ax bx */
+    double s = x87_add(x87_mul(a->w, b->w), x87_mul(a->z, b->z));
+    s = x87_add(s, x87_mul(a->y, b->y));
+    return x87_add(s, x87_mul(a->x, b->x));
+}
+
+void vecmath_glue_vec4_dot_wzyx(void)
+{
+    double r = vec4_dot_wzyx(GUEST(const Vec4, g_ecx), GUEST(const Vec4, g_edx));
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+/* A matrix whose third and fourth rows (16 bytes apart, from +0x20) map a 2D
+ * point: x' = r2.x x + r2.y y + r2.w, y' = r3.x x + r3.y y + r3.w. */
+typedef struct {
+    uint8_t unknown_0x00[0x20];
+    Vec4    row2;                /* +0x20 */
+    Vec4    row3;                /* +0x30 */
+} Mat4Rows23;
+_Static_assert(offsetof(Mat4Rows23, row2) == 0x20, "Mat4Rows23.row2");
+_Static_assert(offsetof(Mat4Rows23, row3) == 0x30, "Mat4Rows23.row3");
+
+/* 0x000E5B00: map a 2D point through the matrix (SSE). */
+static Vec2 mat_map_point2(const Mat4Rows23 *m, const Vec2 *v)
+{
+    Vec2 r;
+    r.x = m->row2.y * v->y + m->row2.x * v->x + m->row2.w;
+    r.y = m->row3.y * v->y + m->row3.x * v->x + m->row3.w;
+    return r;
+}
+
+void vecmath_glue_mat_map_point2(void)
+{
+    uint32_t out = guest_arg(0), v = guest_arg(1);
+    *GUEST(Vec2, out) = mat_map_point2(GUEST(const Mat4Rows23, g_ecx), GUEST(const Vec2, v));
+    g_eax = v;                           /* residue: the point's address */
+    g_edx = out;
+    guest_return(8);
+}
+
+int vecmath_writes_arg0_vec2(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), sizeof(Vec2)); }
+
+/* 0x00093290: map a point in place through the matrix, if there is one. */
+static void mat_map_point2_in_place(const Mat4Rows23 *m, Vec2 *p)
+{
+    if (m)
+        *p = mat_map_point2(m, p);
+}
+
+void vecmath_glue_mat_map_point2_in_place(void)
+{
+    uint32_t m = g_ecx, p = g_edx;
+    mat_map_point2_in_place(m ? GUEST(const Mat4Rows23, m) : NULL, GUEST(Vec2, p));
+    if (m) {
+        g_eax = p;                       /* residue of the mapping call */
+        g_ecx = GUEST_U32(p);
+        g_edx = GUEST_U32(p + 4u);
+    }
+    guest_return(0);
+}
+
+int vecmath_writes_edx_vec2(GuestRange *out, int max) { return add_write_range(out, max, 0, g_edx, sizeof(Vec2)); }
