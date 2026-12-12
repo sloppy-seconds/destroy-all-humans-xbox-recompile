@@ -34,6 +34,7 @@ import { GuiInput } from "./systems/gui.ts";
 import { GuiDisplay } from "./systems/display.ts";
 import { Cinematics } from "./systems/cinematics.ts";
 import { Movies } from "./systems/movies.ts";
+import { StorageFlow } from "./systems/storage.ts";
 import { SoundCategories } from "./systems/sound.ts";
 import { Driver } from "./systems/driver.ts";
 
@@ -113,6 +114,8 @@ export class Engine implements Host {
   readonly display: GuiDisplay;
   readonly cin: Cinematics;
   readonly movies: Movies;
+  /** the save screens' storage flow (systems/storage.ts) */
+  readonly storage = new StorageFlow();
   readonly sound = new SoundCategories();
   readonly driver: Driver;
   readonly systems: System[];
@@ -151,6 +154,9 @@ export class Engine implements Host {
     this.cin.lengthOf = (n) => (this.group === undefined ? undefined : this.opts.cinematicLength?.(this.group, n));
     this.gui = new GuiInput(this, () => this.player.focus, () => Math.floor(this.time * 1000),
       () => this.input.devices.flatMap((d) => d.events), this.display);
+    this.storage.slotFile = (slot) => this.progress.slotFiles[slot];
+    this.storage.onLoad = (f) => this.progress.loadSaveFile(f);
+    this.gui.storage = this.storage;
     this.tags = new Tags(() => this.frame);
     this.driver = new Driver({
       resolveGroup: (arg) => groupOf(arg, this.opts.scripts.groups()),

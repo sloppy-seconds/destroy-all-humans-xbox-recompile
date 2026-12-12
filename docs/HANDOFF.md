@@ -1,3 +1,30 @@
+# Status (2026-12-12, later): the front end in the headless engine -- intro, title, Load Game
+
+**Read this section first.** Branch `feat/typescript`.
+
+- Movies: `web/render` plays the disc's Bink files in the page (unbikit, pure TS;
+  `src/movie*.ts`); headless `systems/movies.ts` answers `movie.IsPlaying` from each
+  file's frame count (the game polls once per movie frame). Readable C: `movie.c`.
+- Headless verify can drive the front end: `--boot-route R --boot-route-group
+  shell/main --boot-route-at 813` (the pad is neutral before that group) and
+  `--saves <dir>` (the player's save files fill the slots; runtime input only).
+- The save screens' native GUI class (vtable `0x22AD38`; names `0x063580`, event
+  `0x063510`, poll `0x063320`) drives a storage flow whose status record comes from
+  `0x0898E0`. TS: `systems/storage.ts` + the class in `systems/gui.ts`; readable C:
+  `progression.c` (calls script hooks, so shadow declines it: checked with
+  `DAH_READABLE=on` -- same hook sequence on `farm_from_title`, 300 s; a negative
+  control answering "abort" diverged at the first step and the load retried).
+  Records measured with a probe on `0x0898E0`: Boot and Index finish at the next
+  poll, result 1; a load works for 3.2-4.0 s (800 ms polls) then finishes. Save and
+  the player questions are not on a traced route (modelled minimally).
+- Result: `npm run verify -- --boot-frames 2300 --boot-route
+  ../../tools/routes/farm_from_title.txt --saves <UDATA>` reaches the farm from the
+  title through Load Game with 0 Lua errors; the farm's first 3000 calls match the
+  game's in order (`lua_trace_compare.py --group 4`).
+- Next: New Game (`tools/run_newgame.sh`'s keys as a route); the intro's input
+  (START during the movies) and its timing; hook `movie.FullScreen` to the page
+  player. Pre-existing: `3-mission` fails at ignition (2 Lua errors) -- not new.
+
 # Status (2026-12-12): gameplay -- health, weapons, damage, the zap gun's arc
 
 **Read this section first.** Branch `feat/typescript`, all committed. Each readable

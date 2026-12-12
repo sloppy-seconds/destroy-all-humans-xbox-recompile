@@ -28,6 +28,8 @@ export class Progress implements System {
   info = { a: 0, b: 0, time: 0 };
   /** the 16-byte slot records at [0x249AE0] */
   readonly slots: Slot[] = Array.from({ length: SLOTS }, () => ({ state: SLOT_EMPTY, a: 0, b: 0, time: 0 }));
+  /** the slots' save files (loadSlots), for the storage flow's Load */
+  readonly slotFiles: (Uint8Array | undefined)[] = [];
   /** nonvolatile XC_FACTORY_GAME_REGION; picks the date order (0x0D8340) */
   region = 1;
 
@@ -141,6 +143,7 @@ export class Progress implements System {
   loadSlots(files: readonly (Uint8Array | undefined)[]): void {
     for (let i = 0; i < SLOTS; i++) {
       const f = files[i];
+      this.slotFiles[i] = f && f.length === 0x2264 ? f : undefined;
       if (!f) { this.slots[i] = { state: SLOT_EMPTY, a: 0, b: 0, time: 0 }; continue; }
       if (f.length !== 0x2264) { this.slots[i] = { state: SLOT_CORRUPT, a: 0, b: 0, time: 0 }; continue; }
       const dv = new DataView(f.buffer, f.byteOffset, f.byteLength);

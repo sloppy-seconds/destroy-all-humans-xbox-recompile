@@ -49,6 +49,7 @@ import { num, str, type Host, type Impl, type System } from "../system.ts";
 import type { PadEvent } from "./input.ts";
 import { FOCUS_SHIP } from "./player.ts";
 import type { GuiDisplay } from "./display.ts";
+import { KIND_QUESTION, KIND_BOOT, KIND_LOAD, type StorageFlow } from "./storage.ts";
 
 export const ACTIVATE = 9, DEACTIVATE = 10, SET_FOCUS = 11, PUSH = 12, POP = 13, DISCARD = 14;
 export const PROCESS = 15, READ_BUTTON = 16, READ_AXIS = 17, ACTIVATED = 18, DEACTIVATED = 19, TIMER = 20;
@@ -66,6 +67,11 @@ export interface InputObject {
 
 interface Ev { type: number; index: number; port: number; handled: boolean }
 
+/** HUD::Progression's own state (+0x98 busy, +0x9C the next poll, +0xA0 the last message) */
+interface ProgressionState { busy: boolean; next: number; last: string | undefined | symbol }
+const NEVER = Symbol("no message yet");
+const STEP_NAMES: Record<number, string> = { 3: "Boot", 4: "Index", 5: "Save", 6: "Load" };
+
 export class GuiInput implements System {
   readonly name = "gui.input";
   root: InputObject | undefined;
@@ -80,6 +86,9 @@ export class GuiInput implements System {
   /** this frame's pad events, all ports */
   private readonly padEvents: () => readonly PadEvent[];
   private readonly display: GuiDisplay | undefined;
+  /** the storage flow HUD::Progression drives (storage.ts); none = its names do nothing */
+  storage: StorageFlow | undefined;
+  private readonly progression = new WeakMap<InputObject, ProgressionState>();
   constructor(host: Host, playerFocus: () => number, ms: () => number, padEvents: () => readonly PadEvent[],
     display?: GuiDisplay) {
     this.host = host; this.playerFocus = playerFocus; this.ms = ms; this.padEvents = padEvents;
@@ -158,9 +167,72 @@ export class GuiInput implements System {
     return o ? this.run(o, str(a[1]) ?? "", a.slice(2)) : [];
   }
 
+  private pstate(o: InputObject): ProgressionState {
+    let p = this.progression.get(o);
+    if (!p) { p = { busy: false, next: 0, last: NEVER }; this.progression.set(o, p); }
+    return p;
+  }
+
+  /** HUD::Progression's native names (0x063580); true when the name was one of them */
+  private progressionName(o: InputObject, crc: number, args: Value[]): boolean {
+    const st = this.storage, p = this.pstate(o), now = this.ms();
+    switch (crc) {
+      case 0xCD634517: st?.index(now); break;                                  // Index
+      case 0xCCB3995F: {                                                       // Load(slot 1..3)
+        const slot = Math.trunc(num(args[0]) ?? 0) - 1;
+        if (slot < 0 || slot >= 3) return true;                               // 0x089850 says no: not busy
+        st?.load(slot, now);
+        break;
+      }
+      case 0xCE8900E1: {                                                       // SetAnswer(1 | 2), not while busy
+        if (p.busy) return true;
+        const n = Math.trunc(num(args[0]) ?? 0);
+        if (n === 1 || n === 2) st?.answer(n - 1);
+        break;
+      }
+      case 0xD639420D: st?.boot(now); break;                                   // Boot
+      case 0xF786A569: st?.save(now); break;                                   // Save(kind, ...)
+      default: return false;
+    }
+    p.busy = true;
+    p.next = now;
+    return true;
+  }
+
+  /** a script function of `o` called by the engine with these arguments (0x0FDA50) */
+  private hook(o: InputObject, func: string, args: Value[]): void {
+    const f = this.host.vm.get(o.table, func);
+    if (!isFunc(f)) return;
+    this.running.push(o);
+    try { this.host.callLua(f, [this.gi(), o.table, ...args], 0, func); }
+    finally { this.running.pop(); }
+  }
+
+  /** 0x063320: one poll of the storage flow, from PROCESS once the poll is due (0x063510) */
+  private progressionStep(o: InputObject): void {
+    const st = this.storage;
+    if (!st) return;
+    const p = this.pstate(o), now = this.ms();
+    const r = st.status(now);
+    if (r.message !== p.last) this.hook(o, "UpdateDisplay", [r.message, r.number, r.text1, r.text2]);
+    p.last = r.message;
+    p.busy = true;
+    p.next = now + r.delay;
+    if (r.kind === KIND_QUESTION) {
+      p.busy = false;
+      this.hook(o, r.text2 !== undefined ? "FlowInput2" : "FlowInput1", []);
+    } else if (r.kind >= KIND_BOOT && r.kind <= KIND_LOAD) {
+      p.busy = false;
+      const word = r.result === 1 ? "Proceed" : "Abort";
+      this.hook(o, `Flow${STEP_NAMES[r.kind]}Complete`, [word]);
+      this.hook(o, `Flow${STEP_NAMES[r.kind]}${word}`, []);
+    }
+  }
+
   /** 0x0FD8F0: a native name first, else self.table[func](gui.input, self, ...) */
   run(o: InputObject, func: string, args: Value[]): Value[] {
     const crc = stringCrc(func) >>> 0;
+    if (o.type === "HUD::Progression" && this.progressionName(o, crc, args)) return [];
     switch (crc) {
       case 0x1F2EDF02: {                                   // Set(name | nil)
         const n = str(args[0]);
@@ -213,6 +285,10 @@ export class GuiInput implements System {
   /** 0x0FDFD0; returns whether the event was handled */
   private dispatch(o: InputObject, ev: Ev): boolean {
     const t = ev.type;
+    if (t === PROCESS && o.type === "HUD::Progression") {
+      const p = this.pstate(o);
+      if (p.busy && this.ms() >= p.next) this.progressionStep(o);
+    }
     const isHudMain = o.type === "HUD::Main";
     if (o.focus && (t === DEACTIVATE || t === READ_BUTTON || t === READ_AXIS || t < 9)) {
       const done = this.dispatch(o.focus, ev);
