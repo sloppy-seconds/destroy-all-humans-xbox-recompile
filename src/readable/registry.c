@@ -446,6 +446,7 @@ void sub_00063320(void); void sub_00063510(void); void sub_00063580(void);
 void progression_glue_step(void); void progression_glue_event(void); void progression_glue_name(void);
 int progression_writes_decline(GuestRange *, int);
 void sub_000A0120(void); void targeting_glue_candidate_ok(void); int targeting_writes_candidate_ok(GuestRange *, int);
+void sub_000A04E0(void); void targeting_glue_candidates_sort(void); int targeting_writes_candidates_sort(GuestRange *, int);
 void sub_00096CF0(void); void sounds_glue_pick_unplayed(void); int sounds_writes_pick_unplayed(GuestRange *, int);
 void sub_000D17F0(void); void sounds_glue_cue_pick(void); int sounds_writes_cue_pick(GuestRange *, int);
 void sub_00097200(void); void sounds_glue_thought_lookup(void); int sounds_writes_thought_lookup(GuestRange *, int);
@@ -1632,6 +1633,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00122850u, "movie_stop", sub_00122850, movie_glue_stop, RET_VOID, movie_writes_decline },
     { 0x00122B00u, "lua_movie_stop", sub_00122B00, movie_glue_lua_stop, RET_INT, movie_writes_decline },
     { 0x000A0120u, "lock_candidate_ok", sub_000A0120, targeting_glue_candidate_ok, RET_AL, targeting_writes_candidate_ok },
+    { 0x000A04E0u, "candidates_sort", sub_000A04E0, targeting_glue_candidates_sort, RET_VOID, targeting_writes_candidates_sort },
     { 0x00096CF0u, "pick_unplayed", sub_00096CF0, sounds_glue_pick_unplayed, RET_INT, sounds_writes_pick_unplayed },
     { 0x000D17F0u, "cue_pick", sub_000D17F0, sounds_glue_cue_pick, RET_INT, sounds_writes_cue_pick },
     { 0x00097200u, "thought_lookup", sub_00097200, sounds_glue_thought_lookup, RET_AL, sounds_writes_thought_lookup },

@@ -141,7 +141,7 @@ export class Targeting {
     for (const c of candidates) {
       if (!candidateOk(view, c, p)) continue;
       const s = screenScore(view, c, p);
-      if (s > bestScore) { best = c; bestScore = s; }
+      if (s > bestScore) { best = c; bestScore = s; }   // as the list's sort (0x0A04E0): the first of equals
     }
     this.target = best;
     if (lt && best) this.locked = true;

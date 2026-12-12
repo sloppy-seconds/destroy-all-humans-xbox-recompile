@@ -206,3 +206,60 @@ int targeting_writes_candidate_ok(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, GUEST_U32(g_esp + 0x14u), 1);
 }
+
+/* ---- the candidate lists' sort ----
+ *
+ * The per-frame target update (0x000A0AB0) keeps its candidates in circular,
+ * doubly-linked lists whose header is also the end marker: header { first,
+ * last, count }, node { next, prev, key (float) ... }. The key is the
+ * candidate's score. */
+typedef struct {
+    uint32_t next;        /* +0x00 */
+    uint32_t prev;        /* +0x04 */
+    float    key;         /* +0x08 (a node); the count, in the header */
+} ListLink;
+
+/* take `n` out of its list and put it in front of `before` */
+static void move_before(uint32_t n, uint32_t before)
+{
+    ListLink *N = GUEST(ListLink, n), *B = GUEST(ListLink, before);
+    GUEST(ListLink, N->next)->prev = N->prev;
+    GUEST(ListLink, N->prev)->next = N->next;
+    N->prev = B->prev;
+    N->next = before;
+    GUEST(ListLink, B->prev)->next = n;
+    B->prev = n;
+}
+
+/* 0x000A04E0 -- sort the list by key, highest first: a selection sort that
+ * moves each pass's highest node to the front of the unsorted part. The first
+ * of equal keys wins, and a NaN never does. */
+static void candidates_sort(uint32_t list)
+{
+    uint32_t first = GUEST(ListLink, list)->next;
+    for (int32_t sorted = 0; (int32_t)GUEST_U32(list + 8u) - sorted > 1; sorted++) {
+        uint32_t best = first;
+        for (uint32_t n = GUEST(ListLink, first)->next; n != list; n = GUEST(ListLink, n)->next)
+            if (GUEST(ListLink, n)->key > GUEST(ListLink, best)->key)
+                best = n;
+        if (best != first)
+            move_before(best, first);
+        first = GUEST(ListLink, best)->next;   /* moved: `first` again; else the next */
+    }
+}
+
+void targeting_glue_candidates_sort(void)
+{
+    candidates_sort(g_ecx);
+    guest_return(4);                         /* an argument it does not read */
+}
+
+/* every link: the header's and each node's next and prev */
+int targeting_writes_candidates_sort(GuestRange *out, int max)
+{
+    uint32_t list = g_ecx, count = GUEST_U32(list + 8u), n = GUEST_U32(list);
+    int k = add_write_range(out, max, 0, list, 8);
+    for (uint32_t i = 0; i < count && n != list && k >= 0; i++, n = GUEST_U32(n))
+        k = add_write_range(out, max, k, n, 8);
+    return k;
+}
