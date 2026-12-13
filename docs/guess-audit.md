@@ -77,4 +77,5 @@ storage's records).
 Each row becomes one of: port the producer (readable C verified, then TS), read the
 value from the disc where its offset is known (health, weapon: cheap), or a plan of its
 own where it is a whole system (character, camera, spawning, the cinematic player,
-audio). `docs/mind-read-fidelity-plan.md` already covers the targeting rows.
+audio: `docs/engine-systems-plan.md`). `docs/mind-read-fidelity-plan.md` already covers
+the targeting rows.

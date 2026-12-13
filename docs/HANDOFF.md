@@ -1,3 +1,21 @@
+# Status (2026-12-13, end): health/weapon from the disc; phase A read; system plans
+
+**Read this section first.** Branch `feat/typescript`.
+
+- **Step 1 done** (`6516ee8`): health comes from the player character record (readable C
+  `pool_from_range` `0x10E9E0`, shadow-verified 409 calls / 0 mismatches at 200 s);
+  weapon rates from the weapon record; no defaults (no record, no character). Left
+  items are in `docs/guess-audit.md`'s health/weapon rows (RNG seed, fall spread draw,
+  regeneration's readable C, `START_FRAMES` vs record `+0x6C`).
+- **Step 2, phase A: read, not ported** (`docs/mind-read-fidelity-plan.md`, "Phase A,
+  what the code says"): the frame's message order and dt, the pad's event path, and the
+  jump as message `0x96AE7AC4` posted by the movement object's own data-driven graph.
+  Next: the graph node that reads A, then what LT and menus do to it. The page's
+  direct jump stays listed as invented until then.
+- **Step 3 done**: `docs/engine-systems-plan.md` (character, camera, spawning, cinematic
+  player, audio), each with what is known, the reading order, verification and data.
+- Temporary probes used are in the scratchpad only; the tree's registry/CMake are clean.
+
 # Status (2026-12-13, latest): the lock and the scan abilities are ported; PK started
 
 **Read this section first.** Branch `feat/typescript`.
