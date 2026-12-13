@@ -17,7 +17,7 @@ Any agent or person can pick a routine, claim it, do it, verify it and mark it d
 coordinating beyond the claim. This file is the procedure; the checklist files are the
 inventory.
 
-12679 routines lifted · readable C: 637 verified (readability: R1 48, R2 379, R3? 227, from `tools/routine_grade.py --write`), 17 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3302, T2 995, T3 7028, T4 104 (generated 2026-12-14)
+12679 routines lifted · readable C: 637 verified (readability: R1 48, R2 379, R3? 229, from `tools/routine_grade.py --write`), 19 written, 1 claimed · game-side tiers (.text and other non-library sections): T1 3302, T2 995, T3 7028, T4 104 (generated 2026-12-14)
 
 ## The procedure for one routine
 
@@ -364,50 +364,50 @@ in `analysis/` and names we invent are fine.
 ## Starter picks
 
 Unclaimed T1/T2 routines in `.text` without a library name, that the coverage route calls,
-most direct callers first. Coverage from: `/var/tmp/dah-d24/coverage.tsv`, `/var/tmp/dah-d32/coverage.tsv`
+most direct callers first. Coverage from: `/var/tmp/dah-d24/coverage.tsv`
 
 | VA | tier | insns | callers | route calls | generated |
 |---|---|---:|---:|---:|---|
-| 0x000D6480 | T2 | 6 | 66 | 14,251,365 | [recomp_0020.c:12317](../../src/recomp/gen/recomp_0020.c#L12317) |
-| 0x00139AF0 | T1 | 37 | 65 | 85,875,171 | [recomp_0031.c:10212](../../src/recomp/gen/recomp_0031.c#L10212) |
-| 0x00018A40 | T1 | 2 | 63 | 1,024 | [recomp_0001.c:5235](../../src/recomp/gen/recomp_0001.c#L5235) |
-| 0x001390A0 | T1 | 1 | 53 | 303,760 | [recomp_0031.c:7676](../../src/recomp/gen/recomp_0031.c#L7676) |
-| 0x00104710 | T1 | 5 | 53 | 241,436 | [recomp_0025.c:9750](../../src/recomp/gen/recomp_0025.c#L9750) |
-| 0x001390F0 | T1 | 1 | 51 | 73,073 | [recomp_0031.c:7782](../../src/recomp/gen/recomp_0031.c#L7782) |
-| 0x001392C0 | T1 | 2 | 42 | 55,734 | [recomp_0031.c:8321](../../src/recomp/gen/recomp_0031.c#L8321) |
-| 0x00139120 | T1 | 1 | 41 | 158,857 | [recomp_0031.c:7826](../../src/recomp/gen/recomp_0031.c#L7826) |
-| 0x0001AFD0 | T2 | 26 | 40 | 402 | [recomp_0001.c:13326](../../src/recomp/gen/recomp_0001.c#L13326) |
-| 0x000CFB60 | T2 | 20 | 33 | 248 | [recomp_0019.c:25234](../../src/recomp/gen/recomp_0019.c#L25234) |
-| 0x00190BD0 | T1 | 15 | 27 | 954,228 | [recomp_0038.c:4711](../../src/recomp/gen/recomp_0038.c#L4711) |
-| 0x000A6F60 | T1 | 2 | 25 | 49,916 | [recomp_0015.c:24968](../../src/recomp/gen/recomp_0015.c#L24968) |
-| 0x001047C0 | T1 | 5 | 23 | 138,569 | [recomp_0025.c:10113](../../src/recomp/gen/recomp_0025.c#L10113) |
-| 0x00139D50 | T1 | 27 | 19 | 101,722 | [recomp_0031.c:10928](../../src/recomp/gen/recomp_0031.c#L10928) |
-| 0x000D83E0 | T2 | 12 | 14 | 103,190 | [recomp_0020.c:16379](../../src/recomp/gen/recomp_0020.c#L16379) |
-| 0x00190AD0 | T1 | 4 | 13 | 18,426 | [recomp_0038.c:4423](../../src/recomp/gen/recomp_0038.c#L4423) |
-| 0x00104720 | T1 | 5 | 13 | 30,658 | [recomp_0025.c:9783](../../src/recomp/gen/recomp_0025.c#L9783) |
-| 0x001391D0 | T1 | 1 | 12 | 84 | [recomp_0031.c:8006](../../src/recomp/gen/recomp_0031.c#L8006) |
-| 0x00035040 | T1 | 2 | 12 | 2 | [recomp_0004.c:5605](../../src/recomp/gen/recomp_0004.c#L5605) |
-| 0x000F86E0 | T1 | 2 | 12 | 1,052 | [recomp_0024.c:3990](../../src/recomp/gen/recomp_0024.c#L3990) |
-| 0x00081800 | T1 | 3 | 12 | 45,924 | [recomp_0011.c:25376](../../src/recomp/gen/recomp_0011.c#L25376) |
-| 0x0003A3A0 | T1 | 4 | 12 | 2 | [recomp_0004.c:21742](../../src/recomp/gen/recomp_0004.c#L21742) |
-| 0x00123CC0 | T2 | 52 | 12 | 68 | [recomp_0028.c:20840](../../src/recomp/gen/recomp_0028.c#L20840) |
-| 0x0008AD10 | T2 | 24 | 11 | 47,121 | [recomp_0012.c:29571](../../src/recomp/gen/recomp_0012.c#L29571) |
-| 0x00094D00 | T2 | 29 | 11 | 204 | [recomp_0013.c:27826](../../src/recomp/gen/recomp_0013.c#L27826) |
-| 0x001342B0 | T2 | 61 | 11 | 199,523 | [recomp_0030.c:18937](../../src/recomp/gen/recomp_0030.c#L18937) |
-| 0x00136220 | T2 | 66 | 10 | 140 | [recomp_0030.c:25019](../../src/recomp/gen/recomp_0030.c#L25019) |
-| 0x0012C4D0 | T1 | 2 | 9 | 90,332 | [recomp_0029.c:22011](../../src/recomp/gen/recomp_0029.c#L22011) |
-| 0x00181040 | T1 | 2 | 9 | 200 | [recomp_0036.c:22877](../../src/recomp/gen/recomp_0036.c#L22877) |
-| 0x00111540 | T1 | 5 | 9 | 2,719,228 | [recomp_0026.c:19590](../../src/recomp/gen/recomp_0026.c#L19590) |
-| 0x000BB0A0 | T1 | 26 | 9 | 122,320 | [recomp_0017.c:22272](../../src/recomp/gen/recomp_0017.c#L22272) |
-| 0x00139470 | T2 | 6 | 9 | 166,767 | [recomp_0031.c:8763](../../src/recomp/gen/recomp_0031.c#L8763) |
-| 0x001393F0 | T2 | 7 | 9 | 37,374 | [recomp_0031.c:8611](../../src/recomp/gen/recomp_0031.c#L8611) |
-| 0x0005BDE0 | T2 | 29 | 9 | 105,940 | [recomp_0007.c:34148](../../src/recomp/gen/recomp_0007.c#L34148) |
-| 0x000809D0 | T2 | 41 | 9 | 1,208 | [recomp_0011.c:22271](../../src/recomp/gen/recomp_0011.c#L22271) |
-| 0x0001E3A0 | T1 | 6 | 8 | 412 | [recomp_0001.c:23611](../../src/recomp/gen/recomp_0001.c#L23611) |
-| 0x00197470 | T1 | 11 | 8 | 993,244 | [recomp_0039.c:4601](../../src/recomp/gen/recomp_0039.c#L4601) |
-| 0x001046E0 | T2 | 12 | 8 | 1,507 | [recomp_0025.c:9661](../../src/recomp/gen/recomp_0025.c#L9661) |
-| 0x000D0190 | T2 | 20 | 8 | 68 | [recomp_0019.c:26428](../../src/recomp/gen/recomp_0019.c#L26428) |
-| 0x000E2800 | T2 | 21 | 8 | 456 | [recomp_0022.c:5981](../../src/recomp/gen/recomp_0022.c#L5981) |
+| 0x000D6480 | T2 | 6 | 66 | 7,006,487 | [recomp_0020.c:12317](../../src/recomp/gen/recomp_0020.c#L12317) |
+| 0x00139AF0 | T1 | 37 | 65 | 42,107,139 | [recomp_0031.c:10212](../../src/recomp/gen/recomp_0031.c#L10212) |
+| 0x00018A40 | T1 | 2 | 63 | 503 | [recomp_0001.c:5235](../../src/recomp/gen/recomp_0001.c#L5235) |
+| 0x001390A0 | T1 | 1 | 53 | 150,203 | [recomp_0031.c:7676](../../src/recomp/gen/recomp_0031.c#L7676) |
+| 0x00104710 | T1 | 5 | 53 | 118,052 | [recomp_0025.c:9750](../../src/recomp/gen/recomp_0025.c#L9750) |
+| 0x001390F0 | T1 | 1 | 51 | 36,656 | [recomp_0031.c:7782](../../src/recomp/gen/recomp_0031.c#L7782) |
+| 0x001392C0 | T1 | 2 | 42 | 27,673 | [recomp_0031.c:8321](../../src/recomp/gen/recomp_0031.c#L8321) |
+| 0x00139120 | T1 | 1 | 41 | 76,928 | [recomp_0031.c:7826](../../src/recomp/gen/recomp_0031.c#L7826) |
+| 0x0001AFD0 | T2 | 26 | 40 | 201 | [recomp_0001.c:13326](../../src/recomp/gen/recomp_0001.c#L13326) |
+| 0x000CFB60 | T2 | 20 | 33 | 124 | [recomp_0019.c:25234](../../src/recomp/gen/recomp_0019.c#L25234) |
+| 0x00190BD0 | T1 | 15 | 27 | 468,103 | [recomp_0038.c:4711](../../src/recomp/gen/recomp_0038.c#L4711) |
+| 0x000A6F60 | T1 | 2 | 25 | 22,187 | [recomp_0015.c:24968](../../src/recomp/gen/recomp_0015.c#L24968) |
+| 0x001047C0 | T1 | 5 | 23 | 67,779 | [recomp_0025.c:10113](../../src/recomp/gen/recomp_0025.c#L10113) |
+| 0x00139D50 | T1 | 27 | 19 | 49,941 | [recomp_0031.c:10928](../../src/recomp/gen/recomp_0031.c#L10928) |
+| 0x000D83E0 | T2 | 12 | 14 | 50,467 | [recomp_0020.c:16379](../../src/recomp/gen/recomp_0020.c#L16379) |
+| 0x00190AD0 | T1 | 4 | 13 | 9,213 | [recomp_0038.c:4423](../../src/recomp/gen/recomp_0038.c#L4423) |
+| 0x00104720 | T1 | 5 | 13 | 15,127 | [recomp_0025.c:9783](../../src/recomp/gen/recomp_0025.c#L9783) |
+| 0x001391D0 | T1 | 1 | 12 | 42 | [recomp_0031.c:8006](../../src/recomp/gen/recomp_0031.c#L8006) |
+| 0x00035040 | T1 | 2 | 12 | 1 | [recomp_0004.c:5605](../../src/recomp/gen/recomp_0004.c#L5605) |
+| 0x000F86E0 | T1 | 2 | 12 | 526 | [recomp_0024.c:3990](../../src/recomp/gen/recomp_0024.c#L3990) |
+| 0x00081800 | T1 | 3 | 12 | 22,655 | [recomp_0011.c:25376](../../src/recomp/gen/recomp_0011.c#L25376) |
+| 0x0003A3A0 | T1 | 4 | 12 | 1 | [recomp_0004.c:21742](../../src/recomp/gen/recomp_0004.c#L21742) |
+| 0x00123CC0 | T2 | 52 | 12 | 34 | [recomp_0028.c:20840](../../src/recomp/gen/recomp_0028.c#L20840) |
+| 0x0008AD10 | T2 | 24 | 11 | 21,085 | [recomp_0012.c:29571](../../src/recomp/gen/recomp_0012.c#L29571) |
+| 0x00094D00 | T2 | 29 | 11 | 102 | [recomp_0013.c:27826](../../src/recomp/gen/recomp_0013.c#L27826) |
+| 0x001342B0 | T2 | 61 | 11 | 97,418 | [recomp_0030.c:18937](../../src/recomp/gen/recomp_0030.c#L18937) |
+| 0x00136220 | T2 | 66 | 10 | 70 | [recomp_0030.c:25019](../../src/recomp/gen/recomp_0030.c#L25019) |
+| 0x0012C4D0 | T1 | 2 | 9 | 44,110 | [recomp_0029.c:22011](../../src/recomp/gen/recomp_0029.c#L22011) |
+| 0x00181040 | T1 | 2 | 9 | 100 | [recomp_0036.c:22877](../../src/recomp/gen/recomp_0036.c#L22877) |
+| 0x00111540 | T1 | 5 | 9 | 1,341,774 | [recomp_0026.c:19590](../../src/recomp/gen/recomp_0026.c#L19590) |
+| 0x000BB0A0 | T1 | 26 | 9 | 60,277 | [recomp_0017.c:22272](../../src/recomp/gen/recomp_0017.c#L22272) |
+| 0x00139470 | T2 | 6 | 9 | 81,846 | [recomp_0031.c:8763](../../src/recomp/gen/recomp_0031.c#L8763) |
+| 0x001393F0 | T2 | 7 | 9 | 18,550 | [recomp_0031.c:8611](../../src/recomp/gen/recomp_0031.c#L8611) |
+| 0x0005BDE0 | T2 | 29 | 9 | 51,888 | [recomp_0007.c:34148](../../src/recomp/gen/recomp_0007.c#L34148) |
+| 0x000809D0 | T2 | 41 | 9 | 596 | [recomp_0011.c:22271](../../src/recomp/gen/recomp_0011.c#L22271) |
+| 0x0001E3A0 | T1 | 6 | 8 | 206 | [recomp_0001.c:23611](../../src/recomp/gen/recomp_0001.c#L23611) |
+| 0x00197470 | T1 | 11 | 8 | 487,429 | [recomp_0039.c:4601](../../src/recomp/gen/recomp_0039.c#L4601) |
+| 0x001046E0 | T2 | 12 | 8 | 734 | [recomp_0025.c:9661](../../src/recomp/gen/recomp_0025.c#L9661) |
+| 0x000D0190 | T2 | 20 | 8 | 35 | [recomp_0019.c:26428](../../src/recomp/gen/recomp_0019.c#L26428) |
+| 0x000E2800 | T2 | 21 | 8 | 228 | [recomp_0022.c:5981](../../src/recomp/gen/recomp_0022.c#L5981) |
 
 ## Checklist files
 

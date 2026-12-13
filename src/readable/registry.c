@@ -453,6 +453,8 @@ void powers_glue_state_request(void); void powers_glue_state_tick(void); void po
 void movement_glue_jump_request(void); void movement_glue_message(void);
 int movement_writes_decline(GuestRange *, int);
 void movement_glue_state_sputter(void); void movement_glue_state_inactive(void);
+void movement_glue_state_hit(void); void movement_glue_state_closing(void);
+void sub_000503D0(void); void sub_000505E0(void);
 int movement_state_writes_decline(GuestRange *, int);
 void sub_0004F9E0(void); void sub_0004F800(void);
 void sub_00050300(void); void sub_000504E0(void);
@@ -1655,6 +1657,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x0004F800u, "movement_message", sub_0004F800, movement_glue_message, RET_VOID, movement_writes_decline },
     { 0x00050300u, "movement_state_sputter", sub_00050300, movement_glue_state_sputter, RET_VOID, movement_state_writes_decline },
     { 0x000504E0u, "movement_state_inactive", sub_000504E0, movement_glue_state_inactive, RET_VOID, movement_state_writes_decline },
+    { 0x000503D0u, "movement_state_hit", sub_000503D0, movement_glue_state_hit, RET_VOID, movement_state_writes_decline },
+    { 0x000505E0u, "movement_state_closing", sub_000505E0, movement_glue_state_closing, RET_VOID, movement_state_writes_decline },
     { 0x0004F6B0u, "state_request", sub_0004F6B0, powers_glue_state_request, RET_INT, powers_writes_state_request },
     { 0x000991A0u, "state_tick", sub_000991A0, powers_glue_state_tick, RET_VOID, powers_writes_decline },
     { 0x00097C90u, "begin_target", sub_00097C90, powers_glue_begin_target, RET_AL, powers_writes_decline },

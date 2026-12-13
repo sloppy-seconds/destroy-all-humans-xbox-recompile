@@ -57,7 +57,9 @@
 typedef struct {
     uint32_t states;        /* +0x00 array of state records, stride 0x10 */
     uint32_t count;         /* +0x04 */
-    uint32_t unknown_0x08;
+    uint32_t other_state;   /* +0x08 a state record too: 0x2475B8 (Active) was read
+                             * here while +0x0C held 0x2475C8 (Sputter). Which of the
+                             * two is previous and which is pending is not established. */
     uint32_t current;       /* +0x0C the current state's record; its crc is *[+0x0C] */
     uint32_t pending;       /* +0x10 where the lookup leaves a match */
 } StateMachine;
@@ -72,9 +74,9 @@ typedef struct {
     uint8_t unknown_0x2C[0x94];
     uint32_t character;     /* +0xC0 */
     uint8_t unknown_0xC4[0x08];
-    StateMachine fsm;       /* +0xCC */
-    uint32_t current_state; /* +0xD8 the current state's record */
+    StateMachine fsm;       /* +0xCC the state machine, embedded by value (16 bytes) */
     uint32_t unknown_0xDC;
+    uint32_t unknown_0xE0;
     float recharge;         /* +0xE4 the thrust supply, clamped to [0, 1] */
     float reaction;         /* +0xE8 the hit-reaction countdown, written by the damage handler */
     uint8_t unknown_0xEC[0x20];
@@ -97,6 +99,20 @@ typedef struct {
     uint32_t announce;    /* +0x6C */
 } MovementVtable;
 
+/* The object at the movement object's +0x28, and what it points at, as far as the
+ * closing state's Process reads them. What these two gates mean is not known;
+ * only which bits are read, and in which order. */
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t unknown_0x08;
+} Animated;
+
+typedef struct {
+    uint32_t unknown_0x00;
+    uint8_t unknown_0x04[0x1CC];
+    uint8_t unknown_0x1D0;
+} AnimState;
+
 #define MOVEMENT(va)    GUEST(Movement, va)
 #define CHARACTER(va)   GUEST(Character, va)
 #define VTABLE(m)       GUEST(MovementVtable, MOVEMENT(m)->vtable)
@@ -110,14 +126,39 @@ typedef struct {
 /* the states named above */
 #define ST_ACTIVE       0x65E86346u
 #define ST_INACTIVE     0xD08C8E0Bu
+#define ST_SPUTTER      0x0CFD2AF7u
+#define ST_CLOSED       0xF1BE7E52u
 #define ST_HIT          0xC164E438u
+
+/*
+ * The whole state table, which is worth writing down because it took three ways
+ * of finding it to agree on. The records are 16 bytes at 0x00247598, stride 0x10,
+ * as { name crc at +0x00, zero, handler at +0x08, zero }. The handler pointers
+ * are not in the image: a block at 0x001AE4B0 stores them there at startup, which
+ * is what makes the pairing static rather than inferred.
+ *
+ *   Closed    F1BE7E52  0x0004F7D0      Hit        C164E438  0x000503D0
+ *   Opening   279E961B  0x0004FFD0      Inactive   D08C8E0B  0x000504E0
+ *   Active    65E86346  0x00050120      closing    130F6F1E  0x000505E0
+ *   Sputter   0CFD2AF7  0x00050300
+ *
+ * The state pointer the movement object holds addresses the crc dword itself,
+ * so the handler is at [state + 8], not [state - 8]. Three independent checks
+ * agree with this: the farm_jetpack route addresses 0x00050300 only under
+ * Sputter, 0x000504E0 only under Inactive and 0x000505E0 only under closing,
+ * and each handler's own branches make sense for the state named here - the Hit
+ * handler, for instance, spends the reaction and then leaves, and never asks for
+ * Hit. Only Hit is unobserved: no route in tools/routes/ damages the player.
+ */
 
 /* guest routines these two call into */
 #define FN_STATE_REQ_VA   0x0004F6B0u  /* ecx = fsm: find a state by crc, make it pending */
 #define FN_STATE_TICK_VA  0x000991A0u  /* ecx = fsm: leave / enter / update */
 #define FN_STATE_TAIL_VA  0x0004F5C0u  /* ecx = movement object: runs after a handled message */
 #define FN_PLAY_CLIP_VA   0x00108EA0u  /* ecx = the object's +0x28: start a clip by name crc */
+#define FN_ANIM_PROGRESS_VA 0x00028220u  /* ecx = movement object, 1 zero arg: a float in ST0 */
 #define F_EPS4_VA         0x00229974u  /* 1e-4f */
+#define F_ONE_VA          0x00225C28u  /* 1.0f */
 
 static float gf(uint32_t va) { return *GUEST(float, va); }
 
@@ -159,9 +200,13 @@ static void play_clip(uint32_t m, uint32_t crc)
 }
 
 /* The current state's crc, or 0 when there is no current state. */
+/* The current state's name crc: fsm+0x0C holds a record from the static table at
+ * 0x002475A8, whose first dword is the crc. Read it through the fsm - a field
+ * placed after the embedded StateMachine is at +0xDC, not +0xD8, and reading
+ * there silently returns 0 because the struct, not the game, is what is wrong. */
 static uint32_t current_state(uint32_t m)
 {
-    const uint32_t rec = MOVEMENT(m)->current_state;
+    const uint32_t rec = MOVEMENT(m)->fsm.current;
     return rec ? *GUEST(uint32_t, rec) : 0u;
 }
 
@@ -174,6 +219,18 @@ static bool reaction_running(uint32_t m)
 {
     return gf(m + offsetof(Movement, reaction)) > gf(F_EPS4_VA)
         && gf(CHARACTER(MOVEMENT(m)->character)->reaction_allowed) > gf(F_EPS4_VA);
+}
+
+/*
+ * The same two values, compared the other way by 0x000503D0: there both must be
+ * strictly *below* 1e-4 for the body to run. That is not the negation of
+ * reaction_running - they differ at exactly 1e-4, and on a NaN - so it is kept
+ * separate rather than folded in.
+ */
+static bool reaction_clear(uint32_t m)
+{
+    return gf(m + offsetof(Movement, reaction)) < gf(F_EPS4_VA)
+        && gf(CHARACTER(MOVEMENT(m)->character)->reaction_allowed) < gf(F_EPS4_VA);
 }
 
 /*
@@ -246,6 +303,83 @@ void movement_state_inactive(uint32_t m, uint32_t msg)
 
 /* ---- glue ---- */
 
+/*
+ * 0x000503D0 - the Hit state's handler.
+ *
+ * Enter announces 0xA5FE6D7D and starts the clip named "Inactive"; Exit
+ * announces 0x38BF67D7. Process does nothing while a hit reaction is running -
+ * that is what being hit *is* - and only once both reaction values have dropped
+ * strictly below 1e-4 does it leave: to Sputter if the jump is held, to Active
+ * if it is merely requested, to Inactive otherwise. It never asks for Hit, which
+ * is what the state table below predicts for the Hit state's own handler.
+ */
+void movement_state_hit(uint32_t m, uint32_t msg)
+{
+    if (msg == MSG_ENTER) {
+        announce(m, 0xA5FE6D7Du);
+        play_clip(m, ST_INACTIVE);
+        return;
+    }
+    if (msg == MSG_EXIT) {
+        announce(m, 0x38BF67D7u);
+        return;
+    }
+    if (msg != MSG_PROCESS)
+        return;
+
+    if (reaction_clear(m)) {
+        const Movement *const mv = MOVEMENT(m);
+        if (mv->jump_held) {
+            if (current_state(m) != ST_SPUTTER)
+                state_request(FSM(m), m, ST_SPUTTER);
+        } else if (mv->jump_requested) {
+            if (current_state(m) != ST_ACTIVE)
+                state_request(FSM(m), m, ST_ACTIVE);
+        } else if (current_state(m) != ST_INACTIVE) {
+            state_request(FSM(m), m, ST_INACTIVE);
+        }
+    }
+    state_tail(m);
+}
+
+/*
+ * 0x000505E0 - the closing state's handler.
+ *
+ * Enter announces 0x79CF1E13 and starts the clip 0x267D4D75; Exit is not handled
+ * at all. Process waits: if the animation object has something loaded and its
+ * +0x1D0 gate is set, it asks 0x00028220 for a progress value and stays put
+ * while that is below 1.0. Once it reaches 1.0 - or when there is nothing to
+ * wait for - it asks for Closed. This is the only one of the four that does not
+ * run the tail call.
+ */
+void movement_state_closing(uint32_t m, uint32_t msg)
+{
+    if (msg == MSG_ENTER) {
+        announce(m, 0x79CF1E13u);
+        play_clip(m, 0x267D4D75u);
+        return;
+    }
+    if (msg != MSG_PROCESS)
+        return;
+
+    const uint32_t anim = MOVEMENT(m)->animated;
+    const uint32_t st = GUEST(Animated, anim)->unknown_0x08;
+    if (st) {
+        const AnimState *const as = GUEST(AnimState, st);
+        if (as->unknown_0x1D0 && as->unknown_0x00) {
+            const uint32_t zero = 0u;
+            guest_thiscall(FN_ANIM_PROGRESS_VA, m, 1, &zero);
+            /* The original tests the FPU's C0 flag, which is set for "less" *and*
+             * for "unordered", so a NaN stays in the state too. `!(x >= 1.0)` is
+             * the form that keeps that; `x < 1.0` would let a NaN through. */
+            if (!((float)guest_pop_st0() >= gf(F_ONE_VA)))
+                return;
+        }
+    }
+    if (current_state(m) != ST_CLOSED)
+        state_request(FSM(m), m, ST_CLOSED);
+}
+
 void movement_glue_state_sputter(void)
 {
     movement_state_sputter(g_ecx, guest_arg(0));
@@ -255,6 +389,18 @@ void movement_glue_state_sputter(void)
 void movement_glue_state_inactive(void)
 {
     movement_state_inactive(g_ecx, guest_arg(0));
+    guest_return(8);
+}
+
+void movement_glue_state_hit(void)
+{
+    movement_state_hit(g_ecx, guest_arg(0));
+    guest_return(8);
+}
+
+void movement_glue_state_closing(void)
+{
+    movement_state_closing(g_ecx, guest_arg(0));
     guest_return(8);
 }
 
