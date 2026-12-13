@@ -76,6 +76,18 @@ the jump speed at type `+0x1D4`) on it.
   1) and `0xE1B15FBA` clears it, both unless `+0x10E` (disabled) is set.
 - Its states' updates (`0x50120`, `0x50300`) start the flight states `65E86346` /
   `0CFD2AF7` from `+0x10C`, `+0x10D`, `+0xE4`.
+  **Corrected later, and the labels in this paragraph are the wrong ones.** The state
+  crcs have names: the disc stores them as crcs with no reverse table, so they were
+  recovered by running the game's own `string_crc` over the Lua scripts, the system
+  dictionary and every identifier-shaped string in the image. `65E86346` is
+  **Active**, `0CFD2AF7` is **Sputter**, `279E961B` is **Opening**, `F1BE7E52` is
+  **Closed**, `D08C8E0B` is **Inactive**, `C164E438` is **Hit**, `130F6F1E` is
+  **closing**; the messages are **Enter** `9E7EDF34`, **Process** `BDF7C019`, **Exit**
+  `37EC8C25`, **Simulate** `D2EB1B81`, **Recharge** `CFB61F0B`, **Animate** `FAA22138`.
+  So this is the jetpack's lifecycle with a damage reaction in it, not a
+  ground/jump/flight/hover/swim machine, and `0x50300` is Sputter's handler (measured,
+  not guessed: it is only ever addressed while the current state is `0CFD2AF7`).
+  `src/readable/movement_states.c` has the detail.
 - `C164E438` is the hit reaction: the damage handler `0x7E8B0` writes the type's
   `+0x268` to `+0xE8` through `0x4F7A0`.
 - The jump message is posted (`0x108B90` → `0x111470` → `0x107790`) by the movement
@@ -105,28 +117,126 @@ The scripts' input messages (`0x1E8B523C`, from the Lua binding dispatcher `0x83
 (vtable `0x22F7D8`), which forwards every message to the active slot ability, then the
 other slots (`0x9F1CC`). They were not seen to carry a jump.
 
-**Next, in order** (the user asked for these four steps; none is started beyond the
-reading above):
-1. **Find what reads A.**
-   - Confirm `0xCC970` is the animation layer update: log a layer's time, rate and
-     clip id per frame around loop 3046 on `farm_jetpack`, and the event that
-     `0xCBB30` turns into the post.
-   - Then find who **starts** the clip on that layer: wrap the writers of the
-     layer's first word / clip id, and stack-walk on the press frame. Their caller
-     chain up from the pad is the routing.
-   - Expect a mapping from a button to an action somewhere between the pad layer
-     (`0xFFE50`, the receiver stack at `[0x258548]`) and the clip start.
-2. **Find why LT+A and menus should block it.**
-   - On `farm_scan_cows` (A held under LT: the game does not jump), see whether
-     the clip never starts, or the message is posted and refused (`+0x10E`).
-   - In a menu, see which receiver holds the top of `[0x258548]`.
-3. **Readable C, verified:**
-   - `0x4F800`'s jump branch (small; shadow on `farm_jetpack`);
-   - whatever step 1 shows starts the clip;
-   - then the animation layer update and event emission (`0xCC970`, `0xCCD90`,
-     `0xCBB30`). That is likely a sizeable system (the clip format, sampling): give
-     it its own plan once its size is known. Shared with `docs/engine-systems-plan.md`
-     section 1 (the character).
+**Steps 1 and 2, answered (read 2026-12-13, wrapper probes + `DAH_LUA_TRACE`).**
+
+*Nothing in the movement code reads the pad.* A becomes a GUI input event and a Lua
+script decides what it means. The whole chain, on `farm_jetpack` (press at loop 3006):
+
+1. `0xFF340` queues the press (code 2) for pad 0.
+2. The bus pump `0xFDAC0` hands it to the GUI dispatcher `0xFE340` (message `0xCE90E478`).
+3. The GUI input tree is asked in order and the first handler returning true consumes
+   it: `main.alien.abilityselector`, `main.alien`, `main`, root. `DAH_LUA_TRACE`'s `U`
+   line is this step: `U 3777 0x062FF2 82F44DD0 alien 1 2 0 0 1` (type 2 = BUTTON_PRESS,
+   button 0 = A, handled 1).
+4. `gui.i.main.alien`'s `Handler` matches `event == BUTTON_PRESS and id == cfgInput.jump`
+   (`cfgInput.jump = gui.input.XBOX_A`) and calls `siteMovement.Jump()`, which is
+   `player.SetMoveState(ref, MoveState.TAKEOFF)` — `150`.
+5. The binding: `0x83A50` on crc `0x379016DA` (`C 3777 0x083A50 0x379016DA 2`) → `0x817E0`
+   → the controller's vtable `+0x4C` (`0x82360`, `a0 = 150`, `a1 = -2`) → `0x74A00` →
+   `0x74530` → `0x74130` → the movement controller's `0x549A0` with message type
+   `0x9E7EDF34` → its vtable `+0x9C`, `0x4F9E0`.
+6. `0x4F9E0` asks the state machine for `0x279E961B`; that state's enter (`0x5000A`) plays
+   the takeoff clip `0xD02E3793` (`0x108EA0`, loop 3007), and the airborne clip
+   `0x023642AA` with flags 3.
+7. Partway through the takeoff clip an **event key** fires: the animation layer pass
+   (`0x115F0` → `0xCCD90` → `0xCC970` → `0xCBB30`) posts `0x96AE7AC4` / `0x9894BB9B`
+   (loop 3046), which `0x4F800` turns into "jump held" (`+0x10C` = 1). So the earlier
+   guess was half right: the clip event is what sets `+0x10C`, but the clip is started
+   by the move-state request, not by the pad.
+
+*Why LT+A does not jump.* With LT held the alien ability selector is the active input
+mode, and its `Handler` (`gui_site_input_main_alien_abilityselector.lua`) runs first. Its
+`BUTTON_PRESS` branch tests the ability buttons and ends in `else return true`: every
+other button, A included, is consumed there. A is also `cfgInput.fireAbilityCortex`, so
+under LT it fires the selected ability instead. Confirmed on `farm_scan_cows` at the press
+(frame 4185): the `U` line shows `abilityselector` handling the A press, no `0x379016DA`
+call appears in the whole trace for that press, and the wrappers on `0x4F9E0`, `0x549A0`
+and `0x108EA0` never fire in that window. The movement object's `+0x10E` (jump disabled)
+is not involved.
+
+*Why a menu blocks it:* same mechanism, the active GUI input object consuming the press.
+**Not probed** — no menu route has been run with the probes yet.
+
+**Step 3, readable C** (`src/readable/movement.c`, registered for `0x0004F800` and
+`0x0004F9E0`). Both routines call into unported code (state enter functions, the type
+record's getters, the unhandled-message path), so both decline the shadow write
+comparison: they are checked by running the game on them, not by comparing writes.
+`0x0004F800` is ported whole (all four message types), not only its jump branch.
+
+Gotcha worth keeping: `0x0004F9E0` ends in a plain `ret`, so its glue must `guest_return(0)`;
+`0x0004F800` ends in `ret 4`. Getting this wrong pops four bytes too many off the caller's
+stack, and the damage surfaces much later as a wild vtable load (`call [esi+0x60]` to
+`0x00000003`), not as an obvious failure in the routine itself.
+
+Still to do from the original four steps:
+   - In a menu, see which receiver holds the top of `[0x258548]`, and which input object
+     consumes the press there.
+
+**Step 4, the page rewired (2026-12-13).** The page no longer passes the pad's A to the
+stand-in. `web/headless/src/systems/player.ts` now implements `player.SetMoveState`,
+`player.GetMoveState` and `player.Move`; `Player.move` is the scripts' per-frame request
+(`System.beginFrame`, called by `Engine.step` before the process function, clears it so a
+frame without one means no control) and `Player.jumpRequests` counts the
+`SetMoveState(TAKEOFF)` requests. `web/render/src/main.ts` drives the stand-in from those:
+`move.turn/forward/strafe` for the ground motion, `move.up > 0` for the held button,
+`jumpRequests > 0` to start a jump. The camera stays on the pad's right stick: it is the
+page's rig, not the game's camera.
+
+Proved end to end on the real disc scripts and the real Lua VM
+(`tools/verify.ts --group sites/farm --route <press A after the intro>`): the press reaches
+the scripts as `gui.input.GetAnalog(port, cfgInput.jump)` → `player.Move(ref,0,0,0,1,0,0)`,
+and the `gui.i.main.alien` handler's `siteMovement.Jump()` arrives as
+`player.SetJetPackEnable(ref,1)` then `player.SetMoveState(ref,150)` at frame 244. Before
+the scripts take `Game` access the request is all zeros, so the stand-in cannot move or
+jump there either — the menu case falls out of the same gate.
+
+**The LT+A gap, and how it is closed.** With `LT+A` the headless engine used to jump, because
+nothing in it ever changed an input object's **focus**, and focus is what decides who sees a
+pad event first. Found in the game, with the addresses:
+
+* `0x062F60` is the `HUD::MainModeAlien` wrapper every dispatch to `main.alien` passes
+  through (the `U … 0x062FF2` lines). Before dispatching it asks the C++ object for its
+  focus child, `call [obj]+0x14` at `0x062F98`; vtable `0x22ACD0` gives `0x063090`, whose
+  base `0x063000` reads `[[player+0x30]+0x138]+0x58` — the input object of the ability the
+  weapon controller holds up — and returns the child with that name. If the answer changed
+  it queues `SET_FOCUS` (`0x0FDF40`), then dispatches.
+* Dispatcher type 11 (`0x0FE08D`) resolves the child by name CRC (`0x0FBD60`) and `0x0FDEC0`
+  sets it, queueing `DEACTIVATE` on the old focus and `ACTIVATE` on the new; `0x0FDAC0`
+  drains that queue — those are the `U … 0x0FDB2C` lines.
+* Pad events go focus-first (`0x0FDFD0`, types 0-8, 10, 15-17) and stop there when the child
+  handled the event. The trace proves the stop: for the A press, `U abilityselector 1 2`
+  is followed straight by `U alien 1 2` with **no `E` line between them**, so `main.alien`'s
+  Lua never ran. For the reads, which return false, the `E` lines do appear.
+
+And the reason A specifically: `cfgInput.jump` and `cfgInput.fireAbilityCortex` are **the
+same button** (`site_globalsettings.lua`, both `XBOX_A`). So it is not that the selector
+swallows an unrelated button — with the selector up, A is the cortex fire and never reaches
+`main.alien`'s `jump` branch at all.
+
+The engine now carries the same three pieces: `Player.raisedAbility` (`Slot1FirePress` /
+`Slot1FireRelease` / `firePressAbility index`, `systems/player.ts`), `GuiInput.focusSource`
++ `syncFocus` polled on every dispatch of a `HUD::MainModeAlien` (`systems/gui.ts`), and the
+queue drained at the end of the frame so the next frame's events see the change — which is
+what the game does too: at frame 4185 the A press still went to `abilityselector` and the
+focus only moved to `cortex` later in that frame.
+
+Verified both ways on the real scripts (`tools/verify.ts --group sites/farm`):
+
+| route | result |
+|---|---|
+| A alone | `player.SetJetPackEnable(1)`, `player.SetMoveState(150)` — the jump, as before |
+| LT held, then A | `Slot1FirePress`, `firePressAbility 0`, `fireReleaseAbility 0`, `Slot1FireRelease`, **no `SetMoveState`** |
+
+The second row is the game's own frame 4185 sequence. One caveat kept honest:
+`ABILITY_BY_INDEX` maps `firePressAbility`'s index to a child name; index 0 → `cortex` is
+traced, indices 1-3 follow the scripts' own names (`fireAbilityBrain` is
+`gui_site_input_main_alien_brainextractor.lua`) and are not separately traced.
+
+The route matters: LT and A in the *same* frame still jumps, in the engine and in the game,
+because the focus change lands a frame later. That is the game's timing, not a workaround.
+   - The animation layer update and event emission (`0xCC970`, `0xCCD90`, `0xCBB30`): a
+     sizeable system (clip format, sampling), its own plan once its size is known.
+     Shared with `docs/engine-systems-plan.md` section 1 (the character).
 4. **TS from the C.** Route A through the ported path. Remove the direct jump in
    `web/render/src/main.ts` (`pad.buttons[0].value > 0` passed to the stand-in), and
    replace `powers.ts`'s LT/A assumptions (row 6).
@@ -151,6 +261,81 @@ session scratchpad, which may be gone. The technique is in "How to probe" below.
 - To find what only a button causes, run the route with and without the press
   under `DAH_COVERAGE=<file>` and diff the two files. That diff found the movement
   states here.
+
+## The movement state machine, closed (read 2026-12-14)
+
+Five of the seven state handlers are ported: `0x50120` Active, `0x50300` Sputter,
+`0x503D0` Hit, `0x504E0` Inactive, `0x505E0` closing. Closed (`0x4F7D0`) and Opening
+(`0x4FFD0`) are left and are the least interesting.
+
+The state table is static, which is worth saying because three different ways of
+finding it were needed to agree on it. Records of `{ name crc, 0, handler, 0 }`, 16
+bytes at `0x00247598`, stride `0x10`; a block at `0x001AE4B0` stores the handler
+pointers into them at startup, so the pairing is in the image and not inferred. The
+state pointer the movement object holds addresses the crc dword itself, so the
+handler is at `[state + 8]`.
+
+| state | crc | handler | measured how |
+|---|---|---|---|
+| Closed | `F1BE7E52` | `0x0004F7D0` | not ported |
+| Opening | `279E961B` | `0x0004FFD0` | not ported |
+| Active | `65E86346` | `0x00050120` | static only |
+| Sputter | `0CFD2AF7` | `0x00050300` | run: addressed only under Sputter |
+| Hit | `C164E438` | `0x000503D0` | static; no route damages the player |
+| Inactive | `D08C8E0B` | `0x000504E0` | run |
+| closing | `130F6F1E` | `0x000505E0` | run |
+
+The state and message names came out of the game's own `string_crc` run over the Lua
+scripts, the system dictionary and every identifier-shaped string in the image, and
+the check that the list is findings rather than collisions is that the jump path's two
+unnamed sounds reverse to `crypto_fulljetpack` and `crypto_nojetpack`. So this is the
+jetpack's lifecycle with a damage reaction in it - `0CFD2AF7` is Sputter, thrust
+spent, not "hover" - and `CFB61F0B` is Recharge, not a generic per-frame timer.
+
+## `0x00051270`, mapped but not ported
+
+The per-frame movement update, and the one that would replace `body.ts`'s fitted
+constants. 554 bytes, 6 distinct indirect calls, 9 callees. It is not the movement
+object's routine: it runs one level up, on the object that *owns* the movement
+controller. Measured on a run:
+
+```
+vt = 0x00229C48   +0x6C = the character   +0x88 = the movement object (vt 0x00229A50)
++0x48 = 0x14      +0x4C -> a static table at 0x00247710      +0x1BC = 1000
+early-out on byte [[0x00286768] + 0x303C], which reads 0 in play
+```
+
+Its own vtable's slots, all four used here, and the two movement slots:
+
+| call | target | what it is |
+|---|---|---|
+| `[vt+0x00]` | `0x00052010` | already ported: id in {`0xF149B6B8`, `0x55546BF7`} |
+| `[vt+0x1C]` | `0x00082250` | tail-jump to `[[obj+8]+0xC0]`'s vtable `+0x8C`: fills a vec3 out-param with the velocity; pops its arg |
+| `[vt+0x20]` | `0x00052070` | refetch the velocity and store `sqrt(c0^2 + c1^2)` at `obj+0x10` - the horizontal speed |
+| `[vt+0x40]` | `0x00051BE0` | 866 B, not read |
+| `[mv+0x94]` | `0x0004F6F0` | al = current state is not Closed |
+| `[mv+0x98]` | `0x0004F710` | al = current state is Opening or Active |
+
+The plain callees are mostly small and now known: `0x000D4160` is `sqrtf`, `0x000D4E40`
+is a vec3 length, `0x000D4A10` scales a vec3 in place, and `0x00028220` is clip
+progress - `[channel+8] / [[channel]+0x30]`, returning 1.0 when there is no clip, which
+is what makes the closing state's wait read as "wait for the animation to finish".
+Still unread and large: `0x00057F90` (1542 B), `0x00052950` (938 B), `0x00051BE0`
+(866 B), `0x00050B80`, `0x00052D00`, `0x00058ED0`, `0x00058F50`.
+
+The first block, once mapped, reads plainly: fetch the velocity; if its length is not
+above the limit from the type record (`+0x1D4` or `+0x250`, chosen by a bit test on
+`[obj+0x4C]->+8`, times the constant at `0x00226304`) then normalise it and scale it to
+that limit - so the speed is *set* to the limit, not clamped to it - then recompute the
+horizontal speed. Note there is no zero-length guard: a still object divides by zero and
+the original allows that, so the port has to as well.
+
+Why it is not ported yet: every stack slot in it has to be derived by hand, because the
+routine reuses `esp`-relative slots across calls whose pop conventions differ. That is
+exactly the class of error that produced the `+0xDC` bug below - a translation that is
+plausible, passes the run, and is wrong - and a per-frame integrator is the worst place
+in this path to be quietly wrong about. It needs a session of its own, not the tail of
+one.
 
 ## Order
 
