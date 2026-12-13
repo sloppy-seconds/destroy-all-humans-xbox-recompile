@@ -37,6 +37,73 @@ ports invented values.
 | 19 | whether A jumps | the page passes the pad's A straight to the jump (`render/src/main.ts`), so A jumps during LT+A and in menus | the game turns the pad into input messages (`0x1E8B523C`, sub-id `0x998414B8` with a button index reaches the lock); who decides jump vs ability vs GUI is not read yet | none |
 | 20 | the player's motion itself | `headless/src/body.ts` is a model fitted to measurements, not the game's code | the character's movement code | character |
 
+## Phase A, what the code says (read 2026-12-13)
+
+Read from the XBE and confirmed on `farm_jetpack` / `farm_scan_cows` runs with temporary
+wrapper probes (not committed). Each line is a fact found, not yet a port.
+
+**The frame (rows 8, 9).** The frame tick `0x5C930` (vtable `0x22A7C0`) takes the clock's
+dt from `[0x286768]+0x10` and calls the world update `0x104DB0`, unless the world's
+`+0x303C` byte is set. That update sends, in order:
+1. `FAA22138` (pre-update) to the object list at world `+0x30D8`;
+2. it delivers the queued messages (`0x104C20`; queues at world `+0x14` (0x2000 bytes)
+   and `+0x2028` (0x1000 bytes), allocated by `0x111470` / `0x1114D0`);
+3. `6BFC080F` to `[0x2867F0]`;
+4. `D2EB1B81` (update, carrying dt) to the object list;
+5. `0x1320A0`;
+6. it delivers the queues again;
+7. `[0x286888]` vtable `+0xC`.
+
+The tick then runs several systems with dt (`0x3C2F0`, `0x5C620`, `0x97730` on
+`[0x265CB8]`, `0x114270`, `0x1146D0`, the last being rumble). `D2EB1B81` is the update,
+not the jump. The character's handler `0x51680` runs movement (`0x51270`, which reads
+the jump speed at type `+0x1D4`) on it.
+
+**The pad (row 19).**
+- `0xFFB50` reads the four pads (`[0x258544]`, stride `0x248`) through `0xFF520`
+  (`XInputGetState`). A button table at `0x258478` (8-byte rows) turns them into
+  press / repeat / release events (repeat after 500 ms, then every 100 ms), queued
+  per pad (up to 10, count at `+0x17C`, via `0xFF340`).
+- `0xFFE50` hands each event to the receiver on top of the stack at `[0x258548]`
+  through the event bus `0xFDE20` (`[0x285DC8]`). The GUI's dispatcher (`0xFE340`,
+  shared by several GUI vtables) is one such receiver.
+- `0xFEF00` maps a player's name CRC to its pad. `0x100A00` / `0x100A60` are Lua
+  bindings (a button held, an axis), not the game's own path.
+
+**The jump (row 19).** It is a message, not a pad read:
+- The movement object (the character's `+0x88`, vtable `0x229A50`, handler
+  `0x4F800`) takes type `0x96AE7AC4`. Sub-id `0x9894BB9B` sets "jump held" (`+0x10C` =
+  1) and `0xE1B15FBA` clears it, both unless `+0x10E` (disabled) is set.
+- Its states' updates (`0x50120`, `0x50300`) start the flight states `65E86346` /
+  `0CFD2AF7` from `+0x10C`, `+0x10D`, `+0xE4`.
+- `C164E438` is the hit reaction: the damage handler `0x7E8B0` writes the type's
+  `+0x268` to `+0xE8` through `0x4F7A0`.
+- The jump message is posted (`0x108B90` → `0x111470` → `0x107790`) by the movement
+  object's own **graph**. A message `0x4F800` does not handle falls to `0x10B4C0`,
+  which evaluates graph nodes (`0x1160E` → `0xCCDAE` → `0xCCC7F` → `0xCBC6C`). On the
+  press frame this happened during the pre-update `FAA22138` pass, reached from the
+  character (`0x520DA` → `0x8136F` → `0x801B0` → `0x10E137`). So a graph condition
+  polls the input every pre-update.
+
+**What decides A (still to read).** The graph is data (presumably on the disc, per
+character type). The node that reads the input, and whatever the lock or a GUI
+receiver does to keep that node from seeing A, are not read yet. The scripts' input
+messages (`0x1E8B523C`, from the Lua binding dispatcher `0x83A50` at `0x84856`, e.g.
+the per-frame `2FC1CD5D` / `2B00D0EA`) reach the controller `0x9ECF0` (vtable
+`0x22F7D8`). That controller forwards every message to the active slot ability, then
+the other slots (`0x9F1CC`).
+
+**Next, in order:**
+1. Find the graph node that reads the pad: wrap the node evaluators under `0xCCDAE`
+   on the press frame and log the node records. Then find the graph's format on
+   the disc (the record `0x10B4C0` walks).
+2. Probe A held under LT on `farm_scan_cows`: is the graph's input condition false,
+   or is the jump message posted and refused (`+0x10E`)? Then probe A in a menu:
+   which receiver holds the top of `[0x258548]`.
+3. Readable C, verified, for `0x4F800`'s jump branch, then the graph interpreter
+   (its own plan once its size is known), then TS. Until then the page's direct
+   jump (`render/src/main.ts`) stays as a listed invented input (row 19).
+
 ## Order
 
 Pure code with no new data first, then disc data, then whole systems.
