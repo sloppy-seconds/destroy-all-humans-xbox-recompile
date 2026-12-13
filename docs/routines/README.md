@@ -17,7 +17,7 @@ Any agent or person can pick a routine, claim it, do it, verify it and mark it d
 coordinating beyond the claim. This file is the procedure; the checklist files are the
 inventory.
 
-12676 routines lifted · readable C: 637 verified (readability: R3 3, R2 376, R3? 224, R3 1, from `tools/routine_grade.py --write`), 15 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3299, T2 995, T3 7028, T4 104 (generated 2026-12-09)
+12679 routines lifted · readable C: 637 verified (readability: R1 48, R2 379, R3? 227, from `tools/routine_grade.py --write`), 17 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3302, T2 995, T3 7028, T4 104 (generated 2026-12-14)
 
 ## The procedure for one routine
 
@@ -378,12 +378,12 @@ most direct callers first. Coverage from: `/var/tmp/dah-d24/coverage.tsv`, `/var
 | 0x00139120 | T1 | 1 | 41 | 158,857 | [recomp_0031.c:7826](../../src/recomp/gen/recomp_0031.c#L7826) |
 | 0x0001AFD0 | T2 | 26 | 40 | 402 | [recomp_0001.c:13326](../../src/recomp/gen/recomp_0001.c#L13326) |
 | 0x000CFB60 | T2 | 20 | 33 | 248 | [recomp_0019.c:25234](../../src/recomp/gen/recomp_0019.c#L25234) |
-| 0x00190BD0 | T1 | 15 | 27 | 954,228 | [recomp_0038.c:4600](../../src/recomp/gen/recomp_0038.c#L4600) |
+| 0x00190BD0 | T1 | 15 | 27 | 954,228 | [recomp_0038.c:4711](../../src/recomp/gen/recomp_0038.c#L4711) |
 | 0x000A6F60 | T1 | 2 | 25 | 49,916 | [recomp_0015.c:24968](../../src/recomp/gen/recomp_0015.c#L24968) |
 | 0x001047C0 | T1 | 5 | 23 | 138,569 | [recomp_0025.c:10113](../../src/recomp/gen/recomp_0025.c#L10113) |
 | 0x00139D50 | T1 | 27 | 19 | 101,722 | [recomp_0031.c:10928](../../src/recomp/gen/recomp_0031.c#L10928) |
 | 0x000D83E0 | T2 | 12 | 14 | 103,190 | [recomp_0020.c:16379](../../src/recomp/gen/recomp_0020.c#L16379) |
-| 0x00190AD0 | T1 | 4 | 13 | 18,426 | [recomp_0038.c:4312](../../src/recomp/gen/recomp_0038.c#L4312) |
+| 0x00190AD0 | T1 | 4 | 13 | 18,426 | [recomp_0038.c:4423](../../src/recomp/gen/recomp_0038.c#L4423) |
 | 0x00104720 | T1 | 5 | 13 | 30,658 | [recomp_0025.c:9783](../../src/recomp/gen/recomp_0025.c#L9783) |
 | 0x001391D0 | T1 | 1 | 12 | 84 | [recomp_0031.c:8006](../../src/recomp/gen/recomp_0031.c#L8006) |
 | 0x00035040 | T1 | 2 | 12 | 2 | [recomp_0004.c:5605](../../src/recomp/gen/recomp_0004.c#L5605) |
@@ -396,7 +396,7 @@ most direct callers first. Coverage from: `/var/tmp/dah-d24/coverage.tsv`, `/var
 | 0x001342B0 | T2 | 61 | 11 | 199,523 | [recomp_0030.c:18937](../../src/recomp/gen/recomp_0030.c#L18937) |
 | 0x00136220 | T2 | 66 | 10 | 140 | [recomp_0030.c:25019](../../src/recomp/gen/recomp_0030.c#L25019) |
 | 0x0012C4D0 | T1 | 2 | 9 | 90,332 | [recomp_0029.c:22011](../../src/recomp/gen/recomp_0029.c#L22011) |
-| 0x00181040 | T1 | 2 | 9 | 200 | [recomp_0036.c:22079](../../src/recomp/gen/recomp_0036.c#L22079) |
+| 0x00181040 | T1 | 2 | 9 | 200 | [recomp_0036.c:22877](../../src/recomp/gen/recomp_0036.c#L22877) |
 | 0x00111540 | T1 | 5 | 9 | 2,719,228 | [recomp_0026.c:19590](../../src/recomp/gen/recomp_0026.c#L19590) |
 | 0x000BB0A0 | T1 | 26 | 9 | 122,320 | [recomp_0017.c:22272](../../src/recomp/gen/recomp_0017.c#L22272) |
 | 0x00139470 | T2 | 6 | 9 | 166,767 | [recomp_0031.c:8763](../../src/recomp/gen/recomp_0031.c#L8763) |
@@ -404,7 +404,7 @@ most direct callers first. Coverage from: `/var/tmp/dah-d24/coverage.tsv`, `/var
 | 0x0005BDE0 | T2 | 29 | 9 | 105,940 | [recomp_0007.c:34148](../../src/recomp/gen/recomp_0007.c#L34148) |
 | 0x000809D0 | T2 | 41 | 9 | 1,208 | [recomp_0011.c:22271](../../src/recomp/gen/recomp_0011.c#L22271) |
 | 0x0001E3A0 | T1 | 6 | 8 | 412 | [recomp_0001.c:23611](../../src/recomp/gen/recomp_0001.c#L23611) |
-| 0x00197470 | T1 | 11 | 8 | 993,244 | [recomp_0039.c:4198](../../src/recomp/gen/recomp_0039.c#L4198) |
+| 0x00197470 | T1 | 11 | 8 | 993,244 | [recomp_0039.c:4601](../../src/recomp/gen/recomp_0039.c#L4601) |
 | 0x001046E0 | T2 | 12 | 8 | 1,507 | [recomp_0025.c:9661](../../src/recomp/gen/recomp_0025.c#L9661) |
 | 0x000D0190 | T2 | 20 | 8 | 68 | [recomp_0019.c:26428](../../src/recomp/gen/recomp_0019.c#L26428) |
 | 0x000E2800 | T2 | 21 | 8 | 456 | [recomp_0022.c:5981](../../src/recomp/gen/recomp_0022.c#L5981) |
@@ -413,25 +413,25 @@ most direct callers first. Coverage from: `/var/tmp/dah-d24/coverage.tsv`, `/var
 
 | file | range | routines | T1 | T2 | T3 | T4 | verified | route-called |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| [text-010000](text-010000.md) | .text 0x010000-0x01FFFF | 504 | 168 | 27 | 306 | 3 | 35 | 161 |
+| [text-010000](text-010000.md) | .text 0x010000-0x01FFFF | 504 | 168 | 27 | 306 | 3 | 41 | 161 |
 | [text-020000](text-020000.md) | .text 0x020000-0x02FFFF | 420 | 39 | 22 | 358 | 1 | 6 | 61 |
-| [text-030000](text-030000.md) | .text 0x030000-0x03FFFF | 438 | 112 | 35 | 289 | 2 | 12 | 122 |
-| [text-040000](text-040000.md) | .text 0x040000-0x04FFFF | 378 | 130 | 17 | 231 | 0 | 22 | 119 |
-| [text-050000](text-050000.md) | .text 0x050000-0x05FFFF | 319 | 65 | 34 | 218 | 2 | 18 | 169 |
-| [text-060000](text-060000.md) | .text 0x060000-0x06FFFF | 439 | 70 | 34 | 333 | 2 | 17 | 247 |
+| [text-030000](text-030000.md) | .text 0x030000-0x03FFFF | 438 | 112 | 35 | 289 | 2 | 13 | 122 |
+| [text-040000](text-040000.md) | .text 0x040000-0x04FFFF | 378 | 130 | 17 | 231 | 0 | 25 | 119 |
+| [text-050000](text-050000.md) | .text 0x050000-0x05FFFF | 319 | 65 | 34 | 218 | 2 | 19 | 169 |
+| [text-060000](text-060000.md) | .text 0x060000-0x06FFFF | 439 | 70 | 34 | 333 | 2 | 19 | 247 |
 | [text-070000](text-070000.md) | .text 0x070000-0x07FFFF | 440 | 107 | 21 | 309 | 3 | 7 | 104 |
-| [text-080000](text-080000.md) | .text 0x080000-0x08FFFF | 414 | 116 | 32 | 263 | 3 | 21 | 209 |
-| [text-090000](text-090000.md) | .text 0x090000-0x09FFFF | 429 | 82 | 37 | 307 | 3 | 15 | 144 |
-| [text-0A0000](text-0A0000.md) | .text 0x0A0000-0x0AFFFF | 353 | 76 | 16 | 258 | 3 | 13 | 131 |
+| [text-080000](text-080000.md) | .text 0x080000-0x08FFFF | 414 | 116 | 32 | 263 | 3 | 22 | 209 |
+| [text-090000](text-090000.md) | .text 0x090000-0x09FFFF | 429 | 82 | 37 | 307 | 3 | 31 | 144 |
+| [text-0A0000](text-0A0000.md) | .text 0x0A0000-0x0AFFFF | 353 | 76 | 16 | 258 | 3 | 24 | 131 |
 | [text-0B0000](text-0B0000.md) | .text 0x0B0000-0x0BFFFF | 457 | 128 | 35 | 289 | 5 | 40 | 261 |
-| [text-0C0000](text-0C0000.md) | .text 0x0C0000-0x0CFFFF | 360 | 107 | 63 | 186 | 4 | 47 | 235 |
-| [text-0D0000](text-0D0000.md) | .text 0x0D0000-0x0DFFFF | 525 | 160 | 89 | 273 | 3 | 125 | 374 |
-| [text-0E0000](text-0E0000.md) | .text 0x0E0000-0x0EFFFF | 395 | 75 | 31 | 285 | 4 | 28 | 253 |
+| [text-0C0000](text-0C0000.md) | .text 0x0C0000-0x0CFFFF | 360 | 107 | 63 | 186 | 4 | 51 | 235 |
+| [text-0D0000](text-0D0000.md) | .text 0x0D0000-0x0DFFFF | 525 | 160 | 89 | 273 | 3 | 137 | 374 |
+| [text-0E0000](text-0E0000.md) | .text 0x0E0000-0x0EFFFF | 395 | 75 | 31 | 285 | 4 | 30 | 253 |
 | [text-0F0000](text-0F0000.md) | .text 0x0F0000-0x0FFFFF | 358 | 75 | 31 | 246 | 6 | 41 | 270 |
-| [text-100000](text-100000.md) | .text 0x100000-0x10FFFF | 408 | 81 | 52 | 271 | 4 | 23 | 245 |
+| [text-100000](text-100000.md) | .text 0x100000-0x10FFFF | 408 | 81 | 52 | 271 | 4 | 28 | 245 |
 | [text-110000](text-110000.md) | .text 0x110000-0x11FFFF | 469 | 116 | 39 | 311 | 3 | 37 | 294 |
-| [text-120000](text-120000.md) | .text 0x120000-0x12FFFF | 448 | 132 | 49 | 266 | 1 | 22 | 167 |
-| [text-130000](text-130000.md) | .text 0x130000-0x13FFFF | 586 | 189 | 62 | 333 | 2 | 20 | 263 |
+| [text-120000](text-120000.md) | .text 0x120000-0x12FFFF | 448 | 132 | 49 | 266 | 1 | 24 | 167 |
+| [text-130000](text-130000.md) | .text 0x130000-0x13FFFF | 589 | 192 | 62 | 333 | 2 | 20 | 264 |
 | [text-140000](text-140000.md) | .text 0x140000-0x14FFFF | 333 | 47 | 47 | 228 | 11 | 1 | 97 |
 | [text-150000](text-150000.md) | .text 0x150000-0x15FFFF | 220 | 7 | 3 | 201 | 9 | 0 | 56 |
 | [text-160000](text-160000.md) | .text 0x160000-0x16FFFF | 250 | 43 | 37 | 161 | 9 | 12 | 73 |

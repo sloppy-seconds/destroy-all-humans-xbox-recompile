@@ -450,6 +450,12 @@ void sub_000991A0(void); void sub_00097C90(void); void sub_00098050(void); void 
 void sub_0004F6B0(void); void sub_0009A6C0(void); void sub_0009A760(void); void sub_00097D70(void);
 void sub_000A19F0(void); void sub_000A1A30(void); void sub_00098FA0(void); void sub_000A3C90(void);
 void powers_glue_state_request(void); void powers_glue_state_tick(void); void powers_glue_begin_target(void);
+void movement_glue_jump_request(void); void movement_glue_message(void);
+int movement_writes_decline(GuestRange *, int);
+void movement_glue_state_sputter(void); void movement_glue_state_inactive(void);
+int movement_state_writes_decline(GuestRange *, int);
+void sub_0004F9E0(void); void sub_0004F800(void);
+void sub_00050300(void); void sub_000504E0(void);
 void powers_glue_end_target(void); void powers_glue_drop_lock(void); void powers_glue_lock_try_begin(void);
 void powers_glue_lock_end(void); void powers_glue_scan_goto(void); void powers_glue_scan_counter(void);
 void powers_glue_scan_finish(void); void powers_glue_scan_end(void); void powers_glue_scan_try_begin(void);
@@ -1645,6 +1651,10 @@ static const ReadableRoutine k_routines[] = {
     { 0x00122AB0u, "lua_movie_full_screen", sub_00122AB0, movie_glue_lua_full_screen, RET_INT, movie_writes_decline },
     { 0x00122850u, "movie_stop", sub_00122850, movie_glue_stop, RET_VOID, movie_writes_decline },
     { 0x00122B00u, "lua_movie_stop", sub_00122B00, movie_glue_lua_stop, RET_INT, movie_writes_decline },
+    { 0x0004F9E0u, "movement_jump_request", sub_0004F9E0, movement_glue_jump_request, RET_VOID, movement_writes_decline },
+    { 0x0004F800u, "movement_message", sub_0004F800, movement_glue_message, RET_VOID, movement_writes_decline },
+    { 0x00050300u, "movement_state_sputter", sub_00050300, movement_glue_state_sputter, RET_VOID, movement_state_writes_decline },
+    { 0x000504E0u, "movement_state_inactive", sub_000504E0, movement_glue_state_inactive, RET_VOID, movement_state_writes_decline },
     { 0x0004F6B0u, "state_request", sub_0004F6B0, powers_glue_state_request, RET_INT, powers_writes_state_request },
     { 0x000991A0u, "state_tick", sub_000991A0, powers_glue_state_tick, RET_VOID, powers_writes_decline },
     { 0x00097C90u, "begin_target", sub_00097C90, powers_glue_begin_target, RET_AL, powers_writes_decline },

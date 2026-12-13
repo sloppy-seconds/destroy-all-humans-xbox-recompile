@@ -126,6 +126,16 @@ static inline uint32_t guest_call(uint32_t va, uint32_t ecx, uint32_t edx,
     return g_eax;
 }
 
+/* A thiscall: ecx = the object and edx left exactly as the caller left it. The
+ * title's code does not set edx for a thiscall, so whatever it happens to hold is
+ * an input to the callee; this says so once instead of every readable file
+ * reaching for the register global. */
+static inline uint32_t guest_thiscall(uint32_t va, uint32_t ecx, unsigned nargs,
+                                      const uint32_t *args)
+{
+    return guest_call(va, ecx, g_edx, nargs, args);
+}
+
 static inline double guest_pop_st0(void)
 {
     double v = g_fp_stack[g_fp_top];
