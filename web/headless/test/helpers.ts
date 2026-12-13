@@ -34,3 +34,10 @@ export async function gameRig(): Promise<Rig> {
   r.engine.install("game");
   return r;
 }
+
+/** the farm's player character record (type 0x1D9D48EC, name 0xADAE0249) as the disc
+ *  has it: +0x70 {60, 0}, +0x2A0 10, +0x2A8 {20, 0}; test/health-disc.test.ts checks it */
+export const FARM_PLAYER_CHARACTER = { health: [60, 0], fallSpeed: 10, fallDamage: [20, 0] } as const;
+/** the weapon record the farm's first on-foot alien weapon uses (name 0x79C3DE30, read
+ *  through the weapon object's +0x10 in the running game): +0x40 0.25, +0x44 0.6, +0x48 1 */
+export const FARM_ZAP = { drainPerSec: 0.25, rechargePerSec: Math.fround(0.6), powerToStart: 1 } as const;

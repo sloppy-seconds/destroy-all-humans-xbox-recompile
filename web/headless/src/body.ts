@@ -78,9 +78,9 @@ export class Body {
   /** game seconds stepped */
   time = 0;
   /** the character's health; the owner may swap in the engine's (Player.health) */
-  health: Health;
+  health: Health | null;
 
-  constructor(x: number, y: number, z: number, health = new Health()) {
+  constructor(x: number, y: number, z: number, health: Health | null = null) {
     this.x = x; this.y = y; this.z = z; this.health = health;
   }
 
@@ -96,7 +96,7 @@ export class Body {
       this.carry -= STEP;
       this.step(ground, held, jetPackEnable, wish);
       this.time += STEP;
-      this.health.update(STEP, this.time);
+      this.health?.update(STEP, this.time);
     }
   }
 
@@ -150,7 +150,7 @@ export class Body {
     const g = groundAt(this.x, this.y);
     if (g !== null && this.z <= g && this.vz <= 0) {
       this.z = g; this.vz = 0; this.phase = "ground"; this.thrustUsed = 0;
-      this.health.land(Math.min(...this.recent), this.time);
+      this.health?.land(Math.min(...this.recent), this.time);
       this.recent.fill(0);
     }
   }

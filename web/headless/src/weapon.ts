@@ -24,14 +24,19 @@
 export const WeaponState = { Ready: 0, Firing: 1, Stopped: 2, Recharging: 3 } as const;
 export type WeaponState = (typeof WeaponState)[keyof typeof WeaponState];
 
+/** the weapon's type record (the weapon object's +0x10; weapons.c WeaponType) */
 export interface WeaponType {
-  drainPerSec: number;
-  rechargePerSec: number;
-  powerToStart: number;
+  /** +0x40 */ readonly drainPerSec: number;
+  /** +0x44 */ readonly rechargePerSec: number;
+  /** +0x48 */ readonly powerToStart: number;
 }
 
-/** the farm's first on-foot weapon, read from the running game */
-export const ZAP_TYPE: WeaponType = { drainPerSec: 0.25, rechargePerSec: 0.6, powerToStart: 1 };
+/** read it from the record that starts at `at` (which record a weapon uses is the
+ *  scripts' choice: they equip it by name) */
+export function readWeaponType(dv: DataView, at: number): WeaponType {
+  const fl = (o: number) => dv.getFloat32(at + o, true);
+  return { drainPerSec: fl(0x40), rechargePerSec: fl(0x44), powerToStart: fl(0x48) };
+}
 export const DAMAGE_TICK = 0.3;
 const START_FRAMES = 5;
 
@@ -48,7 +53,7 @@ export class AlienWeapon {
   infiniteAmmo = false;
 
   readonly type: WeaponType;
-  constructor(type: WeaponType = ZAP_TYPE) { this.type = type; }
+  constructor(type: WeaponType) { this.type = type; }
 
   /** 0x0A8130: the trigger goes down. `frameDt` is the clock's frame time. */
   startFiring(frameDt: number): boolean {

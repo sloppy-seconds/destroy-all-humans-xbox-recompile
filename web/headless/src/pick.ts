@@ -10,13 +10,21 @@
 export class GameRng {
   state: number;
   constructor(seed = (Date.now() ^ 0x5eed1234) >>> 0) { this.state = seed >>> 0; }
-  /** 0x0D4290: an integer in [0, n); 0 when n is 0 */
-  below(n: number): number {
+  /** the step every draw makes (rng.c rng_step) */
+  step(): number {
     let s = (Math.imul(this.state, 0x00922bed) + 0x25) >>> 0;
     s = ((s >>> 16) | (s << 16)) >>> 0;
     this.state = s;
+    return s;
+  }
+  /** 0x0D4290: an integer in [0, n); 0 when n is 0 */
+  below(n: number): number {
+    const s = this.step();
     return n > 0 ? s % n : 0;
   }
+  /** 0x0D42C0: a float in [0, 1], the state as unsigned times 2^-32, rounded to single
+   *  (rng.c rng_unit, shadow-verified) */
+  unit(): number { return Math.fround(this.step() * 2 ** -32); }
 }
 
 /** the no-repeat state: a mask of the entries played, and the last one picked */

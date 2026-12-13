@@ -55,8 +55,8 @@ storage's records).
 | `headless/src/systems/gui.ts:36` | the per-frame READ_BUTTON / READ_AXIS / PROCESS order, HUD::Main's handler rules, the "alien" / "ufo" focus |
 | `render/src/hud3d.ts:21-36` | the HUD models' scale (48 units), the 0.56 vertical floor (the rule as read gives 0.05, so the read is wrong or incomplete), the bar attach-point centring |
 | `assets/src/material.ts:120` | flag 0x100 drawn ONE/ONE, from comparing the game's draws |
-| `headless/src/health.ts` | max health 60 and the fall and regen numbers are constants read from the running game, not from the type record they come from (their offsets are known: +0x2A0, +0x2A8, +0x2AC) |
-| `headless/src/weapon.ts` | drain, recharge, start threshold and phase speed are constants from the running game (type +0x40, +0x44, +0x48, +0x6C known) |
+| `headless/src/health.ts` | **done (step 1):** the pool and the fall numbers come from the player character record (0x083910 names it; 0x107480 -> 0x10E9E0, readable C `pool_from_range`, shadow-verified). Left: the generator's seed (`GameRng` seeds from the clock; the game seeds through 0x0D4260, caller not read); the fall damage's spread draw (throws when non-zero); when the character is built (on group entry here); regeneration 0x085A60 has no readable C yet |
+| `headless/src/weapon.ts` | **done (step 1):** drain, recharge and start threshold are read from the weapon record (`readWeaponType`, +0x40/+0x44/+0x48; fixture checked against the disc). Left: which record a weapon uses (the page has no weapon yet); `START_FRAMES` 5 may be the record's +0x6C (also 5), not read |
 | `headless/src/powers.ts` | the frame order (abilities, then input, then targeting), from the probe |
 
 ## Omitted (the game acts; here nothing happens)

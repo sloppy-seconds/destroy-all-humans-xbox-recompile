@@ -133,3 +133,40 @@ int health_writes_character_set_fraction(GuestRange *out, int max)
     float change = character_health_target(GUEST(Character, g_ecx), *GUEST(float, g_esp + 4u));
     return change_writes(out, max, g_ecx, change);
 }
+
+/* ---------------------------------------------------------------- set up from a type */
+
+/* 0x0010E9E0. Fill a pool from a type record's {base, spread} pair: both the value
+ * and the maximum become base + unit * spread, the unit drawn from the shared
+ * generator (0x000D42C0 on 0x00278A58). The character's base constructor
+ * (0x00107480) calls it with the pool at +0xD8 and its type record's +0x70, which
+ * is where a character's health comes from (the player's: the record 0xADAE0249,
+ * looked up by 0x00083910). x87 order: unit * spread, then + base, each rounded. */
+#define SHARED_RNG_VA 0x00278A58u
+#define RNG_UNIT_VA   0x000D42C0u
+
+static void pool_from_range(HealthPool *pool, const float range[2])
+{
+    double unit, v;
+    guest_call(RNG_UNIT_VA, SHARED_RNG_VA, g_edx, 0, NULL);
+    unit = guest_pop_st0();
+    v = x87_add(x87_mul(unit, range[1]), range[0]);
+    pool->value = (float)v;
+    pool->max = (float)v;
+}
+
+void health_glue_pool_from_range(void)
+{
+    uint32_t pool = g_ecx, range = guest_arg(0), E = g_esp;
+    g_esp = E - 0x10u;
+    pool_from_range(GUEST(HealthPool, pool), GUEST(const float, range));
+    g_esp = E;
+    g_eax = pool;
+    guest_return(4);
+}
+
+int health_writes_pool_from_range(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 8);
+    return add_write_range(out, max, n, SHARED_RNG_VA, 4);
+}

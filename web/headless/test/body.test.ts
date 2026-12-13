@@ -2,10 +2,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Body, STEP, THRUST_TIME, CLIMB_SPEED, JET_SPEED, AIR_SPEED, RUN_SPEED } from "../src/body.ts";
 import { Player } from "../src/systems/player.ts";
+import { Health } from "../src/health.ts";
+import { GameRng } from "../src/pick.ts";
+import { FARM_PLAYER_CHARACTER } from "./helpers.ts";
+
+const crypto = () => new Health(FARM_PLAYER_CHARACTER, new GameRng(1));
 
 /** frames of A: `held(f)` per 1/30 s step; returns the body after `n` steps */
 function fly(held: (f: number) => boolean, n: number, enable = true, wish: (f: number) => [number, number] = () => [0, 0]) {
-  const b = new Body(0, 0, 0);
+  const b = new Body(0, 0, 0, crypto());
   const zs: number[] = [], phases: string[] = [], vs: number[] = [], hs: number[] = [];
   for (let f = 0; f < n; f++) {
     b.update(STEP, () => 0, held(f), enable, wish(f));
@@ -84,20 +89,20 @@ test("player.SetJetPackEnable: nil disables, anything else enables; with or with
 });
 
 test("health: a landing at 10 or faster costs 20; regeneration 7 s later at half the bar a second", async () => {
-  const { Health, FALL_DAMAGE, MAX_HEALTH } = await import("../src/health.ts");
+  const MAX_HEALTH = 60, FALL_DAMAGE = 20;   // the farm record's +0x70 and +0x2A8
   const { b, phases } = fly((f) => f === 0 || f >= 2, 480);
   const land = phases.indexOf("ground", 10);
   assert.ok(land > 0 && land + 7 / STEP + 20 < 480);
   // the landing took 20; 7 s later it refilled at 1 a frame
-  assert.equal(b.health.value, MAX_HEALTH);
-  const h = new Health();
+  assert.equal(b.health!.value, MAX_HEALTH);
+  const h = crypto();
   h.land(-9.99, 0);
   assert.equal(h.value, MAX_HEALTH);          // a jump's landing (about 6 per second) is free
   h.land(-10, 1);
   assert.equal(h.value, MAX_HEALTH - FALL_DAMAGE);
   for (let t = 1 + STEP; t <= 9; t += STEP) h.update(STEP, t);   // 7 s wait, then 1 s of regeneration
   assert.equal(h.value, MAX_HEALTH);
-  const g = new Health();
+  const g = crypto();
   g.land(-10.5, 0);
   let t = 0; for (; t < 7; t += STEP) g.update(STEP, t);
   assert.equal(g.value, MAX_HEALTH - FALL_DAMAGE);
@@ -112,12 +117,11 @@ test("a jetpack landing (10.5) takes 20 in the body", () => {
   const { b, phases } = fly((f) => f === 0 || f >= 2, 200);
   const land = phases.indexOf("ground", 10);
   assert.ok(land > 0 && land < 200);
-  assert.equal(b.health.value, 40);
+  assert.equal(b.health!.value, 40);
 });
 
 test("SetHealth takes a fraction: clamped to [0, 1]; lowering is damage, raising is not", async () => {
-  const { Health } = await import("../src/health.ts");
-  const h = new Health();
+  const h = crypto();
   h.update(STEP, 10);
   h.setFraction(31);                      // clamped to 1: no change
   assert.equal(h.value, 60);

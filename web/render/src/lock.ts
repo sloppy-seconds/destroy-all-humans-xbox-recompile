@@ -58,13 +58,16 @@ export interface LockConfigs { readonly lock: TargetConfig; readonly scan: Targe
 
 /** the lock's and the scan's configs (their type records in the group, by name CRC), and
  *  the scan's timing: its config's and the two effect records' it names (their +0x74) */
+/** a type record (type 0x1D9D48EC) in the group by name CRC */
+export function typeRecord(g: Group, crc: number): { dv: DataView; at: number } | null {
+  const e = g.dir.entries.find((x) => x.type >>> 0 === T_TYPE && x.name >>> 0 === crc);
+  if (!e) return null;
+  const b = g.block(e.block);
+  return { dv: new DataView(b.buffer, b.byteOffset, b.byteLength), at: e.offset };
+}
+
 export function readLockConfigs(g: Group): LockConfigs | null {
-  const record = (crc: number) => {
-    const e = g.dir.entries.find((x) => x.type >>> 0 === T_TYPE && x.name >>> 0 === crc);
-    if (!e) return null;
-    const b = g.block(e.block);
-    return { dv: new DataView(b.buffer, b.byteOffset, b.byteLength), at: e.offset };
-  };
+  const record = (crc: number) => typeRecord(g, crc);
   const l = record(LOCK_CONFIG_CRC), sc = record(SCAN_CONFIG_CRC);
   if (!l || !sc) return null;
   const timing = readScanTiming(sc.dv, sc.at, (crc) => {

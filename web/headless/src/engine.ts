@@ -15,6 +15,8 @@
 //   each frame (0x0DB450): a requested switch is carried out; otherwise the group's
 //   process function (driver.SetProcessFunc) is called, then the game frame
 //   (0x05C930), which ticks the script threads (0x104DB0) and the layer manager.
+import { GameRng } from "./pick.ts";
+import { Health, type CharacterType } from "./health.ts";
 import type { Value, VM } from "./vm.ts";
 import { LuaError, isFunc, isTable } from "./vm.ts";
 import type { BindingSpec, ConstantSpec, Phase } from "./catalogue.ts";
@@ -76,6 +78,9 @@ export interface EngineOptions {
    *  disc, e.g. under movies/), or undefined when the disc does not have it; none = no
    *  movie opens (src/systems/movies.ts) */
   movieFrames?: (path: string) => number | undefined;
+  /** the type record the player's character is built from (0x083910: name 0xADAE0249),
+   *  read from the group's data (src/health.ts readCharacterType); none = no character */
+  characterType?: (group: string) => CharacterType | undefined;
 }
 
 /** The tags the engine itself refills every frame (0x06C6A0): the player's
@@ -108,6 +113,9 @@ export class Engine implements Host {
   readonly tags: Tags;
   readonly layers = new Layers();
   readonly radar = new Radar();
+  /** the game's shared generator (0x278A58). Its seed is not the game's yet (the
+   *  game seeds it with 0x0D4260; who calls that, and with what, is not read) */
+  readonly rng = new GameRng();
   readonly player = new Player();
   readonly input: Input;
   readonly gui: GuiInput;
@@ -185,6 +193,10 @@ export class Engine implements Host {
   async enter(group: string): Promise<void> {
     for (const s of this.systems) s.reset?.();
     this.group = group;
+    // the character is built on entering the group here; when the game does it
+    // (0x081300 -> 0x083910) is not read
+    const ct = this.opts.characterType?.(group);
+    this.player.health = ct ? new Health(ct, this.rng) : null;
     this.regionBoxes = this.opts.regions?.(group);
     this.discarded = false;
     this.installed.clear();

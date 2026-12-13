@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { AlienWeapon, WeaponState } from "../src/weapon.ts";
+import { FARM_ZAP } from "./helpers.ts";
 
 const DT = 1 / 30;
 
 /** hold the trigger for `hold` frames from full, then release; frames until power changes stop */
 function burst(hold: number) {
-  const w = new AlienWeapon();
+  const w = new AlienWeapon(FARM_ZAP);
   w.state = WeaponState.Ready;
   const powers: number[] = [];
   assert.ok(w.startFiring(DT));
@@ -39,7 +40,7 @@ test("after release it recharges in steps of 0.02, reaching 0.9999996 at 50 and 
 });
 
 test("a burst cannot start until the meter is full", () => {
-  const w = new AlienWeapon();
+  const w = new AlienWeapon(FARM_ZAP);
   w.state = WeaponState.Ready;
   w.startFiring(DT);
   w.update(DT, true); w.stopFiring();
@@ -48,7 +49,7 @@ test("a burst cannot start until the meter is full", () => {
 });
 
 test("a damage tick every 0.3 s of firing", () => {
-  const w = new AlienWeapon();
+  const w = new AlienWeapon(FARM_ZAP);
   w.state = WeaponState.Ready;
   w.startFiring(DT);
   for (let f = 0; f < 30; f++) w.update(DT, true);

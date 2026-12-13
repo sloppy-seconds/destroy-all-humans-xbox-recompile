@@ -498,6 +498,7 @@ void resources_glue_manager_find(void);
 void resources_glue_damage_multiplier(void);
 int resources_writes_arg_slots(GuestRange *, int);
 void health_glue_change(void);
+void sub_0010E9E0(void); void health_glue_pool_from_range(void); int health_writes_pool_from_range(GuestRange *, int);
 int health_writes_pool(GuestRange *, int);
 int objects_writes_pool_entry(GuestRange *, int);
 int objects_writes_entry_pool_add(GuestRange *, int);
@@ -1656,6 +1657,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00098FA0u, "scan_finish", sub_00098FA0, powers_glue_scan_finish, RET_VOID, powers_writes_decline },
     { 0x000A1A30u, "scan_end", sub_000A1A30, powers_glue_scan_end, RET_VOID, powers_writes_decline },
     { 0x000A3C90u, "scan_try_begin", sub_000A3C90, powers_glue_scan_try_begin, RET_AL, powers_writes_decline },
+    { 0x0010E9E0u, "pool_from_range", sub_0010E9E0, health_glue_pool_from_range, RET_INT, health_writes_pool_from_range },
     { 0x000A0AB0u, "lockon_update", sub_000A0AB0, lockon_glue_update, RET_VOID, lockon_writes_decline },
     { 0x0009FFF0u, "lockon_set_mode", sub_0009FFF0, lockon_glue_set_mode, RET_VOID, lockon_writes_decline },
     { 0x0009FF70u, "lockon_select", sub_0009FF70, lockon_glue_select, RET_VOID, lockon_writes_decline },

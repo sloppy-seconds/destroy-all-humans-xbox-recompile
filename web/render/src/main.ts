@@ -31,7 +31,14 @@ import { textureSlots, pixelFormat } from "../../assets/src/texture.ts";
 import { placements, water } from "../../assets/src/world.ts";
 import type { Entry } from "../../assets/src/dir.ts";
 import { readThoughts } from "../../assets/src/thoughts.ts";
-import { LockView, typeInfo, readLockConfigs } from "./lock.ts";
+import { LockView, typeInfo, readLockConfigs, typeRecord } from "./lock.ts";
+import { readCharacterType, PLAYER_CHARACTER_CRC, type CharacterType } from "../../headless/src/health.ts";
+
+/** the player's character record in the group (0x083910 builds it from this name) */
+function playerCharacterOf(g: Parameters<typeof typeRecord>[0]): CharacterType | undefined {
+  const r = typeRecord(g, PLAYER_CHARACTER_CRC);
+  return r ? readCharacterType(r.dv, r.at) : undefined;
+}
 
 const $ = <E extends HTMLElement>(id: string) => document.getElementById(id) as E;
 const status = (s: string) => ($("status").textContent = s);
@@ -582,7 +589,7 @@ async function show() {
     if (useEngine) {
       status(`${path}: starting the headless engine...`);
       stopLevelSounds();
-      started = await startEngine(path, keyboardPad ? () => mergePads(keyboardPad.state(), gamepadState()) : undefined, (regions = regionsOf(group)), (n) => cinematicNamed(n)?.length, soundCall).catch((e) => { status(`engine: ${e}`); return null; });
+      started = await startEngine(path, keyboardPad ? () => mergePads(keyboardPad.state(), gamepadState()) : undefined, (regions = regionsOf(group)), (n) => cinematicNamed(n)?.length, soundCall, playerCharacterOf(group)).catch((e) => { status(`engine: ${e}`); return null; });
     }
     if (gen !== showGen) return;
     const lbox = $("layers");

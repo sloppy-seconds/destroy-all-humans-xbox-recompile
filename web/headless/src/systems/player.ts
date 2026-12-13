@@ -32,8 +32,9 @@ export class Player implements System {
   pos: [number, number, number] = [0, 0, 0];
   /** the character's +0x360: may the jetpack start */
   jetPackEnable = true;
-  /** the character's health (src/health.ts); the owner's Body updates it */
-  health = new Health();
+  /** the character's health (src/health.ts), built from its type record on entering a
+   *  group; null without one. The owner's Body updates it */
+  health: Health | null = null;
 
   bindings(): Record<string, Impl> {
     return {
@@ -44,15 +45,21 @@ export class Player implements System {
       "player.SetJetPackEnable": (a) => { this.jetPackEnable = truthy(afterHandle(a)[0]); return []; },
       "player.GetJetPackEnable": () => [lbool(this.jetPackEnable)],
       // component 0x0496B0: the damage component's vtable +8 (health) and its fraction
-      "playerCharacter.GetHealth": () => [Math.fround(this.health.value)],
-      "playerCharacter.GetHealthFrac": () => [Math.fround(this.health.frac)],
+      "playerCharacter.GetHealth": () => [Math.fround(this.character().value)],
+      "playerCharacter.GetHealthFrac": () => [Math.fround(this.character().frac)],
       // the dispatcher acts on the player's character whatever is passed; a leading
       // reference is skipped. The fraction is clamped (0x106A80).
-      "playerCharacter.SetHealth": (a) => { const f = afterHandle(a)[0]; this.health.setFraction(typeof f === "number" ? f : 0); return []; },
+      "playerCharacter.SetHealth": (a) => { const f = afterHandle(a)[0]; this.character().setFraction(typeof f === "number" ? f : 0); return []; },
     };
   }
 
-  reset(): void { this.focus = FOCUS_SHIP; this.jetPackEnable = true; this.health = new Health(); }
+  /** what the dispatcher answers with no character is not read: an error here */
+  private character(): Health {
+    if (!this.health) throw new Error("playerCharacter: no character (its type record was not given)");
+    return this.health;
+  }
+
+  reset(): void { this.focus = FOCUS_SHIP; this.jetPackEnable = true; this.health = null; }
 }
 
 /** the arguments after an optional leading object handle (userdata) */
