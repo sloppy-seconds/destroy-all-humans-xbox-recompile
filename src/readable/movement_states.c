@@ -49,6 +49,7 @@
  */
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "readable.h"
 
@@ -91,7 +92,16 @@ typedef struct {
     uint32_t type_record;   /* +0x1C */
     uint8_t unknown_0x20[0x330];
     float reaction_allowed; /* +0x350 */
+    uint8_t unknown_0x354[0x0D];
+    uint8_t unknown_0x361;  /* +0x361: read as a gate that picks a constant thrust
+                             * rate over the type record's own. Why, is not known. */
 } Character;
+
+/* The character's type record, as far as the Active state reads it. */
+typedef struct {
+    uint8_t unknown_0x00[0x26C];
+    float supply_rate;    /* +0x26C */
+} TypeRecord;
 
 /* The movement object's vtable, as far as these handlers reach into it. */
 typedef struct {
@@ -157,12 +167,27 @@ typedef struct {
 #define FN_STATE_TAIL_VA  0x0004F5C0u  /* ecx = movement object: runs after a handled message */
 #define FN_PLAY_CLIP_VA   0x00108EA0u  /* ecx = the object's +0x28: start a clip by name crc */
 #define FN_ANIM_PROGRESS_VA 0x00028220u  /* ecx = movement object, 1 zero arg: a float in ST0 */
+#define FN_SUB_UPDATE_VA  0x00094A90u  /* ecx = movement object + 0xF0, one float */
+#define FN_SUB_STOP_VA    0x00094AE0u  /* ecx = movement object + 0xF0 */
+#define FN_CHAR_ENTER_VA  0x0007E410u  /* ecx = character */
+#define FN_CHAR_EXIT_VA   0x0007E430u  /* ecx = character */
+#define FN_SUPPLY_GET_VA  0x0004F470u  /* ecx = movement object, 2 zero args: a float in ST0 */
+#define FN_SUPPLY_ADD_VA  0x0004F4C0u  /* ecx = movement object, one float */
 #define F_EPS4_VA         0x00229974u  /* 1e-4f */
+#define F_EPS6_VA         0x00229970u  /* 1e-6f */
 #define F_ONE_VA          0x00225C28u  /* 1.0f */
 
 static float gf(uint32_t va) { return *GUEST(float, va); }
 
 /* The state's own tail, run on the movement object after a handled message. */
+/* The float bit pattern, to pass a float where guest_call takes a uint32_t. */
+static uint32_t f2u(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
 static void state_tail(uint32_t m)
 {
     guest_thiscall(FN_STATE_TAIL_VA, m, 0, NULL);
@@ -193,10 +218,18 @@ static void announce(uint32_t m, uint32_t crc)
 }
 
 /* Start a clip on the object at the movement object's +0x28, by name crc. */
-static void play_clip(uint32_t m, uint32_t crc)
+/* The fifth argument is a float: a start offset into the clip, in the clip's own
+ * units. Active's Enter passes 1.0 minus the thrust supply, so the animation
+ * begins part-way through according to how much thrust is left. */
+static void play_clip_at(uint32_t m, uint32_t crc, uint32_t start)
 {
     guest_thiscall(FN_PLAY_CLIP_VA, MOVEMENT(m)->animated, 5,
-               (const uint32_t[]){ crc, m, 0u, 0u, 0u });
+               (const uint32_t[]){ crc, m, 0u, 0u, start });
+}
+
+static void play_clip(uint32_t m, uint32_t crc)
+{
+    play_clip_at(m, crc, 0u);
 }
 
 /* The current state's crc, or 0 when there is no current state. */
@@ -304,6 +337,95 @@ void movement_state_inactive(uint32_t m, uint32_t msg)
 /* ---- glue ---- */
 
 /*
+ * 0x00050120 - the Active state's handler: the jetpack while it is thrusting.
+ *
+ * Enter disables the jump (+0x10E), announces 0x1674E2F1, starts the clip named
+ * "Active" from 1.0 minus the thrust supply - so the animation opens part-way
+ * through, according to how much thrust is left - and calls 0x0007E410 on the
+ * character. Exit mirrors it: 0x0007E430, announce 0x4DFB9C2E, stop the timer at
+ * +0xF0.
+ *
+ * Process is the only one of the five that changes the movement object every
+ * frame, and it is where the supply is spent:
+ *
+ *   - a frame whose dt is not above 1e-6 returns without even running the tail;
+ *   - the jump is re-enabled and the +0xF0 timer advanced by dt;
+ *   - a running hit reaction goes to Hit, exactly as in Sputter;
+ *   - otherwise, if the jump is held, it goes to Sputter;
+ *   - otherwise it feeds the supply: a rate of 0.02 when the character's +0x361
+ *     is set, else the type record's +0x26C, multiplied by whatever 0x0004F470
+ *     returns and handed to 0x0004F4C0. If the supply has then fallen below 1e-4
+ *     it asks for Inactive.
+ *
+ * What 0x0004F470 and 0x0004F4C0 read and write is not established - neither is
+ * ported. +0xE4 is the value Enter compares against and the value the Recharge
+ * message in movement.c clamps, and this ordering is only consistent with
+ * something that spends it, but that part is inference and is marked as such.
+ */
+static void active_enter(uint32_t m)
+{
+    MOVEMENT(m)->jump_disabled = 1;
+    announce(m, 0x1674E2F1u);
+    play_clip_at(m, ST_ACTIVE,
+                 f2u(gf(F_ONE_VA) - gf(m + offsetof(Movement, recharge))));
+    guest_thiscall(FN_CHAR_ENTER_VA, MOVEMENT(m)->character, 0, NULL);
+}
+
+static void active_exit(uint32_t m)
+{
+    guest_thiscall(FN_CHAR_EXIT_VA, MOVEMENT(m)->character, 0, NULL);
+    announce(m, 0x4DFB9C2Eu);
+    guest_thiscall(FN_SUB_STOP_VA, m + 0xF0u, 0, NULL);
+}
+
+/* The branch that feeds the thrust supply, and retires to Inactive once it is
+ * spent. */
+static void active_thrust(uint32_t m)
+{
+    const uint32_t chr = MOVEMENT(m)->character;
+    const float rate = CHARACTER(chr)->unknown_0x361
+        ? 0.02f
+        : GUEST(TypeRecord, CHARACTER(chr)->type_record)->supply_rate;
+    guest_thiscall(FN_SUPPLY_GET_VA, m, 2, (const uint32_t[]){ 0u, 0u });
+    const uint32_t add = f2u((float)guest_pop_st0() * rate);
+    guest_thiscall(FN_SUPPLY_ADD_VA, m, 1, &add);
+    /* Strictly below, again: the original branches on the FPU's parity flag here,
+     * so an unordered compare skips the request too. */
+    if (gf(m + offsetof(Movement, recharge)) < gf(F_EPS4_VA)
+        && current_state(m) != ST_INACTIVE)
+        state_request(FSM(m), m, ST_INACTIVE);
+}
+
+void movement_state_active(uint32_t m, uint32_t msg, float dt)
+{
+    if (msg == MSG_ENTER) {
+        active_enter(m);
+        return;
+    }
+    if (msg == MSG_EXIT) {
+        active_exit(m);
+        return;
+    }
+    if (msg != MSG_PROCESS || !(dt > gf(F_EPS6_VA)))
+        return;
+
+    MOVEMENT(m)->jump_disabled = 0;
+    const uint32_t dtb = f2u(dt);
+    guest_thiscall(FN_SUB_UPDATE_VA, m + 0xF0u, 1, &dtb);
+
+    if (reaction_running(m)) {
+        if (current_state(m) != ST_HIT)
+            state_request(FSM(m), m, ST_HIT);
+    } else if (MOVEMENT(m)->jump_held) {
+        if (current_state(m) != ST_SPUTTER)
+            state_request(FSM(m), m, ST_SPUTTER);
+    } else {
+        active_thrust(m);
+    }
+    state_tail(m);
+}
+
+/*
  * 0x000503D0 - the Hit state's handler.
  *
  * Enter announces 0xA5FE6D7D and starts the clip named "Inactive"; Exit
@@ -378,6 +500,15 @@ void movement_state_closing(uint32_t m, uint32_t msg)
     }
     if (current_state(m) != ST_CLOSED)
         state_request(FSM(m), m, ST_CLOSED);
+}
+
+void movement_glue_state_active(void)
+{
+    const uint32_t bits = guest_arg(1);
+    float dt;
+    memcpy(&dt, &bits, 4);
+    movement_state_active(g_ecx, guest_arg(0), dt);
+    guest_return(8);
 }
 
 void movement_glue_state_sputter(void)
