@@ -85,24 +85,72 @@ the jump speed at type `+0x1D4`) on it.
   character (`0x520DA` → `0x8136F` → `0x801B0` → `0x10E137`). So a graph condition
   polls the input every pre-update.
 
-**What decides A (still to read).** The graph is data (presumably on the disc, per
-character type). The node that reads the input, and whatever the lock or a GUI
-receiver does to keep that node from seeing A, are not read yet. The scripts' input
-messages (`0x1E8B523C`, from the Lua binding dispatcher `0x83A50` at `0x84856`, e.g.
-the per-frame `2FC1CD5D` / `2B00D0EA`) reach the controller `0x9ECF0` (vtable
-`0x22F7D8`). That controller forwards every message to the active slot ability, then
-the other slots (`0x9F1CC`).
+**Correction (read after the above, same day): probably not a "graph", an animation
+event.** `0x115F0` (on the object's `+0x28`) calls `0xCCD90`, which runs `0xCC970` for
+each of 4 layers (stride `0x70`, active when the layer's first word is non-zero).
+`0xCC970` reads as an animation layer update:
+- time `+8` += rate `+0x10` × dt, clamped to `+0x48` when flag 8 of `+0x14` is set;
+- for each track of the clip, the clip set at `+0x1C0` is searched by name (`0xE17E0`,
+  records `0xF0` bytes at `+0x4C`, count `+0x48`), sampled (`0xCF390`) and its events
+  (`0xCED40`) are written to the event buffer `[0x2745B4]+0x2C00` (records `0x2C`);
+- the callback `+0x1C8` (context `+0x1CC`) is called per event.
 
-**Next, in order:**
-1. Find the graph node that reads the pad: wrap the node evaluators under `0xCCDAE`
-   on the press frame and log the node records. Then find the graph's format on
-   the disc (the record `0x10B4C0` walks).
-2. Probe A held under LT on `farm_scan_cows`: is the graph's input condition false,
-   or is the jump message posted and refused (`+0x10E`)? Then probe A in a menu:
-   which receiver holds the top of `[0x258548]`.
-3. Readable C, verified, for `0x4F800`'s jump branch, then the graph interpreter
-   (its own plan once its size is known), then TS. Until then the page's direct
-   jump (`render/src/main.ts`) stays as a listed invented input (row 19).
+`0xCBB30`, which posts the jump message, sits under it. So on the press frame
+the jump message `0x96AE7AC4` / `0x9894BB9B` is most likely an **event key on an
+animation clip**, and A is read upstream, by whatever started that clip on that layer.
+This is a reading of the code, not yet confirmed by a probe. Confirm it first.
+
+The scripts' input messages (`0x1E8B523C`, from the Lua binding dispatcher `0x83A50` at
+`0x84856`, e.g. the per-frame `2FC1CD5D` / `2B00D0EA`) reach the controller `0x9ECF0`
+(vtable `0x22F7D8`), which forwards every message to the active slot ability, then the
+other slots (`0x9F1CC`). They were not seen to carry a jump.
+
+**Next, in order** (the user asked for these four steps; none is started beyond the
+reading above):
+1. **Find what reads A.**
+   - Confirm `0xCC970` is the animation layer update: log a layer's time, rate and
+     clip id per frame around loop 3046 on `farm_jetpack`, and the event that
+     `0xCBB30` turns into the post.
+   - Then find who **starts** the clip on that layer: wrap the writers of the
+     layer's first word / clip id, and stack-walk on the press frame. Their caller
+     chain up from the pad is the routing.
+   - Expect a mapping from a button to an action somewhere between the pad layer
+     (`0xFFE50`, the receiver stack at `[0x258548]`) and the clip start.
+2. **Find why LT+A and menus should block it.**
+   - On `farm_scan_cows` (A held under LT: the game does not jump), see whether
+     the clip never starts, or the message is posted and refused (`+0x10E`).
+   - In a menu, see which receiver holds the top of `[0x258548]`.
+3. **Readable C, verified:**
+   - `0x4F800`'s jump branch (small; shadow on `farm_jetpack`);
+   - whatever step 1 shows starts the clip;
+   - then the animation layer update and event emission (`0xCC970`, `0xCCD90`,
+     `0xCBB30`). That is likely a sizeable system (the clip format, sampling): give
+     it its own plan once its size is known. Shared with `docs/engine-systems-plan.md`
+     section 1 (the character).
+4. **TS from the C.** Route A through the ported path. Remove the direct jump in
+   `web/render/src/main.ts` (`pad.buttons[0].value > 0` passed to the stand-in), and
+   replace `powers.ts`'s LT/A assumptions (row 6).
+
+Probe sources used for the findings above (temporary, never committed) are in the
+session scratchpad, which may be gone. The technique is in "How to probe" below.
+
+**How to probe** (what worked; `RECOMP_WATCH` does not see these heap writes):
+- Write a temporary `src/readable/zz_probe.c` with a wrapper
+  `void zq_<VA>(void){ ...log...; sub_<VA>(); }` per routine. Read the message with
+  `guest_arg(0)`, the object with `g_ecx`, and walk the stack with
+  `GUEST_U32(g_esp + i)`, printing words in `0x10000..0x1E0000` as return addresses.
+- Register each wrapper in `src/readable/registry.c` as
+  `{ 0x<VA>u, "zq_x", sub_<VA>, zq_<VA>, RET_INT, zq_decline }` with
+  `zq_decline` returning -1, and add the file to `CMakeLists.txt`.
+- Run with `DAH_READABLE=on DAH_READABLE_ONLY=0x<VA>,...`. Use `dah_route_loop()`
+  for the loop number.
+- **Revert registry.c and CMakeLists.txt, and delete the probe, before any
+  commit.**
+- Farm runs need the scratch saves (`DAH_SAVE_DIR`) and the eval chunks from
+  `/var/tmp/dah-eval/`; see the run command in `docs/HANDOFF.md`.
+- To find what only a button causes, run the route with and without the press
+  under `DAH_COVERAGE=<file>` and diff the two files. That diff found the movement
+  states here.
 
 ## Order
 

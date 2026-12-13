@@ -1,3 +1,46 @@
+# Status (2026-12-13, handover): phase A, step 1 in progress. Start here
+
+**Read this section first.** Branch `feat/typescript`. The previous agent stopped here
+because the weekly limit was near. The tree is clean: no probe in
+`registry.c`/`CMakeLists.txt`.
+
+**The rule:** AGENTS.md rule 13. The user's words: "we can't make stuff up, its either
+the original game behavior that's translated to both readable C and TS, or we stop and
+come up with a plan to do so".
+
+**What the user asked for next:** phase A of `docs/mind-read-fidelity-plan.md`, all
+four steps in order (subagents allowed where they make sense):
+1. find what reads A;
+2. find why LT+A and menus don't jump;
+3. readable C, verified;
+4. TS, removing the page's direct jump (the bug the user reported: A jumps under LT+A
+   and in menus).
+
+The plan's section **"Phase A, what the code says"** has everything found so far,
+including the correction (the jump message is most likely an animation event key, so
+A is read by whatever starts that clip), the steps with addresses, and **"How to
+probe"**.
+
+**Tools committed for this:**
+- `tools/farm_run.sh OUT ROUTE SECS [ENV=VAL...]`: a farm run on a scratch copy of the
+  saves, with the eval chunks in `/var/tmp/dah-eval/` (game-derived, never commit
+  them). It prints the `Warning:` count; treat any as blocking.
+- `tools/fdis_va.py LO HI REGEX`: regex over the disassembly, one function at a time
+  (e.g. `'0x96ae7ac4'`, `'call +0x4f7a0$'`).
+- `tools/xref_va.py VA`: finds where an address is stored in data (vtables, tables).
+- `tools/disasm_va.py VA --bytes N` (existing).
+- `tools/routine_record1.py VA name file convention summary state calls route
+  window`: records one verified routine. Use it instead of `routine_plan --write`,
+  which clobbers other entries.
+- `DAH_COVERAGE=<file>`: a with/without-the-press diff of it names what only the
+  button causes.
+
+**Routes:** `tools/routes/farm_jetpack.txt` (on-foot A presses from line 26; jump
+press at loop 3046) and `farm_scan_cows.txt` (LT with A tapped and held).
+
+**Steps 1 and 3 of the previous request are done** (below). Phase A is read but not
+ported.
+
 # Status (2026-12-13, end): health/weapon from the disc; phase A read; system plans
 
 **Read this section first.** Branch `feat/typescript`.
