@@ -2694,15 +2694,62 @@ static int ddg_prog_upload(SDL_GPUCommandBuffer *cmd, const Nv2aProgramBatch *pb
  * stages (format, size, levels, first bytes), all 192 vertex program constant registers, and
  * the first vertices' sixteen inputs as the executor fetched them. With
  * DAH_GPU_INPUT_ALL set it logs every batch instead, in draw order, in a short form
- * (frame, registers 28-39, first vertex position). The ground truth for the disc's vertex and
- * texture formats (docs/formats/assets.md): a decoded buffer is right when its
- * vertices reproduce these inputs. */
+ * (frame, registers 28-39, first vertex position). With DAH_GPU_INPUT_FRAMES=<f> or
+ * <a>-<b> (comma separated) it also logs every batch drawn on those flips, dedupe off,
+ * in the full form - the only way to see a batch at a frame of your choosing, since a
+ * batch is otherwise recorded at its first draw and nowhere else. The ground truth for
+ * the disc's vertex and texture formats (docs/formats/assets.md): a decoded buffer is
+ * right when its vertices reproduce these inputs. */
 extern unsigned long dah_gpu_flips;      /* dah_gpu_sdl3.c */
 static FILE *ddg_input_log;
 static int ddg_input_log_state;          /* 0 unknown, 1 on, 2 off */
 static int ddg_input_all;                /* DAH_GPU_INPUT_ALL: every batch, short form */
 #define DDG_INPUT_SEEN 65536u
 static uint64_t ddg_input_seen[DDG_INPUT_SEEN];
+/* DAH_GPU_INPUT_FRAMES=<f>[,<f>|<a>-<b>]...: log every batch drawn on those flips,
+ * dedupe off. The dedupe records a batch once, at its first draw, so without this the
+ * frame a batch is captured at is whatever the first draw happened to be - and a bone
+ * palette is only interpretable at a frame whose animation phase is known. */
+#define DDG_INPUT_FRAMES 64
+static unsigned long ddg_input_f0[DDG_INPUT_FRAMES], ddg_input_f1[DDG_INPUT_FRAMES];
+static int ddg_input_nframes;
+
+static int ddg_input_frame_wanted(unsigned long f)
+{
+    int i;
+    for (i = 0; i < ddg_input_nframes; i++)
+        if (f >= ddg_input_f0[i] && f <= ddg_input_f1[i])
+            return 1;
+    return 0;
+}
+
+static void ddg_input_frames_parse(const char *spec)
+{
+    while (*spec && ddg_input_nframes < DDG_INPUT_FRAMES) {
+        char *end;
+        unsigned long a = strtoul(spec, &end, 10);
+        if (end == spec)
+            break;
+        spec = end;
+        if (*spec == '-') {
+            unsigned long b;
+            spec++;
+            b = strtoul(spec, &end, 10);
+            if (end == spec)
+                break;
+            spec = end;
+            ddg_input_f0[ddg_input_nframes] = a;
+            ddg_input_f1[ddg_input_nframes] = b;
+        } else {
+            ddg_input_f0[ddg_input_nframes] = a;
+            ddg_input_f1[ddg_input_nframes] = a;
+        }
+        ddg_input_nframes++;
+        if (*spec == ',')
+            spec++;
+    }
+}
+
 
 static void ddg_input_tex(const char *tag, const Nv2aTexture *t)
 {
@@ -2730,6 +2777,11 @@ static void ddg_input_record(const Nv2aProgramBatch *pb)
         if (f && f[0] && (ddg_input_log = fopen(f, "w")))
             ddg_input_log_state = 1;
         ddg_input_all = getenv("DAH_GPU_INPUT_ALL") != NULL;
+        {
+            const char *fr = getenv("DAH_GPU_INPUT_FRAMES");
+            if (fr && fr[0])
+                ddg_input_frames_parse(fr);
+        }
     }
     if (ddg_input_log_state != 1)
         return;
@@ -2742,16 +2794,20 @@ static void ddg_input_record(const Nv2aProgramBatch *pb)
         fprintf(ddg_input_log, " v %a,%a,%a\n", pb->inputs[0][0][0], pb->inputs[0][0][1], pb->inputs[0][0][2]);
         return;
     }
-    for (i = 0; i < sizeof(float) * 16 * 4; i++)
-        h = (h ^ v0[i]) * 1099511628211ull;
-    h |= 1;
-    for (slot = (uint32_t)h & (DDG_INPUT_SEEN - 1);; slot = (slot + 1) & (DDG_INPUT_SEEN - 1)) {
-        if (ddg_input_seen[slot] == h)
-            return;
-        if (!ddg_input_seen[slot])
-            break;
+    if (!ddg_input_frame_wanted(dah_gpu_flips)) {
+        /* Not a frame we asked for: record the batch only the first time it appears. */
+        for (i = 0; i < sizeof(float) * 16 * 4; i++)
+            h = (h ^ v0[i]) * 1099511628211ull;
+        h |= 1;
+        for (slot = (uint32_t)h & (DDG_INPUT_SEEN - 1);;
+             slot = (slot + 1) & (DDG_INPUT_SEEN - 1)) {
+            if (ddg_input_seen[slot] == h)
+                return;
+            if (!ddg_input_seen[slot])
+                break;
+        }
+        ddg_input_seen[slot] = h;
     }
-    ddg_input_seen[slot] = h;
     fprintf(ddg_input_log, "B prog=%016llx inputs=%u indices=%u frame=%lu\n",
             (unsigned long long)pb->program_hash, pb->input_count, pb->index_count, dah_gpu_flips);
     ddg_input_tex("0", pb->base.texture);

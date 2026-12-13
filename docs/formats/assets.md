@@ -516,7 +516,48 @@ rise; all 746,469 rotation keys on farm and santa are unit length (within 0.004)
 below the root keep their rest length in 97% of position keys (20,854 of 21,505); the
 rest are the root, which moves. The cow's root key 0 equals its rest pose. The viewer
 plays clips on the farm's skins: cows stand and trot, the officer walks. **Not checked
-against the game**: which clip an object plays, and the pose the game computes.
+against the game**: which clip an object plays.
+
+### Bone palette
+
+The game skins on the GPU, and what it hands the vertex program is now measured (farm
+route `farm_jetpack`, 150 s, batches at flips 2374 and 2578; `DAH_GPU_INPUT_LOG` with
+`DAH_GPU_INPUT_FRAMES` to capture a chosen frame).
+
+- A skinned batch's **input vertices are the rest pose**. Crypto's 1262-vertex batch
+  (`0xADAE0249`, section 0 batch 1) fetches first vertex `0x1.b3c5bep-2, 0x1.ed5ae2p-7`
+  = `0.42555868, 0.015055954` against the disc's `0.42555901, 0.01505600`.
+- Two traps in that capture, both of which cost time: the log prints vertices with C's
+  `%a`, and `parseFloat("0x1.b3c5bep-2")` is **0**, silently - so a matcher written with
+  `parseFloat` reports "no matches" forever. And a batch is **not** identified by its
+  vertex count: level geometry shares counts with skin batches, so a match has to
+  reproduce the disc's rest position for that batch's first vertex.
+- The **bone palette is at constant register c[86], three float4 registers per bone, in
+  the batch's own bone order** - the bone byte / 6 indexes the batch's `(node, slot)`
+  list, and that index is the palette slot. Proof, and it is pose-free: at flip 2578 all
+  ten of Crypto's batches were drawn, 45 batch pairs share bones, and at c[86] all 64
+  shared-bone comparisons are **bit-identical**. Every other offset disagrees by ~0.8.
+  (`web/assets/tools/palette-align.ts`.)
+- **Bind matrices are the inverse rest world pose**, as was assumed. A bone with no clip
+  started yet reads *exactly* the identity: skin `192560F4`'s single-bone batch at flip
+  2374, its first clip not until 3397, worst element off identity `0.00e+0`
+  (`web/assets/tools/palette-statics.ts`, which reports every skinned batch drawn and
+  how far its palette is from the identity). Two other
+  batches of the same skin at the same frame read `2.0e-3` - a real ~0.1 degree, so
+  **some bones carry small motion that does not come from `0x108EA0`**. The traced clip
+  entry is not the only thing that poses a skeleton.
+- Still **not** reproduced: the game's palette from our clips and hierarchy. Best
+  worst-element error is ~1.6 where a true match is ~1e-3, across every matrix ordering,
+  palette offset and phase tried (`tools/palette-channels.ts`). What the trace does
+  establish is that the two channels are **bone-disjoint** - on Crypto's 29-bone batch,
+  11 bones belong to channel 0 and 18 to channel 1, none to both, none to neither - so
+  there is no blend rule to model, and the gap is in which clips are playing and at what
+  phase, not in the skinning.
+
+The renderer never builds a palette: it sets bone local transforms from the clip tracks
+and three.js computes the inverses at bind time, which is the same convention the game
+measurably uses. So the skins animate under a convention that matches; what remains
+unverified is the clip choice.
 
 Other records seen on the way:
 - The scripts do **not** spawn objects: the farm route's 147,045 binding calls include
@@ -671,7 +712,9 @@ other words from `+0x90` (the runtime copy reorders them), how the textures tile
 - **Objects**: the words at +0x04..+0x0C and after +0x28; the types with no `Lod`.
 - **Models**: part placement against the game's draws (the hooks do not reach them).
 - **Skins**: the second vertex stream, the `+0xD0` kind, clip events, the two unread
-  track channels; poses against the game. Clips for the 59 placed skin objects
+  track channels; which clips are playing when the palette says the pose is not the
+  rest pose (the palette itself and the bind are now measured, see "Bone palette").
+  Clips for the 59 placed skin objects
   that started none in the captured window ("Which clip plays").
 - **The 31 part lists** the run rule misses: the caller's list is not on the part.
 - **Terrain colour**: the vertex program or combiner that keeps blue-tinted vertex
