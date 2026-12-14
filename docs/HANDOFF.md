@@ -1,4 +1,4 @@
-# Current state (2026-12-14)
+# Current state (2026-12-15)
 
 **Start with `issues/`.** That folder is the list of what is needed — one `.md` per
 issue, with epics, the format and the definition-of-done standard in
@@ -19,6 +19,14 @@ constructor and confirms the fsm is 0x18 bytes, so `+0xD8`/`+0xDC` are its own
 
 Beyond that, three states:
 
+- **`0x00051680`** — **written, and checked by running on it.** The owner's message
+  handler: slot `+0x58` of vtable `0x00229C48`, no direct callers, and **this is what
+  drives `0x00051270`** — nothing else reaches it, direct or through a vtable. Four
+  message kinds, all decoded with the title's own hash: `simulate` (blend, fsm pump,
+  `0x51270`, post `Recharge`), `presimulate`, `collide` (knockdown damage and the landing
+  sound), and a property set where `jetpack` + `on` is what asks for a jump. Shadow
+  declined: it posts messages, plays sounds and applies damage, so running it twice per
+  frame is a different game, not a comparison. `issues/003`.
 - **`0x00051270`** — written, provably live, **not verified**. Blocked twice over: it
   reads state outside guest RAM (identical code disagrees with itself 23% of the time),
   and readable-on-a-COW-copy crashes at the first comparison while lifted-on-copy
@@ -28,7 +36,17 @@ Beyond that, three states:
   `max(min(a,b), c)` floored at zero, all 13 FPU branches decoded with their masks, and
   every callee named with its convention. Read it before starting; the port is the last
   step, not the first.
-- **`0x00051680`** — 1375 B, role not yet established. `issues/003`.
+
+That is all nine movement roots read except `0x00050690`, the constructor, which `issues/005`
+leaves unported on purpose.
+
+**`lea ecx,[reg+d]` versus `mov ecx,[reg+d]` is a bug class of its own.** Three of them in
+the first draft of `0x51680`, none visible on the page, all caught only by a segfault at
+loop 2210. An **embedded** sub-object's `this` is the field's *address* and the field
+itself holds the vtable (the message list at `owner+0x8C`, the sub-object at
+`vehicle+0xC0`); a pointer field's `this` is the *value* read out of it (the audio object
+at `[[[owner+4]+0x38]+0x28]`). The disassembly names the same register either way, so
+there is nothing to pattern-match — read the addressing mode.
 
 ## Things that turned out to be different from what was written here
 
@@ -37,6 +55,14 @@ The jetpack supply is **not** a rate you can fit. `+0x26C = 0.4` is used as a dr
 button is held, and the refill is gated to states that exclude Active — so during a held
 flight the supply is frozen both ways. `THRUST_TIME 3.2` measured an interval spanning
 phases with different gating. See `issues/002`.
+
+`0x00229A98` and `0x00229C48` **are vtables**, which a note in `issues/002` denied. It read
+them as `"Foliage"` and `"GetBodyTwist"` through a file-offset→VA delta of `0x398C` where
+`.rdata`'s is `0x3A20` — off by `0x94`, which lands the pointers in the string pool just
+below them. Read through the XBE section table every entry is a code pointer, and
+`0x00229C48` is confirmed independently by two constructors storing it as an object's own
+vtable. The general form of the lesson is in `issues/003`: a wrong delta never looks wrong,
+it produces plausible addresses.
 
 `shadow-all` **cannot certify routines whose object lives above `0x4000000`**, which is
 most of the game's objects: the copy covers the RAM window and the title's heap pointers
@@ -84,9 +110,24 @@ tools/farm_run.sh <outdir> tools/routes/farm_jetpack.txt 150 \
 .venv/bin/python tools/routine_plan.py --coverage <coverage.tsv>
 ```
 
-Control for every comparison: same route, no readable code — 0 warnings, loop 3600,
-512 CRASH. A run that matches the control proves nothing on its own; say what window it
-covers.
+Control for every comparison: same route, no readable code. Today's `farm_jetpack`
+control is 0 warnings, 512 CRASH, 0 ICALL, route complete to loop 5142 (planned 5142).
+**The loop a 150 s window reaches is not stable** — an earlier session recorded 3600 for
+this same route and window, and today both control and port reached 5142. So "identical
+loop count" is only meaningful between two runs taken close together, never against a
+number copied out of a doc. A run that matches the control proves nothing on its own;
+say what window it covers, and say which branches the window actually reaches — a probe
+that prints once per branch is cheap and it is the difference between "the routine is
+verified" and "one branch of it is".
 
 **Commit real changes to `registry.c` before probing, not after.** Reverting it to
 revert a probe also reverts whatever genuine work was sitting in that file.
+
+Two tool traps, both silent:
+
+- `routine_grade.py --va X --write` **writes nothing**: `--va` returns before `--write` is
+  reached. Run `--write` on its own; it grades everything and stores the lot.
+- `routine_plan.py` with no `--coverage` **deletes the `route calls` column** from all 33
+  files. With a coverage file it rewrites ~2000 lines from that run, and the committed
+  docs were not built from a TSV that is in the repo — so regenerating churns thousands of
+  unrelated numbers to move one entry. Regenerate only when you mean to refresh coverage.
