@@ -166,7 +166,7 @@ typedef struct {
 /* guest routines these two call into */
 #define FN_STATE_REQ_VA   0x0004F6B0u  /* ecx = fsm: find a state by crc, make it pending */
 #define FN_STATE_TICK_VA  0x000991A0u  /* ecx = fsm: leave / enter / update */
-#define FN_STATE_TAIL_VA  0x0004F5C0u  /* ecx = movement object: runs after a handled message */
+#define FN_THRUST_BAND_VA 0x0004F5C0u  /* ecx = movement object: the thrust band updater */
 #define FN_PLAY_CLIP_VA   0x00108EA0u  /* ecx = the object's +0x28: start a clip by name crc */
 #define FN_ANIM_PROGRESS_VA 0x00028220u  /* ecx = movement object, 1 zero arg: a float in ST0 */
 #define FN_SUB_UPDATE_VA  0x00094A90u  /* ecx = movement object + 0xF0, one float */
@@ -192,9 +192,27 @@ static uint32_t f2u(float f)
     return u;
 }
 
-static void state_tail(uint32_t m)
+/*
+ * 0x0004F5C0 - the thrust band updater, which every state handler ends by tailing
+ * into. It is not a generic "tail": it reads the thrust supply at +0xE4 and sorts
+ * it into one of four bands - 0 at or below 0.25, 1 to 0.5, 2 to 0.75, 3 above -
+ * and when the band differs from the last one remembered at +0x110 it starts a
+ * different clip on animation channel 3 for each band:
+ *
+ *   0 0x1797E7E6   1 0x86CDA2DA   2 0x57341AE9   3 0x023642AA
+ *
+ * Band 3 re-plays whenever it is seen rather than only on change, so the full-
+ * thrust loop restarts. The comparisons are the FPU's, so a NaN supply lands in
+ * band 0 rather than anywhere else, and the remembered value is only written when
+ * the band actually changes - which is why +0x110 reads as the last band and not
+ * as a per-frame sample.
+ *
+ * So the jetpack's flame is chosen by how much thrust is left, and it is the same
+ * four thresholds the state handlers use to decide Sputter and Inactive.
+ */
+static void thrust_band_update(uint32_t m)
 {
-    guest_thiscall(FN_STATE_TAIL_VA, m, 0, NULL);
+    guest_thiscall(FN_THRUST_BAND_VA, m, 0, NULL);
 }
 
 /*
@@ -303,7 +321,7 @@ void movement_state_sputter(uint32_t m, uint32_t msg)
         state_request(FSM(m), m, ST_HIT);
     }
 
-    state_tail(m);
+    thrust_band_update(m);
 }
 
 /*
@@ -338,7 +356,7 @@ void movement_state_inactive(uint32_t m, uint32_t msg)
     }
     if (current_state(m) != ST_HIT)
         state_request(FSM(m), m, ST_HIT);
-    state_tail(m);
+    thrust_band_update(m);
 }
 
 /* The sub-object embedded at the movement object's +0x14, called through its own
@@ -424,7 +442,7 @@ void movement_state_opening(uint32_t m, uint32_t msg, uint32_t dt_bits)
     guest_thiscall(FN_SUB_UPDATE_VA, m + 0xF0u, 1, &dt_bits);
 
     if (clip_in_flight(m)) {
-        state_tail(m);
+        thrust_band_update(m);
         return;
     }
     if (reaction_running(m)) {
@@ -436,7 +454,7 @@ void movement_state_opening(uint32_t m, uint32_t msg, uint32_t dt_bits)
     } else if (current_state(m) != ST_ACTIVE) {
         state_request(FSM(m), m, ST_ACTIVE);
     }
-    state_tail(m);
+    thrust_band_update(m);
 }
 
 /*
@@ -558,7 +576,7 @@ void movement_state_active(uint32_t m, uint32_t msg, float dt)
     } else {
         active_thrust(m);
     }
-    state_tail(m);
+    thrust_band_update(m);
 }
 
 /*
@@ -597,7 +615,7 @@ void movement_state_hit(uint32_t m, uint32_t msg)
             state_request(FSM(m), m, ST_INACTIVE);
         }
     }
-    state_tail(m);
+    thrust_band_update(m);
 }
 
 /*
