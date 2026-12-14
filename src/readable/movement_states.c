@@ -149,6 +149,11 @@ typedef struct {
  * are not in the image: a block at 0x001AE4B0 stores them there at startup, which
  * is what makes the pairing static rather than inferred.
  *
+ * The words in the left column are ours, not the game's. None of them hashes to the
+ * crc beside it under the engine's own hash (CRC-32/MPEG-2, seed 0, lowercased - see
+ * web/assets/src/crc.ts), in either case, and neither do the older ground/jump/flight
+ * guesses. The handler pairing stands on its three measurements; the labels do not.
+ *
  *   Closed    F1BE7E52  0x0004F7D0      Hit        C164E438  0x000503D0
  *   Opening   279E961B  0x0004FFD0      Inactive   D08C8E0B  0x000504E0
  *   Active    65E86346  0x00050120      closing    130F6F1E  0x000505E0
