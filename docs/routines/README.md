@@ -309,6 +309,40 @@ grep -c 'Warning:' $OUT/log
   generated code).
 - Always state the window with the result ("0 mismatches, 1.2 M calls, 300 s farm route").
 
+## Probing a routine you have not ported
+
+A probe prints what a routine sees without reimplementing it. The trap is that in
+`DAH_READABLE=on` the trampoline **replaces** the routine - there is no fall-through, and a
+probe that prints and returns has quietly deleted the routine's behaviour. The run can look
+identical anyway, which is the failure mode this project has been bitten by twice.
+
+The lifted function is still callable. Generated code emits `void sub_<VA>(void)` with
+external linkage (`src/recomp/gen/recomp_*.c`), and the trampoline only swaps the
+VA-to-function pointer, so calling the symbol directly bypasses the hook entirely:
+
+```c
+extern void sub_0004FC30(void);   /* the lifted routine, not our trampoline */
+
+static void probe_glue(void)
+{
+    if (s_calls++ < 40)
+        fprintf(stderr, "[PROBE] m=%08X supply=%g timer=%g\n", ...);
+    sub_0004FC30();               /* the routine still runs, unchanged */
+}
+```
+
+Two things to get right:
+
+- **Do not `guest_return()` after calling it.** The lifted function performs its own return
+  convention (`ret 4` adjusts `g_esp` itself). Returning again double-pops the caller's
+  stack, which surfaces much later as a wild vtable load.
+- The `g_*` register state at glue entry is exactly what the lifted function expects, so
+  nothing needs saving or restoring - the glue is invoked in the same context the
+  trampoline would have used.
+
+Probes are temporary: `src/readable/zz_probe.c`, never committed, and `registry.c` plus
+`CMakeLists.txt` reverted before any commit.
+
 ## What the harness compares, and what it cannot see
 
 Compared on every call: esp after return, the callee-saved registers (ebx, esi, edi, ebp),
