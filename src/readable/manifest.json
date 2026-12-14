@@ -1754,7 +1754,7 @@
   },
   {
    "va": "0x0004F7D0",
-   "state": "ported",
+   "state": "written",
    "owner": "paul",
    "claimed": "2026-12-14",
    "grade": "R3?",
@@ -1766,7 +1766,7 @@
   },
   {
    "va": "0x0004FFD0",
-   "state": "ported",
+   "state": "written",
    "owner": "paul",
    "claimed": "2026-12-14",
    "grade": "R3?",
