@@ -122,3 +122,59 @@ something it knows not to do.
 `[AUDIO-HOST]` once a second. Those fields are **cumulative** — read the delta
 between lines, never a single snapshot. `pending_ms` negative means the device
 still has data; positive and climbing means it is running dry.
+
+## Before you write a probe (moved from AGENTS.md)
+
+Every paragraph here is a rule in substance; it lives here rather than in the
+rulebook because it is procedure, and the rulebook is rules only.
+
+**Search the toolkit docs for the symptom.**
+```bash
+grep -ril "<symptom>" third_party/xboxrecomp/docs/
+```
+36 documents, 516 KB, describing the toolkit's own failure modes in prose, with
+reasoning. Also indexed for semantic search: `ctx_index` source `xboxrecomp-docs`,
+596 chunks — `ctx_search({queries:["..."], source:"xboxrecomp-docs"})` finds the
+passage where the doc words the symptom differently than you do, which is the case
+keyword grep misses. The alternative is hours of probes that produce confident,
+wrong answers; one session produced two (a `rep movsd` read as "16 GB", and a
+`esi+0x30` probe placed before the load that fed back a stale value).
+
+**List what the toolkit already provides.** A facility can exist without being easy
+to find in the docs — `RECOMP_WATCHDOG_SECS` dumps guest registers, the guest
+stack, the ICALL ring and NV2A `PUT`/`GET`, and was reinvented twice by hand before
+anyone looked:
+```bash
+grep -rhoE '"RECOMP_[A-Z0-9_]+"' third_party/xboxrecomp/src/ | sort -u
+```
+One command, the whole inventory. Read the ones you have never used.
+
+**On any hang, run the watchdog before writing a probe.**
+```bash
+RECOMP_WATCHDOG_SECS=20 ./build/dah_recomp
+```
+**It is a timer, not a hang detector:** it fires N seconds after start whether or not
+anything is stuck, then `_exit(3)`s the process. Its dump is a snapshot at N s, and
+any run with it set ends at N s, so set it longer than the hang takes to appear and
+never leave it on a measurement run (one session read three 20 s snapshots as hangs).
+One run names the register being spun on; a session that skipped it built three
+fixes at the wrong layer.
+
+**Find the data-driven extension points.** Many handshakes are table-driven, and a
+table is invisible to both greps above:
+```bash
+grep -rn "^static const struct\|^static struct" \
+  third_party/xboxrecomp/src/kernel/xbox_memory_layout.c
+```
+`NV2A_ACK[]` (bits that must **clear**), `NV2A_IDLE[]` (bits that must read
+**SET**), and the PFIFO `DMA_PUT → DMA_GET` pair are the sanctioned way to answer a
+GPU handshake. **If you are about to emulate a register read or write, grep the
+offset against these tables first.** A spin on an unlisted bit is a signal to *add
+a row*, not to write a handler. The tables' own comments say so.
+
+**Name the mechanism class before choosing where to fix.** "Register read returns
+the wrong value" and "handshake never acknowledged" are different bugs with
+different homes. If the guest polls a bit until the GPU clears it, that is a
+handshake and it belongs in a table, not in `nv2a_mmio_read` or a write handler.
+Choosing the layer by instinct instead of by class produced three consecutive no-op
+fixes: each was correct at its layer and inert for that reason.

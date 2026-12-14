@@ -24,6 +24,7 @@ my_xbox_game/
 ├── DECOMP_LOG.md          full step-by-step log — read this first
 ├── AGENTS.md              this file (rules only)
 ├── docs/                  everything moved out of here: see the index below
+├── issues/                what is needed, one .md per issue (gitignored; see its README)
 ├── analysis/              committed Ghidra name maps (recovery path for names)
 ├── scripts/               our Linux adaptations
 │   └── ghidra_scripts/    PyGhidra export script + analysis options
@@ -97,62 +98,27 @@ my_xbox_game/
     no approximation, no probe-inferred behaviour shipped as the port. Producer not
     ported: stop and plan it (`docs/mind-read-fidelity-plan.md`). Replaying the game's
     recorded inputs is sound; a page running a port on its own world is not.
+14. **`issues/` is the list of what is needed.** One `.md` per issue; epics, the
+    format and the definition-of-done standard are in `issues/README.md`. Start a
+    session there, not in `docs/`. When work lands, update or close its issue in the
+    same commit, and write any finding that contradicts a doc **into that doc** — a
+    correction left in a closed issue is a correction nobody reads. When
+    `docs/HANDOFF.md` passes ~200 lines, move finished snapshots to
+    `docs/HANDOFF-done.md`: the live file is current state plus pointers, not a log.
 
 ## Debugging — before you write a probe
 
-**Search the toolkit docs for the symptom.**
-```bash
-grep -ril "<symptom>" third_party/xboxrecomp/docs/
-```
-36 documents, 516 KB, describing the toolkit's own failure modes in prose, with
-reasoning. Also indexed for semantic search: `ctx_index` source `xboxrecomp-docs`,
-596 chunks — `ctx_search({queries:["..."], source:"xboxrecomp-docs"})` finds the
-passage where the doc words the symptom differently than you do, which is the case
-keyword grep misses. The alternative is hours of probes that produce confident,
-wrong answers; one session produced two (a `rep movsd` read as "16 GB", and a
-`esi+0x30` probe placed before the load that fed back a stale value).
-
-**List what the toolkit already provides.** A facility can exist without being easy
-to find in the docs — `RECOMP_WATCHDOG_SECS` dumps guest registers, the guest
-stack, the ICALL ring and NV2A `PUT`/`GET`, and was reinvented twice by hand before
-anyone looked:
-```bash
-grep -rhoE '"RECOMP_[A-Z0-9_]+"' third_party/xboxrecomp/src/ | sort -u
-```
-One command, the whole inventory. Read the ones you have never used.
-
-**On any hang, run the watchdog before writing a probe.**
-```bash
-RECOMP_WATCHDOG_SECS=20 ./build/dah_recomp
-```
-**It is a timer, not a hang detector:** it fires N seconds after start whether or not
-anything is stuck, then `_exit(3)`s the process. Its dump is a snapshot at N s, and
-any run with it set ends at N s, so set it longer than the hang takes to appear and
-never leave it on a measurement run (one session read three 20 s snapshots as hangs).
-One run names the register being spun on; a session that skipped it built three
-fixes at the wrong layer.
-
-**Find the data-driven extension points.** Many handshakes are table-driven, and a
-table is invisible to both greps above:
-```bash
-grep -rn "^static const struct\|^static struct" \
-  third_party/xboxrecomp/src/kernel/xbox_memory_layout.c
-```
-`NV2A_ACK[]` (bits that must **clear**), `NV2A_IDLE[]` (bits that must read
-**SET**), and the PFIFO `DMA_PUT → DMA_GET` pair are the sanctioned way to answer a
-GPU handshake. **If you are about to emulate a register read or write, grep the
-offset against these tables first.** A spin on an unlisted bit is a signal to *add
-a row*, not to write a handler. The tables' own comments say so.
-
-**Name the mechanism class before choosing where to fix.** "Register read returns
-the wrong value" and "handshake never acknowledged" are different bugs with
-different homes. If the guest polls a bit until the GPU clears it, that is a
-handshake and it belongs in a table, not in `nv2a_mmio_read` or a write handler.
-Choosing the layer by instinct instead of by class produced three consecutive no-op
-fixes: each was correct at its layer and inert for that reason.
-
-**Toolkit docs per symptom** (which doc would have answered what), and the audio
-counters' reading: `docs/reference-criticism.md`.
+**Read `docs/reference-criticism.md` § "Before you write a probe" first, in full.**
+It is procedure, so it lives with the reference notes rather than here, but every
+part of it is a rule in substance: search the 36 toolkit docs for the symptom (and
+the `xboxrecomp-docs` semantic index for the wording they use that you did not);
+inventory what the toolkit already provides before reinventing it; on any hang run
+`RECOMP_WATCHDOG_SECS` before writing a probe, remembering it is a timer and not a
+hang detector; grep a register offset against `NV2A_ACK[]` / `NV2A_IDLE[]` / the
+PFIFO `DMA_PUT → DMA_GET` pair before writing a handler for it — a spin on an
+unlisted bit means *add a table row*; and name the mechanism class before choosing
+which layer to fix, because three correct-at-their-layer no-op fixes came from
+choosing by instinct instead.
 
 ## Running the game
 
@@ -167,6 +133,7 @@ sequences**.
 
 | file | contents |
 |---|---|
+| `docs/HANDOFF.md` | current state, then pointers. Finished snapshots: `docs/HANDOFF-done.md` |
 | `docs/runtime-environment.md` | tmux/live-terminal discipline, screenshots on this compositor, gdb specifics |
 | `docs/rasterizer-paths.md` | CPU vs GPU rasterizer, run command, BINK intro freeze |
 | `docs/reference-criticism.md` | xemu / xbox.Rmd.md / xboxdevwiki: what each is good for and where it is unreliable |
