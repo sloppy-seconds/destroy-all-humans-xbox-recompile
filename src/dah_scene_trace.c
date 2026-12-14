@@ -34,6 +34,11 @@
  *       args): [this] is its owner (+0x18 a hierarchy), this+8 the animator. The r
  *       field is the caller's return address, which is how a clip name is traced back
  *       to the code that asked for it - no call site passes these names as a literal.
+ *   Q <flip> r <return address> x <this> d <edx> a <args 0..11>
+ *       0x057C10, the pair starter: takes two clip names and starts both channels, so
+ *       its return address is the state handler that asked for the pair. Read with the
+ *       N lines - a Q line is followed by the two N lines of the pair it requested.
+ *       (Q, not M: M is already the visibility-node line.)
  *   N <flip> <this> r <return address> n <clip name crc> a <args 2..11>
  *       0x07DDE0, the shared clip starter that reaches 0x108EA0 for everything the
  *       player plays (thiscall, 12 stack args; the name is arg 1). Its return address
@@ -199,6 +204,23 @@ void dah_scene_trace_play(void)
         fprintf(s_out, " %08X", GUEST_U32(t + i));
     fputc('\n', s_out);
     sub_000FAF70();
+}
+
+/* The pair starter, one level above the N hook: sub_00057C10 takes two clip names and
+ * starts both channels. Its return address is the state handler that asked for the pair,
+ * which is the level the state -> pair mapping lives at. Read with the N lines: a Q line
+ * is followed by the two N lines for the pair it asked for. */
+void sub_00057C10(void);
+
+void dah_scene_trace_pair(void)
+{
+    uint32_t sp = g_esp, i;
+    fprintf(s_out, "Q %lu r %08X x %08X d %08X a", dah_gpu_flips, GUEST_U32(sp),
+            g_ecx, g_edx);
+    for (i = 4; i <= 0x30; i += 4)
+        fprintf(s_out, " %08X", GUEST_U32(sp + i));
+    fputc('\n', s_out);
+    sub_00057C10();
 }
 
 /* The shared clip starter, one level above the P hook: sub_0007DDE0 is the routine that
