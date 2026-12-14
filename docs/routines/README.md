@@ -375,7 +375,9 @@ Two things to get right:
   trampoline would have used.
 
 Probes are temporary: `src/readable/zz_probe.c`, never committed, and `registry.c` plus
-`CMakeLists.txt` reverted before any commit.
+`CMakeLists.txt` reverted before any commit. **Commit real changes to `registry.c` first.**
+Reverting the file to clear a probe also reverts genuine work sitting in it - which is
+what happened once; the fix was rebuilt from the edit history rather than the tree.
 
 The macro that bites here: `GUEST(type, va)` yields a **pointer**, and only `GUEST_U32`
 dereferences. Printing `GUEST(float, va)` with `%g` prints the address as a double bit
