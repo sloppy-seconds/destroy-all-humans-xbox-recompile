@@ -23,6 +23,7 @@ import { Pointers } from "../../assets/src/reloc.ts";
 import { stringCrc } from "../../headless/src/crc.ts";
 import { KeyboardPad, gamepadState, gamepadName, mergePads } from "./pad.ts";
 import { StandInPlayer, type PlayerStart } from "./player.ts";
+import { PairAnim, figureBones } from "./skinanim.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned, waterSurface } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
@@ -136,6 +137,9 @@ let pageEngine: PageEngine | null = null;
 const keyboardPad = useEngine ? new KeyboardPad() : null;
 // the stand-in player (src/player.ts) and the terrain it stands on
 let standIn: StandInPlayer | null = null;
+/** the player's two-channel clip player, and the body phase it last saw */
+let playerAnim: PairAnim | null = null;
+let playerPhase: string | null = null;
 /** the lock (LT) and the mind read (LT+A): src/lock.ts */
 let lockView: LockView | null = null;
 let terrainObjs: THREE.Object3D[] = [];
@@ -190,6 +194,20 @@ renderer.setAnimationLoop(() => {
     standIn.update(dt, [pad.axes[2] ?? 0, pad.axes[3] ?? 0], pl.move, pl.move.up > 0,
       pl.jetPackEnable, pl.jumpRequests > 0);
     pl.jumpRequests = 0;
+    // The figure's clips follow the body's phase transitions, because those are the
+    // events the trace shows clips starting on. "air" is also entered by walking off a
+    // ledge, and the route that produced the table never walked, so the jump pair plays
+    // for both: that distinction is unobserved, not settled.
+    if (playerAnim) {
+      const ph = standIn.body.phase;
+      if (ph !== playerPhase) {
+        if (ph === "thrust") playerAnim.play(PLAYER_PAIRS.takeoff);
+        else if (ph === "air") playerAnim.play(PLAYER_PAIRS.jump);
+        else if (ph === "ground" && playerPhase !== null) playerAnim.play(PLAYER_PAIRS.land);
+        playerPhase = ph;
+      }
+      playerAnim.update(dt);
+    }
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
     standIn.aim(camera);
     lockView?.update({ pos: [standIn.pos.x, standIn.pos.y, standIn.pos.z], facing: standIn.facingYaw, height: standIn.heightOverGround() },
@@ -232,6 +250,25 @@ let cinAssets: { g: Group; mats: Materials; tex: TextureCache } | null = null;
  *  capture's clips, captures/sites/farm.clips.json); a cinematic track using it gets
  *  the stand-in instead */
 const PLAYER_SKIN = 0xadae0249;
+/**
+ * The clip pairs the game starts on the player's skin, and what each one was doing.
+ * Every entry is a channel-0 / channel-1 pair observed starting on the same flip in a
+ * DAH_SCENE_TRACE capture, labelled against tools/routes/farm_jetpack.txt's input
+ * windows; issues/007 has the table, the counts, and the ±2 flip window these labels
+ * are good for. Names are CRCs and there is no reverse table, so these are labels from
+ * timing, not names.
+ *
+ * There is deliberately no idle, walk or run here: the route that produced this table
+ * never moved the stick, so those have no observation behind them at all.
+ */
+const PLAYER_PAIRS = {
+  /** 0.60 s — inside all four A taps in the route, 4/4 */
+  jump: [0xd04c2ffa, 0x4c0d4d2a],
+  /** 0.97 s — at the start of two of the three jetpack holds */
+  takeoff: [0xa653fe1b, 0x3a129ccb],
+  /** 0.73 s — at spawn, and after each fall */
+  land: [0xf4d96406, 0x689806d6],
+} as const;
 interface CinActor { track: CinTrack; obj: THREE.Object3D; bones: Map<number, THREE.Bone>; clips: Clip[] }
 const cinBuilt = new Map<Cinematic, CinActor[]>();
 /** one object per track that has a path: its model (mesh, model or skin, as the
@@ -407,6 +444,8 @@ function radarView(): RadarView | undefined {
 
 function clear() {
   if (standIn) { scene.remove(standIn.marker); world.remove(standIn.figureRoot); standIn = null; }
+  playerAnim = null;
+  playerPhase = null;
   if (lockView) { scene.remove(lockView.group); lockView.detach(); lockView = null; }
   terrainObjs = [];
   $("followui").style.display = "none";
@@ -641,6 +680,10 @@ async function show() {
         standIn = new StandInPlayer(start, () => terrainObjs, figure ?? undefined);
         scene.add(standIn.marker);
         if (figure) world.add(standIn.figureRoot);
+        playerAnim = figure && skin
+          ? new PairAnim(figureBones(figure), new Map(clips(g, mats.ptr, skin).map((c) => [c.name, c])))
+          : null;
+        playerPhase = null;
         $("followui").style.display = "block";
         controls.enabled = !following();
       }
