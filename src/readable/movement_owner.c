@@ -1,5 +1,6 @@
 /*
  * 0x00051270 - the per-frame movement update.
+ * 0x00051680 - the same object's message handler, which is what calls it.
  *
  * This is not the movement object's routine. It runs one level up, on the object
  * that OWNS the movement controller (at +0x88, vtable 0x00229C48) and holds the
@@ -33,6 +34,7 @@
  * against a control run. See issues/001 and issues/006.
  */
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -60,9 +62,12 @@
  * is explicit: the offsets have to stay the game's. */
 typedef struct {
     uint32_t vtable;            /* +0x00 */
-    uint8_t  pad_0x04[0x0C];
+    uint32_t session;           /* +0x04 the session object: +0x30 the world, +0x38 the audio */
+    uint8_t  pad_0x08[0x08];
     float    horiz_speed;       /* +0x10 sqrt(vx^2 + vy^2), rewritten every frame */
-    uint8_t  pad_0x14[0x34];
+    uint8_t  pad_0x14[0x1C];
+    uint32_t fsm;               /* +0x30 the state machine, embedded; 0x00074840 runs it */
+    uint8_t  pad_0x34[0x14];
     uint32_t mode;              /* +0x48 compared against 0x96 and 0xA0 below */
     uint32_t flags_obj;         /* +0x4C -> +0x08 holds the flag dword */
     uint8_t  pad_0x50[0x1C];
@@ -71,13 +76,35 @@ typedef struct {
     float    height;            /* +0x78 FLT_MAX means "not measured" */
     uint32_t state_id;          /* +0x7C one of four markers; see 0x00052950 */
     float    field_0x80;        /* +0x80 compared against 0.0 */
+    uint8_t  pad_0x84[0x04];
     uint32_t movement;          /* +0x88 the movement controller (vtable 0x00229A50) */
-    uint8_t  pad_0x8C[0x130];
+    uint32_t message_list;      /* +0x8C an embedded message list: the field holds its vtable */
+    uint8_t  pad_0x90[0x12C];
     uint32_t counter_0x1BC;     /* +0x1BC compared against 1 and 1000 */
-    uint8_t  pad_0x1C0[0xCD];
+    uint8_t  pad_0x1C0[0x04];
+    float    vertical_now;      /* +0x1C4 the pair the landing gate compares */
+    float    vertical_prev;     /* +0x1C8 */
+    uint8_t  pad_0x1CC[0x28D - 0x1CC];
     uint8_t  flag_0x28D;        /* +0x28D cleared at the end of the normal path */
     uint8_t  flag_0x28E;        /* +0x28E cleared before FN_PRE_TICK */
+    uint8_t  pad_0x290[0x0C];
+    float    last_landing;      /* +0x29C the clock reading of the last landing sound */
+    uint32_t blend_0x2A0[3];    /* +0x2A0 a smoothing channel (see Blend in timing.c) */
 } Owner;
+
+_Static_assert(offsetof(Owner, session) == 0x04, "Owner.session");
+_Static_assert(offsetof(Owner, horiz_speed) == 0x10, "Owner.horiz_speed");
+_Static_assert(offsetof(Owner, fsm) == 0x30, "Owner.fsm");
+_Static_assert(offsetof(Owner, mode) == 0x48, "Owner.mode");
+_Static_assert(offsetof(Owner, character) == 0x6C, "Owner.character");
+_Static_assert(offsetof(Owner, movement) == 0x88, "Owner.movement");
+_Static_assert(offsetof(Owner, message_list) == 0x8C, "Owner.message_list");
+_Static_assert(offsetof(Owner, counter_0x1BC) == 0x1BC, "Owner.counter_0x1BC");
+_Static_assert(offsetof(Owner, vertical_now) == 0x1C4, "Owner.vertical_now");
+_Static_assert(offsetof(Owner, vertical_prev) == 0x1C8, "Owner.vertical_prev");
+_Static_assert(offsetof(Owner, flag_0x28D) == 0x28D, "Owner.flag_0x28D");
+_Static_assert(offsetof(Owner, last_landing) == 0x29C, "Owner.last_landing");
+_Static_assert(offsetof(Owner, blend_0x2A0) == 0x2A0, "Owner.blend_0x2A0");
 
 /* The character, as far as this routine reaches into it. */
 typedef struct {
@@ -332,6 +359,481 @@ void movement_glue_owner_update(void)
  * and the routine integrates position, so the shadow harness runs the original.
  * Verified by running on it instead. */
 int movement_owner_writes_decline(GuestRange *out, int max)
+{
+    (void)out;
+    (void)max;
+    return -1;
+}
+
+/* ======================================================================
+ * 0x00051680 - the owner's message handler
+ *
+ * The role, in one sentence: this is the routine the engine addresses with a
+ * crc'd message on the movement owner object, and on the per-frame `simulate`
+ * message it is what runs the movement update above.
+ *
+ * It has no direct callers: it is slot +0x58 of the owner's vtable 0x00229C48,
+ * which the constructors at 0x00051F50 and 0x000520F0 store as the object's own
+ * vtable pointer. That settles the conflict issues/003 recorded: 0x00229C48 is a
+ * vtable, not string data. The "string data" reading came from a file-offset
+ * delta of 0x398C where the .rdata section's is 0x3A20 - off by 0x94, which is
+ * exactly how VA 0x00229A98 comes to read "Foliage" and 0x00229C48 "GetBodyTwist"
+ * instead of the pointers that are really there.
+ *
+ * It is a thiscall on the owner with one stack argument, the message, and it ends
+ * `ret 4`. The message's kind is at +0x04 and its payload at +0x08 onwards; the
+ * four kinds it knows, decoded with the title's own hash (0x000D54A0, the
+ * case-insensitive CRC-32/MPEG-2 in strcrc.c):
+ *
+ *   0xD2EB1B81 "simulate"     the per-frame update - the body of this issue
+ *   0xBD7A6353 "presimulate"  0x000510B0, the pass that runs before the physics
+ *   0xD4247DF0 "collide"      the collision response: knockdown damage and the
+ *                              landing sound
+ *   0xCEE59BD2 (not reversed) a property set: +0x10 names the property, +0x20
+ *                              the value. "jetpack" + "on"/"true" asks the
+ *                              movement controller for a jump; "jetpack" with
+ *                              anything else asks for the closing state. Any
+ *                              other property is handed to the state machine.
+ *
+ * Anything else returns without doing anything, as does the whole routine while
+ * the byte at [[0x00286768] + 0x303C] is set - the same freeze gate 0x00051270
+ * has, and the reason it is here too: the engine only drives the movement update
+ * through this handler.
+ *
+ * The frame is the original's own: sub esp,0xB8 and two pushes, so its stable esp
+ * sits 0xC0 below entry, and the collide branch pushes two more registers. Callees
+ * are handed addresses inside it - the state machine's result slot, the message
+ * object, the damage record, the direction vector - so those slots have to be
+ * guest memory, not host locals.
+ *
+ * Shadow verification is declined for the same reason as 0x00051270, and for one
+ * more: this routine posts messages, plays sounds and applies damage, so running
+ * it twice per frame is not a comparison, it is a different game. It is verified
+ * by running the game on it.
+ */
+
+/* ---- the four message kinds and the names they carry ---- */
+#define MSG_SIMULATE       0xD2EB1B81u  /* "simulate" */
+#define MSG_PRESIMULATE    0xBD7A6353u  /* "presimulate" */
+#define MSG_COLLIDE        0xD4247DF0u  /* "collide" */
+#define MSG_SET_PROPERTY   0xCEE59BD2u  /* not reversed: a property set */
+#define MSG_RECHARGE       0xCFB61F0Bu  /* "Recharge", posted to the list at +0x8C */
+#define PROP_JETPACK       0xB2EE55D9u  /* "jetpack": the property name at +0x10 */
+#define VALUE_ON           0xB3019A5Du  /* "on": the value at +0x20 */
+#define VALUE_TRUE         0x860C3928u  /* "true" */
+
+/* ---- what a collision is with, and what it is called ---- */
+#define KIND_KNOCKDOWN     0x4A9C5006u  /* "knockdown": the response at +0x2C */
+#define CLASS_VEHICLE      0x1975BCEDu
+#define CLASS_BUILDING     0xAB958B2Cu  /* "building" */
+#define CLASS_CREATURE     0x6E347C52u
+#define CLASS_CRYPTO       0x54473A6Eu  /* what 0x00015620 casts the victim to */
+#define SND_LAND_ON_CAR    0x37BA0F90u  /* "land_on_car" */
+#define SND_LAND_ON_BUILDING 0xBF7293A2u /* "land_on_building" */
+#define SND_LAND_ON_CREATURE 0xADE052F0u /* not reversed: the creature case */
+#define CRC_LAND_ON        0x0F4AC444u  /* string_crc("land_on_") used as a seed */
+#define SURFACE_NAMES      0x00247950u  /* the table the surface name is read from */
+
+/* ---- constants the routine reads from the image ---- */
+#define SPEED_SQ_LIMIT     0x002289E4u  /* 9.0f: over this, steer by the vehicle's yaw */
+#define DOT_FACING_LIMIT   0x002294A8u  /* 0.75f */
+#define DOT_UP_LIMIT       0x00225DCCu  /* 0.8f */
+#define LANDING_PERIOD     0x00228B00u  /* 0.2f: the shortest gap between landing sounds */
+#define VOLUME_SCALE       0x00229C3Cu  /* -1/12 */
+#define ZERO_VEC3          0x00278BECu   /* three zero dwords */
+#define CLOCK_FIELD        0x0000000Cu   /* +0x0C in the engine singleton: the clock */
+
+/* ---- callees ---- */
+#define FN_MOVEMENT_UPDATE 0x00051270u  /* thiscall on the owner, dt; ret 4 */
+#define FN_FSM_PUMP        0x00074840u  /* thiscall on owner+0x30; 3 args; ret 0xC */
+#define FN_PRE_SIMULATE    0x000510B0u  /* thiscall on the owner, dt; ret 4 */
+#define FN_BLEND_TOWARD    0x0005BC30u  /* thiscall on a Blend; (target, rate*); ret 8 */
+#define FN_CLOSING_REQUEST 0x0004FBF0u  /* thiscall on the movement controller; plain ret */
+#define FN_JUMP_REQUEST    0x0009Cu     /* the movement controller's vtable slot */
+#define FN_MESSAGE_INIT    0x00111440u  /* ecx = the object, 1 arg; ret 4 */
+#define FN_MESSAGE_VTABLE  0x00229C38u
+#define FN_POST_MESSAGE    0x00008u     /* the list's vtable slot */
+#define FN_AS_RIGIDBODY    0x00051010u  /* ecx = the object; plain ret; the object or 0 */
+#define FN_RIGIDBODY_VEL   0x00051050u  /* thiscall, out vec3; ret 4 */
+#define FN_AS_42760        0x00042760u  /* the other velocity source; plain ret */
+#define FN_42760_VEL       0x0012CFE0u  /* thiscall, out vec3; ret 4 */
+#define FN_CLASS_QUERY     0x0001Cu     /* "is this object of class crc?", vtable slot */
+#define FN_KNOCKDOWN_QUERY 0x00078u     /* the collided-with object's response id, slot */
+#define FN_DAMAGE_VTABLE   0x000BCu     /* the character's damage component, field */
+#define FN_DAMAGE_TAKE     0x00000u     /* its vtable slot +0x00: take a record */
+#define FN_DAMAGE_INIT     0x00015820u  /* ecx = the record, 5 args; ret 0x14 */
+#define FN_AS_CRYPTO       0x00015620u  /* ecx = the object; plain ret; the creature or 0 */
+#define FN_VEC3_LENGTH_SQ  0x000D4EA0u  /* ecx = vec3; plain ret; float in ST0 */
+#define FN_VEC3_DOT        0x000D4DD0u  /* ecx = a, edx = b; plain ret; float in ST0 */
+#define FN_FAST_SIN        0x000D44D0u
+#define FN_FAST_COS        0x000D4420u
+#define FN_CLAMP           0x00017EA0u  /* (x, lo, hi); ret 0xC; float in ST0 */
+#define FN_EVENT_INIT      0x00050940u  /* ecx = the event, 3 args; ret 0xC */
+#define FN_LANDING_REPLY   0x00050970u  /* thiscall on the owner, a vec3; ret 4 */
+#define FN_PLAY_SOUND      0x00108960u  /* thiscall on the audio object; (crc, vol); ret 8 */
+#define FN_STRING_CRC      0x000D54A0u  /* ecx = string, edx = seed; plain ret */
+
+/* The message, as far as this routine reads it. +0x20 is two different things
+ * depending on the kind, so it is left unnamed. */
+typedef struct {
+    uint32_t vtable;            /* +0x00 */
+    uint32_t kind;              /* +0x04 one of the MSG_ ids */
+    float    dt;                /* +0x08 the frame time */
+    uint8_t  pad_0x0C[0x04];
+    uint32_t property;          /* +0x10 a property set: the property name */
+    uint8_t  pad_0x14[0x04];
+    float    impulse[3];        /* +0x18 a collision: the impulse, x y z */
+    uint8_t  pad_0x24[0x08];
+    uint32_t other;             /* +0x2C a collision: what was hit */
+} Message;
+_Static_assert(offsetof(Message, kind) == 0x04, "Message.kind");
+_Static_assert(offsetof(Message, impulse) == 0x18, "Message.impulse");
+_Static_assert(offsetof(Message, other) == 0x2C, "Message.other");
+
+/* The engine singleton, as far as this routine reaches into it. */
+typedef struct {
+    uint8_t  pad_0x00[0x0C];
+    float    clock;             /* +0x0C seconds since the level started */
+    uint8_t  pad_0x10[0x302C];
+    uint8_t  frozen;            /* +0x303C the freeze gate */
+} Engine;
+_Static_assert(offsetof(Engine, clock) == 0x0C, "Engine.clock");
+_Static_assert(offsetof(Engine, frozen) == 0x303C, "Engine.frozen");
+
+static const Engine *engine(void) { return GUEST(const Engine, gu32(ENGINE_SINGLETON)); }
+
+/* `fcomp` + `test ah,0x41` + `jne`: the branch is taken for less, equal and
+ * NaN alike, so the fall-through is strictly greater and nothing else. */
+static int gt_only(double a, double b)
+{
+    return (x87_compare(a, b) & (X87_C0 | X87_C3)) == 0;
+}
+
+/* `fucompp` + `test ah,0x44` + `jnp`: the mask is C3|C2, whose bit counts are
+ * greater 0, less 0, equal 1, unordered 2, and `jnp` goes on an odd count - so
+ * only EQUAL leaves, and a NaN falls through. */
+static int x87_equal(double a, double b)
+{
+    return (x87_compare(a, b) & (X87_C3 | X87_C2)) == X87_C3;
+}
+
+/* Resolve the handle the message carries to the object behind it. The original
+ * calls this three or four times on the same handle rather than keeping the
+ * result; kept, because a callee sits between the calls. */
+static uint32_t message_object(uint32_t msg)
+{
+    const uint32_t h = gu32(msg + 8u);
+    return guest_thiscall(gu32(gu32(h) + 0x10u), h, 0, NULL);
+}
+
+/* "is this object of that class?" - the query every kind test here uses. */
+static int object_is_a(uint32_t obj, uint32_t class_crc)
+{
+    const uint32_t a[1] = { class_crc };
+    return (guest_thiscall(gu32(gu32(obj) + FN_CLASS_QUERY), obj, 1, a) & 0xFF) != 0;
+}
+
+/* The state machine at owner+0x30. The caller zeroes the six bytes of its result
+ * slot first: the two bytes of the result itself and two dwords past it. */
+static void fsm_pump(uint32_t o, uint32_t msg, uint32_t out)
+{
+    *GUEST(uint16_t, out) = 0;
+    *GUEST(uint32_t, out + 4u) = 0;
+    *GUEST(uint32_t, out + 8u) = 0;
+    const uint32_t a[3] = { o, msg, out };
+    guest_thiscall(FN_FSM_PUMP, o + 0x30u, 3, a);
+}
+
+/* ---- 0xCEE59BD2: the property set ---- */
+
+static void message_property(uint32_t o, uint32_t msg, uint32_t f)
+{
+    if (gu32(msg + 0x10u) != PROP_JETPACK) {
+        fsm_pump(o, msg, f + 0xCu);
+        return;
+    }
+
+    const uint32_t value = gu32(msg + 0x20u);
+    const uint32_t mv = gu32(o + 0x88u);
+    if (value == VALUE_ON || value == VALUE_TRUE)
+        guest_thiscall(gu32(gu32(mv) + FN_JUMP_REQUEST), mv, 0, NULL);
+    else
+        guest_thiscall(FN_CLOSING_REQUEST, mv, 0, NULL);
+}
+
+/* ---- 0xD2EB1B81: the per-frame update ---- */
+
+static void message_simulate(uint32_t o, uint32_t msg, uint32_t f)
+{
+    Owner *m = GUEST(Owner, o);
+    const uint32_t tr = GUEST(const Character, m->character)->type_record;
+    const uint32_t dt_bits = gu32(msg + 8u);
+
+    /* Smooth the channel at +0x2A0 toward the horizontal speed, with a rate of
+     * type_record+0x1D8 per second. The rate lives in a scratch slot because
+     * blend_toward writes the clamped value back through it; the original's slot
+     * is one it had just pushed and never reads again, so any scratch will do. */
+    const uint32_t rate_slot = f + 0x40u;
+    *GUEST(float, rate_slot) =
+        (float)x87_mul(gfloat(tr + 0x1D8u), *GUEST(const float, msg + 8u));
+    const uint32_t ba[2] = { gu32(o + 0x10u), rate_slot };
+    guest_thiscall(FN_BLEND_TOWARD, o + 0x2A0u, 2, ba);
+
+    fsm_pump(o, msg, f + 0xCu);
+
+    /* The movement update. This is the only caller of 0x00051270 the lifted code
+     * has, direct or through a vtable. */
+    guest_thiscall(FN_MOVEMENT_UPDATE, o, 1, &dt_bits);
+
+    /* Post "Recharge" to the list at +0x8C. The object is three words: the
+     * vtable, the message crc, and the frame time. */
+    const uint32_t obj = f + 0x2Cu;
+    const uint32_t ia[1] = { MSG_RECHARGE };
+    guest_thiscall(FN_MESSAGE_INIT, obj, 1, ia);
+    *GUEST(uint32_t, obj + 8u) = dt_bits;
+    *GUEST(uint32_t, obj) = FN_MESSAGE_VTABLE;   /* the constructor already wrote this */
+
+    const uint32_t list_head = o + 0x8Cu;   /* the list is embedded: this is its address */
+    const uint32_t pa[1] = { obj };
+    guest_thiscall(gu32(gu32(list_head) + FN_POST_MESSAGE), list_head, 1, pa);
+}
+
+/* ---- 0xD4247DF0: the collision response ---- */
+
+/* The knockdown case: the creature that was hit takes a damage record built
+ * from its own two fields and the message's impulse. */
+static void knockdown_damage(uint32_t o, uint32_t msg, uint32_t rec)
+{
+    const uint32_t victim = guest_thiscall(FN_AS_CRYPTO, message_object(msg), 0, NULL);
+    if (!victim)
+        return;
+
+    const uint32_t sub = gu32(victim + 0x59Cu);
+    const uint32_t a[6] = { sub, 0u, 0u, 0u, 1u, 0u };
+    guest_thiscall(gu32(gu32(victim) + 0x6Cu), victim, 6, a);
+
+    const uint32_t owner_of_victim = gu32(victim + 0x1Cu);
+    const uint32_t d[5] = { gu32(owner_of_victim + 0x5D8u), owner_of_victim + 0x5C4u,
+                            0u, 0xFFFFFFFFu, 0u };
+    guest_thiscall(FN_DAMAGE_INIT, rec, 5, d);
+
+    /* The impulse goes in at record+0x28, the field the init leaves zero. */
+    *GUEST(uint32_t, rec + 0x28u) = gu32(msg + 0x18u);
+    *GUEST(uint32_t, rec + 0x2Cu) = gu32(msg + 0x1Cu);
+    *GUEST(uint32_t, rec + 0x30u) = gu32(msg + 0x20u);
+
+    const uint32_t dmg = gu32(o + 0x6Cu) + FN_DAMAGE_VTABLE;
+    const uint32_t t[1] = { rec };
+    guest_thiscall(gu32(gu32(dmg) + FN_DAMAGE_TAKE), dmg, 1, t);
+}
+
+/* The velocity of whatever was hit, into `out`: a rigidbody's, the other
+ * source's, or the zero vector the caller left there. */
+static void collision_velocity(uint32_t other, uint32_t scratch, uint32_t out)
+{
+    const uint32_t rb = guest_thiscall(FN_AS_RIGIDBODY, other, 0, NULL);
+    if (rb) {
+        /* The original pushes the out pointer, calls the class query a second
+         * time with it sitting on the stack (it never reads it), and lets the
+         * velocity call pop it with its `ret 4`. Same three calls, same
+         * arguments each one sees. */
+        const uint32_t a[1] = { scratch };
+        guest_thiscall(FN_AS_RIGIDBODY, other, 1, a);
+        const uint32_t v = guest_thiscall(FN_RIGIDBODY_VEL, rb, 1, a);
+        for (unsigned i = 0; i < 3; i++)
+            *GUEST(uint32_t, out + 4u * i) = gu32(v + 4u * i);
+        return;
+    }
+
+    const uint32_t alt = guest_thiscall(FN_AS_42760, other, 0, NULL);
+    if (!alt)
+        return;
+    const uint32_t a[1] = { scratch };
+    guest_thiscall(FN_AS_42760, other, 1, a);
+    const uint32_t v = guest_thiscall(FN_42760_VEL, alt, 1, a);
+    for (unsigned i = 0; i < 3; i++)
+        *GUEST(uint32_t, out + 4u * i) = gu32(v + 4u * i);
+}
+
+/* The tail both collision paths reach: four gates, then the landing sound.
+ * `s` is the collide branch's esp, two register pushes below the frame. */
+static void landing_sound(uint32_t o, uint32_t msg, uint32_t s,
+                          uint32_t vehicle, uint32_t building, uint32_t creature)
+{
+    Owner *m = GUEST(Owner, o);
+
+    /* The impulse's dot with the up axis: a landing is mostly vertical. */
+    const uint32_t up = s + 0x40u;
+    *GUEST(uint32_t, up) = 0u;
+    *GUEST(uint32_t, up + 4u) = 0u;
+    *GUEST(uint32_t, up + 8u) = 0x3F800000u;
+    guest_call(FN_VEC3_DOT, msg + 0x18u, up, 0, NULL);
+    if (!gt_only(guest_pop_st0(), gfloat(DOT_UP_LIMIT)))
+        return;
+
+    /* At least 0.2 s since the last one. */
+    if (!gt_only(x87_sub(engine()->clock, m->last_landing), gfloat(LANDING_PERIOD)))
+        return;
+
+    /* And the vertical value has to have changed since the last time. */
+    if (x87_equal(m->vertical_prev, m->vertical_now))
+        return;
+
+    /* The volume: clamp(0, vertical_now * -1/12, 1) - so a value below zero
+     * gives nothing and one above -12 gives the maximum. The original hands
+     * 0.0 as the value and the product as the low bound, which is what makes it
+     * a clamp of the product rather than of zero. */
+    const uint32_t product = bits_of_float(
+        (float)x87_mul(m->vertical_now, gfloat(VOLUME_SCALE)));
+    const uint32_t ca[3] = { 0u, product, 0x3F800000u };
+    guest_call(FN_CLAMP, 0, 0, 3, ca);
+    const uint32_t vol = bits_of_float((float)guest_pop_st0());
+
+    m->vertical_prev = m->vertical_now;
+
+    uint32_t crc;
+    if (vehicle) {
+        crc = SND_LAND_ON_CAR;
+    } else if (building) {
+        crc = SND_LAND_ON_BUILDING;
+    } else if (creature) {
+        crc = SND_LAND_ON_CREATURE;
+    } else {
+        /* No object of note: hash "land_on_" with the surface name. The seed is
+         * the running crc of the prefix, which is how the engine spells a
+         * compound name. */
+        const uint32_t idx = gu32(gu32(gu32(gu32(o + 4u) + 0x38u) + 0x28u) + 0x10u);
+        const uint32_t name = gu32(SURFACE_NAMES + 4u * idx);
+        crc = guest_call(FN_STRING_CRC, name, CRC_LAND_ON, 0, NULL);
+    }
+
+    const uint32_t audio = gu32(gu32(gu32(o + 4u) + 0x38u) + 0x28u);
+    const uint32_t pa[2] = { crc, vol };
+    guest_thiscall(FN_PLAY_SOUND, audio, 2, pa);
+
+    m->last_landing = engine()->clock;
+}
+
+static void message_collide(uint32_t o, uint32_t msg, uint32_t f)
+{
+    const uint32_t s = f - 8u;          /* after the two register pushes */
+    const uint32_t other = gu32(msg + 0x2Cu);
+    const uint32_t dir = s + 0x28u;     /* the direction the hit is measured against */
+    const uint32_t vel = s + 0x14u;     /* the thing that was hit's velocity */
+
+    uint32_t vehicle = 0;
+    const uint32_t v = message_object(msg);
+    if (v && object_is_a(v, CLASS_VEHICLE))
+        vehicle = v;
+
+    const uint32_t b = message_object(msg);
+    const uint32_t building = (b && object_is_a(b, CLASS_BUILDING)) ? b : 0u;
+
+    const uint32_t c = message_object(msg);
+    const uint32_t creature = (c && object_is_a(c, CLASS_CREATURE)) ? c : 0u;
+
+    if (guest_thiscall(gu32(gu32(other) + FN_KNOCKDOWN_QUERY), other, 0, NULL) == KIND_KNOCKDOWN) {
+        knockdown_damage(o, msg, s + 0x78u);
+    } else {
+        if (!vehicle)
+            goto tail;
+        const uint32_t vd = vehicle + FN_DAMAGE_VTABLE;
+        if (guest_thiscall(gu32(gu32(vd) + 0x48u), vd, 0, NULL) & 0xFF)
+            goto tail;
+    }
+
+    for (unsigned i = 0; i < 3; i++)
+        *GUEST(uint32_t, vel + 4u * i) = gu32(ZERO_VEC3 + 4u * i);
+    collision_velocity(other, s + 0x6Cu, vel);
+
+    guest_thiscall(FN_VEC3_LENGTH_SQ, vel, 0, NULL);
+    if (gt_only(guest_pop_st0(), gfloat(SPEED_SQ_LIMIT))) {
+        /* Fast enough to steer by the vehicle's own yaw: the direction is
+         * (cos, sin, 0) of the angle at [[vehicle vt+0xF8]() + 0x44]. */
+        const uint32_t yaw_src = guest_thiscall(gu32(gu32(vehicle) + 0xF8u), vehicle, 0, NULL);
+        const uint32_t angle = gu32(yaw_src + 0x44u);
+        *GUEST(uint32_t, vel) = angle;
+        guest_call(FN_FAST_SIN, 0, 0, 1, &angle);
+        const uint32_t sn = bits_of_float((float)guest_pop_st0());
+        guest_call(FN_FAST_COS, 0, 0, 1, &angle);
+        *GUEST(uint32_t, dir) = bits_of_float((float)guest_pop_st0());
+        *GUEST(uint32_t, dir + 4u) = sn;
+        *GUEST(uint32_t, dir + 8u) = 0u;
+    } else {
+        if (!(guest_thiscall(gu32(gu32(vehicle) + 0xDCu), vehicle, 0, NULL) & 0xFF))
+            goto tail;
+        const uint32_t sub = vehicle + 0xC0u;   /* embedded: this is its address */
+        const uint32_t a[1] = { dir };
+        guest_thiscall(gu32(gu32(sub) + 0x18u), sub, 1, a);
+    }
+
+    /* The impulse has to be mostly along that direction. */
+    guest_call(FN_VEC3_DOT, dir, msg + 0x18u, 0, NULL);
+    if (!gt_only(guest_pop_st0(), gfloat(DOT_FACING_LIMIT)))
+        goto tail;
+
+    /* An optional event to the world's +0x138 object, then the landing reply. */
+    const uint32_t world = gu32(gu32(o + 4u) + 0x30u);
+    if (*GUEST(const uint8_t, gu32(world + 0x134u) + 0x80u)) {
+        const uint32_t evt = s + 0x4Cu;
+        const uint32_t ea[3] = { 0x7A79A6EAu, 0u, 0u };
+        guest_thiscall(FN_EVENT_INIT, evt, 3, ea);
+        const uint32_t tgt = gu32(world + 0x138u);
+        const uint32_t pa[1] = { evt };
+        guest_thiscall(gu32(gu32(tgt) + 8u), tgt, 1, pa);
+    }
+    const uint32_t ra[1] = { dir };
+    guest_thiscall(FN_LANDING_REPLY, o, 1, ra);
+
+tail:
+    landing_sound(o, msg, s, vehicle, building, creature);
+}
+
+void movement_owner_message(uint32_t o, uint32_t f)
+{
+    if (engine()->frozen)
+        return;
+
+    const uint32_t msg = gu32(f + 0xC4u);
+    const uint32_t kind = gu32(msg + 4u);
+
+    /* The original's own dispatch order, an unsigned split on the id. Two later
+     * places re-read the id and bail if it is not "collide"; they can never
+     * fire, since every path that reaches them came through the test below. */
+    if (kind == MSG_SIMULATE) {
+        message_simulate(o, msg, f);
+    } else if (kind > MSG_SIMULATE) {
+        if (kind == MSG_COLLIDE)
+            message_collide(o, msg, f);
+    } else if (kind == MSG_PRESIMULATE) {
+        const uint32_t dt = gu32(msg + 8u);
+        guest_thiscall(FN_PRE_SIMULATE, o, 1, &dt);
+    } else if (kind == MSG_SET_PROPERTY) {
+        message_property(o, msg, f);
+    }
+}
+
+/* ---- glue ---- */
+
+void movement_glue_owner_message(void)
+{
+    const uint32_t o = g_ecx;
+    const uint32_t entry_esp = g_esp;
+
+    /* sub esp,0xB8 and two pushes: the frame sits 0xC0 below entry, and the
+     * message is the caller's argument at entry + 4, i.e. frame + 0xC4. */
+    const uint32_t frame = entry_esp - 0xC0u;
+    g_esp = frame;
+
+    movement_owner_message(o, frame);
+
+    g_esp = entry_esp;
+    guest_return(4);
+}
+
+/* It posts messages, plays sounds and applies damage through callees whose
+ * ranges it cannot enumerate, so the shadow harness runs the original. */
+int movement_message_writes_decline(GuestRange *out, int max)
 {
     (void)out;
     (void)max;
