@@ -88,20 +88,26 @@ export class Body {
   /** the thrust left, 0..1 */
   get fuel(): number { return Math.max(0, 1 - this.thrustUsed / THRUST_TIME); }
 
-  /** Advance `dt` seconds in fixed game steps. `held`: the A button; `wish`: the
-   *  stick as a world-space direction (x, y), length 0..1. */
-  update(dt: number, ground: GroundAt, held: boolean, jetPackEnable: boolean, wish: readonly [number, number] = [0, 0]): void {
+  /** Advance `dt` seconds in fixed game steps. `held`: the jump button as the scripts
+   *  see it (their `up`, so 0 whenever they have no control); `wish`: the stick as a
+   *  world-space direction (x, y), length 0..1; `requested`: the game asked for a jump
+   *  this frame (the scripts' player.SetMoveState(TAKEOFF), which is what starts one).
+   *  The held edge is kept as well: the game's flight states start from its jump-held
+   *  and jump-requested bytes together, and both follow the same press. */
+  update(dt: number, ground: GroundAt, held: boolean, jetPackEnable: boolean,
+         wish: readonly [number, number] = [0, 0], requested = false): void {
     this.carry += dt;
     while (this.carry >= STEP) {
       this.carry -= STEP;
-      this.step(ground, held, jetPackEnable, wish);
+      this.step(ground, held, jetPackEnable, wish, requested);
       this.time += STEP;
       this.health?.update(STEP, this.time);
     }
   }
 
-  private step(groundAt: GroundAt, held: boolean, enable: boolean, wish: readonly [number, number]): void {
-    const pressed = held && !this.wasHeld;
+  private step(groundAt: GroundAt, held: boolean, enable: boolean,
+               wish: readonly [number, number], requested: boolean): void {
+    const pressed = requested || (held && !this.wasHeld);
     this.wasHeld = held;
     if (this.phase === "ground") {
       this.vx = wish[0] * RUN_SPEED; this.vy = wish[1] * RUN_SPEED;

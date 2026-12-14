@@ -165,6 +165,9 @@ export class Engine implements Host {
     this.storage.slotFile = (slot) => this.progress.slotFiles[slot];
     this.storage.onLoad = (f) => this.progress.loadSaveFile(f);
     this.gui.storage = this.storage;
+    // 0x063000: the alien HUD mode focuses the child named after the ability the weapon
+    // controller holds up, so A fires that ability instead of reaching `jump`.
+    this.gui.focusSource = (o) => (o.type === "HUD::MainModeAlien" ? this.player.raisedAbility : undefined);
     this.tags = new Tags(() => this.frame);
     this.driver = new Driver({
       resolveGroup: (arg) => groupOf(arg, this.opts.scripts.groups()),
@@ -325,6 +328,7 @@ export class Engine implements Host {
       await this.enter(g);
     } else {
       this.input.poll(this.frame, this.dt);
+      for (const s of this.systems) s.beginFrame?.();
       if (d.processFunc !== undefined) this.callLua(d.processFunc, [], 0, "process");
       for (const s of this.systems) s.tick?.(this.dt);
     }

@@ -88,6 +88,13 @@ export class GuiInput implements System {
   private readonly display: GuiDisplay | undefined;
   /** the storage flow HUD::Progression drives (storage.ts); none = its names do nothing */
   storage: StorageFlow | undefined;
+  /** the alien HUD mode's focus comes from the weapon controller, not from a script:
+   *  0x062F60 asks the C++ object (0x063000, vtable 0x22ACD0 +0x14) which child should be
+   *  focused, on every dispatch, and queues SET_FOCUS when it changes. The engine supplies
+   *  the same answer here; undefined leaves the focus where the scripts put it. */
+  focusSource: ((o: InputObject) => string | undefined) | undefined;
+  /** the last answer per object, so only a change queues anything (the wrapper's +0x98) */
+  private readonly wantedFocus = new Map<InputObject, InputObject | undefined>();
   private readonly progression = new WeakMap<InputObject, ProgressionState>();
   constructor(host: Host, playerFocus: () => number, ms: () => number, padEvents: () => readonly PadEvent[],
     display?: GuiDisplay) {
@@ -259,6 +266,20 @@ export class GuiInput implements System {
     finally { this.running.pop(); }
   }
 
+  /** 0x062F93: ask for the focus child, and 0x062FD3: queue the change. The game also
+   *  calls `ContextLocked` on the child it gets back and drops it if that is not a
+   *  function; the scripts' `ContextLocked` is only defined on `takeoff` and `ufo_land`,
+   *  and the alien mode's answer is `abilityselector` or an ability, so it never is one. */
+  private syncFocus(o: InputObject): void {
+    const src = this.focusSource;
+    if (!src) return;
+    const name = src(o);
+    const c = name === undefined ? undefined : o.children.find((x) => x.name === name);
+    if (this.wantedFocus.get(o) === c) return;
+    this.wantedFocus.set(o, c);
+    this.queue.push({ o, type: SET_FOCUS, index: c ? c.crc : 0 });
+  }
+
   send(o: InputObject, type: number, index = 0, port = 0): boolean {
     const ev: Ev = { type, index, port, handled: false };
     this.dispatch(o, ev);
@@ -285,6 +306,7 @@ export class GuiInput implements System {
   /** 0x0FDFD0; returns whether the event was handled */
   private dispatch(o: InputObject, ev: Ev): boolean {
     const t = ev.type;
+    if (o.type === "HUD::MainModeAlien") this.syncFocus(o);
     if (t === PROCESS && o.type === "HUD::Progression") {
       const p = this.pstate(o);
       if (p.busy && this.ms() >= p.next) this.progressionStep(o);
@@ -358,7 +380,11 @@ export class GuiInput implements System {
     for (const b of READ_BUTTONS) this.send(r, READ_BUTTON, b, 0);
     for (let a = 0; a < 4; a++) this.send(r, READ_AXIS, a, 0);
     this.send(r, PROCESS);
+    // 0x0FDAC0 drains until empty, so a focus change a dispatch queued lands this frame and
+    // the next frame's events see it; the game does the same (the A press at the frame the
+    // focus moved to `cortex` still went to `abilityselector`).
+    for (let n = 0; this.queue.length && n < 256; n++) { const q = this.queue.shift()!; this.send(q.o, q.type, q.index); }
   }
 
-  reset(): void { this.root = undefined; this.running.length = 0; this.queue.length = 0; }
+  reset(): void { this.root = undefined; this.running.length = 0; this.queue.length = 0; this.wantedFocus.clear(); }
 }

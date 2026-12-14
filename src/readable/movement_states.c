@@ -173,6 +173,7 @@ typedef struct {
 #define FN_CHAR_EXIT_VA   0x0007E430u  /* ecx = character */
 #define FN_SUPPLY_GET_VA  0x0004F470u  /* ecx = movement object, 2 zero args: a float in ST0 */
 #define FN_SUPPLY_ADD_VA  0x0004F4C0u  /* ecx = movement object, one float */
+#define FN_CHAR_MOVE_VA   0x0007E5D0u  /* ecx = character, one arg: 0, or the movement object */
 #define F_EPS4_VA         0x00229974u  /* 1e-4f */
 #define F_EPS6_VA         0x00229970u  /* 1e-6f */
 #define F_ONE_VA          0x00225C28u  /* 1.0f */
@@ -334,6 +335,104 @@ void movement_state_inactive(uint32_t m, uint32_t msg)
     state_tail(m);
 }
 
+/* The sub-object embedded at the movement object's +0x14, called through its own
+ * vtable's first slot with a 0 or 1. What it switches is not established. */
+static void sub14_set(uint32_t m, uint32_t v)
+{
+    const uint32_t o = m + 0x14u;
+    /* [o] is the vtable; the call is through its first slot, so dereference it
+     * once more. Passing the vtable itself calls a table of pointers as code. */
+    const uint32_t fn = *GUEST(uint32_t, *GUEST(uint32_t, o));
+    guest_thiscall(fn, o, 1, &v);
+}
+
+/*
+ * Is a clip still playing on the movement object's animation channel 0?
+ *
+ * The gate is three tests on the animation state ([[m+0x28]+8]): that it exists,
+ * that its +0x1D0 byte is set, and that its +0x00 dword is non-zero. When all
+ * three hold, 0x00028220 gives the clip's progress as [channel+8] / [[channel]+0x30]
+ * - elapsed over duration, and 1.0 when there is no clip at all - and the answer
+ * is "still going" while that is below 1.0. As elsewhere the original branches on
+ * the FPU's C0 flag, which is set for unordered too, so a NaN counts as still
+ * going; `!(x >= 1.0)` keeps that and `x < 1.0` would not.
+ */
+static bool clip_in_flight(uint32_t m)
+{
+    const uint32_t st = GUEST(Animated, MOVEMENT(m)->animated)->unknown_0x08;
+    if (!st)
+        return false;
+    const AnimState *const as = GUEST(AnimState, st);
+    if (!as->unknown_0x1D0 || !as->unknown_0x00)
+        return false;
+    const uint32_t zero = 0u;
+    guest_thiscall(FN_ANIM_PROGRESS_VA, m, 1, &zero);
+    return !((float)guest_pop_st0() >= gf(F_ONE_VA));
+}
+
+/*
+ * 0x0004F7D0 - the Closed state's handler.
+ *
+ * Enter only; Process and Exit are not handled at all. It clears the +0x14
+ * sub-object's switch and calls 0x0007E5D0 on the character with 0, which is the
+ * same call Opening makes with the movement object - so the reading is
+ * detach-on-Closed, attach-on-Opening, but that is inference from the two
+ * arguments and is marked as such.
+ */
+void movement_state_closed(uint32_t m, uint32_t msg)
+{
+    if (msg != MSG_ENTER)
+        return;
+    /* This order, not the other way round: the original sets the +0x14 switch
+     * first and only then calls 0x0007E5D0. */
+    sub14_set(m, 0u);
+    guest_thiscall(FN_CHAR_MOVE_VA, MOVEMENT(m)->character, 1, &(const uint32_t){ 0u });
+}
+
+/*
+ * 0x0004FFD0 - the Opening state's handler: the takeoff.
+ *
+ * Enter attaches the movement object to the character through 0x0007E5D0, sets
+ * the +0x14 sub-object's switch, announces 0x8B2259A0 and starts clip 0x0D02E3793
+ * - the takeoff clip, the one the jump path in this file was already traced to.
+ * Exit is not handled.
+ *
+ * Process advances the +0xF0 timer by dt and then waits for the takeoff clip to
+ * finish; while it is in flight nothing is requested. Once it is done: a running
+ * hit reaction goes to Hit, otherwise the jump held flag decides between Sputter
+ * and Active. So the takeoff animation gates the whole transition out of Opening,
+ * which is why the clip matters more than any timer here.
+ */
+void movement_state_opening(uint32_t m, uint32_t msg, uint32_t dt_bits)
+{
+    if (msg == MSG_ENTER) {
+        guest_thiscall(FN_CHAR_MOVE_VA, MOVEMENT(m)->character, 1, &m);
+        sub14_set(m, 1u);
+        announce(m, 0x8B2259A0u);
+        play_clip(m, 0xD02E3793u);
+        return;
+    }
+    if (msg != MSG_PROCESS)
+        return;
+
+    guest_thiscall(FN_SUB_UPDATE_VA, m + 0xF0u, 1, &dt_bits);
+
+    if (clip_in_flight(m)) {
+        state_tail(m);
+        return;
+    }
+    if (reaction_running(m)) {
+        if (current_state(m) != ST_HIT)
+            state_request(FSM(m), m, ST_HIT);
+    } else if (MOVEMENT(m)->jump_held) {
+        if (current_state(m) != ST_SPUTTER)
+            state_request(FSM(m), m, ST_SPUTTER);
+    } else if (current_state(m) != ST_ACTIVE) {
+        state_request(FSM(m), m, ST_ACTIVE);
+    }
+    state_tail(m);
+}
+
 /* ---- glue ---- */
 
 /*
@@ -484,22 +583,22 @@ void movement_state_closing(uint32_t m, uint32_t msg)
     if (msg != MSG_PROCESS)
         return;
 
-    const uint32_t anim = MOVEMENT(m)->animated;
-    const uint32_t st = GUEST(Animated, anim)->unknown_0x08;
-    if (st) {
-        const AnimState *const as = GUEST(AnimState, st);
-        if (as->unknown_0x1D0 && as->unknown_0x00) {
-            const uint32_t zero = 0u;
-            guest_thiscall(FN_ANIM_PROGRESS_VA, m, 1, &zero);
-            /* The original tests the FPU's C0 flag, which is set for "less" *and*
-             * for "unordered", so a NaN stays in the state too. `!(x >= 1.0)` is
-             * the form that keeps that; `x < 1.0` would let a NaN through. */
-            if (!((float)guest_pop_st0() >= gf(F_ONE_VA)))
-                return;
-        }
-    }
+    if (clip_in_flight(m))
+        return;
     if (current_state(m) != ST_CLOSED)
         state_request(FSM(m), m, ST_CLOSED);
+}
+
+void movement_glue_state_closed(void)
+{
+    movement_state_closed(g_ecx, guest_arg(0));
+    guest_return(8);
+}
+
+void movement_glue_state_opening(void)
+{
+    movement_state_opening(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
 }
 
 void movement_glue_state_active(void)

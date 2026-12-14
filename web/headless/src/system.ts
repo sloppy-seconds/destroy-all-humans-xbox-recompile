@@ -20,6 +20,9 @@ export interface System {
   readonly name: string;
   /** implementations by "table.name" */
   bindings(): Record<string, Impl>;
+  /** per frame, before the process function: drop what the scripts refill every frame,
+   *  so a frame without one reads as nothing rather than as the last frame's value */
+  beginFrame?(): void;
   /** per frame, after the process function (dt in seconds) */
   tick?(dt: number): void;
   /** a new Lua state replaced the old one: drop references into it */

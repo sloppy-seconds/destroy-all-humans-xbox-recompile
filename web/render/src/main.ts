@@ -181,14 +181,22 @@ renderer.setAnimationLoop(() => {
   const inCinematic = playCinematic();
   if (standIn && pageEngine && following() && !inCinematic) {
     const pad = pageEngine.engine.input.devices[0];
-    standIn.body.health = pageEngine.engine.player.health;
-    standIn.update(dt, pad.axes, pad.buttons[0].value > 0, pageEngine.engine.player.jetPackEnable);
+    const pl = pageEngine.engine.player;
+    standIn.body.health = pl.health;
+    // the stand-in moves on the scripts' request, not on the pad: A reaches the jump
+    // only through the GUI input tree, so a menu or the alien mode (which takes the
+    // Game access) stops it, as in the game. The camera stays on the pad: it is the
+    // page's rig, not the game's.
+    standIn.update(dt, [pad.axes[2] ?? 0, pad.axes[3] ?? 0], pl.move, pl.move.up > 0,
+      pl.jetPackEnable, pl.jumpRequests > 0);
+    pl.jumpRequests = 0;
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
     standIn.aim(camera);
     lockView?.update({ pos: [standIn.pos.x, standIn.pos.y, standIn.pos.z], facing: standIn.facingYaw, height: standIn.heightOverGround() },
       camera, pad, tick.elapsedTime,
       renderer.domElement.clientWidth, renderer.domElement.clientHeight, pageEngine.engine.gui.inGameplay());
   } else if (lockView) lockView.group.visible = false;
+  if (pageEngine && !(standIn && following() && !inCinematic)) pageEngine.engine.player.jumpRequests = 0;
   if (lockView && standIn && pageEngine && following() && !inCinematic) lockView.group.visible = true;
   const t = Number.isNaN(fixedT) ? clock.getElapsedTime() : fixedT;
   for (const a of animators) {
@@ -240,8 +248,11 @@ function cinActors(c: Cinematic): CinActor[] {
     const A = cinAssets;
     const top = A && k.lod ? lodTop(A.g, A.mats.ptr, k.lod) : undefined;
     if (A && top) {
-      if (top.type === T.skin && top.name >>> 0 === PLAYER_SKIN) obj = standInFigure();
-      else if (top.type === T.skin) { obj = skinned(A.g, top, A.mats, A.tex)?.obj ?? null; clipList = clips(A.g, A.mats.ptr, top); }
+      if (top.type === T.skin) {
+        // including the player's own skin: it is a skin like any other, and cinematics
+        // have the game's own track rotation, so no stand-in figure is needed here
+        obj = skinned(A.g, top, A.mats, A.tex)?.obj ?? null; clipList = clips(A.g, A.mats.ptr, top);
+      }
       else if (top.type === T.mesh) obj = mesh(A.g, top, A.mats, A.tex);
       else if (top.type === T.model) {
         const grp = new THREE.Group();
@@ -268,12 +279,6 @@ function cinActors(c: Cinematic): CinActor[] {
   cinBuilt.set(c, out);
   return out;
 }
-/** the stand-in's look (src/player.ts), upright in game coordinates (z up) */
-function standInFigure(): THREE.Object3D {
-  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.9, 6, 12), new THREE.MeshStandardMaterial({ color: 0x4fd1c5, roughness: 0.5 }));
-  body.geometry.rotateX(Math.PI / 2); body.geometry.translate(0, 0, 0.73);
-  return body;
-}
 function cinematicNamed(name: string): Cinematic | undefined {
   if (!group) return undefined;
   if (!cinematics.has(name)) {
@@ -293,7 +298,7 @@ function playCinematic(): boolean {
   const c = p ? cinematicNamed(p.name) : undefined;
   if (!e || !p || !c || !c.shots.length || matching || !following()) {
     if (cinMarkers.visible) { cinMarkers.visible = false; camera.fov = 55; camera.updateProjectionMatrix(); }
-    if (standIn) standIn.marker.visible = true;
+    if (standIn) standIn.visible = true;
     return false;
   }
   const t = e.time - p.started, frame = t * 60;
@@ -341,7 +346,7 @@ function playCinematic(): boolean {
     }
   }
   cinMarkers.visible = true;
-  if (standIn) standIn.marker.visible = false;
+  if (standIn) standIn.visible = false;
   return true;
 }
 
@@ -401,7 +406,7 @@ function radarView(): RadarView | undefined {
 }
 
 function clear() {
-  if (standIn) { scene.remove(standIn.marker); standIn = null; }
+  if (standIn) { scene.remove(standIn.marker); world.remove(standIn.figureRoot); standIn = null; }
   if (lockView) { scene.remove(lockView.group); lockView.detach(); lockView = null; }
   terrainObjs = [];
   $("followui").style.display = "none";
@@ -628,8 +633,14 @@ async function show() {
       if (gen !== showGen) return;
       if (start) {
         world.updateMatrixWorld(true);
-        standIn = new StandInPlayer(start, () => terrainObjs);
+        // the player's skin, the same record the game builds the character from: the
+        // character type record 0xADAE0249 (type 0x1D9D48EC, 0x083910) and the skin share
+        // the name. Rest pose for now - nothing picks the live clip yet.
+        const skin = g.find(T.skin, PLAYER_SKIN);
+        const figure = skin ? skinned(g, skin, mats, tex)?.obj ?? null : null;
+        standIn = new StandInPlayer(start, () => terrainObjs, figure ?? undefined);
         scene.add(standIn.marker);
+        if (figure) world.add(standIn.figureRoot);
         $("followui").style.display = "block";
         controls.enabled = !following();
       }
