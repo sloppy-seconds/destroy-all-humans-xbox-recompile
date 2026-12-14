@@ -1,0 +1,57 @@
+# Locomotion capture: long stick windows, run WITHOUT farm_run.sh's eval chunks.
+#
+# This route runs clean (0 warnings) and does move the character. It does NOT yet settle
+# walk vs run, and the reason is recorded here so the next attempt does not repeat it.
+#
+# What the three failed variants established:
+#
+#  1. farm_run.sh's pk_place.lua at loop 3600 teleports the character, after which the
+#     pair starter is never called for the player again - a trace ran to flip 13692 with
+#     zero pair requests past 3603. Hence: no eval chunks. Locomotion needs neither the
+#     jetpack unlock nor the teleport.
+#  2. Shortening the prefix to fit windows before loop 3600 dumps core. The eight A
+#     presses are mission-menu navigation, not decoration.
+#  3. The route's loop counter and the trace's flip counter do not run at the same rate:
+#     over a 5800-loop run the gap grew by ~1600 loops. Assigning a clip to a window by a
+#     constant flip->loop offset is therefore invalid. An earlier "+/-2 loops" reading
+#     held on a short route and fails on a long one.
+#  4. Marking windows with an A tap does not work either: the jump pair it produces fires
+#     several times per press (114 markers for 13 presses), so it does not segment.
+#
+# What is needed first: route-boundary markers written into the scene trace itself, so a
+# window boundary is an event in the same stream as the clips and no offset is inferred
+# at all. Until then, window assignment on any long route is guesswork.
+200  -
+8    START
+300  -
+8    START
+300  -
+8    START
+300  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+200  -
+450  -     0  12000 0 0
+200  -
+450  -     0  30000 0 0
+200  -
+450  -     0 -12000 0 0
+200  -
+450  -     0 -30000 0 0
+200  -
