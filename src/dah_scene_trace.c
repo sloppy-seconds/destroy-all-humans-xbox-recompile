@@ -34,6 +34,11 @@
  *       args): [this] is its owner (+0x18 a hierarchy), this+8 the animator. The r
  *       field is the caller's return address, which is how a clip name is traced back
  *       to the code that asked for it - no call site passes these names as a literal.
+ *   N <flip> <this> r <return address> n <clip name crc> a <args 2..11>
+ *       0x07DDE0, the shared clip starter that reaches 0x108EA0 for everything the
+ *       player plays (thiscall, 12 stack args; the name is arg 1). Its return address
+ *       is what tells the 16 callers of this routine apart - the P hook's r field only
+ *       ever names this one routine.
  *   V <flip> <object> <flags +0x08> <mask> <+0x4C>
  *       0x0AAFF0, the per-frame visibility pass on an object (thiscall, through its
  *       vtable), the first time it runs on it; <mask> is the global [0x25B164]+0x4C
@@ -194,6 +199,22 @@ void dah_scene_trace_play(void)
         fprintf(s_out, " %08X", GUEST_U32(t + i));
     fputc('\n', s_out);
     sub_000FAF70();
+}
+
+/* The shared clip starter, one level above the P hook: sub_0007DDE0 is the routine that
+ * reaches 0x108EA0 for every clip the player plays, and its return address is what
+ * separates the callers from each other. The clip name is its second argument. */
+void sub_0007DDE0(void);
+
+void dah_scene_trace_anim(void)
+{
+    uint32_t sp = g_esp, i;
+    fprintf(s_out, "N %lu %08X r %08X n %08X a", dah_gpu_flips, g_ecx,
+            GUEST_U32(sp), GUEST_U32(sp + 8));
+    for (i = 0xC; i <= 0x30; i += 4)
+        fprintf(s_out, " %08X", GUEST_U32(sp + i));
+    fputc('\n', s_out);
+    sub_0007DDE0();
 }
 
 void dah_scene_trace_ctl(void)
