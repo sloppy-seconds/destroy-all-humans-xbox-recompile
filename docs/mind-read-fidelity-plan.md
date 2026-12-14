@@ -264,9 +264,54 @@ session scratchpad, which may be gone. The technique is in "How to probe" below.
 
 ## The movement state machine, closed (read 2026-12-14)
 
-Five of the seven state handlers are ported: `0x50120` Active, `0x50300` Sputter,
-`0x503D0` Hit, `0x504E0` Inactive, `0x505E0` closing. Closed (`0x4F7D0`) and Opening
-(`0x4FFD0`) are left and are the least interesting.
+All seven state handlers are ported: Closed `0x4F7D0`, Opening `0x4FFD0`, Active
+`0x50120`, Sputter `0x50300`, Hit `0x503D0`, Inactive `0x504E0`, closing `0x505E0`.
+Also ported are the two small movement vtable slots, `+0xA0` `0x4FB50`
+(`movement_put_away`) and `+0xA4` `0x4FBA0` (`movement_shutdown`).
+
+Three things the tail of this path turned out to be, none of which the earlier
+reading had:
+
+**`0x0004F5C0` is the thrust band updater, not a generic tail.** Four handlers end
+in a tail call to it and it was named `state_tail` on that assumption. It sorts the
+supply at `+0xE4` into four bands at 0.25, 0.5 and 0.75 and, when the band differs
+from the one remembered at `+0x110`, starts a different clip on animation **channel
+3** per band: `1797E7E6`, `86CDA2DA`, `57341AE9`, `023642AA`. Band 3 replays every
+time rather than only on change. So that is the jetpack flame, chosen by the same
+three thresholds the handlers use for Sputter and Inactive - and a fourth animation
+channel the clip work had not accounted for, since the player's clips otherwise
+start in pairs on channels 0 and 1.
+
+**`0x000585E0`, the tail of `movement_shutdown`, calls movement vtable `+0xA0`.** So
+shutdown is "go to Closed, then put the jetpack away", which is what makes its
+meaning more than its shape.
+
+**`0x00050690` is the movement object's constructor**, and it independently confirms
+the layout the handlers depend on: `fsm.states` = the static table, `fsm.count` = 7
+(the state table has exactly seven records), `fsm.current` at `+0xD8`, `fsm.pending`
+at `+0xDC`, a byte at `+0xE0`, and the thrust supply initialised to 1.0 at `+0xE4`.
+It also sets the vtable to `0x00229A50` and sub-object vtables at `+0x10`, `+0x14`
+and `+0x18`. It follows that the fsm is 0x18 bytes and the next real field is at
+`+0xE4` - which corrects a comment of mine claiming the field after the fsm was at
+`+0xDC`. The code was already reading `fsm.current` and so was unaffected; the
+comment was confidently wrong and would have sent the next person to the wrong
+address. The constructor itself is not ported: it runs once per object, so the page
+needs nothing from it, and its tail marshals a 0x1C-byte struct through `0x0006B6F0`
+and `0x0006EA40`, which is hand-derived stack slots again.
+
+`0x0004F6B0` was re-read and is exactly the model the port assumes: a linear scan over
+`count` records of stride 0x10 comparing the first dword, on a match storing the
+record at `fsm+0x10` and returning 1 in `al`, `ret 4`.
+
+How the two new handlers were caught being wrong is worth keeping. Both, alone,
+ended the run at loop 2210 with one extra CRASH line and **zero warnings** - and
+identically for either one, which is what pointed at their shared helper rather
+than at either branch. `sub14_set` was passing the vtable pointer where
+`guest_thiscall` wants the function at a slot, so it called a table of pointers as
+code. Nothing in the log said so. The counters against control are what found it,
+which is the same lesson as the `+0xDC` bug in a different guise: a clean warning
+count is not evidence of correctness, and the comparison that matters is against
+the control run's loop count and crash count.
 
 The state table is static, which is worth saying because three different ways of
 finding it were needed to agree on it. Records of `{ name crc, 0, handler, 0 }`, 16
