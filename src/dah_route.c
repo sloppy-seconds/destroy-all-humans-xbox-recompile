@@ -20,7 +20,7 @@ void dah_scene_trace_route(int step, uint32_t start_loop, uint32_t rel,
                            uint16_t buttons, const int16_t sticks[4]);
 
 #define LOOP_COUNTER_VA 0x0025B1DCu
-#define MAX_STEPS 512
+#define MAX_STEPS 4096
 
 typedef struct {
     uint32_t loops;
