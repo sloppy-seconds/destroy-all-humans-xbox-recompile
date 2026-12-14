@@ -89,9 +89,31 @@ static uint32_t g_dah_input_trace;
 static uint32_t g_dah_input_calls;
 static uint32_t g_dah_input_packet;
 static uint32_t g_dah_input_prev;
+static XBOX_GAMEPAD g_dah_input_prev_full;
 
 int dah_route_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4]);
 void dah_route_record(uint16_t buttons, const uint8_t analog[8], const int16_t sticks[4]);
+
+/* Whether a pad state shows any input. The SDL3 backend rests the Y thumbs at
+ * -1 (it inverts the axis with -1 - v), so a resting pad is not all-zero. */
+static int dah_pad_active(const XBOX_INPUT_STATE *s)
+{
+    const XBOX_GAMEPAD *g = &s->Gamepad;
+    if (g->wButtons) return 1;
+    for (int i = 0; i < 8; i++)
+        if (g->bAnalogButtons[i]) return 1;
+    if (g->sThumbLX || g->sThumbRX) return 1;
+    if (g->sThumbLY && g->sThumbLY != -1) return 1;
+    if (g->sThumbRY && g->sThumbRY != -1) return 1;
+    return 0;
+}
+
+/* Port the live pad was last seen on. A Sunshine host exposes one virtual pad
+ * per session and SDL assigns port 0 to whichever enumerated first, which is
+ * not necessarily the one the player's client feeds -- reading port 0 alone
+ * then plays a silent pad while the keyboard (merged onto port 0) keeps
+ * working. Sticky so a lull between presses does not flip the port mid-move. */
+static int g_dah_pad_sel;
 
 static void dah_XInputGetState(void)
 {
@@ -127,26 +149,51 @@ static void dah_XInputGetState(void)
             g_dah_input_packet++;
         }
         g_dah_input_prev = st.Gamepad.wButtons;
-    } else if (xbox_InputGetState(0, &st) != 0 /* ERROR_SUCCESS */) {
+        g_dah_input_prev_full = st.Gamepad;
+    } else {
         /* The toolkit's own reader: a real SDL gamepad when one is open, falling back to
          * the keyboard for port 0. xbox_InputKeyboardPoll alone never sets the thumbsticks
          * (keyboard.c has no stick code at all), so live play could not move the character
-         * - and stick magnitude is exactly what distinguishes walk from run. */
-        g_eax = 0x48F;                    /* ERROR_DEVICE_NOT_CONNECTED */
-        return;
+         * - and stick magnitude is exactly what distinguishes walk from run.
+         *
+         * Read both ports and follow the one that moves. Keyboard arrives through
+         * port 0's merge, so a key press keeps port 0 selected even when a second,
+         * idle pad is open. */
+        XBOX_INPUT_STATE st1;
+        memset(&st1, 0, sizeof st1);
+        int ok0 = xbox_InputGetState(0, &st) == 0;
+        int ok1 = xbox_InputGetState(1, &st1) == 0;
+        if (ok0 && ok1) {
+            int a0 = dah_pad_active(&st), a1 = dah_pad_active(&st1);
+            if (a1 && !a0) g_dah_pad_sel = 1;
+            else if (a0 && !a1) g_dah_pad_sel = 0;
+        } else if (ok1 && !ok0) g_dah_pad_sel = 1;
+        else if (ok0 && !ok1) g_dah_pad_sel = 0;
+        if (g_dah_pad_sel == 1 && ok1)
+            st = st1;
+        else if (!ok0) {
+            g_eax = 0x48F;                /* ERROR_DEVICE_NOT_CONNECTED */
+            return;
+        }
     }
 
     /* A packet number that never changes reads as "no new input" to a title
-     * that diffs it, which is the usual XInput idiom. Bump it whenever the
-     * digital mask moves.
+     * that diffs it, which is the usual XInput idiom. Bump it on any change
+     * to the pad struct: the SDL3 backend carries face buttons and triggers
+     * in bAnalogButtons and stick motion in the thumbs, none of which move
+     * wButtons, so a wButtons-only diff silently drops them. Real XInput
+     * bumps the packet for any change.
      */
-    if (st.Gamepad.wButtons != g_dah_input_prev) {
+    if (memcmp(&g_dah_input_prev_full, &st.Gamepad, sizeof st.Gamepad) != 0) {
+        g_dah_input_prev_full = st.Gamepad;
         g_dah_input_prev = st.Gamepad.wButtons;
         g_dah_input_packet++;
         if (g_dah_input_trace == 1)
-            fprintf(stderr, "[INPUT] pad -> buttons=0x%04X packet=%u size=%u\n",
-                    st.Gamepad.wButtons, g_dah_input_packet,
-                    (unsigned)sizeof st.Gamepad);
+            fprintf(stderr, "[INPUT] pad -> buttons=0x%04X a=%u b=%u lx=%d ly=%d packet=%u\n",
+                    st.Gamepad.wButtons, st.Gamepad.bAnalogButtons[0],
+                    st.Gamepad.bAnalogButtons[1],
+                    st.Gamepad.sThumbLX, st.Gamepad.sThumbLY,
+                    g_dah_input_packet);
     }
     /* DAH_ROUTE_RECORD: capture the live pad as a route file, so a human session can
      * be replayed deterministically against a trace. Only when the route is not already
