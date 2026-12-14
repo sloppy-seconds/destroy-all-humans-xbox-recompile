@@ -357,16 +357,71 @@ Its own vtable's slots, all four used here, and the two movement slots:
 | `[vt+0x00]` | `0x00052010` | already ported: id in {`0xF149B6B8`, `0x55546BF7`} |
 | `[vt+0x1C]` | `0x00082250` | tail-jump to `[[obj+8]+0xC0]`'s vtable `+0x8C`: fills a vec3 out-param with the velocity; pops its arg |
 | `[vt+0x20]` | `0x00052070` | refetch the velocity and store `sqrt(c0^2 + c1^2)` at `obj+0x10` - the horizontal speed |
-| `[vt+0x40]` | `0x00051BE0` | 866 B, not read |
+| `[vt+0x40]` | `0x00051BE0` | 866 B, **`ret 0xc`** (callee pops 3). Third arg is a `vec3*`. Queries the character's position through `[[obj+0x6C] vt +0x100]`, vector math via `0x111A80`/`0x111AF0`/`0x1119F0`, and writes a height at `obj+0x78` - or `FLT_MAX` when there is nothing to measure against |
+| `[vt+0x44]` | `0x00050F30` | 131 B, plain `ret`. Resets the smoothing-channel bank and the state marker: channels back to the value at `obj+0x18`, `+0x78 = FLT_MAX`, `+0x7c = 0x9A3F1252` |
 | `[mv+0x94]` | `0x0004F6F0` | al = current state is not Closed |
 | `[mv+0x98]` | `0x0004F710` | al = current state is Opening or Active |
+
+### What the owner object actually is
+
+Reading the four routines that touch it (`0x51BE0`, `0x52950`, `0x50F30`, `0x57F90`)
+changed the picture: the owner is not a thin dispatcher, it carries a **bank of five
+spring-damper smoothing channels** at stride `0x18` - `+0x1E4`, `+0x1FC`, `+0x214`,
+`+0x22C`, `+0x244` - each `{cur, target, vel, accel, rate, smoothTime}`.
+
+Three are angle channels and two are linear, which is visible in which integrator they
+use: `0x0005BF00` is the **angle** spring-damper (`ret 0xc`; it normalises through
+`0xD41B0` with `0x40C90FDB` = 2pi, so it wraps), `0x0005BEB0` the **linear** one
+(`ret 8`). `0x0010EE10` (`ret 8`) is a shortest-arc angle delta, same 2pi normalisation.
+`0x0007E0D0` is not a query at all - it returns the global float at `0x0022C87C`.
+
+Alongside the channels: `+0x78` is a measured height, `FLT_MAX` meaning *unset*, and
+`+0x7C` is a **state id**, one of `0x9A3F1252`, `0xF5BBA0A3`, `0x49A6B176`, `0x15F65338`.
+None of the four is the CRC of any identifier-shaped string in the image (10,792 scanned),
+so they are enum-like markers, not names.
+
+`0x00052950` (938 B, plain `ret`) is what maintains that id: it classifies `+0x78` against
+thresholds read from the type record (`+0x234`, `+0x238`), and **only when the id changes**
+sends message `0x1F8CFDFF` through `[[obj+0x6C] vt +0x7C]`. So the owner has its own
+edge-triggered state, separate from the jetpack FSM at `+0xCC`.
 
 The plain callees are mostly small and now known: `0x000D4160` is `sqrtf`, `0x000D4E40`
 is a vec3 length, `0x000D4A10` scales a vec3 in place, and `0x00028220` is clip
 progress - `[channel+8] / [[channel]+0x30]`, returning 1.0 when there is no clip, which
 is what makes the closing state's wait read as "wait for the animation to finish".
-Still unread and large: `0x00057F90` (1542 B), `0x00052950` (938 B), `0x00051BE0`
-(866 B), `0x00050B80`, `0x00052D00`, `0x00058ED0`, `0x00058F50`.
+
+The remaining ones, with return conventions, since those are the part that corrupts a
+caller when guessed:
+
+| routine | size | returns | what it does |
+|---|---|---|---|
+| `0x00057F90` | 1542 B | **`ret 4`** - one arg, the dt | ticks the five smoothing channels: sets each target from the frame's inputs and integrates it with `0x5BF00` (angle) or `0x5BEB0` (linear) |
+| `0x00052950` | 938 B | plain `ret` | the state-id classifier above |
+| `0x00051BE0` | 866 B | **`ret 0xc`** | the height/target writer above |
+| `0x00050F30` | 131 B | plain `ret` | the channel-bank reset above |
+| `0x00050B80` | 197 B | plain `ret`, no float | reads a global table at `0x286768`, a byte guard at `+0x2D`, calls through `[eax+0xDC]` |
+| `0x00052D00` | 205 B | plain `ret`, **no float** - it ends `fstp st(0)`, which *discards* a float rather than returning one | two exits, both plain `ret` |
+| `0x00058ED0` | 119 B | plain `ret`, no x87 | **on the character, not the owner** (`ecx = [owner+0x6C]`): enable - bails if byte `+0x70` set, walks `[+0x18]` children from the `[+0x20]` array setting bit `0x20` in each child's `+0x2C`, notifies `[+8]` and `[+C]` if present, then `+0x70 = 1` |
+| `0x00058F50` | 117 B | plain `ret`, no x87 | the counterpart: same shape, ends `+0x70 = 0` |
+
+`0x58ED0`/`0x58F50` are a pair of enable/disable methods **on the character object**, and
+that is worth stating because an earlier draft of this section claimed the opposite. The
+evidence for the correction is the call site, which was in hand the whole time:
+
+```
+000513F6  mov ecx, [esi + 0x6c]   ; the character
+000513FF  call 0x58ed0
+00051406  mov ecx, [esi + 0x6c]   ; the character again
+0005140F  call 0x58f50
+```
+
+The apparent contradiction was that `+0x70` is a byte guard here but a dword pointer in
+`0x51BE0`. There is no contradiction: the byte is `character+0x70` and the pointer is
+`owner+0x70`. The mistake was inferring "same object" from similar offsets instead of
+reading the call site, and then writing the invented conflict up as a finding - the same
+failure shape as everything else in this plan, a plausible reading that never got checked.
+Their shape (a child array plus two optional listener slots, `0x104710` being "call
+`0x11BAD0` if the pointer is non-null") is a notify/subscribe pattern on the character.
 
 The first block, once mapped, reads plainly: fetch the velocity; if its length is not
 above the limit from the type record (`+0x1D4` or `+0x250`, chosen by a bit test on
