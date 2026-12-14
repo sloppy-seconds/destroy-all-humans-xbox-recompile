@@ -15,6 +15,10 @@
 
 extern uintptr_t g_xbox_mem_offset;
 
+/* src/dah_scene_trace.c; a no-op unless DAH_SCENE_TRACE is set. */
+void dah_scene_trace_route(int step, uint32_t start_loop, uint32_t rel,
+                           uint16_t buttons, const int16_t sticks[4]);
+
 #define LOOP_COUNTER_VA 0x0025B1DCu
 #define MAX_STEPS 512
 
@@ -90,6 +94,100 @@ static void load_route(void)
     fprintf(stderr, "[ROUTE] %s: %d steps, timed by the frame counter\n", path, step_count);
 }
 
+/* ---- recording: the inverse of the replay path --------------------------
+ *
+ * DAH_ROUTE_RECORD=<path> writes what the live pad did back out as a route file, so a
+ * human session can be replayed deterministically and lined up against a trace. A route
+ * file is the only way to know what the stick was doing at a given clip: watching the
+ * game gives pairs and timings but no input, and the input is the label. Runs of
+ * identical polls collapse into one line, so the file stays replayable by load_route().
+ */
+static FILE *rec_out;
+static RouteStep rec_cur;
+static uint32_t rec_loops;
+static int rec_inited;
+static int rec_started;
+
+static void rec_flush(void)
+{
+    static const struct { uint16_t d; const char *n; } dig[] = {
+        { 0x0001, "UP" }, { 0x0002, "DOWN" }, { 0x0004, "LEFT" }, { 0x0008, "RIGHT" },
+        { 0x0010, "START" }, { 0x0020, "BACK" }, { 0x0040, "LS" }, { 0x0080, "RS" },
+    };
+    static const struct { int a; const char *n; } ana[] = {
+        { 0, "A" }, { 1, "B" }, { 2, "X" }, { 3, "Y" },
+        { 4, "BLACK" }, { 5, "WHITE" }, { 6, "LT" }, { 7, "RT" },
+    };
+    char b[128];
+    size_t n = 0;
+
+    if (!rec_out || rec_loops == 0)
+        return;
+    for (size_t i = 0; i < sizeof dig / sizeof dig[0]; i++)
+        if (rec_cur.buttons & dig[i].d)
+            n += (size_t)snprintf(b + n, sizeof b - n, "%s%s", n ? "+" : "", dig[i].n);
+    for (size_t i = 0; i < sizeof ana / sizeof ana[0]; i++)
+        if (rec_cur.analog[ana[i].a])
+            n += (size_t)snprintf(b + n, sizeof b - n, "%s%s", n ? "+" : "", ana[i].n);
+    if (n == 0)
+        b[n++] = '-';
+    fprintf(rec_out, "%u %s %d %d %d %d\n", rec_loops, b,
+            rec_cur.sticks[0], rec_cur.sticks[1], rec_cur.sticks[2], rec_cur.sticks[3]);
+    fflush(rec_out);
+    memset(&rec_cur, 0, sizeof rec_cur);
+    rec_loops = 0;
+}
+
+void dah_route_record(uint16_t buttons, const uint8_t analog[8], const int16_t sticks[4])
+{
+    RouteStep st;
+
+    if (!rec_inited) {
+        const char *p;
+        rec_inited = 1;
+        p = getenv("DAH_ROUTE_RECORD");
+        if (p && *p) {
+            rec_out = fopen(p, "w");
+            if (!rec_out)
+                fprintf(stderr, "Warning: DAH_ROUTE_RECORD: cannot open %s\n", p);
+            else
+                atexit(rec_flush);
+        }
+    }
+    if (!rec_out)
+        return;
+    if (!rec_started) {
+        rec_started = 1;
+        fprintf(stderr, "[ROUTE-REC] recording live input to %s\n",
+                getenv("DAH_ROUTE_RECORD"));
+        fflush(stderr);
+    }
+    memset(&st, 0, sizeof st);
+    st.buttons = buttons;
+    for (int i = 0; i < 8; i++)
+        st.analog[i] = analog[i] < 8 ? 0 : analog[i];
+    /* A resting stick jitters by tens of units, which would make every poll a "change"
+     * and blow past the replay step cap with noise. Deadzone, then quantise. */
+    for (int i = 0; i < 4; i++) {
+        int v = sticks[i];
+        if (v > -800 && v < 800)
+            v = 0;
+        else
+            v = ((v < 0 ? -v : v) + 128) / 256 * 256 * (v < 0 ? -1 : 1);
+        st.sticks[i] = (int16_t)v;
+    }
+    if (st.buttons != rec_cur.buttons || memcmp(st.analog, rec_cur.analog, 8) != 0
+        || memcmp(st.sticks, rec_cur.sticks, 8) != 0) {
+        rec_flush();
+        rec_cur = st;
+    }
+    rec_loops++;
+    /* A run only ends when the input changes, and a session can be killed mid-run by
+     * timeout(1) - SIGTERM skips atexit, so the last run would be lost. Bound it. */
+    if (rec_loops >= 240)
+        rec_flush();
+}
+
 /* Fill the XINPUT_GAMEPAD part (buttons, 8 analog, 4 sticks) for this poll.
  * Returns 0 when no route is active (use the real input). */
 int dah_route_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
@@ -115,9 +213,14 @@ int dah_route_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
         at += steps[i].loops;
     }
     if (i != last_step) {
+        static const int16_t none[4] = { 0, 0, 0, 0 };
         last_step = i;
         fprintf(stderr, "[ROUTE] loop %6u (planned %6u): step %d%s\n", rel,
                 i < step_count ? at : at, i, i < step_count ? "" : " (route finished)");
+        /* Same stream as the clips, so a clip can be placed in a window by ordering
+         * rather than by an offset between two counters that drift apart. */
+        dah_scene_trace_route(i, at, rel, i < step_count ? steps[i].buttons : 0,
+                              i < step_count ? steps[i].sticks : none);
     }
     if (i >= step_count) {
         *buttons = 0;

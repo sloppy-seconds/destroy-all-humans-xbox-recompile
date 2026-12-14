@@ -34,6 +34,12 @@
  *       args): [this] is its owner (+0x18 a hierarchy), this+8 the animator. The r
  *       field is the caller's return address, which is how a clip name is traced back
  *       to the code that asked for it - no call site passes these names as a literal.
+ *   T <flip> s <step> l <planned loop> r <loop at poll> p <buttons> t <lx ly rx ry>
+ *       a route line starting, emitted by src/dah_route.c into this same stream. The
+ *       point is ordering: a clip between T step N and T step N+1 belongs to window N,
+ *       with no flip->loop offset inferred anywhere. The route's loop counter and the
+ *       trace's flip counter drift ~1,600 loops apart over a long run, so any offset
+ *       computed between them is invalid - see issues/039.
  *   Q <flip> r <return address> x <this> d <edx> a <args 0..11>
  *       0x057C10, the pair starter: takes two clip names and starts both channels, so
  *       its return address is the state handler that asked for the pair. Read with the
@@ -211,6 +217,15 @@ void dah_scene_trace_play(void)
  * which is the level the state -> pair mapping lives at. Read with the N lines: a Q line
  * is followed by the two N lines for the pair it asked for. */
 void sub_00057C10(void);
+
+void dah_scene_trace_route(int step, uint32_t start_loop, uint32_t rel,
+                           uint16_t buttons, const int16_t sticks[4])
+{
+    if (!s_out)
+        return;
+    fprintf(s_out, "T %lu s %d l %u r %u p %04X t %d %d %d %d\n", dah_gpu_flips,
+            step, start_loop, rel, buttons, sticks[0], sticks[1], sticks[2], sticks[3]);
+}
 
 void dah_scene_trace_pair(void)
 {

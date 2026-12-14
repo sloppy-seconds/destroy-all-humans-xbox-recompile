@@ -91,6 +91,7 @@ static uint32_t g_dah_input_packet;
 static uint32_t g_dah_input_prev;
 
 int dah_route_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4]);
+void dah_route_record(uint16_t buttons, const uint8_t analog[8], const int16_t sticks[4]);
 
 static void dah_XInputGetState(void)
 {
@@ -111,7 +112,9 @@ static void dah_XInputGetState(void)
     XBOX_INPUT_STATE st;
     memset(&st, 0, sizeof st);
     int16_t route_sticks[4];
-    if (dah_route_pad(&st.Gamepad.wButtons, st.Gamepad.bAnalogButtons, route_sticks)) {
+    int from_route = dah_route_pad(&st.Gamepad.wButtons, st.Gamepad.bAnalogButtons,
+                                   route_sticks);
+    if (from_route) {
         st.Gamepad.sThumbLX = route_sticks[0];
         st.Gamepad.sThumbLY = route_sticks[1];
         st.Gamepad.sThumbRX = route_sticks[2];
@@ -124,7 +127,11 @@ static void dah_XInputGetState(void)
             g_dah_input_packet++;
         }
         g_dah_input_prev = st.Gamepad.wButtons;
-    } else if (!xbox_InputKeyboardPoll(&st)) {
+    } else if (xbox_InputGetState(0, &st) != 0 /* ERROR_SUCCESS */) {
+        /* The toolkit's own reader: a real SDL gamepad when one is open, falling back to
+         * the keyboard for port 0. xbox_InputKeyboardPoll alone never sets the thumbsticks
+         * (keyboard.c has no stick code at all), so live play could not move the character
+         * - and stick magnitude is exactly what distinguishes walk from run. */
         g_eax = 0x48F;                    /* ERROR_DEVICE_NOT_CONNECTED */
         return;
     }
@@ -140,6 +147,14 @@ static void dah_XInputGetState(void)
             fprintf(stderr, "[INPUT] pad -> buttons=0x%04X packet=%u size=%u\n",
                     st.Gamepad.wButtons, g_dah_input_packet,
                     (unsigned)sizeof st.Gamepad);
+    }
+    /* DAH_ROUTE_RECORD: capture the live pad as a route file, so a human session can
+     * be replayed deterministically against a trace. Only when the route is not already
+     * driving - recording a replay would just re-emit the replay. */
+    if (!from_route) {
+        const int16_t th[4] = { (int16_t)st.Gamepad.sThumbLX, (int16_t)st.Gamepad.sThumbLY,
+                                (int16_t)st.Gamepad.sThumbRX, (int16_t)st.Gamepad.sThumbRY };
+        dah_route_record(st.Gamepad.wButtons, st.Gamepad.bAnalogButtons, th);
     }
     st.dwPacketNumber = g_dah_input_packet;
 
