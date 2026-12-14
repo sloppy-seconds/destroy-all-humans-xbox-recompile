@@ -343,6 +343,12 @@ Two things to get right:
 Probes are temporary: `src/readable/zz_probe.c`, never committed, and `registry.c` plus
 `CMakeLists.txt` reverted before any commit.
 
+The macro that bites here: `GUEST(type, va)` yields a **pointer**, and only `GUEST_U32`
+dereferences. Printing `GUEST(float, va)` with `%g` prints the address as a double bit
+pattern, so every float looks like a denormal while every `GUEST_U32` read is correct - a
+split that reads like "right object, wrong offsets" and sends you hunting for a layout
+that was never wrong. Define `#define GF(b, o) (*GUEST(float, (b) + (o)))` and use it.
+
 ## What the harness compares, and what it cannot see
 
 Compared on every call: esp after return, the callee-saved registers (ebx, esi, edi, ebp),
