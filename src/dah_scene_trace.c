@@ -29,8 +29,11 @@
  *       0x0FAF70, a clip started by name on an instance (thiscall, 6 stack args);
  *       the C line that follows, if any, is the start it makes.
  *   P <flip> <this> <name> <channel> w <this words 0..0x1F> o <[this] words 0..0xFF>
+ *     r <return address>
  *       0x108EA0, a clip started by name through a controller (thiscall, 5 stack
- *       args): [this] is its owner (+0x18 a hierarchy), this+8 the animator.
+ *       args): [this] is its owner (+0x18 a hierarchy), this+8 the animator. The r
+ *       field is the caller's return address, which is how a clip name is traced back
+ *       to the code that asked for it - no call site passes these names as a literal.
  *   V <flip> <object> <flags +0x08> <mask> <+0x4C>
  *       0x0AAFF0, the per-frame visibility pass on an object (thiscall, through its
  *       vtable), the first time it runs on it; <mask> is the global [0x25B164]+0x4C
@@ -203,6 +206,9 @@ void dah_scene_trace_ctl(void)
     fputs(" o", s_out);
     for (i = 0; i < 0x100; i += 4)
         fprintf(s_out, " %08X", o ? GUEST_U32(o + i) : 0u);
+    /* The caller, so a clip name can be traced back to the code that asked for it. The
+     * lifted form pushes the return address before the call, so [esp] holds it. */
+    fprintf(s_out, " r %08X", GUEST_U32(sp));
     fputc('\n', s_out);
     sub_00108EA0();
 }
