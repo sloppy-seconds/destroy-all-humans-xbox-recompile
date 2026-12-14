@@ -2513,6 +2513,21 @@ static void shadow_call_all(int i)
             fprintf(stderr, "[READABLE] shadow-all: entry ecx=%08X is outside the "
                     "copied 0..%zX range; the copy covers RAM only, not the mirrors\n",
                     in.ecx, s_full_size); }
+        /* And then stop: comparing anyway is worse than not comparing. Every
+         * write this routine makes goes through a mirror address, which lives
+         * outside the copy, so the two versions cannot differ inside the region
+         * being compared no matter what they do. A clean report would mean "looked
+         * at the wrong memory", not "agreed" - and a mismatch report is no better,
+         * since the only things visible in low RAM are the allocator and lock
+         * counters, which differ for reasons unrelated to the routine. Run the
+         * original: the trampoline has already replaced it, so returning without
+         * running would delete its behaviour. Count it as skipped, the same
+         * category as "too large to snapshot". */
+        rt->lifted();
+        s_stats[i].skipped++;
+        s_full_busy = 0;
+        pthread_mutex_unlock(&s_full_mu);
+        return;
     }
     memcpy(s_full_scratch, base, s_full_size);      /* the pre-state, privately */
     {
