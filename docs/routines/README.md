@@ -309,6 +309,34 @@ grep -c 'Warning:' $OUT/log
   generated code).
 - Always state the window with the result ("0 mismatches, 1.2 M calls, 300 s farm route").
 
+## FPU flag tests: decode them, never translate them by feel
+
+`fcom`/`fcomp` + `test ah, MASK` + a conditional jump is not a comparison in the C sense.
+`jp` tests the **parity of the masked bits**, and the harness's own encoding
+(`recomp_types.h`, `RECOMP_FCMP_CC`) is greater `0x0000`, less `0x0100`, equal `0x4000`,
+unordered `0x4500`. In `AH` that is **C0 = 0x01, C2 = 0x04, C3 = 0x40**. Worked out once:
+
+| mask | greater | less | equal | unordered | `jp` taken | fall-through |
+|---|---|---|---|---|---|---|
+| `0x41` (C3\|C0) | `00` even | `01` odd | `40` **odd** | `41` even | greater, unordered | **less, equal** |
+| `0x05` (C2\|C0) | `00` even | `01` odd | `00` even | `05` even | greater, equal, unordered | **less** |
+| `0x40` (C3) | `00` even | `00` even | `40` odd | `40` odd | greater, less | equal, unordered |
+
+`jne` instead of `jp` means "masked result nonzero": with `0x41` that is less, equal or
+unordered - "not greater", NaN included.
+
+Two traps that produced real bugs here, both the same mistake:
+
+- **Equal is one bit.** Under `0x41` it reads `0x40`, which is odd, so `jp` does *not* take
+  it. Reading equal as even makes the fall-through look strictly-less and silently drops
+  the exact-zero case. That was wrong in a committed port (`0x51270`, fixed in `25bd3ca`).
+- **Unordered sets C0 as well as C2 and C3**, so under `0x05` it is `0x05` - two bits, even
+  - and `jp` takes it. "NaN falls through" is wrong for that mask.
+
+Write the four cases out per site, with the operand order, before writing the predicate.
+`x87_lt` / `x87_eq` / `x87_gt` helpers exist in `movement_owner.c`; a helper that is right
+is cheaper than reasoning at each call site.
+
 ## Probing a routine you have not ported
 
 A probe prints what a routine sees without reimplementing it. The trap is that in
