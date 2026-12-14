@@ -62,7 +62,9 @@ typedef struct {
                              * here while +0x0C held 0x2475C8 (Sputter). Which of the
                              * two is previous and which is pending is not established. */
     uint32_t current;       /* +0x0C the current state's record; its crc is *[+0x0C] */
-    uint32_t pending;       /* +0x10 where the lookup leaves a match */
+    uint32_t pending;       /* +0x10 where the lookup leaves a match; the object's +0xE0
+                             * byte is set to 1 by the constructor just after it. The fsm
+                             * runs to +0xE3, so the next field in the object is at +0xE4. */
 } StateMachine;
 
 /* The movement object, as far as these two handlers see it. Guest addresses are
@@ -174,6 +176,7 @@ typedef struct {
 #define FN_SUPPLY_GET_VA  0x0004F470u  /* ecx = movement object, 2 zero args: a float in ST0 */
 #define FN_SUPPLY_ADD_VA  0x0004F4C0u  /* ecx = movement object, one float */
 #define FN_CHAR_MOVE_VA   0x0007E5D0u  /* ecx = character, one arg: 0, or the movement object */
+#define FN_SHUTDOWN_TAIL_VA 0x000585E0u /* ecx = movement object, no args: where shutdown continues */
 #define F_EPS4_VA         0x00229974u  /* 1e-4f */
 #define F_EPS6_VA         0x00229970u  /* 1e-6f */
 #define F_ONE_VA          0x00225C28u  /* 1.0f */
@@ -233,11 +236,14 @@ static void play_clip(uint32_t m, uint32_t crc)
     play_clip_at(m, crc, 0u);
 }
 
-/* The current state's crc, or 0 when there is no current state. */
-/* The current state's name crc: fsm+0x0C holds a record from the static table at
- * 0x002475A8, whose first dword is the crc. Read it through the fsm - a field
- * placed after the embedded StateMachine is at +0xDC, not +0xD8, and reading
- * there silently returns 0 because the struct, not the game, is what is wrong. */
+/* The current state's name crc, or 0 when there is no current state.
+ *
+ * The current state's record is fsm+0x0C, i.e. the movement object's +0xD8, and
+ * the record's first dword is the crc. Read it through the fsm: the constructor at
+ * 0x00050690 initialises fsm+0x00 through fsm+0x14, so the object's +0xD8 and +0xDC
+ * are the fsm's own current and pending, and a field placed after the fsm starts at
+ * +0xE4. Reading +0xD8 as a loose field instead of as fsm.current is what silently
+ * returned 0 here before - the struct, not the game, was what was wrong. */
 static uint32_t current_state(uint32_t m)
 {
     const uint32_t rec = MOVEMENT(m)->fsm.current;
@@ -433,6 +439,37 @@ void movement_state_opening(uint32_t m, uint32_t msg, uint32_t dt_bits)
     state_tail(m);
 }
 
+/*
+ * 0x0004FB50 - movement vtable slot +0xA0: "put the jetpack away".
+ *
+ * Clears the jump requested flag, and then only if the current state is Active:
+ * asks for Inactive and ticks. So it is the request that takes the jetpack out of
+ * service from its running state, and it does nothing at all from any other state.
+ * Plain thiscall on the movement object with no stack args and no result.
+ */
+void movement_put_away(uint32_t m)
+{
+    MOVEMENT(m)->jump_requested = 0u;
+    if (current_state(m) != ST_ACTIVE)
+        return;
+    state_request(FSM(m), m, ST_INACTIVE);
+}
+
+/*
+ * 0x0004FBA0 - movement vtable slot +0xA4: "shut the jetpack down".
+ *
+ * Same shape as put_away but unconditional on the state and asking for Closed, and
+ * it ends in a tail call to 0x000585E0 rather than the state tick the others use -
+ * a different continuation, not the same one written differently.
+ */
+void movement_shutdown(uint32_t m)
+{
+    MOVEMENT(m)->jump_requested = 0u;
+    if (current_state(m) != ST_CLOSED)
+        state_request(FSM(m), m, ST_CLOSED);
+    guest_thiscall(FN_SHUTDOWN_TAIL_VA, m, 0, NULL);
+}
+
 /* ---- glue ---- */
 
 /*
@@ -587,6 +624,18 @@ void movement_state_closing(uint32_t m, uint32_t msg)
         return;
     if (current_state(m) != ST_CLOSED)
         state_request(FSM(m), m, ST_CLOSED);
+}
+
+void movement_glue_put_away(void)
+{
+    movement_put_away(g_ecx);
+    guest_return(0);
+}
+
+void movement_glue_shutdown(void)
+{
+    movement_shutdown(g_ecx);
+    guest_return(0);
 }
 
 void movement_glue_state_closed(void)

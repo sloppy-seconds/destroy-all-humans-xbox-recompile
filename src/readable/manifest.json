@@ -1765,6 +1765,30 @@
    "summary": "Closed's handler: Enter only, and it does two things - sets the +0x14 sub-object's switch to 0 and calls 0x0007E5D0 on the character with 0. Process and Exit are not handled at all. Declines shadow: it calls unported code."
   },
   {
+   "va": "0x0004FB50",
+   "state": "written",
+   "owner": "paul",
+   "claimed": "2026-12-14",
+   "grade": "R3?",
+   "grade_why": [],
+   "name": "movement_put_away",
+   "file": "src/readable/movement_states.c",
+   "convention": "thiscall ecx=movement object, no stack args, no result",
+   "summary": "Movement vtable +0xA0. Clears the jump requested flag, and only from Active asks for Inactive and ticks. The request that retires the jetpack from its running state; inert from every other state. Declines shadow: it drives the state machine."
+  },
+  {
+   "va": "0x0004FBA0",
+   "state": "written",
+   "owner": "paul",
+   "claimed": "2026-12-14",
+   "grade": "R3?",
+   "grade_why": [],
+   "name": "movement_shutdown",
+   "file": "src/readable/movement_states.c",
+   "convention": "thiscall ecx=movement object, no stack args, no result; tail call to 0x000585E0",
+   "summary": "Movement vtable +0xA4. Clears the jump requested flag, asks for Closed unless already there, then tail calls 0x000585E0 - a different continuation from the state tick the other handlers end in, not the same one written differently. Declines shadow."
+  },
+  {
    "va": "0x0004FFD0",
    "state": "written",
    "owner": "paul",
@@ -1835,6 +1859,12 @@
    "summary": "the closing state's Enter/Process handler (Exit is not handled): waits for 0x00028220 to report 1.0, then asks for Closed; the only one of the four with no tail call. Shadow declined as for 0x00050300; identity measured (addressed only under closing) and confirmed by the static table.",
    "grade": "R3?",
    "grade_why": []
+  },
+  {
+   "va": "0x00050690",
+   "state": "claimed",
+   "owner": "paul",
+   "claimed": "2026-12-14"
   },
   {
    "va": "0x000507B0",
