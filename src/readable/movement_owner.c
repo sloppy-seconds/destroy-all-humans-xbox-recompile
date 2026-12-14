@@ -124,6 +124,11 @@ static int x87_lt(double a, double b)
     return (x87_compare(a, b) & (X87_C0 | X87_C3)) == X87_C0;
 }
 
+static int x87_eq(double a, double b)
+{
+    return (x87_compare(a, b) & (X87_C0 | X87_C3)) == X87_C3;
+}
+
 static int x87_gt(double a, double b)
 {
     return (x87_compare(a, b) & (X87_C0 | X87_C3)) == 0;
@@ -226,13 +231,20 @@ void movement_owner_update(uint32_t o, uint32_t frame, uint32_t dt_bits)
     uint32_t three[3] = { dt_bits, pos, 0u };
     guest_thiscall(gu32(vt + 0x40u), o, 3, three);
 
-    /* `fcomp` + `test ah, 0x41` + `jp`: PF is the parity of the masked status
-     * bits, so the jump is taken for greater (0x00, even), equal and unordered
-     * (0x41, even) and NOT taken only for less (0x01, odd). The path continues
-     * only when +0x80 is strictly negative; NaN falls to the disable. `!(x < 0)`
-     * reproduces that exactly, and a `!(x >= 0)` would not - it would let NaN
-     * through. */
-    bool disable = !x87_lt(m->field_0x80, gfloat(FLOAT_ZERO));
+    /* `fcomp` + `test ah, 0x41` + `jp`. PF is the parity of the masked status
+     * bits, and the harness's own encoding (recomp_types.h: RECOMP_FCMP_CC) is
+     * greater = 0x0000, less = 0x0100, equal = 0x4000, unordered = 0x4500, so in
+     * AH the bits are C0 = 0x01, C2 = 0x04, C3 = 0x40 and the mask 0x41 is C3|C0:
+     *   greater   -> 0x00, even -> jump
+     *   less      -> 0x01, odd  -> fall through
+     *   equal     -> 0x40, odd  -> fall through      <-- one bit, not two
+     *   unordered -> 0x41, even -> jump
+     * So the path continues for less OR EQUAL - `+0x80 <= 0` - and NaN goes to
+     * the disable. An earlier version of this comment read the equal case as even
+     * and concluded the fall-through was strictly less, which the port then
+     * implemented; the difference is the exact-zero case. */
+    bool disable = !(x87_lt(m->field_0x80, gfloat(FLOAT_ZERO)) ||
+                     x87_eq(m->field_0x80, gfloat(FLOAT_ZERO)));
     if (!disable) {
         if (!(flags & 0x200u)) {
             disable = true;                       /* flag bit 9 */
@@ -276,11 +288,13 @@ void movement_owner_update(uint32_t o, uint32_t frame, uint32_t dt_bits)
         const uint32_t acc = GUEST(const Character, character)->accum;
         const Accum *a = GUEST(Accum, acc);
         const double v = x87_add(tr->field_0x3EC, a->field_0x1B8);
-        /* `test ah, 5` masks C0 and C2 and `jp` takes the parity of what
-         * survives: odd means exactly one of them, which is less (C0) or
-         * unordered (C2) - and unordered also has C0 set, so it is even and
-         * skipped. Net: store when the sum is <= the existing value, i.e. keep
-         * the SMALLER, and leave NaN alone. Not a maximum. */
+        /* `test ah, 5` masks C2 and C0 (in AH: C0 = 0x01, C2 = 0x04). With the
+         * harness's encoding - greater 0x0000, less 0x0100, equal 0x4000,
+         * unordered 0x4500 - the mask leaves: greater 0x00 even, less 0x01 odd,
+         * equal 0x00 even, unordered 0x05 even. So `jp` is taken for everything
+         * except less, and the fall-through - the store - is STRICTLY less. An
+         * equal value does not re-store. Not a maximum, and not "<=": the
+         * equality case is what makes this strict. */
         const uint16_t cc = x87_compare(v, a->field_0x1B4) & (X87_C0 | X87_C2);
         if (cc == X87_C0 || cc == X87_C2)
             *GUEST(float, acc + 0x1B4u) = (float)v;
