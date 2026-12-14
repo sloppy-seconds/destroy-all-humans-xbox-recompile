@@ -337,6 +337,12 @@ Write the four cases out per site, with the operand order, before writing the pr
 `x87_lt` / `x87_eq` / `x87_gt` helpers exist in `movement_owner.c`; a helper that is right
 is cheaper than reasoning at each call site.
 
+`jp` with `0x41` is the only combination in the table where the fall-through is `<=` rather
+than `<`, so it is the one a by-feel translation gets wrong. It is rare: an audit of every
+FPU site in the ported routines (47 of them) found exactly two - one in `0x51270`, which
+was wrong and is fixed, and one in `0x99120`, which was already correct. Re-run the audit
+when adding ports.
+
 ## Probing a routine you have not ported
 
 A probe prints what a routine sees without reimplementing it. The trap is that in
