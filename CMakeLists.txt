@@ -154,6 +154,7 @@ set(GAME_SOURCES
     src/readable/lockon.c
     src/readable/movement.c
     src/readable/movement_states.c
+    src/readable/movement_owner.c
     src/readable/powers.c
     src/readable/x87.c
     src/readable/memstr.c
