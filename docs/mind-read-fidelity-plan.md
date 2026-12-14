@@ -337,6 +337,36 @@ unnamed sounds reverse to `crypto_fulljetpack` and `crypto_nojetpack`. So this i
 jetpack's lifecycle with a damage reaction in it - `0CFD2AF7` is Sputter, thrust
 spent, not "hover" - and `CFB61F0B` is Recharge, not a generic per-frame timer.
 
+## A second state machine: animation (read 2026-12-14)
+
+The state machine closed above is the **jetpack's**. It is not what chooses the
+character's animations. A separate set of handlers at `0x000536B0`–`0x00054E00` does that,
+and the page currently has no model of it: it infers `air` / `thrust` / `ground` from
+fitted phase transitions, while the game has named handlers that ask for a clip pair by
+name.
+
+The chain, from caller fields added to the scene trace for the purpose:
+
+```
+27 state handlers  ->  sub_00057C10  ->  sub_0007DDE0 x2  ->  sub_00108EA0
+                        starts a pair     one per channel      the clip start
+```
+
+`sub_00057C10` takes **two** clip names and starts both channels back to back, so the
+two-channel pairing `web/render/src/skinanim.ts` implements is the game's structure and
+not an invention — that assumption is now evidence.
+
+Observed mapping, one farm-walk run: `sub_000536B0`+0x11F → the land pair (×69),
+`sub_00054B20`+0xA6 → jump (×18), `sub_00054E00`+0x10C → press (×1). A specific handler
+asks for a specific pair.
+
+Three things this does **not** yet establish, all open in issue 007: which pair is walk
+and which is run; whether the pair labelled `land` is landing at all (it was the pair
+requested during the walking windows); and whether clips carry root motion. The blocker
+on the first two is issue 039 — route-boundary markers in the trace — because the route's
+loop counter and the trace's flip counter drift ~1,600 loops apart over a long run, so
+window assignment by offset is invalid.
+
 ## `0x00051270`, mapped but not ported
 
 The per-frame movement update, and the one that would replace `body.ts`'s fitted
