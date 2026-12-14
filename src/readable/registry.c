@@ -6,6 +6,12 @@
  *                      the same entry state, compares them, and keeps the lifted
  *                      result -- the game's behaviour is unchanged
  * DAH_READABLE=on      the readable version replaces the lifted one
+ * DAH_READABLE=shadow-all
+ *                      same, but the memory comparison snapshots the whole
+ *                      mapped guest memory instead of the declared ranges, for
+ *                      routines that cannot enumerate what their callees touch.
+ *                      Expensive: budgeted by DAH_READABLE_SNAP_CALLS (default 200)
+ *                      and single-threaded at a time.
  * DAH_READABLE_ONLY=va,va,...   restrict to these routines (hex VAs)
  * DAH_READABLE_BREAK=va         self-test: corrupt that routine's readable result
  *                               (eax, ST0 or its first written byte), which the
@@ -33,6 +39,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <time.h>
 
 /* The lifted reference versions. */
@@ -2256,7 +2264,7 @@ typedef struct {
 static Stats s_stats[N_ROUTINES];
 static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
 
-enum { MODE_OFF, MODE_SHADOW, MODE_ON };
+enum { MODE_OFF, MODE_SHADOW, MODE_ON, MODE_SHADOW_ALL };
 static int s_mode = -1;
 static unsigned char s_enabled[N_ROUTINES];
 /* DAH_READABLE_BREAK=va,va,... or "all": harness self-test. Corrupts those
@@ -2350,13 +2358,254 @@ static void print_summary(const char *when)
         fprintf(stderr, "[READABLE] %s %-20s 0x%08X calls=%llu mismatches=%llu mode=%s skipped=%llu\n",
                 when, k_routines[i].name, k_routines[i].va, s_stats[i].calls,
                 s_stats[i].mismatches,
-                s_mode == MODE_SHADOW ? "shadow" : s_mode == MODE_ON ? "on" : "off",
+                s_mode == MODE_SHADOW ? "shadow" : s_mode == MODE_SHADOW_ALL ? "shadow-all"
+                : s_mode == MODE_ON ? "on" : "off",
                 s_stats[i].skipped);
     }
     pthread_mutex_unlock(&s_mu);
 }
 
-static void at_exit_summary(void) { print_summary("final"); }
+static int s_full_selftest;            /* DAH_READABLE_SNAP_SELFTEST: lifted vs lifted */
+static int s_full_noswap;              /* DAH_READABLE_SNAP_NOSWAP: diagnostic: run the
+                                          readable version on live memory, so a
+                                          failure separates the copy from the code */
+/* The set of addresses that differed, accumulated over every compared call.
+ * Running a routine twice in one process perturbs allocator and lock
+ * bookkeeping that the memory restore cannot rewind - the SELFTEST mode proves
+ * which addresses those are, by running the lifted code against itself. A
+ * readable port is faithful when its set is the SELFTEST set: compare the two
+ * printed lists, and only the extras are real. */
+#define SNAP_ADDR_SET 128
+static uint32_t s_full_addrs[SNAP_ADDR_SET];
+static int s_full_naddr, s_full_words;
+
+static void at_exit_summary(void)
+{
+    print_summary("final");
+    if (s_full_naddr || s_full_words) {
+        int q;
+        fprintf(stderr, "[READABLE] shadow-all%s: %d differing words over %d distinct "
+                "addresses%s\n", s_full_selftest ? " SELFTEST" : "", s_full_words,
+                s_full_naddr, s_full_naddr >= SNAP_ADDR_SET ? " (set capped)" : "");
+        for (q = 0; q < s_full_naddr; q++)
+            fprintf(stderr, "[READABLE]   %08X\n", s_full_addrs[q]);
+    }
+}
+
+/* ---- whole-memory snapshot: for routines that cannot enumerate their writes ----
+ *
+ * shadow_call above snapshots only the ranges a routine declares through its
+ * `writes` function, which is cheap but useless for a routine that reaches
+ * through unported callees - it cannot list what they touch, and guessing wrong
+ * means the unsnapshotted part is written twice. Such routines decline (return
+ * -1) and are left unverified.
+ *
+ * DAH_READABLE=shadow-all snapshots the whole mapped guest memory instead, so
+ * nothing has to be declared. It copies the pre-state into a private buffer,
+ * points g_xbox_mem_offset at that copy and runs the readable version there -
+ * every GUEST() deref and every lifted callee follows the offset, so the
+ * readable version runs on a copy-on-write view of the title's memory and the
+ * live state is never touched. The offset is restored, the lifted version runs
+ * on the real memory, and the two results are compared. Nothing is written back
+ * and nothing has to be rewound, which is the point: an in-place snapshot and
+ * restore of this routine corrupted the run about a thousand frames later,
+ * because restoring guest RAM does not rewind whatever its callees touched on
+ * the host side. The cost is bandwidth (one 64 MB copy and one 64 MB compare),
+ * so it is budgeted: DAH_READABLE_SNAP_CALLS calls, default 200, optionally
+ * every DAH_READABLE_SNAP_EVERY-th call so the samples spread over the run.
+ *
+ * While the offset points at the copy, another thread reading guest memory
+ * would read the copy too. The comparison holds a mutex and guest code runs on
+ * one thread in practice, but this is a debug mode, not a shipping path.
+ *
+ * The callee's own stack frame is excluded from the memory comparison. Both
+ * versions use it as scratch and neither owes the caller any value there, so
+ * comparing it would report garbage as a mismatch. The window is generous
+ * enough for the frames of everything the routine calls into.
+ */
+#define SNAP_FRAME_WINDOW 0x10000
+
+extern void *xbox_GetMemoryBase(void);
+extern size_t xbox_GetMappedSize(void);
+
+static uint8_t *s_full_scratch;
+static size_t s_full_size;
+static int s_full_budget = 200;
+static int s_full_every = 1;              /* DAH_READABLE_SNAP_EVERY: compare 1 call in N */
+static int s_full_seen;
+static pthread_mutex_t s_full_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread int s_full_busy;
+
+static int full_snap_open(void)
+{
+    if (s_full_scratch)
+        return s_full_budget > 0 && !s_full_busy;
+    {
+        const char *b = getenv("DAH_READABLE_SNAP_CALLS");
+        if (b && b[0]) s_full_budget = atoi(b);
+        {   /* Sampling every Nth call spreads the same budget over the whole run
+             * instead of spending it on the first seconds of the level. */
+            const char *e = getenv("DAH_READABLE_SNAP_EVERY");
+            if (e && e[0]) s_full_every = atoi(e) > 0 ? atoi(e) : 1;
+        }
+        s_full_selftest = getenv("DAH_READABLE_SNAP_SELFTEST") != NULL;
+        s_full_noswap = getenv("DAH_READABLE_SNAP_NOSWAP") != NULL;
+        if (s_full_selftest)
+            fprintf(stderr, "[READABLE] shadow-all SELFTEST: running the lifted "
+                    "version twice; every mismatch here is a harness artifact\n");
+        s_full_size = xbox_GetMappedSize();
+        if (s_full_size == 0 || s_full_size > (size_t)1 << 31) {
+            fprintf(stderr, "[READABLE] shadow-all: no usable memory map\n");
+            s_full_budget = 0;
+            return 0;
+        }
+        s_full_scratch = mmap(NULL, s_full_size + (size_t)sysconf(_SC_PAGESIZE),
+                              PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (s_full_scratch == MAP_FAILED) {
+            fprintf(stderr, "[READABLE] shadow-all: cannot map %zu MB\n", s_full_size >> 20);
+            s_full_scratch = NULL;
+            s_full_budget = 0;
+            return 0;
+        }
+        /* A guard page after the copy: a write past the end of the mapped guest
+         * range faults here with an address, instead of quietly corrupting the
+         * host heap and showing up a thousand frames later as a wild call. The
+         * real mapping would have faulted too; a malloc buffer would not. */
+        mprotect(s_full_scratch + s_full_size, (size_t)sysconf(_SC_PAGESIZE), PROT_NONE);
+        fprintf(stderr, "[READABLE] shadow-all: whole-memory snapshots of %zu MB, "
+                "first %d calls per routine\n", s_full_size >> 20, s_full_budget);
+    }
+    return s_full_budget > 0 && !s_full_busy;
+}
+
+static void shadow_call_all(int i)
+{
+    const ReadableRoutine *rt = &k_routines[i];
+    Regs in, a, b;
+    uint8_t *const base = (uint8_t *)xbox_GetMemoryBase();
+    int bad = 0;
+    char what[64] = "";
+    uint32_t at = 0;
+    uint32_t shown[8];                  /* every differing address, up to 8 */
+    uint32_t shown_x[8], shown_y[8];
+    int n_shown = 0, total_diff = 0, k;
+    size_t off, skip_lo, skip_hi;
+
+    if (!base || ++s_full_seen % (s_full_every < 1 ? 1 : s_full_every) ||
+        !full_snap_open() || pthread_mutex_trylock(&s_full_mu) != 0) {
+        rt->lifted();       /* out of budget, nested, or another thread is in */
+        return;
+    }
+    s_full_busy = 1;
+    s_full_budget--;
+
+    regs_save(&in);
+    if (in.ecx >= s_full_size) {
+        /* The title's heap pointers are mirror addresses (0x8xxxxxxx), and the
+         * mirrors are mapped as one contiguous span with the base, so they are
+         * valid in the live process but land far outside a copy of the RAM
+         * window alone. Say so instead of faulting obscurely. */
+        static int said;
+        if (!said) { said = 1;
+            fprintf(stderr, "[READABLE] shadow-all: entry ecx=%08X is outside the "
+                    "copied 0..%zX range; the copy covers RAM only, not the mirrors\n",
+                    in.ecx, s_full_size); }
+    }
+    memcpy(s_full_scratch, base, s_full_size);      /* the pre-state, privately */
+    {
+        /* Point the whole title at the copy. Every guest deref follows the
+         * offset, so the readable version - and everything it calls into -
+         * runs against the copy and cannot disturb the live state. */
+        const ptrdiff_t real_off = g_xbox_mem_offset;
+        if (!s_full_noswap)
+            g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)s_full_scratch;
+        if (s_full_selftest) rt->lifted();          /* control: same code twice */
+        else rt->glue();
+        if (!s_full_noswap)
+            g_xbox_mem_offset = real_off;
+    }
+    regs_save(&b);
+    regs_load(&in);
+    rt->lifted();                                   /* the game keeps lifted's result */
+    regs_save(&a);
+
+    if (a.esp != b.esp) { bad = 1; strcpy(what, "esp"); }
+    else if (a.ebx != b.ebx || a.esi != b.esi || a.edi != b.edi || a.ebp != b.ebp) {
+        bad = 1; strcpy(what, "callee-saved registers");
+    } else if (rt->ret == RET_INT && a.eax != b.eax) {
+        bad = 1; strcpy(what, "eax");
+    } else if (rt->ret == RET_AL && (a.eax & 0xFFu) != (b.eax & 0xFFu)) {
+        bad = 1; strcpy(what, "al");
+    } else if (rt->ret == RET_ST0 &&
+               (a.fp_top != b.fp_top ||
+                memcmp(&a.fp[a.fp_top & 7], &b.fp[b.fp_top & 7], sizeof(double)))) {
+        bad = 1; strcpy(what, "ST0");
+    } else {
+        /* base now holds the lifted result, s_full_scratch the readable one,
+         * both from the same pre-state. Compare 4 bytes at a time; the callee's
+         * own frame is scratch and is skipped. */
+        skip_lo = (size_t)b.esp - (b.esp > SNAP_FRAME_WINDOW ? SNAP_FRAME_WINDOW : 0);
+        skip_hi = (size_t)b.esp;
+        if (skip_hi > s_full_size) { skip_hi = s_full_size; skip_lo = s_full_size; }
+        for (off = 0; off + 4 <= s_full_size; off += 4) {
+            uint32_t x, y;
+            if (off >= skip_lo && off < skip_hi) { off = skip_hi - 4; continue; }
+            memcpy(&x, s_full_scratch + off, 4);
+            memcpy(&y, base + off, 4);
+            if (x != y) {
+                if (!bad) { bad = 1; at = (uint32_t)off; strcpy(what, "memory"); }
+                total_diff++;
+                if (n_shown < 8) {
+                    shown[n_shown] = (uint32_t)off; shown_x[n_shown] = x; shown_y[n_shown] = y;
+                    n_shown++;
+                }
+            }
+        }
+    }
+
+    s_full_busy = 0;
+    pthread_mutex_unlock(&s_full_mu);
+
+    pthread_mutex_lock(&s_mu);
+    s_full_words += total_diff;
+    for (k = 0; k < n_shown; k++) {
+        int q, seen = 0;
+        for (q = 0; q < s_full_naddr; q++)
+            if (s_full_addrs[q] == shown[k]) { seen = 1; break; }
+        if (!seen && s_full_naddr < SNAP_ADDR_SET)
+            s_full_addrs[s_full_naddr++] = shown[k];
+    }
+    pthread_mutex_unlock(&s_mu);
+
+    pthread_mutex_lock(&s_mu);
+    s_stats[i].calls++;
+    if (bad) {
+        s_stats[i].mismatches++;
+        if (s_stats[i].logged < 5) {
+            s_stats[i].logged++;
+            pthread_mutex_unlock(&s_mu);
+            report(i, &in, &a, &b, what, at);
+            if (what[0] == 'm') {
+                int q;
+                fprintf(stderr, "[READABLE]   %d differing words; lifted -> readable:\n", total_diff);
+                for (q = 0; q < n_shown; q++)
+                    fprintf(stderr, "[READABLE]     %08X: %08X -> %08X\n",
+                            shown[q], shown_y[q], shown_x[q]);
+            }
+            pthread_mutex_lock(&s_mu);
+        }
+    }
+    pthread_mutex_unlock(&s_mu);
+
+    {   /* periodic summary, so a run killed by a timeout still reports coverage */
+        static time_t last;
+        time_t now = time(NULL);
+        if (now - last >= 30) {
+            last = now;
+            print_summary("summary");
+        }
+    }
+}
 
 /* One shadowed call. Entry state = the caller's: return address at [esp]. */
 static void shadow_call(int i)
@@ -2487,6 +2736,7 @@ static void shadow_call(int i)
     static void tramp_##n(void) { \
         if ((n) >= N_ROUTINES) return; \
         if (s_mode == MODE_SHADOW) shadow_call(n); \
+        else if (s_mode == MODE_SHADOW_ALL) shadow_call_all(n); \
         else { k_routines[n].glue(); s_stats[n].calls++; } \
     }
 TRAMPOLINE(0) TRAMPOLINE(1) TRAMPOLINE(2) TRAMPOLINE(3) TRAMPOLINE(4) TRAMPOLINE(5) TRAMPOLINE(6) TRAMPOLINE(7)
@@ -2755,6 +3005,7 @@ static void init_mode(void)
     int i;
 
     s_mode = !m ? MODE_OFF : !strcmp(m, "shadow") ? MODE_SHADOW
+           : !strcmp(m, "shadow-all") ? MODE_SHADOW_ALL
            : !strcmp(m, "on") ? MODE_ON : MODE_OFF;
     for (i = 0; i < N_ROUTINES; i++)
         s_enabled[i] = s_mode != MODE_OFF;
@@ -2808,7 +3059,7 @@ static void init_mode(void)
     }
     if (s_mode != MODE_OFF) {
         fprintf(stderr, "[READABLE] mode %s, %d routines\n",
-                s_mode == MODE_SHADOW ? "shadow" : "on", N_ROUTINES);
+                s_mode == MODE_SHADOW ? "shadow" : s_mode == MODE_SHADOW_ALL ? "shadow-all" : "on", N_ROUTINES);
         atexit(at_exit_summary);
     }
 }
