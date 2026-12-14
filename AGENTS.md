@@ -106,6 +106,16 @@ my_xbox_game/
     `docs/HANDOFF.md` passes ~200 lines, move finished snapshots to
     `docs/HANDOFF-done.md`: the live file is current state plus pointers, not a log.
 
+15. **Keep `references/recomp_index.json` in step with the C it indexes.** Run
+    `python3 tools/recomp_index.py` after any substantial change to hand-written C — a
+    readable routine added, renamed or moved, a `registry.c` row gained — and after
+    `src/recomp/gen/` is regenerated. The index is a derived artifact, not a build
+    input: it never goes near `CMakeLists.txt` or `build.ninja`, and `references/` is
+    gitignored, so a stale index is invisible until it misleads someone. Query it with
+    `tools/recomp_query.py` instead of grepping 1.4 M lines of lifted C, and read the
+    source tag on every hit: a `gen` body with a `replacement` on the same VA is not
+    what runs. Skill: `.agents/skills/recomp-index/SKILL.md`.
+
 ## Debugging — before you write a probe
 
 **Read `docs/reference-criticism.md` § "Before you write a probe" first, in full.**
