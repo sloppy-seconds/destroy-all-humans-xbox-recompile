@@ -2786,7 +2786,11 @@ static void ddg_input_record(const Nv2aProgramBatch *pb)
     if (ddg_input_log_state != 1)
         return;
     if (ddg_input_all) {
-        /* every batch, in draw order: frame, registers 28-39, first vertex position */
+        if (ddg_input_nframes && !ddg_input_frame_wanted(dah_gpu_flips))
+            return;
+        /* every batch, in draw order: frame, registers 28-39, first vertex position.
+         * With DAH_GPU_INPUT_FRAMES also set this is restricted to those flips - a
+         * full run at every flip is ~90 MB and buries the batches worth reading. */
         fprintf(ddg_input_log, "A %lu %016llx", dah_gpu_flips, (unsigned long long)pb->program_hash);
         for (i = 28; pb->constants && i < 40; i++)
             fprintf(ddg_input_log, " %.9g,%.9g,%.9g,%.9g", pb->constants[i][0], pb->constants[i][1],
