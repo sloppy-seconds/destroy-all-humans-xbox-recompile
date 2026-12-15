@@ -15,7 +15,7 @@
  * so each bone is posed by whichever channel owns its track and there is no blend
  * rule. Bones neither channel owns hold their rest local transform.
  *
- * Usage: npx tsx tools/palette-repro.ts <scene.txt> <inputs.txt> <group dir> <skin hex> <frame> [frame...] [--fps 30] [--f2 a3|a4|fit]
+ * Usage: npx tsx tools/palette-repro.ts <scene.txt> <inputs.txt> <group dir> <skin hex> <frame> [frame...] [--fps 30] [--lag 4]
  *
  * Reports, per captured frame: the active pair and predicted phase per channel, the
  * free-fit phase (what the palette says the phase *is*), and the worst-element error
@@ -39,11 +39,11 @@ const flag = (name: string, dflt: string) => {
   return v;
 };
 const fps = Number(flag("--fps", "30"));
-const f2mode = flag("--f2", "fit") as "a3" | "a4" | "fit";
+const lag = Number(flag("--lag", "4")); // keys: the channel time starts ~2 flips after the assert flip
 const [tracePath, logPath, groupDir, skinHex, ...frameArgs] = argv;
 const wantFrames = frameArgs.map(Number).filter((f) => !Number.isNaN(f));
 if (!tracePath || !logPath || !groupDir || !skinHex || !wantFrames.length)
-  throw new Error("usage: palette-repro.ts <scene.txt> <inputs.txt> <group dir> <skin hex> <frame>... [--fps 30] [--f2 a3|a4|fit]");
+  throw new Error("usage: palette-repro.ts <scene.txt> <inputs.txt> <group dir> <skin hex> <frame>... [--fps 30] [--lag 4]");
 
 const g = openGroup(groupDir);
 const p = new Pointers(g);
@@ -218,7 +218,7 @@ function fitPhase(clip: Clip, other: Clip | null, game: Mat4[], boneNodes: numbe
 }
 
 /* ---- report --------------------------------------------------------------------- */
-console.log(`trace: ${asserts.length} pair asserts on skin ${skinHex}; fps ${fps}; f2 ${f2mode}`);
+console.log(`trace: ${asserts.length} pair asserts on skin ${skinHex}; fps ${fps}; lag ${lag} keys`);
 for (const frame of wantFrames) {
   const cap = captured.get(frame);
   if (!cap) { console.log(`frame ${frame}: batch not captured`); continue; }
@@ -228,10 +228,11 @@ for (const frame of wantFrames) {
   const A = clipByName.get(act.ch[0])!, B = clipByName.get(act.ch[1])!;
   const game = gamePalette(cap.regs, cap.boneNodes);
   const dt = (frame - act.flip) / fps;
-  /* the N lines show each channel gets its own float: ch0 the first (0.16), ch1 the
-   * second (0.23) - not a shared (f1, f2) */
-  const f2 = (c: Clip, i: number) => f2mode === "fit" ? 0 : (act.f[i] || 0) * c.duration;
-  const fa = ((dt + f2(A, 0)) % A.duration) * 60, fb = ((dt + f2(B, 1)) % B.duration) * 60;
+  /* the validated phase model (2-D palette fit, issue 010): the sampled phase is
+   * elapsed time minus a ~4 key startup lag; the Q/N floats prime the sampler's
+   * key cursors (CC410) and do NOT offset the pose */
+  const fa = ((dt * 60 - lag) % (A.duration * 60) + A.duration * 60) % (A.duration * 60);
+  const fb = ((dt * 60 - lag) % (B.duration * 60) + B.duration * 60) % (B.duration * 60);
   const untracked = new Set<number>();
   cap.boneNodes.forEach((n, i) => {
     if (!A.tracks.some((t) => t.node === nodes[n].name) && !B.tracks.some((t) => t.node === nodes[n].name)) untracked.add(i);

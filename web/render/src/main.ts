@@ -283,7 +283,7 @@ renderer.setAnimationLoop(() => {
       if (ph !== playerPhase) {
         if (ph === "thrust") playerAnim.play(PLAYER_PAIRS.jetpack);
         else if (ph === "air") playerAnim.play(PLAYER_PAIRS.jump);
-        else if (ph === "ground" && playerPhase !== null) playerAnim.play(PLAYER_PAIRS.idle, 0, true, GROUND_FRAC);
+        else if (ph === "ground" && playerPhase !== null) playerAnim.play(PLAYER_PAIRS.idle, 0, true);
         playerPhase = ph;
       }
       // walking and running: the replay census (tools over /var/tmp/dah-gp/replay)
@@ -316,7 +316,7 @@ renderer.setAnimationLoop(() => {
         groundAssertT += dt;
         if (!playerAnim.busy || groundAssertT >= (moving ? 2.69 : 0.67)) {
           groundAssertT = 0;
-          playerAnim.play(PLAYER_PAIRS.idle, 0, true, GROUND_FRAC);
+          playerAnim.play(PLAYER_PAIRS.idle, 0, true);
         }
       }
       playerAnim.update(dt);
@@ -397,10 +397,6 @@ const PLAYER_PAIRS = {
   /** the throw: B while locked */
   pkThrow: [0xb7ab4c1f, 0x2bea2ecf],
 } as const;
-/** the ground cycle's per-channel start floats, from the N lines (ch0 0.16,
- * ch1 0.23): each channel opens at float * duration into its clip - the phase
- * the game's palette reproduces at (tools/palette-repro.ts, issue 010) */
-const GROUND_FRAC: readonly [number, number] = [0.16, 0.23];
 interface CinActor { track: CinTrack; obj: THREE.Object3D; bones: Map<number, THREE.Bone>; clips: Clip[] }
 const cinBuilt = new Map<Cinematic, CinActor[]>();
 /** one object per track that has a path: its model (mesh, model or skin, as the
