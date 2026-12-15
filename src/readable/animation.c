@@ -896,3 +896,357 @@ int animation_writes_channel_resample(GuestRange *out, int max)
                             appended * CLIP_COLLECT_ENTRY_SIZE);
     return n;
 }
+
+/* ---- 0x000CF080: sample one curve block with a key cursor ----
+ *
+ * ecx = block (curve track at +4, count at +8), (t_slot, t, dur, idxptr,
+ * out); ret 0x14. Samples the curve at t, writes the value to out+4 and
+ * the advanced int16 key cursor back to idxptr. */
+
+static void curve_block_sample(uint32_t block, uint32_t t_bits, uint32_t idxptr,
+                               uint32_t out)
+{
+    if (GUEST_U32(block + 8u) == 0u)
+        return;
+    float v;
+    int32_t ni = curve_track_sample(GUEST(const KeyTrack, block + 4u),
+                                    fbits(t_bits), &v,
+                                    (int32_t)(int16_t)*GUEST(const int16_t, idxptr));
+    *GUEST(float, out + 4u) = v;
+    *GUEST(uint16_t, idxptr) = (uint16_t)ni;
+}
+
+void animation_glue_curve_block_sample(void)
+{
+    curve_block_sample(g_ecx, guest_arg(1), guest_arg(3), guest_arg(4));
+    guest_return(0x14);
+}
+
+int animation_writes_curve_block_sample(GuestRange *out, int max)
+{
+    if (GUEST_U32(g_ecx + 8u) == 0u)
+        return 0;
+    int n = add_write_range(out, max, 0, guest_arg(4) + 4u, 4u);
+    return add_write_range(out, max, n, guest_arg(3), 2u);
+}
+
+/* ---- 0x000CF470: sample one track entry with per-track key cursors ----
+ *
+ * ecx = block (the 0x24-byte descriptor entry), (t_slot, t, dur, keyidx,
+ * out, sink, sink+0x2C00); ret 0x20. Each track type present with more than
+ * one key is sampled at t using an int16 cursor into the key list stored at
+ * keyidx (+0 vec3, +2 quat, +4 curve, +6 collect start); the advanced
+ * cursors are written back. The vec3 result lands at out+0x24/+0x28 (x,y;
+ * z is dropped by the lifted) and out+0x20 receives the lifted's uninitialised
+ * local slot. When the block's collect flag is set the crossed keys in
+ * [t_slot, t] are appended to the frame scratch list. */
+
+static void track_entry_cursor(uint32_t block, uint32_t t_slot_bits,
+                               uint32_t t_bits, uint32_t dur_bits,
+                               uint32_t keyidx, uint32_t out,
+                               uint32_t sink, uint32_t counter_va)
+{
+    float slot[4] = { 0.f, 0.f, 0.f, 0.f };
+
+    if (GUEST_U32(block + 8u) > 1u) {                           /* vec3 */
+        float tv = fbits(t_bits);
+        AnimVec3 v;
+        int32_t ni = vec3_track_sample(GUEST(const KeyTrack, block + 4u), &tv,
+                                       &v,
+                                       (int32_t)(int16_t)*GUEST(const int16_t, keyidx));
+        *GUEST(uint16_t, keyidx) = (uint16_t)ni;
+        *GUEST(float, out + 0x20u) = slot[0];
+        *GUEST(float, out + 0x24u) = v.x;
+        *GUEST(float, out + 0x28u) = v.y;
+    }
+    if (GUEST_U32(block + 0x10u) > 1u) {                        /* quat */
+        int32_t ni = quat_track_sample(block + 0xCu, fbits(t_bits), slot,
+                          (int32_t)(int16_t)*GUEST(const int16_t, keyidx + 2u));
+        *GUEST(uint16_t, keyidx + 2u) = (uint16_t)ni;
+        *GUEST(float, out + 0x40u) = slot[0];
+        *GUEST(float, out + 0x44u) = slot[1];
+        *GUEST(float, out + 0x48u) = slot[2];
+        *GUEST(float, out + 0x4Cu) = slot[3];
+    }
+    if (GUEST_U32(block + 0x18u) > 1u) {                        /* curve */
+        float v;
+        int32_t ni = curve_track_sample(GUEST(const KeyTrack, block + 0x14u),
+                                        fbits(t_bits), &v,
+                                        (int32_t)(int16_t)*GUEST(const int16_t, keyidx + 4u));
+        *GUEST(uint16_t, keyidx + 4u) = (uint16_t)ni;
+        *GUEST(float, out + 0x30u) = v;
+    }
+    if (GUEST_U32(block + 0x20u)) {                             /* collect */
+        int32_t ni = clip_key_range(GUEST(const ClipKeyList, block + 0x1Cu),
+                                    fbits(t_slot_bits), fbits(t_bits),
+                                    fbits(dur_bits), sink, counter_va,
+                                    0, NULL, NULL);
+        *GUEST(uint16_t, keyidx + 6u) = (uint16_t)ni;
+    }
+}
+
+void animation_glue_track_entry_cursor(void)
+{
+    track_entry_cursor(g_ecx, guest_arg(0), guest_arg(1), guest_arg(2),
+                       guest_arg(3), guest_arg(4), guest_arg(5), guest_arg(6));
+    guest_return(0x20);
+}
+
+int animation_writes_track_entry_cursor(GuestRange *out, int max)
+{
+    uint32_t block = g_ecx, keyidx = guest_arg(3), outw = guest_arg(4);
+    int n = 0;
+    if (GUEST_U32(block + 8u) > 1u) {
+        n = add_write_range(out, max, n, keyidx, 2u);
+        n = add_write_range(out, max, n, outw + 0x20u, 0xCu);
+    }
+    if (GUEST_U32(block + 0x10u) > 1u) {
+        n = add_write_range(out, max, n, keyidx + 2u, 2u);
+        n = add_write_range(out, max, n, outw + 0x40u, 0x10u);
+    }
+    if (GUEST_U32(block + 0x18u) > 1u) {
+        n = add_write_range(out, max, n, keyidx + 4u, 2u);
+        n = add_write_range(out, max, n, outw + 0x30u, 4u);
+    }
+    if (GUEST_U32(block + 0x20u)) {
+        uint32_t old = GUEST_U32(guest_arg(6)), app = 0;
+        clip_key_range(GUEST(const ClipKeyList, block + 0x1Cu),
+                       fbits(guest_arg(0)), fbits(guest_arg(1)),
+                       fbits(guest_arg(2)), guest_arg(5), guest_arg(6),
+                       (int32_t)(int16_t)*GUEST(const int16_t, keyidx + 6u),
+                       &app, NULL);
+        n = add_write_range(out, max, n, guest_arg(6), 4u);
+        n = add_write_range(out, max, n, keyidx + 6u, 2u);
+        if (app)
+            n = add_write_range(out, max, n,
+                                guest_arg(5) + old * CLIP_COLLECT_ENTRY_SIZE,
+                                app * CLIP_COLLECT_ENTRY_SIZE);
+    }
+    return n;
+}
+
+/* ---- 0x000CBB30: resample a channel's clip into the bone records ----
+ *
+ * ecx = animator, (chan, idx, t_slot, t, dur); ret 0x14.
+ *
+ * Three loops over the clip's descriptor tables:
+ *  1. bone tracks ([clip+8] entries of 0x24 B at [clip+4]): look the bone
+ *     up (E17E0); with chan+0x15 bit 2 set sample via CF390 (collecting
+ *     crossed keys into the frame scratch), otherwise via CF470 with the
+ *     channel's per-track key cursors at [chan+0x54]+i*8. Then every
+ *     scratch entry appended since the track began is initialised with the
+ *     bone record and frame context and handed to the entry callback.
+ *  2. texture anims ([clip+0x10] entries of 0x12 B at [clip+0xC]): index
+ *     the name (E1B10), acquire the material (E1B50), evaluate the anim
+ *     (CE9E0) against the channel's cursor array at [chan+0x60].
+ *     In the farm route [clip+0x10] is 0, so this loop never runs.
+ *  3. curve blocks ([clip+0x18] entries of 0xC B at [chan+0x6C]): index
+ *     into [skin+0x64] (E1810), then CF080 samples the curve at t into
+ *     entry+4 and advances the int16 cursor stored in the bone record. */
+
+static void channel_sample(uint32_t animator, uint32_t chan, uint32_t idx,
+                           uint32_t t_slot_bits, uint32_t t_bits,
+                           uint32_t dur_bits)
+{
+    uint32_t clip = GUEST_U32(chan);
+    uint32_t skin = GUEST_U32(animator + 0x1C0u);
+    uint32_t sink = GUEST_U32(0x002745B4u);
+    uint32_t bones = GUEST_U32(skin + 0x4Cu);
+    uint32_t cb = GUEST_U32(animator + 0x1C8u);
+    uint32_t cbx = GUEST_U32(animator + 0x1CCu);
+    int32_t count = (int32_t)GUEST_U32(clip + 8u);
+    int collect = *GUEST(const uint8_t, chan + 0x15u) & 4u;
+    uint32_t last_rec = 0u;
+
+    /* The lifted parks the clip pointer in its own a0 slot (esp+0x2C at the
+     * prologue frame); the harness compares the argument slots, so the port
+     * must leave the same value there. */
+    GUEST_U32(g_esp + 4u) = clip;
+
+    for (int32_t i = 0; i < count; i++) {
+        uint32_t desc = GUEST_U32(clip + 4u) + (uint32_t)i * 0x24u;
+        int32_t bone = find_record_f0(GUEST(const RecordF0Table, skin),
+                                      GUEST_U32(desc));
+        if (bone < 0 || bone >= (int32_t)*GUEST(const uint16_t, skin + 0x48u))
+            continue;
+        uint32_t rec = bones + (uint32_t)bone * 0xF0u;
+        if (rec == 0)
+            continue;
+        last_rec = rec;
+        uint32_t before = GUEST_U32(sink + 0x2C00u);
+        if (collect)
+            track_entry_sample(desc, t_slot_bits, t_bits, dur_bits,
+                               rec, sink, sink + 0x2C00u, g_esp - 0x40u);
+        else
+            track_entry_cursor(desc, t_slot_bits, t_bits, dur_bits,
+                               GUEST_U32(chan + 0x54u) + (uint32_t)i * 8u,
+                               rec, sink, sink + 0x2C00u);
+        uint32_t now = GUEST_U32(sink + 0x2C00u);
+        for (uint32_t e = sink + before * CLIP_COLLECT_ENTRY_SIZE;
+             before < now; before++, e += CLIP_COLLECT_ENTRY_SIZE) {
+            *GUEST(uint32_t, e + 0x28u) = GUEST_U32(chan + 4u);
+            *GUEST(uint32_t, e + 0x18u) = skin;
+            *GUEST(uint32_t, e + 0x1Cu) = rec;
+            *GUEST(uint32_t, e + 0x20u) = GUEST_U32(animator + 0x1C4u);
+            *GUEST(uint16_t, e + 0x24u) = (uint16_t)idx;
+            *GUEST(float, e + 0x14u) = fbits(t_bits);
+            *GUEST(uint16_t, e + 0x26u) = 0u;
+            if (cb) {
+                /* The lifted calls the callback with esp = entry-0x28 (the
+                 * thunk writes stack-relative scratch); match that so its
+                 * writes land where the lifted's do. */
+                uint32_t esp0 = g_esp;
+                g_esp -= 0x28u;
+                guest_call(cb, e, cbx, 0, NULL);
+                g_esp = esp0;
+            }
+        }
+    }
+
+    {   /* texture anims. The lifted runs these calls with esp = entry-0x28
+         * (two pushes deep in its frame); the callees write stack-relative
+         * scratch, so the port must match that frame position. The name
+         * entries are 0x50 B apart and the cursor entries 0x12 B; the lifted
+         * keeps the name offset in its a1 slot (entry+8), which the harness
+         * compares, so the port must leave the same running value there. */
+        int32_t n2 = (int32_t)GUEST_U32(clip + 0x10u);
+        uint32_t namebase = GUEST_U32(clip + 0xCu), curbase = GUEST_U32(chan + 0x60u);
+        uint32_t esp0 = g_esp;
+        for (uint32_t off = 0; off != (uint32_t)n2 * 0x50u; off += 0x50u) {
+            uint32_t name = namebase + off, cur = curbase + off / 0x50u * 0x12u;
+            uint32_t args[1] = { GUEST_U32(name) };
+            g_esp = esp0 - 0x28u;
+            uint32_t k = guest_call(0x000E1B10u, skin, 0, 1, args);
+            if ((int32_t)k >= 0 && (int32_t)k < (int32_t)GUEST_U32(skin + 0x88u)) {
+                uint32_t args2[2] = { k, 1u };
+                uint32_t ptr = guest_call(0x000E1B50u, skin, 0, 2, args2);
+                if (ptr) {
+                    uint32_t args3[5] = { t_slot_bits, t_bits, dur_bits, cur, ptr };
+                    guest_call(0x000CE9E0u, name, 0, 5, args3);
+                }
+            }
+            g_esp = esp0;
+            GUEST_U32(esp0 + 0x30u - 0x28u) = off + 0x50u;   /* entry+8 */
+        }
+    }
+
+    {   /* curve blocks */
+        int32_t n3 = (int32_t)GUEST_U32(clip + 0x18u);
+        uint32_t b3base = GUEST_U32(clip + 0x14u);
+        uint32_t cur6c = GUEST_U32(chan + 0x6Cu);
+        int16_t cnt60 = *GUEST(const int16_t, skin + 0x60u);
+        uint32_t ent64 = GUEST_U32(skin + 0x64u);
+        uint32_t esp0 = g_esp;
+        g_esp -= 0x28u;
+        for (int32_t j = 0; j < n3; j++) {
+            uint32_t b3 = b3base + (uint32_t)j * 0xCu;
+            uint32_t args[1] = { GUEST_U32(b3) };
+            uint32_t k = guest_call(0x000E1810u, skin, 0, 1, args);
+            if ((int32_t)k < 0 || (int32_t)k >= (int32_t)cnt60)
+                continue;
+            uint32_t ptr = ent64 + k * 8u;
+            if (ptr == 0)
+                continue;
+            curve_block_sample(b3, t_bits, cur6c + (uint32_t)j * 2u, ptr);
+        }
+        g_esp = esp0;
+    }
+}
+
+void animation_glue_channel_sample(void)
+{
+    channel_sample(g_ecx, guest_arg(0), guest_arg(1), guest_arg(2),
+                   guest_arg(3), guest_arg(4));
+    guest_return(0x14);
+}
+
+int animation_writes_channel_sample(GuestRange *out, int max)
+{
+    uint32_t animator = g_ecx, chan = guest_arg(0), idx = guest_arg(1);
+    uint32_t clip = GUEST_U32(chan);
+    uint32_t skin = GUEST_U32(animator + 0x1C0u);
+    uint32_t sink = GUEST_U32(0x002745B4u);
+    uint32_t bones = GUEST_U32(skin + 0x4Cu);
+    int collect = *GUEST(const uint8_t, chan + 0x15u) & 4u;
+    int32_t count = (int32_t)GUEST_U32(clip + 8u);
+    uint32_t old0 = GUEST_U32(sink + 0x2C00u), appended = 0;
+    int n = 0;
+
+    n = add_write_range(out, max, n, sink + 0x2C00u, 4u);
+    for (int32_t i = 0; i < count; i++) {
+        uint32_t desc = GUEST_U32(clip + 4u) + (uint32_t)i * 0x24u;
+        int32_t bone = find_record_f0(GUEST(const RecordF0Table, skin),
+                                      GUEST_U32(desc));
+        if (bone < 0 || bone >= (int32_t)*GUEST(const uint16_t, skin + 0x48u))
+            continue;
+        uint32_t rec = bones + (uint32_t)bone * 0xF0u;
+        if (rec == 0)
+            continue;
+        n = add_write_range(out, max, n, rec, 0xF0u);
+        if (!collect)
+            n = add_write_range(out, max, n,
+                                GUEST_U32(chan + 0x54u) + (uint32_t)i * 8u, 8u);
+        uint32_t app = 0;
+        if (collect)
+            clip_key_range(GUEST(const ClipKeyList, desc + 0x1Cu),
+                           fbits(guest_arg(2)), fbits(guest_arg(3)),
+                           fbits(guest_arg(4)), sink, sink + 0x2C00u, 0,
+                           &app, NULL);
+        else if (GUEST_U32(desc + 0x20u))
+            clip_key_range(GUEST(const ClipKeyList, desc + 0x1Cu),
+                           fbits(guest_arg(2)), fbits(guest_arg(3)),
+                           fbits(guest_arg(4)), sink, sink + 0x2C00u,
+                           0, &app, NULL);
+        appended += app;
+    }
+
+    {   /* texture anims: material slot + CE9E0 target/cursors */
+        int32_t n2 = (int32_t)GUEST_U32(clip + 0x10u);
+        uint32_t namebase = GUEST_U32(clip + 0xCu), curbase = GUEST_U32(chan + 0x60u);
+        uint32_t mats = GUEST_U32(skin + 0x84u);
+        for (int32_t j = 0; j < n2; j++) {
+            uint32_t name = namebase + (uint32_t)j * 0x50u;
+            uint32_t cur = curbase + (uint32_t)j * 0x12u;
+            uint32_t args[1] = { GUEST_U32(name) };
+            uint32_t k = guest_call(0x000E1B10u, skin, 0, 1, args);
+            if ((int32_t)k < 0 || (int32_t)k >= (int32_t)GUEST_U32(skin + 0x88u))
+                continue;
+            n = add_write_range(out, max, n, mats + k * 4u, 4u);
+            uint32_t ptr = GUEST_U32(mats + k * 4u);
+            if (ptr == 0)
+                continue;
+            if (!(GUEST_U32(ptr + 0x7Cu) & 0x200000u))
+                return -1;        /* E1B50 will take the allocator path
+                                   * (0xE3650/0xE35F0): not repeatable, so
+                                   * the call runs the original alone, as
+                                   * for a frame-track texture_anim_eval. */
+            n = add_write_range(out, max, n, ptr + 8u, 0x64u);
+            n = add_write_range(out, max, n, cur, 20u);
+        }
+    }
+
+    {   /* curve blocks: entry+4 float + int16 cursor at [chan+0x6C]+2j */
+        int32_t n3 = (int32_t)GUEST_U32(clip + 0x18u);
+        uint32_t b3base = GUEST_U32(clip + 0x14u);
+        uint32_t cur6c = GUEST_U32(chan + 0x6Cu);
+        int16_t cnt60 = *GUEST(const int16_t, skin + 0x60u);
+        uint32_t ent64 = GUEST_U32(skin + 0x64u);
+        for (int32_t j = 0; j < n3; j++) {
+            uint32_t b3 = b3base + (uint32_t)j * 0xCu;
+            uint32_t args[1] = { GUEST_U32(b3) };
+            uint32_t k = guest_call(0x000E1810u, skin, 0, 1, args);
+            if ((int32_t)k < 0 || (int32_t)k >= (int32_t)cnt60)
+                continue;
+            uint32_t ptr = ent64 + k * 8u;
+            if (ptr == 0)
+                continue;
+            n = add_write_range(out, max, n, ptr + 4u, 4u);
+            n = add_write_range(out, max, n, cur6c + (uint32_t)j * 2u, 2u);
+        }
+    }
+
+    if (appended)
+        n = add_write_range(out, max, n, sink + old0 * CLIP_COLLECT_ENTRY_SIZE,
+                            appended * CLIP_COLLECT_ENTRY_SIZE);
+    return n;
+}
