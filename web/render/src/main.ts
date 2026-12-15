@@ -227,10 +227,37 @@ function objectiveLine(e: PageEngine["engine"]): string {
 }
 // for test drivers: put the stand-in at a game position
 (globalThis as { dahTeleport?: unknown }).dahTeleport = (x: number, y: number, z: number) => { standIn?.teleport(x, y, z); };
+// for test drivers: the live figure's bone state, for probing whether clips move it
+(globalThis as { dahFigureProbe?: unknown }).dahFigureProbe = () => {
+  if (!standIn || !playerAnim) return null;
+  const bones = figureBones(standIn.figureRoot);
+  const sig: number[] = [];
+  bones.forEach((b) => sig.push(b.position.x, b.position.y, b.position.z));
+  const meshes: { visible: boolean; parentVisible: boolean }[] = [];
+  standIn.figureRoot.traverse((x) => { if (x.isSkinnedMesh) meshes.push({ visible: x.visible, parentVisible: standIn!.figureRoot.visible }); });
+  return {
+    bones: bones.size, sig,
+    busy: playerAnim.busy, last: playerAnim.last.map((x) => (x ?? 0).toString(16)),
+    meshes: meshes.length, meshVisible: meshes[0]?.visible ?? null, figureRootVisible: standIn.figureRoot.visible,
+    figureRootParent: standIn.figureRoot.parent?.type ?? null,
+    animFrames, following: following(),
+  };
+};
+let animFrames = 0;
 const tick = new THREE.Clock();
+let prevStart = false;
 renderer.setAnimationLoop(() => {
   const dt = Math.min(tick.getDelta(), 0.1);
   syncEngine(dt);
+  // START skips a playing cinematic, as the game lets the player skip intros. The
+  // system's own end check fires the handler's Finished, so the scripts continue
+  // normally from there. Without this the page sits through every cinematic: the
+  // farm intro runs ~1 min with the stand-in hidden and input gated, which reads
+  // to a player as a frozen character that ignores the pad.
+  const eng = pageEngine?.engine;
+  const startNow = !!eng?.input.devices[0]?.buttons[4]?.pressed;
+  if (eng?.cin.playing && startNow && !prevStart) eng.cin.playing.started = -1e9;
+  prevStart = startNow;
   const inCinematic = playCinematic();
   if (sessionClock && playerAnim && !inCinematic) driveSession(dt);
   if (standIn && pageEngine && following() && !inCinematic) {
@@ -283,6 +310,7 @@ renderer.setAnimationLoop(() => {
       // model is playback rate: near-still when standing, stride frequency rising
       // with the movement request (issues/007).
       playerAnim.update(dt, moving ? 1.0 + 0.8 * mag : 0.12);
+      animFrames++;
     }
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
     standIn.aim(camera);
