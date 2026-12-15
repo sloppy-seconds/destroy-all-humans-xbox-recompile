@@ -93,8 +93,11 @@ function worldAt(clip: Clip | null, frame: number): Mat4[] {
     if (!t) return n.local;
     const pos = t.pos.length ? samplePos(t.pos, frame) : [n.local[3], n.local[7], n.local[11]];
     const rot = t.rot.length ? sampleRot(t.rot, frame) : [0, 0, 0, 1];
-    const s = n.local[12];
-    return trs(pos, rot, s === 0 ? 1 : Math.sign(s));
+    /* scale is baked into local by trs(pos, quat, scale) with -1 mirroring, so it is
+     * cbrt(det(3x3)) - local[12] is translation x, and using its sign turns every
+     * bone with negative x into a reflection (palette-repro.ts, 2026-12-16). */
+    const d = n.local[0] * (n.local[5] * n.local[10] - n.local[6] * n.local[9]) - n.local[1] * (n.local[4] * n.local[10] - n.local[6] * n.local[8]) + n.local[2] * (n.local[4] * n.local[9] - n.local[5] * n.local[8]);
+    return trs(pos, rot, Math.cbrt(d));
   });
   const out = new Array<Mat4>(nodes.length);
   const go = (i: number, d: number): Mat4 =>
