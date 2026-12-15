@@ -438,7 +438,7 @@ typedef struct {
 } RecordF0Table;
 _Static_assert(offsetof(RecordF0Table, records) == 0x4C, "RecordF0Table layout");
 
-static int32_t find_record_f0(const RecordF0Table *t, uint32_t key)
+int32_t find_record_f0(const RecordF0Table *t, uint32_t key)
 {
     const RecordF0 *r = GUEST(const RecordF0, t->records);
     for (int32_t i = 0; i < (int32_t)t->count; i++)

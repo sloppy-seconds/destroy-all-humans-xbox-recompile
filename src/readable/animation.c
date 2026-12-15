@@ -18,6 +18,7 @@
 #include "types/anim.h"   /* tick_time, SECONDS_PER_TICK_VA */
 
 #include <string.h>
+#include <stdio.h>
 
 _Static_assert(sizeof(ClipKey) == 0x0C, "ClipKey size");
 _Static_assert(sizeof(ClipKeyList) == 0x08, "ClipKeyList size");
@@ -477,6 +478,109 @@ int animation_writes_track_entry(GuestRange *out, int max)
             n = add_write_range(out, max, n,
                                 a4 + old * CLIP_COLLECT_ENTRY_SIZE,
                                 appended * CLIP_COLLECT_ENTRY_SIZE);
+    }
+    return n;
+}
+
+/* ---- 0x000CB330: sample one animator channel's clip ----
+ *
+ * For each of the channel clip's 0x24-byte track descriptors: look the
+ * descriptor's bone key up in the skin record (E17E0, stride 0xF0 records);
+ * if the bone exists, collect the keys between the previous and current
+ * sample times into the frame scratch list (CED40), then initialize every
+ * appended scratch entry with the bone's sampler entry and the frame's
+ * context, and hand it to the animator's entry callback (+0x1C8, never
+ * installed by the shipped code, so in practice never called).
+ *
+ * ecx = animator, (channel index, t_now, t_prev, flag); ret 0x10.
+ * The caller only invokes it while t_now < duration, so t_prev > t_now reads
+ * as a wrapped range in CED40 (the clip looped between samples). */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x48];
+    uint16_t count;              /* +0x48 */
+    uint16_t unknown_0x4A;
+    uint32_t records;            /* +0x4C  RecordF0[count] */
+} RecordF0Table;
+
+int32_t find_record_f0(const RecordF0Table *t, uint32_t key);   /* small.c, verified */
+
+static void clip_sample(uint32_t animator, uint32_t idx, uint32_t a1,
+                        uint32_t a2, uint32_t a3)
+{
+    uint32_t chan = animator + idx * 0x70u;
+    uint32_t clip = GUEST_U32(chan);
+    uint32_t skin = GUEST_U32(animator + 0x1C0u);
+    int32_t count = (int32_t)GUEST_U32(clip + 8u);
+    float t_now = fbits(a1), t_prev = fbits(a2);
+    float dur = *GUEST(const float, clip + 0x30u);
+    uint32_t sink = GUEST_U32(0x002745B4u);
+    uint32_t bones = GUEST_U32(skin + 0x4Cu);
+
+    for (int32_t i = 0; i < count; i++) {
+        uint32_t desc = GUEST_U32(clip + 4u) + (uint32_t)i * 0x24u;
+        int32_t bone = find_record_f0(GUEST(const RecordF0Table, skin),
+                                      GUEST_U32(desc));
+        if (bone < 0)
+            continue;
+        uint32_t entry = bones + (uint32_t)bone * 0xF0u;
+        if (entry == 0)
+            continue;
+        uint32_t old = GUEST_U32(sink + 0x2C00u);
+        clip_key_range(GUEST(const ClipKeyList, desc + 0x1Cu),
+                       t_now, t_prev, dur, sink, sink + 0x2C00u, 0, NULL, NULL);
+        uint32_t now = GUEST_U32(sink + 0x2C00u);
+        for (uint32_t e = sink + old * CLIP_COLLECT_ENTRY_SIZE;
+             old < now; old++, e += CLIP_COLLECT_ENTRY_SIZE) {
+            *GUEST(float, e + 0x14u) = t_now;
+            *GUEST(uint32_t, e + 0x18u) = skin;
+            *GUEST(uint32_t, e + 0x1Cu) = entry;   /* the lifted [esp+0x24] local */
+            *GUEST(uint32_t, e + 0x20u) = GUEST_U32(animator + 0x1C4u);
+            *GUEST(uint16_t, e + 0x24u) = (uint16_t)idx;
+            *GUEST(uint16_t, e + 0x26u) = (uint16_t)a3;
+            *GUEST(uint32_t, e + 0x28u) = GUEST_U32(chan + 4u);
+            uint32_t cb = GUEST_U32(animator + 0x1C8u);
+            if (cb)
+                guest_call(cb, e, GUEST_U32(animator + 0x1CCu), 0, NULL);
+        }
+    }
+}
+
+void animation_glue_clip_sample(void)
+{
+    clip_sample(g_ecx, guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3));
+    guest_return(0x10);
+}
+
+int animation_writes_clip_sample(GuestRange *out, int max)
+{
+    uint32_t animator = g_ecx;
+    uint32_t clip = GUEST_U32(animator + guest_arg(0) * 0x70u);
+    uint32_t skin = GUEST_U32(animator + 0x1C0u);
+    int32_t count = (int32_t)GUEST_U32(clip + 8u);
+    float t_now = fbits(guest_arg(1)), t_prev = fbits(guest_arg(2));
+    float dur = *GUEST(const float, clip + 0x30u);
+    uint32_t sink = GUEST_U32(0x002745B4u);
+    uint32_t bones = GUEST_U32(skin + 0x4Cu);
+    uint32_t old0 = GUEST_U32(sink + 0x2C00u), appended = 0;
+    int n = 0;
+
+    for (int32_t i = 0; i < count; i++) {
+        uint32_t desc = GUEST_U32(clip + 4u) + (uint32_t)i * 0x24u;
+        int32_t bone = find_record_f0(GUEST(const RecordF0Table, skin),
+                                      GUEST_U32(desc));
+        if (bone < 0 || bones + (uint32_t)bone * 0xF0u == 0)
+            continue;
+        uint32_t app = 0;
+        clip_key_range(GUEST(const ClipKeyList, desc + 0x1Cu),
+                       t_now, t_prev, dur, sink, sink + 0x2C00u, 1, &app, NULL);
+        appended += app;
+    }
+    if (appended) {
+        n = add_write_range(out, max, n, sink + 0x2C00u, 4u);
+        n = add_write_range(out, max, n,
+                            sink + old0 * CLIP_COLLECT_ENTRY_SIZE,
+                            appended * CLIP_COLLECT_ENTRY_SIZE);
     }
     return n;
 }
