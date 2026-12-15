@@ -814,30 +814,39 @@ void animation_glue_channel_resample(void)
     guest_return(8);
 }
 
-int animation_writes_channel_resample(GuestRange *out, int max)
+#define chan_of(animator, idx) ((animator) + (idx) * 0x70u)
+
+/* Declare the writes channel_resample will make for one channel. Shared
+ * with the animator_tick predictor, which unions it over the four channels;
+ * `espbase` is the entry esp whose +4/+8 slots are the dt/idx argument
+ * pushes (for CC970's own shadow that is g_esp; for CCD90 it is its frame
+ * push area). */
+static int writes_chan_resample(GuestRange *out, int max, int n,
+                                uint32_t animator, uint32_t dt_bits,
+                                uint32_t idx, uint32_t espbase)
 {
-    uint32_t animator = g_ecx, idx = guest_arg(1);
-    uint32_t chan = animator + idx * 0x70u;
     uint32_t skin = GUEST_U32(animator + 0x1C0u);
     uint32_t sink = GUEST_U32(0x002745B4u);
     uint32_t bones = GUEST_U32(skin + 0x4Cu);
-    uint16_t flags = *GUEST(const uint16_t, chan + 0x14u);
-    float t_old = *GUEST(const float, chan + 8u);
-    float t = *GUEST(const float, chan + 0x10u) * fbits(guest_arg(0)) + t_old;
+    uint16_t flags = *GUEST(const uint16_t, chan_of(animator, idx) + 0x14u);
+    float t_old = *GUEST(const float, chan_of(animator, idx) + 8u);
+    float t = *GUEST(const float, chan_of(animator, idx) + 0x10u) * fbits(dt_bits) + t_old;
     uint32_t old0 = GUEST_U32(sink + 0x2C00u), appended = 0;
-    int n = 0;
 
-    n = add_write_range(out, max, n, chan, 0x18u);
-    n = add_write_range(out, max, n, g_esp + 4u, 4u);
-    n = add_write_range(out, max, n, g_esp + 8u, 4u);
+    n = add_write_range(out, max, n, chan_of(animator, idx), 0x18u);
+    if (espbase) {    /* 0 = called from animator_tick: the callee's argument
+                       * slots are guest_call's stack, not ours to declare */
+        n = add_write_range(out, max, n, espbase + 4u, 4u);
+        n = add_write_range(out, max, n, espbase + 8u, 4u);
+    }
     n = add_write_range(out, max, n, sink + 0x2C00u, 4u);
 
     if (flags & 8u) {
-        uint32_t clip = GUEST_U32(chan);
-        float clamp = *GUEST(const float, chan + 0x48u);
+        uint32_t clip = GUEST_U32(chan_of(animator, idx));
+        float clamp = *GUEST(const float, chan_of(animator, idx) + 0x48u);
         float t_eff = (t > clamp) ? clamp : t;
         int32_t count = (int32_t)GUEST_U32(clip + 8u);
-        uint32_t tdesc = GUEST_U32(chan + 0x1Cu), cdesc = GUEST_U32(clip + 4u);
+        uint32_t tdesc = GUEST_U32(chan_of(animator, idx) + 0x1Cu), cdesc = GUEST_U32(clip + 4u);
         if (t > clamp)
             flags &= (uint16_t)~8u;
         for (int32_t i = 0; i < count; i++) {
@@ -858,8 +867,8 @@ int animation_writes_channel_resample(GuestRange *out, int max)
             appended += app;
         }
         {
-            int32_t n2 = (int32_t)GUEST_U32(GUEST_U32(chan) + 0x18u);
-            uint32_t b2 = GUEST_U32(chan + 0x2Cu);
+            int32_t n2 = (int32_t)GUEST_U32(GUEST_U32(chan_of(animator, idx)) + 0x18u);
+            uint32_t b2 = GUEST_U32(chan_of(animator, idx) + 0x2Cu);
             int16_t cnt60 = *GUEST(const int16_t, skin + 0x60u);
             uint32_t ent64 = GUEST_U32(skin + 0x64u);
             for (int32_t j = 0; j < n2; j++) {
@@ -874,11 +883,11 @@ int animation_writes_channel_resample(GuestRange *out, int max)
         }
         if (flags & 8u)
             return n;                     /* clamped sample, early return */
-        t = t - clamp + *GUEST(const float, chan + 0xCu);
+        t = t - clamp + *GUEST(const float, chan_of(animator, idx) + 0xCu);
     }
 
     {
-        uint32_t clip = GUEST_U32(chan);
+        uint32_t clip = GUEST_U32(chan_of(animator, idx));
         float dur = *GUEST(const float, clip + 0x30u);
         float zero = *GUEST(const float, 0x00225C20u);
         if (dur != zero && dur == dur && t > dur && !(flags & 2u)) {
@@ -895,6 +904,12 @@ int animation_writes_channel_resample(GuestRange *out, int max)
         n = add_write_range(out, max, n, sink + old0 * CLIP_COLLECT_ENTRY_SIZE,
                             appended * CLIP_COLLECT_ENTRY_SIZE);
     return n;
+}
+
+int animation_writes_channel_resample(GuestRange *out, int max)
+{
+    return writes_chan_resample(out, max, 0, g_ecx, guest_arg(0),
+                                guest_arg(1), g_esp);
 }
 
 /* ---- 0x000CF080: sample one curve block with a key cursor ----
@@ -1248,5 +1263,46 @@ int animation_writes_channel_sample(GuestRange *out, int max)
     if (appended)
         n = add_write_range(out, max, n, sink + old0 * CLIP_COLLECT_ENTRY_SIZE,
                             appended * CLIP_COLLECT_ENTRY_SIZE);
+    return n;
+}
+
+/* ---- 0x000CCD90: animator tick ----
+ *
+ * ecx = animator, (float dt); ret 4. For each of the four channels, if a
+ * clip is loaded (chan+0x00 non-null) call channel_resample(animator, dt,
+ * idx). The whole per-frame animation drive. */
+
+static int animator_tick(uint32_t animator, uint32_t dt_bits)
+{
+    int ran = 0;
+    for (uint32_t idx = 0; idx < 4u; idx++) {
+        if (GUEST_U32(chan_of(animator, idx)) == 0u)
+            continue;
+        uint32_t args[2] = { dt_bits, idx };
+        guest_call(0x000CC970u, animator, 0, 2, args);
+        ran = 1;
+    }
+    return ran;
+}
+
+void animation_glue_animator_tick(void)
+{
+    uint32_t mark = g_esp - 4u, saved = GUEST_U32(mark);
+    g_eax = (uint32_t)animator_tick(g_ecx, guest_arg(0));
+    GUEST_U32(mark) = saved;
+    guest_return(4);
+}
+
+int animation_writes_animator_tick(GuestRange *out, int max)
+{
+    uint32_t animator = g_ecx, dt = guest_arg(0);
+    int n = 0;
+    /* the lifted pushes (idx, dt) at esp-0x14/esp-0x18 inside its frame;
+     * CC970 writes its argument slots, so declare them at that position */
+    for (uint32_t idx = 0; idx < 4u; idx++) {
+        if (GUEST_U32(chan_of(animator, idx)) == 0u)
+            continue;
+        n = writes_chan_resample(out, max, n, animator, dt, idx, 0u);
+    }
     return n;
 }

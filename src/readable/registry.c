@@ -442,6 +442,8 @@ void sub_000CB330(void);
 void animation_glue_clip_sample(void); int animation_writes_clip_sample(GuestRange *, int);
 void sub_000CC970(void);
 void animation_glue_channel_resample(void); int animation_writes_channel_resample(GuestRange *, int);
+void sub_000CCD90(void);
+void animation_glue_animator_tick(void); int animation_writes_animator_tick(GuestRange *, int);
 void sub_000CBB30(void);
 void animation_glue_channel_sample(void); int animation_writes_channel_sample(GuestRange *, int);
 void sub_000CF470(void);
@@ -1675,6 +1677,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000CF390u, "track_entry_sample", sub_000CF390, animation_glue_track_entry, RET_VOID, animation_writes_track_entry },
     { 0x000CB330u, "clip_sample", sub_000CB330, animation_glue_clip_sample, RET_VOID, animation_writes_clip_sample },
     { 0x000CC970u, "channel_resample", sub_000CC970, animation_glue_channel_resample, RET_VOID, animation_writes_channel_resample },
+    { 0x000CCD90u, "animator_tick", sub_000CCD90, animation_glue_animator_tick, RET_VOID, animation_writes_animator_tick },
     { 0x000CBB30u, "channel_sample", sub_000CBB30, animation_glue_channel_sample, RET_VOID, animation_writes_channel_sample },
     { 0x000CF470u, "track_entry_cursor", sub_000CF470, animation_glue_track_entry_cursor, RET_VOID, animation_writes_track_entry_cursor },
     { 0x000CF080u, "curve_block_sample", sub_000CF080, animation_glue_curve_block_sample, RET_VOID, animation_writes_curve_block_sample },
