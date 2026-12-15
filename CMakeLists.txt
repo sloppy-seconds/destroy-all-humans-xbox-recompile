@@ -146,6 +146,7 @@ set(GAME_SOURCES
     src/readable/damage.c
     src/readable/view.c
     src/readable/anim.c
+    src/readable/animation.c
     src/readable/abilities.c
     src/readable/movie.c
     src/readable/progression.c
