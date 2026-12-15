@@ -175,3 +175,68 @@ int animation_writes_clip_key_range(GuestRange *out, int max)
                             appended * CLIP_COLLECT_ENTRY_SIZE);
     return n;
 }
+
+/*
+ * 0x000CF050 - sample the curve track stored inside a collected key block.
+ *
+ * `block` holds a KeyTrack at +0x04 (count at +0x08); when it has keys, the
+ * curve is sampled at t and the value lands at out + 0x04, with the search
+ * starting at the second key. A thin wrapper: it exists so the sampler takes
+ * one block pointer instead of picking the track out.
+ */
+void animation_glue_block_curve_sample(void)
+{
+    if (GUEST_U32(g_ecx + 8u) != 0u) {
+        uint32_t t = guest_arg(1), out = guest_arg(3);
+        uint32_t args[3] = { t, out + 4u, 1u };
+        guest_thiscall(0x000CDF40u, g_ecx + 4u, 3, args);
+    }
+    guest_return(0x10);
+}
+
+int animation_writes_block_curve_sample(GuestRange *out, int max)
+{
+    if (GUEST_U32(g_ecx + 8u) == 0u)
+        return 0;
+    return add_write_range(out, max, 0, guest_arg(3) + 4u, 4u);
+}
+
+/*
+ * 0x000CBAB0 - re-arm every entry of a sampler output block.
+ *
+ * The block (found at skin record + 0x4C) holds three entry arrays: `count_a`
+ * 8-byte entries at +0x08 (three u16 marks set, the fourth cleared),
+ * `count_b` 0x12-byte entries at +0x14 (all nine u16 marks set) and
+ * `count_c` u16 marks at +0x20 (set). The per-frame resample runs this first
+ * so the sampler can tell, per entry, what it touched this frame.
+ */
+void animation_glue_sampler_block_rearm(void)
+{
+    uint32_t *blk = GUEST(uint32_t, g_ecx);
+    int32_t i;
+    for (i = 0; i < (int32_t)blk[0]; i++) {
+        uint16_t *e = GUEST(uint16_t, blk[2] + (uint32_t)i * 8u);
+        e[0] = 1; e[1] = 1; e[2] = 1; e[3] = 0;
+    }
+    for (i = 0; i < (int32_t)blk[3]; i++) {
+        uint16_t *e = GUEST(uint16_t, blk[5] + (uint32_t)i * 0x12u);
+        for (int k = 0; k < 9; k++) e[k] = 1;
+    }
+    for (i = 0; i < (int32_t)blk[6]; i++)
+        *GUEST(uint16_t, blk[8] + (uint32_t)i * 2u) = 1;
+    guest_return(0);
+}
+
+int animation_writes_sampler_block_rearm(GuestRange *out, int max)
+{
+    uint32_t *blk = GUEST(uint32_t, g_ecx);
+    int n = 0;
+    if ((int32_t)blk[0] > 0)
+        n = add_write_range(out, max, n, blk[2], (uint32_t)blk[0] * 8u);
+    if ((int32_t)blk[3] > 0)
+        n = add_write_range(out, max, n, blk[5], (uint32_t)blk[3] * 0x12u);
+    if ((int32_t)blk[6] > 0)
+        n = add_write_range(out, max, n, blk[8], (uint32_t)blk[6] * 2u);
+    return n;
+}
+
