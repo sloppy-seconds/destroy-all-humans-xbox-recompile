@@ -77,8 +77,12 @@ export class PairAnim {
    * `rate` scales playback: the page's first-cut model of walk vs run, since
    * sustained locomotion changes no clip and magnitude must enter through rate
    * (or a blend weight the trace cannot show) - issues/007.
+   * `weight` blends the sampled pose between the clip's first frame (0 = the
+   * neutral pose it opens on) and the sampled frame (1 = full amplitude). The
+   * game's walk is a shallower stride than the ground cycle's full lunge, so
+   * the page walks at partial weight and runs at full (issues/007).
    */
-  update(dt: number, rate = 1): void {
+  update(dt: number, rate = 1, weight = 1): void {
     for (let i = 0; i < CHANNELS; i++) {
       const c = this.clip[i];
       if (!c) continue;
@@ -90,8 +94,22 @@ export class PairAnim {
       for (const tr of c.tracks) {
         const b = this.bones.get(tr.node);
         if (!b) continue;
-        if (tr.pos.length) b.position.fromArray(samplePos(tr.pos, f));
-        if (tr.rot.length) b.quaternion.fromArray(sampleRot(tr.rot, f)).normalize();
+        if (tr.pos.length) {
+          const p = samplePos(tr.pos, f);
+          if (weight < 1) {
+            const p0 = samplePos(tr.pos, 0);
+            for (let k = 0; k < 3; k++) p[k] = p0[k] + (p[k] - p0[k]) * weight;
+          }
+          b.position.fromArray(p);
+        }
+        if (tr.rot.length) {
+          if (weight < 1) {
+            const q0 = new THREE.Quaternion().fromArray(sampleRot(tr.rot, 0)).normalize();
+            b.quaternion.copy(q0.slerp(new THREE.Quaternion().fromArray(sampleRot(tr.rot, f)).normalize(), weight));
+          } else {
+            b.quaternion.fromArray(sampleRot(tr.rot, f)).normalize();
+          }
+        }
       }
     }
   }
