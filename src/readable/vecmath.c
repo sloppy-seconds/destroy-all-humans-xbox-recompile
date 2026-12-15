@@ -1219,8 +1219,9 @@ static Vec3 vec3_key_unpack(const int16_t v[3])
  *   c3 = (m0 + m1) - 2 p1 + 2 p0,  c2 = -m1 - 2 m0 + 3 p1 - 3 p0,
  *   out = ((c3 u + c2) u + m0) u + p0.
  * Past the last key, its value. Returns the index; u is left in the time
- * argument's slot (`t_slot`), as the original does. */
-static int32_t vec3_track_sample(const KeyTrack *tr, float *t_slot, Vec3 *out, int32_t start)
+ * argument's slot (`t_slot`), as the original does (CD3E8 stores the divss
+ * result back over the t it was passed). */
+int32_t vec3_track_sample(const KeyTrack *tr, float *t_slot, Vec3 *out, int32_t start)
 {
     const Vec3Key *k = GUEST(const Vec3Key, tr->keys_va);
     float t = *t_slot;
@@ -1258,8 +1259,8 @@ static int32_t vec3_track_sample(const KeyTrack *tr, float *t_slot, Vec3 *out, i
 
 void vecmath_glue_vec3_track_sample(void)
 {
-    float *t_slot = GUEST(float, g_esp + 4u);
-    g_eax = (uint32_t)vec3_track_sample(GUEST(const KeyTrack, g_ecx), t_slot,
+    g_eax = (uint32_t)vec3_track_sample(GUEST(const KeyTrack, g_ecx),
+                                        GUEST(float, g_esp + 4u),
                                         GUEST(Vec3, guest_arg(1)), (int32_t)guest_arg(2));
     guest_return(12);
 }

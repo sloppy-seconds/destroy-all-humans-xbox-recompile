@@ -58,7 +58,7 @@ void anim_glue_step_track_sample(void)
 /* 0x000CDF40: the curve's value at t: a cubic Hermite between key i-1 and
  * key i, u = (t - t0) / (t1 - t0), with key i-1's out slope and key i's in
  * slope. Past the last key, its value. Returns the index found. */
-static int32_t curve_track_sample(const KeyTrack *tr, float t, float *out, int32_t start)
+int32_t curve_track_sample(const KeyTrack *tr, float t, float *out, int32_t start)
 {
     const CurveKey *k = GUEST(const CurveKey, tr->keys_va);
     int32_t i;

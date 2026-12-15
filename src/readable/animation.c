@@ -191,7 +191,7 @@ static double guest_f_st0(uint32_t va, float arg)
 }
 
 static void quat_interp(const float *A, const float *B, float u,
-                        uint32_t out, uint32_t slot_a0, uint32_t slot_a1)
+                        float *O, uint32_t slot_a0, uint32_t slot_a1)
 {
     float bneg[4];
     double dot;
@@ -230,7 +230,6 @@ static void quat_interp(const float *A, const float *B, float u,
     }
 
     {
-        float *O = GUEST(float, out);
         for (i = 0; i < 4; i++)
             O[i] = A[i] * ca + B[i] * cb;
     }
@@ -238,10 +237,11 @@ static void quat_interp(const float *A, const float *B, float u,
 
 void animation_glue_quat_interp(void)
 {
-    float A[4], B[4];
+    float A[4], B[4], O[4];
     memcpy(A, GUEST(const float, g_edx), 16);
     memcpy(B, GUEST(const float, guest_arg(0)), 16);
-    quat_interp(A, B, fbits(guest_arg(1)), g_ecx, g_esp + 4u, g_esp + 8u);
+    quat_interp(A, B, fbits(guest_arg(1)), O, g_esp + 4u, g_esp + 8u);
+    memcpy(GUEST(float, g_ecx), O, 16);
     guest_return(8);
 }
 
@@ -268,7 +268,7 @@ int32_t unpack_quat48(const uint8_t *packed, float out[4]);
  * Returns i. The scan reads key[start-1] even when start is 0 - the game
  * does, so the bytes before the array are read on both sides.
  */
-static int32_t quat_track_sample(uint32_t track, float t, uint32_t out, int32_t start)
+static int32_t quat_track_sample(uint32_t track, float t, float out[4], int32_t start)
 {
     uint32_t keys_va = *GUEST(const uint32_t, track);
     uint32_t count = *GUEST(const uint32_t, track + 4);
@@ -282,7 +282,7 @@ static int32_t quat_track_sample(uint32_t track, float t, uint32_t out, int32_t 
     }
 
     if ((uint32_t)i == count) {
-        unpack_quat48(K + (int32_t)(count - 1) * 8, GUEST(float, out));
+        unpack_quat48(K + (int32_t)(count - 1) * 8, out);
         return i;
     }
 
@@ -301,8 +301,10 @@ static int32_t quat_track_sample(uint32_t track, float t, uint32_t out, int32_t 
 
 void animation_glue_quat_track_sample(void)
 {
-    g_eax = (uint32_t)quat_track_sample(g_ecx, fbits(guest_arg(0)),
-                                        guest_arg(1), (int32_t)guest_arg(2));
+    float out[4];
+    g_eax = (uint32_t)quat_track_sample(g_ecx, fbits(guest_arg(0)), out,
+                                        (int32_t)guest_arg(2));
+    memcpy(GUEST(float, guest_arg(1)), out, 16);
     guest_return(0xC);
 }
 
@@ -396,3 +398,85 @@ int animation_writes_sampler_block_rearm(GuestRange *out, int max)
     return n;
 }
 
+
+/* vecmath.c / anim.c samplers, called directly (both verified). */
+typedef struct { float x, y, z; } AnimVec3;
+int32_t vec3_track_sample(const KeyTrack *tr, float *t_slot, AnimVec3 *out, int32_t start);
+int32_t curve_track_sample(const KeyTrack *tr, float t, float *out, int32_t start);
+
+/*
+ * 0x000CF390 - sample one track entry of a clip at a time.
+ *
+ * ecx = block {+0x00 id, +0x04 vec3 track, +0x0C quat track, +0x14 curve
+ * track, +0x1C key list, +0x20 collect flag}; stack: a0 = t_from, a1 = t_to,
+ * a2 = duration, a3 = out record, a4 unused, a5 = scratch base, a6 = counter
+ * (seven words, ret 0x18). Each track with a nonzero key count is sampled at
+ * t_to into the record: vec3 -> out+0x20 (12 B), quat -> out+0x40 (16 B),
+ * curve -> out+0x00 (4 B), and out+0x30 then receives a3's raw bits (a
+ * marker, not a sample). The vec3 sampler takes its time by slot pointer and
+ * leaves u there; the slot passed is a1 itself - the value used as an
+ * address (0 at clip start, where the guest zero page holds 0.0). Finally,
+ * when a5 and the collect flag are set, clip_key_range collects
+ * [t_from, t_to] from the block's key list into the caller's scratch.
+ */
+static void track_entry_sample(uint32_t block, uint32_t a0, uint32_t a1,
+                               uint32_t a2, uint32_t out, uint32_t scratch,
+                               uint32_t counter_va, uint32_t slot_a3)
+{
+    float t_to = fbits(a1);
+    float local[4];
+
+    if (*GUEST(const uint32_t, block + 8)) {                    /* vec3 */
+        AnimVec3 v;
+        float t_slot = t_to;   /* the lifted passes t by value and leaves u in
+                                * its own arg slot — invisible below us */
+        vec3_track_sample(GUEST(const KeyTrack, block + 4), &t_slot, &v, 1);
+        GUEST(float, out)[8] = v.x;
+        GUEST(float, out)[9] = v.y;
+        GUEST(float, out)[10] = v.z;
+    }
+    if (*GUEST(const uint32_t, block + 0x10)) {                 /* quat */
+        quat_track_sample(block + 0xC, t_to, local, 1);
+        GUEST(float, out)[16] = local[0];
+        GUEST(float, out)[17] = local[1];
+        GUEST(float, out)[18] = local[2];
+        GUEST(float, out)[19] = local[3];
+    }
+    if (*GUEST(const uint32_t, block + 0x18)) {                 /* curve */
+        float v;
+        curve_track_sample(GUEST(const KeyTrack, block + 0x14), t_to, &v, 1);
+        *GUEST(float, slot_a3) = v;      /* CDF40's out is the caller's a3 slot */
+        GUEST(float, out)[12] = v;       /* and CF432 copies it back from there */
+    }
+    if (scratch && *GUEST(const uint32_t, block + 0x20))
+        clip_key_range(GUEST(const ClipKeyList, block + 0x1C),
+                       fbits(a0), t_to, fbits(a2), scratch, counter_va,
+                       0, NULL, NULL);
+}
+
+void animation_glue_track_entry(void)
+{
+    track_entry_sample(g_ecx, guest_arg(0), guest_arg(1), guest_arg(2),
+                       guest_arg(3), guest_arg(4), guest_arg(5), g_esp + 0x10u);
+    guest_return(0x18);
+}
+
+int animation_writes_track_entry(GuestRange *out, int max)
+{
+    uint32_t block = g_ecx, a1 = guest_arg(1), a3 = guest_arg(3), a4 = guest_arg(4);
+    int n = add_write_range(out, max, 0, a3, 0x50u);            /* the record */
+    if (*GUEST(const uint32_t, block + 0x18))
+        n = add_write_range(out, max, n, g_esp + 0x10u, 4u);    /* the a3 slot */
+    if (a4 && *GUEST(const uint32_t, block + 0x20)) {
+        uint32_t old = GUEST_U32(guest_arg(5)), appended = 0;
+        clip_key_range(GUEST(const ClipKeyList, block + 0x1C),
+                       fbits(a1), fbits(a1), fbits(guest_arg(2)),
+                       a4, guest_arg(5), 1, &appended, NULL);
+        n = add_write_range(out, max, n, guest_arg(5), 4u);
+        if (appended)
+            n = add_write_range(out, max, n,
+                                a4 + old * CLIP_COLLECT_ENTRY_SIZE,
+                                appended * CLIP_COLLECT_ENTRY_SIZE);
+    }
+    return n;
+}

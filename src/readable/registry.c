@@ -436,6 +436,8 @@ void sub_000D5B00(void);
 void animation_glue_quat_interp(void); int animation_writes_quat_interp(GuestRange *, int);
 void sub_000CDDA0(void);
 void animation_glue_quat_track_sample(void); int animation_writes_quat_track_sample(GuestRange *, int);
+void sub_000CF390(void);
+void animation_glue_track_entry(void); int animation_writes_track_entry(GuestRange *, int);
 void sub_000CF050(void); void sub_000CBAB0(void);
 void animation_glue_block_curve_sample(void); int animation_writes_block_curve_sample(GuestRange *, int);
 void animation_glue_sampler_block_rearm(void); int animation_writes_sampler_block_rearm(GuestRange *, int);
@@ -1660,6 +1662,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000CBAB0u, "sampler_block_rearm", sub_000CBAB0, animation_glue_sampler_block_rearm, RET_VOID, animation_writes_sampler_block_rearm },
     { 0x000D5B00u, "quat_interp", sub_000D5B00, animation_glue_quat_interp, RET_VOID, animation_writes_quat_interp },
     { 0x000CDDA0u, "quat_track_sample", sub_000CDDA0, animation_glue_quat_track_sample, RET_INT, animation_writes_quat_track_sample },
+    { 0x000CF390u, "track_entry_sample", sub_000CF390, animation_glue_track_entry, RET_VOID, animation_writes_track_entry },
     { 0x000CDF40u, "curve_track_sample", sub_000CDF40, anim_glue_curve_track_sample, RET_INT, anim_writes_arg1_word },
     { 0x000CD0B0u, "vec3_track_sample", sub_000CD0B0, vecmath_glue_vec3_track_sample, RET_INT, vecmath_writes_arg1_vec3 },
     { 0x000CE9E0u, "texture_anim_eval", sub_000CE9E0, anim_glue_texture_anim_eval, RET_VOID, anim_writes_texture_anim_eval },
@@ -2352,6 +2355,8 @@ static int routine_index(uint32_t va)
     return -1;
 }
 
+static uint32_t RD32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
 static void report(int i, const Regs *in, const Regs *a, const Regs *b,
                    const char *what, uint32_t at)
 {
@@ -2360,9 +2365,10 @@ static void report(int i, const Regs *in, const Regs *a, const Regs *b,
     fprintf(stderr, "[READABLE] MISMATCH %s (0x%08X) in %s",
             rt->name, rt->va, what);
     if (at) fprintf(stderr, " at 0x%08X", at);
-    fprintf(stderr, "\n[READABLE]   entry: ecx=%08X edx=%08X esp=%08X args=%08X %08X %08X\n",
+    fprintf(stderr, "\n[READABLE]   entry: ecx=%08X edx=%08X esp=%08X args=%08X %08X %08X %08X %08X %08X %08X\n",
             in->ecx, in->edx, in->esp, GUEST_U32(in->esp + 4), GUEST_U32(in->esp + 8),
-            GUEST_U32(in->esp + 12));
+            GUEST_U32(in->esp + 12), GUEST_U32(in->esp + 16), GUEST_U32(in->esp + 20),
+            GUEST_U32(in->esp + 24), GUEST_U32(in->esp + 28));
     fprintf(stderr, "[READABLE]   lifted:   eax=%08X esp=%08X st0=%.9g top=%d\n",
             a->eax, a->esp, a->fp[a->fp_top & 7], a->fp_top);
     fprintf(stderr, "[READABLE]   readable: eax=%08X esp=%08X st0=%.9g top=%d\n",
@@ -2741,6 +2747,15 @@ static void shadow_call(int i)
             report(i, &in, &a, &b, what, at);
             fprintf(stderr, "[READABLE]   word at %08X: lifted=%08X readable=%08X\n",
                     at, va_a, va_b);
+            {
+                const uint8_t *now = GUEST(const uint8_t, pre.r[0].va);
+                uint32_t q;
+                fprintf(stderr, "[READABLE]   range0 %08X lifted:  ", pre.r[0].va);
+                for (q = 0; q + 4 <= pre.r[0].len; q += 4) fprintf(stderr, "%08X ", RD32(now + q));
+                fprintf(stderr, "\n[READABLE]   range0 readable:");
+                for (q = 0; q + 4 <= pre.r[0].len; q += 4) fprintf(stderr, " %08X", RD32(after_b.bytes[0] + q));
+                fprintf(stderr, "\n");
+            }
             bad_reported = 1;
         }
     }
