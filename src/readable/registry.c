@@ -434,6 +434,8 @@ void sub_000CE410(void); void sub_000CDF40(void);
 void sub_000CED40(void);
 void sub_000D5B00(void);
 void animation_glue_quat_interp(void); int animation_writes_quat_interp(GuestRange *, int);
+void sub_000CDDA0(void);
+void animation_glue_quat_track_sample(void); int animation_writes_quat_track_sample(GuestRange *, int);
 void sub_000CF050(void); void sub_000CBAB0(void);
 void animation_glue_block_curve_sample(void); int animation_writes_block_curve_sample(GuestRange *, int);
 void animation_glue_sampler_block_rearm(void); int animation_writes_sampler_block_rearm(GuestRange *, int);
@@ -1657,6 +1659,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000CF050u, "block_curve_sample", sub_000CF050, animation_glue_block_curve_sample, RET_VOID, animation_writes_block_curve_sample },
     { 0x000CBAB0u, "sampler_block_rearm", sub_000CBAB0, animation_glue_sampler_block_rearm, RET_VOID, animation_writes_sampler_block_rearm },
     { 0x000D5B00u, "quat_interp", sub_000D5B00, animation_glue_quat_interp, RET_VOID, animation_writes_quat_interp },
+    { 0x000CDDA0u, "quat_track_sample", sub_000CDDA0, animation_glue_quat_track_sample, RET_INT, animation_writes_quat_track_sample },
     { 0x000CDF40u, "curve_track_sample", sub_000CDF40, anim_glue_curve_track_sample, RET_INT, anim_writes_arg1_word },
     { 0x000CD0B0u, "vec3_track_sample", sub_000CD0B0, vecmath_glue_vec3_track_sample, RET_INT, vecmath_writes_arg1_vec3 },
     { 0x000CE9E0u, "texture_anim_eval", sub_000CE9E0, anim_glue_texture_anim_eval, RET_VOID, anim_writes_texture_anim_eval },

@@ -190,11 +190,9 @@ static double guest_f_st0(uint32_t va, float arg)
     return guest_pop_st0();   /* raw ST0: extended precision, rounded only on store */
 }
 
-static void quat_interp(uint32_t out, uint32_t a, uint32_t b, float u,
-                        uint32_t slot_a0, uint32_t slot_a1)
+static void quat_interp(const float *A, const float *B, float u,
+                        uint32_t out, uint32_t slot_a0, uint32_t slot_a1)
 {
-    const float *A = GUEST(const float, a);
-    const float *B = GUEST(const float, b);
     float bneg[4];
     double dot;
     float dotf, t, inv, ca, cb;
@@ -215,20 +213,20 @@ static void quat_interp(uint32_t out, uint32_t a, uint32_t b, float u,
         dotf = -dotf;
         B = bneg;
     }
-    *GUEST(float, slot_a0) = dotf;                    /* D5B29 / D5B61 */
+    if (slot_a0) *GUEST(float, slot_a0) = dotf;           /* D5B29 / D5B61 */
 
     if (!(1.0f - dotf > *GUEST(const float, QUAT_LERP_EPS_VA))) {
         ca = 1.0f - u, cb = u;                    /* the lerp path */
     } else {
         t = (float)guest_f_st0(ACOSF_VA, dotf);      /* fstp: stored as float */
-        *GUEST(float, slot_a0) = t;                   /* D5BE0 */
+        if (slot_a0) *GUEST(float, slot_a0) = t;          /* D5BE0 */
         s = guest_f_st0(SINF_VA, t);                  /* raw ST0 */
         inv = (float)x87_round(1.0 / s);
         ca = (float)x87_round(guest_f_st0(SINF_VA,
                  (float)x87_round(x87_round(1.0 - (double)u) * t)) * (double)inv);
         cb = (float)x87_round(guest_f_st0(SINF_VA,
                  (float)x87_round((double)u * t)) * (double)inv);
-        *GUEST(float, slot_a1) = cb;                  /* D5C44 */
+        if (slot_a1) *GUEST(float, slot_a1) = cb;         /* D5C44 */
     }
 
     {
@@ -240,8 +238,10 @@ static void quat_interp(uint32_t out, uint32_t a, uint32_t b, float u,
 
 void animation_glue_quat_interp(void)
 {
-    quat_interp(g_ecx, g_edx, guest_arg(0), fbits(guest_arg(1)),
-                g_esp + 4u, g_esp + 8u);
+    float A[4], B[4];
+    memcpy(A, GUEST(const float, g_edx), 16);
+    memcpy(B, GUEST(const float, guest_arg(0)), 16);
+    quat_interp(A, B, fbits(guest_arg(1)), g_ecx, g_esp + 4u, g_esp + 8u);
     guest_return(8);
 }
 
@@ -250,6 +250,68 @@ int animation_writes_quat_interp(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx, 16u);
     n = add_write_range(out, max, n, g_esp + 4u, 4u);
     return add_write_range(out, max, n, g_esp + 8u, 4u);
+}
+
+/* vecmath.c: the 48-bit quaternion unpacker (0x000CCFF0). */
+int32_t unpack_quat48(const uint8_t *packed, float out[4]);
+
+/*
+ * 0x000CDDA0 - sample a quaternion track at a time.
+ *
+ * ecx = track {+0x00 keys, +0x04 count}, a0 = t, a1 = out (4 floats),
+ * a2 = start hint. Keys are 8 bytes: int16 tick at +0, a 48-bit quaternion
+ * at +2. Scan from the hint for the first pair with time[i-1] <= t < time[i]
+ * (the lifted loop unrolls four pairs per iteration; the pair order, and so
+ * the result, is the same). Then:
+ *   i == count:  out = the last key, unpacked (t at or past the end).
+ *   else:        out = quat_interp(key[i-1], key[i], (t-t0)/(t1-t0)).
+ * Returns i. The scan reads key[start-1] even when start is 0 - the game
+ * does, so the bytes before the array are read on both sides.
+ */
+static int32_t quat_track_sample(uint32_t track, float t, uint32_t out, int32_t start)
+{
+    uint32_t keys_va = *GUEST(const uint32_t, track);
+    uint32_t count = *GUEST(const uint32_t, track + 4);
+    const uint8_t *K = GUEST(const uint8_t, keys_va);
+    int32_t i = start;
+
+    for (; i < (int32_t)count; i++) {
+        float ta = tick_time(*(const int16_t *)(K + (int32_t)(i - 1) * 8));
+        float tb = tick_time(*(const int16_t *)(K + i * 8));
+        if (!(t < ta) && tb > t) break;
+    }
+
+    if ((uint32_t)i == count) {
+        unpack_quat48(K + (int32_t)(count - 1) * 8, GUEST(float, out));
+        return i;
+    }
+
+    {
+        float q0[4], q1[4];
+        float t0 = tick_time(*(const int16_t *)(K + (int32_t)(i - 1) * 8));
+        float t1 = tick_time(*(const int16_t *)(K + i * 8));
+        float u;
+        unpack_quat48(K + (int32_t)(i - 1) * 8, q0);
+        unpack_quat48(K + i * 8, q1);
+        u = (t - t0) / (t1 - t0);                     /* SSE subss/divss */
+        quat_interp(q0, q1, u, out, 0, 0);
+    }
+    return i;
+}
+
+void animation_glue_quat_track_sample(void)
+{
+    g_eax = (uint32_t)quat_track_sample(g_ecx, fbits(guest_arg(0)),
+                                        guest_arg(1), (int32_t)guest_arg(2));
+    guest_return(0xC);
+}
+
+int animation_writes_quat_track_sample(GuestRange *out, int max)
+{
+    if (max < 1) return 0;
+    out[0].va = guest_arg(1);
+    out[0].len = 16u;
+    return 1;
 }
 
 /* The declared writes: the append counter, and exactly the entries appended. */

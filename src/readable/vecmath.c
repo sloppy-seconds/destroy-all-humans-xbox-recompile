@@ -842,7 +842,7 @@ void vecmath_glue_mat3_to_quat(void)
  * extended. */
 static int32_t sext12(uint32_t v) { return (int32_t)(int16_t)(uint16_t)(v << 4) >> 4; }
 
-static int32_t unpack_quat48(const uint8_t *packed, float out[4])
+int32_t unpack_quat48(const uint8_t *packed, float out[4])
 {
     uint16_t w2, w4, w6;
     float scale = bits_float(0x3A03126Fu);       /* 0.0005f */
