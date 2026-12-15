@@ -124,9 +124,13 @@ const mul = (a: Mat4, b: Mat4): Mat4 => {
   return o;
 };
 const inverseRigid = (m: Mat4): Mat4 => {
-  const s2 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2] || 1;
+  /* The game's stored inverse (bone record +0x90) is the plain transpose inverse,
+   * with NO scale correction - verified bit-exact against the runtime record
+   * (4.9e-6) for a bone whose rest scale is 0.99853. Dividing by s^2 here was
+   * issue 008's "second pose source": a ~0.65 deg residual on every bone with
+   * rest scale != 1. */
   const t = [m[3], m[7], m[11]], o = new Array<number>(16).fill(0);
-  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[r * 4 + c] = m[c * 4 + r] / s2;
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[r * 4 + c] = m[c * 4 + r];
   o[3] = -(o[0] * t[0] + o[1] * t[1] + o[2] * t[2]);
   o[7] = -(o[4] * t[0] + o[5] * t[1] + o[6] * t[2]);
   o[11] = -(o[8] * t[0] + o[9] * t[1] + o[10] * t[2]);
