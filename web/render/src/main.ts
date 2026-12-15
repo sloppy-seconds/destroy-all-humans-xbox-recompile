@@ -183,6 +183,7 @@ let standIn: StandInPlayer | null = null;
 /** the player's two-channel clip player, and the body phase it last saw */
 let playerAnim: PairAnim | null = null;
 let playerPhase: string | null = null;
+let playerMoving = false;
 const prevPad: boolean[] = [];
 /** the lock (LT) and the mind read (LT+A): src/lock.ts */
 let lockView: LockView | null = null;
@@ -248,8 +249,20 @@ renderer.setAnimationLoop(() => {
       if (ph !== playerPhase) {
         if (ph === "thrust") playerAnim.play(PLAYER_PAIRS.jetpack);
         else if (ph === "air") playerAnim.play(PLAYER_PAIRS.jump);
-        else if (ph === "ground" && playerPhase !== null) playerAnim.play(PLAYER_PAIRS.idle);
+        else if (ph === "ground" && playerPhase !== null) playerAnim.play(PLAYER_PAIRS.idle, 0, true);
         playerPhase = ph;
+      }
+      // walking and running: the trace shows no clip change for either - the layer
+      // pair just keeps running while the stick is moved (the state machine gets
+      // clip 0), so the page loops it and puts magnitude in as playback rate.
+      // The rate curve is the page's, not the game's: the trace cannot show it
+      // (issues/007).
+      const mag = Math.hypot(pad.axes[2] ?? 0, pad.axes[3] ?? 0);
+      const moving = ph === "ground" && mag > 0;
+      if (moving !== playerMoving) {
+        playerMoving = moving;
+        if (moving) playerAnim.play(PLAYER_PAIRS.locomotion, 0, true);
+        else if (ph === "ground") playerAnim.play(PLAYER_PAIRS.idle, 0, true);
       }
       // the ability buttons, as the live session bound them: RT fires, and A, Y, B
       // act while locked (LT). The game re-asserts a held ability's pair every second
@@ -262,7 +275,9 @@ renderer.setAnimationLoop(() => {
         if (bt[1].pressed && !prevPad[1]) playerAnim.play(PLAYER_PAIRS.pkThrow);
       }
       for (let i = 0; i < bt.length; i++) prevPad[i] = bt[i].pressed;
-      playerAnim.update(dt);
+      // a finished one-shot (jump, zap, PK) hands the ground pose back to the loop
+      if (!playerAnim.busy && ph === "ground") playerAnim.play(moving ? PLAYER_PAIRS.locomotion : PLAYER_PAIRS.idle, 0, true);
+      playerAnim.update(dt, moving ? 0.6 + 0.8 * Math.min(mag, 1) : 1);
     }
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
     standIn.aim(camera);
@@ -325,6 +340,9 @@ const PLAYER_PAIRS = {
   jetpack: [0x400c7b2d, 0xdc4d19fd],
   /** 0.73 s - at spawn, after each fall, and re-asserted while standing */
   idle: [0xf4d96406, 0x689806d6],
+  /** 0.97 s - the locomotion layer: loops while the stick is moved; walk vs run
+   *  changes no clip in the trace, so magnitude enters as playback rate */
+  locomotion: [0xa653fe1b, 0x3a129ccb],
   /** 1.67 s - RT; fires at trigger cadence while held */
   zapFire: [0xc5351961, 0xda80672e],
   /** 1.07 s - A while locked (LT); re-asserted while the read runs */

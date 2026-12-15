@@ -82,6 +82,27 @@ test("a finished channel stops writing and holds its last pose", () => {
   assert.equal(anim.last[0], 0xc0);
 });
 
+test("a loop channel wraps at its end instead of stopping", () => {
+  const { bones } = root(1);
+  const anim = new PairAnim(bones, new Map([[0xc0, slide(0xc0, 1, 0.5, [0, 0, 0], [10, 0, 0])]]));
+  anim.play([0xc0, 0xc0], 0, true);
+  anim.update(0.75);                              // past the end, wrapped to 0.25
+  const x = bones.get(1)!.position.x;
+  assert.ok(x > 3 && x < 7, `wrapped to a quarter of the slide, got ${x}`);
+  assert.ok(anim.busy, "a looping channel keeps the pair alive");
+});
+
+test("rate scales playback: 2x rate reaches the same pose in half the time", () => {
+  const clip = slide(0xc0, 1, 1.0, [0, 0, 0], [10, 0, 0]);
+  const ra = root(1), rb = root(1);
+  const slow = new PairAnim(ra.bones, new Map([[0xc0, clip]]));
+  const fast = new PairAnim(rb.bones, new Map([[0xc0, clip]]));
+  slow.play([0xc0, 0xc0]); fast.play([0xc0, 0xc0]);
+  slow.update(0.5); fast.update(0.25, 2);
+  assert.ok(Math.abs(ra.bones.get(1)!.position.x - rb.bones.get(1)!.position.x) < 1e-4,
+    `same pose, got ${ra.bones.get(1)!.position.x} vs ${rb.bones.get(1)!.position.x}`);
+});
+
 test("every channel is independent of the others' clip lengths", () => {
   const { bones } = root(1, 2);
   const anim = new PairAnim(bones, new Map([

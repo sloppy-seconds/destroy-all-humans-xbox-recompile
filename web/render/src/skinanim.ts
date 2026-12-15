@@ -32,6 +32,7 @@ export const CHANNELS = 2;
 export class PairAnim {
   private readonly clip: (Clip | null)[] = Array(CHANNELS).fill(null);
   private readonly t: number[] = Array(CHANNELS).fill(0);
+  private readonly loop: boolean[] = Array(CHANNELS).fill(false);
   /** the last clip each channel played, for the HUD and for tests */
   readonly last: (number | null)[] = Array(CHANNELS).fill(null);
   private readonly bones: BoneMap;
@@ -45,37 +46,45 @@ export class PairAnim {
   /**
    * Start one observed pair, `[channel 0 clip, channel 1 clip]`, from `phase`
    * seconds in (0 = from the top; the session replay passes the elapsed time of
-   * a pair the game had already been running). A name missing from the skin's
+   * a pair the game had already been running). `loop` wraps a channel at its end
+   * instead of stopping - what the locomotion and idle pairs do while the state
+   * machine keeps them running (issues/007: sustained walking starts no new
+   * clip, the layer pair just keeps going). A name missing from the skin's
    * table is skipped rather than guessed at, and false means neither member was
    * found - which is how a wrong table shows up instead of silently doing nothing.
    */
-  play(pair: readonly [number, number], phase = 0): boolean {
+  play(pair: readonly [number, number], phase = 0, loop = false): boolean {
     let started = false;
     pair.forEach((name, i) => {
       const c = this.byName.get(name);
       if (!c || !(c.duration > 0)) return;
       this.clip[i] = c;
       this.t[i] = phase;
+      this.loop[i] = loop;
       this.last[i] = name;
       started = true;
     });
     return started;
   }
 
+  /** true while either channel still has a clip writing */
+  get busy(): boolean { return this.clip.some((c) => c !== null); }
+
   /**
-   * Advance and write the bones. A channel that has finished stops writing, so the
-   * skeleton holds that clip's final pose until the next pair replaces it - which is
-   * what a non-looping clip does. Blending back to rest would be a nicer look and an
-   * invented behaviour, so it is not what this does.
+   * Advance and write the bones. A channel that has finished stops writing, so
+   * the skeleton holds that clip's final pose until the next pair replaces it -
+   * which is what a non-looping clip does; a `loop` channel wraps instead.
+   * `rate` scales playback: the page's first-cut model of walk vs run, since
+   * sustained locomotion changes no clip and magnitude must enter through rate
+   * (or a blend weight the trace cannot show) - issues/007.
    */
-  update(dt: number): void {
+  update(dt: number, rate = 1): void {
     for (let i = 0; i < CHANNELS; i++) {
       const c = this.clip[i];
       if (!c) continue;
-      this.t[i] += dt;
+      this.t[i] += dt * rate;
       if (this.t[i] >= c.duration) {
-        this.clip[i] = null;
-        continue;
+        if (this.loop[i]) { this.t[i] %= c.duration; } else { this.clip[i] = null; continue; }
       }
       const f = this.t[i] * 60; // key frames are 1/60 s; duration is seconds
       for (const tr of c.tracks) {
