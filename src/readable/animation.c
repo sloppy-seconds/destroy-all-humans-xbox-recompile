@@ -158,6 +158,100 @@ void animation_glue_clip_key_range(void)
     guest_return(0x18);
 }
 
+/*
+ * 0x000D5B00 - interpolate one quaternion towards another.
+ *
+ * out = A blended towards B by u (both unit quaternions, four floats).
+ * dot is the x87 dot product (single precision throughout, as the title runs
+ * the FPU); if dot is below the flip constant the shortest arc goes through
+ * -B, so B and dot are negated (kept: the constant is a double in the image,
+ * read from there). Then:
+ *   1 - dot <= eps:  plain lerp, out = A*(1-u) + B*u.
+ *   otherwise:       slerp, out = A*sin((1-u)*t)/sin(t) + B*sin(u*t)/sin(t)
+ *                    with t = acos(dot), using the title's own acosf/sinf.
+ * The x87 keeps single precision (PC=24) per operation; the trig comes from
+ * the title (0x000D4520, 0x000D44D0) so the bits match.
+ *
+ * Like its neighbours in this subsystem it reuses the caller's argument slots
+ * as scratch, and those stores are part of the observable result: the dot
+ * (negated on the flip path) lands in the a0 slot, the angle replaces it on
+ * the slerp path, and the B coefficient lands in the a1 slot.
+ */
+#define QUAT_FLIP_CONST_VA 0x00233658u   /* double */
+#define QUAT_LERP_EPS_VA   0x002294C8u   /* float  */
+#define ACOSF_VA           0x000D4520u
+#define SINF_VA            0x000D44D0u
+
+static double guest_f_st0(uint32_t va, float arg)
+{
+    uint32_t bits;
+    memcpy(&bits, &arg, 4);
+    guest_call(va, 0, 0, 1, &bits);
+    return guest_pop_st0();   /* raw ST0: extended precision, rounded only on store */
+}
+
+static void quat_interp(uint32_t out, uint32_t a, uint32_t b, float u,
+                        uint32_t slot_a0, uint32_t slot_a1)
+{
+    const float *A = GUEST(const float, a);
+    const float *B = GUEST(const float, b);
+    float bneg[4];
+    double dot;
+    float dotf, t, inv, ca, cb;
+    double s;
+    int i, flip;
+
+    /* The lifted order: p0 + p2 + p1 + p3, each x87 op rounded per the
+     * control word (RECOMP_FP_PC). Addition order is observable. */
+    dot = x87_round((double)A[0] * B[0]);
+    dot = x87_round(dot + x87_round((double)A[2] * B[2]));
+    dot = x87_round(dot + x87_round((double)A[1] * B[1]));
+    dot = x87_round(dot + x87_round((double)A[3] * B[3]));
+    dotf = (float)dot;
+
+    flip = *GUEST(const double, QUAT_FLIP_CONST_VA) > (double)dotf;  /* NaN: no flip, as the fcomi/jbe */
+    if (flip) {
+        for (i = 0; i < 4; i++) bneg[i] = -B[i];
+        dotf = -dotf;
+        B = bneg;
+    }
+    *GUEST(float, slot_a0) = dotf;                    /* D5B29 / D5B61 */
+
+    if (!(1.0f - dotf > *GUEST(const float, QUAT_LERP_EPS_VA))) {
+        ca = 1.0f - u, cb = u;                    /* the lerp path */
+    } else {
+        t = (float)guest_f_st0(ACOSF_VA, dotf);      /* fstp: stored as float */
+        *GUEST(float, slot_a0) = t;                   /* D5BE0 */
+        s = guest_f_st0(SINF_VA, t);                  /* raw ST0 */
+        inv = (float)x87_round(1.0 / s);
+        ca = (float)x87_round(guest_f_st0(SINF_VA,
+                 (float)x87_round(x87_round(1.0 - (double)u) * t)) * (double)inv);
+        cb = (float)x87_round(guest_f_st0(SINF_VA,
+                 (float)x87_round((double)u * t)) * (double)inv);
+        *GUEST(float, slot_a1) = cb;                  /* D5C44 */
+    }
+
+    {
+        float *O = GUEST(float, out);
+        for (i = 0; i < 4; i++)
+            O[i] = A[i] * ca + B[i] * cb;
+    }
+}
+
+void animation_glue_quat_interp(void)
+{
+    quat_interp(g_ecx, g_edx, guest_arg(0), fbits(guest_arg(1)),
+                g_esp + 4u, g_esp + 8u);
+    guest_return(8);
+}
+
+int animation_writes_quat_interp(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 16u);
+    n = add_write_range(out, max, n, g_esp + 4u, 4u);
+    return add_write_range(out, max, n, g_esp + 8u, 4u);
+}
+
 /* The declared writes: the append counter, and exactly the entries appended. */
 int animation_writes_clip_key_range(GuestRange *out, int max)
 {

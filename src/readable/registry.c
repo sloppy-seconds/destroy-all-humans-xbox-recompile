@@ -432,6 +432,8 @@ void sub_000DFED0(void); void view_glue_frustum_sphere_test(void); int view_writ
 void sub_000E5970(void); void vecmath_glue_uv_transform_build(void); int vecmath_writes_uv_transform(GuestRange *, int);
 void sub_000CE410(void); void sub_000CDF40(void);
 void sub_000CED40(void);
+void sub_000D5B00(void);
+void animation_glue_quat_interp(void); int animation_writes_quat_interp(GuestRange *, int);
 void sub_000CF050(void); void sub_000CBAB0(void);
 void animation_glue_block_curve_sample(void); int animation_writes_block_curve_sample(GuestRange *, int);
 void animation_glue_sampler_block_rearm(void); int animation_writes_sampler_block_rearm(GuestRange *, int);
@@ -1654,6 +1656,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000CED40u, "clip_key_range",   sub_000CED40, animation_glue_clip_key_range, RET_INT, animation_writes_clip_key_range },
     { 0x000CF050u, "block_curve_sample", sub_000CF050, animation_glue_block_curve_sample, RET_VOID, animation_writes_block_curve_sample },
     { 0x000CBAB0u, "sampler_block_rearm", sub_000CBAB0, animation_glue_sampler_block_rearm, RET_VOID, animation_writes_sampler_block_rearm },
+    { 0x000D5B00u, "quat_interp", sub_000D5B00, animation_glue_quat_interp, RET_VOID, animation_writes_quat_interp },
     { 0x000CDF40u, "curve_track_sample", sub_000CDF40, anim_glue_curve_track_sample, RET_INT, anim_writes_arg1_word },
     { 0x000CD0B0u, "vec3_track_sample", sub_000CD0B0, vecmath_glue_vec3_track_sample, RET_INT, vecmath_writes_arg1_vec3 },
     { 0x000CE9E0u, "texture_anim_eval", sub_000CE9E0, anim_glue_texture_anim_eval, RET_VOID, anim_writes_texture_anim_eval },
@@ -2647,7 +2650,7 @@ static void shadow_call(int i)
      * Large, so per-thread storage rather than the host stack. */
     static __thread Snap s_pre[SHADOW_DEPTH], s_after[SHADOW_DEPTH];
     static __thread int s_depth;
-    int k, bad = 0;
+    int k, bad = 0, bad_reported = 0;
     char what[64] = "";
     uint32_t at = 0;
 
@@ -2718,6 +2721,7 @@ static void shadow_call(int i)
                 memcmp(&a.fp[a.fp_top & 7], &b.fp[b.fp_top & 7], sizeof(double)))) {
         bad = 1; strcpy(what, "ST0");
     } else {
+        uint32_t va_a = 0, va_b = 0;   /* the word at the diff, each side */
         for (k = 0; k < pre.n && !bad; k++) {
             const uint8_t *now = GUEST(const uint8_t, pre.r[k].va);
             uint32_t off;
@@ -2725,8 +2729,16 @@ static void shadow_call(int i)
                 if (now[off] != after_b.bytes[k][off]) {
                     bad = 1; at = pre.r[k].va + off;
                     strcpy(what, k == pre.n - 1 ? "stack arguments" : "memory");
+                    memcpy(&va_a, now + off, 4);
+                    memcpy(&va_b, after_b.bytes[k] + off, 4);
                     break;
                 }
+        }
+        if (bad) {
+            report(i, &in, &a, &b, what, at);
+            fprintf(stderr, "[READABLE]   word at %08X: lifted=%08X readable=%08X\n",
+                    at, va_a, va_b);
+            bad_reported = 1;
         }
     }
 
@@ -2740,9 +2752,11 @@ static void shadow_call(int i)
         s_stats[i].mismatches++;
         if (s_stats[i].logged < 5) {
             s_stats[i].logged++;
-            pthread_mutex_unlock(&s_mu);
-            report(i, &in, &a, &b, what, at);
-            pthread_mutex_lock(&s_mu);
+            if (!bad_reported) {
+                pthread_mutex_unlock(&s_mu);
+                report(i, &in, &a, &b, what, at);
+                pthread_mutex_lock(&s_mu);
+            }
         }
     }
     pthread_mutex_unlock(&s_mu);
