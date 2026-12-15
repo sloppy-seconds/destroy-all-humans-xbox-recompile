@@ -207,7 +207,11 @@ function syncEngine(seconds: number) {
       const d = e.input.devices[0];
       const held = d.buttons.flatMap((b, i) => (b.pressed ? [i] : []));
       st.textContent = `engine frame ${e.frame}, ${on.size} layer(s) started, ` +
-        `Lua errors ${e.failures.length}\n${objectiveLine(e)}\npad 1: keys ${keyboardPad?.describe()}, controller ${gamepadName()}; engine reads axes ` +
+        `Lua errors ${e.failures.length}\n${objectiveLine(e)}\n` +
+        `anim: ${playerAnim ? (playerAnim.busy ? "playing " + playerAnim.last.map((x) => (x ?? 0).toString(16).toUpperCase()).join("+") : "holding") : "NONE"} ` +
+        `phase ${playerPhase ?? "-"} moving ${playerMoving} ` +
+        `move ${Math.hypot(e.player.move.forward, e.player.move.turn).toFixed(2)}\n` +
+        `pad 1: keys ${keyboardPad?.describe()}, controller ${gamepadName()}; engine reads axes ` +
         d.axes.map((v) => v.toFixed(2)).join(" ") + `, buttons ${held.length ? held.join(" ") : "none"}` +
         (lockView ? `\nlock (LT, A to read a mind): ${lockView.describe()}${e.gui.inGameplay() ? "" : " (no control: a popup or loading)"}` : "");
     }
@@ -255,10 +259,12 @@ renderer.setAnimationLoop(() => {
       // walking and running: the trace shows no clip change for either - the layer
       // pair just keeps running while the stick is moved (the state machine gets
       // clip 0), so the page loops it and puts magnitude in as playback rate.
+      // The magnitude is the scripts' movement request (the same signal the body
+      // moves on), not the right stick - the stick turns the camera, not Crypto.
       // The rate curve is the page's, not the game's: the trace cannot show it
       // (issues/007).
-      const mag = Math.hypot(pad.axes[2] ?? 0, pad.axes[3] ?? 0);
-      const moving = ph === "ground" && mag > 0;
+      const mag = Math.min(1, Math.hypot(pl.move.forward, pl.move.turn));
+      const moving = ph === "ground" && mag > 0.01;
       if (moving !== playerMoving) {
         playerMoving = moving;
         if (moving) playerAnim.play(PLAYER_PAIRS.locomotion, 0, true);
