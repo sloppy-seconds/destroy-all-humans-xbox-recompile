@@ -43,18 +43,19 @@ export class PairAnim {
   }
 
   /**
-   * Start one observed pair, `[channel 0 clip, channel 1 clip]`, from the top. A name
-   * missing from the skin's table is skipped rather than guessed at, and false means
-   * neither member was found - which is how a wrong table shows up instead of silently
-   * doing nothing.
+   * Start one observed pair, `[channel 0 clip, channel 1 clip]`, from `phase`
+   * seconds in (0 = from the top; the session replay passes the elapsed time of
+   * a pair the game had already been running). A name missing from the skin's
+   * table is skipped rather than guessed at, and false means neither member was
+   * found - which is how a wrong table shows up instead of silently doing nothing.
    */
-  play(pair: readonly [number, number]): boolean {
+  play(pair: readonly [number, number], phase = 0): boolean {
     let started = false;
     pair.forEach((name, i) => {
       const c = this.byName.get(name);
       if (!c || !(c.duration > 0)) return;
       this.clip[i] = c;
-      this.t[i] = 0;
+      this.t[i] = phase;
       this.last[i] = name;
       started = true;
     });

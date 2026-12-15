@@ -54,6 +54,25 @@ cd <dir>/shots && list=$(ls shot*.png | sed 's/shot//;s/\.png//' | sort -n |
 montage $list -tile 9x6 -geometry 213x160+1+1 -label '%f' /var/tmp/sheet0.png
 ```
 
+## Replaying it on the page
+
+The render page can replay the session's clip timeline on the real skeleton, next
+to the game's own screenshot for that second — the validation loop:
+
+```sh
+node tools/session-timeline.mjs <dir>          # reduces scene.txt to timeline.json
+DAH_DISC=../../game_files npm run dev          # in web/render; DAH_SESSION defaults to /var/tmp/dah-rec
+# open  http://localhost:5173/?session=<name>  and load the level the session was played in
+```
+
+The page restarts each pair exactly where the game asserted it (every `Q` line),
+shows the shot for the current second top-right, and the scrubber walks the
+session. What the comparison measures: whether a held pair loops or holds its
+final pose, whether clip phase runs on wall-clock seconds or one key frame per
+game frame, and root motion (the clips never move the root bone — verified — so
+any drift between our character and the shot's is the code's doing, not the
+clip's).
+
 ## Why live, and when replay is still right
 
 **The game is not deterministic across runs.** Same route file, same save: a

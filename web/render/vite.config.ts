@@ -45,6 +45,16 @@ function disc(): Plugin {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify(out));
       });
+      // recorded live sessions (tools/record_session.sh): DAH_SESSION/<name>/... ,
+      // serving timeline.json and shots/shotN.png to the ?session= page mode
+      const sroot = resolve(process.env.DAH_SESSION ?? "/var/tmp/dah-rec");
+      server.middlewares.use("/session/", (req, res) => {
+        const rel = normalize(decodeURIComponent((req.url ?? "/").split("?")[0])).replace(/^([/\\])+/, "");
+        const f = join(sroot, rel);
+        if (!f.startsWith(sroot) || !existsSync(f) || !statSync(f).isFile()) { res.statusCode = 404; res.end("no session file"); return; }
+        res.setHeader("Content-Type", rel.endsWith(".json") ? "application/json" : rel.endsWith(".png") ? "image/png" : "application/octet-stream");
+        createReadStream(f).pipe(res);
+      });
       // the Lua 4.0 VM built to wasm (tools/build_lua4_wasm.sh)
       const wasm = resolve(import.meta.dirname, "../../build/lua4wasm");
       server.middlewares.use("/lua4wasm/", (req, res, next) => {

@@ -24,6 +24,7 @@ import { stringCrc } from "../../headless/src/crc.ts";
 import { KeyboardPad, gamepadState, gamepadName, mergePads } from "./pad.ts";
 import { StandInPlayer, type PlayerStart } from "./player.ts";
 import { PairAnim, figureBones } from "./skinanim.ts";
+import { SessionClock, loadSession, type SessionEvent } from "./session.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned, waterSurface } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
@@ -135,11 +136,54 @@ const clock = new THREE.Clock();
 const useEngine = new URLSearchParams(location.search).get("engine") === "1";
 let pageEngine: PageEngine | null = null;
 const keyboardPad = useEngine ? new KeyboardPad() : null;
+// ?session=<name>: replay a recorded live session's clip timeline on the player
+// figure (docs/recording-a-session.md). The figure comes from loading the level
+// the session was played in, with its player start, as usual.
+const sessionName = new URLSearchParams(location.search).get("session");
+let sessionClock: SessionClock | null = null;
+let sessionT0 = 0;
+let sessionEvent: SessionEvent | null = null;
+let sessionShot = -1;
+if (sessionName) {
+  void loadSession(sessionName).then((tl) => {
+    sessionClock = new SessionClock(tl);
+    sessionT0 = tick.elapsedTime;
+    $("sessionui").style.display = "block";
+    ($("shotcmp") as HTMLImageElement).style.display = "block";
+    $("sessionname").textContent = sessionName;
+    ($("sessionpos") as HTMLInputElement).max = String(tl.seconds);
+    ($("sessionpos") as HTMLInputElement).addEventListener("input", () => {
+      sessionT0 = tick.elapsedTime - Number(($("sessionpos") as HTMLInputElement).value);
+    });
+    status(`session ${sessionName}: ${tl.events.length} pair assertions over ${tl.seconds} s (~${tl.fps} fps); load the level it was played in`);
+  }).catch((e) => status(String(e)));
+}
+/** advance the session clock, restart pairs as the game asserted them, swap the shot */
+function driveSession(dt: number): void {
+  const tl = sessionClock!.tl;
+  const t = Math.min(tick.elapsedTime - sessionT0, tl.seconds);
+  ($("sessionpos") as HTMLInputElement).value = String(t);
+  const ev = sessionClock!.at(t);
+  if (ev !== sessionEvent) {
+    sessionEvent = ev;
+    if (ev) playerAnim!.play([parseInt(ev.pair[0], 16), parseInt(ev.pair[1], 16)]);
+  }
+  playerAnim!.update(dt);
+  const n = Math.max(1, Math.min(Math.round(t), tl.seconds));
+  if (n !== sessionShot) {
+    sessionShot = n;
+    ($("shotcmp") as HTMLImageElement).src = `/session/${encodeURIComponent(sessionName!)}/shots/shot${n}.png`;
+  }
+  $("sessionstate").textContent = ev
+    ? `t=${t.toFixed(1)}s  ${ev.pair.join("+")} @${ev.caller}  phase ${(t - ev.t).toFixed(2)}s`
+    : `t=${t.toFixed(1)}s  before the first pair`;
+}
 // the stand-in player (src/player.ts) and the terrain it stands on
 let standIn: StandInPlayer | null = null;
 /** the player's two-channel clip player, and the body phase it last saw */
 let playerAnim: PairAnim | null = null;
 let playerPhase: string | null = null;
+const prevPad: boolean[] = [];
 /** the lock (LT) and the mind read (LT+A): src/lock.ts */
 let lockView: LockView | null = null;
 let terrainObjs: THREE.Object3D[] = [];
@@ -183,6 +227,7 @@ renderer.setAnimationLoop(() => {
   const dt = Math.min(tick.getDelta(), 0.1);
   syncEngine(dt);
   const inCinematic = playCinematic();
+  if (sessionClock && playerAnim && !inCinematic) driveSession(dt);
   if (standIn && pageEngine && following() && !inCinematic) {
     const pad = pageEngine.engine.input.devices[0];
     const pl = pageEngine.engine.player;
@@ -198,14 +243,25 @@ renderer.setAnimationLoop(() => {
     // events the trace shows clips starting on. "air" is also entered by walking off a
     // ledge, and the route that produced the table never walked, so the jump pair plays
     // for both: that distinction is unobserved, not settled.
-    if (playerAnim) {
+    if (playerAnim && !sessionClock) {
       const ph = standIn.body.phase;
       if (ph !== playerPhase) {
-        if (ph === "thrust") playerAnim.play(PLAYER_PAIRS.takeoff);
+        if (ph === "thrust") playerAnim.play(PLAYER_PAIRS.jetpack);
         else if (ph === "air") playerAnim.play(PLAYER_PAIRS.jump);
-        else if (ph === "ground" && playerPhase !== null) playerAnim.play(PLAYER_PAIRS.land);
+        else if (ph === "ground" && playerPhase !== null) playerAnim.play(PLAYER_PAIRS.idle);
         playerPhase = ph;
       }
+      // the ability buttons, as the live session bound them: RT fires, and A, Y, B
+      // act while locked (LT). The game re-asserts a held ability's pair every second
+      // or so; the page plays it on the press edge and holds the final pose.
+      const bt = pad.buttons;
+      if (bt[15].pressed && !prevPad[15]) playerAnim.play(PLAYER_PAIRS.zapFire);
+      if (bt[14].pressed) {
+        if (bt[0].pressed && !prevPad[0]) playerAnim.play(PLAYER_PAIRS.mindRead);
+        if (bt[3].pressed && !prevPad[3]) playerAnim.play(PLAYER_PAIRS.pkHold);
+        if (bt[1].pressed && !prevPad[1]) playerAnim.play(PLAYER_PAIRS.pkThrow);
+      }
+      for (let i = 0; i < bt.length; i++) prevPad[i] = bt[i].pressed;
       playerAnim.update(dt);
     }
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
@@ -252,22 +308,31 @@ let cinAssets: { g: Group; mats: Materials; tex: TextureCache } | null = null;
 const PLAYER_SKIN = 0xadae0249;
 /**
  * The clip pairs the game starts on the player's skin, and what each one was doing.
- * Every entry is a channel-0 / channel-1 pair observed starting on the same flip in a
- * DAH_SCENE_TRACE capture, labelled against tools/routes/farm_jetpack.txt's input
- * windows; issues/007 has the table, the counts, and the ±2 flip window these labels
- * are good for. Names are CRCs and there is no reverse table, so these are labels from
- * timing, not names.
+ * Every entry is a channel-0 / channel-1 pair observed in a DAH_SCENE_TRACE capture,
+ * labelled against the input windows that caused it: the farm_jetpack route for jump,
+ * and the 2026-12-15 live session (docs/recording-a-session.md) for the rest, where
+ * button windows and screenshots agree. Names are CRCs and there is no reverse table,
+ * so these are labels from timing, not names.
  *
- * There is deliberately no idle, walk or run here: the route that produced this table
- * never moved the stick, so those have no observation behind them at all.
+ * There is no walk or run pair: sustained locomotion keeps the layer pair
+ * (a653fe1b+3a129ccb) running and passes clip 0 to the state machine - magnitude
+ * enters through rate or weight, not clip selection (issues/007).
  */
 const PLAYER_PAIRS = {
-  /** 0.60 s — inside all four A taps in the route, 4/4 */
+  /** 0.60 s - inside all four A taps in the route, 4/4 */
   jump: [0xd04c2ffa, 0x4c0d4d2a],
-  /** 0.97 s — at the start of two of the three jetpack holds */
-  takeoff: [0xa653fe1b, 0x3a129ccb],
-  /** 0.73 s — at spawn, and after each fall */
-  land: [0xf4d96406, 0x689806d6],
+  /** the jetpack holds of the live session */
+  jetpack: [0x400c7b2d, 0xdc4d19fd],
+  /** 0.73 s - at spawn, after each fall, and re-asserted while standing */
+  idle: [0xf4d96406, 0x689806d6],
+  /** 1.67 s - RT; fires at trigger cadence while held */
+  zapFire: [0xc5351961, 0xda80672e],
+  /** 1.07 s - A while locked (LT); re-asserted while the read runs */
+  mindRead: [0x26c57b6a, 0xba8419ba],
+  /** 0.87 s - Y while locked; held, re-asserted ~every 2 s */
+  pkHold: [0x5aa229d5, 0xc6e34b05],
+  /** the throw: B while locked */
+  pkThrow: [0xb7ab4c1f, 0x2bea2ecf],
 } as const;
 interface CinActor { track: CinTrack; obj: THREE.Object3D; bones: Map<number, THREE.Bone>; clips: Clip[] }
 const cinBuilt = new Map<Cinematic, CinActor[]>();
@@ -684,6 +749,7 @@ async function show() {
           ? new PairAnim(figureBones(figure), new Map(clips(g, mats.ptr, skin).map((c) => [c.name, c])))
           : null;
         playerPhase = null;
+        if (sessionName) { sessionT0 = tick.elapsedTime; sessionEvent = null; sessionShot = -1; }
         $("followui").style.display = "block";
         controls.enabled = !following();
       }
