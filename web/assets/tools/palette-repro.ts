@@ -266,4 +266,38 @@ for (const frame of wantFrames) {
   console.log(`  predicted phase ch0 ${fa.toFixed(1)} ch1 ${fb.toFixed(1)} keys -> worst ${pred.all.toFixed(4)} (tracked-only ${pred.tracked.toFixed(4)})`);
   console.log(`  free-fit        ch0 ${fitA.f.toFixed(1)} (err ${fitA.e.toFixed(4)}) ch1 ${fitB.f.toFixed(1)} (err ${fitB.e.toFixed(4)})`);
   console.log(`  composed at free-fit phases -> worst ${composed.all.toFixed(4)} (tracked-only ${composed.tracked.toFixed(4)})`);
+  if (process.argv.includes("--outliers")) {
+    /* per-bone anatomy: key counts and, for static (single-key) tracks, the axis/angle
+     * between the game's local rotation and the clip key — the second-pose-source
+     * signature (issue 008). Mirror bones (det rest < 0) are skipped: a rotation
+     * quaternion is not defined for them. */
+    const w = worldAt(A, fa, B, fb);
+    const qm = (p: number[], q: number[]) => [p[3] * q[0] + p[0] * q[3] + p[1] * q[2] - p[2] * q[1], p[3] * q[1] + p[1] * q[3] + p[2] * q[0] - p[0] * q[2], p[3] * q[2] + p[2] * q[3] + p[0] * q[1] - p[1] * q[0], p[3] * q[3] - p[0] * q[0] - p[1] * q[1] - p[2] * q[2]];
+    const rows = cap.boneNodes.map((n, i) => {
+      const NAME = nodes[n].name;
+      const ta = A.tracks.find((x) => x.node === NAME), tb = B.tracks.find((x) => x.node === NAME);
+      const t = ta ?? tb;
+      const e = close(mul(w[n], restInv[n]), game[i]);
+      let off = "";
+      if (t && t.rot.length === 1 && scaleOf(rest[n]) > 0) {
+        const qk = sampleRot(t.rot, t === ta ? fa : fb);
+        const wg = mul(game[i], rest[n]);
+        const lg = parentOf[n] >= 0 ? mul(inverseRigid(w[parentOf[n]]), wg) : wg;
+        const tr = lg[0] + lg[5] + lg[10];
+        if (tr > 0) {
+          const s = Math.sqrt(tr + 1) * 2;
+          const qg = [(lg[9] - lg[6]) / s, (lg[2] - lg[8]) / s, (lg[4] - lg[1]) / s, 0.25 * s];
+          const l = Math.hypot(...qg); const qn = qg.map((x) => x / l);
+          const kl = Math.hypot(...qk); const kn = qk.map((x) => x / kl);
+          const qo = qm(qn, [-kn[0], -kn[1], -kn[2], kn[3]]);
+          const ol = Math.hypot(...qo);
+          const ang = 2 * Math.acos(Math.min(1, Math.abs(qo[3] / ol))) * 180 / Math.PI;
+          off = ` off ${ang.toFixed(2)}deg`;
+        }
+      }
+      return { i, NAME, keys: t ? `${t.pos.length}p/${t.rot.length}r` : "none", e, off };
+    });
+    for (const r of rows.sort((x, y) => y.e - x.e).slice(0, 6))
+      console.log(`  slot ${r.i} ${r.NAME.toString(16)} keys ${r.keys} err ${r.e.toFixed(4)}${r.off}`);
+  }
 }
