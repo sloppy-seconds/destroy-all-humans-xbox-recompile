@@ -92,15 +92,17 @@ test("a loop channel wraps at its end instead of stopping", () => {
   assert.ok(anim.busy, "a looping channel keeps the pair alive");
 });
 
-test("rate scales playback: 2x rate reaches the same pose in half the time", () => {
+test("play restarts the channel time, as the game's clip_start does on re-assertion", () => {
   const clip = slide(0xc0, 1, 1.0, [0, 0, 0], [10, 0, 0]);
-  const ra = root(1), rb = root(1);
-  const slow = new PairAnim(ra.bones, new Map([[0xc0, clip]]));
-  const fast = new PairAnim(rb.bones, new Map([[0xc0, clip]]));
-  slow.play([0xc0, 0xc0]); fast.play([0xc0, 0xc0]);
-  slow.update(0.5); fast.update(0.25, 2);
-  assert.ok(Math.abs(ra.bones.get(1)!.position.x - rb.bones.get(1)!.position.x) < 1e-4,
-    `same pose, got ${ra.bones.get(1)!.position.x} vs ${rb.bones.get(1)!.position.x}`);
+  const { bones } = root(1);
+  const anim = new PairAnim(bones, new Map([[0xc0, clip]]));
+  anim.play([0xc0, 0xc0]);
+  anim.update(0.5);                                   // halfway: x = 5
+  const mid = bones.get(1)!.position.x;
+  anim.play([0xc0, 0xc0]);                            // re-assert: restart
+  anim.update(0.5);                                   // halfway again
+  assert.ok(Math.abs(bones.get(1)!.position.x - mid) < 1e-4,
+    `same pose after restart, got ${bones.get(1)!.position.x} vs ${mid}`);
 });
 
 test("every channel is independent of the others' clip lengths", () => {

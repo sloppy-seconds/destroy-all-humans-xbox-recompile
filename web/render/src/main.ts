@@ -184,6 +184,9 @@ let standIn: StandInPlayer | null = null;
 let playerAnim: PairAnim | null = null;
 let playerPhase: string | null = null;
 let playerMoving = false;
+/** seconds since the ground cycle was last asserted (the game re-asserts it on a
+ * cadence that differs standing vs walking - see the replay census below) */
+let groundAssertT = 0;
 const prevPad: boolean[] = [];
 /** the lock (LT) and the mind read (LT+A): src/lock.ts */
 let lockView: LockView | null = null;
@@ -234,7 +237,7 @@ function objectiveLine(e: PageEngine["engine"]): string {
   const sig: number[] = [];
   bones.forEach((b) => sig.push(b.position.x, b.position.y, b.position.z));
   const meshes: { visible: boolean; parentVisible: boolean }[] = [];
-  standIn.figureRoot.traverse((x) => { if (x.isSkinnedMesh) meshes.push({ visible: x.visible, parentVisible: standIn!.figureRoot.visible }); });
+  standIn.figureRoot.traverse((x) => { if (x instanceof THREE.SkinnedMesh) meshes.push({ visible: x.visible, parentVisible: standIn!.figureRoot.visible }); });
   return {
     bones: bones.size, sig,
     busy: playerAnim.busy, last: playerAnim.last.map((x) => (x ?? 0).toString(16)),
@@ -283,11 +286,16 @@ renderer.setAnimationLoop(() => {
         else if (ph === "ground" && playerPhase !== null) playerAnim.play(PLAYER_PAIRS.idle, 0, true);
         playerPhase = ph;
       }
-      // walking and running: the live session asserts the SAME ground cycle while
-      // standing and while walking (the pair once mislabelled idle), and the
-      // arms-out layer only during aim/mind-read. So walking changes no pair here
-      // either - magnitude enters as playback rate. The rate curve is the page's,
-      // not the game's: the trace cannot show it (issues/007).
+      // walking and running: the replay census (tools over /var/tmp/dah-gp/replay)
+      // shows the SAME ground cycle asserted while standing (80 times) and while
+      // walking (476 times), with identical parameters - so walking changes no
+      // pair and no rate. What differs is the re-assertion cadence: standing
+      // re-asserts every ~0.67 s (median 22 frames), walking every ~2.69 s
+      // (median 88). A re-assertion restarts the clip (clip_start 0x000CC780
+      // zeroes the channel time), so standing replays the cycle's first 0.67 s -
+      // the subtle weight-shift - while walking runs the full stride (issues/007,
+      // 010). Rate and weight are 1.0: the game sets the channel rate to 1.0 and
+      // the pair members write disjoint bones, so there is nothing to blend.
       const mag = Math.min(1, Math.hypot(pl.move.forward, pl.move.turn));
       const moving = ph === "ground" && mag > 0.01;
       playerMoving = moving;
@@ -302,14 +310,16 @@ renderer.setAnimationLoop(() => {
         if (bt[1].pressed && !prevPad[1]) playerAnim.play(PLAYER_PAIRS.pkThrow);
       }
       for (let i = 0; i < bt.length; i++) prevPad[i] = bt[i].pressed;
-      // a finished one-shot (jump, zap, PK) hands the ground pose back to the loop
-      if (!playerAnim.busy && ph === "ground") playerAnim.play(PLAYER_PAIRS.idle, 0, true);
-      // The ground cycle carries the full run lunge; the game's walk is a shallower
-      // stride at a slower cadence, and the trace shows the same pair and parameters
-      // for both - so amplitude and rate are computed inside the game and are the
-      // page's to model: weight and rate both rise with the movement request
-      // (issues/007).
-      playerAnim.update(dt, moving ? 0.8 + 0.6 * mag : 0.12, moving ? 0.4 + 0.6 * mag : 1);
+      // the ground cycle: re-asserted on the measured cadence, and handed back
+      // when a one-shot (jump, zap, PK) finishes.
+      if (ph === "ground") {
+        groundAssertT += dt;
+        if (!playerAnim.busy || groundAssertT >= (moving ? 2.69 : 0.67)) {
+          groundAssertT = 0;
+          playerAnim.play(PLAYER_PAIRS.idle, 0, true);
+        }
+      }
+      playerAnim.update(dt);
       animFrames++;
     }
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];

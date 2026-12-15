@@ -9,6 +9,16 @@
 // What a pair is *for* comes from the trace, never from a clip name: names are CRCs and
 // there is no reverse table. See PLAYER_PAIRS in main.ts for the observed set and the
 // evidence behind each label.
+//
+// The sampling here mirrors the verified C (src/readable/vecmath.c, anim.c,
+// animation.c): cubic Hermite for positions (0x0CD0B0), the slerp/lerp hybrid for
+// rotations (0x0D5B00) with the flip at dot < 0 and the 1e-4 lerp epsilon read from
+// the image. The pair members write disjoint bone sets, so there is no blend between
+// them - each bone takes the value of whichever clip owns its track. Playback rate is
+// 1.0: the game's clip_start (0x000CC780) sets the channel rate to [0x225C28] = 1.0,
+// and walk-vs-stand is not a rate or weight difference - the replay census shows the
+// same pair and the same parameters for both; the state machine re-asserts (restarts)
+// the ground cycle every ~0.67 s standing and ~2.69 s walking (issues/007).
 import * as THREE from "three";
 import { samplePos, sampleRot, type Clip } from "../../assets/src/anim.ts";
 
@@ -47,11 +57,9 @@ export class PairAnim {
    * Start one observed pair, `[channel 0 clip, channel 1 clip]`, from `phase`
    * seconds in (0 = from the top; the session replay passes the elapsed time of
    * a pair the game had already been running). `loop` wraps a channel at its end
-   * instead of stopping - what the locomotion and idle pairs do while the state
-   * machine keeps them running (issues/007: sustained walking starts no new
-   * clip, the layer pair just keeps going). A name missing from the skin's
-   * table is skipped rather than guessed at, and false means neither member was
-   * found - which is how a wrong table shows up instead of silently doing nothing.
+   * instead of stopping. A name missing from the skin's table is skipped rather
+   * than guessed at, and false means neither member was found - which is how a
+   * wrong table shows up instead of silently doing nothing.
    */
   play(pair: readonly [number, number], phase = 0, loop = false): boolean {
     let started = false;
@@ -71,22 +79,17 @@ export class PairAnim {
   get busy(): boolean { return this.clip.some((c) => c !== null); }
 
   /**
-   * Advance and write the bones. A channel that has finished stops writing, so
-   * the skeleton holds that clip's final pose until the next pair replaces it -
-   * which is what a non-looping clip does; a `loop` channel wraps instead.
-   * `rate` scales playback: the page's first-cut model of walk vs run, since
-   * sustained locomotion changes no clip and magnitude must enter through rate
-   * (or a blend weight the trace cannot show) - issues/007.
-   * `weight` blends the sampled pose between the clip's first frame (0 = the
-   * neutral pose it opens on) and the sampled frame (1 = full amplitude). The
-   * game's walk is a shallower stride than the ground cycle's full lunge, so
-   * the page walks at partial weight and runs at full (issues/007).
+   * Advance and write the bones at the game's rate (1.0 - see the header). A
+   * channel that has finished stops writing, so the skeleton holds that clip's
+   * final pose until the next pair replaces it - which is what a non-looping
+   * clip does; a `loop` channel wraps instead. Re-calling `play` restarts the
+   * channel time, as the game's clip_start does on every re-assertion.
    */
-  update(dt: number, rate = 1, weight = 1): void {
+  update(dt: number): void {
     for (let i = 0; i < CHANNELS; i++) {
       const c = this.clip[i];
       if (!c) continue;
-      this.t[i] += dt * rate;
+      this.t[i] += dt;
       if (this.t[i] >= c.duration) {
         if (this.loop[i]) { this.t[i] %= c.duration; } else { this.clip[i] = null; continue; }
       }
@@ -94,22 +97,8 @@ export class PairAnim {
       for (const tr of c.tracks) {
         const b = this.bones.get(tr.node);
         if (!b) continue;
-        if (tr.pos.length) {
-          const p = samplePos(tr.pos, f);
-          if (weight < 1) {
-            const p0 = samplePos(tr.pos, 0);
-            for (let k = 0; k < 3; k++) p[k] = p0[k] + (p[k] - p0[k]) * weight;
-          }
-          b.position.fromArray(p);
-        }
-        if (tr.rot.length) {
-          if (weight < 1) {
-            const q0 = new THREE.Quaternion().fromArray(sampleRot(tr.rot, 0)).normalize();
-            b.quaternion.copy(q0.slerp(new THREE.Quaternion().fromArray(sampleRot(tr.rot, f)).normalize(), weight));
-          } else {
-            b.quaternion.fromArray(sampleRot(tr.rot, f)).normalize();
-          }
-        }
+        if (tr.pos.length) b.position.fromArray(samplePos(tr.pos, f));
+        if (tr.rot.length) b.quaternion.fromArray(sampleRot(tr.rot, f)).normalize();
       }
     }
   }
