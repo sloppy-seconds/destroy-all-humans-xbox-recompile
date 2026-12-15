@@ -256,20 +256,14 @@ renderer.setAnimationLoop(() => {
         else if (ph === "ground" && playerPhase !== null) playerAnim.play(PLAYER_PAIRS.idle, 0, true);
         playerPhase = ph;
       }
-      // walking and running: the trace shows no clip change for either - the layer
-      // pair just keeps running while the stick is moved (the state machine gets
-      // clip 0), so the page loops it and puts magnitude in as playback rate.
-      // The magnitude is the scripts' movement request (the same signal the body
-      // moves on), not the right stick - the stick turns the camera, not Crypto.
-      // The rate curve is the page's, not the game's: the trace cannot show it
-      // (issues/007).
+      // walking and running: the live session asserts the SAME ground cycle while
+      // standing and while walking (the pair once mislabelled idle), and the
+      // arms-out layer only during aim/mind-read. So walking changes no pair here
+      // either - magnitude enters as playback rate. The rate curve is the page's,
+      // not the game's: the trace cannot show it (issues/007).
       const mag = Math.min(1, Math.hypot(pl.move.forward, pl.move.turn));
       const moving = ph === "ground" && mag > 0.01;
-      if (moving !== playerMoving) {
-        playerMoving = moving;
-        if (moving) playerAnim.play(PLAYER_PAIRS.locomotion, 0, true);
-        else if (ph === "ground") playerAnim.play(PLAYER_PAIRS.idle, 0, true);
-      }
+      playerMoving = moving;
       // the ability buttons, as the live session bound them: RT fires, and A, Y, B
       // act while locked (LT). The game re-asserts a held ability's pair every second
       // or so; the page plays it on the press edge and holds the final pose.
@@ -282,7 +276,7 @@ renderer.setAnimationLoop(() => {
       }
       for (let i = 0; i < bt.length; i++) prevPad[i] = bt[i].pressed;
       // a finished one-shot (jump, zap, PK) hands the ground pose back to the loop
-      if (!playerAnim.busy && ph === "ground") playerAnim.play(moving ? PLAYER_PAIRS.locomotion : PLAYER_PAIRS.idle, 0, true);
+      if (!playerAnim.busy && ph === "ground") playerAnim.play(PLAYER_PAIRS.idle, 0, true);
       playerAnim.update(dt, moving ? 0.6 + 0.8 * Math.min(mag, 1) : 1);
     }
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
@@ -344,11 +338,13 @@ const PLAYER_PAIRS = {
   jump: [0xd04c2ffa, 0x4c0d4d2a],
   /** the jetpack holds of the live session */
   jetpack: [0x400c7b2d, 0xdc4d19fd],
-  /** 0.73 s - at spawn, after each fall, and re-asserted while standing */
+  /** 0.73 s - at spawn, after each fall, while standing AND while walking: the
+   * live session asserts this same pair across both, so it is the ground cycle -
+   * walk vs run enters through rate, not clip selection */
   idle: [0xf4d96406, 0x689806d6],
-  /** 0.97 s - the locomotion layer: loops while the stick is moved; walk vs run
-   *  changes no clip in the trace, so magnitude enters as playback rate */
-  locomotion: [0xa653fe1b, 0x3a129ccb],
+  /** the aim/mind-read layer: asserted across the mind-read window with the arms
+   * out; the live session shows it is NOT locomotion (that was a replay artifact) */
+  aimLayer: [0xa653fe1b, 0x3a129ccb],
   /** 1.67 s - RT; fires at trigger cadence while held */
   zapFire: [0xc5351961, 0xda80672e],
   /** 1.07 s - A while locked (LT); re-asserted while the read runs */
