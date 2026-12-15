@@ -1,0 +1,84 @@
+# Recording a play session
+
+How to capture a human session so the input, the animation trace, and the
+pictures are all the *same* run and joinable afterwards. This exists because a
+record-then-replay analysis produced a confident wrong answer (see "Why live"
+below).
+
+## One command
+
+```sh
+tools/record_session.sh [name]        # -> /var/tmp/dah-rec/<name>/
+```
+
+Everything captures live, in one process, on one clock:
+
+| file | contents | clock |
+|---|---|---|
+| `input.txt` | route file: `<loops> <buttons> [lx ly rx ry]`, run-length | polls (the title's frame counter) |
+| `scene.txt` | scene trace: `P` clip starts, `Q` pair requests, `N` per-channel starts, `T` route markers, `M` visibility | flips (same counter) |
+| `shots/shotN.png` | screenshot at second N (cap 500 s, `SHOT_MAX` in `src/dah_gpu_sdl3.c`) | wall seconds |
+| `run.log` | game stderr | — |
+
+Before starting, tell the player: **keep the right stick still unless camera
+movement is the subject** — Sunshine virtual pads jitter and every jitter is a
+recorded step.
+
+## Analysing afterwards
+
+Calibrate once: `fps = total loops / shot count` (both tools print it).
+
+```sh
+node tools/session-map.mjs   <dir>   # button windows -> loop range -> seconds
+node tools/session-clips.mjs <dir>   # Q pair requests -> caller -> seconds
+```
+
+A pair whose seconds coincide with a button window is that action's animation.
+Verified mapping from the 2026-12-15 session (`/var/tmp/dah-gp/live`):
+
+| action | pair | handler |
+|---|---|---|
+| mind read (cortex beam) | `26C57B6A+BA8419BA` | `00055CD0` |
+| PK lift/hold | `5AA229D5+C6E34B05` | `000556D8` |
+| PK push/throw | `B7AB4C1F+2BEA2ECF` | `000556D8` |
+| zap gun fire | `C5351961+DA80672E` | `00052FC7` |
+| zap gun lower | `A0D79A8C+3C96F85C` | `00053207` |
+| weapon ready/aim | `6B6B470D+F72A25DD` | idle handlers |
+| brain extraction | `5A571652+C6167482` +3 more | `00054xxx` cluster |
+
+To see the session itself, montage the shots (51 per sheet keeps labels legible):
+
+```sh
+cd <dir>/shots && list=$(ls shot*.png | sed 's/shot//;s/\.png//' | sort -n |
+  awk '$1>=1 && $1<=51 {printf "shot%s.png ", $1}')
+montage $list -tile 9x6 -geometry 213x160+1+1 -label '%f' /var/tmp/sheet0.png
+```
+
+## Why live, and when replay is still right
+
+**The game is not deterministic across runs.** Same route file, same save: a
+replay drifts — camera, AI, physics, and whether an action happens at all. A
+replay of a session where the zap gun visibly fired showed *no beam and no
+weapon clips*, because the replayed state never let it fire; the replay-based
+conclusion "weapon fire starts no clips" was wrong, and the live trace showed
+the fire pair on every trigger press.
+
+So:
+
+- **"What did the player cause?"** (which action plays which clip, does ability
+  X use the pair system) — **trace the live session.** Always.
+- **"Which input window did this clip start in?"** on a long route — replay is
+  still the right tool, because the `T` route markers only exist in a replay
+  and window assignment needs them (issue 039). Accept the drift; use it for
+  timing, not for causation.
+
+## Gotchas
+
+- `DAH_SHOT_AT` takes a comma list of seconds, capped at `SHOT_MAX` (512).
+- The trace file is large (~100 MB per 2 k flips): stream it, never `readFileSync`.
+- `Q` lines are per-frame *assertions* of the active pair, not discrete starts:
+  a held PK pose asserts 358 times; a tapped action a few. `N` lines with ret
+  `00057C32`/`00057C70` are the player's actual per-channel starts.
+- Sunshine exposes one virtual pad per session and SDL assigns port 0 to
+  whichever enumerated first — the game now follows the pad that moves
+  (`src/recomp_manual.c`), but a stale pad on the machine is worth knowing about.

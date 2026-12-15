@@ -116,7 +116,7 @@ static pthread_mutex_t s_snap_mu = PTHREAD_MUTEX_INITIALIZER;
  *   DAH_SHOT_LOOP=2988,3571   frame-counter loops since the first pad poll (the
  *       DAH_ROUTE / tools/xemu_lab.py clock): saved as <dir>/loop<n>.png
  *   F12 in the window saves <dir or "screenshots">/f12-<n>.png */
-#define SHOT_MAX 32
+#define SHOT_MAX 512
 static double s_shot_at[SHOT_MAX];
 static int s_nshots, s_shot_next;
 static long s_shot_loop[SHOT_MAX];
