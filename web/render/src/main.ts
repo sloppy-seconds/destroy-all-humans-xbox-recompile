@@ -277,7 +277,12 @@ renderer.setAnimationLoop(() => {
       for (let i = 0; i < bt.length; i++) prevPad[i] = bt[i].pressed;
       // a finished one-shot (jump, zap, PK) hands the ground pose back to the loop
       if (!playerAnim.busy && ph === "ground") playerAnim.play(PLAYER_PAIRS.idle, 0, true);
-      playerAnim.update(dt, moving ? 0.6 + 0.8 * Math.min(mag, 1) : 1);
+      // The ground cycle carries a real stride (feet travel ~0.23 over the loop) and
+      // the trace shows the game asserting it identically while standing and walking
+      // - same pair, same parameters. So walk vs stand is not clip data; the page's
+      // model is playback rate: near-still when standing, stride frequency rising
+      // with the movement request (issues/007).
+      playerAnim.update(dt, moving ? 1.0 + 0.8 * mag : 0.12);
     }
     pageEngine.engine.player.pos = [standIn.pos.x, standIn.pos.y, standIn.pos.z];
     standIn.aim(camera);
