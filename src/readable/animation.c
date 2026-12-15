@@ -1306,3 +1306,143 @@ int animation_writes_animator_tick(GuestRange *out, int max)
     }
     return n;
 }
+
+/* ---- 0x000CC780: start a clip on a channel ----
+ *
+ * ecx = animator, (clip, name, idx, f1, f2); ret 20. chan = animator +
+ * idx*0x70. If the channel is idle (flags & 0x81 == 0) and holds a clip,
+ * sample it once at its current time (CB330 flag 2) unless it already
+ * ended. Then: clear flag bit 7, set bit 0; if f1 >= [0x232980] set bit 3
+ * and (clip non-null) park f1/dur + f2 in the f2 arg slot; else clear bit
+ * 3. Clear bit 5 in all four channel flag words. Null clip: clear the
+ * channel's clip/name and return. Clip flag bit 2 clears channel bit 3.
+ * Unless (bit 9 clear and bit 3 set) run the sampler init CB630(clip,
+ * 0, 0, dur) and clear bits 2 and 9. Store clip/name, t = 0, dur scratch
+ * in the idx slot; if f2 > 0 park min(f2,1)*dur in the f2 slot and at
+ * chan+0xC and sample at 0 (CB330 flag 1); else park 0. If bit 3: clamp
+ * the f1 slot to dur and call CC410(clip, chan, f1), then t = 0; else
+ * CB490(chan, chan+0xC). chan+0x10 = [0x225C28]; if [0x232980] > dur the
+ * clip pointer is cleared; finally CC180(chan+0x4C, clip). */
+
+static void clip_start(uint32_t animator, uint32_t E)
+{
+    uint32_t clip = GUEST_U32(E + 4u);
+    uint32_t name = GUEST_U32(E + 8u);
+    uint32_t idx  = GUEST_U32(E + 0xCu);
+    uint32_t chan = animator + idx * 0x70u;
+
+    if (!(*GUEST(const uint8_t, chan + 0x14u) & 0x81u)) {
+        uint32_t c = GUEST_U32(chan);
+        if (c) {
+            float dur = *GUEST(const float, c + 0x30u);
+            *GUEST(float, E + 0xCu) = dur;
+            if (!(*GUEST(const float, chan + 8u) >= dur)) {
+                uint32_t args[4] = { idx, GUEST_U32(chan + 8u),
+                                     GUEST_U32(c + 0x30u), 2u };
+                guest_call(0x000CB330u, animator, 0, 4, args);
+            }
+        }
+    }
+
+    float f1 = *GUEST(const float, E + 0x10u);
+    uint32_t eax = *GUEST(const uint16_t, chan + 0x14u);
+    eax = (eax & 0xFF7Fu) | 1u;
+    if (f1 >= *GUEST(const float, 0x00232980u)) {
+        if (clip) {
+            float v = f1 / *GUEST(const float, clip + 0x30u);
+            v += *GUEST(const float, E + 0x14u);
+            *GUEST(float, E + 0x14u) = v;
+            eax |= 8u;
+        } else {
+            eax |= 8u;
+        }
+    } else {
+        eax &= 0xFFF7u;
+    }
+    *GUEST(uint16_t, chan + 0x14u) = (uint16_t)eax;
+    *GUEST(uint16_t, animator + 0x14u)  &= 0xFFE9u;
+    *GUEST(uint16_t, animator + 0x84u)  &= 0xFFE9u;
+    *GUEST(uint16_t, animator + 0xF4u)  &= 0xFFE9u;
+    *GUEST(uint16_t, animator + 0x164u) &= 0xFFE9u;
+
+    if (clip == 0u) {
+        GUEST_U32(chan) = 0u;
+        GUEST_U32(chan + 4u) = 0u;
+        return;
+    }
+
+    if (*GUEST(const uint8_t, clip + 0x2Cu) & 4u)
+        *GUEST(uint8_t, chan + 0x14u) &= 0xF7u;
+
+    uint16_t flags = *GUEST(const uint16_t, chan + 0x14u);
+    if ((flags & 0x200u) || !(flags & 8u)) {
+        *GUEST(uint16_t, chan + 0x14u) = (uint16_t)(flags & 0xFDF7u);
+        uint32_t args[3] = { 0u, 0u, GUEST_U32(clip + 0x30u) };
+        guest_call(0x000CB630u, clip, 0, 3, args);
+    }
+
+    float f2 = *GUEST(const float, E + 0x14u);
+    GUEST_U32(chan) = clip;
+    GUEST_U32(chan + 4u) = name;
+    *GUEST(float, chan + 8u) = 0.0f;
+    float dur = *GUEST(const float, clip + 0x30u);
+    *GUEST(float, E + 0xCu) = dur;
+    if (f2 > 0.0f) {
+        float m = f2;
+        if (m > *GUEST(const float, 0x00225C28u))
+            m = *GUEST(const float, 0x00225C28u);
+        m = m * dur;
+        *GUEST(float, E + 0x14u) = m;
+        *GUEST(float, chan + 0xCu) = m;
+        if (!(0.0f >= dur)) {
+            uint32_t args[4] = { idx, 0u, bitsf(m), 1u };
+            guest_call(0x000CB330u, animator, 0, 4, args);
+        }
+    } else {
+        *GUEST(float, E + 0x14u) = 0.0f;
+        *GUEST(float, chan + 0xCu) = 0.0f;
+    }
+
+    if (*GUEST(const uint8_t, chan + 0x14u) & 8u) {
+        float a3 = *GUEST(const float, E + 0x10u);
+        if (!(dur > a3))
+            *GUEST(float, E + 0x10u) = dur;
+        uint32_t args[3] = { clip, chan, GUEST_U32(E + 0x10u) };
+        guest_call(0x000CC410u, animator, 0, 3, args);
+        *GUEST(float, chan + 8u) = 0.0f;
+    } else {
+        uint32_t args[2] = { chan, GUEST_U32(chan + 0xCu) };
+        guest_call(0x000CB490u, animator, 0, 2, args);
+    }
+
+    *GUEST(float, chan + 0x10u) = *GUEST(const float, 0x00225C28u);
+    if (*GUEST(const float, 0x00232980u) > *GUEST(const float, E + 0xCu))
+        GUEST_U32(chan) = 0u;
+    uint32_t args[1] = { clip };
+    guest_call(0x000CC180u, chan + 0x4Cu, 0, 1, args);
+}
+
+void animation_glue_clip_start(void)
+{
+    uint32_t mark = g_esp - 4u, saved = GUEST_U32(mark);
+    clip_start(g_ecx, g_esp);
+    GUEST_U32(mark) = saved;
+    guest_return(20);
+}
+
+int animation_writes_clip_start(GuestRange *out, int max)
+{
+    uint32_t animator = g_ecx, E = g_esp;
+    uint32_t idx  = guest_arg(2);
+    uint32_t chan = animator + idx * 0x70u;
+    int n = 0;
+    n = add_write_range(out, max, n, E + 4u, 0x18u);   /* arg slots: the
+                                                       * lifted uses a2/a3/a4
+                                                       * as float scratch */
+    n = add_write_range(out, max, n, chan, 0x18u);
+    n = add_write_range(out, max, n, animator + 0x14u, 2u);
+    n = add_write_range(out, max, n, animator + 0x84u, 2u);
+    n = add_write_range(out, max, n, animator + 0xF4u, 2u);
+    n = add_write_range(out, max, n, animator + 0x164u, 2u);
+    return n;
+}
