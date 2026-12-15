@@ -105,6 +105,16 @@ test("play restarts the channel time, as the game's clip_start does on re-assert
     `same pose after restart, got ${bones.get(1)!.position.x} vs ${mid}`);
 });
 
+test("frac opens each channel at float * duration into its clip", () => {
+  const clip = slide(0xc0, 1, 1.0, [0, 0, 0], [10, 0, 0]);
+  const { bones } = root(1);
+  const anim = new PairAnim(bones, new Map([[0xc0, clip]]));
+  anim.play([0xc0, 0], 0, false, [0.25, 0]);          // opens at 0.25 s
+  anim.update(0);                                     // Hermite ease: (3t²-2t³)*10
+  assert.ok(Math.abs(bones.get(1)!.position.x - 1.5625) < 1e-4,
+    `expected x=1.5625 at open, got ${bones.get(1)!.position.x}`);
+});
+
 test("every channel is independent of the others' clip lengths", () => {
   const { bones } = root(1, 2);
   const anim = new PairAnim(bones, new Map([

@@ -283,7 +283,7 @@ renderer.setAnimationLoop(() => {
       if (ph !== playerPhase) {
         if (ph === "thrust") playerAnim.play(PLAYER_PAIRS.jetpack);
         else if (ph === "air") playerAnim.play(PLAYER_PAIRS.jump);
-        else if (ph === "ground" && playerPhase !== null) playerAnim.play(PLAYER_PAIRS.idle, 0, true);
+        else if (ph === "ground" && playerPhase !== null) playerAnim.play(PLAYER_PAIRS.idle, 0, true, GROUND_FRAC);
         playerPhase = ph;
       }
       // walking and running: the replay census (tools over /var/tmp/dah-gp/replay)
@@ -316,7 +316,7 @@ renderer.setAnimationLoop(() => {
         groundAssertT += dt;
         if (!playerAnim.busy || groundAssertT >= (moving ? 2.69 : 0.67)) {
           groundAssertT = 0;
-          playerAnim.play(PLAYER_PAIRS.idle, 0, true);
+          playerAnim.play(PLAYER_PAIRS.idle, 0, true, GROUND_FRAC);
         }
       }
       playerAnim.update(dt);
@@ -378,12 +378,12 @@ const PLAYER_SKIN = 0xadae0249;
  */
 const PLAYER_PAIRS = {
   /** 0.60 s - inside all four A taps in the route, 4/4 */
-  jump: [0xd04c2ffa, 0x4c0d4d2a],
-  /** the jetpack holds of the live session */
+  jump: [0xd04c2ffa, 0x4c0d4d2a],  /** the jetpack holds of the live session */
   jetpack: [0x400c7b2d, 0xdc4d19fd],
   /** 0.73 s - at spawn, after each fall, while standing AND while walking: the
-   * live session asserts this same pair across both, so it is the ground cycle -
-   * walk vs run enters through rate, not clip selection */
+   * replay census asserts this same pair across both (issues/007) - the state
+   * machine re-asserts it on a cadence (0.67 s standing, 2.69 s walking), and a
+   * re-assertion restarts the clips */
   idle: [0xf4d96406, 0x689806d6],
   /** the aim/mind-read layer: asserted across the mind-read window with the arms
    * out; the live session shows it is NOT locomotion (that was a replay artifact) */
@@ -397,6 +397,10 @@ const PLAYER_PAIRS = {
   /** the throw: B while locked */
   pkThrow: [0xb7ab4c1f, 0x2bea2ecf],
 } as const;
+/** the ground cycle's per-channel start floats, from the N lines (ch0 0.16,
+ * ch1 0.23): each channel opens at float * duration into its clip - the phase
+ * the game's palette reproduces at (tools/palette-repro.ts, issue 010) */
+const GROUND_FRAC: readonly [number, number] = [0.16, 0.23];
 interface CinActor { track: CinTrack; obj: THREE.Object3D; bones: Map<number, THREE.Bone>; clips: Clip[] }
 const cinBuilt = new Map<Cinematic, CinActor[]>();
 /** one object per track that has a path: its model (mesh, model or skin, as the

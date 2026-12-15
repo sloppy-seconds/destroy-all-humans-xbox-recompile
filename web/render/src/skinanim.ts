@@ -56,18 +56,24 @@ export class PairAnim {
   /**
    * Start one observed pair, `[channel 0 clip, channel 1 clip]`, from `phase`
    * seconds in (0 = from the top; the session replay passes the elapsed time of
-   * a pair the game had already been running). `loop` wraps a channel at its end
-   * instead of stopping. A name missing from the skin's table is skipped rather
-   * than guessed at, and false means neither member was found - which is how a
-   * wrong table shows up instead of silently doing nothing.
+   * a pair the game had already been running). `frac` is the game's per-channel
+   * start float (the Q/N line value, e.g. 0.16 / 0.23 for the ground cycle):
+   * each channel opens at `frac[i] * duration` into its clip, which is what the
+   * palette reproduction matches at (tools/palette-repro.ts - the float is the
+   * clip_start blend time, and the sampled phase is elapsed + float * duration).
+   * `loop` wraps a channel at its end instead of stopping. A name missing from
+   * the skin's table is skipped rather than guessed at, and false means neither
+   * member was found - which is how a wrong table shows up instead of silently
+   * doing nothing.
    */
-  play(pair: readonly [number, number], phase = 0, loop = false): boolean {
+  play(pair: readonly [number, number], phase = 0, loop = false,
+    frac: readonly [number, number] = [0, 0]): boolean {
     let started = false;
     pair.forEach((name, i) => {
       const c = this.byName.get(name);
       if (!c || !(c.duration > 0)) return;
       this.clip[i] = c;
-      this.t[i] = phase;
+      this.t[i] = phase + frac[i] * c.duration;
       this.loop[i] = loop;
       this.last[i] = name;
       started = true;
