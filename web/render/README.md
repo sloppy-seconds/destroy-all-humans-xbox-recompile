@@ -60,3 +60,10 @@ them or without `ffmpeg`).
 
 Not shown yet: game objects (buildings, trees, fences, actors: where the engine places
 them is not decoded), skinned characters. See `docs/formats/assets.md`.
+
+`jetpack.html?session=<name>` plays a recorded jetpack session
+(`/session/<name>/jetpack.json`, made by `web/headless/tools/jetpack-session.ts` from a
+`DAH_READABLE_LEAFLOG` recording) through the ported jetpack cluster
+(`web/headless/src/jetpackMovement.ts`): its state, supply, thrust band and the clips it
+starts, on the recording's own clock. Every value the cluster did not compute comes from
+the recording.

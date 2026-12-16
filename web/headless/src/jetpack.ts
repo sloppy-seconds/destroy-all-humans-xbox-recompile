@@ -5,11 +5,13 @@
 //   attachFollow             - attach_follow_node 0x001095C0 (src/readable/attach.c)
 //   mat3ToQuat               - mat3_to_quat 0x000D5710 (src/readable/vecmath.c)
 //
-// Not here, because their producers are not ported (AGENTS.md rule 13): the jetpack's
-// state machine (Closed / Opening / Active / Sputter / Hit / Inactive / closing,
-// 0x0004F7D0..0x000505E0: written, not verified), the thrust supply it reads (+0xE4,
-// fed by 0x0004FC30 - issue 002) and the jump flags (0x00051270 - issue 001). Until
-// they are, nothing on the page may drive these from its fitted body phases.
+// The state machine, the supply it reads (+0xE4) and the controller's move that feeds
+// it are ported too, in jetpackMovement.ts (0x0004F7D0..0x000505E0, 0x0004FC30,
+// 0x00054680), and checked against the game composed: tools/jetpack-replay.ts
+// --composed. They run on recorded game inputs (jetpackSession.ts, the jetpack.html
+// page), not on the page's fitted body: the body's integration (0x00051270, issue 001)
+// and the steering callees of 0x00054680 are not ported, so nothing on the page may
+// drive them from its fitted body phases yet.
 
 /** A 4x4 matrix as the game stores it: 16 floats, rows, translation in the fourth row
  *  (row-vector convention: a point is transformed as p * M). */

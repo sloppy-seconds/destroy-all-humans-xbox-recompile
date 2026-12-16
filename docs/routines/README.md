@@ -342,13 +342,17 @@ DAH_READABLE_TRACE_FRAME=0x40 DAH_READABLE_TRACE_DUMP=0xD8,0xE4,0x10C ...
 ```
 
 - `TRACE_SPAN`: comma-separated ranges from ecx. `len` alone = ecx..ecx+len; `path:len`
-  follows pointers (`0x28/0x8:0x1E0` = `[[ecx+0x28]+0x8]`, 0x1E0 bytes). At most 6 ranges,
-  0x1000 bytes in all. **Declare the whole object**, not the fields you expect: the
+  follows pointers (`0x28/0x8:0x1E0` = `[[ecx+0x28]+0x8]`, 0x1E0 bytes). At most 24 ranges,
+  0x1000 bytes in all. `@ADDR` starts from an absolute address instead of ecx
+  (`@0x286768/0:0x14` = the world's first 0x14 bytes) and a final `+off` adds without
+  following (`@0x286768/0+0x303C:1`). `$N` starts from the value of stack argument N
+  (`$0:0x10` = the message a handler was given). **Declare the whole object**, not the fields you expect: the
   movement struct was 4 bytes off for every field past +0xCC and a shadow comparing only
   the declared (wrong) offsets passed it; the trace over the whole 0x114 caught it at once.
-- `TRACE_FRAME=n`: also replay the n bytes below esp (callees writing into the caller's
-  locals through pointers: out-parameters, vectors scaled in place). Replayed, never
-  compared. The readable routine must then reproduce the original's frame layout (locals
+- `TRACE_FRAME=n`: also replay the n bytes below esp, and the return address and 0x40
+  bytes of arguments above it (callees writing into the caller's locals or argument
+  slots through pointers: out-parameters, vectors scaled in place, `0x54680`'s `&a3`).
+  Replayed, never compared as a range; the argument area has its own comparison. The readable routine must then reproduce the original's frame layout (locals
   at the same `esp_at_entry - k`), as `movement_thrust_step` does.
 - `TRACE_DUMP=off,...`: on a mismatch, print those dwords of range 0 at entry / lifted /
   readable.
@@ -359,6 +363,25 @@ DAH_READABLE_TRACE_FRAME=0x40 DAH_READABLE_TRACE_DUMP=0xD8,0xE4,0x10C ...
   slips, a direct C call where the original went through the guest (not replayable), an
   argument slot the original reuses as a local, a wrong float literal and three
   strictness errors. Every one had passed `shadow` or `on`.
+
+## Checking a TypeScript port against the game
+
+`DAH_READABLE_TRACE_LOG=<file>` (with `trace`) writes every traced call as the original
+ran it: its arguments, the watched ranges before, each depth-1 call with its result and
+byte changes, the ranges after. `web/headless/tools/jetpack-replay.ts <log>` runs the TS
+port of each routine over that, with its calls answered from the log, and holds it to the
+same comparison the C passed (`--break` is the negative control). Reads outside the logged
+ranges fall back to the XBE's read-only sections; anything else is reported, so a missing
+range shows up as an error naming the address, never as a guess.
+
+`DAH_READABLE=on` with `DAH_READABLE_LEAFLOG=<file>` records a whole cluster at its edges
+instead (the knobs are in the comment above `leaflog_init` in `registry.c`): each entry
+from the game, the ranges and a stack window, and only the calls out of the cluster.
+`jetpack-replay.ts --composed` runs the cluster composed - its routines call each other
+in TS - and reports which movement-object bytes something outside the cluster changed
+between entries. `tools/jetpack-session.ts <leaf.log> <out.json>` (all of it: `tools/record_jetpack_session.sh`) turns the same log into
+a session for a page: the bytes the cluster read and did not write, and the leaves'
+answers, checked by running the session runner (`src/jetpackSession.ts`) over it.
 
 ## Tiers
 

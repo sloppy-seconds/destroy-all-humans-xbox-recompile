@@ -487,7 +487,7 @@ void sub_000991A0(void); void sub_00097C90(void); void sub_00098050(void); void 
 void sub_0004F6B0(void); void sub_0009A6C0(void); void sub_0009A760(void); void sub_00097D70(void);
 void sub_000A19F0(void); void sub_000A1A30(void); void sub_00098FA0(void); void sub_000A3C90(void);
 void powers_glue_state_request(void); void powers_glue_state_tick(void); void powers_glue_begin_target(void);
-void movement_glue_jump_request(void); void movement_glue_message(void); void movement_glue_thrust_step(void);
+void movement_glue_jump_request(void); void movement_glue_message(void); void movement_glue_owner_move(void); void movement_glue_thrust_step(void);
 int movement_writes_decline(GuestRange *, int);
 void movement_glue_state_sputter(void); void movement_glue_state_inactive(void);
 void movement_glue_state_hit(void); void movement_glue_state_closing(void);
@@ -503,7 +503,7 @@ void sub_00050120(void); void movement_glue_state_active(void);
 void sub_000503D0(void); void sub_000505E0(void);
 int movement_state_writes_decline(GuestRange *, int);
 void movement_glue_thrust_band_update(void); int movement_writes_thrust_band_update(GuestRange *, int);
-void sub_0004F9E0(void); void sub_0004F800(void); void sub_0004FC30(void);
+void sub_0004F9E0(void); void sub_0004F800(void); void sub_00054680(void); void sub_0004FC30(void);
 void sub_0004F5C0(void);
 void sub_00094180(void); void sub_00094A90(void); void sub_00094170(void); void sub_00094AE0(void);
 void emitters_glue_update_one(void); void emitters_glue_update(void); void emitters_glue_arm_one(void); void emitters_glue_arm(void);
@@ -1726,6 +1726,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0004F9E0u, "movement_jump_request", sub_0004F9E0, movement_glue_jump_request, RET_VOID, movement_writes_decline },
     { 0x0004F800u, "movement_message", sub_0004F800, movement_glue_message, RET_VOID, movement_writes_decline },
     { 0x0004FC30u, "movement_thrust_step", sub_0004FC30, movement_glue_thrust_step, RET_VOID, movement_writes_decline },
+    { 0x00054680u, "movement_owner_move", sub_00054680, movement_glue_owner_move, RET_VOID, movement_writes_decline },
     { 0x001095C0u, "attach_follow_node", sub_001095C0, attach_glue_follow_node, RET_VOID, attach_writes_follow_node },
     { 0x00094180u, "emitter_update", sub_00094180, emitters_glue_update_one, RET_VOID, emitters_writes_update_one },
     { 0x00094A90u, "emitters_update", sub_00094A90, emitters_glue_update, RET_VOID, emitters_writes_update },
@@ -2334,6 +2335,7 @@ static Stats s_stats[N_ROUTINES];
 static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
 
 enum { MODE_OFF, MODE_SHADOW, MODE_ON, MODE_SHADOW_ALL, MODE_TRACE };
+static void leaflog_init(void);   /* DAH_READABLE_LEAFLOG, below */
 static int s_mode = -1;
 static unsigned char s_enabled[N_ROUTINES];
 /* DAH_READABLE_BREAK=va,va,... or "all": harness self-test. Corrupts those
@@ -2866,7 +2868,7 @@ static void shadow_call(int i)
 #define TRACE_MAX_CALLS 64
 #define TRACE_ARGS 8
 #define TRACE_SPAN_MAX 0x1000      /* all watched ranges together */
-#define TRACE_RANGES 6
+#define TRACE_RANGES 24
 typedef struct {
     uint32_t va, ecx, args[TRACE_ARGS], eax;
     int pushed;                 /* left one more value on the x87 stack */
@@ -2898,14 +2900,29 @@ static void trace_ranges(uint32_t ecx, uint32_t esp)
     snprintf(buf, sizeof buf, "%s", s_tr_paths);
     for (tok = strtok_r(buf, ",", &save); tok && s_tr_nr < TRACE_RANGES;
          tok = strtok_r(NULL, ",", &save)) {
+        /* [@ADDR][/]off/off...[+off]:len - from ecx, or from an absolute address
+         * with '@', or from the value of stack argument N with '$N'; each '/'-separated offset is followed as a pointer: p = [p + off];
+         * a final "+off" is added without following it. A bare number is a length
+         * from ecx. */
         char *colon = strchr(tok, ':');
         uint32_t p = ecx, len;
         if (colon) {
             *colon = 0;
             len = (uint32_t)strtoul(colon + 1, NULL, 0);
-            char *s2 = NULL, *step;
-            for (step = strtok_r(tok, "/", &s2); step && p; step = strtok_r(NULL, "/", &s2))
+            char *path = tok, *s2 = NULL, *step, *plus = strchr(tok, '+');
+            uint32_t add = 0;
+            if (plus) {                          /* a final "+off": added, not followed */
+                *plus = 0;
+                add = (uint32_t)strtoul(plus + 1, NULL, 0);
+            }
+            if (*path == '@') {
+                p = (uint32_t)strtoul(path + 1, &path, 0);
+            } else if (*path == '$') {           /* "$N": the N-th stack argument's value */
+                p = GUEST_U32(esp + 4u + 4u * (uint32_t)strtoul(path + 1, &path, 0));
+            }
+            for (step = strtok_r(path, "/", &s2); step && p; step = strtok_r(NULL, "/", &s2))
                 p = GUEST_U32(p + (uint32_t)strtoul(step, NULL, 0));
+            if (p) p += add;
         } else {
             len = (uint32_t)strtoul(tok, NULL, 0);
         }
@@ -2915,10 +2932,13 @@ static void trace_ranges(uint32_t ecx, uint32_t esp)
         total += len;
     }
     s_tr_frame_r = -1;
-    if (s_tr_frame && s_tr_nr < TRACE_RANGES && total + s_tr_frame <= TRACE_SPAN_MAX) {
+    /* the frame runs up through the return address and the 0x40-byte argument
+     * area, so a callee writing a caller's argument slot through a pointer (0x54680
+     * hands &a3 to 0x54060) is replayed too; that area is compared on its own */
+    if (s_tr_frame && s_tr_nr < TRACE_RANGES && total + s_tr_frame + 0x44u <= TRACE_SPAN_MAX) {
         s_tr_frame_r = s_tr_nr;
-        s_tr_rb[s_tr_nr] = esp - s_tr_frame; s_tr_rl[s_tr_nr] = s_tr_frame; s_tr_nr++;
-        total += s_tr_frame;
+        s_tr_rb[s_tr_nr] = esp - s_tr_frame; s_tr_rl[s_tr_nr] = s_tr_frame + 0x44u; s_tr_nr++;
+        total += s_tr_frame + 0x44u;
     }
     s_tr_span = total;
 }
@@ -3031,6 +3051,75 @@ uint32_t readable_replay_call(uint32_t va, uint32_t ecx, unsigned nargs, const u
     return g_eax;
 }
 
+/* DAH_READABLE_TRACE_LOG=<file>: every traced call, as the lifted routine ran it,
+ * for replaying a port of it elsewhere (web/headless: the TypeScript ports are
+ * checked against these exactly as trace checks the C). One record:
+ *   T <routine> <ecx> <esp> <8 argument dwords> <mismatch 0|1>
+ *   G <base> <len> <hex>       each watched range before the call, in order
+ *   C <va> <ecx> <8 args> <eax> <pushed> <st0 bits> <off>:<hex>...
+ *                              each depth-1 call, its byte changes as runs over
+ *                              the packed ranges (offset into the G ranges joined)
+ *   P <hex>                    the packed ranges after the lifted routine
+ *   Q <hex>                    the 0x40-byte argument area after it
+ *   E
+ * Written under the trace mutex; the file is opened on first use. */
+static FILE *s_tr_log;
+static int s_tr_log_tried;
+
+static void hex_out(FILE *f, const uint8_t *b, uint32_t n)
+{
+    static const char H[] = "0123456789ABCDEF";
+    for (uint32_t k = 0; k < n; k++) { fputc(H[b[k] >> 4], f); fputc(H[b[k] & 15], f); }
+}
+
+static void trace_log_record(uint32_t va, const Regs *in, const uint8_t *pre,
+                             const uint8_t *post, const uint8_t *args_pre,
+                             const uint8_t *args_post, int mismatch)
+{
+    if (!s_tr_log_tried) {
+        const char *p = getenv("DAH_READABLE_TRACE_LOG");
+        s_tr_log_tried = 1;
+        if (p) s_tr_log = fopen(p, "w");
+    }
+    FILE *f = s_tr_log;
+    if (!f || s_tr_overflow) return;
+    uint32_t a[8];
+    memcpy(a, args_pre, sizeof a);
+    fprintf(f, "T %08X %08X %08X", va, in->ecx, in->esp);
+    for (int k = 0; k < 8; k++) fprintf(f, " %08X", a[k]);
+    fprintf(f, " %d\n", mismatch);
+    uint32_t o = 0;
+    for (int r = 0; r < s_tr_nr; r++) {
+        fprintf(f, "G %08X %X ", s_tr_rb[r], s_tr_rl[r]);
+        hex_out(f, pre + o, s_tr_rl[r]);
+        fputc('\n', f);
+        o += s_tr_rl[r];
+    }
+    for (int k = 0; k < s_tr_n; k++) {
+        const TraceCall *c = &s_tr[k];
+        uint64_t st;
+        memcpy(&st, &c->st0, 8);
+        fprintf(f, "C %08X %08X", c->va, c->ecx);
+        for (int j = 0; j < TRACE_ARGS; j++) fprintf(f, " %08X", c->args[j]);
+        fprintf(f, " %08X %d %016llX", c->eax, c->pushed, (unsigned long long)st);
+        for (uint32_t b = 0; b < s_tr_span;) {
+            if (s_tr_pre[k][b] == s_tr_post[k][b]) { b++; continue; }
+            uint32_t e = b;
+            while (e < s_tr_span && s_tr_pre[k][e] != s_tr_post[k][e]) e++;
+            fprintf(f, " %X:", b);
+            hex_out(f, s_tr_post[k] + b, e - b);
+            b = e;
+        }
+        fputc('\n', f);
+    }
+    fprintf(f, "P ");
+    hex_out(f, post, s_tr_span);
+    fprintf(f, "\nQ ");
+    hex_out(f, args_post, 0x40);
+    fprintf(f, "\nE\n");
+    fflush(f);
+}
+
 static void trace_call(int i)
 {
     const ReadableRoutine *rt = &k_routines[i];
@@ -3104,6 +3193,8 @@ static void trace_call(int i)
                          r, ga - (r >= 0 ? s_tr_rb[r] : 0), ga, post_l[o], post_r[o]);
                 break;
             }
+
+    trace_log_record(k_routines[i].va, &in, pre, post_l, args_pre, args_l, what[0] != 0);
 
     trace_load(post_l);                  /* the game keeps lifted's */
     memcpy(GUEST(uint8_t, in.esp + 4u), args_l, sizeof args_l);
@@ -3486,6 +3577,8 @@ static void init_mode(void)
     if (s_mode == MODE_TRACE && getenv("DAH_READABLE_TRACE_SPAN")) {
         snprintf(s_tr_paths, sizeof s_tr_paths, "%s", getenv("DAH_READABLE_TRACE_SPAN"));
     }
+    if (s_mode == MODE_ON)
+        leaflog_init();
     if (s_mode == MODE_TRACE && getenv("DAH_READABLE_TRACE_FRAME"))
         s_tr_frame = (uint32_t)strtoul(getenv("DAH_READABLE_TRACE_FRAME"), NULL, 0) & ~3u;
     if (s_mode != MODE_OFF) {
@@ -3494,6 +3587,206 @@ static void init_mode(void)
                 : s_mode == MODE_TRACE ? "trace" : "on", N_ROUTINES);
         atexit(at_exit_summary);
     }
+}
+
+/* ---- DAH_READABLE_LEAFLOG: a cluster of readable routines, recorded at its edges ----
+ *
+ * DAH_READABLE=on with
+ *   DAH_READABLE_LEAFLOG=<file>
+ *   DAH_READABLE_LEAFLOG_ENTRY=0xVA,...   where the game calls into the cluster
+ *   DAH_READABLE_LEAFLOG_INNER=0xVA,...   the cluster's other routines (its own
+ *                                         calls to these are not recorded)
+ *   DAH_READABLE_LEAFLOG_SPAN=...         ranges, TRACE_SPAN syntax, from the subject
+ *   DAH_READABLE_LEAFLOG_SUBJECT=0xVA:off,...  an entry whose subject is [ecx+off]
+ *                                         (default: the subject is ecx)
+ *   DAH_READABLE_LEAFLOG_ECX_SPAN=...     extra ranges from ecx itself, for the
+ *                                         entries named in _SUBJECT only
+ * Each entry from the game is one record in the DAH_READABLE_TRACE_LOG format: the
+ * ranges and a stack window (0x400 either side of esp) as they were on entry,
+ * then every call the cluster made to a routine outside it, with its result and its
+ * byte changes, then the ranges after. A port of the whole cluster runs over that
+ * (web/headless/tools/jetpack-replay.ts --composed): its own routines call each other
+ * and only the recorded calls are answered from the log. The leaves run for real:
+ * this records the game, it does not change it. */
+#define LF_MAX 32
+#define LF_STACK_BELOW 0x400u
+#define LF_STACK_ABOVE 0x400u   /* a message lives in the caller's frame, above esp */
+static int s_lf_on, s_lf_nentry, s_lf_ninner, s_lf_nsubj;
+static uint32_t s_lf_entry[LF_MAX], s_lf_inner[LF_MAX], s_lf_subj_va[LF_MAX], s_lf_subj_off[LF_MAX];
+static char s_lf_span[256], s_lf_ecx_span[256];
+static int s_lf_nextra;
+static uint32_t s_lf_extra_va[LF_MAX];
+static char s_lf_extra[LF_MAX][64];
+static FILE *s_lf_file;
+static pthread_mutex_t s_lf_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread int s_lf_depth;
+static __thread uint32_t s_lf_pending_va;
+static __thread guest_fn s_lf_pending_tramp;
+__thread int g_readable_leaflog;
+static uint32_t s_lf_rb[TRACE_RANGES], s_lf_rl[TRACE_RANGES];
+static int s_lf_nr;
+static uint32_t s_lf_span_total;
+static uint8_t s_lf_before[TRACE_SPAN_MAX + LF_STACK_BELOW + LF_STACK_ABOVE],
+               s_lf_after[TRACE_SPAN_MAX + LF_STACK_BELOW + LF_STACK_ABOVE];
+
+static int leaflog_is(const uint32_t *set, int n, uint32_t va)
+{
+    for (int k = 0; k < n; k++) if (set[k] == va) return 1;
+    return 0;
+}
+
+static int leaflog_parse(const char *env, uint32_t *out)
+{
+    const char *p = getenv(env);
+    int n = 0;
+    while (p && *p && n < LF_MAX) {
+        char *end;
+        out[n++] = (uint32_t)strtoul(p, &end, 0);
+        p = (*end == ',') ? end + 1 : end;
+        if (end == p && *p != ',') break;
+    }
+    return n;
+}
+
+static void leaflog_init(void)
+{
+    const char *f = getenv("DAH_READABLE_LEAFLOG");
+    if (!f) return;
+    s_lf_file = fopen(f, "w");
+    if (!s_lf_file) return;
+    s_lf_nentry = leaflog_parse("DAH_READABLE_LEAFLOG_ENTRY", s_lf_entry);
+    s_lf_ninner = leaflog_parse("DAH_READABLE_LEAFLOG_INNER", s_lf_inner);
+    const char *sp = getenv("DAH_READABLE_LEAFLOG_SPAN");
+    snprintf(s_lf_span, sizeof s_lf_span, "%s", sp ? sp : "0x100");
+    sp = getenv("DAH_READABLE_LEAFLOG_ECX_SPAN");
+    snprintf(s_lf_ecx_span, sizeof s_lf_ecx_span, "%s", sp ? sp : "");
+    for (const char *p = getenv("DAH_READABLE_LEAFLOG_SUBJECT"); p && *p && s_lf_nsubj < LF_MAX;) {
+        char *end;
+        s_lf_subj_va[s_lf_nsubj] = (uint32_t)strtoul(p, &end, 0);
+        s_lf_subj_off[s_lf_nsubj] = (*end == ':') ? (uint32_t)strtoul(end + 1, &end, 0) : 0;
+        s_lf_nsubj++;
+        p = (*end == ',') ? end + 1 : end;
+        if (!*end || (*end != ',' && *end)) break;
+    }
+    /* DAH_READABLE_LEAFLOG_EXTRA=0xVA=spec;0xVA=spec: more ranges for one entry only
+     * (a message handler's message: "0x4F800=$0:0x10") */
+    for (const char *p = getenv("DAH_READABLE_LEAFLOG_EXTRA"); p && *p && s_lf_nextra < LF_MAX;) {
+        char *end;
+        s_lf_extra_va[s_lf_nextra] = (uint32_t)strtoul(p, &end, 0);
+        if (*end != '=') break;
+        const char *spec = end + 1, *semi = strchr(spec, ';');
+        size_t n = semi ? (size_t)(semi - spec) : strlen(spec);
+        if (n >= sizeof s_lf_extra[0]) n = sizeof s_lf_extra[0] - 1;
+        memcpy(s_lf_extra[s_lf_nextra], spec, n);
+        s_lf_extra[s_lf_nextra][n] = 0;
+        s_lf_nextra++;
+        p = semi ? semi + 1 : spec + n;
+    }
+    s_lf_on = 1;
+}
+
+/* resolve the ranges for an entry: the subject's span, the ecx span, the stack */
+static void leaflog_ranges(uint32_t va, uint32_t ecx, uint32_t esp)
+{
+    uint32_t subject = ecx;
+    int has_subject = 0;
+    for (int k = 0; k < s_lf_nsubj; k++)
+        if (s_lf_subj_va[k] == va) { subject = GUEST_U32(ecx + s_lf_subj_off[k]); has_subject = 1; }
+    s_lf_nr = 0; s_lf_span_total = 0;
+    const char *extra = "";
+    for (int k = 0; k < s_lf_nextra; k++) if (s_lf_extra_va[k] == va) extra = s_lf_extra[k];
+    const char *specs[3] = { s_lf_span, s_lf_ecx_span, extra };
+    const uint32_t bases[3] = { subject, ecx, ecx };
+    for (int q = 0; q < 3; q++) {
+        if (!specs[q][0] || !bases[q]) continue;
+        if (q == 1 && !has_subject) continue;   /* the ecx span describes those entries only */
+        snprintf(s_tr_paths, sizeof s_tr_paths, "%s", specs[q]);
+        uint32_t keep = s_tr_frame;
+        s_tr_frame = 0;
+        trace_ranges(bases[q], esp);
+        s_tr_frame = keep;
+        for (int r = 0; r < s_tr_nr && s_lf_nr < TRACE_RANGES - 1; r++) {
+            if (s_lf_span_total + s_tr_rl[r] > TRACE_SPAN_MAX) break;
+            s_lf_rb[s_lf_nr] = s_tr_rb[r]; s_lf_rl[s_lf_nr] = s_tr_rl[r]; s_lf_nr++;
+            s_lf_span_total += s_tr_rl[r];
+        }
+    }
+    s_lf_rb[s_lf_nr] = esp - LF_STACK_BELOW; s_lf_rl[s_lf_nr] = LF_STACK_BELOW + LF_STACK_ABOVE; s_lf_nr++;
+    s_lf_span_total += LF_STACK_BELOW + LF_STACK_ABOVE;
+}
+
+static void leaflog_save(uint8_t *dst)
+{
+    for (int r = 0; r < s_lf_nr; r++) { memcpy(dst, GUEST(uint8_t, s_lf_rb[r]), s_lf_rl[r]); dst += s_lf_rl[r]; }
+}
+
+uint32_t readable_leaflog_call(uint32_t va, uint32_t ecx, uint32_t edx, unsigned nargs,
+                               const uint32_t *args)
+{
+    if (leaflog_is(s_lf_inner, s_lf_ninner, va) || leaflog_is(s_lf_entry, s_lf_nentry, va))
+        return guest_call_raw(va, ecx, edx, nargs, args);   /* inside the cluster */
+    /* a leaf: run it for real, with the recording off inside it */
+    int top0 = g_fp_top;
+    leaflog_save(s_lf_before);
+    g_readable_leaflog = 0;
+    uint32_t eax = guest_call_raw(va, ecx, edx, nargs, args);
+    g_readable_leaflog = 1;
+    leaflog_save(s_lf_after);
+    const int pushed = g_fp_top == ((top0 + 7) & 7);
+    double st = g_fp_stack[g_fp_top & 7];
+    uint64_t stb;
+    memcpy(&stb, &st, 8);
+    fprintf(s_lf_file, "C %08X %08X", va, ecx);
+    for (unsigned j = 0; j < TRACE_ARGS; j++) fprintf(s_lf_file, " %08X", j < nargs ? args[j] : 0u);
+    fprintf(s_lf_file, " %08X %d %016llX", eax, pushed, (unsigned long long)(pushed ? stb : 0));
+    for (uint32_t b = 0; b < s_lf_span_total;) {
+        if (s_lf_before[b] == s_lf_after[b]) { b++; continue; }
+        uint32_t e = b;
+        while (e < s_lf_span_total && s_lf_before[e] != s_lf_after[e]) e++;
+        fprintf(s_lf_file, " %X:", b);
+        hex_out(s_lf_file, s_lf_after + b, e - b);
+        b = e;
+    }
+    fputc('\n', s_lf_file);
+    return eax;
+}
+
+static void leaflog_entry_tramp(void)
+{
+    const uint32_t va = s_lf_pending_va;
+    const guest_fn glue = s_lf_pending_tramp;
+    const uint32_t ecx = g_ecx, esp = g_esp;
+    uint32_t a[8];
+    if (pthread_mutex_trylock(&s_lf_mu) != 0) { glue(); return; }   /* one thread at a time */
+    for (int k = 0; k < 8; k++) a[k] = GUEST_U32(esp + 4u + 4u * (uint32_t)k);
+    leaflog_ranges(va, ecx, esp);
+    fprintf(s_lf_file, "T %08X %08X %08X", va, ecx, esp);
+    for (int k = 0; k < 8; k++) fprintf(s_lf_file, " %08X", a[k]);
+    fprintf(s_lf_file, " 0\n");
+    leaflog_save(s_lf_before);
+    {
+        uint32_t o = 0;
+        for (int r = 0; r < s_lf_nr; r++) {
+            fprintf(s_lf_file, "G %08X %X ", s_lf_rb[r], s_lf_rl[r]);
+            hex_out(s_lf_file, s_lf_before + o, s_lf_rl[r]);
+            fputc('\n', s_lf_file);
+            o += s_lf_rl[r];
+        }
+    }
+    s_lf_depth++;
+    g_readable_leaflog = 1;
+    glue();
+    g_readable_leaflog = 0;
+    s_lf_depth--;
+    /* the ranges are where they were on entry; esp has moved by the callee's pops */
+    leaflog_save(s_lf_after);
+    fprintf(s_lf_file, "P ");
+    hex_out(s_lf_file, s_lf_after, s_lf_span_total);
+    fprintf(s_lf_file, "\nQ ");
+    hex_out(s_lf_file, GUEST(uint8_t, esp + 4u), 0x40);
+    fprintf(s_lf_file, "\nE\n");
+    fflush(s_lf_file);
+    pthread_mutex_unlock(&s_lf_mu);
 }
 
 guest_fn dah_readable_lookup(uint32_t va)
@@ -3509,6 +3802,11 @@ guest_fn dah_readable_lookup(uint32_t va)
         return trace_rec_tramp;
     }
     i = routine_index(va);
+    if (i >= 0 && s_enabled[i] && s_lf_on && s_lf_depth == 0 && leaflog_is(s_lf_entry, s_lf_nentry, va)) {
+        s_lf_pending_va = va;
+        s_lf_pending_tramp = k_tramps[i];
+        return leaflog_entry_tramp;
+    }
     return (i >= 0 && s_enabled[i]) ? k_tramps[i] : 0;
 }
 

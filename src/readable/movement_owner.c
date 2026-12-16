@@ -839,3 +839,158 @@ int movement_message_writes_decline(GuestRange *out, int max)
     (void)max;
     return -1;
 }
+
+/*
+ * 0x00054680 - the owner's Move (vtable 0x00229C48 +0x50): what the scripts'
+ * `player.Move(a0, a1, a2, a3)` reaches, through the binding at 0x00083EC0 and
+ * the thunk 0x000818B0 (`jmp [vt+0x50]` on the body at player+0x30 -> +0x130).
+ * For the character the scripts pass (left X, 0, left Y, jump) every frame
+ * (site_movement.lua), so a3 is the jump button: the jetpack's thrust input.
+ * thiscall, four stack arguments, `ret 0x10`. Read instruction by instruction
+ * (2026-12-17):
+ *
+ *  1. Input lockout: unless +0x80 <= 0 AND the flag dword has 0x200, a0, a2, a3
+ *     are zeroed and +0x80 counts down by the world dt. (The `test ah,0x41` +
+ *     `jp` takes the lockout for greater and for NaN.)
+ *  2. +0x291 = 0. The world's freeze byte (+0x303C) or a move state in
+ *     {0x6E, 0xC8, 0x104, 0x10E, 0x118, 0x140, 0x14A, 0xBB8} ends it here (the
+ *     byte table at 0x548F4 picks the first four; compares the rest).
+ *  3. V = vt+0x1C (a vec3 out); 0x50FC0. If the character's vt+0xDC: V.z +=
+ *     dt x type+0x1CC. In mode 0x136, 0x0A or 0x82: vt+0x20(V) and stop.
+ *  4. |a0|, |a2| or |a3| over 0.001 (0xD41A0, in that order, stopping at the
+ *     first) sets +0x28D. +0x1E0 = +0x18. a3's slot is zeroed and handed by
+ *     pointer to 0x54060(dt, a0, a2, &S, &a3, &V), then 0x54200(dt, &S, a3, &V).
+ *  5. [[character+0x138]+0x58] cast to 0xF762918F (0x53FB0): its +0x1B0 = a0.
+ *  6. V = *0x54590(&out, V by value). The object at +0xC4, cast to 0x38082939
+ *     (0x53FD0), gets the stick S at +0xC4/+0xC8. vt+0x20(V). Then that
+ *     object's vt+0xA4 with the a3 read before step 4 (0 under the lockout).
+ *
+ * The frame is the original's (E0 = esp at entry): dt at E0-0x28, V at E0-0x24,
+ * S at E0-0x18, the 0x54590 result at E0-0x0C; callees write through those. */
+#define FN_OWNER_TICK_50FC0 0x00050FC0u  /* thiscall on the owner, plain ret */
+#define FN_ABS_F            0x000D41A0u  /* stdcall (float): |x| in ST0 */
+#define FN_MOVE_STEER       0x00054060u  /* thiscall, 6 args, ret 0x18 */
+#define FN_MOVE_APPLY       0x00054200u  /* thiscall, 4 args, ret 0x10 */
+#define FN_MOVE_FRAME       0x00054590u  /* thiscall (&out, vec3 by value): eax = &out */
+#define FN_CAST_F762918F    0x00053FB0u  /* thiscall: ecx if it is that class, else 0 */
+#define FN_CAST_38082939    0x00053FD0u
+#define F_MOVE_DEADZONE     0x00226178u  /* 0.001f */
+
+static uint32_t owner_vcall(uint32_t obj, uint32_t off, unsigned n, const uint32_t *a)
+{
+    return guest_call(gu32(gu32(obj) + off), obj, g_edx, n, a);
+}
+
+static bool move_state_ends_move(uint32_t s)
+{
+    switch (s) {
+    case 0x6Eu: case 0xC8u: case 0x104u: case 0x10Eu:
+    case 0x118u: case 0x140u: case 0x14Au: case 0xBB8u:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool over_deadzone(uint32_t bits)
+{
+    guest_call(FN_ABS_F, 0u, g_edx, 1, &bits);
+    return guest_pop_st0() > gfloat(F_MOVE_DEADZONE);
+}
+
+void movement_owner_move(uint32_t o, uint32_t E0)
+{
+    const uint32_t L_DT = E0 - 0x28u, V = E0 - 0x24u, S = E0 - 0x18u, OUT = E0 - 0x0Cu;
+    const uint32_t A0 = E0 + 4u, A2 = E0 + 0xCu, A3 = E0 + 0x10u;
+    uint32_t world = gu32(ENGINE_SINGLETON);
+    Owner *ow = GUEST(Owner, o);
+
+    *GUEST(uint32_t, L_DT) = gu32(world + 0x10u);
+
+    /* 1. the input lockout */
+    {
+        const float t = ow->field_0x80;
+        bool lock = !(t < gfloat(FLOAT_ZERO) || t == gfloat(FLOAT_ZERO));
+        if (!lock)
+            lock = !(owner_flags(ow->flags_obj) & 0x200u);
+        if (lock) {
+            *GUEST(uint32_t, A0) = 0u;
+            *GUEST(uint32_t, A2) = 0u;
+            *GUEST(uint32_t, A3) = 0u;
+            ow->field_0x80 = (float)x87_sub(ow->field_0x80, gfloat(L_DT));
+        }
+    }
+
+    /* 2. frozen, or a move state that takes no steering */
+    const uint32_t state = gu32(ow->flags_obj);
+    const uint32_t mode = ow->mode;
+    *GUEST(uint8_t, o + 0x291u) = 0;
+    world = gu32(ENGINE_SINGLETON);
+    if (*GUEST(uint8_t, world + 0x303Cu) || move_state_ends_move(state))
+        return;
+
+    /* 3. the body's vector, and the character's vertical push */
+    const uint32_t v_addr = V;
+    owner_vcall(o, 0x1Cu, 1, &v_addr);
+    guest_thiscall(FN_OWNER_TICK_50FC0, o, 0, NULL);
+    if (owner_vcall(ow->character, 0xDCu, 0, NULL) & 0xFFu) {
+        const uint32_t typ = gu32(ow->character + 0x1Cu);
+        *GUEST(float, V + 8u) = (float)x87_add(x87_mul(gfloat(L_DT), gfloat(typ + 0x1CCu)),
+                                               gfloat(V + 8u));
+    }
+    if (mode == 0x136u || mode == 0x0Au || mode == 0x82u) {
+        owner_vcall(o, 0x20u, 1, &v_addr);
+        return;
+    }
+
+    /* 4. any input at all, then steering */
+    if (over_deadzone(gu32(A0)) || over_deadzone(gu32(A2)) || over_deadzone(gu32(A3)))
+        *GUEST(uint8_t, o + 0x28Du) = 1;
+    const uint32_t thrust = gu32(A3);           /* ebp: read before 0x54060 */
+    *GUEST(uint32_t, o + 0x1E0u) = gu32(o + 0x18u);
+    *GUEST(uint32_t, A3) = 0u;
+    {
+        const uint32_t a[6] = { gu32(L_DT), gu32(A0), gu32(A2), S, A3, V };
+        guest_thiscall(FN_MOVE_STEER, o, 6, a);
+    }
+    {
+        const uint32_t a[4] = { gu32(L_DT), S, gu32(A3), V };
+        guest_thiscall(FN_MOVE_APPLY, o, 4, a);
+    }
+
+    /* 5. the character's +0x138 -> +0x58, when it is that class: a0 */
+    {
+        const uint32_t sub = gu32(gu32(ow->character + 0x138u) + 0x58u);
+        const uint32_t x = guest_thiscall(FN_CAST_F762918F, sub, 0, NULL);
+        if (x)
+            *GUEST(uint32_t, x + 0x1B0u) = gu32(A0);
+    }
+
+    /* 6. the vector through 0x54590, the stick into the movement object, and
+     *    the thrust step */
+    {
+        const uint32_t a[4] = { OUT, gu32(V), gu32(V + 4u), gu32(V + 8u) };
+        const uint32_t r = guest_thiscall(FN_MOVE_FRAME, o, 4, a);
+        const uint32_t vx = gu32(r), vy = gu32(r + 4u), vz = gu32(r + 8u);
+        *GUEST(uint32_t, V) = vx; *GUEST(uint32_t, V + 4u) = vy; *GUEST(uint32_t, V + 8u) = vz;
+    }
+    {
+        const uint32_t mv = gu32(o + 0xC4u);
+        const uint32_t c = guest_thiscall(FN_CAST_38082939, mv, 0, NULL);
+        if (c) {
+            *GUEST(uint32_t, c + 0xC4u) = gu32(S);
+            *GUEST(uint32_t, c + 0xC8u) = gu32(S + 4u);
+        }
+    }
+    owner_vcall(o, 0x20u, 1, &v_addr);
+    owner_vcall(gu32(o + 0xC4u), 0xA4u, 1, &thrust);
+}
+
+void movement_glue_owner_move(void)
+{
+    const uint32_t E0 = g_esp;
+    g_esp = E0 - 0x38u;                  /* 0x28 of locals, ebx ebp esi edi */
+    movement_owner_move(g_ecx, E0);
+    g_esp = E0;
+    guest_return(0x10);
+}

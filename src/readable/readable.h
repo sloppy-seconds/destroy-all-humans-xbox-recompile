@@ -110,12 +110,16 @@ extern void (*recomp_lookup_manual(uint32_t))(void);
  * instead of executed. Zero otherwise: one thread-local load per call. */
 extern __thread int g_readable_replay;
 uint32_t readable_replay_call(uint32_t va, uint32_t ecx, unsigned nargs, const uint32_t *args);
+/* DAH_READABLE_LEAFLOG (registry.c): while a cluster of readable routines runs, its
+ * calls out of the cluster are recorded (with their effect) for a composed replay. */
+extern __thread int g_readable_leaflog;
+uint32_t readable_leaflog_call(uint32_t va, uint32_t ecx, uint32_t edx, unsigned nargs,
+                               const uint32_t *args);
 
-static inline uint32_t guest_call(uint32_t va, uint32_t ecx, uint32_t edx,
-                                  unsigned nargs, const uint32_t *args)
+/* the call itself, with no hooks */
+static inline uint32_t guest_call_raw(uint32_t va, uint32_t ecx, uint32_t edx,
+                                      unsigned nargs, const uint32_t *args)
 {
-    if (g_readable_replay)
-        return readable_replay_call(va, ecx, nargs, args);
     uint32_t esp0 = g_esp;
     void (*fn)(void);
     for (unsigned i = nargs; i-- > 0;) {
@@ -132,6 +136,16 @@ static inline uint32_t guest_call(uint32_t va, uint32_t ecx, uint32_t edx,
     fn();
     g_esp = esp0;
     return g_eax;
+}
+
+static inline uint32_t guest_call(uint32_t va, uint32_t ecx, uint32_t edx,
+                                  unsigned nargs, const uint32_t *args)
+{
+    if (g_readable_replay)
+        return readable_replay_call(va, ecx, nargs, args);
+    if (g_readable_leaflog)
+        return readable_leaflog_call(va, ecx, edx, nargs, args);
+    return guest_call_raw(va, ecx, edx, nargs, args);
 }
 
 /* A thiscall: ecx = the object and edx left exactly as the caller left it. The
