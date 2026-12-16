@@ -505,6 +505,9 @@ int movement_state_writes_decline(GuestRange *, int);
 void movement_glue_thrust_band_update(void); int movement_writes_thrust_band_update(GuestRange *, int);
 void sub_0004F9E0(void); void sub_0004F800(void);
 void sub_0004F5C0(void);
+void sub_00028220(void); void sub_0004F470(void); void sub_0004F4C0(void);
+void anim_channels_glue_progress(void); void anim_channels_glue_clip_duration(void); void anim_channels_glue_set_rate(void);
+int anim_channels_writes_none(GuestRange *, int); int anim_channels_writes_set_rate(GuestRange *, int);
 void sub_001095C0(void); void attach_glue_follow_node(void); int attach_writes_follow_node(GuestRange *, int);
 void sub_00050300(void); void sub_000504E0(void);
 void powers_glue_end_target(void); void powers_glue_drop_lock(void); void powers_glue_lock_try_begin(void);
@@ -1720,6 +1723,9 @@ static const ReadableRoutine k_routines[] = {
     { 0x0004F9E0u, "movement_jump_request", sub_0004F9E0, movement_glue_jump_request, RET_VOID, movement_writes_decline },
     { 0x0004F800u, "movement_message", sub_0004F800, movement_glue_message, RET_VOID, movement_writes_decline },
     { 0x001095C0u, "attach_follow_node", sub_001095C0, attach_glue_follow_node, RET_VOID, attach_writes_follow_node },
+    { 0x00028220u, "channel_progress", sub_00028220, anim_channels_glue_progress, RET_ST0, anim_channels_writes_none },
+    { 0x0004F470u, "channel_clip_duration", sub_0004F470, anim_channels_glue_clip_duration, RET_ST0, anim_channels_writes_none },
+    { 0x0004F4C0u, "channel_set_rate", sub_0004F4C0, anim_channels_glue_set_rate, RET_VOID, anim_channels_writes_set_rate },
     { 0x0004F5C0u, "movement_thrust_band_update", sub_0004F5C0, movement_glue_thrust_band_update, RET_VOID, movement_writes_thrust_band_update },
     { 0x00050300u, "movement_state_sputter", sub_00050300, movement_glue_state_sputter, RET_VOID, movement_state_writes_decline },
     { 0x000504E0u, "movement_state_inactive", sub_000504E0, movement_glue_state_inactive, RET_VOID, movement_state_writes_decline },
