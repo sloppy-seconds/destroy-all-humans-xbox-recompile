@@ -253,7 +253,9 @@ let animFrames = 0;
   const kids = d.root.children.map((c) => ({ name: c.name, type: c.type, active: c.active, kids: c.children.length }));
   const counts: Record<string, number> = {};
   for (const o of d.visible()) counts[o.type] = (counts[o.type] ?? 0) + 1;
-  return { display: true, active: d.visible().length, counts, kids };
+  return { display: true, active: d.visible().length, counts, kids,
+    cin: pageEngine?.engine.cin.playing?.name ?? null,
+    moveReq: pageEngine?.engine.player.moveRequested ?? null };
 };
 const tick = new THREE.Clock();
 let prevStart = false;
