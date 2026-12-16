@@ -8,6 +8,16 @@ Finished handover snapshots live in `docs/HANDOFF-done.md` and are not current.
 Branch `feat/typescript`. Tree clean: no probe in `registry.c` or `CMakeLists.txt`,
 nothing from `/var/tmp` committed.
 
+## Locomotion animation (2026-12-16)
+
+Crypto walks, jogs and runs on the render page with the game's own clips. They are the
+speed-band table in the character type record (`+0x2E8`), driven by `locomotion_drive`
+(`0x56DC0`) and `speed_band_select` (`0x883A0`): `src/readable/locomotion.c`,
+`web/headless/src/locomotion.ts`, `docs/formats/assets.md` § "Locomotion". The earlier
+"walk starts no clip" finding was a trace bug (the `N` line printed the wrong argument;
+fixed, the clip is now `c`). Details and what is deliberately not modelled: `issues/007`
+"RESOLVED".
+
 ## Movement
 
 The state machine is **closed**: all seven handlers ported plus `movement_put_away` and

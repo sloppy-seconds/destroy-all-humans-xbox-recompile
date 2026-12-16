@@ -26,6 +26,7 @@ const root = (...nodes: number[]) => {
 const slide = (name: number, node: number, dur: number, from: number[], to: number[]): Clip => ({
   name,
   duration: dur,
+  loops: false,
   tracks: [{
     node,
     pos: [

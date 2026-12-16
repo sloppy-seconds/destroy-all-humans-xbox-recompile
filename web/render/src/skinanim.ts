@@ -12,8 +12,9 @@
 //   - clip_start (0x000CC780): an assert restarts the channel time; rate is 1.0
 //     ([0x225C28]); the Q-line floats prime the sampler's key cursors (CC410) and
 //     do NOT offset the visible pose (proven by the 2-D palette fit, issue 010).
-//   - channel_resample (0x000CC970): t += dt each frame; a looping channel wraps at
-//     its duration; a finished one stops writing and the bone holds its last value.
+//   - channel_resample (0x000CC970): t += rate * dt each frame (chan+0x10, which
+//     0x0007DED0 sets); a clip whose flag +0x2C bit 1 is set wraps at its duration,
+//     any other stops writing and the bone holds its last value.
 //   - composition (0x000F2850 / 0x000D58C0 / 0x000F2420, verified bit-exact against
 //     the game's NV2A palette uploads, issue 008): local = trs(sampled pos, sampled
 //     quat, sign(rest scale)) - the game scales every rotation column by the record
@@ -28,8 +29,9 @@
 //     one rebuild pass (~4 key frames). The palette fit measures it at 4; it is a
 //     constant, not a blend, and it is why single-key bones whose parent is animated
 //     by the other channel sit ~0.6 deg off a no-lag model (issue 008, closed).
-// Playback rate is 1.0 and there is no weight blend: walk-vs-stand is the
-// re-assertion cadence of the same pair, not a rate (issues/007).
+// There is no weight blend. Rate is 1.0 except where something sets it: locomotion
+// (locomotion_drive 0x00056DC0, ../../headless/src/locomotion.ts) picks a walk / jog /
+// run pair by speed band and plays it at speed / the band's natural speed.
 import * as THREE from "three";
 import { samplePos, sampleRot, type Clip } from "../../assets/src/anim.ts";
 
@@ -57,6 +59,8 @@ export class PairAnim {
   private readonly clip: (Clip | null)[] = Array(CHANNELS).fill(null);
   private readonly t: number[] = Array(CHANNELS).fill(0);
   private readonly loop: boolean[] = Array(CHANNELS).fill(false);
+  /** chan+0x10: playback rate (clip_start resets it to 1.0) */
+  private readonly rate: number[] = Array(CHANNELS).fill(1);
   private readonly lagKeys: number;
   /** the last clip each channel played, for the HUD and for tests */
   readonly last: (number | null)[] = Array(CHANNELS).fill(null);
@@ -95,6 +99,7 @@ export class PairAnim {
       this.clip[i] = c;
       this.t[i] = phase;
       this.loop[i] = loop;
+      this.rate[i] = 1;
       this.last[i] = name;
       started = true;
     });
@@ -103,6 +108,42 @@ export class PairAnim {
 
   /** true while either channel still has a clip writing */
   get busy(): boolean { return this.clip.some((c) => c !== null); }
+
+  /** true while a channel plays a clip that will end (a one-shot: jump, zap, PK) */
+  get oneShot(): boolean { return this.clip.some((c, i) => c !== null && !this.loop[i]); }
+
+  /**
+   * 0x0007DDE0 on one channel: start `name` unless it is already the channel's clip
+   * (or `force`), `startFrac` of the way in (clip_start's f2 x duration), looping as
+   * the clip's own flag says. True if it started. A name missing from the skin's
+   * table starts nothing.
+   */
+  assert(idx: number, name: number, startFrac: number, force: boolean): boolean {
+    if (!force && this.clip[idx] && this.last[idx] === name) return false;
+    const c = this.byName.get(name);
+    if (!c || !(c.duration > 0)) return false;
+    this.clip[idx] = c;
+    this.t[idx] = Math.min(Math.max(startFrac, 0), 1) * c.duration;
+    this.loop[idx] = c.loops;
+    this.rate[idx] = 1;
+    this.last[idx] = name;
+    return true;
+  }
+
+  /** 0x00028220: the channel's time over its clip's duration (0 with no clip) */
+  phase(idx: number): number {
+    const c = this.clip[idx];
+    return c ? this.t[idx] / c.duration : 0;
+  }
+
+  /** 0x0007DED0 */
+  setRate(idx: number, rate: number): void { this.rate[idx] = rate; }
+
+  /** 0x0007DF20: time := frac * duration */
+  setPhase(idx: number, frac: number): void {
+    const c = this.clip[idx];
+    if (c) this.t[idx] = frac * c.duration;
+  }
 
   /**
    * Advance each channel by dt (rate 1.0) and write its tracks' bones at
@@ -115,7 +156,7 @@ export class PairAnim {
     for (let i = 0; i < CHANNELS; i++) {
       const c = this.clip[i];
       if (!c) continue;
-      this.t[i] += dt;
+      this.t[i] += this.rate[i] * dt;
       if (this.t[i] >= c.duration) {
         if (this.loop[i]) { this.t[i] %= c.duration; } else { this.clip[i] = null; continue; }
       }

@@ -21,7 +21,11 @@ import type { Pointers } from "./reloc.ts";
 export interface PosKey { readonly frame: number; readonly p: number[]; readonly tin: number[]; readonly tout: number[] }
 export interface RotKey { readonly frame: number; readonly q: number[] }
 export interface Track { readonly node: number; readonly pos: PosKey[]; readonly rot: RotKey[] }
-export interface Clip { readonly name: number; readonly duration: number; readonly tracks: Track[] }
+export interface Clip {
+  readonly name: number; readonly duration: number; readonly tracks: Track[];
+  /** clip +0x2C bit 1: wraps at its end (channel_resample 0x000CC970), else plays once */
+  readonly loops: boolean;
+}
 
 const view = (g: Group, block: number) => { const b = g.block(block); return new DataView(b.buffer, b.byteOffset, b.byteLength); };
 const s12 = (v: number) => ((v & 0xfff) << 20) >> 20;
@@ -68,7 +72,8 @@ export function clips(g: Group, p: Pointers, skin: Entry): Clip[] {
       }
       tracks.push({ node: lv.getUint32(o, true), pos, rot });
     }
-    out.push({ name: tv.getUint32(t.offset + 4 + 8 * i, true), duration: cv.getFloat32(c.offset + 0x30, true), tracks });
+    out.push({ name: tv.getUint32(t.offset + 4 + 8 * i, true), duration: cv.getFloat32(c.offset + 0x30, true), tracks,
+      loops: (cv.getUint8(c.offset + 0x2c) & 2) !== 0 });
   }
   return out;
 }

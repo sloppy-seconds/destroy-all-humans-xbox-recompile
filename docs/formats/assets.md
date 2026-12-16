@@ -660,6 +660,38 @@ models and on characters that are not placed in the level make up most of the re
 4,726 of the 4,758 starts through `0x0FAF70` are on one scene node; what it is has
 not been worked out.
 
+#### Locomotion: the speed-band table
+
+Walking, jogging and running are not state clips: they are data in the **character
+type record** (type `0x1D9D48EC`, the entry named after the skin - Crypto is
+`0xADAE0249`), loaded as-is, which `locomotion_drive` (`0x056DC0`) reads at the same
+offsets. Two tables of the same shape, at `+0x2E8` (on foot) and `+0x350` (selected by
+the owner's byte `+0x2C`):
+
+| offset | field |
+|---|---|
+| `+0x00` x4, stride `0x18` | band: ch0 clip, ch1 clip, alternate ch0, alternate ch1, natural speed (float), lower speed (float) |
+| `+0x60` | margin (float): hysteresis above the next band's lower |
+| `+0x64` | count (int) |
+
+Also in the record: `+0x1D8`, the rate per second of the speed blend that feeds it
+(`blend_toward` on owner `+0x2A0` toward the horizontal speed). The farm's Crypto has
+four bands, `0.05 / 0.8 / 2.5 / 4.3` lower, `0.63 / 1.0 / 2.2 / 6.7` natural, every
+pair in the skin's own clip table, both halves one duration, all with the loop bit
+(clip `+0x2C` bit 1).
+
+How it is used (`src/readable/locomotion.c`, TS in `web/headless/src/locomotion.ts`):
+`speed_band_select` (`0x0883A0`) keeps the current band inside
+`(lower, next lower + margin]` and otherwise rescans; the pair goes on channels 0/1
+through `0x07DDE0` (a band change starts the new clips at the old one's phase);
+channel 0 plays at `speed / natural`; channel 1 follows within 0.1 of a cycle and runs
+up to twice as fast to catch up. The animation state machine enters locomotion (state
+`0x1E`, `0x057220`) above `band0.lower + margin` and leaves it below `band0.lower`.
+
+A trace trap hid this: the `N` line printed `0x07DDE0`'s *second*
+argument as the clip. It is the secondary animator's clip, 0 on foot, so locomotion
+looked like "clip 0 every frame". The line now carries the clip as `c`.
+
 ### Camera
 
 What the vertex programs do with the camera (read from their GLSL translation:
@@ -713,7 +745,8 @@ other words from `+0x90` (the runtime copy reorders them), how the textures tile
 - **Models**: part placement against the game's draws (the hooks do not reach them).
 - **Skins**: the second vertex stream, the `+0xD0` kind, clip events, the two unread
   track channels; which clips are playing when the palette says the pose is not the
-  rest pose (the palette itself and the bind are now measured, see "Bone palette").
+  rest pose (the palette itself and the bind are now measured, see "Bone palette";
+  for the player, locomotion is now known - "Locomotion: the speed-band table").
   Clips for the 59 placed skin objects
   that started none in the captured window ("Which clip plays").
 - **The 31 part lists** the run rule misses: the caller's list is not on the part.

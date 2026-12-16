@@ -24,6 +24,7 @@ import { stringCrc } from "../../headless/src/crc.ts";
 import { KeyboardPad, gamepadState, gamepadName, mergePads } from "./pad.ts";
 import { StandInPlayer, type PlayerStart } from "./player.ts";
 import { PairAnim, figureBones } from "./skinanim.ts";
+import { Locomotion, readLocomotionType } from "../../headless/src/locomotion.ts";
 import { SessionClock, loadSession, type SessionEvent } from "./session.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned, waterSurface, modelObject } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
@@ -183,10 +184,12 @@ let standIn: StandInPlayer | null = null;
 /** the player's two-channel clip player, and the body phase it last saw */
 let playerAnim: PairAnim | null = null;
 let playerPhase: string | null = null;
-let playerMoving = false;
-/** seconds since the ground cycle was last asserted (the game re-asserts it on a
- * cadence that differs standing vs walking - see the replay census below) */
-let groundAssertT = 0;
+/** the standing / locomotion states and their speed band (../../headless/src/locomotion.ts,
+ * from locomotion_drive 0x00056DC0 and the type record's band table) */
+let playerLoco: Locomotion | null = null;
+/** which ground state the figure is in: "stand" (state 0x14, the idle pair) or "loco"
+ * (state 0x1E, the speed band's pair) */
+let groundPair: "stand" | "loco" | null = null;
 const prevPad: boolean[] = [];
 /** the lock (LT) and the mind read (LT+A): src/lock.ts */
 let lockView: LockView | null = null;
@@ -212,7 +215,7 @@ function syncEngine(seconds: number) {
       st.textContent = `engine frame ${e.frame}, ${on.size} layer(s) started, ` +
         `Lua errors ${e.failures.length}\n${objectiveLine(e)}\n` +
         `anim: ${playerAnim ? (playerAnim.busy ? "playing " + playerAnim.last.map((x) => (x ?? 0).toString(16).toUpperCase()).join("+") : "holding") : "NONE"} ` +
-        `phase ${playerPhase ?? "-"} moving ${playerMoving} ` +
+        `phase ${playerPhase ?? "-"} ` + (playerLoco ? `speed ${playerLoco.speed.toFixed(2)} ${playerLoco.moving ? "band " + playerLoco.state.band : "standing"} ` : "") +
         `move ${Math.hypot(e.player.move.forward, e.player.move.turn).toFixed(2)}\n` +
         `pad 1: keys ${keyboardPad?.describe()}, controller ${gamepadName()}; engine reads axes ` +
         d.axes.map((v) => v.toFixed(2)).join(" ") + `, buttons ${held.length ? held.join(" ") : "none"}` +
@@ -296,19 +299,6 @@ renderer.setAnimationLoop(() => {
         else if (ph === "ground" && playerPhase !== null) playerAnim.play(PLAYER_PAIRS.idle, 0, true);
         playerPhase = ph;
       }
-      // walking and running: the replay census (tools over /var/tmp/dah-gp/replay)
-      // shows the SAME ground cycle asserted while standing (80 times) and while
-      // walking (476 times), with identical parameters - so walking changes no
-      // pair and no rate. What differs is the re-assertion cadence: standing
-      // re-asserts every ~0.67 s (median 22 frames), walking every ~2.69 s
-      // (median 88). A re-assertion restarts the clip (clip_start 0x000CC780
-      // zeroes the channel time), so standing replays the cycle's first 0.67 s -
-      // the subtle weight-shift - while walking runs the full stride (issues/007,
-      // 010). Rate and weight are 1.0: the game sets the channel rate to 1.0 and
-      // the pair members write disjoint bones, so there is nothing to blend.
-      const mag = Math.min(1, Math.hypot(pl.move.forward, pl.move.turn));
-      const moving = ph === "ground" && mag > 0.01;
-      playerMoving = moving;
       // the ability buttons, as the live session bound them: RT fires, and A, Y, B
       // act while locked (LT). The game re-asserts a held ability's pair every second
       // or so; the page plays it on the press edge and holds the final pose.
@@ -320,12 +310,18 @@ renderer.setAnimationLoop(() => {
         if (bt[1].pressed && !prevPad[1]) playerAnim.play(PLAYER_PAIRS.pkThrow);
       }
       for (let i = 0; i < bt.length; i++) prevPad[i] = bt[i].pressed;
-      // the ground cycle: re-asserted on the measured cadence, and handed back
-      // when a one-shot (jump, zap, PK) finishes.
-      if (ph === "ground") {
-        groundAssertT += dt;
-        if (!playerAnim.busy || groundAssertT >= (moving ? 2.69 : 0.67)) {
-          groundAssertT = 0;
+      // On the ground the game is in one of two animation states: standing (0x14),
+      // which loops the idle pair, or locomotion (0x1E), which every frame picks a
+      // walk / jog / run pair by the smoothed horizontal speed and plays it at
+      // speed / the band's natural speed (locomotion_drive 0x00056DC0). The speed and
+      // the edges between the two are the game's (headless/src/locomotion.ts); the
+      // horizontal speed is the body's. A one-shot (jump, zap, PK) plays out first.
+      playerLoco?.update(dt, Math.hypot(standIn.body.vx, standIn.body.vy), ph === "ground");
+      if (ph === "ground" && !playerAnim.oneShot) {
+        if (playerLoco?.drive(playerAnim)) {
+          groundPair = "loco";
+        } else if (groundPair !== "stand" || !playerAnim.busy) {
+          groundPair = "stand";
           playerAnim.play(PLAYER_PAIRS.idle, 0, true);
         }
       }
@@ -382,18 +378,16 @@ const PLAYER_SKIN = 0xadae0249;
  * button windows and screenshots agree. Names are CRCs and there is no reverse table,
  * so these are labels from timing, not names.
  *
- * There is no walk or run pair: sustained locomotion keeps the layer pair
- * (a653fe1b+3a129ccb) running and passes clip 0 to the state machine - magnitude
- * enters through rate or weight, not clip selection (issues/007).
+ * Walking, jogging and running are not here: those pairs are not labels but data, the
+ * speed-band table in the character's type record (+0x2E8), which locomotion_drive
+ * (0x00056DC0) reads - see ../../headless/src/locomotion.ts.
  */
 const PLAYER_PAIRS = {
   /** 0.60 s - inside all four A taps in the route, 4/4 */
   jump: [0xd04c2ffa, 0x4c0d4d2a],  /** the jetpack holds of the live session */
   jetpack: [0x400c7b2d, 0xdc4d19fd],
-  /** 0.73 s - at spawn, after each fall, while standing AND while walking: the
-   * replay census asserts this same pair across both (issues/007) - the state
-   * machine re-asserts it on a cadence (0.67 s standing, 2.69 s walking), and a
-   * re-assertion restarts the clips */
+  /** 0.73 s - standing (state 0x14, via 0x536B0): at spawn, after each fall, and
+   * whenever the smoothed speed is below the locomotion edge */
   idle: [0xf4d96406, 0x689806d6],
   /** the aim/mind-read layer: asserted across the mind-read window with the arms
    * out; the live session shows it is NOT locomotion (that was a replay artifact) */
@@ -833,6 +827,9 @@ async function show() {
         playerAnim = figure && skin
           ? new PairAnim(figureBones(figure), new Map(clips(g, mats.ptr, skin).map((c) => [c.name, c])))
           : null;
+        const rec = typeRecord(g, PLAYER_CHARACTER_CRC);
+        playerLoco = playerAnim && rec ? new Locomotion(readLocomotionType(rec.dv, rec.at)) : null;
+        groundPair = null;
         playerPhase = null;
         if (sessionName) { sessionT0 = tick.elapsedTime; sessionEvent = null; sessionShot = -1; }
         $("followui").style.display = "block";
