@@ -165,6 +165,9 @@ export class Engine implements Host {
     this.storage.slotFile = (slot) => this.progress.slotFiles[slot];
     this.storage.onLoad = (f) => this.progress.loadSaveFile(f);
     this.gui.storage = this.storage;
+    // the native engine activates HUD::Main when the player gains control; the
+    // scripts' per-frame player.Move call is that moment (systems/player.ts).
+    this.gui.control = () => this.player.moveRequested;
     // 0x063000: the alien HUD mode focuses the child named after the ability the weapon
     // controller holds up, so A fires that ability instead of reaching `jump`.
     this.gui.focusSource = (o) => (o.type === "HUD::MainModeAlien" ? this.player.raisedAbility : undefined);

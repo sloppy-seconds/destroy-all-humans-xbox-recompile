@@ -247,6 +247,14 @@ function objectiveLine(e: PageEngine["engine"]): string {
   };
 };
 let animFrames = 0;
+(globalThis as { dahHudProbe?: unknown }).dahHudProbe = () => {
+  const d = pageEngine?.engine.display;
+  if (!d || !d.root) return { display: !!d };
+  const kids = d.root.children.map((c) => ({ name: c.name, type: c.type, active: c.active, kids: c.children.length }));
+  const counts: Record<string, number> = {};
+  for (const o of d.visible()) counts[o.type] = (counts[o.type] ?? 0) + 1;
+  return { display: true, active: d.visible().length, counts, kids };
+};
 const tick = new THREE.Clock();
 let prevStart = false;
 renderer.setAnimationLoop(() => {

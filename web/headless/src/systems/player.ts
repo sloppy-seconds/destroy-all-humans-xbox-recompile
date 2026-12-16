@@ -77,6 +77,10 @@ export class Player implements System {
    *  they pass when the player has no control (a menu, the alien mode). Cleared at the
    *  start of every frame, so a frame with no `player.Move` means no control. */
   move: MoveRequest = { turn: 0, strafe: 0, forward: 0, up: 0 };
+  /** whether the scripts called `player.Move` this frame - the observable moment the
+   *  native engine grants control, which is when it activates the HUD::Main input
+   *  object (the page's engine has no native GUI activator of its own). */
+  moveRequested = false;
   /** bumped by SetMoveState(TAKEOFF): the game's jump request (the movement object's
    *  vtable +0x9C, src/readable/movement.c). The owner consumes it, each frame, and
    *  clears it; it is never read as a button. */
@@ -119,6 +123,7 @@ export class Player implements System {
       "player.Move": (a) => {
         const v = afterHandle(a).map(num);
         this.move = { turn: v[0] ?? 0, strafe: v[1] ?? 0, forward: v[2] ?? 0, up: v[3] ?? 0 };
+        this.moveRequested = true;
         return [];
       },
       "player.SendWeaponEvent": (a) => {
@@ -143,7 +148,7 @@ export class Player implements System {
 
   /** the scripts refill the movement request every frame; a frame without one is no
    *  control at all, not the last frame's request */
-  beginFrame(): void { this.move = { turn: 0, strafe: 0, forward: 0, up: 0 }; }
+  beginFrame(): void { this.move = { turn: 0, strafe: 0, forward: 0, up: 0 }; this.moveRequested = false; }
 
   reset(): void {
     this.focus = FOCUS_SHIP; this.jetPackEnable = true; this.health = null;

@@ -103,7 +103,27 @@ export class GuiInput implements System {
   }
 
   /** per frame, after the missions' process (traced order) */
-  tick(): void { this.frame(this.padEvents()); }
+  tick(): void {
+    // The native engine activates the HUD::Main input object when the player gains
+    // control; the scripts' own observable signal of control is the per-frame
+    // `player.Move` call (player.moveRequested). The engine wires `control` to it.
+    if (this.control?.()) {
+      const m = this.mainObject();
+      if (m && !m.active) this.send(m, ACTIVATE);
+    }
+    this.frame(this.padEvents());
+  }
+
+  /** set by the engine: whether the player has control this frame */
+  control: (() => boolean) | undefined;
+
+  /** the HUD::Main input object, wherever the loaded tree put it */
+  private mainObject(): InputObject | undefined {
+    let found: InputObject | undefined;
+    const visit = (o: InputObject) => { if (!found && o.type === "HUD::Main") found = o; o.children.forEach(visit); };
+    if (this.root) visit(this.root);
+    return found;
+  }
 
   bindings(): Record<string, Impl> {
     return {
