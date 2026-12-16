@@ -1,24 +1,35 @@
 // The game poses a character with two matched clips at once, not one. In every scene
 // trace of Crypto's skin, each clip start appears as a channel-0 / channel-1 pair on
-// the same flip with the same duration, and the two members' track sets are disjoint
-// (issues/007: seven pairs, no exceptions; 14 tracks on ch0, 24 on ch1, 11 + 18 = 29
-// bones between them). So a single clip per skeleton - what the placed-object animators
-// do - cannot express it. This applies the pair instead: hand it a figure's bones and
-// the skin's clips, then play a pair when something happens.
+// the same flip with the same duration, and the two members' track sets are mostly
+// disjoint (issues/007: seven pairs; 14 tracks on ch0, 24 on ch1). This applies the
+// pair: hand it a figure's bones and the skin's clips, then play a pair when
+// something happens.
 //
-// What a pair is *for* comes from the trace, never from a clip name: names are CRCs and
-// there is no reverse table. See PLAYER_PAIRS in main.ts for the observed set and the
-// evidence behind each label.
+// What a pair is *for* comes from the trace, never from a clip name: names are CRCs
+// and there is no reverse table. See PLAYER_PAIRS in main.ts for the observed set.
 //
-// The sampling here mirrors the verified C (src/readable/vecmath.c, anim.c,
-// animation.c): cubic Hermite for positions (0x0CD0B0), the slerp/lerp hybrid for
-// rotations (0x0D5B00) with the flip at dot < 0 and the 1e-4 lerp epsilon read from
-// the image. The pair members write disjoint bone sets, so there is no blend between
-// them - each bone takes the value of whichever clip owns its track. Playback rate is
-// 1.0: the game's clip_start (0x000CC780) sets the channel rate to [0x225C28] = 1.0,
-// and walk-vs-stand is not a rate or weight difference - the replay census shows the
-// same pair and the same parameters for both; the state machine re-asserts (restarts)
-// the ground cycle every ~0.67 s standing and ~2.69 s walking (issues/007).
+// This mirrors the verified C, routine by routine (src/readable/animation.c):
+//   - clip_start (0x000CC780): an assert restarts the channel time; rate is 1.0
+//     ([0x225C28]); the Q-line floats prime the sampler's key cursors (CC410) and
+//     do NOT offset the visible pose (proven by the 2-D palette fit, issue 010).
+//   - channel_resample (0x000CC970): t += dt each frame; a looping channel wraps at
+//     its duration; a finished one stops writing and the bone holds its last value.
+//   - composition (0x000F2850 / 0x000D58C0 / 0x000F2420, verified bit-exact against
+//     the game's NV2A palette uploads, issue 008): local = trs(sampled pos, sampled
+//     quat, sign(rest scale)) - the game scales every rotation column by the record
+//     scale, a scalar +/-1 - and the palette entry is world * plain-transpose-inverse
+//     of the rest local. Three.js skinning computes exactly that product when the
+//     bind matrices come from the rest pose, so writing position/quaternion on each
+//     bone and pinning scale to +/-1 reproduces the game's palette.
+//   - sampling: cubic Hermite for positions (0x0CD0B0), the slerp/lerp hybrid for
+//     rotations (0x0D5B00) - both in ../../assets/src/anim.ts, shadow-verified.
+//   - rebuild lag: the game rebuilds bone worlds on a dirty list at ~15 Hz while
+//     palettes upload at ~30 Hz, so an uploaded pose lags the clip clock by about
+//     one rebuild pass (~4 key frames). The palette fit measures it at 4; it is a
+//     constant, not a blend, and it is why single-key bones whose parent is animated
+//     by the other channel sit ~0.6 deg off a no-lag model (issue 008, closed).
+// Playback rate is 1.0 and there is no weight blend: walk-vs-stand is the
+// re-assertion cadence of the same pair, not a rate (issues/007).
 import * as THREE from "three";
 import { samplePos, sampleRot, type Clip } from "../../assets/src/anim.ts";
 
@@ -39,18 +50,33 @@ export function figureBones(figure: THREE.Object3D): BoneMap {
  *  and is not modelled here: neither of its clips is in the farm skin's table. */
 export const CHANNELS = 2;
 
+/** The rebuild-pass lag in key frames (1/60 s each); see the header. */
+export const LAG_KEYS = 4;
+
 export class PairAnim {
   private readonly clip: (Clip | null)[] = Array(CHANNELS).fill(null);
   private readonly t: number[] = Array(CHANNELS).fill(0);
   private readonly loop: boolean[] = Array(CHANNELS).fill(false);
+  private readonly lagKeys: number;
   /** the last clip each channel played, for the HUD and for tests */
   readonly last: (number | null)[] = Array(CHANNELS).fill(null);
   private readonly bones: BoneMap;
   private readonly byName: Map<number, Clip>;
 
-  constructor(bones: BoneMap, byName: Map<number, Clip>) {
+  /**
+   * `bones` is the figure's bone map; the constructor pins every bone's scale to
+   * +/-1 (the game's record-scale rule: the local matrix scales rotation columns
+   * by the record scale, a scalar sign, while the bind inverse keeps the rest
+   * scale - verified at 4.9e-6 against the runtime record).
+   */
+  constructor(bones: BoneMap, byName: Map<number, Clip>, opts: { lagKeys?: number } = {}) {
     this.bones = bones;
     this.byName = byName;
+    this.lagKeys = opts.lagKeys ?? LAG_KEYS;
+    for (const b of bones.values()) {
+      const s = Math.sign(b.scale.x) || 1;
+      b.scale.set(s, s, s);
+    }
   }
 
   /**
@@ -60,12 +86,6 @@ export class PairAnim {
    * instead of stopping. A name missing from the skin's table is skipped rather
    * than guessed at, and false means neither member was found - which is how a
    * wrong table shows up instead of silently doing nothing.
-   *
-   * The Q/N line floats (0.16 / 0.23 for the ground cycle) are deliberately NOT
-   * applied as a phase offset: the 2-D palette fit (tools/palette-repro.ts) shows
-   * the sampled phase is elapsed time minus ~4 keys, with no float * duration
-   * term - the floats prime the sampler's key cursors (CC410), they do not move
-   * the pose.
    */
   play(pair: readonly [number, number], phase = 0, loop = false): boolean {
     let started = false;
@@ -85,10 +105,10 @@ export class PairAnim {
   get busy(): boolean { return this.clip.some((c) => c !== null); }
 
   /**
-   * Advance and write the bones at the game's rate (1.0 - see the header). A
-   * channel that has finished stops writing, so the skeleton holds that clip's
-   * final pose until the next pair replaces it - which is what a non-looping
-   * clip does; a `loop` channel wraps instead. Re-calling `play` restarts the
+   * Advance each channel by dt (rate 1.0) and write its tracks' bones at
+   * `t - LAG_KEYS/60` seconds - the rebuild-pass lag. A channel that has finished
+   * stops writing, so the skeleton holds that clip's final pose until the next
+   * pair replaces it; a `loop` channel wraps. Re-calling `play` restarts the
    * channel time, as the game's clip_start does on every re-assertion.
    */
   update(dt: number): void {
@@ -99,7 +119,7 @@ export class PairAnim {
       if (this.t[i] >= c.duration) {
         if (this.loop[i]) { this.t[i] %= c.duration; } else { this.clip[i] = null; continue; }
       }
-      const f = this.t[i] * 60; // key frames are 1/60 s; duration is seconds
+      const f = Math.max(0, this.t[i] * 60 - this.lagKeys); // key frames are 1/60 s
       for (const tr of c.tracks) {
         const b = this.bones.get(tr.node);
         if (!b) continue;

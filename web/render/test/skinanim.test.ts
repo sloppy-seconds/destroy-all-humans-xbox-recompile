@@ -59,7 +59,7 @@ test("the two channels drive their own bones, independently", () => {
   const anim = new PairAnim(bones, new Map([
     [0xc0, slide(0xc0, 1, 1.0, [0, 0, 0], [10, 0, 0])],
     [0xc1, slide(0xc1, 2, 1.0, [0, 0, 0], [0, 20, 0])],
-  ]));
+  ]), { lagKeys: 0 });
   assert.ok(anim.play([0xc0, 0xc1]));
   anim.update(0.5);
   assert.ok(Math.abs(bones.get(1)!.position.x - 5) < 1e-4, "ch0 at half way");
