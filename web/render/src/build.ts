@@ -11,6 +11,7 @@ import { geometryBuffer, attributes, stripToList } from "../../assets/src/geomet
 import { type TextureSlot, pixelFormat, levels, decodeLevel, textureData } from "../../assets/src/texture.ts";
 import type { Materials } from "../../assets/src/material.ts";
 import { instances } from "../../assets/src/instances.ts";
+import { modelParts } from "../../assets/src/objects.ts";
 import { skinSections, hierarchyMaterials } from "../../assets/src/skin.ts";
 import { hierarchy } from "../../assets/src/objects.ts";
 
@@ -270,4 +271,24 @@ export function waterSurface(g: Group, w: Water, mats: Materials, tex: TextureCa
     out.add(mesh);
   });
   return out;
+}
+
+/** The model record a SetGeometry name stands for (hud3d.ts), by CRC: its parts in
+ *  their rest poses as one group, or a bare mesh record built alone; null when the
+ *  CRC names neither. */
+export function modelObject(g: Group, mats: Materials, tex: TextureCache, crc: number): THREE.Object3D | null {
+  const me = g.find(T.model, crc);
+  if (me) {
+    const grp = new THREE.Group();
+    for (const part of modelParts(g, mats.ptr, me)) {
+      const o = mesh(g, part.mesh, mats, tex);
+      if (!o) continue;
+      o.matrixAutoUpdate = false;
+      o.matrix.set(...(part.pose as [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number]));
+      grp.add(o);
+    }
+    return grp.children.length ? grp : null;
+  }
+  const ms = g.find(T.mesh, crc);
+  return ms ? mesh(g, ms, mats, tex) : null;
 }

@@ -25,7 +25,7 @@ import { KeyboardPad, gamepadState, gamepadName, mergePads } from "./pad.ts";
 import { StandInPlayer, type PlayerStart } from "./player.ts";
 import { PairAnim, figureBones } from "./skinanim.ts";
 import { SessionClock, loadSession, type SessionEvent } from "./session.ts";
-import { terrainPiece, mesh, texture, TextureCache, instanced, skinned, waterSurface } from "./build.ts";
+import { terrainPiece, mesh, texture, TextureCache, instanced, skinned, waterSurface, modelObject } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
 import { T } from "../../assets/src/types.ts";
@@ -742,6 +742,9 @@ async function show() {
         void loadStrings().then((t) => { if (t && lockView) lockView.lineText = (c) => t.byCrc(c); }); scene.add(lockView.group);
         (globalThis as { dahLock?: unknown }).dahLock = lockView;   // for test drivers
         lockView.onScan = (t) => { if (pageEngine) pageEngine.engine.missions.lastThought = t; };
+        // the game's own reticle art (HUD::TargetReticle's geometry), not our ring
+        const ret = modelObject(g, mats, tex, stringCrc("gui_target_reticle") >>> 0);
+        if (ret) lockView.setReticle(ret);
       }
       const ti = typeInfo(g, ob);
       if (ti.targetable) lockView.add(objKey(ob.at), o, ti.name, ti.resistance);

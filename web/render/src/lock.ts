@@ -106,6 +106,8 @@ export class LockView {
   private readonly configs: LockConfigs | null;
   private powers: Powers | null;
   private lastNow: number | undefined;
+  /** the camera last passed to update(); test drivers project the marker with it */
+  lastCamera: THREE.PerspectiveCamera | null = null;
   private readonly marker: THREE.Group;
   private readonly markerMat = new THREE.LineBasicMaterial({ color: GREY, depthTest: false, transparent: true });
   private readonly beam: THREE.Line;
@@ -145,6 +147,37 @@ export class LockView {
     this.beam.renderOrder = 999;
     this.beam.visible = false;
     this.group.add(this.marker, this.beam);
+  }
+
+  /**
+   * Replace the placeholder ring with the game's own reticle model
+   * (`gui_target_reticle`, the geometry `HUD::TargetReticle` draws). The model is
+   * normalised to the placeholder's unit size, so the per-frame placement, camera
+   * facing, and radius scaling are unchanged; it is drawn over the world like the
+   * game's HUD-space reticle (no depth test).
+   */
+  setReticle(obj: THREE.Object3D): void {
+    // the model is authored for the HUD camera (x across, z up, depth -y, see
+    // hud3d.ts): stand its plane up into the marker's XY so the camera-facing
+    // billboard shows it face-on.
+    const wrap = new THREE.Group();
+    wrap.rotation.x = -Math.PI / 2;
+    wrap.add(obj);
+    const box = new THREE.Box3().setFromObject(wrap);
+    const size = box.getSize(new THREE.Vector3());
+    const k = 2 / Math.max(size.x, size.y, 1e-6);   // the unit ring spans 2 across
+    const c = box.getCenter(new THREE.Vector3());
+    wrap.scale.setScalar(k);
+    wrap.position.set(-c.x * k, -c.y * k, -c.z * k);
+    wrap.traverse((x) => {
+      const m = (x as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+      for (const mm of Array.isArray(m) ? m : m ? [m] : []) {
+        mm.depthTest = false; mm.depthWrite = false; mm.transparent = true;
+      }
+    });
+    this.marker.clear();
+    this.marker.add(wrap);
+    this.marker.renderOrder = 999;
   }
 
   /** a placed object that can be targeted (its type's bit is set) */
@@ -204,6 +237,7 @@ export class LockView {
   /** one frame: the player, the camera, the pad; `now` in s */
   update(player: PlayerState, camera: THREE.PerspectiveCamera, pad: Pad, now: number, width: number, height: number,
     control = true): void {
+    this.lastCamera = camera;
     const cfgs = this.configs, pw = this.powers;
     if (!cfgs || !pw) return;
     const dt = this.lastNow === undefined ? 0 : Math.min(0.1, Math.max(0, now - this.lastNow));
