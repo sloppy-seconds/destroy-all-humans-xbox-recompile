@@ -459,19 +459,14 @@ reads the parts list once per object), and their per-frame draws are not reached
 the scene hooks, which see indirect calls only. The large flat quads at the lamps are
 additive glows ("Blending").
 
-**Correction (2026-12-16):** `+0xC0` is often 0 (most farm models and skins); the
-load method (`0x0F71D0`) passes it to the record cache `0x0E3500`, which yields
-nothing for 0. A hierarchy is its own record kind, `0xBA81AC90` (factory `0x0E00F0`,
-registered in `0x0E1300`), named after its **Lod**, not the model: the jetpack's
-(model `244D47EB`) is at farm block 2 +0x3634C4, named `5DC7746C` like its Lod, and
-nothing relocated points at it. Which code binds such a hierarchy to an instance is
-not yet known (issues/041).
-
 ### Lods: clip table and property table
 
 The Lod load method `0x0F2F10` fetches `+0xE4` as a record of type `0xBAB1E5A5`
 (animation) and files it with `0x0CE770` as the Lod's clip table - the skin clip
-table's layout (a mask, then (name, clip) pairs from +4). Details at `+0xC0` (count
+table's layout (a mask, then (name, clip) pairs from +4). A model's own `+0xCC` is a
+clip table too, filed under the model's name by `0x0F71D0`; the top detail is named
+like its Lod, so both land under one key (the filer keeps the first). For the jetpack
+(Lod `5DC7746C`) the two tables name the same eight clip records. Details at `+0xC0` (count
 `+0xC8`), `+0xC4` the skeleton owner, `+0xCC..+0xE0` six floats. The base load
 `0x0E7860` (every record) registers `+0xA0`, a property table (kind word, mask, then
 (key, pointer to a crc list) pairs), under the object's name with `0x0D3910`.

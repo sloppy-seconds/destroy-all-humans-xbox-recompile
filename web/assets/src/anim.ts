@@ -36,9 +36,15 @@ export function unpackQuat(a: number, b: number, c: number): number[] {
   return [s12(a), s12(y), s12(b), s12(c)].map((v) => v * 0.0005);
 }
 
+/** A skin's clips: the table at its +0xC4. */
 export function clips(g: Group, p: Pointers, skin: Entry): Clip[] {
   const t = p.at(skin.block, skin.offset + 0xc4);
-  if (!t) return [];
+  return t ? clipTable(g, p, t) : [];
+}
+
+/** The clips of a clip table at `t` - a skin's +0xC4, or an `animation` record a Lod
+ *  names at +0xE4 (the Lod load 0x0F2F10 files that record the same way, 0x0CE770). */
+export function clipTable(g: Group, p: Pointers, t: { block: number; offset: number }): Clip[] {
   const tv = view(g, t.block);
   const mask = tv.getUint32(t.offset, true);
   if (mask > 0xffff) return [];
