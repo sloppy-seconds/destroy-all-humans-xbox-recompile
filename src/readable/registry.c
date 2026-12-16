@@ -505,6 +505,9 @@ int movement_state_writes_decline(GuestRange *, int);
 void movement_glue_thrust_band_update(void); int movement_writes_thrust_band_update(GuestRange *, int);
 void sub_0004F9E0(void); void sub_0004F800(void);
 void sub_0004F5C0(void);
+void sub_00094180(void); void sub_00094A90(void); void sub_00094170(void); void sub_00094AE0(void);
+void emitters_glue_update_one(void); void emitters_glue_update(void); void emitters_glue_arm_one(void); void emitters_glue_arm(void);
+int emitters_writes_update_one(GuestRange *, int); int emitters_writes_update(GuestRange *, int); int emitters_writes_arm_one(GuestRange *, int); int emitters_writes_arm(GuestRange *, int);
 void sub_00028220(void); void sub_0004F470(void); void sub_0004F4C0(void);
 void anim_channels_glue_progress(void); void anim_channels_glue_clip_duration(void); void anim_channels_glue_set_rate(void);
 int anim_channels_writes_none(GuestRange *, int); int anim_channels_writes_set_rate(GuestRange *, int);
@@ -1723,6 +1726,10 @@ static const ReadableRoutine k_routines[] = {
     { 0x0004F9E0u, "movement_jump_request", sub_0004F9E0, movement_glue_jump_request, RET_VOID, movement_writes_decline },
     { 0x0004F800u, "movement_message", sub_0004F800, movement_glue_message, RET_VOID, movement_writes_decline },
     { 0x001095C0u, "attach_follow_node", sub_001095C0, attach_glue_follow_node, RET_VOID, attach_writes_follow_node },
+    { 0x00094180u, "emitter_update", sub_00094180, emitters_glue_update_one, RET_VOID, emitters_writes_update_one },
+    { 0x00094A90u, "emitters_update", sub_00094A90, emitters_glue_update, RET_VOID, emitters_writes_update },
+    { 0x00094170u, "emitter_arm", sub_00094170, emitters_glue_arm_one, RET_VOID, emitters_writes_arm_one },
+    { 0x00094AE0u, "emitters_arm", sub_00094AE0, emitters_glue_arm, RET_VOID, emitters_writes_arm },
     { 0x00028220u, "channel_progress", sub_00028220, anim_channels_glue_progress, RET_ST0, anim_channels_writes_none },
     { 0x0004F470u, "channel_clip_duration", sub_0004F470, anim_channels_glue_clip_duration, RET_ST0, anim_channels_writes_none },
     { 0x0004F4C0u, "channel_set_rate", sub_0004F4C0, anim_channels_glue_set_rate, RET_VOID, anim_channels_writes_set_rate },

@@ -80,6 +80,22 @@ are mirror addresses. It now refuses instead of reporting (`49626ec`), but befor
 manufactured false mismatches — the "23% noise floor" recorded against `0x51270` was
 mostly that.
 
+**Rebuilding the copy does not fix it (tried 2026-12-16; patch kept in
+`issues/041-shadow-all-aliasing-wip.patch`).** The mirrors and the contiguous window
+(`0x80000000`, where the objects are, with its tiled alias at `0xF0000000`) can be
+rebuilt in the copy from `/proc/self/maps` - one memfd per backing object, mapped at
+every view - and heap/device regions copied per call. The self-test (lifted vs lifted)
+still fails, for a reason no layout fixes: the swap sets `g_xbox_mem_offset`, a
+**process-wide** global (`recomp_types.h:132`), so while the copy run is in progress
+the audio thread runs on the copy too (it faulted on the copy's APU range) and writes
+into it. A run on a copy is only isolated if the offset is per-thread - a toolkit change
+touching every access in the generated code. Until then: routines on mirror/contiguous
+objects are verified by the declared-range shadow (small ones) or not at all.
+
+Also: `[CRASH] signal 11 ... Xbox VA of fault: 0xFE80xxxx` lines are the APU register
+faults the layout services by design; a clean control has ~512 of them. Count
+`dumped core`, not `[CRASH]`, for real crashes.
+
 `0x7F490` is an initialiser called once per run, not a clip routine. Two separate wrong
 readings of it are recorded and voided in `issues/007`.
 

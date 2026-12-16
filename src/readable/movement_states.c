@@ -181,8 +181,8 @@ typedef struct {
 #define FN_SUB_STOP_VA    0x00094AE0u  /* ecx = movement object + 0xF0 */
 #define FN_CHAR_ENTER_VA  0x0007E410u  /* ecx = character */
 #define FN_CHAR_EXIT_VA   0x0007E430u  /* ecx = character */
-#define FN_SUPPLY_GET_VA  0x0004F470u  /* (index) -> float in ST0, ret 4 */
-#define FN_SUPPLY_ADD_VA  0x0004F4C0u  /* (value, index) -> table[index]+0x10, ret 8 */
+#define FN_CLIP_DURATION_VA 0x0004F470u /* channel_clip_duration (anim_channels.c): (index) -> ST0, ret 4 */
+#define FN_SET_RATE_VA    0x0004F4C0u  /* channel_set_rate (anim_channels.c): (rate, index), ret 8 */
 #define FN_CHAR_MOVE_VA   0x0007E5D0u  /* ecx = character, one arg: 0, or the movement object */
 #define FN_SHUTDOWN_TAIL_VA 0x000585E0u /* ecx = movement object, no args: where shutdown continues */
 #define F_EPS4_VA         0x00229974u  /* 1e-4f */
@@ -576,24 +576,27 @@ static void active_exit(uint32_t m)
     guest_thiscall(FN_SUB_STOP_VA, m + 0xF0u, 0, NULL);
 }
 
-/* The branch that feeds the thrust supply, and retires to Inactive once it is
- * spent. */
+/* Times the jetpack's Active clip to the tank: channel 0 plays at
+ * duration * supply_rate, so the clip runs once in 1 / supply_rate seconds - the
+ * time +0xE4 takes to drain (0x4FC30). It does not touch the supply; an earlier
+ * reading took 0x4F470 / 0x4F4C0 for a supply get / add (issues/002). Then retires
+ * to Inactive once the recharge is spent. */
 static void active_thrust(uint32_t m)
 {
     const uint32_t chr = MOVEMENT(m)->character;
     const float rate = CHARACTER(chr)->unknown_0x361
         ? 0.02f
         : GUEST(TypeRecord, CHARACTER(chr)->type_record)->supply_rate;
-    guest_thiscall(FN_SUPPLY_GET_VA, m, 2, (const uint32_t[]){ 0u, 0u });
+    guest_thiscall(FN_CLIP_DURATION_VA, m, 2, (const uint32_t[]){ 0u, 0u });
     const uint32_t add = f2u((float)guest_pop_st0() * rate);
     /* The index is 0, and in the original it arrives by a trick worth knowing:
      * 0x4F470 is called after two pushes but pops only one (ret 4), so a zero is
      * deliberately left on the stack, and that leftover is the second argument of
      * the 0x4F4C0 call. Passing one argument here instead reads the index from
      * whatever the caller's stack happened to hold - a wild write at
-     * table + garbage * 0x70 + 0x10. guest_call restores esp itself, so nothing
+     * animator + garbage * 0x70 + 0x10. guest_call restores esp itself, so nothing
      * about the mismatch is visible in a log. */
-    guest_thiscall(FN_SUPPLY_ADD_VA, m, 2, (const uint32_t[]){ add, 0u });
+    guest_thiscall(FN_SET_RATE_VA, m, 2, (const uint32_t[]){ add, 0u });
     /* Strictly below, again: the original branches on the FPU's parity flag here,
      * so an unordered compare skips the request too. */
     if (gf(m + offsetof(Movement, recharge)) < gf(F_EPS4_VA)
