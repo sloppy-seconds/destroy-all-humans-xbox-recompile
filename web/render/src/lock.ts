@@ -118,6 +118,14 @@ export class LockView {
   playCue: (crc: number) => Promise<void> | null = () => null;
   /** a thought line's text (the string table, by the line's CRC) */
   lineText: (crc: number) => string | undefined = () => undefined;
+  /**
+   * The game's own thought display: called with the thought's text (and the voice
+   * duration the typewriter should pace by) when a read completes, and with null
+   * when it should clear. Return true when the game's display took it - the
+   * `Hud::WeaponCortex` Changed path through the display tree - and the plain
+   * HTML box is skipped.
+   */
+  onThought: (text: string | null, voDuration: number | undefined) => boolean = () => false;
   /** the thought's text box over the canvas: our own plain box (attach()) */
   private textBox: HTMLDivElement | null = null;
   private canvas: HTMLElement | null = null;
@@ -303,7 +311,16 @@ export class LockView {
     this.onScan(tr.typeName);
     const voice = this.playCue(th.cue);
     if (voice) this.cuesPlayed++;
-    this.showText(this.lineText(th.line), voice, this.configs ? 1 / this.configs.timing.beamRate : 1);
+    const text = this.lineText(th.line);
+    const vo = this.configs ? 1 / this.configs.timing.beamRate : 1;
+    if (text && this.onThought(text, vo)) {
+      // the game's bubble shows it; clear it when the voice ends, as the box does
+      const token = ++this.textToken;
+      void Promise.all([new Promise<void>((res) => setTimeout(res, vo * 1000)), voice ?? Promise.resolve()])
+        .then(() => { if (token === this.textToken) this.onThought(null, undefined); });
+    } else {
+      this.showText(text, voice, vo);
+    }
   }
 
   /** put the thought's text box over `canvas` (the renderer's) */

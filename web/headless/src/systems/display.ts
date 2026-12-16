@@ -407,6 +407,17 @@ export class GuiDisplay implements System {
     finally { this.running.pop(); }
   }
 
+  /** the typed classes' SetActivated(flag) hook: the native activation path calls
+   *  it when an object's active state changes (Hud::WeaponCortex uses it to bring
+   *  its `display` container up with the cortex). */
+  private setActivated(o: DisplayObject, on: boolean): void {
+    const f = this.host.vm.get(o.table, "SetActivated");
+    if (!isFunc(f)) return;
+    this.running.push(o);
+    try { this.host.callLua(f, [this.gd(), o.table, on ? 1 : undefined], 0, "SetActivated"); }
+    finally { this.running.pop(); }
+  }
+
   private layout(o: DisplayObject): void {
     const p = o.parent;
     const pe = p ? p.extent : [SCREEN_W, SCREEN_H];
@@ -434,6 +445,7 @@ export class GuiDisplay implements System {
           o.active = true;
           this.layout(o);
           this.handler(o, 11);
+          this.setActivated(o, true);
           for (const c of o.children) this.post(c, 5);
         }
         return;
@@ -441,6 +453,7 @@ export class GuiDisplay implements System {
         if (o.active) {
           o.active = false;
           this.handler(o, 12);
+          this.setActivated(o, false);
           for (const c of o.children) this.post(c, 2);
         }
         return;

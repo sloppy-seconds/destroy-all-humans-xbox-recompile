@@ -742,6 +742,15 @@ async function show() {
         void loadStrings().then((t) => { if (t && lockView) lockView.lineText = (c) => t.byCrc(c); }); scene.add(lockView.group);
         (globalThis as { dahLock?: unknown }).dahLock = lockView;   // for test drivers
         lockView.onScan = (t) => { if (pageEngine) pageEngine.engine.missions.lastThought = t; };
+        // the game's own thought display: the Hud::WeaponCortex Changed path (the
+        // gui_thought_bubble model + typewriter text), not our HTML box
+        lockView.onThought = (text, vo) => {
+          const d = pageEngine?.engine.display;
+          const o = d?.find("main.alien.cortex");
+          if (!d || !o) return false;
+          d.run(o, "Changed", text === null ? [undefined] : [text, vo]);
+          return true;
+        };
         // the game's own reticle art (HUD::TargetReticle's geometry), not our ring
         const ret = modelObject(g, mats, tex, stringCrc("gui_target_reticle") >>> 0);
         if (ret) lockView.setReticle(ret);
