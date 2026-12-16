@@ -171,7 +171,7 @@ function worldAt(a: Clip | null, fa: number, b: Clip | null, fb: number): Mat4[]
       o[3] = pos[0]; o[7] = pos[1]; o[11] = pos[2];
       return o;
     }
-    return trs(pos, sampleRot(t.rot, frame), scaleOf(m));
+    return trs(pos, sampleRot(t.rot, frame), Math.sign(scaleOf(m)));
   });
   const out = new Array<Mat4>(nodes.length);
   const go = (i: number, d: number): Mat4 =>
