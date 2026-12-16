@@ -487,7 +487,7 @@ void sub_000991A0(void); void sub_00097C90(void); void sub_00098050(void); void 
 void sub_0004F6B0(void); void sub_0009A6C0(void); void sub_0009A760(void); void sub_00097D70(void);
 void sub_000A19F0(void); void sub_000A1A30(void); void sub_00098FA0(void); void sub_000A3C90(void);
 void powers_glue_state_request(void); void powers_glue_state_tick(void); void powers_glue_begin_target(void);
-void movement_glue_jump_request(void); void movement_glue_message(void);
+void movement_glue_jump_request(void); void movement_glue_message(void); void movement_glue_thrust_step(void);
 int movement_writes_decline(GuestRange *, int);
 void movement_glue_state_sputter(void); void movement_glue_state_inactive(void);
 void movement_glue_state_hit(void); void movement_glue_state_closing(void);
@@ -503,7 +503,7 @@ void sub_00050120(void); void movement_glue_state_active(void);
 void sub_000503D0(void); void sub_000505E0(void);
 int movement_state_writes_decline(GuestRange *, int);
 void movement_glue_thrust_band_update(void); int movement_writes_thrust_band_update(GuestRange *, int);
-void sub_0004F9E0(void); void sub_0004F800(void);
+void sub_0004F9E0(void); void sub_0004F800(void); void sub_0004FC30(void);
 void sub_0004F5C0(void);
 void sub_00094180(void); void sub_00094A90(void); void sub_00094170(void); void sub_00094AE0(void);
 void emitters_glue_update_one(void); void emitters_glue_update(void); void emitters_glue_arm_one(void); void emitters_glue_arm(void);
@@ -1725,6 +1725,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00122B00u, "lua_movie_stop", sub_00122B00, movie_glue_lua_stop, RET_INT, movie_writes_decline },
     { 0x0004F9E0u, "movement_jump_request", sub_0004F9E0, movement_glue_jump_request, RET_VOID, movement_writes_decline },
     { 0x0004F800u, "movement_message", sub_0004F800, movement_glue_message, RET_VOID, movement_writes_decline },
+    { 0x0004FC30u, "movement_thrust_step", sub_0004FC30, movement_glue_thrust_step, RET_VOID, movement_writes_decline },
     { 0x001095C0u, "attach_follow_node", sub_001095C0, attach_glue_follow_node, RET_VOID, attach_writes_follow_node },
     { 0x00094180u, "emitter_update", sub_00094180, emitters_glue_update_one, RET_VOID, emitters_writes_update_one },
     { 0x00094A90u, "emitters_update", sub_00094A90, emitters_glue_update, RET_VOID, emitters_writes_update },
@@ -2332,7 +2333,7 @@ typedef struct {
 static Stats s_stats[N_ROUTINES];
 static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
 
-enum { MODE_OFF, MODE_SHADOW, MODE_ON, MODE_SHADOW_ALL };
+enum { MODE_OFF, MODE_SHADOW, MODE_ON, MODE_SHADOW_ALL, MODE_TRACE };
 static int s_mode = -1;
 static unsigned char s_enabled[N_ROUTINES];
 /* DAH_READABLE_BREAK=va,va,... or "all": harness self-test. Corrupts those
@@ -2430,7 +2431,7 @@ static void print_summary(const char *when)
                 when, k_routines[i].name, k_routines[i].va, s_stats[i].calls,
                 s_stats[i].mismatches,
                 s_mode == MODE_SHADOW ? "shadow" : s_mode == MODE_SHADOW_ALL ? "shadow-all"
-                : s_mode == MODE_ON ? "on" : "off",
+                : s_mode == MODE_TRACE ? "trace" : s_mode == MODE_ON ? "on" : "off",
                 s_stats[i].skipped);
     }
     pthread_mutex_unlock(&s_mu);
@@ -2834,6 +2835,323 @@ static void shadow_call(int i)
     }
 }
 
+/* ---- call-trace shadow: DAH_READABLE=trace ----
+ *
+ * For routines that mostly orchestrate - a state handler that requests states,
+ * starts clips, plays sounds - neither comparison above works: the declared-range
+ * shadow would run every callee twice (two sounds, two allocations), and shadow-all
+ * cannot isolate a copy while other threads run (docs/HANDOFF.md). This mode runs the
+ * callees once:
+ *
+ *   1. the lifted routine runs live. Each call it makes directly (depth 1) passes a
+ *      recording trampoline: target, ecx, 8 stack words, eax, an x87 result if it
+ *      left one, and the watched span (the routine's object, from ecx) before and
+ *      after - then the real callee runs, once.
+ *   2. the span is put back and the readable routine runs with guest_call answering
+ *      from the recording: each call must name the same target, ecx and arguments as
+ *      the next recorded one, and gets the recorded result and the recorded change to
+ *      the span instead of running.
+ *   3. compared: the call sequence (none missing, none extra), the registers, and the
+ *      span's bytes. The game keeps the lifted result.
+ *
+ * What it does not see: a write the readable routine makes outside the span, and a
+ * read it makes of memory a callee changed outside the span (it sees the value after
+ * the lifted run). The first is a missed mismatch; the second shows up as a false
+ * one. So the span is a list: DAH_READABLE_TRACE_SPAN="0x114,0x28:0x58,0x28/0x8:0x1E0"
+ * watches 0x114 bytes at ecx, 0x58 at [ecx+0x28], 0x1E0 at [[ecx+0x28]+0x8] - each
+ * entry a path of offsets from ecx, '/' following a pointer, then ':' and a length
+ * (a bare length is ecx itself). A null pointer on a path drops that range. Default:
+ * 0x200 bytes at ecx.
+ */
+#define TRACE_MAX_CALLS 64
+#define TRACE_ARGS 8
+#define TRACE_SPAN_MAX 0x1000      /* all watched ranges together */
+#define TRACE_RANGES 6
+typedef struct {
+    uint32_t va, ecx, args[TRACE_ARGS], eax;
+    int pushed;                 /* left one more value on the x87 stack */
+    double st0;
+} TraceCall;
+static TraceCall s_tr[TRACE_MAX_CALLS];
+static uint8_t s_tr_pre[TRACE_MAX_CALLS][TRACE_SPAN_MAX], s_tr_post[TRACE_MAX_CALLS][TRACE_SPAN_MAX];
+static int s_tr_n, s_tr_k, s_tr_overflow, s_tr_bad;
+static char s_tr_why[160];
+static uint32_t s_tr_span = 0x200;        /* total bytes watched this call */
+static char s_tr_paths[256] = "0x200";
+static int s_tr_nr;
+static uint32_t s_tr_rb[TRACE_RANGES], s_tr_rl[TRACE_RANGES];   /* guest base, length */
+/* DAH_READABLE_TRACE_FRAME=n: also watch the n bytes below esp at entry, the
+ * routine's own stack frame. Callees write results through pointers into it
+ * (out-parameters, vectors scaled in place), so it is replayed like any range;
+ * but it is NOT compared at the end - the lifted routine's pushes, saved
+ * registers and callee frames live there and the readable one has none of them.
+ * s_tr_frame_r is its range index, -1 when off. */
+static uint32_t s_tr_frame;
+static int s_tr_frame_r = -1;
+
+/* resolve the watched ranges for this call from ecx (and esp, for the frame) */
+static void trace_ranges(uint32_t ecx, uint32_t esp)
+{
+    char buf[256], *tok, *save = NULL;
+    uint32_t total = 0;
+    s_tr_nr = 0;
+    snprintf(buf, sizeof buf, "%s", s_tr_paths);
+    for (tok = strtok_r(buf, ",", &save); tok && s_tr_nr < TRACE_RANGES;
+         tok = strtok_r(NULL, ",", &save)) {
+        char *colon = strchr(tok, ':');
+        uint32_t p = ecx, len;
+        if (colon) {
+            *colon = 0;
+            len = (uint32_t)strtoul(colon + 1, NULL, 0);
+            char *s2 = NULL, *step;
+            for (step = strtok_r(tok, "/", &s2); step && p; step = strtok_r(NULL, "/", &s2))
+                p = GUEST_U32(p + (uint32_t)strtoul(step, NULL, 0));
+        } else {
+            len = (uint32_t)strtoul(tok, NULL, 0);
+        }
+        if (!p || !len || total + len > TRACE_SPAN_MAX)
+            continue;
+        s_tr_rb[s_tr_nr] = p; s_tr_rl[s_tr_nr] = len; s_tr_nr++;
+        total += len;
+    }
+    s_tr_frame_r = -1;
+    if (s_tr_frame && s_tr_nr < TRACE_RANGES && total + s_tr_frame <= TRACE_SPAN_MAX) {
+        s_tr_frame_r = s_tr_nr;
+        s_tr_rb[s_tr_nr] = esp - s_tr_frame; s_tr_rl[s_tr_nr] = s_tr_frame; s_tr_nr++;
+        total += s_tr_frame;
+    }
+    s_tr_span = total;
+}
+
+/* the watched ranges, packed into / unpacked from one buffer */
+static void trace_save(uint8_t *dst)
+{
+    for (int r = 0; r < s_tr_nr; r++) {
+        memcpy(dst, GUEST(uint8_t, s_tr_rb[r]), s_tr_rl[r]);
+        dst += s_tr_rl[r];
+    }
+}
+
+static void trace_load(const uint8_t *src)
+{
+    for (int r = 0; r < s_tr_nr; r++) {
+        memcpy(GUEST(uint8_t, s_tr_rb[r]), src, s_tr_rl[r]);
+        src += s_tr_rl[r];
+    }
+}
+
+/* the guest address of packed offset o, for a report */
+static uint32_t trace_addr(uint32_t o, int *range)
+{
+    for (int r = 0; r < s_tr_nr; r++) {
+        if (o < s_tr_rl[r]) { *range = r; return s_tr_rb[r] + o; }
+        o -= s_tr_rl[r];
+    }
+    *range = -1;
+    return 0;
+}
+static pthread_mutex_t s_tr_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread int s_tr_record, s_tr_depth, s_tr_busy;
+static __thread uint32_t s_tr_pending_va;
+__thread int g_readable_replay;
+
+extern guest_fn recomp_lookup_kernel(uint32_t);
+
+static void trace_rec_tramp(void)
+{
+    const uint32_t va = s_tr_pending_va, esp0 = g_esp;
+    guest_fn real;
+    TraceCall *c = s_tr_n < TRACE_MAX_CALLS ? &s_tr[s_tr_n] : NULL;
+    int top0 = g_fp_top;
+
+    s_tr_depth++;                        /* nested calls resolve normally */
+    real = recomp_lookup_manual(va);
+    if (!real) real = recomp_lookup(va);
+    if (!real) real = recomp_lookup_kernel(va);
+    if (c) {
+        c->va = va; c->ecx = g_ecx;
+        for (int k = 0; k < TRACE_ARGS; k++)
+            c->args[k] = GUEST_U32(esp0 + 4u + 4u * (uint32_t)k);
+        trace_save(s_tr_pre[s_tr_n]);
+    } else {
+        s_tr_overflow = 1;
+    }
+    if (real) real();
+    s_tr_depth--;
+    if (c) {
+        c->eax = g_eax;
+        c->pushed = g_fp_top == ((top0 + 7) & 7);
+        c->st0 = g_fp_stack[g_fp_top & 7];
+        trace_save(s_tr_post[s_tr_n]);
+        s_tr_n++;
+    }
+}
+
+#include <stdarg.h>
+static void trace_fail(const char *fmt, ...)
+{
+    if (!s_tr_bad) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(s_tr_why, sizeof s_tr_why, fmt, ap);
+        va_end(ap);
+    }
+    s_tr_bad = 1;
+}
+
+uint32_t readable_replay_call(uint32_t va, uint32_t ecx, unsigned nargs, const uint32_t *args)
+{
+    const int k = s_tr_k++;
+    if (k >= s_tr_n) {
+        trace_fail("call %u to %08X: the lifted routine made only %u calls", (uint32_t)k, va, (uint32_t)s_tr_n);
+        g_eax = 0;
+        return 0;
+    }
+    const TraceCall *c = &s_tr[k];
+    if (c->va != va)
+        trace_fail("call %u: lifted called %08X, readable %08X", (uint32_t)k, c->va, va);
+    else if (ecx != 0 && c->ecx != ecx)   /* ecx 0: a cdecl callee, no `this` */
+        trace_fail("call %u to %08X: ecx lifted %08X readable %08X", (uint32_t)k, va, c->ecx, ecx);
+    for (unsigned a = 0; a < nargs && a < TRACE_ARGS; a++)
+        if (c->args[a] != args[a]) {
+            trace_fail("call %u to %08X: argument %u lifted %08X readable %08X",
+                       (uint32_t)k, va, a, c->args[a], args[a]);
+            break;
+        }
+    /* the callee's change to the span, byte by byte, onto what is there now */
+    static uint8_t now[TRACE_SPAN_MAX];
+    trace_save(now);
+    for (uint32_t o = 0; o < s_tr_span; o++)
+        if (s_tr_pre[k][o] != s_tr_post[k][o])
+            now[o] = s_tr_post[k][o];
+    trace_load(now);
+    g_eax = c->eax;
+    if (c->pushed)
+        guest_return_st0(c->st0);
+    return g_eax;
+}
+
+static void trace_call(int i)
+{
+    const ReadableRoutine *rt = &k_routines[i];
+    static uint8_t pre[TRACE_SPAN_MAX], post_l[TRACE_SPAN_MAX], post_r[TRACE_SPAN_MAX];
+    Regs in, a, b;
+
+    if (s_tr_busy || pthread_mutex_trylock(&s_tr_mu) != 0) {
+        rt->lifted();                    /* nested in itself, or another thread is in */
+        return;
+    }
+    s_tr_busy = 1;
+    regs_save(&in);
+    trace_ranges(in.ecx, in.esp);
+    trace_save(pre);
+    /* the caller's argument area: a routine may use its own argument slots as
+     * locals, so the readable run must start from them as they were, and the two
+     * results are compared there too, as the declared-range shadow does */
+    uint8_t args_pre[0x40], args_l[0x40], args_r[0x40];
+    memcpy(args_pre, GUEST(uint8_t, in.esp + 4u), sizeof args_pre);
+
+    s_tr_n = 0; s_tr_overflow = 0;
+    s_tr_record = 1; s_tr_depth = 0;
+    rt->lifted();
+    s_tr_record = 0;
+    regs_save(&a);
+    trace_save(post_l);
+    memcpy(args_l, GUEST(uint8_t, in.esp + 4u), sizeof args_l);
+
+    trace_load(pre);
+    memcpy(GUEST(uint8_t, in.esp + 4u), args_pre, sizeof args_pre);
+    regs_load(&in);
+    s_tr_k = 0; s_tr_bad = 0; s_tr_why[0] = 0;
+    g_readable_replay = 1;
+    rt->glue();
+    g_readable_replay = 0;
+    regs_save(&b);
+    trace_save(post_r);
+    memcpy(args_r, GUEST(uint8_t, in.esp + 4u), sizeof args_r);
+
+    if (s_break[i])                      /* negative control: one byte of the result */
+        post_r[0x10] ^= 1;
+
+    char what[200] = "";
+    if (s_tr_overflow)
+        snprintf(what, sizeof what, "more than %d calls (raise TRACE_MAX_CALLS)", TRACE_MAX_CALLS);
+    else if (s_tr_bad)
+        snprintf(what, sizeof what, "calls: %s", s_tr_why);
+    else if (s_tr_k != s_tr_n)
+        snprintf(what, sizeof what, "calls: readable made %d of the lifted routine's %d", s_tr_k, s_tr_n);
+    else if (a.esp != b.esp)
+        snprintf(what, sizeof what, "esp");
+    else if (a.ebx != b.ebx || a.esi != b.esi || a.edi != b.edi || a.ebp != b.ebp)
+        snprintf(what, sizeof what, "callee-saved registers");
+    else if (rt->ret == RET_INT && a.eax != b.eax)
+        snprintf(what, sizeof what, "eax");
+    else if (rt->ret == RET_AL && (a.eax & 0xFFu) != (b.eax & 0xFFu))
+        snprintf(what, sizeof what, "al");
+    else if (rt->ret == RET_ST0 && (a.fp_top != b.fp_top ||
+             memcmp(&a.fp[a.fp_top & 7], &b.fp[b.fp_top & 7], sizeof(double))))
+        snprintf(what, sizeof what, "ST0");
+    else if (memcmp(args_l, args_r, sizeof args_l))
+        snprintf(what, sizeof what, "the argument area");
+    else
+        for (uint32_t o = 0; o < s_tr_span; o++)
+            if (post_l[o] != post_r[o]) {
+                int r;
+                const uint32_t ga = trace_addr(o, &r);
+                if (r == s_tr_frame_r)
+                    continue;            /* replayed, never compared */
+                snprintf(what, sizeof what, "range %d +0x%X (%08X): lifted %02X readable %02X",
+                         r, ga - (r >= 0 ? s_tr_rb[r] : 0), ga, post_l[o], post_r[o]);
+                break;
+            }
+
+    trace_load(post_l);                  /* the game keeps lifted's */
+    memcpy(GUEST(uint8_t, in.esp + 4u), args_l, sizeof args_l);
+    regs_load(&a);
+    s_tr_busy = 0;
+    pthread_mutex_unlock(&s_tr_mu);
+
+    pthread_mutex_lock(&s_mu);
+    s_stats[i].calls++;
+    if (what[0]) {
+        s_stats[i].mismatches++;
+        if (s_stats[i].logged < 8) {
+            s_stats[i].logged++;
+            pthread_mutex_unlock(&s_mu);
+            fprintf(stderr, "[READABLE] MISMATCH %s (0x%08X) in %s\n", rt->name, rt->va, what);
+            fprintf(stderr, "[READABLE]   entry ecx=%08X args=%08X %08X; %d lifted calls:",
+                    in.ecx, GUEST_U32(in.esp + 4), GUEST_U32(in.esp + 8), s_tr_n);
+            for (int k = 0; k < s_tr_n && k < 16; k++)
+                fprintf(stderr, " %08X(%08X)", s_tr[k].va, s_tr[k].args[0]);
+            fprintf(stderr, "\n");
+            /* DAH_READABLE_TRACE_DUMP=off,off,...: dwords of the first range (from ecx)
+             * as they were on entry and after each version */
+            const char *dump = getenv("DAH_READABLE_TRACE_DUMP");
+            if (dump) {
+                char buf[128], *tok, *sv = NULL;
+                snprintf(buf, sizeof buf, "%s", dump);
+                for (tok = strtok_r(buf, ",", &sv); tok; tok = strtok_r(NULL, ",", &sv)) {
+                    uint32_t o = (uint32_t)strtoul(tok, NULL, 0), x, y, z;
+                    if (o + 4 > s_tr_rl[0]) continue;
+                    memcpy(&x, pre + o, 4); memcpy(&y, post_l + o, 4); memcpy(&z, post_r + o, 4);
+                    fprintf(stderr, "[READABLE]     +0x%X: entry %08X lifted %08X readable %08X\n", o, x, y, z);
+                }
+                fprintf(stderr, "[READABLE]     ranges:");
+                for (int r = 0; r < s_tr_nr; r++)
+                    fprintf(stderr, " %08X+%X", s_tr_rb[r], s_tr_rl[r]);
+                fprintf(stderr, "\n");
+            }
+            return;
+        }
+    }
+    pthread_mutex_unlock(&s_mu);
+    {   /* periodic summary, so a run killed by a timeout still reports */
+        static time_t last;
+        time_t now = time(NULL);
+        if (now - last >= 30) { last = now; print_summary("summary"); }
+    }
+}
+
 /* A fixed pool of trampolines, one per table slot, so the registry hands out
  * plain guest_fn pointers like any other manual override. Adding a routine is
  * one row in k_routines. Unused slots are never handed out. */
@@ -2843,6 +3161,7 @@ static void shadow_call(int i)
         if ((n) >= N_ROUTINES) return; \
         if (s_mode == MODE_SHADOW) shadow_call(n); \
         else if (s_mode == MODE_SHADOW_ALL) shadow_call_all(n); \
+        else if (s_mode == MODE_TRACE) trace_call(n); \
         else { k_routines[n].glue(); s_stats[n].calls++; } \
     }
 TRAMPOLINE(0) TRAMPOLINE(1) TRAMPOLINE(2) TRAMPOLINE(3) TRAMPOLINE(4) TRAMPOLINE(5) TRAMPOLINE(6) TRAMPOLINE(7)
@@ -3112,6 +3431,7 @@ static void init_mode(void)
 
     s_mode = !m ? MODE_OFF : !strcmp(m, "shadow") ? MODE_SHADOW
            : !strcmp(m, "shadow-all") ? MODE_SHADOW_ALL
+           : !strcmp(m, "trace") ? MODE_TRACE
            : !strcmp(m, "on") ? MODE_ON : MODE_OFF;
     for (i = 0; i < N_ROUTINES; i++)
         s_enabled[i] = s_mode != MODE_OFF;
@@ -3163,9 +3483,15 @@ static void init_mode(void)
             }
         }
     }
+    if (s_mode == MODE_TRACE && getenv("DAH_READABLE_TRACE_SPAN")) {
+        snprintf(s_tr_paths, sizeof s_tr_paths, "%s", getenv("DAH_READABLE_TRACE_SPAN"));
+    }
+    if (s_mode == MODE_TRACE && getenv("DAH_READABLE_TRACE_FRAME"))
+        s_tr_frame = (uint32_t)strtoul(getenv("DAH_READABLE_TRACE_FRAME"), NULL, 0) & ~3u;
     if (s_mode != MODE_OFF) {
         fprintf(stderr, "[READABLE] mode %s, %d routines\n",
-                s_mode == MODE_SHADOW ? "shadow" : s_mode == MODE_SHADOW_ALL ? "shadow-all" : "on", N_ROUTINES);
+                s_mode == MODE_SHADOW ? "shadow" : s_mode == MODE_SHADOW_ALL ? "shadow-all"
+                : s_mode == MODE_TRACE ? "trace" : "on", N_ROUTINES);
         atexit(at_exit_summary);
     }
 }
@@ -3178,6 +3504,10 @@ guest_fn dah_readable_lookup(uint32_t va)
         init_mode();             /* first call is on the boot thread, single-threaded */
     if (s_mode == MODE_OFF)
         return 0;
+    if (s_tr_record && s_tr_depth == 0) {   /* a direct call of the routine under trace */
+        s_tr_pending_va = va;
+        return trace_rec_tramp;
+    }
     i = routine_index(va);
     return (i >= 0 && s_enabled[i]) ? k_tramps[i] : 0;
 }

@@ -105,9 +105,17 @@ extern void (*recomp_lookup_manual(uint32_t))(void);
 
 #define GUEST_CALL_RETURN_MARK 0xCA11BAC0u   /* stands in for the return address */
 
+/* DAH_READABLE=trace (registry.c): while a readable routine is being checked
+ * against a recording of the lifted one, its calls are answered from the recording
+ * instead of executed. Zero otherwise: one thread-local load per call. */
+extern __thread int g_readable_replay;
+uint32_t readable_replay_call(uint32_t va, uint32_t ecx, unsigned nargs, const uint32_t *args);
+
 static inline uint32_t guest_call(uint32_t va, uint32_t ecx, uint32_t edx,
                                   unsigned nargs, const uint32_t *args)
 {
+    if (g_readable_replay)
+        return readable_replay_call(va, ecx, nargs, args);
     uint32_t esp0 = g_esp;
     void (*fn)(void);
     for (unsigned i = nargs; i-- > 0;) {

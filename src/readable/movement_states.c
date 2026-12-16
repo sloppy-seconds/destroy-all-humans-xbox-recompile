@@ -48,6 +48,7 @@
  * the game on them.
  */
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -77,8 +78,13 @@ typedef struct {
     uint8_t unknown_0x2C[0x94];
     uint32_t character;     /* +0xC0 */
     uint8_t unknown_0xC4[0x08];
-    StateMachine fsm;       /* +0xCC the state machine, embedded by value (16 bytes) */
-    uint32_t unknown_0xDC;
+    StateMachine fsm;       /* +0xCC the state machine, embedded by value: 0x14 bytes,
+                             * +0xCC..+0xDF. An earlier version said 16 and padded a
+                             * dword at +0xDC on top, which put every field below 4
+                             * bytes late - recharge read +0xE8, the band went to
+                             * +0x114 - and a shadow that compared only the declared
+                             * (wrong) offsets passed it. DAH_READABLE=trace caught it
+                             * (2026-12-16); the asserts below keep it caught. */
     uint32_t unknown_0xE0;
     float recharge;         /* +0xE4 the thrust supply, clamped to [0, 1] */
     float reaction;         /* +0xE8 the hit-reaction countdown, written by the damage handler */
@@ -90,6 +96,16 @@ typedef struct {
     int32_t thrust_band;    /* +0x110 the last thrust band 0x0004F5C0 started a clip for
                              * (0..3); the constructor 0x00050690 zeroes it */
 } Movement;
+_Static_assert(sizeof(StateMachine) == 0x14, "the embedded fsm is five dwords");
+_Static_assert(offsetof(Movement, fsm) == 0xCC, "movement +0xCC");
+_Static_assert(offsetof(Movement, recharge) == 0xE4, "movement +0xE4");
+_Static_assert(offsetof(Movement, reaction) == 0xE8, "movement +0xE8");
+_Static_assert(offsetof(Movement, jump_held) == 0x10C, "movement +0x10C");
+_Static_assert(offsetof(Movement, jump_requested) == 0x10D, "movement +0x10D");
+_Static_assert(offsetof(Movement, jump_disabled) == 0x10E, "movement +0x10E");
+_Static_assert(offsetof(Movement, thrust_band) == 0x110, "movement +0x110");
+_Static_assert(offsetof(Movement, character) == 0xC0, "movement +0xC0");
+_Static_assert(offsetof(Movement, animated) == 0x28, "movement +0x28");
 
 /* The character, as far as the reaction test reaches into it. */
 typedef struct {
@@ -114,19 +130,30 @@ typedef struct {
     uint32_t announce;    /* +0x6C */
 } MovementVtable;
 
-/* The object at the movement object's +0x28, and what it points at, as far as the
- * closing state's Process reads them. What these two gates mean is not known;
- * only which bits are read, and in which order. */
+/* The object at the movement object's +0x28 (its animated instance) and that
+ * instance's animator, as far as the clip gate reads them (anim_channels.c has the
+ * channel layout). An earlier version declared the animator pointer as the second
+ * dword - at +0x04, not +0x08 - and so read the wrong word; DAH_READABLE=trace
+ * caught it (2026-12-16). */
 typedef struct {
     uint32_t unknown_0x00;
-    uint32_t unknown_0x08;
+    uint32_t unknown_0x04;
+    uint32_t animator;      /* +0x08 the channel array, or 0 */
 } Animated;
+_Static_assert(offsetof(Animated, animator) == 0x08, "instance +0x08 is the animator");
 
 typedef struct {
-    uint32_t unknown_0x00;
+    uint32_t channel0_clip; /* +0x00 channel 0's clip, 0 for none */
     uint8_t unknown_0x04[0x1CC];
-    uint8_t unknown_0x1D0;
+    uint8_t unknown_0x1D0;  /* +0x1D0 a byte the gate requires set; meaning not known */
 } AnimState;
+_Static_assert(offsetof(AnimState, unknown_0x1D0) == 0x1D0, "animator +0x1D0");
+
+_Static_assert(offsetof(Character, type_record) == 0x1C, "character +0x1C");
+_Static_assert(offsetof(Character, reaction_allowed) == 0x350, "character +0x350");
+_Static_assert(offsetof(Character, unknown_0x361) == 0x361, "character +0x361");
+_Static_assert(offsetof(TypeRecord, supply_rate) == 0x26C, "type record +0x26C");
+_Static_assert(offsetof(MovementVtable, announce) == 0x6C, "movement vtable +0x6C");
 
 #define MOVEMENT(va)    GUEST(Movement, va)
 #define CHARACTER(va)   GUEST(Character, va)
@@ -254,9 +281,11 @@ void movement_thrust_band_update(uint32_t m)
                    (const uint32_t[]){ k_thrust_band_clip[band], m, THRUST_CHANNEL, 0u, 0u });
 }
 
+/* Called as the original calls it - through 0x0004F5C0 - so the call the game
+ * makes is the call the port makes (DAH_READABLE=trace compares exactly that). */
 static void thrust_band_update(uint32_t m)
 {
-    movement_thrust_band_update(m);
+    guest_thiscall(FN_THRUST_BAND_VA, m, 0, NULL);
 }
 
 /*
@@ -313,14 +342,16 @@ static uint32_t current_state(uint32_t m)
 }
 
 /*
- * A hit reaction is running while its countdown is above zero and the character
- * still allows one. Both thresholds are compared against 1e-4 with a strict
- * greater-than.
+ * A hit reaction is running while its countdown OR the character's +0x350 is above
+ * 1e-4, each with a strict greater-than (a NaN counts as not above).
  */
 static bool reaction_running(uint32_t m)
 {
+    /* EITHER value: each `fcomp` + `test ah,0x41` + `je` jumps to the reaction
+     * path on its own, the first without looking at the second. An earlier version
+     * of this had && - DAH_READABLE=trace caught it (2026-12-16). */
     return gf(m + offsetof(Movement, reaction)) > gf(F_EPS4_VA)
-        && gf(CHARACTER(MOVEMENT(m)->character)->reaction_allowed) > gf(F_EPS4_VA);
+        || gf(CHARACTER(MOVEMENT(m)->character)->reaction_allowed) > gf(F_EPS4_VA);
 }
 
 /*
@@ -427,11 +458,11 @@ static void sub14_set(uint32_t m, uint32_t v)
  */
 static bool clip_in_flight(uint32_t m)
 {
-    const uint32_t st = GUEST(Animated, MOVEMENT(m)->animated)->unknown_0x08;
+    const uint32_t st = GUEST(Animated, MOVEMENT(m)->animated)->animator;
     if (!st)
         return false;
     const AnimState *const as = GUEST(AnimState, st);
-    if (!as->unknown_0x1D0 || !as->unknown_0x00)
+    if (!as->unknown_0x1D0 || !as->channel0_clip)
         return false;
     const uint32_t zero = 0u;
     guest_thiscall(FN_ANIM_PROGRESS_VA, m, 1, &zero);
@@ -581,14 +612,19 @@ static void active_exit(uint32_t m)
  * time +0xE4 takes to drain (0x4FC30). It does not touch the supply; an earlier
  * reading took 0x4F470 / 0x4F4C0 for a supply get / add (issues/002). Then retires
  * to Inactive once the recharge is spent. */
-static void active_thrust(uint32_t m)
+static void active_thrust(uint32_t m, uint32_t dt_slot)
 {
     const uint32_t chr = MOVEMENT(m)->character;
-    const float rate = CHARACTER(chr)->unknown_0x361
-        ? 0.02f
-        : GUEST(TypeRecord, CHARACTER(chr)->type_record)->supply_rate;
+    /* The original keeps the rate in its own dt argument slot (0x50257 /
+     * 0x5026A: mov [esp+0x10], ...), and the caller sees that slot afterwards;
+     * the trace compares the argument area, so it is written here too. The
+     * immediate is 0x3C23D70A, 0.01f (an earlier version said 0.02f). */
+    GUEST_U32(dt_slot) = CHARACTER(chr)->unknown_0x361
+        ? 0x3C23D70Au
+        : f2u(GUEST(TypeRecord, CHARACTER(chr)->type_record)->supply_rate);
     guest_thiscall(FN_CLIP_DURATION_VA, m, 2, (const uint32_t[]){ 0u, 0u });
-    const uint32_t add = f2u((float)guest_pop_st0() * rate);
+    /* fmul [slot]: one rounding to the precision control, then the store */
+    const uint32_t add = f2u((float)x87_mul(guest_pop_st0(), gf(dt_slot)));
     /* The index is 0, and in the original it arrives by a trick worth knowing:
      * 0x4F470 is called after two pushes but pops only one (ret 4), so a zero is
      * deliberately left on the stack, and that leftover is the second argument of
@@ -604,8 +640,10 @@ static void active_thrust(uint32_t m)
         state_request(FSM(m), m, ST_INACTIVE);
 }
 
-void movement_state_active(uint32_t m, uint32_t msg, float dt)
+/* dt_slot: the guest address of the dt argument; the original reuses it */
+void movement_state_active(uint32_t m, uint32_t msg, uint32_t dt_slot)
 {
+    const float dt = gf(dt_slot);
     if (msg == MSG_ENTER) {
         active_enter(m);
         return;
@@ -628,7 +666,7 @@ void movement_state_active(uint32_t m, uint32_t msg, float dt)
         if (current_state(m) != ST_SPUTTER)
             state_request(FSM(m), m, ST_SPUTTER);
     } else {
-        active_thrust(m);
+        active_thrust(m, dt_slot);
     }
     thrust_band_update(m);
 }
@@ -724,10 +762,7 @@ void movement_glue_state_opening(void)
 
 void movement_glue_state_active(void)
 {
-    const uint32_t bits = guest_arg(1);
-    float dt;
-    memcpy(&dt, &bits, 4);
-    movement_state_active(g_ecx, guest_arg(0), dt);
+    movement_state_active(g_ecx, guest_arg(0), g_esp + 8u);
     guest_return(8);
 }
 

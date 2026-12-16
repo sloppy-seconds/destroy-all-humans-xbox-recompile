@@ -322,6 +322,44 @@ one field you think changes), and side effects through callees that touch memory
 declare. A routine with callees must declare what its callees write too, or be verified
 after its callees are readable.
 
+## `DAH_READABLE=trace`: routines with unported callees
+
+`shadow` cannot check a routine whose callees are not ported (it would run them twice) and
+`shadow-all` cannot isolate its copy (`g_xbox_mem_offset` is process-wide; see
+`docs/HANDOFF.md`). `trace` runs the lifted routine once while recording every **depth-1**
+call it makes (target, ecx, 8 stack args, eax, an x87 push, and the before/after bytes of
+the watched ranges), restores the ranges and the argument area, then runs the readable
+routine with `guest_call` answered from that recording: each call must match in order,
+target, ecx (skipped when the readable passes 0, a cdecl callee) and arguments, and gets
+the callee's recorded byte changes applied. At the end the watched ranges, the argument
+area, esp, the callee-saved registers and the result are compared. The game keeps the
+lifted results.
+
+```bash
+DAH_READABLE=trace DAH_READABLE_ONLY=0x50120 \
+DAH_READABLE_TRACE_SPAN="0x114,0x28:0x58,0x28/0x8:0x1E0,0xC0:0x400" \
+DAH_READABLE_TRACE_FRAME=0x40 DAH_READABLE_TRACE_DUMP=0xD8,0xE4,0x10C ...
+```
+
+- `TRACE_SPAN`: comma-separated ranges from ecx. `len` alone = ecx..ecx+len; `path:len`
+  follows pointers (`0x28/0x8:0x1E0` = `[[ecx+0x28]+0x8]`, 0x1E0 bytes). At most 6 ranges,
+  0x1000 bytes in all. **Declare the whole object**, not the fields you expect: the
+  movement struct was 4 bytes off for every field past +0xCC and a shadow comparing only
+  the declared (wrong) offsets passed it; the trace over the whole 0x114 caught it at once.
+- `TRACE_FRAME=n`: also replay the n bytes below esp (callees writing into the caller's
+  locals through pointers: out-parameters, vectors scaled in place). Replayed, never
+  compared. The readable routine must then reproduce the original's frame layout (locals
+  at the same `esp_at_entry - k`), as `movement_thrust_step` does.
+- `TRACE_DUMP=off,...`: on a mismatch, print those dwords of range 0 at entry / lifted /
+  readable.
+- Calls the routine makes while already inside a traced routine are not traced (no
+  nesting): trace a callee on its own (`DAH_READABLE_ONLY` = just it) to count it.
+- Negative control as always: `DAH_READABLE_BREAK` flips one byte of the readable result.
+- What it found on its first day (2026-12-16): a struct 4 bytes off, two AND-for-OR
+  slips, a direct C call where the original went through the guest (not replayable), an
+  argument slot the original reuses as a local, a wrong float literal and three
+  strictness errors. Every one had passed `shadow` or `on`.
+
 ## Tiers
 
 - **T1** -- starter: leaf (calls nothing), <= 40 instructions, no indirect calls
