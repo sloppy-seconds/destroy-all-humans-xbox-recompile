@@ -152,14 +152,17 @@ export class StandInPlayer {
     // the marker's +z (its nose) along the facing; game angle a -> viewer (cos a, -sin a) in xz
     this.marker.rotation.set(0, Math.PI / 2 + this.facing, 0);
     // game coordinates: feet at the position (the skin's rest box starts at z = 0),
-    // turned about game z by the facing. Which way the model itself faces at rest is not
-    // checked against the game; FIGURE_YAW is the one number to change if it is off.
+    // turned about game z by the facing, after FIGURE_YAW turns the model's own forward
+    // onto the facing's angle-0 axis (+x).
     this.figureRoot.position.set(this.pos.x, this.pos.y, this.pos.z);
     this.figureRoot.rotation.set(0, 0, this.facing + StandInPlayer.FIGURE_YAW);
   }
 
-  /** unverified: the model's own forward axis relative to the game's facing */
-  static readonly FIGURE_YAW = 0;
+  /** the model faces -y at rest: in the skin's rest skeleton (0xADAE0249) each leg runs
+   *  knee -> ankle -> ball -> toe toward -y (ankle y 0.147, toe y 0.016, the body
+   *  symmetric in x), and the walk pair swings the feet along y. +pi/2 turns -y onto +x.
+   *  Test: web/render/test/locomotion.test.ts. */
+  static readonly FIGURE_YAW = Math.PI / 2;
 
   /** the follow camera, behind the player along the camera heading */
   aim(camera: THREE.PerspectiveCamera): void {

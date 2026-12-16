@@ -97,3 +97,28 @@ test("Locomotion drives the real skeleton through the bands and back to standing
   run(1.6, 0.1);
   assert.notEqual(loco.state.band, BAND_NONE);
 });
+
+test("the figure's toes point along the facing once FIGURE_YAW is applied", { skip }, async () => {
+  const { skinned, TextureCache } = await import("../src/build.ts");
+  const { Materials } = await import("../../assets/src/material.ts");
+  const { figureBones } = await import("../src/skinanim.ts");
+  const { StandInPlayer } = await import("../src/player.ts");
+  const g = openGroup(DISC);
+  const mats = new Materials(g);
+  const fig = skinned(g, g.find(T.skin, 0xadae0249)!, mats, new TextureCache(g))!.obj;
+  fig.rotation.set(0, 0, StandInPlayer.FIGURE_YAW);   // facing 0: the game's +x
+  fig.updateMatrixWorld(true);
+  const pos = (b: THREE.Bone) => new THREE.Vector3().setFromMatrixPosition(b.matrixWorld);
+  // each foot ends ankle -> ball -> toe, ball and toe on the ground: of the four lowest
+  // bones, the toes are the two whose parent is also among them
+  const bones = [...figureBones(fig).values()].filter((b) => b.parent instanceof THREE.Bone);
+  const low = bones.sort((a, b) => pos(a).z - pos(b).z).slice(0, 4);
+  const toes = low.filter((b) => low.includes(b.parent as THREE.Bone));
+  assert.equal(toes.length, 2);
+  assert.ok(Math.abs(pos(toes[0]).x + pos(toes[1]).x) < 0.2, "the two toes are left and right of the facing");
+  for (const toe of toes) {
+    const ankle = toe.parent!.parent as THREE.Bone;
+    const d = pos(toe).sub(pos(ankle));
+    assert.ok(d.x > 0.1 && Math.abs(d.y) < 0.02, `toe ahead of its ankle along +x: ${d.toArray()}`);
+  }
+});
