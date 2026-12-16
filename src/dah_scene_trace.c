@@ -45,9 +45,12 @@
  *       its return address is the state handler that asked for the pair. Read with the
  *       N lines - a Q line is followed by the two N lines of the pair it requested.
  *       (Q, not M: M is already the visibility-node line.)
- *   N <flip> <this> r <return address> n <clip name crc> a <args 2..11>
+ *   N <flip> <this> r <return address> c <clip> n <secondary clip> a <args 3..12>
  *       0x07DDE0, the shared clip starter that reaches 0x108EA0 for everything the
- *       player plays (thiscall, 12 stack args; the name is arg 1). Its return address
+ *       player plays (thiscall, 7 stack args: clip, secondary clip, channel, f1, f2,
+ *       force, target; the a list runs on into the caller's frame). Captures made
+ *       before `c` was added have no clip field: their `n` is the secondary clip,
+ *       which is 0 for every on-foot locomotion call. Its return address
  *       is what tells the 16 callers of this routine apart - the P hook's r field only
  *       ever names this one routine.
  *   V <flip> <object> <flags +0x08> <mask> <+0x4C>
@@ -240,14 +243,17 @@ void dah_scene_trace_pair(void)
 
 /* The shared clip starter, one level above the P hook: sub_0007DDE0 is the routine that
  * reaches 0x108EA0 for every clip the player plays, and its return address is what
- * separates the callers from each other. The clip name is its second argument. */
+ * separates the callers from each other. Its arguments are (clip, secondary clip,
+ * channel, f1, f2, force, target): `c` is the clip, `n` the secondary animator's clip
+ * (character+0x2EC), and `a` the rest from the channel on. `n` was once read as the
+ * clip; for the locomotion caller (0x56DC0) it is 0, which hid the walk clips. */
 void sub_0007DDE0(void);
 
 void dah_scene_trace_anim(void)
 {
     uint32_t sp = g_esp, i;
-    fprintf(s_out, "N %lu %08X r %08X n %08X a", dah_gpu_flips, g_ecx,
-            GUEST_U32(sp), GUEST_U32(sp + 8));
+    fprintf(s_out, "N %lu %08X r %08X c %08X n %08X a", dah_gpu_flips, g_ecx,
+            GUEST_U32(sp), GUEST_U32(sp + 4), GUEST_U32(sp + 8));
     for (i = 0xC; i <= 0x30; i += 4)
         fprintf(s_out, " %08X", GUEST_U32(sp + i));
     fputc('\n', s_out);
