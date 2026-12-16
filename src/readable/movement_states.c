@@ -86,6 +86,9 @@ typedef struct {
     uint8_t jump_held;      /* +0x10C */
     uint8_t jump_requested; /* +0x10D */
     uint8_t jump_disabled;  /* +0x10E */
+    uint8_t unknown_0x10F;
+    int32_t thrust_band;    /* +0x110 the last thrust band 0x0004F5C0 started a clip for
+                             * (0..3); the constructor 0x00050690 zeroes it */
 } Movement;
 
 /* The character, as far as the reaction test reaches into it. */
@@ -197,27 +200,63 @@ static uint32_t f2u(float f)
     return u;
 }
 
+/* the thrust band thresholds, and the clip each band starts on animation channel 3 */
+#define F_QUARTER_VA      0x00229980u  /* 0.25f */
+#define F_HALF_VA         0x00229984u  /* 0.5f */
+#define F_THREE_QUARTER_VA 0x00229988u /* 0.75f */
+#define THRUST_CHANNEL    3u
+static const uint32_t k_thrust_band_clip[4] = {
+    0x1797E7E6u, 0x86CDA2DAu, 0x57341AE9u, 0x023642AAu,
+};
+
+/*
+ * Which band the thrust supply falls in: 0 below 0.25, 1 up to and including 0.5,
+ * 2 up to and including 0.75, 3 above. Every one of the game's four tests is false
+ * for a NaN, which therefore falls through to band 0 - exactly
+ * what the same comparisons do in C.
+ */
+static int thrust_band_of(float supply)
+{
+    if (supply < gf(F_QUARTER_VA))
+        return 0;
+    if (supply <= gf(F_HALF_VA))
+        return 1;
+    if (supply <= gf(F_THREE_QUARTER_VA))
+        return 2;
+    if (supply > gf(F_THREE_QUARTER_VA))
+        return 3;
+    return 0;
+}
+
 /*
  * 0x0004F5C0 - the thrust band updater, which every state handler ends by tailing
- * into. It is not a generic "tail": it reads the thrust supply at +0xE4 and sorts
- * it into one of four bands - 0 at or below 0.25, 1 to 0.5, 2 to 0.75, 3 above -
- * and when the band differs from the last one remembered at +0x110 it starts a
- * different clip on animation channel 3 for each band:
+ * into. It sorts the thrust supply at +0xE4 into a band (thrust_band_of) and, when
+ * the band differs from the one remembered at +0x110, remembers it and starts that
+ * band's clip on channel 3 of the jetpack's own animated object (+0x28) - the
+ * jetpack model's thrust animation, from the Lod's clip table (issues/041):
  *
  *   0 0x1797E7E6   1 0x86CDA2DA   2 0x57341AE9   3 0x023642AA
  *
- * Band 3 re-plays whenever it is seen rather than only on change, so the full-
- * thrust loop restarts. The comparisons are the FPU's, so a NaN supply lands in
- * band 0 rather than anywhere else, and the remembered value is only written when
- * the band actually changes - which is why +0x110 reads as the last band and not
- * as a per-frame sample.
- *
- * So the jetpack's flame is chosen by how much thrust is left, and it is the same
- * four thresholds the state handlers use to decide Sputter and Inactive.
+ * Band 3 is the exception: it starts its clip on every call, changed or not, so at
+ * full thrust the clip is restarted each frame and holds its first pose. The start
+ * passes (clip, the movement object, channel 3, 0, 0), as every clip start in this
+ * file does.
  */
+void movement_thrust_band_update(uint32_t m)
+{
+    Movement *mv = MOVEMENT(m);
+    const int band = thrust_band_of(mv->recharge);
+
+    if (band == mv->thrust_band && band != 3)
+        return;
+    mv->thrust_band = band;
+    guest_thiscall(FN_PLAY_CLIP_VA, mv->animated, 5,
+                   (const uint32_t[]){ k_thrust_band_clip[band], m, THRUST_CHANNEL, 0u, 0u });
+}
+
 static void thrust_band_update(uint32_t m)
 {
-    guest_thiscall(FN_THRUST_BAND_VA, m, 0, NULL);
+    movement_thrust_band_update(m);
 }
 
 /*
@@ -715,3 +754,25 @@ void movement_glue_state_closing(void)
 
 /* Both act only through unported callees, so there is nothing to compare. */
 int movement_state_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+void movement_glue_thrust_band_update(void)
+{
+    movement_thrust_band_update(g_ecx);
+    guest_return(0);
+}
+
+/*
+ * What 0x0004F5C0 writes: nothing when the band is unchanged and not 3 (+0x110 is
+ * declared then all the same, which is what lets the comparison see the band);
+ * otherwise +0x110 and whatever the clip start writes, which is not declared - those
+ * calls run as the original only (-1).
+ */
+int movement_writes_thrust_band_update(GuestRange *out, int max)
+{
+    const Movement *mv = MOVEMENT(g_ecx);
+    const int band = thrust_band_of(mv->recharge);
+    if (band != mv->thrust_band || band == 3)
+        return -1;
+    /* unchanged: declared anyway, so the comparison covers the remembered band */
+    return add_write_range(out, max, 0, g_ecx + offsetof(Movement, thrust_band), 4u);
+}
