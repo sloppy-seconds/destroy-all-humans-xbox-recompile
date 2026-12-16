@@ -459,6 +459,33 @@ reads the parts list once per object), and their per-frame draws are not reached
 the scene hooks, which see indirect calls only. The large flat quads at the lamps are
 additive glows ("Blending").
 
+**Correction (2026-12-16):** `+0xC0` is often 0 (most farm models and skins); the
+load method (`0x0F71D0`) passes it to the record cache `0x0E3500`, which yields
+nothing for 0. A hierarchy is its own record kind, `0xBA81AC90` (factory `0x0E00F0`,
+registered in `0x0E1300`), named after its **Lod**, not the model: the jetpack's
+(model `244D47EB`) is at farm block 2 +0x3634C4, named `5DC7746C` like its Lod, and
+nothing relocated points at it. Which code binds such a hierarchy to an instance is
+not yet known (issues/041).
+
+### Lods: clip table and property table
+
+The Lod load method `0x0F2F10` fetches `+0xE4` as a record of type `0xBAB1E5A5`
+(animation) and files it with `0x0CE770` as the Lod's clip table - the skin clip
+table's layout (a mask, then (name, clip) pairs from +4). Details at `+0xC0` (count
+`+0xC8`), `+0xC4` the skeleton owner, `+0xCC..+0xE0` six floats. The base load
+`0x0E7860` (every record) registers `+0xA0`, a property table (kind word, mask, then
+(key, pointer to a crc list) pairs), under the object's name with `0x0D3910`.
+
+### Prop types: the message table
+
+A prop's type record (kind `0x1D9D48EC`, e.g. `22A0C6A1`, ASCII
+`PropType_alien_hoverpack` at `+0x1A4`) has at `+0x1D0` a message table: a count,
+then (message crc, pointer to a response list). A list is a count then 0xC-byte items
+`{kind, crc, node}`: `kind & 0xF0` 0x10/0x30 start an effect (a `particle` record) at
+the node, 0x20 forwards/stops another message; 0x13 items name keys of the Lod's
+property table. Dispatcher: `0x10CD40`, reached from the prop's `announce` (vtable
++0x6C, `0x1095A0`). Details and the jetpack's table: issues/041.
+
 ### Skins
 
 A `skin` (`0x7C6FF505`, 212 bytes) is a skinned character or animal. Its class's load
