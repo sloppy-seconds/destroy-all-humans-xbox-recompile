@@ -199,16 +199,23 @@ at a time, nothing changed):
   the guest stack at `0x780000` (8 MB, `ESP 0xF7FFF0`), the heap `0xF80000`-`0x4000000`,
   `MmAllocateContiguousMemory` served from the window at `0x80000000`.
 
-**Proposal for 052, not yet tried:** make the wasm layout flat where the kernel needs
-it. Guest VA = wasm address (`g_xbox_mem_offset = 0`) for RAM `[0, 64 MB)` and the
-contiguous window `[0x80000000, 0x84000000)`: the module's own data placed above
-64 MB (`GLOBAL_BASE`), the window claimed before the heap can reach it, a 4 GB
-maximum memory (wasm32 allows it). The kernel's flat arithmetic then works unchanged;
-only the mirrors, the tiled aperture and the device apertures go through the fold in
-`XBOX_PTR`. To check first: that emscripten takes that layout, and that the kernel
-never does flat arithmetic on a mirror, tiled or aperture address.
+**The flat layout works in emscripten** (2026-12-17, a test program in node, emcc
+7.0.5): with `-sGLOBAL_BASE=68157440` (65 MB) and `-sMAXIMUM_MEMORY=4gb` the module's
+data sits at `0x4100330`, guest RAM is usable at wasm address 0 to `0x04000000`, `sbrk`
+claims the window at exactly `0x80000000`, and `malloc` continues above `0x84000000`.
+So: guest VA = wasm address (`g_xbox_mem_offset = 0`) for RAM and the contiguous window,
+and the kernel's flat arithmetic works unchanged; only the mirrors, the tiled aperture
+and the device apertures go through the fold in `XBOX_PTR`. Still to check: that the
+kernel never does flat arithmetic on a mirror, tiled or aperture address; the cost of
+committing 2 GB of address space in a browser; memory growth together with pthreads.
 
-**Open, also for 052:** the native runtime detects some NV2A register writes by page
-protection (`write-trapped` aperture, SIGSEGV), which wasm does not have; how the
-pushbuffer kick and the fences the game waits on get serviced without it has to be
-found in the toolkit before choosing anything.
+**NV2A, what is known.** The pushbuffer is serviced by a polling thread, not by
+traps: `nv2a_ack_thread` (`xbox_memory_layout.c`) runs the executor, advances
+`DMA_GET` after the scan, keeps the idle bits and ticks the fences, DSP and counters --
+portable as a pthread. Register *writes* (PVIDEO, PCRTC, PGRAPH) are modelled through a
+page trap and an instruction decoder (`nv2a/nv2a_mmio_hook.c`, x86-64; arm64 has its own
+decoder, `platform/mmio_decode_a64.h`); AC'97 has a write trap too. wasm has no page
+protection. Options, none tried: the lifted stores are all `MEMn(addr) = v`, so a
+wasm-only store macro for aperture addresses would see every write in order; or find
+which register writes the farm load actually needs (the hook's statistics on a native
+run) before building anything.
