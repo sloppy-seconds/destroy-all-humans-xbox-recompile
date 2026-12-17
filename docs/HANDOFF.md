@@ -8,6 +8,20 @@ Finished handover snapshots live in `docs/HANDOFF-done.md` and are not current.
 Branch `feat/typescript`. Tree clean: no probe in `registry.c` or `CMakeLists.txt`,
 nothing from `/var/tmp` committed.
 
+## The farm from the disc (epic 043): entry found, collision traced, wasm link test (2026-12-17)
+
+- **044 done.** The front end hands the farm a block path, a warm group and the
+  progress store (`docs/level-load.md`). Only 7 of the store's 64 entries come from the
+  save; the rest are front-end scripts'. `DAH_LUA_TRACE` now logs call arguments.
+- **046 done.** The player's cast meets terrain shapes built by `world.Load("terrain")`
+  from each `terrain` record's collision tail (block 2), the tree built at load.
+  `world.Load` reaches 3,380 routines / 545 KB: not hand-portable.
+- **047 in progress, waiting on the user.** `tools/wasm_link_test.sh`: the whole lifted
+  game compiles to wasm unchanged and links into one 25 MB module needing 82 runtime
+  symbols. Guest RAM folds to `addr & 0x03FFFFFF`. Decision owed: compile the lifted
+  code and port the runtime, or hand-port (`docs/physics-step-plan.md` § wasm).
+- `build/` is Release: ICALL site feedback is compiled out there.
+
 ## Steering and the per-frame update: verified; the position is the physics library's (2026-12-17)
 
 Issue 001 is closed: `0x51270` is verified by trace (it was never shadow-checkable). The
