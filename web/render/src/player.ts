@@ -4,8 +4,10 @@
 // - it moves by the headless engine's Body (web/headless/src/body.ts), a model fitted
 //   to the game's measured motion: runs at the game's speed over the terrain's height
 //   (a ray down onto the terrain pieces), A jumps, A in the air thrusts while the
-//   scripts leave the jetpack enabled; no collision, slopes or animation; the flame
-//   under the marker is a stand-in;
+//   scripts leave the jetpack enabled; no collision, slopes or animation. No jetpack
+//   is drawn: the game's (its model, clips and flame particles, issue 041) is driven by
+//   the movement object's state, whose physics inputs are the wasm runtime's (052/042);
+//   the user chose to wait for them rather than feed it this fitted body (2026-12-17);
 // - the camera is a simple third-person rig: behind the player at the capture's
 //   offset, along the camera heading, pitched as the capture's view direction; the
 //   left stick strafes and moves it (the scripts' player.Move slots 1 and 3), the right
@@ -54,7 +56,6 @@ export class StandInPlayer {
   private readonly ground: () => THREE.Object3D[];
   /** vertical motion: ground, jump, jetpack */
   readonly body: Body;
-  private readonly flame: THREE.Mesh;
 
   constructor(start: PlayerStart, ground: () => THREE.Object3D[], figure?: THREE.Object3D) {
     this.ground = ground;
@@ -80,14 +81,9 @@ export class StandInPlayer {
       new THREE.MeshBasicMaterial({ color: 0x4fd1c5, side: THREE.DoubleSide, transparent: true, opacity: 0.6 }));
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = 0.02;
-    this.flame = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.6, 12),
-      new THREE.MeshBasicMaterial({ color: 0xffa040, transparent: true, opacity: 0.8 }));
-    this.flame.rotation.x = Math.PI;   // the tip points down
-    this.flame.position.y = 0.05;
-    this.flame.visible = false;
-    // with the real figure the capsule and its nose are hidden: the ring and the jetpack
-    // flame stay, they read as overlays on either look
-    this.marker.add(...(figure ? [] : [body, nose]), ring, this.flame);
+    // with the real figure the capsule and its nose are hidden: the ring stays, it
+    // reads as an overlay on either look
+    this.marker.add(...(figure ? [] : [body, nose]), ring);
     this.figureRoot.visible = !!figure;
     this.body = new Body(this.pos.x, this.pos.y, this.groundAt(this.pos.x, this.pos.y) ?? this.pos.z);
     this.pos.z = this.body.z;
@@ -123,8 +119,6 @@ export class StandInPlayer {
       : [0, 0];
     this.body.update(dt, (x, y) => this.groundAt(x, y), jump, jetPackEnable, wish, jumpRequested);
     this.pos.set(this.body.x, this.body.y, this.body.z);
-    this.flame.visible = this.body.jetting;
-    this.flame.scale.setScalar(0.8 + 0.3 * Math.random());
     this.place();
   }
 
