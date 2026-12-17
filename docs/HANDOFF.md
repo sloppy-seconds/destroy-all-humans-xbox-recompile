@@ -8,6 +8,18 @@ Finished handover snapshots live in `docs/HANDOFF-done.md` and are not current.
 Branch `feat/typescript`. Tree clean: no probe in `registry.c` or `CMakeLists.txt`,
 nothing from `/var/tmp` committed.
 
+## The page: jump, jetpack, HUD (2026-12-17, later)
+
+- **A no longer jumps under LT or in a menu.** `body.ts` started a jump on the held edge
+  of the scripts' `up`; only the TAKEOFF request does in the game (`0x4F9E0`). Checked
+  on the page headless. One request is one step (a slow frame made it jump + thrust).
+- **Jetpack (041):** the invented flame cone is gone; the user chose to wait for 052/042
+  before driving it live. `jetpack.html?session=farm_jetpack` draws the disc's model,
+  driven by the cluster's own leaf calls. Particles are issue 053 (ready).
+- **HUD (040, taken over):** the blips use the script's `SetColourBlips*` colours (read
+  from `0x5FF90`/`0xF8800`); the parked invented colours are dropped. The blip value is
+  the energy meter, producer unported (row 5). Next: the right-hand green bar.
+
 ## The farm from the disc (epic 043): entry found, collision traced, wasm link test (2026-12-17)
 
 - **044 done.** The front end hands the farm a block path, a warm group and the
