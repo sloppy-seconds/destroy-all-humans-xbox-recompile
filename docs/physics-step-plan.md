@@ -176,3 +176,39 @@ Observation window: three calls of one routine in two runs: calls 1,500 and 4,00
 one run, and call 2,500 of a second run made with the committed `tools/wasm_capture.sh`
 (both comparisons exact there too).
 Not yet measured: the module's speed, the stream thread as a wasm thread.
+
+### The runtime: first measurements for issue 052 (2026-12-17)
+
+Compiled with emcc (`-pthread`, the native build's defines and include paths, one file
+at a time, nothing changed):
+
+- **The toolkit kernel compiles**: 27 of its 28 files, 0 errors. The one that fails is
+  `xbox_memory_layout.c` (16 errors, all `mmap`/`mprotect`/`mincore` and the AC97 trap
+  page): the host windows, which wasm cannot have and has to replace anyway.
+- **Most of the rest compiles**: NV2A core and pushbuffer executor, APU, DirectSound,
+  WMA, video pump, USB/OHCI, `host_time`, `win32_compat`. What fails is host front ends
+  the Linux build does not use (SDL2, D3D11, Win32 input), `execinfo.h` in `src/main.c`
+  (backtraces) and glslang in `dah_gpu_draw.c` (the GPU path, out of scope).
+- **The kernel reaches guest memory by flat arithmetic**, not through `XBOX_PTR`:
+  `XBOX_TO_NATIVE(va)` is `va + g_xbox_mem_offset` (about 260 uses in
+  `kernel_bridge.c`), there are host-to-guest conversions (`ptr - g_xbox_mem_offset`,
+  `kernel_rtl.c`), and bulk `memset`/reads over guest ranges. So the two-store fold
+  that is right for `gen/` cannot be pushed into the kernel without editing it site by
+  site.
+- **What the kernel puts where** (a native run's startup lines): thunks at `0x225A20`,
+  the guest stack at `0x780000` (8 MB, `ESP 0xF7FFF0`), the heap `0xF80000`-`0x4000000`,
+  `MmAllocateContiguousMemory` served from the window at `0x80000000`.
+
+**Proposal for 052, not yet tried:** make the wasm layout flat where the kernel needs
+it. Guest VA = wasm address (`g_xbox_mem_offset = 0`) for RAM `[0, 64 MB)` and the
+contiguous window `[0x80000000, 0x84000000)`: the module's own data placed above
+64 MB (`GLOBAL_BASE`), the window claimed before the heap can reach it, a 4 GB
+maximum memory (wasm32 allows it). The kernel's flat arithmetic then works unchanged;
+only the mirrors, the tiled aperture and the device apertures go through the fold in
+`XBOX_PTR`. To check first: that emscripten takes that layout, and that the kernel
+never does flat arithmetic on a mirror, tiled or aperture address.
+
+**Open, also for 052:** the native runtime detects some NV2A register writes by page
+protection (`write-trapped` aperture, SIGSEGV), which wasm does not have; how the
+pushbuffer kick and the fences the game waits on get serviced without it has to be
+found in the toolkit before choosing anything.
