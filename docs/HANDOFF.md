@@ -16,10 +16,14 @@ nothing from `/var/tmp` committed.
 - **046 done.** The player's cast meets terrain shapes built by `world.Load("terrain")`
   from each `terrain` record's collision tail (block 2), the tree built at load.
   `world.Load` reaches 3,380 routines / 545 KB: not hand-portable.
-- **047 in progress, waiting on the user.** `tools/wasm_link_test.sh`: the whole lifted
-  game compiles to wasm unchanged and links into one 25 MB module needing 82 runtime
-  symbols. Guest RAM folds to `addr & 0x03FFFFFF`. Decision owed: compile the lifted
-  code and port the runtime, or hand-port (`docs/physics-step-plan.md` § wasm).
+- **047 done: the user chose wasm.** The lifted game compiles unchanged; on the proxy
+  step `0x12B2F0` (two captured calls) the native harness equals the live game and wasm
+  equals native-exact, byte for byte (`tools/wasm_build.sh`, `tools/wasm_capture.sh`,
+  `docs/physics-step-plan.md` § wasm). Guest memory is **two** stores (RAM; the
+  contiguous window + tiled alias), not one. Rule 13 has the written exception.
+- **Next: 052** (the wasm runtime: boot to the farm, headless). **051**: `rsqrtss`/`rcpss`
+  are the host CPU's estimates (AMD here, Intel on the console); native and wasm differ
+  only there.
 - `build/` is Release: ICALL site feedback is compiled out there.
 
 ## Steering and the per-frame update: verified; the position is the physics library's (2026-12-17)
@@ -43,33 +47,6 @@ velocity in a physics body; the character's position is copied back from that bo
 chain found by gdb; issue 006 (replace `body.ts`) now waits on it. It is Havok 2.x's
 character proxy (276 routines, 67 KB under the step); the phased plan is
 `docs/physics-step-plan.md`.
-
-## Jetpack: the TS cluster matches the game, and a page plays it (2026-12-17)
-
-`0x54680` (the controller's move: player.Move's stick into the movement, the jump into
-the thrust step) is readable C, trace-verified: 7092 calls, 0 mismatches, 300 s; negative
-control 4482/4482. The whole jetpack cluster is ported to TS
-(`web/headless/src/jetpackMovement.ts`: 0x54680, 0x4FC30, the message handler, the seven
-states, put-away, shutdown, the fsm request/tick, the band) and checked two ways on
-`farm_jetpack`, 300 s:
-
-- per routine over `DAH_READABLE_TRACE_LOG` recordings (`tools/jetpack-replay.ts`):
-  0 mismatches on every record, `--break` flags every record;
-- composed, over a `DAH_READABLE_LEAFLOG` recording of the cluster's edges
-  (`--composed`): 11492 messages, 3 jump requests, 7787 owner moves, 0 mismatches;
-  `--break` 19282/19282.
-
-`tools/jetpack-session.ts` turns the leaf log into a session (the bytes the cluster read
-and did not write, the calls' answers); running it reproduces the movement object after
-all 19282 entries (supply nudged one ulp: 11801 of the 12179 jetpack entries flagged).
-`web/render/jetpack.html?session=farm_jetpack` plays it on the recorded clock: state,
-supply, band, clips started. Three flights, each Opening, Active, Sputter as the supply
-crosses 0.5, Inactive at 0, Hit, Closing, Closed refilling.
-
-Not yet: the figure flying on the main page. The body's integration (`0x51270`, issue
-001) and `0x54680`'s steering callees (`0x54060`, `0x54200`, `0x54590`, `0x50FC0`) are
-leaves answered from the recording; the main page's stand-in still has its fitted
-"thrust" phase, which rule 13 says must go when this replaces it.
 
 ## Movement
 

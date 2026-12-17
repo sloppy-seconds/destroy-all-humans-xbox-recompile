@@ -98,6 +98,10 @@ my_xbox_game/
     no approximation, no probe-inferred behaviour shipped as the port. Producer not
     ported: stop and plan it (`docs/mind-read-fidelity-plan.md`). Replaying the game's
     recorded inputs is sound; a page running a port on its own world is not.
+    One exception (user's decision, 2026-12-17): `src/recomp/gen` compiled unchanged
+    to wasm is the game's own code, not a translation, so it needs no readable C;
+    it is verified by running it on captured live states instead
+    (`docs/physics-step-plan.md` § "wasm"). Hand-written TS still needs readable C.
 14. **`issues/` is the list of what is needed.** One `.md` per issue; epics, the
     format and the definition-of-done standard are in `issues/README.md`. Start a
     session there, not in `docs/`. When work lands, update or close its issue in the

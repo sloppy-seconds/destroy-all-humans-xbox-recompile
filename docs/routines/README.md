@@ -364,6 +364,14 @@ DAH_READABLE_TRACE_FRAME=0x40 DAH_READABLE_TRACE_DUMP=0xD8,0xE4,0x10C ...
   argument slot the original reuses as a local, a wrong float literal and three
   strictness errors. Every one had passed `shadow` or `on`.
 
+## Compiled, not ported: the lifted C in wasm
+
+Since 2026-12-17 (issue 047, the user's decision) the web side can also run the lifted
+code itself: `src/recomp/gen` compiled unchanged to wasm. That is the game's code, not a
+translation, so it takes no readable C; it is checked by `tools/wasm_build.sh` and a
+capture of the live game instead (`docs/physics-step-plan.md` § "wasm"). Everything
+written by hand in TypeScript still follows this file.
+
 ## Checking a TypeScript port against the game
 
 `DAH_READABLE_TRACE_LOG=<file>` (with `trace`) writes every traced call as the original

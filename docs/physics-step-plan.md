@@ -107,13 +107,19 @@ Tracked as the `farm` epic, issue 043 and children 044-050 (`issues/`, gitignore
   emscripten's setjmp support; `xbox_Cpuid`, port I/O and the timestamp counter;
   the ICALL diagnostics; `recomp_lookup_manual` (the readable-C overrides) and
   `recomp_lookup_kernel` (the kernel: files, threads, events, memory).
-- **Guest memory folds to one array.** The toolkit maps one 64 MB RAM several times:
-  the base view at 0, 28 mirrors every 64 MB from `0x04000000` (skipping the windows
-  below), the contiguous window at `0x80000000` and the tiled aperture at `0xF0000000`
-  (`xbox_memory_layout.c`, the run's startup lines). For wasm every RAM address is
-  `addr & 0x03FFFFFF` into one 64 MB memory; the NV2A, MCPX and flash apertures are
-  zeroed memory with no register semantics, separate small buffers. `XBOX_PTR` is one
-  macro in `recomp_types.h`. Not yet written or run.
+- **Guest memory folds to two 64 MB stores, not one.** *Corrected 2026-12-17: this
+  line first said every RAM view folds to `addr & 0x03FFFFFF`; that is wrong.* The
+  base view at 0 and its 28 mirrors (to `0x74000000`) are one RAM. The contiguous
+  window at `0x80000000` (`MmAllocateContiguousMemory`'s pool) has **its own storage**
+  in this runtime -- aliasing it onto RAM would drop pinned physical pools onto the
+  loaded image (the comment at the tiled aperture in `xbox_memory_layout.c`) -- and
+  the tiled aperture at `0xF0000000` is a second view of *it*. Checked in the live
+  process, all threads stopped, by writing a marker through one view and reading the
+  other: mirror 7 -> base yes, tiled -> contiguous yes, contiguous -> base **no**.
+  Havok's objects live in the contiguous store (the proxy step's object was at
+  `0x83087D40`). The NV2A, MCPX and flash apertures are zeroed memory with no
+  register semantics. `tools/wasm/xbox_ptr_fold.h` is the mapping; an address the
+  native layout leaves unmapped stops the run.
 
 What this means for the epic: hand-porting is not the size of the step alone. The
 farm's `world.Load` reaches 3,380 routines / 545 KB (`docs/level-load.md`), so the
@@ -126,6 +132,47 @@ and its truthfulness is checkable the way the native build's is.
 Not measured yet: whether the stream thread can run as a wasm thread or must be
 driven cooperatively, and the module's speed.
 
-**Decision owed to the user** (047): compile the lifted code (and port the runtime),
-or keep hand-porting. With wasm, the rule "TS needs verified readable C" would get a
-written exception for compiled lifted code: it is the game's code, not a translation.
+**Decided (the user, 2026-12-17): compile.** The lifted code goes to the web compiled
+unchanged; hand-porting stops being the route for the farm. The rule exception is in
+AGENTS.md rule 13 and `docs/routines/README.md`: compiled `gen/` needs no readable C,
+hand-written TS still does. Why: the farm's load alone is out of reach by hand, and
+compiled code runs the game's own producers, so nothing has to be supplied in their
+place.
+
+### The test, second half: one routine, three builds, the live game
+
+`tools/wasm_build.sh` builds `gen/` with the two-store mapping three times, each linked
+with `tools/wasm/harness.c` (runs one routine on a captured state, writes the state it
+leaves): **wasm** (emcc), **native** (clang, the host CPU's `rcpss`/`rsqrtss`) and
+**native-exact** (clang, the exact forms wasm has; `tools/wasm/exact_rcp.py`). The
+capture is gdb on the live game (`farm_jetpack_steer`): at the routine's entry, both
+stores and every register global are saved, then only that thread runs to the return
+(`scheduler-locking`) and they are saved again. `tools/wasm/cmp_state.py` compares.
+
+Routine: `0x12B2F0`, the character proxy's step, calls 1,500 and 4,000 of the run
+(62 and 128 indirect calls inside, through Havok's cast and solver):
+
+| comparison | RAM (128 MB) | registers |
+|---|---|---|
+| live game's return vs native harness | identical | identical |
+| native-exact vs wasm | identical | identical |
+| native vs wasm | 5-6 runs, 14-35 bytes, 1-4 ulp | identical |
+
+So the mapping and the stub runtime reproduce the live step exactly, and wasm
+compiles the game's code exactly -- except `rsqrtss`/`rcpss`. Those are estimates
+whose bits are the CPU's: the toolkit uses the host instruction on x86 and the exact
+`1/sqrtf` elsewhere (`recomp_types.h`, `recomp_rsqrtss`), and Havok refines the
+estimate with one Newton step (`0x167CD0`: `0.5*r*(3 - x*r*r)`), so the estimate's
+bits reach results. Found by bisection: a hash of registers and the guest stack at
+every call, native against wasm, first difference inside `0x167CD0`.
+
+**Open, and owed to the console, not to wasm** (issue 051): the native build on this
+machine (AMD Zen 4) is *also* not the Xbox here -- its Pentium III is Intel, and the
+vendors' estimates differ. The right bits for every build are the console's; we have
+no verified source for them yet. Until then wasm keeps the toolkit's exact form and
+every comparison states which `rsqrt` each side used.
+
+Observation window: three calls of one routine in two runs: calls 1,500 and 4,000 of
+one run, and call 2,500 of a second run made with the committed `tools/wasm_capture.sh`
+(both comparisons exact there too).
+Not yet measured: the module's speed, the stream thread as a wasm thread.
