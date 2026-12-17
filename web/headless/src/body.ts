@@ -70,7 +70,6 @@ export class Body {
   private liftoff = false;
   private peaked = false;
   private coastT = 0;
-  private wasHeld = false;
   private carry = 0;
   /** the last four steps' vertical speeds (the game's ring at +0x2DC, for fall damage) */
   private readonly recent = [0, 0, 0, 0];
@@ -92,14 +91,16 @@ export class Body {
    *  see it (their `up`, so 0 whenever they have no control); `wish`: the stick as a
    *  world-space direction (x, y), length 0..1; `requested`: the game asked for a jump
    *  this frame (the scripts' player.SetMoveState(TAKEOFF), which is what starts one).
-   *  The held edge is kept as well: the game's flight states start from its jump-held
-   *  and jump-requested bytes together, and both follow the same press. */
+   *  `held` alone never starts anything (see step). */
   update(dt: number, ground: GroundAt, held: boolean, jetPackEnable: boolean,
          wish: readonly [number, number] = [0, 0], requested = false): void {
     this.carry += dt;
     while (this.carry >= STEP) {
       this.carry -= STEP;
+      // one request is one press: it goes to the first step only, or a slow frame
+      // (several steps) would turn one press into a jump and a thrust
       this.step(ground, held, jetPackEnable, wish, requested);
+      requested = false;
       this.time += STEP;
       this.health?.update(STEP, this.time);
     }
@@ -107,8 +108,13 @@ export class Body {
 
   private step(groundAt: GroundAt, held: boolean, enable: boolean,
                wish: readonly [number, number], requested: boolean): void {
-    const pressed = requested || (held && !this.wasHeld);
-    this.wasHeld = held;
+    // Only the scripts' request starts a jump or a thrust: A is not read by the movement
+    // code (src/readable/movement.c, 0x4F9E0). gui_site_input_main_alien.lua turns the
+    // press into siteMovement.Jump() -> SetMoveState(TAKEOFF), and an input object that
+    // takes the press first (the ability selector under LT, a menu) means no request.
+    // `held` (the scripts' `up`, read off the Game port whatever took the press) only
+    // keeps a thrust going.
+    const pressed = requested;
     if (this.phase === "ground") {
       this.vx = wish[0] * RUN_SPEED; this.vy = wish[1] * RUN_SPEED;
       this.x += this.vx * STEP; this.y += this.vy * STEP;

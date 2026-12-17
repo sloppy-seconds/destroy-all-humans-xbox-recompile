@@ -13,11 +13,26 @@ function fly(held: (f: number) => boolean, n: number, enable = true, wish: (f: n
   const b = new Body(0, 0, 0, crypto());
   const zs: number[] = [], phases: string[] = [], vs: number[] = [], hs: number[] = [];
   for (let f = 0; f < n; f++) {
-    b.update(STEP, () => 0, held(f), enable, wish(f));
+    // each new press of A is what the alien input object turns into a TAKEOFF request
+    const press = held(f) && !(f > 0 && held(f - 1));
+    b.update(STEP, () => 0, held(f), enable, wish(f), press);
     zs.push(b.z); phases.push(b.phase); vs.push(b.vz); hs.push(Math.hypot(b.vx, b.vy));
   }
   return { b, zs, phases, vs, hs };
 }
+
+test("A held with no request (the press taken by LT's ability selector or a menu) never jumps", () => {
+  const b = new Body(0, 0, 0, crypto());
+  for (let f = 0; f < 60; f++) b.update(STEP, () => 0, f >= 5, true, [0, 0], false);
+  assert.equal(b.phase, "ground");
+  assert.equal(b.z, 0);
+});
+
+test("one request in a long frame (several steps) is one jump, not a jump and a thrust", () => {
+  const b = new Body(0, 0, 0, crypto());
+  b.update(STEP * 4, () => 0, true, true, [0, 0], true);
+  assert.equal(b.phase, "air");
+});
 
 test("a jump's apex is the measured 1.737", () => {
   const { zs, phases } = fly((f) => f === 0, 60);
