@@ -14,6 +14,7 @@ import { instances } from "../../assets/src/instances.ts";
 import { modelParts } from "../../assets/src/objects.ts";
 import { skinSections, hierarchyMaterials } from "../../assets/src/skin.ts";
 import { hierarchy } from "../../assets/src/objects.ts";
+import type { PropModel } from "../../assets/src/prop.ts";
 
 /** A slot's texture as a three.js texture, every mip level decoded to RGBA8. */
 export function texture(g: Group, s: TextureSlot): THREE.DataTexture | null {
@@ -291,4 +292,27 @@ export function modelObject(g: Group, mats: Materials, tex: TextureCache, crc: n
   }
   const ms = g.find(T.mesh, crc);
   return ms ? mesh(g, ms, mats, tex) : null;
+}
+
+/** A prop (../../assets/src/prop.ts propModel): one bone per hierarchy node, posed at its
+ *  rest local, and each rigid part's mesh hung on its node with no offset of its own (the
+ *  same placement modelParts gives a part: its node's pose). The bones are named
+ *  `n<hex>` like a skin's, so figureBones() / PairAnim drive them from the prop's clips. */
+export function propObject(g: Group, mats: Materials, tex: TextureCache, pm: PropModel): { obj: THREE.Object3D; bones: Map<number, THREE.Bone> } {
+  const bones = pm.nodes.map(() => new THREE.Bone());
+  const byName = new Map<number, THREE.Bone>();
+  const index = new Map(pm.nodes.map((n, i) => [n.name, i]));
+  const out = new THREE.Group();
+  pm.nodes.forEach((n, i) => {
+    new THREE.Matrix4().set(...(n.local as M16)).decompose(bones[i].position, bones[i].quaternion, bones[i].scale);
+    bones[i].name = "n" + n.name.toString(16);
+    byName.set(n.name, bones[i]);
+    const pi = n.parent ? index.get(n.parent) : undefined;
+    if (pi !== undefined && pi !== i) bones[pi].add(bones[i]); else out.add(bones[i]);
+  });
+  for (const part of pm.parts) {
+    const o = mesh(g, part.mesh, mats, tex);
+    if (o && bones[part.node]) bones[part.node].add(o);
+  }
+  return { obj: out, bones: byName };
 }

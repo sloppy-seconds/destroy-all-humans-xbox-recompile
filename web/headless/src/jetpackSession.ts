@@ -64,6 +64,10 @@ export class SessionGuest implements Guest {
   private k = 0;
   /** the clips the cluster started this entry: [name crc, channel] */
   readonly clipsStarted: [number, number][] = [];
+  /** every call out of the cluster this entry, in order, with its arguments as pushed
+   *  (what a page needs to drive the jetpack's model: 0x108EA0 clip starts, 0x4F4C0
+   *  rates, 0x109CD0 the show / hide switch) */
+  readonly leafCalls: { va: number; ecx: number; args: number[] }[] = [];
 
   constructor(session: Session) {
     for (const [a, h] of session.image) this.write(a, hexBytes(h));
@@ -98,6 +102,7 @@ export class SessionGuest implements Guest {
     if (!leaf || leaf.va !== va >>> 0)
       throw new Error(`session: call ${this.k - 1} to ${(va >>> 0).toString(16)}, recorded ${leaf ? leaf.va.toString(16) : "nothing"}`);
     if (va === 0x108ea0) this.clipsStarted.push([args[0] >>> 0, args[2] >>> 0]);
+    this.leafCalls.push({ va: va >>> 0, ecx: ecx >>> 0, args: args.map((a) => a >>> 0) });
     for (const [a, h] of leaf.w) this.write(a, hexBytes(h));
     return leaf.st0 === undefined ? { eax: leaf.eax } : { eax: leaf.eax, st0: leaf.st0 };
   }
@@ -108,6 +113,7 @@ export class SessionGuest implements Guest {
     afterInputs?.(this);
     this.leaves = e.leaves; this.k = 0;
     this.clipsStarted.length = 0;
+    this.leafCalls.length = 0;
     const routine = CLUSTER.get(e.r);
     if (!routine) throw new Error(`session: ${e.r.toString(16)} is not in the cluster`);
     this.esp = e.esp - routine.frame;

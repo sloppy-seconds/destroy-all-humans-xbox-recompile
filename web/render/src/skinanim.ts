@@ -56,14 +56,15 @@ export const CHANNELS = 2;
 export const LAG_KEYS = 4;
 
 export class PairAnim {
-  private readonly clip: (Clip | null)[] = Array(CHANNELS).fill(null);
-  private readonly t: number[] = Array(CHANNELS).fill(0);
-  private readonly loop: boolean[] = Array(CHANNELS).fill(false);
+  private readonly channels: number;
+  private readonly clip: (Clip | null)[];
+  private readonly t: number[];
+  private readonly loop: boolean[];
   /** chan+0x10: playback rate (clip_start resets it to 1.0) */
-  private readonly rate: number[] = Array(CHANNELS).fill(1);
+  private readonly rate: number[];
   private readonly lagKeys: number;
   /** the last clip each channel played, for the HUD and for tests */
-  readonly last: (number | null)[] = Array(CHANNELS).fill(null);
+  readonly last: (number | null)[];
   private readonly bones: BoneMap;
   private readonly byName: Map<number, Clip>;
 
@@ -72,11 +73,20 @@ export class PairAnim {
    * +/-1 (the game's record-scale rule: the local matrix scales rotation columns
    * by the record scale, a scalar sign, while the bind inverse keeps the rest
    * scale - verified at 4.9e-6 against the runtime record).
+   *
+   * `channels`: how many animator channels run (the figure's pair is 2; a prop's
+   * clip starts name their channel, and the jetpack's thrust bands use 3).
    */
-  constructor(bones: BoneMap, byName: Map<number, Clip>, opts: { lagKeys?: number } = {}) {
+  constructor(bones: BoneMap, byName: Map<number, Clip>, opts: { lagKeys?: number; channels?: number } = {}) {
     this.bones = bones;
     this.byName = byName;
     this.lagKeys = opts.lagKeys ?? LAG_KEYS;
+    this.channels = opts.channels ?? CHANNELS;
+    this.clip = Array(this.channels).fill(null);
+    this.t = Array(this.channels).fill(0);
+    this.loop = Array(this.channels).fill(false);
+    this.rate = Array(this.channels).fill(1);
+    this.last = Array(this.channels).fill(null);
     for (const b of bones.values()) {
       const s = Math.sign(b.scale.x) || 1;
       b.scale.set(s, s, s);
@@ -105,6 +115,9 @@ export class PairAnim {
     });
     return started;
   }
+
+  /** stop every channel (a page seeking back replays from the start) */
+  clear(): void { this.clip.fill(null); this.t.fill(0); this.rate.fill(1); this.last.fill(null); }
 
   /** true while either channel still has a clip writing */
   get busy(): boolean { return this.clip.some((c) => c !== null); }
@@ -153,7 +166,7 @@ export class PairAnim {
    * channel time, as the game's clip_start does on every re-assertion.
    */
   update(dt: number): void {
-    for (let i = 0; i < CHANNELS; i++) {
+    for (let i = 0; i < this.channels; i++) {
       const c = this.clip[i];
       if (!c) continue;
       this.t[i] += this.rate[i] * dt;
