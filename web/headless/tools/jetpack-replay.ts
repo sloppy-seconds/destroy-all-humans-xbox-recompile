@@ -146,6 +146,11 @@ const ROUTINES: Record<number, [string, (g: J.Guest, r: Rec) => void]> = {
   0x505e0: ["stateClosing", (g, r) => J.stateClosing(g, r.ecx, r.args[0])],
   0x4fb50: ["putAway", (g, r) => J.putAway(g, r.ecx)],
   0x4fba0: ["shutdown", (g, r) => J.shutdown(g, r.ecx)],
+  0x50fc0: ["ownerHorizSpeed", (g, r) => J.ownerHorizSpeed(g, r.ecx, r.esp)],
+  0x54060: ["ownerSteer", (g, r) => J.ownerSteer(g, r.ecx, r.esp)],
+  0x54200: ["ownerApply", (g, r) => J.ownerApply(g, r.ecx, r.esp)],
+  0x54590: ["ownerLift", (g, r) => { J.ownerLift(g, r.ecx, r.esp); }],
+  0x51270: ["ownerUpdate", (g, r) => J.ownerUpdate(g, r.ecx, r.esp)],
 };
 
 function check(rec: Rec, image: Image): string | null {
@@ -156,7 +161,7 @@ function check(rec: Rec, image: Image): string | null {
     entry[1](g, rec);
   } catch (e) {
     if (e instanceof Mismatch) return e.message;
-    throw e;
+    throw new Error(`${entry[0]} (ecx ${rec.ecx.toString(16)}, esp ${rec.esp.toString(16)}, ranges ${rec.ranges.map((r) => `${r.base.toString(16)}+${r.len.toString(16)}`).join(" ")}) after ${g.k} calls: ${(e as Error).message}`);
   }
   if (g.k !== rec.calls.length) return `ours made ${g.k} of the original's ${rec.calls.length} calls`;
   // the frame range (it holds esp) is replayed, not compared; the argument area is

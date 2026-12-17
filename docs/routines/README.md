@@ -343,7 +343,7 @@ DAH_READABLE_TRACE_FRAME=0x40 DAH_READABLE_TRACE_DUMP=0xD8,0xE4,0x10C ...
 
 - `TRACE_SPAN`: comma-separated ranges from ecx. `len` alone = ecx..ecx+len; `path:len`
   follows pointers (`0x28/0x8:0x1E0` = `[[ecx+0x28]+0x8]`, 0x1E0 bytes). At most 24 ranges,
-  0x1000 bytes in all. `@ADDR` starts from an absolute address instead of ecx
+  0x2000 bytes in all (frame included); anything over that, or past 24 ranges, is left out with a `Warning:`. `@ADDR` starts from an absolute address instead of ecx
   (`@0x286768/0:0x14` = the world's first 0x14 bytes) and a final `+off` adds without
   following (`@0x286768/0+0x303C:1`). `$N` starts from the value of stack argument N
   (`$0:0x10` = the message a handler was given). **Declare the whole object**, not the fields you expect: the

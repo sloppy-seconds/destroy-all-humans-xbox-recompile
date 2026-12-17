@@ -1,0 +1,49 @@
+# farm_jetpack's prefix (farm_from_title and the mission menu), then the left stick:
+# walking in four directions and three flights with the stick held, so the owner's
+# steering (0x54060 / 0x54200) runs its moving paths, on foot and in the air.
+200  -
+8    START
+300  -
+8    START
+300  -
+8    START
+300  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+400  -
+450  -     0  30000 0 0
+100  -
+450  -     30000  0 0 0
+100  -
+450  -     0 -30000 0 0
+100  -
+450  -     -21000 21000 0 0
+100  -
+450  -     0  10000 0 0
+200  -
+8    A
+10   -
+300  A     0  30000 0 0
+600  -     30000 0 0 0
+8    A
+10   -
+300  A     -30000 0 0 0
+600  -     0 -30000 0 0
+8    A
+10   -
+150  A     21000 21000 0 0
+150  A     -21000 21000 0 0
+600  -     0  20000 0 0

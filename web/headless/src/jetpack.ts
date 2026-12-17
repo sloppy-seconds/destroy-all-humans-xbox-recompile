@@ -9,9 +9,10 @@
 // it are ported too, in jetpackMovement.ts (0x0004F7D0..0x000505E0, 0x0004FC30,
 // 0x00054680), and checked against the game composed: tools/jetpack-replay.ts
 // --composed. They run on recorded game inputs (jetpackSession.ts, the jetpack.html
-// page), not on the page's fitted body: the body's integration (0x00051270, issue 001)
-// and the steering callees of 0x00054680 are not ported, so nothing on the page may
-// drive them from its fitted body phases yet.
+// page), not on the page's fitted body. The owner's steering and per-frame update are
+// ported too (OWNER_ROUTINES), but they produce a velocity: the position is the physics
+// library's step (issue 042), so nothing on the page may drive them from its fitted body
+// phases yet.
 
 /** A 4x4 matrix as the game stores it: 16 floats, rows, translation in the fourth row
  *  (row-vector convention: a point is transformed as p * M). */

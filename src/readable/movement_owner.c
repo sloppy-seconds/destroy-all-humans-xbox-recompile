@@ -994,3 +994,412 @@ void movement_glue_owner_move(void)
     g_esp = E0;
     guest_return(0x10);
 }
+
+/* ======================================================================
+ * 0x00050FC0 - the owner's horizontal speed
+ *
+ * Fetches the body's velocity through the owner's vtable +0x1C into a local and
+ * stores sqrt(vx*vx + vy*vy) at owner+0x10. The same refresh 0x00051270 does
+ * inline, but here x is squared first: the FPU order is kept.
+ * ====================================================================== */
+
+void movement_owner_horiz_speed(uint32_t o, uint32_t E0)
+{
+    const uint32_t VEC = E0 - 0x0Cu;            /* sub esp,0xC; the vector */
+    owner_vcall(o, 0x1Cu, 1, &VEC);
+    const double x = gfloat(VEC), y = gfloat(VEC + 4u);
+    uint32_t sum = bits_of_float((float)x87_add(x87_mul(x, x), x87_mul(y, y)));
+    guest_call(FN_SQRTF, 0u, g_edx, 1, &sum);
+    GUEST(Owner, o)->horiz_speed = (float)guest_pop_st0();
+}
+
+void movement_glue_owner_horiz_speed(void)
+{
+    const uint32_t E0 = g_esp;
+    g_esp = E0 - 0x10u;                         /* the vector, then esi */
+    movement_owner_horiz_speed(g_ecx, E0);
+    g_esp = E0;
+    guest_return(0);
+}
+
+/* ======================================================================
+ * 0x00054060 - the stick, turned into a direction and a target speed
+ *
+ * thiscall on the owner; (dt, stick x, stick y, &dir, &speed, &velocity); ret 0x18.
+ *
+ * Below the stick's dead zone (either axis, |v| > [0x228DC4]) the direction is the
+ * vector at 0x00278BEC and the speed is left as the caller set it. Otherwise:
+ *
+ *   limit  the type record's +0x1D4; +0x250 while the jetpack thrusts (movement
+ *          vtable +0x98); while it is out but not thrusting (+0x94), [0x247B04] when
+ *          owner+0x20 is above [0x247644]; else, when the character's 0x0007E650
+ *          says so, [0x247B08] on the same test. Capped by owner+0x1AC when that is
+ *          at least [0x229E24].
+ *   speed  min(x*x + y*y, 1) * limit
+ *   dir    the stick turned by (the camera's heading - [0x229E30]): the heading is
+ *          what 0x001118C0 answers for ecx = [[[owner+4]+0x30]+0x134], z = 0
+ *
+ * The original keeps the limit in the slot its `push ecx` made (E0-4), and reuses
+ * the speed pointer's argument slot (E0+0x14) for the angle and then its cosine:
+ * the argument area is compared, so both are written where it wrote them.
+ * ====================================================================== */
+
+#define F_STICK_DEADZONE   0x00228DC4u
+#define DIR_IDLE           0x00278BECu  /* three dwords */
+#define F_OUT_SPEED_GATE   0x00247644u
+#define F_OUT_LIMIT        0x00247B04u
+#define F_OUT_LIMIT_2      0x00247B08u
+#define F_CAP_MIN          0x00229E24u
+#define F_HEADING_OFFSET   0x00229E30u
+#define FN_HEADING         0x001118C0u  /* thiscall; plain ret; float in ST0 */
+#define FN_CHAR_7E650      0x0007E650u  /* thiscall on the character; al */
+
+static bool stick_over(uint32_t bits)
+{
+    guest_call(FN_ABS_F, 0u, g_edx, 1, &bits);
+    return x87_gt(guest_pop_st0(), gfloat(F_STICK_DEADZONE));
+}
+
+void movement_owner_steer(uint32_t o, uint32_t E0)
+{
+    const uint32_t L_LIMIT = E0 - 4u;
+    const uint32_t A_X = E0 + 8u, A_Y = E0 + 0xCu, A_DIR = E0 + 0x10u, A_SPEED = E0 + 0x14u;
+    const Owner *ow = GUEST(const Owner, o);
+    const uint32_t typ = gu32(ow->character + 0x1Cu);
+    const uint32_t dir = gu32(A_DIR);
+
+    if (!stick_over(gu32(A_X)) && !stick_over(gu32(A_Y))) {
+        /* fld/fstp of the first dword (a signalling NaN would be quieted), then
+         * the other two as integers */
+        *GUEST(float, dir) = (float)(double)gfloat(DIR_IDLE);
+        *GUEST(uint32_t, dir + 4u) = gu32(DIR_IDLE + 4u);
+        *GUEST(uint32_t, dir + 8u) = gu32(DIR_IDLE + 8u);
+        return;
+    }
+
+    /* the limit */
+    *GUEST(uint32_t, L_LIMIT) = gu32(typ + 0x1D4u);
+    const uint32_t mv = ow->movement;
+    if (owner_vcall(mv, 0x98u, 0, NULL) & 0xFFu) {
+        *GUEST(uint32_t, L_LIMIT) = gu32(typ + 0x250u);
+    } else {
+        bool other = true;
+        if (owner_vcall(mv, 0x94u, 0, NULL) & 0xFFu) {
+            if (x87_gt(gfloat(o + 0x20u), gfloat(F_OUT_SPEED_GATE))) {
+                *GUEST(uint32_t, L_LIMIT) = gu32(F_OUT_LIMIT);
+                other = false;
+            }
+        }
+        if (other && (guest_thiscall(FN_CHAR_7E650, ow->character, 0, NULL) & 0xFFu) &&
+            x87_gt(gfloat(o + 0x20u), gfloat(F_OUT_SPEED_GATE)))
+            *GUEST(uint32_t, L_LIMIT) = gu32(F_OUT_LIMIT_2);
+    }
+    /* `test ah,1` + jne: skipped when owner+0x1AC is below the floor or unordered;
+     * then `test ah,0x41` + jne: capped only when the limit is strictly above */
+    if (!(x87_compare(gfloat(o + 0x1ACu), gfloat(F_CAP_MIN)) & X87_C0) &&
+        x87_gt(gfloat(L_LIMIT), gfloat(o + 0x1ACu)))
+        *GUEST(uint32_t, L_LIMIT) = gu32(o + 0x1ACu);
+
+    /* the heading stays on the FPU through the rest */
+    guest_thiscall(FN_HEADING, gu32(gu32(ow->session + 0x30u) + 0x134u), 0, NULL);
+    const double heading = guest_pop_st0();
+
+    const double x = gfloat(A_X), y = gfloat(A_Y);
+    double m = x87_add(x87_mul(x, x), x87_mul(y, y));
+    if (x87_gt(m, gfloat(FLOAT_ONE)))
+        m = gfloat(FLOAT_ONE);
+    *GUEST(float, gu32(A_SPEED)) = (float)x87_mul(m, gfloat(L_LIMIT));
+
+    *GUEST(float, A_SPEED) = (float)x87_sub(heading, gfloat(F_HEADING_OFFSET));
+    uint32_t angle = gu32(A_SPEED);
+    guest_call(FN_FAST_COS, 0u, g_edx, 1, &angle);
+    *GUEST(float, A_SPEED) = (float)guest_pop_st0();
+    guest_call(FN_FAST_SIN, 0u, g_edx, 1, &angle);
+    const double s = guest_pop_st0();
+    const double c = gfloat(A_SPEED);
+
+    *GUEST(uint32_t, dir + 8u) = 0u;
+    *GUEST(float, dir) = (float)x87_sub(x87_mul(c, x), x87_mul(s, y));
+    *GUEST(float, dir + 4u) = (float)x87_add(x87_mul(s, x), x87_mul(c, y));
+}
+
+void movement_glue_owner_steer(void)
+{
+    const uint32_t E0 = g_esp;
+    g_esp = E0 - 0x0Cu;                         /* push ecx, esi, edi */
+    movement_owner_steer(g_ecx, E0);
+    g_esp = E0;
+    guest_return(0x18);
+}
+
+/* ======================================================================
+ * 0x00054590 - the jetpack's lift as it comes out
+ *
+ * thiscall on the owner; (&out, vx, vy, vz) with the vector by value; ret 0x10;
+ * eax = &out.
+ *
+ * owner+0x2CC is a clock: it gains the frame's dt every call. While the jetpack
+ * thrusts (the jetpack movement's +0x98) and the current movement (+0xC4) is out
+ * (+0x94), it is reset to 0. While the jetpack is not thrusting, the current
+ * movement is out and owner+0x20 is above [0x247644], the vector gains a push up:
+ * z += (1 - c^3) * [0x228B00], c = 0x00017EA0(0, t * [0x225C3C], 1) with t the
+ * clock. The vector, by value in the argument area, is then copied to out.
+ *
+ * Both flags are compared as whole bytes (`cmp bl,1`, `cmp al,bl`), as the original
+ * does: a vtable answer other than 0 or 1 takes the paths it takes there.
+ * ====================================================================== */
+
+#define F_LIFT_RATE  0x00225C3Cu
+#define F_LIFT       0x00228B00u
+#define FN_VEC3_ADD  0x000D4770u    /* ecx = dst, edx = a, arg = &b; ret 4 */
+
+uint32_t movement_owner_lift(uint32_t o, uint32_t E0)
+{
+    const uint32_t L_T = E0 - 0x10u, L_B = E0 - 0x0Cu;
+    const uint32_t A_OUT = E0 + 4u, A_V = E0 + 8u;
+    const uint32_t world = gu32(ENGINE_SINGLETON);
+
+    const uint8_t thrusting = (uint8_t)owner_vcall(GUEST(const Owner, o)->movement, 0x98u, 0, NULL);
+    const uint8_t out = (uint8_t)owner_vcall(gu32(o + 0xC4u), 0x94u, 0, NULL);
+
+    *GUEST(float, L_T) = (float)x87_add(gfloat(world + 0x10u), gfloat(o + 0x2CCu));
+    *GUEST(uint32_t, o + 0x2CCu) = gu32(L_T);
+
+    if (thrusting == 1) {
+        if (out == thrusting)
+            *GUEST(uint32_t, o + 0x2CCu) = 0u;
+    } else if (thrusting == 0 && out == 1 &&
+               x87_gt(gfloat(o + 0x20u), gfloat(F_OUT_SPEED_GATE))) {
+        uint32_t a[3] = { 0u, bits_of_float((float)x87_mul(gfloat(L_T), gfloat(F_LIFT_RATE))),
+                          0x3F800000u };
+        guest_call(FN_CLAMP, 0u, g_edx, 3, a);
+        const double c = guest_pop_st0();
+        *GUEST(uint32_t, L_B) = 0u;
+        *GUEST(uint32_t, L_B + 4u) = 0u;
+        *GUEST(float, L_B + 8u) = (float)x87_mul(
+            x87_sub(gfloat(FLOAT_ONE), x87_mul(x87_mul(c, c), c)), gfloat(F_LIFT));
+        uint32_t b = L_B;
+        guest_call(FN_VEC3_ADD, A_V, A_V, 1, &b);
+    }
+
+    const uint32_t dst = gu32(A_OUT);
+    *GUEST(float, dst) = (float)(double)gfloat(A_V);
+    *GUEST(uint32_t, dst + 4u) = gu32(A_V + 4u);
+    *GUEST(uint32_t, dst + 8u) = gu32(A_V + 8u);
+    return dst;
+}
+
+void movement_glue_owner_lift(void)
+{
+    const uint32_t E0 = g_esp;
+    g_esp = E0 - 0x18u;                         /* 0x10 of locals, ebx, esi */
+    g_eax = movement_owner_lift(g_ecx, E0);
+    g_esp = E0;
+    guest_return(0x10);
+}
+
+/* ======================================================================
+ * 0x00054200 - the body turned toward the stick and its velocity eased to it
+ *
+ * thiscall on the owner; (dt, &dir, speed, &velocity); ret 0x10.
+ *
+ *   rate     [0x247AF4]; [0x247B00] while the jetpack thrusts; [0x247AFC] when the
+ *            character's 0x0007E620 says so and owner+0x20 is above [0x247644];
+ *            else [0x247AF8] on 0x0007E650 and the same test.
+ *   +0x1DC   while above [0x229E24], it is taken off the speed (not below 0) and
+ *            decays by [0x24764C] * dt (not below 0); the velocity then gains
+ *            +0x1D0 * it through 0x000D4B10 either way.
+ *   moving   (speed above [0x229E20]): the stick's heading (0x000D4680), smoothed
+ *            through the channel at +0x2AC; when the character's +0x138 object is
+ *            in a mode other than 0 or 5 and the heading is more than 81 degrees
+ *            (99 if +0x2C was clear) away from where it faces (0x000A0550,
+ *            0x0010EE10), it flips by [0x229E28] and +0x2C records that. The facing
+ *            +0x18 turns toward it by at most type+0x208 * dt (0x0010ECE0), +0x14
+ *            is the turn rate, and the velocity's x and y ease toward speed *
+ *            (cos, sin) of the smoothed heading at the rate (0x00053FF0).
+ *   still    x and y ease toward 0; below [0x226178] of horizontal speed +0x28D is
+ *            cleared; +0x14 is 0 and the channel is fed the facing.
+ *
+ * The original reuses three argument slots: +0x8 holds the heading and then
+ * type+0x208, +0xC the speed less +0x1DC, +0x10 the horizontal speed and then
+ * a threshold, the smoothed heading and the turn's result. The argument area is
+ * compared, so they are written where it wrote them, in its order.
+ * ====================================================================== */
+
+#define F_RATE          0x00247AF4u
+#define F_RATE_THRUST   0x00247B00u
+#define F_RATE_OUT      0x00247AFCu
+#define F_RATE_OUT_2    0x00247AF8u
+#define F_BOOST_DECAY   0x0024764Cu
+#define F_MOVING        0x00229E20u
+#define F_FLIP          0x00229E28u
+#define F_TWO_PI        0x0022897Cu
+#define TWO_PI_BITS     0x40C90FDBu
+#define FN_CHAR_7E620   0x0007E620u  /* thiscall on the character; al */
+#define FN_ATAN2        0x000D4680u  /* (x, y); ret 8; float in ST0 */
+#define FN_FACING_OF    0x000A0550u  /* thiscall, one argument left on the stack; ST0 */
+#define FN_ANGLE_DIFF   0x0010EE10u  /* (a, b); ret 8; ST0 */
+#define FN_TURN_TOWARD  0x0010ECE0u  /* (from, to, max step); ret 0xC; ST0 */
+#define FN_FMOD         0x000D41B0u  /* (x, m); ret 8; ST0 */
+#define FN_EASE         0x00053FF0u  /* (v, target, rate, dt); ret 0x10; ST0 */
+#define FN_VEC3_MADD    0x000D4B10u  /* ecx = v, edx = &a, arg = s: v += a * s; ret 4 */
+#define FN_CHANNEL_FEED 0x0005BF00u  /* thiscall on the channel; (dt, 1, 1); ret 0xC */
+#define TURN_LIMIT_SET  0x3FB4F4ABu  /* 1.4137 rad, 81 degrees */
+#define TURN_LIMIT_CLR  0x3FDD2B0Bu  /* 1.7279 rad, 99 degrees */
+
+static double call_st0(uint32_t va, uint32_t ecx, unsigned n, const uint32_t *a)
+{
+    guest_call(va, ecx, g_edx, n, a);
+    return guest_pop_st0();
+}
+
+static uint32_t ease(uint32_t v, uint32_t target, uint32_t rate, uint32_t dt)
+{
+    const uint32_t a[4] = { v, target, rate, dt };
+    return bits_of_float((float)call_st0(FN_EASE, 0u, 4, a));
+}
+
+void movement_owner_apply(uint32_t o, uint32_t E0)
+{
+    const uint32_t L_RATE = E0 - 0x10u, L_FACING = E0 - 0x0Cu, L_DIFF = E0 - 8u, L_TYPE = E0 - 4u;
+    const uint32_t A_DT = E0 + 4u, A_DIR = E0 + 8u, A_SPEED = E0 + 0xCu, A_V = E0 + 0x10u;
+    const Owner *ow = GUEST(const Owner, o);
+    const uint32_t chr = ow->character;
+    const uint32_t v = gu32(A_V);
+
+    *GUEST(uint32_t, L_TYPE) = gu32(chr + 0x1Cu);
+    *GUEST(uint32_t, L_FACING) = gu32(o + 0x18u);
+    *GUEST(uint32_t, L_RATE) = gu32(F_RATE);
+
+    /* the rate */
+    if (owner_vcall(ow->movement, 0x98u, 0, NULL) & 0xFFu) {
+        *GUEST(uint32_t, L_RATE) = gu32(F_RATE_THRUST);
+    } else {
+        bool done = false;
+        if (!(owner_vcall(ow->movement, 0x98u, 0, NULL) & 0xFFu) &&
+            (guest_thiscall(FN_CHAR_7E620, chr, 0, NULL) & 0xFFu) &&
+            x87_gt(gfloat(o + 0x20u), gfloat(F_OUT_SPEED_GATE))) {
+            *GUEST(uint32_t, L_RATE) = gu32(F_RATE_OUT);
+            done = true;
+        }
+        if (!done && (guest_thiscall(FN_CHAR_7E650, chr, 0, NULL) & 0xFFu) &&
+            x87_gt(gfloat(o + 0x20u), gfloat(F_OUT_SPEED_GATE)))
+            *GUEST(uint32_t, L_RATE) = gu32(F_RATE_OUT_2);
+    }
+
+    /* +0x1DC off the speed, and its decay */
+    if (x87_gt(gfloat(o + 0x1DCu), gfloat(F_CAP_MIN))) {
+        const double d = x87_sub(gfloat(A_SPEED), gfloat(o + 0x1DCu));
+        if (x87_lt(gfloat(FLOAT_ZERO), d))
+            *GUEST(float, A_SPEED) = (float)d;
+        else
+            *GUEST(uint32_t, A_SPEED) = 0u;
+        const double e = x87_sub(gfloat(o + 0x1DCu), x87_mul(gfloat(F_BOOST_DECAY), gfloat(A_DT)));
+        *GUEST(float, o + 0x1DCu) = x87_lt(gfloat(FLOAT_ZERO), e) ? (float)e : gfloat(FLOAT_ZERO);
+    }
+
+    /* the horizontal speed, into the velocity's slot */
+    {
+        const double x = gfloat(v), y = gfloat(v + 4u);
+        uint32_t s = bits_of_float((float)x87_add(x87_mul(x, x), x87_mul(y, y)));
+        *GUEST(float, A_V) = (float)call_st0(FN_SQRTF, 0u, 1, &s);
+    }
+
+    if (!x87_gt(gfloat(A_SPEED), gfloat(F_MOVING))) {
+        /* still: ease x and y to 0 */
+        *GUEST(uint32_t, v) = ease(gu32(v), 0u, gu32(L_RATE), gu32(A_DT));
+        *GUEST(uint32_t, v + 4u) = ease(gu32(v + 4u), 0u, gu32(L_RATE), gu32(A_DT));
+        const uint32_t s = gu32(o + 0x1DCu);
+        guest_call(FN_VEC3_MADD, v, o + 0x1D0u, 1, &s);
+        guest_thiscall(FN_OWNER_TICK_50FC0, o, 0, NULL);
+        if (x87_lt(gfloat(A_V), gfloat(F_MOVE_DEADZONE)))
+            *GUEST(uint8_t, o + 0x28Du) = 0;
+        const uint32_t ch[3] = { gu32(A_DT), 1u, 1u };
+        *GUEST(uint32_t, o + 0x14u) = 0u;
+        *GUEST(uint32_t, o + 0x2B0u) = gu32(L_FACING);
+        guest_thiscall(FN_CHANNEL_FEED, o + 0x2ACu, 3, ch);
+        return;
+    }
+
+    /* moving: the stick's heading */
+    {
+        const uint32_t dir = gu32(A_DIR);
+        const uint32_t a[2] = { gu32(dir), gu32(dir + 4u) };
+        *GUEST(float, A_DIR) = (float)call_st0(FN_ATAN2, 0u, 2, a);
+    }
+    uint8_t flip = 0;
+    {
+        const uint32_t obj = gu32(chr + 0x138u);
+        const uint32_t mode = gu32(obj + 0x1BCu);
+        if (mode != 0u && mode != 5u) {
+            const uint32_t h = gu32(A_DIR);
+            const double facing = call_st0(FN_FACING_OF, obj, 1, &h);
+            const uint32_t a[2] = { bits_of_float((float)facing), h };
+            *GUEST(float, L_DIFF) = (float)call_st0(FN_ANGLE_DIFF, 0u, 2, a);
+            *GUEST(uint32_t, A_V) = *GUEST(uint8_t, o + 0x2Cu) ? TURN_LIMIT_SET : TURN_LIMIT_CLR;
+            uint32_t d = gu32(L_DIFF);
+            if (x87_gt(call_st0(FN_ABS_F, 0u, 1, &d), gfloat(A_V)))
+                flip = 1;
+        }
+    }
+    {
+        const uint32_t ch[3] = { gu32(A_DT), 1u, 1u };
+        *GUEST(uint32_t, o + 0x2B0u) = gu32(A_DIR);
+        guest_thiscall(FN_CHANNEL_FEED, o + 0x2ACu, 3, ch);
+    }
+    *GUEST(uint32_t, A_V) = gu32(o + 0x2ACu);
+    if (flip)
+        *GUEST(float, A_V) = (float)x87_add(gfloat(A_V), gfloat(F_FLIP));
+
+    /* the facing turns toward it */
+    *GUEST(uint32_t, A_DIR) = gu32(gu32(L_TYPE) + 0x208u);
+    if (!(owner_vcall(ow->movement, 0x98u, 0, NULL) & 0xFFu) &&
+        !(guest_thiscall(FN_CHAR_7E650, chr, 0, NULL) & 0xFFu))
+        guest_thiscall(FN_CHAR_7E620, chr, 0, NULL);
+    {
+        const uint32_t a[3] = { gu32(L_FACING), gu32(A_V),
+                                bits_of_float((float)x87_mul(gfloat(A_DIR), gfloat(A_DT))) };
+        const double r = call_st0(FN_TURN_TOWARD, 0u, 3, a);
+        *GUEST(float, A_V) = (float)r;
+        *GUEST(float, o + 0x14u) = (float)x87_div(x87_sub(r, gfloat(L_FACING)), gfloat(A_DT));
+        const uint32_t m[2] = { gu32(A_V), TWO_PI_BITS };
+        const double q = call_st0(FN_FMOD, 0u, 2, m);
+        *GUEST(float, o + 0x18u) = (float)q;
+        if (x87_lt(q, gfloat(FLOAT_ZERO)))
+            *GUEST(float, o + 0x18u) = (float)x87_add(q, gfloat(F_TWO_PI));
+    }
+
+    /* the velocity eases toward speed * (cos, sin) of the smoothed heading */
+    {
+        uint32_t h = gu32(o + 0x2ACu);
+        *GUEST(uint32_t, o + 0x1E0u) = h;
+        *GUEST(uint32_t, A_V) = h;
+        const double c = call_st0(FN_FAST_COS, 0u, 1, &h);
+        *GUEST(uint32_t, v) = ease(gu32(v), bits_of_float((float)x87_mul(c, gfloat(A_SPEED))),
+                                   gu32(L_RATE), gu32(A_DT));
+    }
+    {
+        uint32_t h = gu32(o + 0x2ACu);
+        *GUEST(uint32_t, A_V) = h;
+        const double s = call_st0(FN_FAST_SIN, 0u, 1, &h);
+        *GUEST(uint32_t, v + 4u) = ease(gu32(v + 4u), bits_of_float((float)x87_mul(s, gfloat(A_SPEED))),
+                                        gu32(L_RATE), gu32(A_DT));
+    }
+    {
+        const uint32_t s = gu32(o + 0x1DCu);
+        guest_call(FN_VEC3_MADD, v, o + 0x1D0u, 1, &s);
+    }
+    guest_thiscall(FN_OWNER_TICK_50FC0, o, 0, NULL);
+    const uint8_t changed = *GUEST(uint8_t, o + 0x2Cu) != flip;
+    *GUEST(uint8_t, o + 0x2Cu) = flip;
+    *GUEST(uint8_t, o + 0x291u) = changed;
+}
+
+void movement_glue_owner_apply(void)
+{
+    const uint32_t E0 = g_esp;
+    g_esp = E0 - 0x20u;                         /* 0x10 of locals, ebx ebp esi edi */
+    movement_owner_apply(g_ecx, E0);
+    g_esp = E0;
+    guest_return(0x10);
+}

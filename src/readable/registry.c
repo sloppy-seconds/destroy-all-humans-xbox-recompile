@@ -504,6 +504,8 @@ void sub_000503D0(void); void sub_000505E0(void);
 int movement_state_writes_decline(GuestRange *, int);
 void movement_glue_thrust_band_update(void); int movement_writes_thrust_band_update(GuestRange *, int);
 void sub_0004F9E0(void); void sub_0004F800(void); void sub_00054680(void); void sub_0004FC30(void);
+void sub_00050FC0(void); void sub_00054060(void); void sub_00054200(void); void sub_00054590(void);
+void movement_glue_owner_horiz_speed(void); void movement_glue_owner_steer(void); void movement_glue_owner_apply(void); void movement_glue_owner_lift(void);
 void sub_0004F5C0(void);
 void sub_00094180(void); void sub_00094A90(void); void sub_00094170(void); void sub_00094AE0(void);
 void emitters_glue_update_one(void); void emitters_glue_update(void); void emitters_glue_arm_one(void); void emitters_glue_arm(void);
@@ -1727,6 +1729,10 @@ static const ReadableRoutine k_routines[] = {
     { 0x0004F800u, "movement_message", sub_0004F800, movement_glue_message, RET_VOID, movement_writes_decline },
     { 0x0004FC30u, "movement_thrust_step", sub_0004FC30, movement_glue_thrust_step, RET_VOID, movement_writes_decline },
     { 0x00054680u, "movement_owner_move", sub_00054680, movement_glue_owner_move, RET_VOID, movement_writes_decline },
+    { 0x00050FC0u, "movement_owner_horiz_speed", sub_00050FC0, movement_glue_owner_horiz_speed, RET_VOID, movement_writes_decline },
+    { 0x00054060u, "movement_owner_steer", sub_00054060, movement_glue_owner_steer, RET_VOID, movement_writes_decline },
+    { 0x00054200u, "movement_owner_apply", sub_00054200, movement_glue_owner_apply, RET_VOID, movement_writes_decline },
+    { 0x00054590u, "movement_owner_lift", sub_00054590, movement_glue_owner_lift, RET_INT, movement_writes_decline },
     { 0x001095C0u, "attach_follow_node", sub_001095C0, attach_glue_follow_node, RET_VOID, attach_writes_follow_node },
     { 0x00094180u, "emitter_update", sub_00094180, emitters_glue_update_one, RET_VOID, emitters_writes_update_one },
     { 0x00094A90u, "emitters_update", sub_00094A90, emitters_glue_update, RET_VOID, emitters_writes_update },
@@ -2867,7 +2873,8 @@ static void shadow_call(int i)
  */
 #define TRACE_MAX_CALLS 64
 #define TRACE_ARGS 8
-#define TRACE_SPAN_MAX 0x1000      /* all watched ranges together */
+#define TRACE_SPAN_MAX 0x2000      /* all watched ranges together */
+#define TRACE_PATHS_MAX 1024
 #define TRACE_RANGES 24
 typedef struct {
     uint32_t va, ecx, args[TRACE_ARGS], eax;
@@ -2879,7 +2886,7 @@ static uint8_t s_tr_pre[TRACE_MAX_CALLS][TRACE_SPAN_MAX], s_tr_post[TRACE_MAX_CA
 static int s_tr_n, s_tr_k, s_tr_overflow, s_tr_bad;
 static char s_tr_why[160];
 static uint32_t s_tr_span = 0x200;        /* total bytes watched this call */
-static char s_tr_paths[256] = "0x200";
+static char s_tr_paths[TRACE_PATHS_MAX] = "0x200";
 static int s_tr_nr;
 static uint32_t s_tr_rb[TRACE_RANGES], s_tr_rl[TRACE_RANGES];   /* guest base, length */
 /* DAH_READABLE_TRACE_FRAME=n: also watch the n bytes below esp at entry, the
@@ -2894,8 +2901,10 @@ static int s_tr_frame_r = -1;
 /* resolve the watched ranges for this call from ecx (and esp, for the frame) */
 static void trace_ranges(uint32_t ecx, uint32_t esp)
 {
-    char buf[256], *tok, *save = NULL;
+    char buf[TRACE_PATHS_MAX], *tok, *save = NULL;
     uint32_t total = 0;
+    int dropped = 0;
+    static int warned;
     s_tr_nr = 0;
     snprintf(buf, sizeof buf, "%s", s_tr_paths);
     for (tok = strtok_r(buf, ",", &save); tok && s_tr_nr < TRACE_RANGES;
@@ -2926,8 +2935,12 @@ static void trace_ranges(uint32_t ecx, uint32_t esp)
         } else {
             len = (uint32_t)strtoul(tok, NULL, 0);
         }
-        if (!p || !len || total + len > TRACE_SPAN_MAX)
+        if (!p || !len)
+            continue;                            /* a null pointer on the path: nothing to watch */
+        if (total + len > TRACE_SPAN_MAX) {
+            dropped++;
             continue;
+        }
         s_tr_rb[s_tr_nr] = p; s_tr_rl[s_tr_nr] = len; s_tr_nr++;
         total += len;
     }
@@ -2935,10 +2948,21 @@ static void trace_ranges(uint32_t ecx, uint32_t esp)
     /* the frame runs up through the return address and the 0x40-byte argument
      * area, so a callee writing a caller's argument slot through a pointer (0x54680
      * hands &a3 to 0x54060) is replayed too; that area is compared on its own */
+    if (tok)
+        dropped++;                               /* more ranges than TRACE_RANGES */
     if (s_tr_frame && s_tr_nr < TRACE_RANGES && total + s_tr_frame + 0x44u <= TRACE_SPAN_MAX) {
         s_tr_frame_r = s_tr_nr;
         s_tr_rb[s_tr_nr] = esp - s_tr_frame; s_tr_rl[s_tr_nr] = s_tr_frame + 0x44u; s_tr_nr++;
         total += s_tr_frame + 0x44u;
+    } else if (s_tr_frame) {
+        dropped++;
+    }
+    /* A range left out is a comparison silently not made: say so, every run. */
+    if (dropped && !warned) {
+        warned = 1;
+        fprintf(stderr, "Warning: DAH_READABLE trace: %d watched range(s) left out (over %d ranges "
+                        "or 0x%X bytes, frame included); the comparison does not cover them\n",
+                dropped, TRACE_RANGES, TRACE_SPAN_MAX);
     }
     s_tr_span = total;
 }
@@ -3575,7 +3599,9 @@ static void init_mode(void)
         }
     }
     if (s_mode == MODE_TRACE && getenv("DAH_READABLE_TRACE_SPAN")) {
-        snprintf(s_tr_paths, sizeof s_tr_paths, "%s", getenv("DAH_READABLE_TRACE_SPAN"));
+        if (snprintf(s_tr_paths, sizeof s_tr_paths, "%s", getenv("DAH_READABLE_TRACE_SPAN")) >= (int)sizeof s_tr_paths)
+            fprintf(stderr, "Warning: DAH_READABLE_TRACE_SPAN is longer than %d characters and was cut\n",
+                    TRACE_PATHS_MAX - 1);
     }
     if (s_mode == MODE_ON)
         leaflog_init();
@@ -3613,7 +3639,7 @@ static void init_mode(void)
 #define LF_STACK_ABOVE 0x400u   /* a message lives in the caller's frame, above esp */
 static int s_lf_on, s_lf_nentry, s_lf_ninner, s_lf_nsubj;
 static uint32_t s_lf_entry[LF_MAX], s_lf_inner[LF_MAX], s_lf_subj_va[LF_MAX], s_lf_subj_off[LF_MAX];
-static char s_lf_span[256], s_lf_ecx_span[256];
+static char s_lf_span[TRACE_PATHS_MAX], s_lf_ecx_span[TRACE_PATHS_MAX];
 static int s_lf_nextra;
 static uint32_t s_lf_extra_va[LF_MAX];
 static char s_lf_extra[LF_MAX][64];
@@ -3705,8 +3731,16 @@ static void leaflog_ranges(uint32_t va, uint32_t ecx, uint32_t esp)
         s_tr_frame = 0;
         trace_ranges(bases[q], esp);
         s_tr_frame = keep;
-        for (int r = 0; r < s_tr_nr && s_lf_nr < TRACE_RANGES - 1; r++) {
-            if (s_lf_span_total + s_tr_rl[r] > TRACE_SPAN_MAX) break;
+        for (int r = 0; r < s_tr_nr; r++) {
+            if (s_lf_nr >= TRACE_RANGES - 1 || s_lf_span_total + s_tr_rl[r] > TRACE_SPAN_MAX) {
+                static int warned;
+                if (!warned) {
+                    warned = 1;
+                    fprintf(stderr, "Warning: DAH_READABLE_LEAFLOG: ranges left out (over %d ranges or "
+                                    "0x%X bytes); the log does not hold them\n", TRACE_RANGES - 1, TRACE_SPAN_MAX);
+                }
+                break;
+            }
             s_lf_rb[s_lf_nr] = s_tr_rb[r]; s_lf_rl[s_lf_nr] = s_tr_rl[r]; s_lf_nr++;
             s_lf_span_total += s_tr_rl[r];
         }

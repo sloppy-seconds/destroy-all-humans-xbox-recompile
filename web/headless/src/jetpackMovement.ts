@@ -544,6 +544,254 @@ export function ownerMove(g: Guest, o: number, E0: number): void {
   vcall(g, g.u32(o + OW.MOVEMENT), 0xa4, [thrust]);
 }
 
+// ---- the owner's steering and per-frame update (src/readable/movement_owner.c) ----
+
+const F = {
+  STICK_DEADZONE: 0x228dc4, DIR_IDLE: 0x278bec, OUT_SPEED_GATE: 0x247644, OUT_LIMIT: 0x247b04,
+  OUT_LIMIT_2: 0x247b08, CAP_MIN: 0x229e24, HEADING_OFFSET: 0x229e30, LIFT_RATE: 0x225c3c,
+  LIFT: 0x228b00, RATE: 0x247af4, RATE_THRUST: 0x247b00, RATE_OUT: 0x247afc, RATE_OUT_2: 0x247af8,
+  BOOST_DECAY: 0x24764c, MOVING: 0x229e20, FLIP: 0x229e28, TWO_PI: 0x22897c, SPEED_SCALE: 0x226304,
+} as const;
+const OF = {
+  HEADING: 0x1118c0, CHAR_7E620: 0x7e620, CHAR_7E650: 0x7e650, ATAN2: 0xd4680, FACING_OF: 0xa0550,
+  ANGLE_DIFF: 0x10ee10, TURN_TOWARD: 0x10ece0, FMOD: 0xd41b0, EASE: 0x53ff0, VEC3_MADD: 0xd4b10,
+  CHANNEL_FEED: 0x5bf00, SQRT: 0xd4160, COS: 0xd4420, SIN: 0xd44d0, VEC3_LENGTH: 0xd4e40,
+  VEC3_SCALE: 0xd4a10, PRE_TICK: 0x50b80, CHANNELS_TICK: 0x57f90, CHAR_ENABLE: 0x58ed0,
+  CHAR_DISABLE: 0x58f50, STATE_A: 0x52d00, STATE_CHECK: 0x52950,
+} as const;
+const TWO_PI_BITS = 0x40c90fdb, TURN_LIMIT_SET = 0x3fb4f4ab, TURN_LIMIT_CLR = 0x3fdd2b0b;
+/** `fld` + `fstp` of a float: a signalling NaN comes out quiet */
+const fldFstp = (bits: number) => ((bits & 0x7f800000) === 0x7f800000 && (bits & 0x7fffff) ? (bits | 0x400000) : bits) >>> 0;
+const al = (r: { eax: number }) => r.eax & 0xff;
+
+/** 0x00050FC0: owner+0x10 = sqrt(x*x + y*y) of the body's velocity. */
+export function ownerHorizSpeed(g: Guest, o: number, E0: number): void {
+  const VEC = E0 - 0x0c;
+  vcall(g, o, 0x1c, [VEC]);
+  const x = g.f32(VEC), y = g.f32(VEC + 4);
+  g.setF32(o + 0x10, st0(g.call(OF.SQRT, 0, [bitsOf(add(mul(x, x), mul(y, y)))])));
+}
+
+/** 0x00054060: the stick as a direction and a target speed. (dt, x, y, &dir, &speed, &v) */
+export function ownerSteer(g: Guest, o: number, E0: number): void {
+  const L_LIMIT = E0 - 4, A_X = E0 + 8, A_Y = E0 + 0xc, A_DIR = E0 + 0x10, A_SPEED = E0 + 0x14;
+  const chr = g.u32(o + OW.CHARACTER), typ = g.u32(chr + CH.TYPE), dir = g.u32(A_DIR);
+  const stickOver = (bits: number) => st0(g.call(FN.ABS, 0, [bits])) > g.f32(F.STICK_DEADZONE);
+  if (!stickOver(g.u32(A_X)) && !stickOver(g.u32(A_Y))) {
+    g.setU32(dir, fldFstp(g.u32(F.DIR_IDLE)));
+    g.setU32(dir + 4, g.u32(F.DIR_IDLE + 4));
+    g.setU32(dir + 8, g.u32(F.DIR_IDLE + 8));
+    return;
+  }
+  g.setU32(L_LIMIT, g.u32(typ + 0x1d4));
+  const mv = g.u32(o + 0x88);
+  if (al(vcall(g, mv, 0x98, []))) {
+    g.setU32(L_LIMIT, g.u32(typ + 0x250));
+  } else {
+    let other = true;
+    if (al(vcall(g, mv, 0x94, [])) && g.f32(o + 0x20) > g.f32(F.OUT_SPEED_GATE)) {
+      g.setU32(L_LIMIT, g.u32(F.OUT_LIMIT));
+      other = false;
+    }
+    if (other && al(g.call(OF.CHAR_7E650, chr, [])) && g.f32(o + 0x20) > g.f32(F.OUT_SPEED_GATE))
+      g.setU32(L_LIMIT, g.u32(F.OUT_LIMIT_2));
+  }
+  if (g.f32(o + 0x1ac) >= g.f32(F.CAP_MIN) && g.f32(L_LIMIT) > g.f32(o + 0x1ac))
+    g.setU32(L_LIMIT, g.u32(o + 0x1ac));
+
+  const heading = st0(g.call(OF.HEADING, g.u32(g.u32(g.u32(o + 4) + 0x30) + 0x134), []));
+  const x = g.f32(A_X), y = g.f32(A_Y);
+  let m = add(mul(x, x), mul(y, y));
+  if (m > g.f32(K_VA.ONE)) m = g.f32(K_VA.ONE);
+  g.setF32(g.u32(A_SPEED), mul(m, g.f32(L_LIMIT)));
+  g.setF32(A_SPEED, sub(heading, g.f32(F.HEADING_OFFSET)));
+  const angle = g.u32(A_SPEED);
+  g.setF32(A_SPEED, st0(g.call(OF.COS, 0, [angle])));
+  const s = st0(g.call(OF.SIN, 0, [angle]));
+  const c = g.f32(A_SPEED);
+  g.setU32(dir + 8, 0);
+  g.setF32(dir, sub(mul(c, x), mul(s, y)));
+  g.setF32(dir + 4, add(mul(s, x), mul(c, y)));
+}
+
+/** 0x00054590: the jetpack's lift as it comes out. (&out, v by value); returns &out. */
+export function ownerLift(g: Guest, o: number, E0: number): number {
+  const L_T = E0 - 0x10, L_B = E0 - 0x0c, A_OUT = E0 + 4, A_V = E0 + 8;
+  const world = g.u32(WORLD_PTR_VA);
+  const thrusting = al(vcall(g, g.u32(o + 0x88), 0x98, []));
+  const out = al(vcall(g, g.u32(o + OW.MOVEMENT), 0x94, []));
+  g.setF32(L_T, add(g.f32(world + 0x10), g.f32(o + 0x2cc)));
+  g.setU32(o + 0x2cc, g.u32(L_T));
+  if (thrusting === 1) {
+    if (out === thrusting) g.setU32(o + 0x2cc, 0);
+  } else if (thrusting === 0 && out === 1 && g.f32(o + 0x20) > g.f32(F.OUT_SPEED_GATE)) {
+    const c = st0(g.call(FN.CLAMP, 0, [0, bitsOf(mul(g.f32(L_T), g.f32(F.LIFT_RATE))), 0x3f800000]));
+    g.setU32(L_B, 0); g.setU32(L_B + 4, 0);
+    g.setF32(L_B + 8, mul(sub(g.f32(K_VA.ONE), mul(mul(c, c), c)), g.f32(F.LIFT)));
+    g.call(FN.VEC3_ADD, A_V, [L_B]);
+  }
+  const dst = g.u32(A_OUT);
+  g.setU32(dst, fldFstp(g.u32(A_V)));
+  g.setU32(dst + 4, g.u32(A_V + 4));
+  g.setU32(dst + 8, g.u32(A_V + 8));
+  return dst;
+}
+
+/** 0x00054200: the body turned toward the stick, its velocity eased there.
+ *  (dt, &dir, speed, &v) */
+export function ownerApply(g: Guest, o: number, E0: number): void {
+  const L_RATE = E0 - 0x10, L_FACING = E0 - 0x0c, L_DIFF = E0 - 8, L_TYPE = E0 - 4;
+  const A_DT = E0 + 4, A_DIR = E0 + 8, A_SPEED = E0 + 0xc, A_V = E0 + 0x10;
+  const chr = g.u32(o + OW.CHARACTER), mv = g.u32(o + 0x88), v = g.u32(A_V);
+  const gate = () => g.f32(o + 0x20) > g.f32(F.OUT_SPEED_GATE);
+  const ease = (val: number, target: number) =>
+    bitsOf(st0(g.call(OF.EASE, 0, [val, target, g.u32(L_RATE), g.u32(A_DT)])));
+
+  g.setU32(L_TYPE, g.u32(chr + CH.TYPE));
+  g.setU32(L_FACING, g.u32(o + 0x18));
+  g.setU32(L_RATE, g.u32(F.RATE));
+  if (al(vcall(g, mv, 0x98, []))) {
+    g.setU32(L_RATE, g.u32(F.RATE_THRUST));
+  } else {
+    let done = false;
+    if (!al(vcall(g, mv, 0x98, [])) && al(g.call(OF.CHAR_7E620, chr, [])) && gate()) {
+      g.setU32(L_RATE, g.u32(F.RATE_OUT));
+      done = true;
+    }
+    if (!done && al(g.call(OF.CHAR_7E650, chr, [])) && gate()) g.setU32(L_RATE, g.u32(F.RATE_OUT_2));
+  }
+  if (g.f32(o + 0x1dc) > g.f32(F.CAP_MIN)) {
+    const d = sub(g.f32(A_SPEED), g.f32(o + 0x1dc));
+    if (K.ZERO < d) g.setF32(A_SPEED, d); else g.setU32(A_SPEED, 0);
+    const e = sub(g.f32(o + 0x1dc), mul(g.f32(F.BOOST_DECAY), g.f32(A_DT)));
+    if (K.ZERO < e) g.setF32(o + 0x1dc, e); else g.setU32(o + 0x1dc, g.u32(K_VA.ZERO));
+  }
+  {
+    const x = g.f32(v), y = g.f32(v + 4);
+    g.setF32(A_V, st0(g.call(OF.SQRT, 0, [bitsOf(add(mul(x, x), mul(y, y)))])));
+  }
+  if (!(g.f32(A_SPEED) > g.f32(F.MOVING))) {
+    g.setU32(v, ease(g.u32(v), 0));
+    g.setU32(v + 4, ease(g.u32(v + 4), 0));
+    g.call(OF.VEC3_MADD, v, [g.u32(o + 0x1dc)]);
+    g.call(FN.OWNER_TICK, o, []);
+    if (g.f32(A_V) < g.f32(K_VA.DEADZONE)) g.setU8(o + 0x28d, 0);
+    g.setU32(o + 0x14, 0);
+    g.setU32(o + 0x2b0, g.u32(L_FACING));
+    g.call(OF.CHANNEL_FEED, o + 0x2ac, [g.u32(A_DT), 1, 1]);
+    return;
+  }
+  {
+    const dir = g.u32(A_DIR);
+    g.setF32(A_DIR, st0(g.call(OF.ATAN2, 0, [g.u32(dir), g.u32(dir + 4)])));
+  }
+  let flip = 0;
+  {
+    const obj = g.u32(chr + 0x138), mode = g.u32(obj + 0x1bc) >>> 0;
+    if (mode !== 0 && mode !== 5) {
+      const h = g.u32(A_DIR);
+      const facing = st0(g.call(OF.FACING_OF, obj, [h]));
+      g.setF32(L_DIFF, st0(g.call(OF.ANGLE_DIFF, 0, [bitsOf(facing), h])));
+      g.setU32(A_V, g.u8(o + 0x2c) ? TURN_LIMIT_SET : TURN_LIMIT_CLR);
+      if (st0(g.call(FN.ABS, 0, [g.u32(L_DIFF)])) > g.f32(A_V)) flip = 1;
+    }
+  }
+  g.setU32(o + 0x2b0, g.u32(A_DIR));
+  g.call(OF.CHANNEL_FEED, o + 0x2ac, [g.u32(A_DT), 1, 1]);
+  g.setU32(A_V, g.u32(o + 0x2ac));
+  if (flip) g.setF32(A_V, add(g.f32(A_V), g.f32(F.FLIP)));
+
+  g.setU32(A_DIR, g.u32(g.u32(L_TYPE) + 0x208));
+  if (!al(vcall(g, mv, 0x98, [])) && !al(g.call(OF.CHAR_7E650, chr, []))) g.call(OF.CHAR_7E620, chr, []);
+  {
+    const r = st0(g.call(OF.TURN_TOWARD, 0, [g.u32(L_FACING), g.u32(A_V), bitsOf(mul(g.f32(A_DIR), g.f32(A_DT)))]));
+    g.setF32(A_V, r);
+    g.setF32(o + 0x14, div(sub(r, g.f32(L_FACING)), g.f32(A_DT)));
+    const q = st0(g.call(OF.FMOD, 0, [g.u32(A_V), TWO_PI_BITS]));
+    g.setF32(o + 0x18, q);
+    if (q < K.ZERO) g.setF32(o + 0x18, add(q, g.f32(F.TWO_PI)));
+  }
+  {
+    const h = g.u32(o + 0x2ac);
+    g.setU32(o + 0x1e0, h);
+    g.setU32(A_V, h);
+    const c = st0(g.call(OF.COS, 0, [h]));
+    g.setU32(v, ease(g.u32(v), bitsOf(mul(c, g.f32(A_SPEED)))));
+  }
+  {
+    const h = g.u32(o + 0x2ac);
+    g.setU32(A_V, h);
+    const s = st0(g.call(OF.SIN, 0, [h]));
+    g.setU32(v + 4, ease(g.u32(v + 4), bitsOf(mul(s, g.f32(A_SPEED)))));
+  }
+  g.call(OF.VEC3_MADD, v, [g.u32(o + 0x1dc)]);
+  g.call(FN.OWNER_TICK, o, []);
+  const changed = g.u8(o + 0x2c) !== flip ? 1 : 0;
+  g.setU8(o + 0x2c, flip);
+  g.setU8(o + 0x291, changed);
+}
+
+/** 0x00051270: the owner's per-frame update (the `simulate` message runs it). (dt) */
+export function ownerUpdate(g: Guest, o: number, E0: number): void {
+  const frame = E0 - 0x28, vec1 = frame + 0x10, vec2 = frame + 0x1c;
+  const dtBits = g.u32(E0 + 4);
+  if (g.u8(g.u32(WORLD_PTR_VA) + 0x303c)) return;
+  const vt = g.u32(o), chr = g.u32(o + OW.CHARACTER), typ = g.u32(chr + CH.TYPE);
+  const fo = g.u32(o + OW.FLAGS), flags = fo ? g.u32(fo + 8) : 0;
+
+  // 1. the velocity's length, down to the limit
+  g.call(g.u32(vt + 0x1c), o, [vec1]);
+  const length = st0(g.call(OF.VEC3_LENGTH, vec1, []));
+  const limit = mul(((flags >> 2) & 1) || (flags & 1) ? g.f32(typ + 0x250) : g.f32(typ + 0x1d4), g.f32(F.SPEED_SCALE));
+  if (length > limit) {
+    g.call(OF.VEC3_SCALE, vec1, [bitsOf(div(g.f32(K_VA.ONE), length))]);
+    g.call(OF.VEC3_SCALE, vec1, [bitsOf(limit)]);
+    g.call(g.u32(vt + 0x20), o, [vec1]);
+  }
+  // 2. the horizontal speed, from a second fetch
+  g.call(g.u32(vt + 0x1c), o, [vec2]);
+  const vy = g.f32(vec2 + 4), vx = g.f32(vec2);
+  g.setF32(o + 0x10, st0(g.call(OF.SQRT, 0, [bitsOf(add(mul(vy, vy), mul(vx, vx)))])));
+  // 3. the pair before the smoothing
+  g.setU8(o + 0x28e, 0);
+  g.call(OF.PRE_TICK, o, []);
+  g.call(OF.CHANNELS_TICK, o, [dtBits]);
+  // 4. the character's +0x274 enabled or disabled
+  const subObj = chr + 0x18;
+  const pos = g.call(g.u32(g.u32(subObj)), subObj, [0]).eax >>> 0;
+  g.call(g.u32(vt + 0x40), o, [dtBits, pos, 0]);
+  const f80 = g.f32(o + 0x80);
+  let disable = !(f80 <= K.ZERO);
+  if (!disable) {
+    if (!(flags & 0x200)) disable = true;
+    else if (g.u32(chr + 0x2fc)) disable = true;
+    else {
+      const m = g.u32(o + 0x88);
+      if (al(vcall(g, m, 0x94, []))) disable = true;
+      else {
+        const mode = g.u32(o + OW.MODE) >>> 0;
+        if (mode === 0x96) disable = false;
+        else if (mode !== 0xa0) disable = true;
+        else disable = !(g.f32(vec1 + 8) > g.f32(typ + 0x24c));
+      }
+    }
+  }
+  g.call(disable ? OF.CHAR_DISABLE : OF.CHAR_ENABLE, chr + 0x274, []);
+  // 5. the accumulator
+  const c1bc = g.u32(o + 0x1bc) >>> 0;
+  const doAccum = c1bc === 1000 ? (flags & 4) !== 0 : (c1bc | 0) > 1 ? true : (flags & 4) !== 0;
+  if (doAccum) {
+    const acc = g.u32(chr + 0x134);
+    const val = add(g.f32(typ + 0x3ec), g.f32(acc + 0x1b8));
+    if (val < g.f32(acc + 0x1b4)) g.setF32(acc + 0x1b4, val);
+  }
+  // 6. the two state calls
+  const m = g.u32(o + 0x88);
+  if (al(vcall(g, m, 0x98, []))) g.call(OF.STATE_A, o, []);
+  g.call(OF.STATE_CHECK, o, []);
+  g.setU8(o + 0x28d, 0);
+}
+
 // ---- the state machine (src/readable/powers.c: state_request 0x4F6B0, state_tick 0x991A0) ----
 //
 // The machine is { states, count, previous, current, pending } plus a byte at +0x14;
@@ -605,4 +853,15 @@ export const CLUSTER: ReadonlyMap<number, ClusterRoutine> = new Map<number, Clus
   [0x4fba0, { name: "shutdown", frame: 0, run: (g, c) => shutdown(g, c) }],
   [0x4f6b0, { name: "fsmRequest", frame: 0, run: (g, c, E0) => fsmRequest(g, c, arg(g, E0, 0)) }],
   [0x991a0, { name: "fsmTick", frame: 0x10, run: (g, c, E0) => fsmTick(g, c, arg(g, E0, 0), arg(g, E0, 1)) }],
+]);
+
+/** The owner's steering and per-frame update: ported and checked routine by routine
+ *  (tools/jetpack-replay.ts over DAH_READABLE_TRACE_LOG recordings), not part of the
+ *  recorded jetpack session, whose leaf log answers them as calls out of the cluster. */
+export const OWNER_ROUTINES: ReadonlyMap<number, ClusterRoutine> = new Map<number, ClusterRoutine>([
+  [0x50fc0, { name: "ownerHorizSpeed", frame: 0x10, run: (g, c, E0) => ownerHorizSpeed(g, c, E0) }],
+  [0x54060, { name: "ownerSteer", frame: 0x0c, run: (g, c, E0) => ownerSteer(g, c, E0) }],
+  [0x54200, { name: "ownerApply", frame: 0x20, run: (g, c, E0) => ownerApply(g, c, E0) }],
+  [0x54590, { name: "ownerLift", frame: 0x18, run: (g, c, E0) => ownerLift(g, c, E0) }],
+  [0x51270, { name: "ownerUpdate", frame: 0x28, run: (g, c, E0) => ownerUpdate(g, c, E0) }],
 ]);

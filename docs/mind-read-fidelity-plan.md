@@ -495,3 +495,17 @@ The page cannot run the mind read faithfully before phase F, because its camera,
 character and objects are stand-ins. Options for the page meanwhile, for the user to
 choose: take the lock and the mind read off it; or drive it only from a recorded game
 trace (the game's own inputs, as the replay tool does), not from the page's world.
+
+
+## 0x00051270 and the steering: verified, and where the position is (2026-12-17)
+
+`0x51270` is verified by `DAH_READABLE=trace`, which replays recorded callee answers and
+so is immune to the nondeterminism that defeated shadow and shadow-all (issue 001,
+closed). With it, the owner's steering is readable C and TS: `0x54060` (the stick as a
+direction and a speed limit), `0x54200` (turn toward it, ease the velocity),
+`0x54590` (the jetpack's lift as it comes out), `0x50FC0` (horizontal speed), on
+`farm_jetpack_steer`, 540 s, 0 mismatches each. Unexercised: `0x54200`'s facing flip.
+
+These routines output a **velocity** into a physics body (owner vt+0x20). The position
+is the physics library's: `0x58A80` copies the body's position into the character's
+transform, less `[0x247E74]` in z. The integration itself is issue 042.

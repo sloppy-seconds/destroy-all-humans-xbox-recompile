@@ -710,3 +710,14 @@ the field is not corrupt, hardware holds the same values.
 
 Any eventual fix to the double-booking has to reserve a declared extent or reject a construction that
 overlaps a live arena -- both title-side behaviour, not emulator-side.
+
+## Jetpack: the C side is verified (2026-12-16)
+
+The jetpack's whole state machine and its thrust step are readable C verified by the new
+`DAH_READABLE=trace` mode (`docs/routines/README.md` § trace): the seven state handlers,
+`movement_message` (0x4F800), `movement_thrust_step` (0x4FC30, issue 002), the thrust band,
+the emitters and the clip accessors - 0 mismatches at 300 s on `farm_jetpack`, every
+negative control flagging. With all 19 live (`DAH_READABLE=on`) the route completes and
+the flight screenshots sit inside the lifted-vs-lifted noise (0.24-0.63 % of pixels: the
+thrust glows flicker run to run). Next producer: the controller's move `0x54680`, which
+supplies the thrust input and the stick (issue 002, last section); then the TS port.

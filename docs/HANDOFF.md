@@ -8,6 +8,26 @@ Finished handover snapshots live in `docs/HANDOFF-done.md` and are not current.
 Branch `feat/typescript`. Tree clean: no probe in `registry.c` or `CMakeLists.txt`,
 nothing from `/var/tmp` committed.
 
+## Steering and the per-frame update: verified; the position is the physics library's (2026-12-17)
+
+Issue 001 is closed: `0x51270` is verified by trace (it was never shadow-checkable). The
+owner's steering is readable C (`src/readable/movement_owner.c`) and TS
+(`web/headless/src/jetpackMovement.ts`, `OWNER_ROUTINES`): `0x54060`, `0x54200`,
+`0x54590`, `0x50FC0`. All five match the game in C and in TS on
+`tools/routes/farm_jetpack_steer.txt` (540 s, 0 mismatches each, negative controls
+flagging every call). `farm_jetpack` alone never moves the stick: it covered only the
+dead zone, which hid a wrong `this` in `0x54060` that the steering route caught.
+Unexercised on both: `0x54200`'s facing flip.
+
+Two silent limits in the trace harness were found and fixed: span strings over 255
+characters were cut, and ranges past the byte budget were dropped without a word
+(including the frame). Both now print a `Warning:`; the budget is 0x2000.
+
+**What this does not give the page:** a position. The ported routines produce a
+velocity in a physics body; the character's position is copied back from that body by
+`0x58A80`, so the integration is in the physics library's world step. Issue 042 has the
+chain found by gdb; issue 006 (replace `body.ts`) now waits on it.
+
 ## Jetpack: the TS cluster matches the game, and a page plays it (2026-12-17)
 
 `0x54680` (the controller's move: player.Move's stick into the movement, the jump into
@@ -34,17 +54,6 @@ Not yet: the figure flying on the main page. The body's integration (`0x51270`, 
 001) and `0x54680`'s steering callees (`0x54060`, `0x54200`, `0x54590`, `0x50FC0`) are
 leaves answered from the recording; the main page's stand-in still has its fitted
 "thrust" phase, which rule 13 says must go when this replaces it.
-
-## Jetpack: the C side is verified (2026-12-16)
-
-The jetpack's whole state machine and its thrust step are readable C verified by the new
-`DAH_READABLE=trace` mode (`docs/routines/README.md` § trace): the seven state handlers,
-`movement_message` (0x4F800), `movement_thrust_step` (0x4FC30, issue 002), the thrust band,
-the emitters and the clip accessors - 0 mismatches at 300 s on `farm_jetpack`, every
-negative control flagging. With all 19 live (`DAH_READABLE=on`) the route completes and
-the flight screenshots sit inside the lifted-vs-lifted noise (0.24-0.63 % of pixels: the
-thrust glows flicker run to run). Next producer: the controller's move `0x54680`, which
-supplies the thrust input and the stick (issue 002, last section); then the TS port.
 
 ## Locomotion animation (2026-12-16)
 
