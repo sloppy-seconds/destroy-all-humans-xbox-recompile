@@ -93,3 +93,39 @@ code compiled to wasm, or hand-ported; 5. the proxy step and cast (phases A, C, 
 Cut at the load's entry: the front end only hands the farm a level, a save slot and
 the save's profile, which can be supplied as the game reads them until it is ported.
 Tracked as the `farm` epic, issue 043 and children 044-050 (`issues/`, gitignored).
+
+## wasm: the feasibility test (issue 047, 2026-12-17)
+
+`tools/wasm_link_test.sh` compiles every file of `src/recomp/gen` with emcc (7.0.5,
+`-O1 -msimd128 -msse2 -ffp-contract=off`) and links them with a stub runtime
+(`tools/wasm/rt_linktest.c`).
+
+- **All 53 files compile unchanged, 0 errors**, in about 15 s on 8 cores.
+- **The whole game links into one module: 25 MB of wasm**, no undefined symbols.
+- **What the code needs from outside is 82 symbols**, none of them a game function:
+  the register, FPU, XMM and MMX globals; libc maths, `calloc`, `getenv`, `stderr`;
+  emscripten's setjmp support; `xbox_Cpuid`, port I/O and the timestamp counter;
+  the ICALL diagnostics; `recomp_lookup_manual` (the readable-C overrides) and
+  `recomp_lookup_kernel` (the kernel: files, threads, events, memory).
+- **Guest memory folds to one array.** The toolkit maps one 64 MB RAM several times:
+  the base view at 0, 28 mirrors every 64 MB from `0x04000000` (skipping the windows
+  below), the contiguous window at `0x80000000` and the tiled aperture at `0xF0000000`
+  (`xbox_memory_layout.c`, the run's startup lines). For wasm every RAM address is
+  `addr & 0x03FFFFFF` into one 64 MB memory; the NV2A, MCPX and flash apertures are
+  zeroed memory with no register semantics, separate small buffers. `XBOX_PTR` is one
+  macro in `recomp_types.h`. Not yet written or run.
+
+What this means for the epic: hand-porting is not the size of the step alone. The
+farm's `world.Load` reaches 3,380 routines / 545 KB (`docs/level-load.md`), so the
+load that 042 needs is out of reach by hand. Compiled, the game's own code is already
+there; **the work moves to the runtime**: a wasm port of the kernel layer the load
+uses (file reads served from the player's disc files, the block stream thread, events,
+the allocator), GPU and audio left out. That is toolkit work, not per-routine work,
+and its truthfulness is checkable the way the native build's is.
+
+Not measured yet: whether the stream thread can run as a wasm thread or must be
+driven cooperatively, and the module's speed.
+
+**Decision owed to the user** (047): compile the lifted code (and port the runtime),
+or keep hand-porting. With wasm, the rule "TS needs verified readable C" would get a
+written exception for compiled lifted code: it is the game's code, not a translation.

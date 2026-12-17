@@ -101,5 +101,74 @@ replayed), not the save file alone.
 - gdb's `$_regex` anchors at the start: use `".*farm\\.dir"`.
 - Breakpoints with Python `stop()` on `0xDAEC0` (every engine message) slow the game
   to a crawl; inferior calls (`dah_route_loop()`) from a stop handler hang it.
-- `analysis/icall_sites.dump` is written at `atexit`; the route runs of 2026-12-17 did
-  not rewrite it (last written 2026-12-07). Why was not checked: issue 046.
+- `analysis/icall_sites.dump` (and `icall_targets.dump`) is not written by `build/`:
+  that tree is configured `CMAKE_BUILD_TYPE=Release`, which sets `DAH_RELEASE` and
+  compiles `RECOMP_ICALL_FEEDBACK` out (`CMakeLists.txt`). The dump on disk is from a
+  dev build on 2026-12-07. A fresh census needs a dev-configured tree of its own.
+
+## What the farm load builds: the collision world (issue 046)
+
+Measured 2026-12-17, same route, gdb, through route loop ~2590 (the jetpack flights).
+
+### What the player's cast tests against
+
+The player's proxy casts through a Havok phantom (`[proxy+0x30]`, vtable `0x23DA4C`).
+`0x183DA0` walks the phantom's overlap list (`[ph+0xC0]`, count `[ph+0xC4]`), asks each
+collidable's shape for its type (vt+0x14) and calls the cast function from the world's
+dispatch table (`[[ph+8]+0xC8] + 0x318C + (myType*32 + type)*4`; the phantom's own type
+`[ph+0x54]` is 7). Shapes it met on the route:
+
+| shape vtable | what | instances seen |
+|---|---|---|
+| `0x0023A2A0` | terrain: a bounding-volume tree over a triangle mesh (constructors `0x163F30`, `0x164070`, `0x1640E0`) | 3 patches near the route |
+| `0x0023A318` | an entity's own shape (built under `0x86620`, the character/object setup) | 1 |
+| `0x00238440` | a placed object's shape (built under `0x8CA30` / `0x63770`, spawning) | 1 |
+
+Other characters' proxies (also type 7) see the same terrain patches.
+
+### Terrain: from the disc to the shape
+
+1. **On disc** the farm's block 2 (index 2 in `farm.dir`, decoded 10,317,998 bytes)
+   holds `terrain` records (type `0xB31C6654`, listed size 0xC8). Each record runs past
+   its listed size with a **collision tail**, linked by the block's relocation table
+   (`docs/formats/assets.md` § Relocations):
+
+   | field | | example, terrain `0x69A8BBCF` at `0x6FC4F8` |
+   |---|---|---|
+   | `+0xCC` | pointer: a per-triangle list | `0x6FC75C` |
+   | `+0xD0` | triangle count | 0x16 |
+   | `+0xD4` | pointer: vertices, 3 f32 | `0x6FC5E8` |
+   | `+0xD8` | vertex count | 0x14 |
+   | `+0xDC` | pointer: triangles, 3 u16 | `0x6FC6D8` |
+   | `+0xE0` | ? | 0x42 |
+   | `+0xE4` | pointer: a second list | `0x6FC774` |
+   | `+0xE8` | its count | 0xA5 |
+
+   The block is used in place (base `0x81731000` in this run), so the shapes point
+   straight into the block's bytes.
+2. **At the farm's group switch** its script calls `world.Load("terrain")`:
+   `0x114C60 -> 0x110E40 -> 0x11A160 -> 0x119940 -> 0x108260`, once per terrain piece.
+3. **`0x108260`** builds a mesh description object (vtable `0x2380C0`, constructor
+   `0x1363C0`, given the tail's pointers and counts) and passes it to `0x132530`.
+4. **`0x132530 -> 0x136470`** makes the Havok mesh (`0x138B50`, 0x80 bytes), builds
+   the bounding-volume tree over it **at load time** (`0x1813C0`, `0x182AA0`,
+   `0x18F170`), and wraps both in the terrain shape (`0x164070`).
+
+So nothing about the terrain's collision is precomputed beyond the mesh: the tree is
+the game's code run on the disc's triangles.
+
+| closure | routines | bytes | unseen indirect sites |
+|---|---|---|---|
+| `0x136470` (mesh and tree from the description) | 38 | 3,780 | 5 |
+| of it, `0x18F170` (the tree build) | 22 | 2,427 | 0 |
+| `0x108260` (all it can reach, through the description's virtuals) | 387 | 78,054 | 149 |
+| `0x110E40`, `world.Load`'s handler (everything the level's world load reaches) | 3,380 | 545,193 | 1,048 |
+| `0xDCC10`, starting a pending block | 46 | 2,864 | 4 |
+| `0x19EC10`, applying a block's relocations | 2 | 164 | 0 |
+
+The `world.Load` figure is the one that matters for porting: through virtual calls
+it reaches a large share of the engine (entities, scripts, rendering setup). "Unseen"
+counts sites with no entry in the 2026-12-07 site record, not dead code.
+
+Entities' and placed objects' shapes (the other two vtables) come with spawning and
+character setup: issues 049 and 042.
