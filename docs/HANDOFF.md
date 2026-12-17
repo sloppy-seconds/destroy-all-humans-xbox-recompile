@@ -26,7 +26,9 @@ characters were cut, and ranges past the byte budget were dropped without a word
 **What this does not give the page:** a position. The ported routines produce a
 velocity in a physics body; the character's position is copied back from that body by
 `0x58A80`, so the integration is in the physics library's world step. Issue 042 has the
-chain found by gdb; issue 006 (replace `body.ts`) now waits on it.
+chain found by gdb; issue 006 (replace `body.ts`) now waits on it. It is Havok 2.x's
+character proxy (276 routines, 67 KB under the step); the phased plan is
+`docs/physics-step-plan.md`.
 
 ## Jetpack: the TS cluster matches the game, and a page plays it (2026-12-17)
 

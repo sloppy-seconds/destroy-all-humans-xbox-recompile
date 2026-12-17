@@ -153,6 +153,7 @@ sequences**.
 | `docs/boot-freeze-bink-audio.md`, `docs/level-load-stall.md`, `docs/newgame-plan.md`, `docs/arena-double-booking.md`, `docs/unresolved-icall-0013F420.md` | specific investigations |
 | `docs/routines/README.md` | readable-C work plan: procedure, per-routine checklists, shadow harness (`src/readable/`) |
 | `docs/release-builds-plan.md` | self-contained Linux/Windows/macOS releases: only the OS, a GPU driver and the player's disc |
+| `docs/physics-step-plan.md` | the player's position: Havok's character proxy and the world cast, sized and phased (issue 042) |
 | `docs/graphics-improvement-plan.md` | mipmaps, anisotropic filtering, internal resolution, MSAA, post, LOD: each a switch, off = today's output |
 | `docs/lua-engine-plan.md` | stock Lua 4.0 check, Lua 4.0 to wasm, headless TypeScript engine: phases, contract, rules |
 | `docs/macos-build-plan.md` | Apple Silicon build: what already works, phases with checklists |
