@@ -54,6 +54,9 @@ export const SUBCLASS_NATIVES: ReadonlySet<string> = new Set([
   "SetIntensity", "BuildGradiant", "SetSubtractive", "SetStrengthMaximum", "SetSmoothness",
   "SetRotation", "SetRange", "SetRadiusModifier", "SetRadius", "SetOffset", "SetOffScreenScale",
   "SetMaterialBlips", "SetItemRange", "IsLoaded",
+  // HUD::HealthAndConcentration3D's row colours (0x5FF90: crcs 0x448F0F38, 0xEFAB49D9,
+  // 0x932F6913 -> +0x538 / +0x548 / +0x558 through 0xF8800)
+  "SetColourBlipsBackground", "SetColourBlipsNormal", "SetColourBlipsOvercharged",
 ]);
 
 /** a key table registered by gui.display.RegisterKeyTable (0x0FCFF0): keys sorted by time,

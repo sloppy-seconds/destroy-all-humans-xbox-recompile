@@ -40,12 +40,21 @@
 // (0x5FF10, 0x5FE50; web/assets/src/objects.ts, locators). Blip i of a row starts
 // at -width/2 + i * width * 0.05 along the attach point's x axis, is width * 0.8 / 19
 // wide, and is height * fill tall about its y axis; a fill at or under 0.01 is not
-// drawn. Each blip is the whole of the SetMaterialBlips texture in its row's colour
-// (three natives, 0x448F0F38, 0xEFAB49D9 and 0x932F6913, none called by the
-// scripts read: white). Row 0 is always full; rows 1 and 2 ease (by 0.2 a frame,
-// native 0xB0C82F05) toward a value of 0..40 blips (0x5FA40, 0x600B0), read from an
-// object the engine does not model yet: drawn here at 20, one full row. The frame
-// model has a second attach point, on the right-hand bar, that no code reads.
+// drawn. Each blip is the whole of the SetMaterialBlips texture in its row's colour.
+// The colours: the constructor (0x5F920) sets all three rows white (+0x538, +0x548,
+// +0x558, RGBA floats); the handler 0x5FF90 sets them from the natives
+// SetColourBlipsBackground (0x448F0F38, row 0), SetColourBlipsNormal (0xEFAB49D9,
+// row 1) and SetColourBlipsOvercharged (0x932F6913, row 2) through 0xF8800: r, g, b
+// times 1/255 ([0x2342B4]), alpha as given. The farm's script
+// (gui_site_display_main_alien_health_and_concentration.lua) sets (40, 72, 126),
+// (101, 188, 241) and (230, 124, 30). The draw (0x5FBD0) walks the rows' colours
+// from +0x538 in steps of 0x10 alongside the fills. Row 0 is always full; rows 1 and
+// 2 ease (by 0.2 a frame, native 0xB0C82F05) toward a value of 0..40 blips (0x5FA40):
+// 0x600B0 reads it as the local player character's [+0x370] / [+0x368] (the energy
+// meter the scripts call concentration: player.SetConcentrationMax, docs/
+// mind-read-fidelity-plan.md row 5), clamped to [0, 40]. Its producer is not ported,
+// so it is drawn here at 20, one full row - a placeholder, not the game's value. The
+// frame model has a second attach point, on the right-hand bar, that no code reads.
 import * as THREE from "three";
 import type { GuiDisplay, DisplayObject } from "../../headless/src/systems/display.ts";
 import { SCREEN_W, SCREEN_H } from "../../headless/src/systems/display.ts";
@@ -200,7 +209,14 @@ export class Hud3D {
     const { base, ax, ay, w, h } = bar;
     const step = w * 0.05, bw = w * (0.8 / 19);
     const p = new THREE.Vector3();
+    // the rows' colours (+0x538 + 0x10 x row); unset, the constructor's white
+    const ROW_NATIVES = ["SetColourBlipsBackground", "SetColourBlipsNormal", "SetColourBlipsOvercharged"];
+    const rgba = ROW_NATIVES.map((n) => {
+      const a = o.props.get(n);
+      return a ? [num(a[0]) / 255, num(a[1]) / 255, num(a[2]) / 255, num(a[3], 1)] : [1, 1, 1, 1];
+    });
     for (let row = 0; row < 3; row++) {
+      const [cr, cg, cb, ca] = rgba[row];
       for (let i = 0; i < BLIPS; i++) {
         const v = f[row * BLIPS + i];
         if (v <= 0.01) continue;
@@ -208,7 +224,7 @@ export class Hud3D {
         const n = pos.length / 3;
         for (const [dx, dy, u, t] of [[0, -1, 0, 1], [0, 1, 0, 0], [1, -1, 1, 1], [1, 1, 1, 0]]) {
           p.copy(base).addScaledVector(ax, step * i + bw * dx).addScaledVector(ay, half * dy);
-          pos.push(p.x, p.y, p.z); uv.push(u, t); col.push(1, 1, 1, 1);
+          pos.push(p.x, p.y, p.z); uv.push(u, t); col.push(cr, cg, cb, ca);
         }
         idx.push(n, n + 1, n + 2, n + 2, n + 1, n + 3);
       }
@@ -262,7 +278,10 @@ export class Hud3D {
     if (bl) root.add(bl);
     this.scene.add(root);
     root.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(b.obj);
+    // the whole root, not the frame model alone: the blips sit at the bar locator,
+    // which after toView lands outside the frame's z range, so a frame-only box put
+    // them past near / far and they were clipped (depthTest off does not stop that)
+    const box = new THREE.Box3().setFromObject(root);
     if (!box.isEmpty()) {
       // a fixed scale across (see the header); down by the game's aspect rule
       const down = ACROSS * Math.max((4 / 3) * (h / w), MIN_DOWN);

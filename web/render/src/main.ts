@@ -247,6 +247,7 @@ function objectiveLine(e: PageEngine["engine"]): string {
     meshes: meshes.length, meshVisible: meshes[0]?.visible ?? null, figureRootVisible: standIn.figureRoot.visible,
     figureRootParent: standIn.figureRoot.parent?.type ?? null,
     animFrames, following: following(),
+    body: { phase: standIn.body.phase, z: standIn.body.z },
   };
 };
 let animFrames = 0;
