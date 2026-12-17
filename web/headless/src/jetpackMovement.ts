@@ -299,6 +299,13 @@ export function putAway(g: Guest, m: number): void {
   stateRequest(g, m, ST.INACTIVE);
 }
 
+/** 0x0004FBF0 (src/readable/movement_states.c movement_request_closing): ask for
+ *  Closing unless it is already the state, and tick - the only way into Closing, whose
+ *  Enter starts the fold clip 0x267D4D75. */
+export function requestClosing(g: Guest, m: number): void {
+  if (currentState(g, m) !== ST.CLOSING) stateRequest(g, m, ST.CLOSING);
+}
+
 export function shutdown(g: Guest, m: number): void {
   g.setU8(m + MV.REQUESTED, 0);
   if (currentState(g, m) !== ST.CLOSED) stateRequest(g, m, ST.CLOSED);
@@ -851,6 +858,7 @@ export const CLUSTER: ReadonlyMap<number, ClusterRoutine> = new Map<number, Clus
   [0x505e0, { name: "stateClosing", frame: 0, run: (g, c, E0) => stateClosing(g, c, arg(g, E0, 0)) }],
   [0x4fb50, { name: "putAway", frame: 0, run: (g, c) => putAway(g, c) }],
   [0x4fba0, { name: "shutdown", frame: 0, run: (g, c) => shutdown(g, c) }],
+  [0x4fbf0, { name: "requestClosing", frame: 0, run: (g, c) => requestClosing(g, c) }],
   [0x4f6b0, { name: "fsmRequest", frame: 0, run: (g, c, E0) => fsmRequest(g, c, arg(g, E0, 0)) }],
   [0x991a0, { name: "fsmTick", frame: 0x10, run: (g, c, E0) => fsmTick(g, c, arg(g, E0, 0), arg(g, E0, 1)) }],
 ]);

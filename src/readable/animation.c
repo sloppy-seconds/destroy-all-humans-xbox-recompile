@@ -1307,6 +1307,152 @@ int animation_writes_animator_tick(GuestRange *out, int max)
     return n;
 }
 
+/* ---- 0x000CF570: pose one track entry at a time, every track type ----
+ *
+ * ecx = the 0x24-byte descriptor entry, (t, out, rest); callee pops 0xC. The
+ * clip-start counterpart of 0x000CF470: a track type with ANY keys is sampled
+ * at t - position by 0x0CD0B0 into out+0x20..+0x28, rotation by 0x0CDDA0 into
+ * out+0x40..+0x4C, the curve by 0x0CDF40 into out+0x30 - and a type with no
+ * keys is copied from the same fields of `rest`. 0x0CF470 (every frame) samples
+ * only types with MORE than one key, so a one-key track is written here, when
+ * its clip starts, and by nothing after: a later channel's one-key tracks do not
+ * hold a bone against an earlier channel's moving ones.
+ *
+ * Frame as the original lays it out (the callees are handed pointers into it):
+ * 0x10 bytes of locals below the return address, then ebx ebp esi edi; the
+ * vec3 and the quaternion land in the locals, the curve value in the `out`
+ * argument slot (read back after the call, `out` itself already loaded). */
+
+static void track_entry_pose(uint32_t block, uint32_t E)
+{
+    const uint32_t t = GUEST_U32(E + 4u), out = GUEST_U32(E + 8u), rest = GUEST_U32(E + 0xCu);
+    const uint32_t L = E - 0x10u;
+
+    if (GUEST_U32(block + 8u)) {
+        const uint32_t a[3] = { t, L, 1u };
+        guest_thiscall(0x000CD0B0u, block + 4u, 3, a);
+        GUEST_U32(out + 0x20u) = GUEST_U32(L);
+        GUEST_U32(out + 0x24u) = GUEST_U32(L + 4u);
+        GUEST_U32(out + 0x28u) = GUEST_U32(L + 8u);
+    } else {
+        GUEST_U32(out + 0x20u) = GUEST_U32(rest + 0x20u);
+        GUEST_U32(out + 0x24u) = GUEST_U32(rest + 0x24u);
+        GUEST_U32(out + 0x28u) = GUEST_U32(rest + 0x28u);
+    }
+    if (GUEST_U32(block + 0x10u)) {
+        const uint32_t a[3] = { t, L, 1u };
+        guest_thiscall(0x000CDDA0u, block + 0xCu, 3, a);
+        for (uint32_t k = 0; k < 0x10u; k += 4u)
+            GUEST_U32(out + 0x40u + k) = GUEST_U32(L + k);
+    } else {
+        for (uint32_t k = 0; k < 0x10u; k += 4u)
+            GUEST_U32(out + 0x40u + k) = GUEST_U32(rest + 0x40u + k);
+    }
+    if (GUEST_U32(block + 0x18u)) {
+        const uint32_t a[3] = { t, E + 8u, 1u };
+        guest_thiscall(0x000CDF40u, block + 0x14u, 3, a);
+        GUEST_U32(out + 0x30u) = GUEST_U32(E + 8u);
+    } else {
+        GUEST_U32(out + 0x30u) = GUEST_U32(rest + 0x30u);
+    }
+}
+
+void animation_glue_track_entry_pose(void)
+{
+    const uint32_t E = g_esp;
+    g_esp = E - 0x20u;                   /* 0x10 of locals, ebx ebp esi edi */
+    track_entry_pose(g_ecx, E);
+    g_esp = E;
+    guest_return(0xC);
+}
+
+/* ---- 0x000CB490: pose a channel's clip at its start time ----
+ *
+ * ecx = animator, (chan, t); ret 8. clip_start's call when the channel does not
+ * blend in (0x0CC780, flag bit 3 clear). With skin = animator+0x1C0 and `rest`
+ * the skin's entry in a second table ([0x2745B4]+0x3004, indexed by 0x0CE640 on
+ * the skin's +4):
+ *  1. every bone track ([clip+8] entries of 0x24 B at [clip+4]) whose bone the
+ *     skin has (0x0E17E0, 0 <= i < skin+0x48) is posed at t by 0x0CF570 into
+ *     the bone record [skin+0x4C]+i*0xF0, missing types from [rest+0x4C]+i*0xF0;
+ *  2. every texture anim ([clip+0x10] entries of 0x50 B at [clip+0xC]) whose
+ *     name the skin has (0x0E1B10, i < skin+0x88): 0x0E1B50(i, 1) gives the
+ *     material, then 0x0CEB80(t, material, [[rest+0x84]+i*4]);
+ *  3. every curve block ([clip+0x18] entries of 0xC B at [clip+0x14]) the skin
+ *     has (0x0E1810, i < skin+0x60) is posed by 0x0CF0B0(t, [skin+0x64]+i*8,
+ *     [rest+0x64]+i*8);
+ * then the channel's time (+8) and start (+0xC) are both t. Frame: 8 bytes of
+ * locals (+4 rest, +0 unused here... the original keeps rest at esp+0x10 and the
+ * texture loop's counter at esp+0x14 after its four pushes), ebx ebp esi edi. */
+
+static void channel_pose_at(uint32_t animator, uint32_t E)
+{
+    const uint32_t chan = GUEST_U32(E + 4u), t = GUEST_U32(E + 8u);
+    const uint32_t clip = GUEST_U32(chan);
+    uint32_t skin = GUEST_U32(animator + 0x1C0u);
+    const uint32_t key = GUEST_U32(skin + 4u);
+    const uint32_t ix = guest_thiscall(0x000CE640u, GUEST_U32(0x002745B4u), 1, &key);
+    const uint32_t rest = GUEST_U32(GUEST_U32(0x002745B4u) + ix * 4u + 0x3004u);
+    GUEST_U32(E - 8u) = rest;            /* the original's [esp+0x10] */
+
+    for (int32_t i = 0; i < (int32_t)GUEST_U32(clip + 8u); i++) {
+        const uint32_t desc = GUEST_U32(clip + 4u) + (uint32_t)i * 0x24u;
+        const uint32_t name = GUEST_U32(desc);
+        skin = GUEST_U32(animator + 0x1C0u);
+        const int32_t b = (int16_t)guest_thiscall(0x000E17E0u, skin, 1, &name);
+        if (b < 0) continue;
+        skin = GUEST_U32(animator + 0x1C0u);
+        if (b >= (int32_t)*GUEST(const uint16_t, skin + 0x48u)) continue;
+        const uint32_t a[3] = { t, GUEST_U32(skin + 0x4Cu) + (uint32_t)b * 0xF0u,
+                                GUEST_U32(rest + 0x4Cu) + (uint32_t)b * 0xF0u };
+        guest_thiscall(0x000CF570u, desc, 3, a);
+    }
+
+    GUEST_U32(E - 4u) = 0u;              /* the original's [esp+0x14] counter */
+    for (int32_t i = 0; i < (int32_t)GUEST_U32(clip + 0x10u); i++) {
+        GUEST_U32(E - 4u) = (uint32_t)i;
+        const uint32_t ta = GUEST_U32(clip + 0xCu) + (uint32_t)i * 0x50u;
+        const uint32_t name = GUEST_U32(ta);
+        skin = GUEST_U32(animator + 0x1C0u);
+        const int32_t m = (int16_t)guest_thiscall(0x000E1B10u, skin, 1, &name);
+        if (m < 0) continue;
+        skin = GUEST_U32(animator + 0x1C0u);
+        if (m >= (int32_t)GUEST_U32(skin + 0x88u)) continue;
+        const uint32_t a1[2] = { (uint32_t)m, 1u };
+        /* ecx is the skin: the original reloads it for the bound check just above */
+        const uint32_t mat = guest_thiscall(0x000E1B50u, skin, 2, a1);
+        const uint32_t a2[3] = { t, mat, GUEST_U32(GUEST_U32(rest + 0x84u) + (uint32_t)m * 4u) };
+        guest_thiscall(0x000CEB80u, ta, 3, a2);
+    }
+    if ((int32_t)GUEST_U32(clip + 0x10u) > 0)
+        GUEST_U32(E - 4u) = GUEST_U32(clip + 0x10u);
+
+    for (int32_t i = 0; i < (int32_t)GUEST_U32(clip + 0x18u); i++) {
+        const uint32_t cb = GUEST_U32(clip + 0x14u) + (uint32_t)i * 0xCu;
+        const uint32_t name = GUEST_U32(cb);
+        skin = GUEST_U32(animator + 0x1C0u);
+        const int32_t c = (int16_t)guest_thiscall(0x000E1810u, skin, 1, &name);
+        if (c < 0) continue;
+        skin = GUEST_U32(animator + 0x1C0u);
+        if (c >= (int32_t)*GUEST(const int16_t, skin + 0x60u)) continue;
+        const uint32_t a[3] = { t, GUEST_U32(skin + 0x64u) + ((uint32_t)c << 3),
+                                GUEST_U32(rest + 0x64u) + ((uint32_t)c << 3) };
+        guest_thiscall(0x000CF0B0u, cb, 3, a);
+    }
+
+    GUEST_U32(chan + 0xCu) = t;
+    GUEST_U32(chan + 8u) = t;
+}
+
+void animation_glue_channel_pose_at(void)
+{
+    const uint32_t E = g_esp;
+    g_esp = E - 0x18u;                   /* 8 of locals, ebx ebp esi edi */
+    channel_pose_at(g_ecx, E);
+    g_esp = E;
+    guest_return(8);
+}
+
 /* ---- 0x000CC780: start a clip on a channel ----
  *
  * ecx = animator, (clip, name, idx, f1, f2); ret 20. chan = animator +

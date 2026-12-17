@@ -171,6 +171,7 @@ _Static_assert(offsetof(MovementVtable, announce) == 0x6C, "movement vtable +0x6
 #define ST_SPUTTER      0x0CFD2AF7u
 #define ST_CLOSED       0xF1BE7E52u
 #define ST_HIT          0xC164E438u
+#define ST_CLOSING      0x130F6F1Eu
 
 /*
  * The whole state table, which is worth writing down because it took three ways
@@ -563,6 +564,21 @@ void movement_shutdown(uint32_t m)
     guest_thiscall(FN_SHUTDOWN_TAIL_VA, m, 0, NULL);
 }
 
+/*
+ * 0x0004FBF0 - "close the jetpack": ask for Closing unless that is already the
+ * current state (no current state asks too), and tick. Plain thiscall on the
+ * movement object, no stack args, no result. Its callers: the thrust step once the
+ * pack has been deployed and idle near the ground for 0.5 s (0x4FC30), and the
+ * owner's "jetpack" property set with any value but on/true (0x54680 cluster,
+ * movement_owner.c). It is the only way into Closing, whose Enter starts the fold
+ * clip 0x267D4D75, so a recording that treats it as a leaf hides that clip start.
+ */
+void movement_request_closing(uint32_t m)
+{
+    if (current_state(m) != ST_CLOSING)
+        state_request(FSM(m), m, ST_CLOSING);
+}
+
 /* ---- glue ---- */
 
 /*
@@ -745,6 +761,12 @@ void movement_glue_put_away(void)
 void movement_glue_shutdown(void)
 {
     movement_shutdown(g_ecx);
+    guest_return(0);
+}
+
+void movement_glue_request_closing(void)
+{
+    movement_request_closing(g_ecx);
     guest_return(0);
 }
 

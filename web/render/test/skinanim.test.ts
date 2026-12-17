@@ -117,3 +117,24 @@ test("every channel is independent of the others' clip lengths", () => {
   assert.equal(anim.last.length, CHANNELS);
   assert.ok(bones.get(2)!.position.y > 0, "the long clip is still running");
 });
+
+test("startPose: a one-key track writes at its start only, so a later channel's hold does not pin a moving bone", () => {
+  const { bones } = root(7);
+  const one = (pos: number[]) => [{ frame: 198, p: pos, tin: [0, 0, 0], tout: [0, 0, 0] }];
+  const hold: Clip = { name: 0xb, duration: 3.3, loops: false, tracks: [{ node: 7, pos: one([5, 0, 0]), rot: [] }] };
+  const fold = slide(0xa, 7, 1, [0, 0, 0], [1, 0, 0]);
+  const anim = new PairAnim(bones, new Map([[0xa, fold], [0xb, hold]]), { lagKeys: 0, channels: 4, startPose: true });
+  anim.assert(3, 0xb, 0, true);              // the band clip: poses the bone once
+  assert.equal(bones.get(7)!.position.x, 5);
+  anim.assert(0, 0xa, 0, true);              // the fold, on a lower channel, later
+  anim.update(0.5);
+  assert.ok(Math.abs(bones.get(7)!.position.x - samplePosAt(fold, 0.5)) < 1e-6, String(bones.get(7)!.position.x));
+  // without startPose the one-key hold wins every frame (the old behaviour)
+  const { bones: b2 } = root(7);
+  const old = new PairAnim(b2, new Map([[0xa, fold], [0xb, hold]]), { lagKeys: 0, channels: 4 });
+  old.assert(3, 0xb, 0, true); old.assert(0, 0xa, 0, true); old.update(0.5);
+  assert.equal(b2.get(7)!.position.x, 5);
+});
+
+import { samplePos } from "../../assets/src/anim.ts";
+const samplePosAt = (c: Clip, t: number) => samplePos(c.tracks[0].pos, t * 60)[0];

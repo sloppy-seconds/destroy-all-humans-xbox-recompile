@@ -47,7 +47,7 @@ class PropView {
     this.host = host; this.obj = obj; this.anim = anim; this.events = events;
     host.appendChild(this.renderer.domElement);
     this.renderer.setClearColor(0x1c2026);
-    (globalThis as { dahJetpack?: unknown }).dahJetpack = { obj, anim };   // for test drivers
+    (globalThis as { dahJetpack?: unknown }).dahJetpack = { obj, anim, view: this };   // for test drivers
     this.scene.add(new THREE.GridHelper(1, 10, 0x445566, 0x2a3038).rotateX(Math.PI / 2));
     this.scene.add(new THREE.AxesHelper(0.2));
     this.scene.add(obj);
@@ -98,7 +98,7 @@ async function jetpackView(events: PropEvent[]): Promise<PropView | string> {
   if (!pm) return "the farm has no jetpack prop type 22A0C6A1";
   const { obj, bones } = propObject(g, mats, new TextureCache(g), pm);
   obj.visible = false;
-  const anim = new PairAnim(bones, new Map(pm.clips.map((c) => [c.name >>> 0, c])), { lagKeys: 0, channels: PROP_CHANNELS });
+  const anim = new PairAnim(bones, new Map(pm.clips.map((c) => [c.name >>> 0, c])), { lagKeys: 0, channels: PROP_CHANNELS, startPose: true });
   return new PropView($("view3d"), obj, anim, events);
 }
 

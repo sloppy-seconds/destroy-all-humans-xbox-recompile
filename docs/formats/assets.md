@@ -519,7 +519,13 @@ method hands it to `0x0CE770`, which files it in a global table by skin name. Th
 key decoders were read from the code: `0x0CD0B0` (positions), `0x0CCFF0` (rotation
 unpacking), `0x0D5B00` (slerp). Reader: `web/assets/src/anim.ts`.
 
-- Clip: `+0x04` tracks, `+0x08` count; `+0x0C` 80-byte event items, `+0x10` count;
+- Clip: `+0x04` tracks, `+0x08` count; `+0x0C` 80-byte **texture-anim** items, `+0x10`
+  count (not "event items": `0x0CB490`'s second loop looks each item's first word up
+  among the skin's material names at `+0x84` with `0x0E1B10`, takes the material with
+  `0x0E1B50` and evaluates the item on it with `0x0CEB80` - so a clip animates
+  materials as well as bones; every jetpack clip has six, one per material
+  71BBC604 F9AD4EEC 62106FF7 1A70CFB2 BD32E86C 449FA96B, the rest of each item
+  (pointer, count) pairs; not decoded); `+0x14` curve blocks (12 B), `+0x18` count;
   `+0x30` duration in seconds. Key times are u16 frames at 60 Hz (`0x232960` = 1/60).
 - Track, 36 bytes: the node's name; `+0x04` position keys, `+0x08` count; `+0x0C`
   rotation keys, `+0x10` count; `+0x14`..`+0x20` two more (pointer, count) channels,

@@ -1,7 +1,8 @@
 // Skeletal animation clips (docs/formats/assets.md, "Animation"). A skin's +0xC4 is a
 // hash table: a mask, then (name, clip) pairs. A clip, pointers relocated:
 //
-//   +0x04 tracks, +0x08 their count; +0x0C 80-byte event items, +0x10 their count;
+//   +0x04 tracks, +0x08 their count; +0x0C 80-byte texture-anim items (material
+//   animation, 0x0CEB80; not read here), +0x10 their count;
 //   +0x30 duration in seconds. Key times are frames at 60 Hz (u16).
 //
 // A track, 36 bytes: the node's name; +0x04 position keys, +0x08 count; +0x0C rotation

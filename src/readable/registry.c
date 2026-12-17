@@ -450,6 +450,9 @@ void sub_00056DC0(void);
 void locomotion_glue_drive(void); int locomotion_writes_drive(GuestRange *, int);
 void sub_000CC780(void);
 void animation_glue_clip_start(void); int animation_writes_clip_start(GuestRange *, int);
+void sub_000CF570(void); void animation_glue_track_entry_pose(void);
+void sub_000CB490(void); void animation_glue_channel_pose_at(void);
+int movement_state_writes_decline(GuestRange *, int);
 void sub_000CBB30(void);
 void animation_glue_channel_sample(void); int animation_writes_channel_sample(GuestRange *, int);
 void sub_000CF470(void);
@@ -495,6 +498,7 @@ void sub_0004F7D0(void); void movement_glue_state_closed(void);
 void sub_0004FFD0(void); void movement_glue_state_opening(void);
 void sub_0004FB50(void); void movement_glue_put_away(void);
 void sub_0004FBA0(void); void movement_glue_shutdown(void);
+void sub_0004FBF0(void); void movement_glue_request_closing(void);
 void sub_00051270(void); void movement_glue_owner_update(void);
 void sub_00051680(void); void movement_glue_owner_message(void);
 int movement_message_writes_decline(GuestRange *, int);
@@ -1698,6 +1702,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000883A0u, "speed_band_select", sub_000883A0, locomotion_glue_speed_band_select, RET_INT, locomotion_writes_speed_band_select },
     { 0x00056DC0u, "locomotion_drive", sub_00056DC0, locomotion_glue_drive, RET_VOID, locomotion_writes_drive },
     { 0x000CC780u, "clip_start", sub_000CC780, animation_glue_clip_start, RET_VOID, animation_writes_clip_start },
+    { 0x000CF570u, "track_entry_pose", sub_000CF570, animation_glue_track_entry_pose, RET_VOID, movement_state_writes_decline },
+    { 0x000CB490u, "channel_pose_at", sub_000CB490, animation_glue_channel_pose_at, RET_VOID, movement_state_writes_decline },
     { 0x000CBB30u, "channel_sample", sub_000CBB30, animation_glue_channel_sample, RET_VOID, animation_writes_channel_sample },
     { 0x000CF470u, "track_entry_cursor", sub_000CF470, animation_glue_track_entry_cursor, RET_VOID, animation_writes_track_entry_cursor },
     { 0x000CF080u, "curve_block_sample", sub_000CF080, animation_glue_curve_block_sample, RET_VOID, animation_writes_curve_block_sample },
@@ -1746,6 +1752,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000504E0u, "movement_state_inactive", sub_000504E0, movement_glue_state_inactive, RET_VOID, movement_state_writes_decline },
     { 0x0004FB50u, "movement_put_away", sub_0004FB50, movement_glue_put_away, RET_VOID, movement_state_writes_decline },
     { 0x0004FBA0u, "movement_shutdown", sub_0004FBA0, movement_glue_shutdown, RET_VOID, movement_state_writes_decline },
+    { 0x0004FBF0u, "movement_request_closing", sub_0004FBF0, movement_glue_request_closing, RET_VOID, movement_state_writes_decline },
     { 0x0004F7D0u, "movement_state_closed", sub_0004F7D0, movement_glue_state_closed, RET_VOID, movement_state_writes_decline },
     { 0x0004FFD0u, "movement_state_opening", sub_0004FFD0, movement_glue_state_opening, RET_VOID, movement_state_writes_decline },
     { 0x00050120u, "movement_state_active", sub_00050120, movement_glue_state_active, RET_VOID, movement_state_writes_decline },
@@ -2871,7 +2878,7 @@ static void shadow_call(int i)
  * (a bare length is ecx itself). A null pointer on a path drops that range. Default:
  * 0x200 bytes at ecx.
  */
-#define TRACE_MAX_CALLS 64
+#define TRACE_MAX_CALLS 256   /* 0x0CB490 on a large clip makes ~100 depth-1 calls */
 #define TRACE_ARGS 8
 #define TRACE_SPAN_MAX 0x2000      /* all watched ranges together */
 #define TRACE_PATHS_MAX 1024

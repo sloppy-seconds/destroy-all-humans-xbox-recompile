@@ -63,6 +63,8 @@ export class PairAnim {
   /** chan+0x10: playback rate (clip_start resets it to 1.0) */
   private readonly rate: number[];
   private readonly lagKeys: number;
+  /** clip_start's non-blending path (0x000CB490 / 0x000CF570 at the start, 0x000CF470 every frame) */
+  private readonly startPose: boolean;
   /** the last clip each channel played, for the HUD and for tests */
   readonly last: (number | null)[];
   private readonly bones: BoneMap;
@@ -77,11 +79,12 @@ export class PairAnim {
    * `channels`: how many animator channels run (the figure's pair is 2; a prop's
    * clip starts name their channel, and the jetpack's thrust bands use 3).
    */
-  constructor(bones: BoneMap, byName: Map<number, Clip>, opts: { lagKeys?: number; channels?: number } = {}) {
+  constructor(bones: BoneMap, byName: Map<number, Clip>, opts: { lagKeys?: number; channels?: number; startPose?: boolean } = {}) {
     this.bones = bones;
     this.byName = byName;
     this.lagKeys = opts.lagKeys ?? LAG_KEYS;
     this.channels = opts.channels ?? CHANNELS;
+    this.startPose = opts.startPose ?? false;
     this.clip = Array(this.channels).fill(null);
     this.t = Array(this.channels).fill(0);
     this.loop = Array(this.channels).fill(false);
@@ -140,7 +143,18 @@ export class PairAnim {
     this.loop[idx] = c.loops;
     this.rate[idx] = 1;
     this.last[idx] = name;
+    if (this.startPose) this.poseAt(c, Math.max(0, this.t[idx] * 60 - this.lagKeys));
     return true;
+  }
+
+  /** 0x000CB490 -> 0x000CF570: every track type with any keys, posed at the start */
+  private poseAt(c: Clip, f: number): void {
+    for (const tr of c.tracks) {
+      const b = this.bones.get(tr.node);
+      if (!b) continue;
+      if (tr.pos.length) b.position.fromArray(samplePos(tr.pos, f));
+      if (tr.rot.length) b.quaternion.fromArray(sampleRot(tr.rot, f)).normalize();
+    }
   }
 
   /** 0x00028220: the channel's time over its clip's duration (0 with no clip) */
@@ -151,6 +165,13 @@ export class PairAnim {
 
   /** 0x0007DED0 */
   setRate(idx: number, rate: number): void { this.rate[idx] = rate; }
+
+  /** clip_start 0x000CC780 with a null clip: the channel's clip and name are cleared,
+   *  so it stops writing and the bones hold their pose */
+  stop(idx: number): void { this.clip[idx] = null; this.last[idx] = null; }
+
+  /** the channel's clip duration (0x0004F470 reads it), 0 with no clip */
+  duration(idx: number): number { return this.clip[idx]?.duration ?? 0; }
 
   /** 0x0007DF20: time := frac * duration */
   setPhase(idx: number, frac: number): void {
@@ -177,8 +198,11 @@ export class PairAnim {
       for (const tr of c.tracks) {
         const b = this.bones.get(tr.node);
         if (!b) continue;
-        if (tr.pos.length) b.position.fromArray(samplePos(tr.pos, f));
-        if (tr.rot.length) b.quaternion.fromArray(sampleRot(tr.rot, f)).normalize();
+        // startPose: 0x000CF470 samples only a type with more than one key; a one-key
+        // type was written at the start and is not written again
+        const min = this.startPose ? 2 : 1;
+        if (tr.pos.length >= min) b.position.fromArray(samplePos(tr.pos, f));
+        if (tr.rot.length >= min) b.quaternion.fromArray(sampleRot(tr.rot, f)).normalize();
       }
     }
   }

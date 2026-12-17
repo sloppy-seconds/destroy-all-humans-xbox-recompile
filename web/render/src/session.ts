@@ -14,6 +14,8 @@
 // key frame per frame, the game's animation runs fps/60 times slow and the
 // side-by-side shot will show it — that is the measurement, not a guess to hide.
 
+import type { SessionJetpackTrack } from "./sessionJetpack.ts";
+
 /** One pair start: when, who asked, and the two clip names as 8-hex-digit strings. */
 export interface SessionEvent {
   readonly t: number;
@@ -26,6 +28,8 @@ export interface SessionTimeline {
   readonly fps: number;
   readonly seconds: number;
   readonly events: readonly SessionEvent[];
+  /** the jetpack prop's clip starts and drawn spans (tools/session-timeline.mjs); null when the session never used it */
+  readonly jetpack?: SessionJetpackTrack | null;
 }
 
 export const loadSession = (name: string): Promise<SessionTimeline> =>

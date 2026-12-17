@@ -26,6 +26,7 @@ import { StandInPlayer, type PlayerStart } from "./player.ts";
 import { PairAnim, figureBones } from "./skinanim.ts";
 import { Locomotion, readLocomotionType } from "../../headless/src/locomotion.ts";
 import { SessionClock, loadSession, type SessionEvent } from "./session.ts";
+import { SessionJetpack } from "./sessionJetpack.ts";
 import { terrainPiece, mesh, texture, TextureCache, instanced, skinned, waterSurface, modelObject } from "./build.ts";
 import { Materials } from "../../assets/src/material.ts";
 import type { Group } from "../../assets/src/group.ts";
@@ -145,6 +146,9 @@ let sessionClock: SessionClock | null = null;
 let sessionT0 = 0;
 let sessionEvent: SessionEvent | null = null;
 let sessionShot = -1;
+/** the jetpack on the figure, replayed from the session's own clip starts (sessionJetpack.ts) */
+let sessionJet: SessionJetpack | null = null;
+let sessionJetNote = "";
 if (sessionName) {
   void loadSession(sessionName).then((tl) => {
     sessionClock = new SessionClock(tl);
@@ -170,6 +174,7 @@ function driveSession(dt: number): void {
     if (ev) playerAnim!.play([parseInt(ev.pair[0], 16), parseInt(ev.pair[1], 16)]);
   }
   playerAnim!.update(dt);
+  sessionJet?.seek(t);
   const n = Math.max(1, Math.min(Math.round(t), tl.seconds));
   if (n !== sessionShot) {
     sessionShot = n;
@@ -178,6 +183,7 @@ function driveSession(dt: number): void {
   $("sessionstate").textContent = ev
     ? `t=${t.toFixed(1)}s  ${ev.pair.join("+")} @${ev.caller}  phase ${(t - ev.t).toFixed(2)}s`
     : `t=${t.toFixed(1)}s  before the first pair`;
+  if (sessionJetNote) $("sessionstate").textContent += `  (jetpack: ${sessionJetNote})`;
 }
 // the stand-in player (src/player.ts) and the terrain it stands on
 let standIn: StandInPlayer | null = null;
@@ -579,6 +585,7 @@ function clear() {
   if (standIn) { scene.remove(standIn.marker); world.remove(standIn.figureRoot); standIn = null; }
   playerAnim = null;
   playerPhase = null;
+  if (sessionJet) { scene.remove(sessionJet.obj); sessionJet = null; }
   if (lockView) { scene.remove(lockView.group); lockView.detach(); lockView = null; }
   terrainObjs = [];
   $("followui").style.display = "none";
@@ -833,6 +840,17 @@ async function show() {
         groundPair = null;
         playerPhase = null;
         if (sessionName) { sessionT0 = tick.elapsedTime; sessionEvent = null; sessionShot = -1; }
+        if (sessionName && figure && playerAnim) {
+          // waits for the timeline, which may still be loading
+          void loadSession(sessionName).then((tl) => {
+            if (gen !== showGen || !tl.jetpack) return;
+            const jet = SessionJetpack.build(g, mats, tex, figureBones(figure), rec, tl.jetpack);
+            if (typeof jet === "string") { sessionJetNote = jet; return; }
+            sessionJet = jet; sessionJetNote = "";
+            scene.add(jet.obj);
+            (globalThis as { dahSessionJet?: unknown }).dahSessionJet = jet;   // for test drivers
+          }).catch(() => {});
+        }
         $("followui").style.display = "block";
         controls.enabled = !following();
       }

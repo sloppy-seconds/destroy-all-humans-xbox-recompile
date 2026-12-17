@@ -62,8 +62,21 @@ to the game's own screenshot for that second — the validation loop:
 ```sh
 node tools/session-timeline.mjs <dir>          # reduces scene.txt to timeline.json
 DAH_DISC=../../game_files npm run dev          # in web/render; DAH_SESSION defaults to /var/tmp/dah-rec
-# open  http://localhost:5173/?session=<name>  and load the level the session was played in
+# open  http://localhost:5173/?session=<name>&engine=1  and load the level the session was played in
 ```
+
+`engine=1` is needed: the player figure is built only when the headless engine starts
+the level (without it the page loads the level and the session clock, and nothing plays).
+
+**The jetpack.** `session-timeline.mjs` also writes `jetpack`: every `C` line (clip_start)
+on the jetpack prop's animator - found from the `P` lines whose owner is its Lod
+`5DC7746C` - with clip, channel and start fraction, and the spans of flips in which
+the game drew that Lod (`L` lines). The page puts the prop on Crypto's node `3B3D89AF`
+through `attachFollow` (0x1095C0) and replays those starts (`web/render/src/sessionJetpack.ts`).
+The trace has no hook on the channel rate (0x4F4C0): the Active clip's rate is the
+type record's (duration x `+0x26C`), as `sessionJetpack.ts` says. In `live` (2026-12-15)
+the jetpack is used twice: flips 2359-2587 and 6920-7014 (72-79 s, 212-215 s); the
+fold `267D4D75` starts 23 flips before the last draw.
 
 The page restarts each pair exactly where the game asserted it (every `Q` line),
 shows the shot for the current second top-right, and the scrubber walks the
