@@ -20,6 +20,8 @@
  *       R <frame> <loop>                 after each G: the route's clock (title
  *                                        loops since the first pad poll,
  *                                        dah_route_loop(); -1 before it)
+ *       A <frame> <i> s|n <value>      after a C line: its argument i (first three),
+ *                                        when a string or a number
  *       P <frame> <x> <y> <z>            what player.GetPos returned
  *       U <frame> <ret> <object> <name> <active> <type> <port> <button> <handled>
  *                                        a GUI input object given an event
@@ -101,6 +103,18 @@ void dah_lua_trace_ccall(void)
             fprintf(s_out, "C %lu 0x%06X - %ld\n", s_frame, f, nargs);
     } else {
         fprintf(s_out, "C %lu 0x%06X - %ld\n", s_frame, f, nargs);
+    }
+    /* A: the call's first arguments as the script passed them, strings and numbers
+     * (Lua 4.0 TObject {ttype, value}: LUA_TNUMBER 2 a float, LUA_TSTRING 3 a
+     * TString with its text at +0x14); other types are left out. Which names a
+     * script hands progress.Add* is only knowable here: many are concatenated. */
+    for (long i = 0; i < nargs && i < 3; i++) {
+        uint32_t o = base + 8u * (uint32_t)i, tt = GUEST_U32(o);
+        if (tt == 3)
+            fprintf(s_out, "A %lu %ld s %.120s\n", s_frame, i,
+                    (const char *)GUEST(char, GUEST_U32(o + 4) + 0x14));
+        else if (tt == 2)
+            fprintf(s_out, "A %lu %ld n %.6g\n", s_frame, i, *GUEST(volatile float, o + 4));
     }
     sub_00192850();
     /* player.GetPos (0x083A50, selector 0x81F68F5F): its three results, still on
