@@ -77,3 +77,19 @@ After D the page can move Crypto by the game's own step, live.
   like the rest (compare `old-prototype-builds`: legal TBD, kept out of the repo).
 - Whether other bodies the player touches (vehicles, crates, humans) need their own
   rigid-body step for the farm route to match, or only enter as static shapes.
+
+## Order: the farm from the disc (2026-12-17)
+
+The phases above are no longer the order. The world the cast reads is built by the
+level load from the disc, and a RAM snapshot would skip that producer, so the work
+starts at the load:
+
+1. the level-load entry and its inputs; 2. the boot setup the load relies on; 3. what
+the load builds, the collision world first (phase B above); 4. the decision: lifted
+code compiled to wasm, or hand-ported; 5. the proxy step and cast (phases A, C, D);
+6. Havok's world step for other bodies; 7. the farm's actors (spawning, AI, Lua);
+8. the front end, plugged in above the load's entry.
+
+Cut at the load's entry: the front end only hands the farm a level, a save slot and
+the save's profile, which can be supplied as the game reads them until it is ported.
+Tracked as the `farm` epic, issue 043 and children 044-050 (`issues/`, gitignored).
