@@ -43,7 +43,10 @@ nothing from `/var/tmp` committed.
   (`src/dah_rc_glsl.c`, shared with the SDL3 back end), vertex programs, render to
   texture, all on the GPU; the frame read back into the guest surface at each flip.
   The farm at full speed (30) on the RTX in headless Chromium. Not yet: mips, gamma
-  ramp, readback-free present, a frame-by-frame comparison, sound (silent stub).
+  ramp, readback-free present, a frame-by-frame comparison.
+- **Sound** (055 item 6): the APU's output copied to a ring in guest memory, played by
+  an AudioWorklet (`web/render/src/audioOut.ts`), which paces the APU while it runs;
+  starts on the first click or key (`?sound=0` off). 0 gaps over ~180 s headless.
 - **Start-up 0.5 s:** the saves list used to carry the 5.2 GB of sparse partition
   images, copied into the browser at every start (~60 s). The runtime makes its own.
 - **Headless checks:** Playwright's Chromium

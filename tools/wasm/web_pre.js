@@ -105,5 +105,5 @@ Module.preRun.push(() => {
 // pad block's address once the module is up.
 Module.onRuntimeInitialized = () => {
   postMessage({ log: '[WEB] t=' + webT() + ' runtime initialised' });
-  postMessage({ memory: wasmMemory, pad: Module._dah_web_pad_addr(), frame: Module._dah_web_frame_addr() });
+  postMessage({ memory: wasmMemory, pad: Module._dah_web_pad_addr(), frame: Module._dah_web_frame_addr(), audio: Module._dah_web_audio_addr() });
 };

@@ -9,6 +9,7 @@
 // nothing drawn, full speed, black screen); ?report=1 sends the log and a state line every 0.25 s to
 // the dev server's /log (DAH_PAGE_LOG). F2 shows the log.
 import { WasmGame, type GameFrame } from "./wasmGame.ts";
+import { AudioOut } from "./audioOut.ts";
 import { KeyboardPad, gamepadState, gamepadName, mergePads } from "./pad.ts";
 
 const q = new URLSearchParams(location.search);
@@ -35,6 +36,34 @@ const game = WasmGame.start(route, { keys: q.get("keys") !== "0", env: q.get("en
 if (!game) log("[PAGE] the game cannot run here: the page is not cross-origin isolated (needs HTTPS or localhost)");
 else game.onLog = log;
 const pad = new KeyboardPad();
+// the game's sound (?sound=0: none); starts on the first click or key press
+const sound = q.get("sound") === "0" ? null : new AudioOut();
+let soundStarted = false;
+let soundPeak = 0, soundAt = 0, soundText = "";
+function soundLine(): string {
+  if (!sound || sound.state !== "playing") return "";
+  const now = performance.now();
+  const st = sound.stats();
+  soundPeak = Math.max(soundPeak, st.peak);
+  if (now - soundAt > 1000) {   // the loudest sample over about a second
+    soundAt = now;
+    soundText = ` (${st.underruns} gaps, ${st.resyncs} skips, ${(st.played / 48000).toFixed(0)} s played, peak ${soundPeak.toFixed(2)})`;
+    soundPeak = 0;
+  }
+  return soundText;
+}
+// ?report=1&capture=<t>,<secs>: record what is played from t s after load and post it to
+// the log as "[WAV] t=<t> <base64 of s16 stereo 48 kHz>"
+const capture = (q.get("capture") ?? "").split(",").map(Number);
+if (report && sound && capture.length === 2 && capture.every((v) => v > 0)) {
+  sound.onCapture = (pcm) => {
+    const b = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    let bin = "";
+    for (let i = 0; i < b.length; i += 0x8000) bin += String.fromCharCode(...b.subarray(i, i + 0x8000));
+    pending.push(`[WAV] t=${capture[0]} ${btoa(bin)}`);
+  };
+  setTimeout(() => sound.capture(capture[1]), capture[0] * 1000);
+}
 
 // the last frame shown, and the frame rate over the last second
 let shown = 0;
@@ -76,6 +105,8 @@ let lastReport = 0;
 function frame(t: number): void {
   if (game) {
     game.pad(mergePads(pad.state(), gamepadState()));
+    const a = game.audio;
+    if (sound && a && !soundStarted) { soundStarted = true; void sound.start(a.buffer, a.at); }
     const f = game.frame();
     const mem = game.memory;
     if (f && mem && f.seq !== shown) {
@@ -86,7 +117,8 @@ function frame(t: number): void {
     while (flips.length && flips[0] < t - 1000) flips.shift();
     const p = game.position();
     const line = `${flips.length} fps` + (f ? ` · ${f.w}x${f.h}${f.aa > 1 ? " (2 rows per row)" : ""}` : " · waiting for the first frame") +
-      (p ? ` · Crypto ${p.map((v) => v.toFixed(2)).join(" ")}` : "") + ` · pad: ${gamepadName()}`;
+      (p ? ` · Crypto ${p.map((v) => v.toFixed(2)).join(" ")}` : "") + ` · pad: ${gamepadName()}` +
+      (sound ? ` · sound: ${sound.state}${soundLine()}` : "");
     stateEl.textContent = line;
     if (report && t - lastReport > 250) { lastReport = t; pending.push(`[STATE] t=${(t / 1000).toFixed(1)} ${line}`); }
   }

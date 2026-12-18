@@ -22,6 +22,8 @@ export class WasmGame {
   private mem: DataView | null = null;
   private padAt = 0;
   private frameAt = 0;
+  private audioAt = 0;
+  private buffer: ArrayBufferLike | null = null;
   private packet = 0;
   private last = "";
   /** the worker's log lines, newest last (bounded) */
@@ -40,6 +42,8 @@ export class WasmGame {
         this.mem = new DataView((d.memory as WebAssembly.Memory).buffer);
         this.padAt = (d.pad as number) >>> 0;   // an i32 from the module
         this.frameAt = (d.frame as number) >>> 0;
+        this.audioAt = ((d.audio as number) ?? 0) >>> 0;
+        this.buffer = (d.memory as WebAssembly.Memory).buffer;
         if (this.keys) this.mem.setUint32(this.padAt, 1, true);   // port 0 is the page's, once the route ends
       }
     };
@@ -120,6 +124,12 @@ export class WasmGame {
     const u = (k: number) => m.getUint32(at + 4 * k, true);
     const f: GameFrame = { seq, va: u(1), pitch: u(2), x: u(3), y: u(4), w: u(5), h: u(6), bpp: u(7), aa: u(8) };
     return m.getUint32(at, true) === seq ? f : null;
+  }
+
+  /** the sound ring (tools/wasm/boot_stubs.c, s_web_audio) and the shared memory it is
+   *  in, once the module is up */
+  get audio(): { buffer: ArrayBufferLike; at: number } | null {
+    return this.buffer && this.audioAt ? { buffer: this.buffer, at: this.audioAt } : null;
   }
 
   /** the guest memory (shared with the worker), once the module is up */

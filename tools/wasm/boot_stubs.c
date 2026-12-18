@@ -6,7 +6,9 @@
  *   SDL3 audio out (apu_sdl3.c)     the dummy device a headless native run opens:
  *                                   48 kHz stereo s16, the same buffer size and
  *                                   count, drained one device buffer per period
- *                                   against the wall clock
+ *                                   against the wall clock; in the browser the
+ *                                   page's AudioWorklet plays the same samples
+ *                                   and is the device while it runs
  *   SDL3 GPU window (dah_gpu_sdl3.c) not started: DAH_GPU_SDL3 is unset headless,
  *                                   so start returns at once and the guest runs on
  *                                   the calling thread; dah_gpu_flips stays 0
@@ -50,11 +52,38 @@ static int env_int(const char *name, int def, int lo, int hi)
     return v < lo || v > hi ? def : v;
 }
 
+/* The browser's speaker. Every block the APU submits is also copied into this ring
+ * in guest memory, which the page's AudioWorklet (web/render/src/audioOut.ts) plays:
+ * w counts the sample frames written, r the frames the worklet has taken, both mod
+ * 2^32. The worklet takes up to one render quantum a call, pads a short ring with
+ * silence and does not owe the shortfall, as the dummy device below does.
+ * While the worklet is taking samples (r moved within the last 100 ms) it is the
+ * device: the frames played are r, on the audio clock. Otherwise (no page, sound
+ * not started yet, a suspended tab) the dummy device's wall-clock pull stands in,
+ * so the game is paced exactly as before. */
+#define WA_RING 16384                       /* frames, a power of two: 341 ms */
+static struct {
+    volatile uint32_t w, r, rate, size;
+    int16_t data[WA_RING * 2];
+} s_web_audio = { 0, 0, SDLA_SAMPLE_RATE, WA_RING, { 0 } };
+static uint32_t s_wa_last_r;
+static int64_t s_wa_last_r_us;
+uint32_t dah_web_audio_addr(void) { return (uint32_t)(uintptr_t)&s_web_audio; }
+
 /* The device pulls one buffer each period, whatever the stream holds: a short
  * stream is padded with silence and the shortfall is not owed later. */
 static void audio_advance(void)
 {
     int64_t t = now_us();
+    uint32_t r = s_web_audio.r;
+    if (r != s_wa_last_r) { s_wa_last_r = r; s_wa_last_r_us = t; }
+    if (s_wa_last_r_us && t - s_wa_last_r_us < 100000) {
+        uint32_t behind = (uint32_t)s_queued_total - r;    /* frames the worklet holds */
+        uint64_t played = behind > s_queued_total ? 0 : s_queued_total - behind;
+        if (behind <= WA_RING && played > s_pulled_total) s_pulled_total = played;
+        s_next_pull_us = t + s_period_us;                   /* no catch-up burst if it stops */
+        return;
+    }
     while (t >= s_next_pull_us) {
         uint64_t avail = s_queued_total - s_pulled_total;
         s_pulled_total += avail < (uint64_t)s_buf_samples ? avail : (uint64_t)s_buf_samples;
@@ -71,7 +100,7 @@ int xa2_init(void)
     s_next_pull_us = now_us() + s_period_us;
     s_audio_on = 1;
     fprintf(stderr, "[SDL3] audio initialized: driver dummy (wasm: %d Hz stereo 16-bit,"
-                    " %d x %d-sample buffers) [silent: no device output]\n",
+                    " %d x %d-sample buffers) [the page plays it once started, else silent]\n",
             SDLA_SAMPLE_RATE, s_num_bufs, s_buf_samples);
     return 1;
 }
@@ -79,10 +108,18 @@ void xa2_shutdown(void) { s_audio_on = 0; }
 int xa2_is_active(void) { return s_audio_on; }
 int xa2_submit_samples(const int16_t *samples, int num_samples)
 {
-    (void)samples;
     if (!s_audio_on || num_samples <= 0) return 0;
     pthread_mutex_lock(&s_audio);
     audio_advance();
+    {
+        uint32_t w = s_web_audio.w;
+        for (int i = 0; i < num_samples; i++) {
+            uint32_t at = (w + (uint32_t)i) & (WA_RING - 1);
+            s_web_audio.data[at * 2]     = samples[i * 2];
+            s_web_audio.data[at * 2 + 1] = samples[i * 2 + 1];
+        }
+        __atomic_store_n(&s_web_audio.w, w + (uint32_t)num_samples, __ATOMIC_RELEASE);
+    }
     s_queued_total += (uint64_t)num_samples;
     s_frames_written++;
     pthread_mutex_unlock(&s_audio);
