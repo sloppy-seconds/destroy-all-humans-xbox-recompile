@@ -27,8 +27,11 @@ nothing from `/var/tmp` committed.
 ## The game runs in the browser (issue 054, 2026-12-18)
 
 - `WEB=1 tools/wasm_boot_build.sh`, then in `web/render`: `DAH_DISC=../../game_files
-  DAH_SAVES=<a scratch copy of the saves> npx vite`, open `game.html` (Firefox checked,
-  Chrome not). The game runs in a worker; the page feeds the pad (Z/X/C/V = A/B/X/Y,
+  DAH_SAVES=<a scratch copy of the saves> DAH_HTTPS_CERT=~/.local/share/dah-dev-cert/cert.pem
+  DAH_HTTPS_KEY=~/.local/share/dah-dev-cert/key.pem npx vite --host 0.0.0.0 --port 5199`,
+  open `https://192.168.86.102:5199/game.html` (Firefox checked, Chrome not). HTTPS
+  because the game's threads need SharedArrayBuffer, which a browser gives only to
+  localhost or HTTPS; the pair is self-signed (accept the warning once). The game runs in a worker; the page feeds the pad (Z/X/C/V = A/B/X/Y,
   Enter = START, WASD = stick) and reads Crypto's position from the shared memory.
 - No-draw mode (`DAH_WASM_NODRAW`, the page's default): the farm at the game's 30 fps.
 - Crypto's position equals native's over a jump and three jetpack flights
