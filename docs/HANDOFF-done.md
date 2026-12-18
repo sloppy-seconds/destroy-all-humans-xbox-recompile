@@ -817,3 +817,18 @@ itself holds the vtable (the message list at `owner+0x8C`, the sub-object at
 at `[[[owner+4]+0x38]+0x28]`). The disassembly names the same register either way, so
 there is nothing to pattern-match — read the addressing mode.
 
+## The page: jump, jetpack, HUD (2026-12-17, later)
+
+- **A no longer jumps under LT or in a menu.** `body.ts` started a jump on the held edge
+  of the scripts' `up`; only the TAKEOFF request does in the game (`0x4F9E0`). Checked
+  on the page headless. One request is one step (a slow frame made it jump + thrust).
+- **Jetpack (041):** the invented flame cone is gone; the user chose to wait for 052/042
+  before driving it live. On Crypto: `?session=live&engine=1` replays the live
+  session's own clip starts and draws on his node 3B3D89AF (`sessionJetpack.ts`); the
+  fold plays (`0x4FBF0` now in the cluster; one-key tracks write only at clip start,
+  `0x0CB490`/`0x0CF570`). Parts match the game's draws to 0.01. **Open:** the arm
+  meshes' 0.94 fins - the clips' texture anims (`0x0CEB80`) are not ported (041).
+  Particles are issue 053 (ready).
+- **HUD (040, taken over):** the blips use the script's `SetColourBlips*` colours (read
+  from `0x5FF90`/`0xF8800`); the parked invented colours are dropped. The blip value is
+  the energy meter, producer unported (row 5). Next: the right-hand green bar.

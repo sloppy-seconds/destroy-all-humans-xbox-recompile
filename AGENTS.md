@@ -155,7 +155,7 @@ sequences**.
 | `docs/apu-list-corruption.md` | the pushbuffer header-mask investigation, in full |
 | `docs/gpu-diagnostics.md`, `docs/gpu-device-loss-plan.md`, `docs/posix-nv2a-port.md` | GPU work |
 | `docs/boot-freeze-bink-audio.md`, `docs/level-load-stall.md`, `docs/newgame-plan.md`, `docs/arena-double-booking.md`, `docs/unresolved-icall-0013F420.md` | specific investigations |
-| `docs/routines/README.md` | readable-C work plan: procedure, per-routine checklists, shadow harness (`src/readable/`) |
+| `docs/routines/README.md` | readable-C work plan: procedure, per-routine checklists, shadow harness, capture/replay (`src/readable/`). Agents doing the work: `.agents/skills/readable-c/SKILL.md`, checked by `tools/readable_check.py` |
 | `docs/release-builds-plan.md` | self-contained Linux/Windows/macOS releases: only the OS, a GPU driver and the player's disc |
 | `docs/level-load.md` | where the front end hands a level over (`driver.Load` / `Switch`), and what the farm inherits |
 | `docs/physics-step-plan.md` | the player's position: Havok's character proxy and the world cast, sized and phased (issue 042) |

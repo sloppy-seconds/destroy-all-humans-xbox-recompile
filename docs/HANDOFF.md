@@ -8,21 +8,16 @@ Finished handover snapshots live in `docs/HANDOFF-done.md` and are not current.
 Branch `feat/typescript`. Tree clean: no probe in `registry.c` or `CMakeLists.txt`,
 nothing from `/var/tmp` committed.
 
-## The page: jump, jetpack, HUD (2026-12-17, later)
+## Readable C by cheaper agents (issue 057, 2026-12-19)
 
-- **A no longer jumps under LT or in a menu.** `body.ts` started a jump on the held edge
-  of the scripts' `up`; only the TAKEOFF request does in the game (`0x4F9E0`). Checked
-  on the page headless. One request is one step (a slow frame made it jump + thrust).
-- **Jetpack (041):** the invented flame cone is gone; the user chose to wait for 052/042
-  before driving it live. On Crypto: `?session=live&engine=1` replays the live
-  session's own clip starts and draws on his node 3B3D89AF (`sessionJetpack.ts`); the
-  fold plays (`0x4FBF0` now in the cluster; one-key tracks write only at clip start,
-  `0x0CB490`/`0x0CF570`). Parts match the game's draws to 0.01. **Open:** the arm
-  meshes' 0.94 fins - the clips' texture anims (`0x0CEB80`) are not ported (041).
-  Particles are issue 053 (ready).
-- **HUD (040, taken over):** the blips use the script's `SetColourBlips*` colours (read
-  from `0x5FF90`/`0xF8800`); the parked invented colours are dropped. The blip value is
-  the energy meter, producer unported (row 5). Next: the right-hand green bar.
+- **Capture and replay** (`src/readable/replay.c`): `DAH_READABLE=capture` records real
+  calls (RAM + the contiguous window, pages stored once); `DAH_READABLE=replay` checks a
+  readable routine against them in seconds, no game. `DAH_CAPTURE_VAS` records routines
+  not written yet. Sampled calls only: `verified` still needs the live run.
+- **One check:** `tools/readable_check.py 0xA 0xB ...` (replay) / `--live` (the gate).
+  Fail-closed; refuses when files outside a routine's scope are changed.
+- **The skill:** `.agents/skills/readable-c/SKILL.md`. Next: a corpus, task cards, a
+  pilot with a cheaper model (057's DoD).
 
 ## The game in the browser, on the GPU (issues 054, 055, 2026-12-18)
 
