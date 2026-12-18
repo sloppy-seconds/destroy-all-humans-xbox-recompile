@@ -46,29 +46,13 @@ nothing from `/var/tmp` committed.
   ramp, readback-free present, a frame-by-frame comparison, sound (silent stub).
 - **Start-up 0.5 s:** the saves list used to carry the 5.2 GB of sparse partition
   images, copied into the browser at every start (~60 s). The runtime makes its own.
-- **Headless checks:** Chromium, not Firefox (no WebGL headless). Flags and the
-  `?report=1` shots: memory `headless-chromium-gpu`.
+- **Headless checks:** Playwright's Chromium
+  (`~/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome --headless=new --no-sandbox
+  --use-gl=angle --use-angle=gl-egl --ignore-gpu-blocklist`: the real GPU), not Firefox
+  (no WebGL headless). `?report=1` posts the log and a PNG every 10 s to `/log`.
 - Crypto's position equals native's over a jump and three jetpack flights
   (`DAH_POSLOG`, `tools/wasm/cmp_pos.py`); the proxy step is exact on the wasm-built
   world (`DAH_CAPTURE`).
-
-## The game runs in wasm and loads the farm (issue 052, 2026-12-18)
-
-- **`tools/wasm_boot_build.sh`** compiles the whole native runtime and the lifted game to
-  one wasm module; **`tools/wasm_boot_run.sh <out> [secs] [route]`** runs it in node,
-  headless, on a route (`NATIVE=1`: the same run on `build/dah_recomp`). Guest VA is the
-  wasm address; device traps are direct calls (`tools/wasm/memops.py` rewrites `gen/`'s
-  `MEMn`); details and measurements in `docs/physics-step-plan.md` § "The runtime: the
-  game boots in wasm".
-- On `farm_from_title.txt` it boots, draws the front end (CPU rasteriser), loads the
-  save and opens the farm's blocks. The hand-over at the switch (progress store, warm
-  group, block path) is **byte-identical to native**; `.data` differs no more than two
-  native runs do (`tools/wasm/cmp_dumps.py`, `RECOMP_DUMP_ON_OPEN`). The farm renders
-  the same scene as native (flip dumps; doc).
-- Submodule branch **`feat/wasm-runtime`** (local only, like the others).
-- 045 and 050 closed as superseded. **Next: 042**, Crypto's step from the wasm game.
-- Speed: about the native headless run's pace with the CPU rasteriser: the route's 2988
-  loops took ~360 s in node, ~330 s native (one machine, other runs alongside).
 
 ## The farm from the disc (epic 043): entry found, collision traced, wasm link test (2026-12-17)
 

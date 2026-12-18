@@ -229,6 +229,24 @@ all committed (`fe59741`..`8514099`). Each one: shadow 300 s on
 `tools/routes/farm_from_title.txt`, 0 mismatches, 0 new `Warning:` lines, a negative
 control that flagged, and a `DAH_READABLE=on` run reaching the same frame counter.
 
+## The game runs in wasm and loads the farm (issue 052, 2026-12-18)
+
+- **`tools/wasm_boot_build.sh`** compiles the whole native runtime and the lifted game to
+  one wasm module; **`tools/wasm_boot_run.sh <out> [secs] [route]`** runs it in node,
+  headless, on a route (`NATIVE=1`: the same run on `build/dah_recomp`). Guest VA is the
+  wasm address; device traps are direct calls (`tools/wasm/memops.py` rewrites `gen/`'s
+  `MEMn`); details and measurements in `docs/physics-step-plan.md` § "The runtime: the
+  game boots in wasm".
+- On `farm_from_title.txt` it boots, draws the front end (CPU rasteriser), loads the
+  save and opens the farm's blocks. The hand-over at the switch (progress store, warm
+  group, block path) is **byte-identical to native**; `.data` differs no more than two
+  native runs do (`tools/wasm/cmp_dumps.py`, `RECOMP_DUMP_ON_OPEN`). The farm renders
+  the same scene as native (flip dumps; doc).
+- Submodule branch **`feat/wasm-runtime`** (local only, like the others).
+- 045 and 050 closed as superseded. **Next: 042**, Crypto's step from the wasm game.
+- Speed: about the native headless run's pace with the CPU rasteriser: the route's 2988
+  loops took ~360 s in node, ~330 s native (one machine, other runs alongside).
+
 ## Jetpack: the TS cluster matches the game, and a page plays it (2026-12-17)
 
 `0x54680` (the controller's move: player.Move's stick into the movement, the jump into
