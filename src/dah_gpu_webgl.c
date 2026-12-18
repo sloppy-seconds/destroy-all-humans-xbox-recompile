@@ -463,8 +463,24 @@ static void tex_levels(const Nv2aTexture *t, uint32_t *levels, int *gen)
 {
     uint32_t top = (ilog2(t->width) > ilog2(t->height) ? ilog2(t->width) : ilog2(t->height)) + 1;
     *levels = 1; *gen = 0;
-    if (!s_mips || t->pitch || (t->width & (t->width - 1)) || (t->height & (t->height - 1)))
+    if (!s_mips || t->pitch || (t->width & (t->width - 1)) || (t->height & (t->height - 1))) {
+        if (s_check >= 1 && s_mips) {
+            /* DAH_WEBGL_CHECK: a texture left with one level (no chain made), once per
+             * format, size and pitch: where distant shimmer can remain */
+            static uint32_t said[128];
+            static int nsaid;
+            uint32_t key = t->color << 24 ^ t->width << 12 ^ t->height ^ t->pitch << 20;
+            int k;
+            for (k = 0; k < nsaid && said[k] != key; k++) {}
+            if (k == nsaid && nsaid < 128) {
+                said[nsaid++] = key;
+                LOG("one level: texture 0x%08X fmt 0x%02X %ux%u pitch %u filter 0x%08X (%s)\n",
+                    t->offset, t->color, t->width, t->height, t->pitch, t->filter,
+                    t->pitch ? "linear, has a pitch" : "not a power of two");
+            }
+        }
         return;
+    }
     if (t->levels > 1)
         *levels = t->levels < top ? t->levels : top;
     else if (s_tril && (t->width > 1 || t->height > 1)) {
@@ -643,9 +659,20 @@ static GLuint tex_for(const Nv2aTexture *t, const Surf *target)
 {
     Tex *e = NULL;
     int i;
+    Nv2aTexture lin;
 
     if (!t || !t->offset || !t->width || !t->height)
         return 0;
+    /* The executor passes CONTROL1's pitch with every texture, but it is a row pitch
+     * for linear formats only: a swizzled or compressed texture carries whatever the
+     * last linear one set (the same texture was seen with 256, 512 and 2560). Taken at
+     * its word it made such a texture look linear, so no mip chain was made for it,
+     * and the cache kept one copy per stale pitch. */
+    if (t->pitch && (d3d8_format_is_swizzled(t->color) || d3d8_format_dxt_block_bytes(t->color))) {
+        lin = *t;
+        lin.pitch = 0;
+        t = &lin;
+    }
     {
         Surf *s = surf_at(t->offset);
         if (s && s != target && s->w == t->width && s->h == t->height) {
@@ -1088,6 +1115,7 @@ static int ready(void)
     s_scale = s_scale < 1 ? 1 : s_scale > 4 ? 4 : s_scale;
     s_mips = env_int("DAH_GPU_MIPS", 1) != 0;
     s_tril = env_int("DAH_GPU_TRILINEAR", 0) != 0;
+    if (s_check < 0) s_check = env_int("DAH_WEBGL_CHECK", 0);
     s_a2c = env_int("DAH_GPU_A2C", 0) != 0;
     s_fxaa = env_int("DAH_GPU_FXAA", 0) ? 1.0f : 0.0f;
     {

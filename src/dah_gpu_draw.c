@@ -2876,9 +2876,19 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
     size_t bytes;
     DdgTex *slot = NULL;
     int i, fr, decode;
+    Nv2aTexture lin;
 
     if (!t || !t->width || !t->height)
         return NULL;
+    /* CONTROL1's pitch is a row pitch for linear formats only; a swizzled or
+     * compressed texture carries whatever the last linear one set (seen as 256, 512
+     * and 2560 for one texture). Taken at its word it discarded the title's own mip
+     * chain (ddg_mip_levels) and cached one copy per stale pitch. */
+    if (t->pitch && (d3d8_format_is_swizzled(t->color) || d3d8_format_dxt_block_bytes(t->color))) {
+        lin = *t;
+        lin.pitch = 0;
+        t = &lin;
+    }
     /* Surface feedback. The game renders the 3D scene into an offscreen surface
      * and then composites that surface as a texture -- measured, a 320x240
      * surface is stage 0 for more than half of all batches, and a 640x480 one is

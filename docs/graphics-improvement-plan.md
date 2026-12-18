@@ -91,6 +91,20 @@ Differences, from WebGL2: no LOD bias on a sampler (the filter word's bias is
 ignored); a multisampled framebuffer cannot be blitted into, so a target that grows
 under MSAA keeps its colour (drawn in) and loses depth and stencil (logged).
 
+**Distant shimmer, fixed 2026-12-19.** The executor passes CONTROL1's pitch with every
+texture, but it is a row pitch for linear formats only: swizzled and DXT textures carry
+whatever the last linear texture set (one farm texture was seen with 256, 512 and 2560).
+The WebGL back end took a non-zero pitch to mean "linear" and made no mip chain, so with
+`DAH_GPU_TRILINEAR` on, nearly every world texture still had one level and distant
+fields crawled (reported by the user). Both back ends now drop the pitch of a swizzled
+or compressed texture at their entry (`tex_for`, `ddg_texture`); the desktop's generated
+chains were already decided by format, but its title-chain test and cache key used the
+stale pitch. After, `DAH_WEBGL_CHECK=1` logs a texture left with one level: on
+`farm_loco` to 110 s only linear formats remain (0x12, 0x1D, 0x1E: screen-sized and HUD
+images). High-frequency energy in the distant band of one farm frame, 2x: 69 -> 46
+(`?trilinear=0` -> on); the farm still at 30. Not yet seen in motion by the user;
+desktop rebuilt, not rerun.
+
 Past `play.sh` (2026-12-18): **alpha to coverage** (`DAH_GPU_A2C`, `?a2c=`, on when
 enhanced): under MSAA, an alpha-tested draw (GREATER/GEQUAL, no blending: foliage,
 fences) turns its alpha into coverage, `(a*255 - ref) / fwidth + 0.5`, so a cut-out edge
