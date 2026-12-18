@@ -44,8 +44,8 @@ nothing from `/var/tmp` committed.
   texture, all on the GPU. The frame goes to the page as an ImageBitmap (no readback),
   at 2x with MSAA 4, aniso 16, trilinear and the title's gamma ramp: the desktop's
   `play.sh` set (`?enhance=0` the console's own 640x480; `?scale= ?msaa= ?aniso=
-  ?trilinear= ?present=0`). The farm at 30 on the RTX in headless Chromium. Not yet:
-  a frame-by-frame comparison (055 DoD).
+  ?trilinear= ?present=0`), plus A2C and CAS; texture packs (`?texdump=1`, F4). The
+  farm at 30 (headless RTX). Same-flip GL/CPU comparison: two diffs open (055 item 9).
 - **Sound** (055 item 6): the APU's output copied to a ring in guest memory, played by
   an AudioWorklet (`web/render/src/audioOut.ts`), which paces the APU while it runs;
   starts on the first click or key (`?sound=0` off). 0 gaps over ~180 s headless.
