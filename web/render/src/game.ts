@@ -32,7 +32,11 @@ addEventListener("keydown", (e) => { if (e.code === "F2") { document.body.classL
 
 const route = q.get("route") ?? "";
 const draw = q.get("draw") ?? "gl";
-const game = WasmGame.start(route, { keys: q.get("keys") !== "0", env: q.get("env") ?? "", draw });
+// the console's widescreen setting (?widescreen=0: a 4:3 TV): the game draws 16:9 squeezed
+// into 640x480, and the canvas is shaped 16:9 to stretch it back, as a widescreen TV does
+const widescreen = q.get("widescreen") !== "0";
+if (widescreen) document.body.classList.add("widescreen");
+const game = WasmGame.start(route, { keys: q.get("keys") !== "0", env: q.get("env") ?? "", draw, widescreen });
 if (!game) log("[PAGE] the game cannot run here: the page is not cross-origin isolated (needs HTTPS or localhost)");
 else game.onLog = log;
 const pad = new KeyboardPad();

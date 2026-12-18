@@ -7,6 +7,7 @@
   html, body { margin: 0; height: 100%; background: #000; color: #cfd6e4; font: 13px/1.4 monospace; overflow: hidden; }
   #screen { position: absolute; inset: 0; margin: auto; width: 100vw; height: 75vw; max-height: 100vh; max-width: 133.33vh;
             image-rendering: auto; background: #000; }
+  body.widescreen #screen { height: 56.25vw; max-width: 177.78vh; }
   #state { position: fixed; top: 6px; left: 8px; white-space: pre; text-shadow: 0 0 3px #000; opacity: 0.85; }
   #help { position: fixed; bottom: 6px; left: 8px; white-space: pre; opacity: 0.6; text-shadow: 0 0 3px #000; }
   #log { display: none; position: fixed; bottom: 0; left: 0; right: 0; height: 40%; overflow: auto; white-space: pre;

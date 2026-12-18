@@ -88,6 +88,9 @@ Module.preRun.push(() => {
     DAH_GAME_DISC: '/disc', DAH_SAVE_DIR: '/saves',
     // ?draw=gl (default) WebGL2 (src/dah_gpu_webgl.c), cpu the CPU rasteriser, 0 nothing
     DAH_WASM_WEBGL: draw === 'gl' ? '1' : '0', DAH_WASM_NODRAW: draw === '0' ? '1' : '0',
+    // the console's "widescreen TV" setting, on as in tools/play.sh: the game then renders
+    // anamorphic 16:9 into its 640x480 frame and the page stretches it (?widescreen=0: 4:3)
+    RECOMP_VIDEO_WIDESCREEN: q.get('widescreen') === '0' ? '0' : '1',
   });
   // ?env=K=V,K=V: further switches, as on a native command line (e.g. DAH_POSLOG=1)
   for (const kv of (q.get('env') || '').split(',').filter(Boolean)) {
