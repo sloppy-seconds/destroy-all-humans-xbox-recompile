@@ -43,7 +43,9 @@
  * <xbox/xboxrecomp.h> -> xbox_memory_layout.h -> platform/xbox_winnt.h, so
  * BOOL/LONG/HANDLE/WINAPI all exist without windows.h. */
 #include <signal.h>
+#if !defined(__EMSCRIPTEN__)   /* wasm (tools/wasm_boot_build.sh): no host stack walk */
 #include <execinfo.h>   /* backtrace: the fatal fault path needs a host stack walk */
+#endif
 
 /* Optional hook from src/dah_gpu_draw.c. Weak so a build without the GPU draw
  * path still links; the address is NULL when it is absent. The declaration is
@@ -482,7 +484,7 @@ static int mmio_site_gate(uint32_t va, uintptr_t rip)
  */
 static void dump_guest_ptr(const char *name, uint32_t v)
 {
-    if (!g_xbox_mem_offset)
+    if (!xbox_MemoryLayoutReady())   /* not the offset: 0 in a wasm build */
         return;
     if (!((v >= 0x00010000u && v <= 0x03FEF000u) ||
           (v >= 0x80000000u && v <= 0x83FF0000u)))
@@ -521,6 +523,7 @@ static void report_fault(int sig, void *rip, uintptr_t fault, siginfo_t *si,
      * this is the only thing that says where we are. RIP alone is a bare address
      * with no frame, which is useless for a fault at a small offset from NULL.
      * This path is fatal either way, so the cost of unwinding is irrelevant. */
+#if !defined(__EMSCRIPTEN__)
     {
         void *bt[64];
         int n = backtrace(bt, (int)(sizeof bt / sizeof *bt));
@@ -529,6 +532,7 @@ static void report_fault(int sig, void *rip, uintptr_t fault, siginfo_t *si,
             backtrace_symbols_fd(bt, n, 2);
         }
     }
+#endif
     /* The backtrace says "inside the NVIDIA driver"; only the GPU path knows
      * which batch was in flight when it faulted. */
     if (dah_gpu_draw_describe)

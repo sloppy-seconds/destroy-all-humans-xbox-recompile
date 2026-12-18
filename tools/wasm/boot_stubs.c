@@ -1,0 +1,154 @@
+/* The host front ends the headless wasm build leaves out (tools/wasm_boot_build.sh,
+ * issue 052), and what each answers. Every answer is the one a native *headless*
+ * run gets (RECOMP_HEADLESS=1, no window, no GPU draw path), so the game sees the
+ * same thing in both.
+ *
+ *   SDL3 audio out (apu_sdl3.c)     the dummy device a headless native run opens:
+ *                                   48 kHz stereo s16, the same buffer size and
+ *                                   count, drained one device buffer per period
+ *                                   against the wall clock
+ *   SDL3 GPU window (dah_gpu_sdl3.c) not started: DAH_GPU_SDL3 is unset headless,
+ *                                   so start returns at once and the guest runs on
+ *                                   the calling thread; dah_gpu_flips stays 0
+ *   intro movie (dah_intro.c)       not played: RECOMP_HEADLESS skips it
+ *   SDL3 pads (xinput_sdl3.c)       no pad open: port 0 is the keyboard's, as
+ *                                   natively (RECOMP_KEYBOARD, no window to type
+ *                                   into), the others absent; a route (DAH_ROUTE)
+ *                                   drives input as natively
+ *   sysinfo (win32_compat.c)        4 GB free: MmQueryStatistics then reports
+ *                                   TotalPhysicalPages / 2, as on any native host
+ *                                   with more than 64 MB free
+ */
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <time.h>
+#include <pthread.h>
+#include <sys/sysinfo.h>
+
+/* ── audio: SDL3's dummy device ─────────────────────────────────────────── */
+
+#define SDLA_SAMPLE_RATE 48000
+static pthread_mutex_t s_audio = PTHREAD_MUTEX_INITIALIZER;
+static int s_audio_on, s_buf_samples = 512, s_num_bufs = 4, s_frames_written, s_dry;
+static unsigned s_underruns;
+static uint64_t s_queued_total, s_pulled_total;   /* sample frames */
+static int64_t s_next_pull_us, s_period_us;
+
+static int64_t now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static int env_int(const char *name, int def, int lo, int hi)
+{
+    const char *e = getenv(name);
+    int v = e ? atoi(e) : def;
+    return v < lo || v > hi ? def : v;
+}
+
+/* The device pulls one buffer each period, whatever the stream holds: a short
+ * stream is padded with silence and the shortfall is not owed later. */
+static void audio_advance(void)
+{
+    int64_t t = now_us();
+    while (t >= s_next_pull_us) {
+        uint64_t avail = s_queued_total - s_pulled_total;
+        s_pulled_total += avail < (uint64_t)s_buf_samples ? avail : (uint64_t)s_buf_samples;
+        s_next_pull_us += s_period_us;
+    }
+}
+
+int xa2_init(void)
+{
+    if (s_audio_on) return 1;
+    s_buf_samples = env_int("RECOMP_AUDIO_BUF_SAMPLES", 512, 128, 4096);
+    s_num_bufs = env_int("RECOMP_AUDIO_BUF_COUNT", 4, 2, 8);
+    s_period_us = (int64_t)s_buf_samples * 1000000 / SDLA_SAMPLE_RATE;
+    s_next_pull_us = now_us() + s_period_us;
+    s_audio_on = 1;
+    fprintf(stderr, "[SDL3] audio initialized: driver dummy (wasm: %d Hz stereo 16-bit,"
+                    " %d x %d-sample buffers) [silent: no device output]\n",
+            SDLA_SAMPLE_RATE, s_num_bufs, s_buf_samples);
+    return 1;
+}
+void xa2_shutdown(void) { s_audio_on = 0; }
+int xa2_is_active(void) { return s_audio_on; }
+int xa2_submit_samples(const int16_t *samples, int num_samples)
+{
+    (void)samples;
+    if (!s_audio_on || num_samples <= 0) return 0;
+    pthread_mutex_lock(&s_audio);
+    audio_advance();
+    s_queued_total += (uint64_t)num_samples;
+    s_frames_written++;
+    pthread_mutex_unlock(&s_audio);
+    return 1;
+}
+int xa2_get_buffer_size(void) { return s_buf_samples; }
+int xa2_get_buffer_count(void) { return s_num_bufs; }
+int xa2_queued_samples(void)
+{
+    uint64_t q;
+    if (!s_audio_on) return 0;
+    pthread_mutex_lock(&s_audio);
+    audio_advance();
+    q = s_queued_total - s_pulled_total;
+    if (q == 0 && s_frames_written > 0) {
+        if (!s_dry) { s_dry = 1; s_underruns++; }
+    } else {
+        s_dry = 0;
+    }
+    pthread_mutex_unlock(&s_audio);
+    return (int)q;
+}
+void xa2_expect_drain(void) { s_dry = 1; }
+unsigned xa2_underruns(void) { return s_underruns; }
+uint64_t xa2_samples_played(void)
+{
+    uint64_t p;
+    if (!s_audio_on) return 0;
+    pthread_mutex_lock(&s_audio);
+    audio_advance();
+    p = s_pulled_total;
+    pthread_mutex_unlock(&s_audio);
+    return p;
+}
+
+/* ── GPU window, intro ──────────────────────────────────────────────────── */
+
+unsigned long dah_gpu_flips;
+void dah_gpu_sdl3_after_layout(void) {}
+void dah_gpu_sdl3_start(void) {}
+int dah_gpu_sdl3_run_main(int (*guest_main)(void)) { return guest_main(); }
+int dah_intro_run(void) { return 0; }
+
+/* ── pads ───────────────────────────────────────────────────────────────── */
+
+#include "xbox_winnt.h"
+#include "xinput_xbox.h"
+#ifndef ERROR_DEVICE_NOT_CONNECTED
+#define ERROR_DEVICE_NOT_CONNECTED 0x48F
+#endif
+/* xinput_sdl3.c with no pad open: port 0 falls back to the keyboard. */
+int xbox_InputKeyboardPoll(XBOX_INPUT_STATE *out);
+DWORD xbox_InputGetState(DWORD port, XBOX_INPUT_STATE *state)
+{
+    if (port >= 4 || !state) return ERROR_DEVICE_NOT_CONNECTED;
+    if (port == 0 && xbox_InputKeyboardPoll(state)) return 0;
+    return ERROR_DEVICE_NOT_CONNECTED;
+}
+
+/* ── host memory ────────────────────────────────────────────────────────── */
+
+int sysinfo(struct sysinfo *si)
+{
+    memset(si, 0, sizeof *si);
+    si->totalram = 0xFFFFFFFFul;
+    si->freeram = 0xFFFFFFFFul;
+    si->mem_unit = 1;
+    return 0;
+}

@@ -219,3 +219,68 @@ protection. Options, none tried: the lifted stores are all `MEMn(addr) = v`, so 
 wasm-only store macro for aperture addresses would see every write in order; or find
 which register writes the farm load actually needs (the hook's statistics on a native
 run) before building anything.
+
+### The runtime: the game boots in wasm (052, 2026-12-18)
+
+`tools/wasm_boot_build.sh` builds the whole native runtime (kernel, NV2A and APU models,
+DirectSound, the game's lifted `gen/`, our `src/`) with emcc into one module;
+`tools/wasm_boot_run.sh <outdir> [secs] [route]` runs it headless in node with the
+variables `tools/verify_readable.sh` gives the native build, a scratch copy of the saves
+and the disc folder (`DAH_GAME_DISC`). `NATIVE=1` runs `build/dah_recomp` the same way.
+
+**Memory.** One 4 GB module (`INITIAL_MEMORY = MAXIMUM_MEMORY = 4294901760`: exactly
+4 GB overflows the JS length to 0), `GLOBAL_BASE = 0x84000000`. Guest VA is the wasm
+address: RAM at 0, the contiguous window at `0x80000000`, the NV2A/MCPX/flash apertures
+at their own VAs; the module lives above `0x84000000`. The 28 RAM mirrors (`& 0x3FFFFFF`)
+and the tiled aperture (`- 0x70000000`) are folded by address in `xbox_wasm.h`, which
+`kernel_bridge.c`'s pointer macros also use; anything else faults by name. Because RAM is
+at address 0, the base pointer is NULL by construction: `xbox_MemoryLayoutReady()`
+replaces the tests that meant "mapped yet" (one of them, in the APU's DSP doorbell poll,
+had stopped the boot at DirectSound with no message).
+
+**Device traps become calls.** `tools/wasm/memops.py` rewrites every `MEMn` access in a
+copy of `gen/` into `LD_MEMn`/`ST_MEMn` (149,081 loads, 73,960 stores);
+`tools/wasm/xbox_wasm_memops.h` sends an address at or above `0xFD000000` to
+`xbox_wasm_mmio_read/write(va, value, size)`, which applies what the native page trap
+applies, page for page: NV2A writes to the model except the PFIFO `DMA_PUT/GET` page and
+pages `xbox_Nv2aRegCommitWrite` opened; the APU's trapped range read and written through
+`mcpx_apu_mmio_*` (8-byte accesses split, the VP page's reads plain); the AC'97
+bus-master page as `ac97_posix_wr` applies it. Everything below `0xFD000000` is a plain
+access. Host front ends are stubbed in `tools/wasm/boot_stubs.c`, each against the native
+headless run's behaviour: audio is SDL's dummy driver (one buffer per period on the
+clock), no window, pad 0 from the route.
+
+**Threads** are wasm pthreads (`-pthread -sPROXY_TO_PTHREAD`, pool of 64); the guest's
+threads, the NV2A ack thread and the APU frame thread run as they do natively. Measured
+2026-12-18: 71 host threads, ~1 GB RSS, 130% CPU.
+
+**First run.** On `tools/routes/farm_from_title.txt` the module boots, creates the D3D
+device, starts the APU, plays the front end and opens `d:\blocks\sites\farm\farm.dir`,
+`resident.pkg`, `stream.pkg`, `discard.pkg` (run4: 360 s window, route finished at loop
+2988; no `Warning:` line, no fault).
+
+**The hand-over at the switch equals native** (2026-12-18). `RECOMP_DUMP_ON_OPEN=farm.dir=<prefix>`
+(kernel, both builds) writes guest RAM and the contiguous window at the first open of
+`farm.dir`; `tools/wasm/cmp_dumps.py <a> <b>` reads 044's hand-over from two dumps and
+diffs `.data`. On `farm_from_title.txt` (wasm 420 s window, native 330 s; both opened
+`farm.dir` after route step 21):
+
+| | native vs native (control) | native vs wasm |
+|---|---|---|
+| progress store (57 keys, 6 F32, 0 S32, 1 Str: crc, flag, value) | identical | identical |
+| pending block: warm group `t1_entry_xbox`, path `blocks\sites\farm` (+0x50C, +0x750) | identical | identical |
+| `.data` words differing (of 69,349) | 35 | 33 |
+
+The `.data` differences are the same kinds in both columns: timers, frame and
+allocation counters, list links, heap pointers. Of the 12 addresses that differ only
+against wasm:
+- four are the time-zone name the kernel answers `ExQueryNonVolatileSetting` with,
+  from the host's `tzname`: glibc says `AEST`, emscripten's libc names zones by offset
+  (`UTC+10`, cut to 4). The bias (`tm_gmtoff`) is the same. A host difference in a
+  display string, not game state;
+- one is a heap pointer `0x1000` lower. The first worker thread (`0x0B3F79`) makes a
+  288-byte allocation when it starts; in wasm it starts before the main thread's 1 MB
+  `NtAllocateVirtualMemory`, in both native runs after. This is a race between two of
+  the game's threads that the host scheduler decides in either build, and every later
+  heap block moves by one page;
+- the rest are counters and pointers of the kinds above.

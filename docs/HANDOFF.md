@@ -1,4 +1,4 @@
-# Current state (2026-12-17)
+# Current state (2026-12-18)
 
 **Start with `issues/`.** That folder is the list of what is needed — one `.md` per
 issue, with epics, the format and the definition-of-done standard in
@@ -23,6 +23,23 @@ nothing from `/var/tmp` committed.
 - **HUD (040, taken over):** the blips use the script's `SetColourBlips*` colours (read
   from `0x5FF90`/`0xF8800`); the parked invented colours are dropped. The blip value is
   the energy meter, producer unported (row 5). Next: the right-hand green bar.
+
+## The game runs in wasm and loads the farm (issue 052, 2026-12-18)
+
+- **`tools/wasm_boot_build.sh`** compiles the whole native runtime and the lifted game to
+  one wasm module; **`tools/wasm_boot_run.sh <out> [secs] [route]`** runs it in node,
+  headless, on a route (`NATIVE=1`: the same run on `build/dah_recomp`). Guest VA is the
+  wasm address; device traps are direct calls (`tools/wasm/memops.py` rewrites `gen/`'s
+  `MEMn`); details and measurements in `docs/physics-step-plan.md` § "The runtime: the
+  game boots in wasm".
+- On `farm_from_title.txt` it boots, draws the front end (CPU rasteriser), loads the
+  save and opens the farm's blocks. The hand-over at the switch (progress store, warm
+  group, block path) is **byte-identical to native**; `.data` differs no more than two
+  native runs do (`tools/wasm/cmp_dumps.py`, `RECOMP_DUMP_ON_OPEN`).
+- Submodule branch **`feat/wasm-runtime`** (local only, like the others).
+- 045 and 050 closed as superseded. **Next: 042**, Crypto's step from the wasm game.
+- Speed: about the native headless run's pace with the CPU rasteriser: the route's 2988
+  loops took ~360 s in node, ~330 s native (one machine, other runs alongside).
 
 ## The farm from the disc (epic 043): entry found, collision traced, wasm link test (2026-12-17)
 
@@ -63,46 +80,6 @@ velocity in a physics body; the character's position is copied back from that bo
 chain found by gdb; issue 006 (replace `body.ts`) now waits on it. It is Havok 2.x's
 character proxy (276 routines, 67 KB under the step); the phased plan is
 `docs/physics-step-plan.md`.
-
-## Movement
-
-The state machine is **closed**: all seven handlers ported plus `movement_put_away` and
-`movement_shutdown`. State table static at `0x00247598`, seven records of
-`{ crc, 0, handler, 0 }`. `0x0004F5C0` is the thrust band updater (four bands at
-0.25/0.5/0.75, a different clip per band on animation channel 3); `0x00050690` is the
-constructor and confirms the fsm is 0x18 bytes, so `+0xD8`/`+0xDC` are its own
-`current`/`pending` and the next real field is `+0xE4`.
-
-Beyond that, three states:
-
-- **`0x00051680`** — **written, and checked by running on it.** The owner's message
-  handler: slot `+0x58` of vtable `0x00229C48`, no direct callers, and **this is what
-  drives `0x00051270`** — nothing else reaches it, direct or through a vtable. Four
-  message kinds, all decoded with the title's own hash: `simulate` (blend, fsm pump,
-  `0x51270`, post `Recharge`), `presimulate`, `collide` (knockdown damage and the landing
-  sound), and a property set where `jetpack` + `on` is what asks for a jump. Shadow
-  declined: it posts messages, plays sounds and applies damage, so running it twice per
-  frame is a different game, not a comparison. `issues/003`.
-- **`0x00051270`** — written, provably live, **not verified**. Blocked twice over: it
-  reads state outside guest RAM (identical code disagrees with itself 23% of the time),
-  and readable-on-a-COW-copy crashes at the first comparison while lifted-on-copy
-  survives. `issues/001` has the four-quadrant localisation.
-- **`0x0004FC30`** — **fully briefed, not ported.** `issues/002` carries measured
-  type-record constants, both drain gates, the clock source, `E` identified as
-  `max(min(a,b), c)` floored at zero, all 13 FPU branches decoded with their masks, and
-  every callee named with its convention. Read it before starting; the port is the last
-  step, not the first.
-
-That is all nine movement roots read except `0x00050690`, the constructor, which `issues/005`
-leaves unported on purpose.
-
-**`lea ecx,[reg+d]` versus `mov ecx,[reg+d]` is a bug class of its own.** Three of them in
-the first draft of `0x51680`, none visible on the page, all caught only by a segfault at
-loop 2210. An **embedded** sub-object's `this` is the field's *address* and the field
-itself holds the vtable (the message list at `owner+0x8C`, the sub-object at
-`vehicle+0xC0`); a pointer field's `this` is the *value* read out of it (the audio object
-at `[[[owner+4]+0x38]+0x28]`). The disassembly names the same register either way, so
-there is nothing to pattern-match — read the addressing mode.
 
 ## Things that turned out to be different from what was written here
 

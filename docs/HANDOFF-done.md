@@ -758,3 +758,44 @@ speed-band table in the character type record (`+0x2E8`), driven by `locomotion_
 "walk starts no clip" finding was a trace bug (the `N` line printed the wrong argument;
 fixed, the clip is now `c`). Details and what is deliberately not modelled: `issues/007`
 "RESOLVED".
+
+## Movement (snapshot moved 2026-12-18)
+
+The state machine is **closed**: all seven handlers ported plus `movement_put_away` and
+`movement_shutdown`. State table static at `0x00247598`, seven records of
+`{ crc, 0, handler, 0 }`. `0x0004F5C0` is the thrust band updater (four bands at
+0.25/0.5/0.75, a different clip per band on animation channel 3); `0x00050690` is the
+constructor and confirms the fsm is 0x18 bytes, so `+0xD8`/`+0xDC` are its own
+`current`/`pending` and the next real field is `+0xE4`.
+
+Beyond that, three states:
+
+- **`0x00051680`** — **written, and checked by running on it.** The owner's message
+  handler: slot `+0x58` of vtable `0x00229C48`, no direct callers, and **this is what
+  drives `0x00051270`** — nothing else reaches it, direct or through a vtable. Four
+  message kinds, all decoded with the title's own hash: `simulate` (blend, fsm pump,
+  `0x51270`, post `Recharge`), `presimulate`, `collide` (knockdown damage and the landing
+  sound), and a property set where `jetpack` + `on` is what asks for a jump. Shadow
+  declined: it posts messages, plays sounds and applies damage, so running it twice per
+  frame is a different game, not a comparison. `issues/003`.
+- **`0x00051270`** — written, provably live, **not verified**. Blocked twice over: it
+  reads state outside guest RAM (identical code disagrees with itself 23% of the time),
+  and readable-on-a-COW-copy crashes at the first comparison while lifted-on-copy
+  survives. `issues/001` has the four-quadrant localisation.
+- **`0x0004FC30`** — **fully briefed, not ported.** `issues/002` carries measured
+  type-record constants, both drain gates, the clock source, `E` identified as
+  `max(min(a,b), c)` floored at zero, all 13 FPU branches decoded with their masks, and
+  every callee named with its convention. Read it before starting; the port is the last
+  step, not the first.
+
+That is all nine movement roots read except `0x00050690`, the constructor, which `issues/005`
+leaves unported on purpose.
+
+**`lea ecx,[reg+d]` versus `mov ecx,[reg+d]` is a bug class of its own.** Three of them in
+the first draft of `0x51680`, none visible on the page, all caught only by a segfault at
+loop 2210. An **embedded** sub-object's `this` is the field's *address* and the field
+itself holds the vtable (the message list at `owner+0x8C`, the sub-object at
+`vehicle+0xC0`); a pointer field's `this` is the *value* read out of it (the audio object
+at `[[[owner+4]+0x38]+0x28]`). The disassembly names the same register either way, so
+there is nothing to pattern-match — read the addressing mode.
+
