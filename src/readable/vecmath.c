@@ -1266,3 +1266,41 @@ void vecmath_glue_vec3_track_sample(void)
 }
 
 int vecmath_writes_arg1_vec3(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(1), sizeof(Vec3)); }
+
+/* 0x000CCDC0: the inverse of vec3_key_unpack. The three vec3s (arguments 0-2)
+ * become the key's value, slope in and slope out, each component multiplied by
+ * 1000 (the float at 0x00230330; the key unit is 0.001) as a single-precision
+ * product, then truncated toward zero. The tick is not touched. Returns the
+ * last truncation (the slope-out z). */
+#define VEC3_KEY_SCALE_VA 0x00230330u   /* 1000.0f */
+
+static int32_t vec3_pack_part(int16_t out[3], const float v[3], float scale)
+{
+    int32_t last = 0;
+    for (int i = 0; i < 3; i++) {
+        last = truncate_to_int(v[i] * scale);
+        out[i] = (int16_t)(uint16_t)last;   /* the low 16 bits */
+    }
+    return last;
+}
+
+static int32_t vec3_key_pack(Vec3Key *k, const float *value, const float *slope_in,
+                             const float *slope_out)
+{
+    const float scale = *GUEST(const float, VEC3_KEY_SCALE_VA);
+    vec3_pack_part(k->value, value, scale);
+    vec3_pack_part(k->slope_in, slope_in, scale);
+    return vec3_pack_part(k->slope_out, slope_out, scale);
+}
+
+void vecmath_glue_vec3_key_pack(void)
+{
+    /* eax ends up holding the last truncation, as the original leaves it. */
+    g_eax = (uint32_t)vec3_key_pack(GUEST(Vec3Key, g_ecx),
+                                    GUEST(const float, guest_arg(0)),
+                                    GUEST(const float, guest_arg(1)),
+                                    GUEST(const float, guest_arg(2)));
+    guest_return(12);
+}
+
+int vecmath_writes_vec3_key(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(Vec3Key)); }

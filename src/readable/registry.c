@@ -475,6 +475,7 @@ void animation_glue_sampler_block_rearm(void); int animation_writes_sampler_bloc
 void anim_glue_step_track_sample(void); void anim_glue_curve_track_sample(void); int anim_writes_arg1_word(GuestRange *, int);
 void animation_glue_clip_key_range(void); int animation_writes_clip_key_range(GuestRange *, int);
 void sub_000CD0B0(void); void vecmath_glue_vec3_track_sample(void); int vecmath_writes_arg1_vec3(GuestRange *, int);
+void sub_000CCDC0(void); void vecmath_glue_vec3_key_pack(void); int vecmath_writes_vec3_key(GuestRange *, int);
 void sub_000CE9E0(void); void anim_glue_texture_anim_eval(void); int anim_writes_texture_anim_eval(GuestRange *, int);
 void sub_000933E0(void); void anim_glue_texture_anim_player_update(void); int anim_writes_texture_anim_player_update(GuestRange *, int);
 void sub_000A5600(void); void sub_0008C290(void); void sub_000A56C0(void); void sub_000A56F0(void); void sub_0003F8D0(void);
@@ -1305,6 +1306,7 @@ void sub_00070840(void);
 void lists_glue_list_60_find(void);
 void sub_000D7CB0(void);
 void geometry_glue_cubic_d7cb0(void);
+void sub_0005BE40(void); void geometry_glue_tween_advance(void); int geometry_writes_tween_advance(GuestRange *, int);
 void sub_000FBD60(void);
 void lists_glue_list_44_find_2c(void);
 void sub_00021380(void);
@@ -1721,6 +1723,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000CF080u, "curve_block_sample", sub_000CF080, animation_glue_curve_block_sample, RET_VOID, animation_writes_curve_block_sample },
     { 0x000CDF40u, "curve_track_sample", sub_000CDF40, anim_glue_curve_track_sample, RET_INT, anim_writes_arg1_word },
     { 0x000CD0B0u, "vec3_track_sample", sub_000CD0B0, vecmath_glue_vec3_track_sample, RET_INT, vecmath_writes_arg1_vec3 },
+    { 0x000CCDC0u, "vec3_key_pack", sub_000CCDC0, vecmath_glue_vec3_key_pack, RET_INT, vecmath_writes_vec3_key },
     { 0x000CE9E0u, "texture_anim_eval", sub_000CE9E0, anim_glue_texture_anim_eval, RET_VOID, anim_writes_texture_anim_eval },
     { 0x000933E0u, "texture_anim_player_update", sub_000933E0, anim_glue_texture_anim_player_update, RET_VOID, anim_writes_texture_anim_player_update },
     { 0x000A5600u, "pk_is_kind", sub_000A5600, abilities_glue_pk_is_kind, RET_INT, abilities_writes_none },
@@ -2222,6 +2225,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0011EEA0u, "reset_114b", sub_0011EEA0, classes_glue_reset_114b, RET_INT, classes_writes_ecx_114_20 },
     { 0x00070840u, "list_60_find", sub_00070840, lists_glue_list_60_find, RET_INT, leaves_writes_none },
     { 0x000D7CB0u, "cubic_d7cb0", sub_000D7CB0, geometry_glue_cubic_d7cb0, RET_ST0, leaves_writes_none },
+    { 0x0005BE40u, "tween_advance", sub_0005BE40, geometry_glue_tween_advance, RET_INT, geometry_writes_tween_advance },
     { 0x000FBD60u, "list_44_find_2c", sub_000FBD60, lists_glue_list_44_find_2c, RET_INT, leaves_writes_none },
     { 0x00021380u, "wrap_21380", sub_00021380, geometry_glue_wrap_21380, RET_ST0, leaves_writes_none },
     { 0x000E33D0u, "hash_insert", sub_000E33D0, arrays_glue_hash_insert, RET_INT, arrays_writes_hash_insert },

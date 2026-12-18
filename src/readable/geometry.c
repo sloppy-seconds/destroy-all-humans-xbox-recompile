@@ -732,6 +732,61 @@ void geometry_glue_cubic_d7cb0(void)
     guest_return_st0(r);
 }
 
+/* 0x0005BE40: advance a tween by one step, and set its value from the eased
+ * progress.
+ *     progress = step * rate + progress                  (x87, rounded each step)
+ * While progress < 1 (a NaN counts as short of 1, as the x87 compare has it):
+ *     value = (1 - e) * from + e * to,  e = the cubic ease at progress
+ * Once progress reaches 1 the tween has ended: progress = 1 and value = from =
+ * to. Returns the new progress, which the glue leaves in the step's slot. */
+typedef struct {
+    uint32_t ease_va;       /* +0x00 the Cubic that eases the progress (0xD7CB0's object) */
+    float from;             /* +0x04 the value at progress 0; set to `to` when the tween ends */
+    float value;            /* +0x08 the value the tween produces */
+    float to;               /* +0x0C the value at progress 1 */
+    float progress;         /* +0x10 0 to 1; the raw sum is stored here before the end test */
+    float rate;             /* +0x14 progress per unit of step */
+} Tween;
+_Static_assert(offsetof(Tween, rate) == 0x14, "Tween layout");
+
+static float tween_advance(Tween *t, float step)
+{
+    float progress = (float)x87_add(x87_mul(step, t->rate), t->progress);
+    t->progress = progress;
+    if (!(progress >= CONST_225C28_F)) {
+        double e = cubic_d7cb0(GUEST(Cubic, t->ease_va), progress);
+        double a = x87_mul(x87_sub(CONST_225C28_F, e), t->from);
+        double b = x87_mul(e, t->to);
+        t->value = (float)x87_add(a, b);
+    } else {
+        t->progress = CONST_225C28_F;
+        t->value = t->to;
+        t->from = t->to;
+    }
+    return progress;
+}
+
+/* The glue keeps two residues the lifted code leaves: the step's argument slot
+ * holds the new progress, and eax holds that float's bits in its high half and
+ * the status word of the compare with 1.0 in the low half. Nothing returns in
+ * ST0 or eax, and the callers reload what they need. */
+void geometry_glue_tween_advance(void)
+{
+    uint32_t bits;
+    float progress = tween_advance(GUEST(Tween, g_ecx), *GUEST(float, g_esp + 4u));
+    memcpy(&bits, &progress, sizeof bits);
+    *GUEST(float, g_esp + 4u) = progress;
+    x87_compare(progress, CONST_225C28_F);
+    g_eax = (bits & 0xFFFF0000u) | x87_status_word();
+    guest_return(4);
+}
+
+int geometry_writes_tween_advance(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(Tween));
+    return add_write_range(out, max, n, g_esp + 4u, 4);
+}
+
 /* 0x00021380: wrap x against a bound K by a period P (0x002276E0 and
  * 0x00245208): while x < K add P, then while x > K subtract P (a NaN
  * passes through). x87, rounded each step. *status = the last compare's
