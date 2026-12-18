@@ -370,7 +370,15 @@ static int atest_emit(char **pp, char *end, const DahRcGlsl *o)
     case 0x206: op = "ge"; break;
     default:    return 1;
     }
-    if (op[0] == 'e')
+    if (o->a2c && (op[0] == 'g' || op[0] == '>')) {
+        /* Alpha to coverage: the edge where alpha crosses the reference, one pixel
+         * wide (fwidth), becomes the share of samples covered, so a cut-out edge is
+         * antialiased like a polygon edge; what the test would discard still is. */
+        p = ddg_emit(p, end,
+                     "{ float a2c = FC.a * 255.0 - %s;\n"
+                     "  FC.a = clamp(a2c / max(fwidth(FC.a * 255.0), 1e-3) + 0.5, 0.0, 1.0);\n"
+                     "  if (FC.a <= 0.0) discard; }\n", ref);
+    } else if (op[0] == 'e')
         p = ddg_emit(p, end, "if (!(abs(FC.a * 255.0 - %s) < 0.5)) discard;\n", ref);
     else if (op[0] == 'n')
         p = ddg_emit(p, end, "if ((abs(FC.a * 255.0 - %s) < 0.5)) discard;\n", ref);

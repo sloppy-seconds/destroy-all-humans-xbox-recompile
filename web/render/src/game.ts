@@ -36,6 +36,8 @@ addEventListener("keydown", (e) => {
   if (e.code === "F2") { document.body.classList.toggle("showlog"); e.preventDefault(); }
   // F3: the saves this browser keeps, as a zip (the static page; the dev server's are a scratch copy)
   if (e.code === "F3" && game) { game.exportSaves(); e.preventDefault(); }
+  // F4: with ?texdump=1, every texture seen so far as <name>.png (a texture pack's names)
+  if (e.code === "F4" && game) { game.exportTextures(); e.preventDefault(); }
 });
 
 const route = q.get("route") ?? "";
@@ -46,7 +48,7 @@ const widescreen = q.get("widescreen") !== "0";
 if (widescreen) document.body.classList.add("widescreen");
 // the picture switches (tools/wasm/web_pre.js), passed on as given
 const picture: Record<string, string> = {};
-for (const k of ["present", "enhance", "scale", "msaa", "aniso", "trilinear"]) { const v = q.get(k); if (v !== null) picture[k] = v; }
+for (const k of ["present", "enhance", "scale", "msaa", "aniso", "trilinear", "a2c", "fxaa", "cas", "texdump"]) { const v = q.get(k); if (v !== null) picture[k] = v; }
 let game: WasmGame | null = null;
 // frames from the GPU (launch): shown as they come, the compositor takes the latest at its vsync
 let gpuSize = "";
@@ -54,20 +56,41 @@ function launch(files?: LocalFiles): void {
   game = WasmGame.start(route, { keys: q.get("keys") !== "0", env: q.get("env") ?? "", draw, widescreen, picture, files });
   if (!game) { log("[PAGE] the game cannot run here: the page is not cross-origin isolated (needs HTTPS or localhost)"); return; }
   game.onLog = log;
-  if (bctx) game.onBitmap = (b) => {
+  if (bctx) game.onBitmap = (b, seq) => {
+    if (report && shotSeq.has(seq)) {
+      shadowCv.width = b.width; shadowCv.height = b.height;
+      shadowCtx.drawImage(b, 0, 0);
+      pending.push(`[SHOTSEQ] seq=${seq} gl ${shadowCv.toDataURL("image/png")}`);
+    }
     gpuSize = `${b.width}x${b.height}`;
     bctx.transferFromImageBitmap(b);
     shown++;
     flips.push(performance.now());
   };
-  game.onSavesZip = (zip, count) => {
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(zip);
-    a.download = "destroy-all-humans-saves.zip";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
-    log(`[PAGE] saves downloaded: ${count} files`);
-  };
+  game.onSavesZip = (zip, count) => { download(zip, "destroy-all-humans-saves.zip"); log(`[PAGE] saves downloaded: ${count} files`); };
+  game.onTexZip = (zip, count) => { download(zip, "destroy-all-humans-textures.zip"); log(`[PAGE] textures downloaded: ${count} PNGs`); };
+}
+
+function download(blob: Blob, name: string): void {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+}
+// A texture pack: a folder of <name>.png (names from ?texdump=1's zip), decoded here.
+let packFiles: File[] = [];
+async function decodePack(files: File[]): Promise<[string, number, number, Uint8Array][]> {
+  const out: [string, number, number, Uint8Array][] = [];
+  for (const f of files) {
+    const b = await createImageBitmap(f);
+    const cv = new OffscreenCanvas(b.width, b.height);
+    const c = cv.getContext("2d")!;
+    c.drawImage(b, 0, 0);
+    out.push([f.name.slice(0, 16).toLowerCase(), b.width, b.height, new Uint8Array(c.getImageData(0, 0, b.width, b.height).data.buffer)]);
+    b.close();
+  }
+  return out;
 }
 
 // Where the disc comes from: the dev server when it serves one (web/render/vite.config.ts
@@ -110,7 +133,15 @@ function pickState(): void {
   chosen = { ...chosen, saves: files.map((f) => [savePath(f), f] as [string, File]) };
   pickState();
 };
-document.getElementById("pick-go")!.onclick = () => {
+(document.getElementById("in-pack") as HTMLInputElement).onchange = (e) => {
+  packFiles = [...((e.target as HTMLInputElement).files ?? [])].filter((f) => /^[0-9a-f]{16}\.png$/i.test(f.name));
+  document.getElementById("pick-pack")!.textContent = `Texture pack: ${packFiles.length} replacements`;
+};
+document.getElementById("pick-go")!.onclick = async () => {
+  if (packFiles.length) {
+    document.getElementById("pick-pack")!.textContent = `Texture pack: decoding ${packFiles.length} PNGs…`;
+    chosen = { ...chosen, pack: await decodePack(packFiles) };
+  }
   document.body.classList.remove("picking");
   launch(chosen);
 };
@@ -150,18 +181,25 @@ if (report && sound && capture.length === 2 && capture.every((v) => v > 0)) {
 
 // the last frame shown, and the frame rate over the last second
 let shown = 0;
-let image: ImageData | null = null;
+let mainImage: ImageData | null = null;
+// RECOMP_PB_SHADOW_CPU=1 with ?shotseq: the CPU rasteriser also draws every frame into
+// guest memory, so at each listed seq the page keeps both pictures of that one flip:
+// "[SHOTSEQ] seq=n gl" (the GPU's bitmap) and "seq=n cpu" (guest memory)
+const shadowCv = document.createElement("canvas");
+const shadowCtx = shadowCv.getContext("2d")!;
+const shotCpuDone = new Set<number>();
 const flips: number[] = [];
 
 /** copy the finished surface to the canvas: X8R8G8B8 is B G R X in memory, R5G6B5 is
  *  little-endian 16-bit; with `aa` 2 every other row is shown (the display's own
  *  downsample is a filter; rows are what the CPU path's window took, fb_present_sdl.c) */
-function present(f: GameFrame, mem: DataView): void {
+function present(f: GameFrame, mem: DataView, into = ctx): void {
   const rows = Math.floor(f.h / Math.max(1, f.aa));
   if (!f.w || !rows || (f.bpp !== 4 && f.bpp !== 2)) return;
-  if (!ctx) return;
-  if (canvas.width !== f.w || canvas.height !== rows) { canvas.width = f.w; canvas.height = rows; image = null; }
-  image ??= ctx.createImageData(f.w, rows);
+  if (!into) return;
+  const cv = into.canvas as HTMLCanvasElement;
+  if (cv.width !== f.w || cv.height !== rows) { cv.width = f.w; cv.height = rows; if (into === ctx) mainImage = null; }
+  const image = into === ctx ? (mainImage ??= into.createImageData(f.w, rows)) : into.createImageData(f.w, rows);
   const px = image.data;
   const src = new Uint8Array(mem.buffer);
   for (let y = 0; y < rows; y++) {
@@ -178,8 +216,12 @@ function present(f: GameFrame, mem: DataView): void {
       }
     }
   }
-  ctx.putImageData(image, 0, 0);
+  into.putImageData(image, 0, 0);
+  // ?report=1&shotseq=a,b,...: the frames with those seq values, exactly, for comparing
+  // the WebGL and CPU paths flip by flip (tools/wasm/frame_compare.py)
+  if (report && into === ctx && shotSeq.has(f.seq)) pending.push(`[SHOTSEQ] seq=${f.seq} ${canvas.toDataURL("image/png")}`);
 }
+const shotSeq = new Set((q.get("shotseq") ?? "").split(",").filter(Boolean).map(Number));
 
 // ?report=1 STATE lines carry "seq <n>": the frame block's seqlock, two per game flip, so the
 // game's own flip rate is the seq difference / 2 over the time difference.
@@ -196,6 +238,11 @@ function frame(t: number): void {
     if (sound && a && !soundStarted) { soundStarted = true; void sound.start(a.buffer, a.at); }
     const f = game.frame();
     const mem = game.memory;
+    if (gpuPresent && report && f && mem && shotSeq.has(f.seq) && !shotCpuDone.has(f.seq)) {
+      shotCpuDone.add(f.seq);
+      present(f, mem, shadowCtx);
+      pending.push(`[SHOTSEQ] seq=${f.seq} cpu ${shadowCv.toDataURL("image/png")}`);
+    }
     if (!gpuPresent && f && mem && f.seq !== shown) {
       shown = f.seq;
       flips.push(t);

@@ -45,6 +45,9 @@
  *   DAH_GPU_MIPS (on)       the title's own mip chains and SET_TEXTURE_FILTER
  *   DAH_GPU_TRILINEAR=1     chains made on the GPU for packed textures with none
  *   DAH_GPU_ANISO=2..16     anisotropic filtering where the filter is linear
+ *   DAH_GPU_FXAA=1, DAH_GPU_CAS=0..1  FXAA and sharpening in the present pass
+ *   DAH_GPU_A2C=1           with MSAA, alpha-tested draws (GREATER/GEQUAL, unblended)
+ *                           antialias their cut-out edges by alpha to coverage
  * The page (tools/wasm/web_pre.js) turns them on as tools/play.sh does.
  *
  * DAH_WEBGL_PRESENT=1: at each flip the finished frame goes to the page as an
@@ -66,6 +69,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <sys/stat.h>
 
 #include <emscripten.h>
 #include <GLES3/gl3.h>
@@ -95,7 +100,8 @@ static int s_check = -1, s_checked;
 } while (0)
 
 /* the switches above, read once in ready() */
-static int s_scale = 1, s_msaa = 1, s_mips = 1, s_tril, s_aniso, s_present, s_readback = 1;
+static int s_scale = 1, s_msaa = 1, s_mips = 1, s_tril, s_aniso, s_present, s_readback = 1, s_a2c;
+static float s_fxaa, s_cas;
 static int env_int(const char *k, int dflt)
 {
     const char *v = getenv(k);
@@ -227,6 +233,7 @@ static void copy_quad(GLuint tex, GLuint prog)
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_CULL_FACE);
+    glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glActiveTexture(GL_TEXTURE0);
     glBindSampler(0, 0);
@@ -495,6 +502,74 @@ static int s_tex_next;
 static uint32_t *s_argb;
 static size_t s_argb_cap;
 
+/* Texture packs (issue 024). A texture's name is its content: the hash of level 0's
+ * guest bytes with its format and size, 16 hex digits.
+ *   DAH_TEX_DUMP=1: each texture, decoded, to /texdump/<name>_<w>x<h>.rgba once (RGBA
+ *     bytes); the page downloads them as PNGs (tools/wasm/web_pre.js).
+ *   /texpack/<name>.rgba (u32 width, u32 height, RGBA bytes), written by the page
+ *     from a folder of <name>.png: used instead of the game's, at its own size, with
+ *     a full mip chain. */
+static uint64_t tex_name(const Tex *e)
+{
+    return e->hash ^ ((uint64_t)e->color << 52) ^ ((uint64_t)e->w << 26) ^ ((uint64_t)e->h << 13);
+}
+static int s_texdump = -1, s_texpack = -1;
+static unsigned long s_ndumped, s_npacked;
+
+static void tex_dump(const Tex *e, uint32_t w, uint32_t h, const void *rgba)
+{
+    static uint64_t *seen;
+    static size_t nseen;
+    uint64_t n = tex_name(e);
+    char path[96];
+    FILE *f;
+    for (size_t i = 0; i < nseen; i++)
+        if (seen[i] == n) return;
+    if (nseen % 1024 == 0) {
+        uint64_t *g = (uint64_t *)realloc(seen, (nseen + 1024) * sizeof *seen);
+        if (!g) return;
+        seen = g;
+    }
+    seen[nseen++] = n;
+    mkdir("/texdump", 0755);
+    snprintf(path, sizeof path, "/texdump/%016llx_%ux%u.rgba", (unsigned long long)n, w, h);
+    if ((f = fopen(path, "wb"))) {
+        fwrite(rgba, 4, (size_t)w * h, f);
+        fclose(f);
+        if (++s_ndumped % 100 == 1) LOG("texture dump: %lu so far (F4 downloads them)\n", s_ndumped);
+    }
+}
+
+/* The pack's replacement, if it has one: uploaded with a generated chain. */
+static int tex_from_pack(Tex *e)
+{
+    char path[64];
+    uint32_t wh[2];
+    uint8_t *px;
+    FILE *f;
+    snprintf(path, sizeof path, "/texpack/%016llx.rgba", (unsigned long long)tex_name(e));
+    if (!(f = fopen(path, "rb")))
+        return 0;
+    if (fread(wh, 4, 2, f) != 2 || !wh[0] || !wh[1] || wh[0] > 8192 || wh[1] > 8192
+        || !(px = (uint8_t *)malloc((size_t)wh[0] * wh[1] * 4))) {
+        fclose(f);
+        return 0;
+    }
+    if (fread(px, 4, (size_t)wh[0] * wh[1], f) != (size_t)wh[0] * wh[1]) {
+        free(px); fclose(f);
+        return 0;
+    }
+    fclose(f);
+    glBindTexture(GL_TEXTURE_2D, e->tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)wh[0], (GLsizei)wh[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
+    free(px);
+    if (++s_npacked % 50 == 1) LOG("texture pack: %lu replaced so far\n", s_npacked);
+    return 1;
+}
+
 static int tex_upload_(Tex *e, const Nv2aTexture *t);
 static int tex_upload(Tex *e, const Nv2aTexture *t)
 {
@@ -519,6 +594,16 @@ static int tex_upload_(Tex *e, const Nv2aTexture *t)
         uint32_t v = s_argb[i];
         s_argb[i] = ((v >> 16) & 0xFFu) | (v & 0xFF00u) | ((v & 0xFFu) << 16) | (v & 0xFF000000u);
     }
+    if (s_texdump < 0) s_texdump = env_int("DAH_TEX_DUMP", 0);
+    if (s_texdump)
+        tex_dump(e, t->width, t->height, s_argb);
+    if (s_texpack < 0) {
+        struct stat st;
+        s_texpack = stat("/texpack", &st) == 0;
+        if (s_texpack) LOG("texture pack: /texpack present, replacements on\n");
+    }
+    if (s_texpack && tex_from_pack(e))
+        return 1;
     glBindTexture(GL_TEXTURE_2D, e->tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)t->width, (GLsizei)t->height, 0, GL_RGBA,
@@ -566,6 +651,27 @@ static GLuint tex_for(const Nv2aTexture *t, const Surf *target)
         if (s && s != target && s->w == t->width && s->h == t->height) {
             resolve(s);
             return s->tex;
+        }
+        if (s_check >= 1) {
+            /* DAH_WEBGL_CHECK: a texture inside a render target that is not taken as
+             * that target (another size, an offset into it, or the target being drawn),
+             * once per address and size: what feedback the game does that this misses */
+            static uint64_t said[256];
+            static int nsaid;
+            for (int i = 0; i < SURF_MAX; i++) {
+                Surf *u = &s_surf[i];
+                uint64_t key = (uint64_t)t->offset << 24 ^ (uint64_t)t->width << 12 ^ t->height;
+                int k;
+                if (!u->tex || t->offset < u->va || t->offset >= u->va + u->w * 4 * u->h)
+                    continue;
+                for (k = 0; k < nsaid && said[k] != key; k++) {}
+                if (k < nsaid || nsaid == 256) break;
+                said[nsaid++] = key;
+                LOG("texture 0x%08X %ux%u fmt 0x%02X pitch %u inside target 0x%08X %ux%u (+%u bytes)%s at flip %lu\n",
+                    t->offset, t->width, t->height, t->color, t->pitch, u->va, u->w, u->h, t->offset - u->va,
+                    u == target ? ", the one being drawn" : "", s_frame);
+                break;
+            }
         }
     }
     if (!guest_bpp(t->color) && !d3d8_format_dxt_block_bytes(t->color))
@@ -818,6 +924,14 @@ static Entry *lookup(Entry *t, uint64_t key, int *found)
     return NULL;
 }
 
+/* Alpha to coverage for this draw: asked for, multisampled, a GREATER/GEQUAL test,
+ * not blended (a blended draw's alpha is its blend factor). */
+static int a2c_for(const Nv2aRenderState *rs)
+{
+    return s_a2c && s_msaa > 1 && rs && rs->alpha_test_enable && !rs->blend_enable
+        && (rs->alpha_func == 0x204 || rs->alpha_func == 0x206);
+}
+
 static GLuint fs_for(const Nv2aCombiner *rc, int ntex, const Nv2aRenderState *rs)
 {
     DahRcGlsl o = { 1, 0, 0, 0, 0x207, 0 };
@@ -833,6 +947,7 @@ static GLuint fs_for(const Nv2aCombiner *rc, int ntex, const Nv2aRenderState *rs
         o.atest = 1;
         o.atest_func = rs->alpha_func ? rs->alpha_func : 0x207;
         o.atest_ref = rs->alpha_ref & 0xFFu;
+        o.a2c = a2c_for(rs);
     }
     {
         /* the constant colours and the alpha reference are uniforms (dah_rc_glsl.h):
@@ -840,7 +955,7 @@ static GLuint fs_for(const Nv2aCombiner *rc, int ntex, const Nv2aRenderState *rs
         Nv2aCombiner shape;
         dah_rc_glsl_key(rc, &shape);
         key = hash_bytes((const uint8_t *)&shape, sizeof shape) ^ ((uint64_t)ntex << 56)
-            ^ ((uint64_t)(o.atest ? o.atest_func : 0x207) << 40);
+            ^ ((uint64_t)(o.atest ? o.atest_func : 0x207) << 40) ^ ((uint64_t)o.a2c << 52);
     }
     if (!key) key = 1;
     if (!(e = lookup(s_fsc, key, &found)))
@@ -973,6 +1088,13 @@ static int ready(void)
     s_scale = s_scale < 1 ? 1 : s_scale > 4 ? 4 : s_scale;
     s_mips = env_int("DAH_GPU_MIPS", 1) != 0;
     s_tril = env_int("DAH_GPU_TRILINEAR", 0) != 0;
+    s_a2c = env_int("DAH_GPU_A2C", 0) != 0;
+    s_fxaa = env_int("DAH_GPU_FXAA", 0) ? 1.0f : 0.0f;
+    {
+        const char *c = getenv("DAH_GPU_CAS");
+        s_cas = c && c[0] ? (float)atof(c) : 0.0f;
+        s_cas = s_cas < 0.0f ? 0.0f : s_cas > 1.0f ? 1.0f : s_cas;
+    }
     s_present = env_int("DAH_WEBGL_PRESENT", 0) != 0;
     s_readback = env_int("DAH_WEBGL_READBACK", !s_present) != 0;
     {
@@ -993,8 +1115,8 @@ static int ready(void)
             s_aniso = 0;
         }
     }
-    LOG("picture: scale %d, MSAA %d, mips %d, trilinear %d, anisotropic %d; present %s, readback %s\n",
-        s_scale, s_msaa, s_mips, s_tril, s_aniso, s_present ? "from the GPU" : "off",
+    LOG("picture: scale %d, MSAA %d, mips %d, trilinear %d, anisotropic %d, alpha to coverage %d, FXAA %d, CAS %.2f; present %s, readback %s\n",
+        s_scale, s_msaa, s_mips, s_tril, s_aniso, s_a2c && s_msaa > 1, s_fxaa != 0.0f, s_cas, s_present ? "from the GPU" : "off",
         s_readback ? "on" : "off");
     if (!(s_vs = shader(GL_VERTEX_SHADER, k_vs)))
         return 0;
@@ -1181,6 +1303,8 @@ static int draw_batch(const Nv2aSurface *sc, const Nv2aBatch *b, const Nv2aProgr
         glColorMask((m & 0x00010000u) != 0, (m & 0x100u) != 0, (m & 0x1u) != 0, (m & 0x01000000u) != 0);
     }
     glDisable(GL_CULL_FACE);
+    if (b->rc && a2c_for(rs)) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    else glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
     if (rs && rs->depth_max > rs->depth_min) { lo = rs->depth_min; hi = rs->depth_max; }
 
     if (pb) {
@@ -1340,7 +1464,7 @@ static int gamma_lut(uint8_t lut[768])
 /* The present pass: the target onto the canvas, rows flipped (the canvas's row 0
  * is the bottom), filtered down to one row per `aa` rows, the ramp applied. */
 static GLuint s_pp, s_lut_tex;
-static GLint s_pp_on;
+static GLint s_pp_on, s_pp_post;
 static uint32_t s_lut_sig;
 
 static void present_gpu(Surf *t, uint32_t aa)
@@ -1355,9 +1479,45 @@ static void present_gpu(Surf *t, uint32_t aa)
             "void main() { vT = vec2(aP.x, 1.0 - aP.y); gl_Position = vec4(aP * 2.0 - 1.0, 0.0, 1.0); }\n";
         static const char *fs =
             "#version 300 es\nprecision highp float;\nin vec2 vT;\n"
-            "uniform sampler2D s; uniform sampler2D lut; uniform float on; out vec4 o;\n"
+            "uniform sampler2D s; uniform sampler2D lut; uniform float on; uniform vec2 post; out vec4 o;\n"
+            /* FXAA and CAS: src/dah_gpu_draw.c's present shader, as written there */
+            "#define t s\n"
+            "vec3 px(vec2 uv) { return texture(t, uv).rgb; }\n"
+            "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+            "vec3 fxaa(vec2 uv, vec2 d) {\n"
+            "    vec3 nw = px(uv + vec2(-1.0, -1.0) * d), ne = px(uv + vec2(1.0, -1.0) * d);\n"
+            "    vec3 sw = px(uv + vec2(-1.0, 1.0) * d),  se = px(uv + vec2(1.0, 1.0) * d);\n"
+            "    vec3 m = px(uv);\n"
+            "    float lnw = luma(nw), lne = luma(ne), lsw = luma(sw), lse = luma(se), lm = luma(m);\n"
+            "    float lmin = min(lm, min(min(lnw, lne), min(lsw, lse)));\n"
+            "    float lmax = max(lm, max(max(lnw, lne), max(lsw, lse)));\n"
+            "    vec2 dir = vec2(-((lnw + lne) - (lsw + lse)), (lnw + lsw) - (lne + lse));\n"
+            "    float red = max((lnw + lne + lsw + lse) * (0.25 / 8.0), 1.0 / 128.0);\n"
+            "    float rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + red);\n"
+            "    dir = clamp(dir * rcp, vec2(-8.0), vec2(8.0)) * d;\n"
+            "    vec3 a = 0.5 * (px(uv + dir * (1.0 / 3.0 - 0.5)) + px(uv + dir * (2.0 / 3.0 - 0.5)));\n"
+            "    vec3 b = a * 0.5 + 0.25 * (px(uv - dir * 0.5) + px(uv + dir * 0.5));\n"
+            "    float lb = luma(b);\n"
+            "    return (lb < lmin || lb > lmax) ? a : b;\n"
+            "}\n"
+            "vec3 cas(vec2 uv, vec2 d, vec3 e, float sharp) {\n"
+            "    vec3 a = px(uv + vec2(-1.0, -1.0) * d), b = px(uv + vec2(0.0, -1.0) * d);\n"
+            "    vec3 c = px(uv + vec2(1.0, -1.0) * d),  dd = px(uv + vec2(-1.0, 0.0) * d);\n"
+            "    vec3 f = px(uv + vec2(1.0, 0.0) * d),   g = px(uv + vec2(-1.0, 1.0) * d);\n"
+            "    vec3 h = px(uv + vec2(0.0, 1.0) * d),   i = px(uv + vec2(1.0, 1.0) * d);\n"
+            "    vec3 mn = min(min(min(dd, e), min(f, b)), h);\n"
+            "    vec3 mx = max(max(max(dd, e), max(f, b)), h);\n"
+            "    mn += min(mn, min(min(a, c), min(g, i)));\n"
+            "    mx += max(mx, max(max(a, c), max(g, i)));\n"
+            "    vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0));\n"
+            "    vec3 w = amp * (-1.0 / mix(8.0, 5.0, sharp));\n"
+            "    return clamp((b * w + dd * w + f * w + h * w + e) / (1.0 + 4.0 * w), 0.0, 1.0);\n"
+            "}\n"
             "void main() {\n"
+            "    vec2 d = 1.0 / vec2(textureSize(s, 0));\n"
             "    vec4 c = texture(s, vT);\n"
+            "    if (post.x != 0.0) c.rgb = fxaa(vT, d);\n"
+            "    if (post.y > 0.0) c.rgb = cas(vT, d, c.rgb, post.y);\n"
             "    if (on != 0.0) {\n"
             "        ivec3 i = ivec3(clamp(c.rgb, 0.0, 1.0) * 255.0 + 0.5);\n"
             "        c.rgb = vec3(texelFetch(lut, ivec2(i.r, 0), 0).r, texelFetch(lut, ivec2(i.g, 0), 0).g,\n"
@@ -1376,6 +1536,7 @@ static void present_gpu(Surf *t, uint32_t aa)
         glUniform1i(glGetUniformLocation(s_pp, "s"), 0);
         glUniform1i(glGetUniformLocation(s_pp, "lut"), 1);
         s_pp_on = glGetUniformLocation(s_pp, "on");
+        s_pp_post = glGetUniformLocation(s_pp, "post");
         glGenTextures(1, &s_lut_tex);
         glBindTexture(GL_TEXTURE_2D, s_lut_tex);
         glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256, 1);
@@ -1412,8 +1573,13 @@ static void present_gpu(Surf *t, uint32_t aa)
     glBindTexture(GL_TEXTURE_2D, s_lut_tex);
     glUseProgram(s_pp);
     glUniform1f(s_pp_on, on ? 1.0f : 0.0f);
+    glUniform2f(s_pp_post, s_fxaa, s_cas);
     copy_quad(t->tex, s_pp);
-    dwg_post_frame(++s_posted);
+    s_posted++;
+    {
+        extern uint32_t dah_web_frame_next_seq(void);
+        dwg_post_frame(dah_web_frame_next_seq());   /* the seq the page sees for this frame */
+    }
 }
 
 static void wg_present_sync(void)

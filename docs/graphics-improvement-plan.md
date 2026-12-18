@@ -89,8 +89,15 @@ values and `?enhance=0` leaves them all off. Query values: `?scale= ?msaa= ?anis
 
 Differences, from WebGL2: no LOD bias on a sampler (the filter word's bias is
 ignored); a multisampled framebuffer cannot be blitted into, so a target that grows
-under MSAA keeps its colour (drawn in) and loses depth and stencil (logged); FXAA and
-CAS are not ported. The frame leaves as an ImageBitmap at the target's size, so
+under MSAA keeps its colour (drawn in) and loses depth and stencil (logged).
+
+Past `play.sh` (2026-12-18): **alpha to coverage** (`DAH_GPU_A2C`, `?a2c=`, on when
+enhanced): under MSAA, an alpha-tested draw (GREATER/GEQUAL, no blending: foliage,
+fences) turns its alpha into coverage, `(a*255 - ref) / fwidth + 0.5`, so a cut-out edge
+is antialiased instead of stair-stepped; the discard at zero coverage keeps depth as the
+test left it. **FXAA and CAS** are in the present pass, ported from `dah_gpu_draw.c`:
+`?fxaa=` (0/1, off), `?cas=` (0-1, 0.4 when enhanced). Cost with all of it, the farm:
+30 flips/s, 2-8 ms drawing a flip. The frame leaves as an ImageBitmap at the target's size, so
 present needs no readback. Cost (`farm_loco`, headless Chromium on the RTX): 30.0
 flips/s, drawing ~9.6 ms a flip, against ~5 ms at 1x with the readback.
 
@@ -230,10 +237,15 @@ Changes inside the game's code, which the readable C makes possible.
   render extra frames between two game steps, interpolating object transforms. That
   needs the transforms identified in the game's data first. Investigate before
   promising anything.
-- **Texture replacement packs.** Each texture already passes through our decoder on
-  upload: hash it, look for `<hash>.png` in a packs folder, and add a dump mode that
-  writes the originals for artists or upscalers. The code is simple; distributing packs
-  made from the game's art is a legal question for whoever makes them.
+- **Texture replacement packs: built for the browser (2026-12-18, issue 024).** A
+  texture's name is a hash of level 0's guest bytes with its format and size, 16 hex
+  digits. `?texdump=1` keeps every decoded texture; F4 downloads them as
+  `<name>.png` in a zip (618 by the farm). The static page's picker takes a folder of
+  `<name>.png` as a pack: decoded on the page, used instead of the game's texture at its
+  own size with a generated chain. Checked: 20 magenta test PNGs named for the farm's
+  largest textures turned sky, ground and hills magenta, the farm at 30. Not in the
+  desktop back ends yet. Packs carry art made from the player's disc; none is shipped,
+  and distributing one is a legal question for whoever makes it.
 - **Higher-resolution shadow and reflection targets** follow from Phase 2 if those
   targets are scaled with the rest. Check which targets the game sizes itself.
 

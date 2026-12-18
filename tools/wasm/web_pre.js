@@ -48,6 +48,7 @@ if (!ENVIRONMENT_IS_PTHREAD) {
     const d = e.data;
     if (d && d.dahFiles) { webFiles = d.dahFiles; if (webFilesWaiting) webFilesWaiting(); }
     if (d && d.dahExportSaves) webExportSaves();
+    if (d && d.dahExportTextures) webExportTextures();
   });
 }
 const CHUNK = 1 << 20;
@@ -172,6 +173,25 @@ function webSaveFiles() {
   walk('/saves/TDATA', 'TDATA/');
   return out;
 }
+// The textures DAH_TEX_DUMP wrote (src/dah_gpu_webgl.c tex_dump: /texdump/<name>_<w>x<h>.rgba)
+// as <name>.png in one zip: the names a texture pack uses.
+async function webExportTextures() {
+  let names = [];
+  try { names = FS.readdir('/texdump').filter((n) => n.endsWith('.rgba')); } catch (e) { /* none */ }
+  const out = [];
+  for (const n of names) {
+    const m = /^([0-9a-f]{16})_(\d+)x(\d+)\.rgba$/.exec(n);
+    if (!m) continue;
+    const w = +m[2], h = +m[3];
+    const px = new Uint8ClampedArray(FS.readFile('/texdump/' + n));
+    if (px.length !== w * h * 4) continue;
+    const cv = new OffscreenCanvas(w, h);
+    cv.getContext('2d').putImageData(new ImageData(px, w, h), 0, 0);
+    const png = new Uint8Array(await (await cv.convertToBlob({ type: 'image/png' })).arrayBuffer());
+    out.push([m[1] + '.png', png]);
+  }
+  postMessage({ texZip: webZip(out), count: out.length });
+}
 function webExportSaves() {
   const files = webSaveFiles();
   postMessage({ savesZip: webZip(files), count: files.length });
@@ -234,6 +254,18 @@ Module.preRun.push(() => {
         }
       }
       postMessage({ log: '[WEB] t=' + webT() + ' disc: ' + n + ' files' + (f.iso ? ' in ' + f.iso.name : '') });
+      // a texture pack, decoded by the page: /texpack/<name>.rgba, u32 width, u32 height, RGBA
+      if (f.pack && f.pack.length) {
+        FS.mkdir('/texpack');
+        for (const [name, w, h, px] of f.pack) {
+          const b = new Uint8Array(8 + px.length);
+          new DataView(b.buffer).setUint32(0, w, true);
+          new DataView(b.buffer).setUint32(4, h, true);
+          b.set(px, 8);
+          FS.writeFile('/texpack/' + name + '.rgba', b);
+        }
+        postMessage({ log: '[WEB] texture pack: ' + f.pack.length + ' replacements' });
+      }
       for (const d of ['/saves/UDATA', '/saves/TDATA']) {
         try { FS.mkdir(d); } catch (e) { /* exists */ }
         FS.mount(IDBFS, {}, d);
@@ -270,9 +302,14 @@ Module.preRun.push(() => {
     // (the game's own 640x480, level-0 textures, as the console drew it).
     // ?present=0: the frame goes through guest memory and the page's 2D canvas instead.
     DAH_WEBGL_PRESENT: q.get('present') ?? '1',
+    // ?texdump=1: every texture kept for F4's zip (a texture pack's names and originals)
+    DAH_TEX_DUMP: q.get('texdump') === '1' ? '1' : '0',
     ...(q.get('enhance') === '0' ? {} : {
       DAH_GPU_RES_SCALE: q.get('scale') ?? '2', DAH_GPU_MSAA: q.get('msaa') ?? '4',
       DAH_GPU_ANISO: q.get('aniso') ?? '16', DAH_GPU_TRILINEAR: q.get('trilinear') ?? '1',
+      // past play.sh: alpha to coverage (cut-out edges under MSAA); FXAA off and CAS 0.4,
+      // play.sh's own choice for its present pass
+      DAH_GPU_A2C: q.get('a2c') ?? '1', DAH_GPU_FXAA: q.get('fxaa') ?? '0', DAH_GPU_CAS: q.get('cas') ?? '0.4',
     }),
   });
   // ?env=K=V,K=V: further switches, as on a native command line (e.g. DAH_POSLOG=1)

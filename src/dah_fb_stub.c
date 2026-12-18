@@ -64,6 +64,9 @@ static volatile struct {
 static uint32_t s_rect[5];
 
 uint32_t dah_web_frame_addr(void) { return (uint32_t)(uintptr_t)&s_web_frame; }
+/* The seq the frame being finished now will carry once presented (a back end that
+ * hands the page its own picture tags it with this, before the present below). */
+uint32_t dah_web_frame_next_seq(void) { return (s_web_frame.seq | 1) + 1; }
 
 void xbox_FramebufferWindowPresentRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bpp)
 {

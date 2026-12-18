@@ -11,6 +11,9 @@ typedef struct {
     int v1_alias;                   /* diagnostic: v1 read as v0 */
     int atest;                      /* alpha test in force */
     uint32_t atest_func, atest_ref; /* GL compare enum, 0..255 */
+    int a2c;                        /* alpha to coverage (MSAA): a GREATER/GEQUAL test
+                                       becomes coverage, alpha sharpened around the
+                                       reference, instead of a hard discard */
 } DahRcGlsl;
 
 /* Writes the shader into out[cap]; returns 0 if it did not fit. Inputs vCol,

@@ -17,7 +17,7 @@ export type JetState = (typeof JET_STATES)[number];
 /** The player's own files, for the static page (tools/wasm/web_pre.js ?local=1): a disc
  *  folder's files by path below the folder, or one disc image; saves to import, by path
  *  below the save directory (UDATA/..., TDATA/...). */
-export interface LocalFiles { disc?: [string, File][]; iso?: File; saves?: [string, File][] }
+export interface LocalFiles { disc?: [string, File][]; iso?: File; saves?: [string, File][]; pack?: [string, number, number, Uint8Array][] }
 
 export interface GameFrame { seq: number; va: number; pitch: number; x: number; y: number; w: number; h: number; bpp: number; aa: number }
 
@@ -44,6 +44,7 @@ export class WasmGame {
         if (this.log.length > 2000) this.log.splice(0, 1000);
       }
       if (d.savesZip) this.onSavesZip?.(d.savesZip as Blob, d.count as number);
+      if (d.texZip) this.onTexZip?.(d.texZip as Blob, d.count as number);
       if (d.bitmap) {
         // a finished frame from the GPU (DAH_WEBGL_PRESENT): the page shows it, or it is let go
         if (this.onBitmap) this.onBitmap(d.bitmap as ImageBitmap, d.seq as number);
@@ -83,6 +84,9 @@ export class WasmGame {
   /** ask for the saves this browser keeps (the static page only): onSavesZip gets them */
   exportSaves(): void { this.worker.postMessage({ dahExportSaves: 1 }); }
   onSavesZip: ((zip: Blob, count: number) => void) | null = null;
+  /** ask for the textures ?texdump=1 kept, as PNGs named for a texture pack: onTexZip */
+  exportTextures(): void { this.worker.postMessage({ dahExportTextures: 1 }); }
+  onTexZip: ((zip: Blob, count: number) => void) | null = null;
   /** called with each frame the WebGL back end presents from the GPU; it owns the bitmap */
   onBitmap: ((bitmap: ImageBitmap, seq: number) => void) | null = null;
   /** called with each log line as it arrives */
