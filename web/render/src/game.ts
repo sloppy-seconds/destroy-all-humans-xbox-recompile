@@ -2,8 +2,8 @@
 // worker; this page feeds it the pad and reads its state from the shared memory.
 // Issue 042: Crypto's position here is the game's own, from its own step.
 //
-// Query: ?route=<name> replays tools/routes/<name>.txt (the pad then follows the
-// route); ?draw=1 keeps the CPU rasteriser (slow; the page draws nothing of it yet);
+// Query: ?route=<name> replays tools/routes/<name>.txt first (default
+// farm_from_title; the keyboard takes over when it ends, or never with ?keys=0); ?draw=1 keeps the CPU rasteriser (slow; the page draws nothing of it yet);
 // ?env=K=V,... passes further variables to the game (e.g. DAH_POSLOG=1);
 // ?report=1 sends the log every second and a state line every 0.25 s to the dev server's /log
 // (DAH_PAGE_LOG), for headless checks.
@@ -25,8 +25,15 @@ if (report) setInterval(() => {
   if (pending.length) fetch("/log", { method: "POST", body: pending.splice(0).join("\n") });
 }, 1000);
 
+// With no ?route the page plays the front end blind (nothing is drawn): by default
+// tools/routes/farm_from_title.txt takes it to the farm, then the keyboard takes over
+// (DAH_ROUTE_HANDOFF). ?route=<name>&keys=0 replays a route with no keyboard.
+const route = q.get("route") ?? "farm_from_title";
+const keys = q.get("keys") !== "0";
 const workerQuery = new URLSearchParams();
-for (const k of ["route", "draw", "env"]) if (q.get(k)) workerQuery.set(k, q.get(k)!);
+workerQuery.set("route", route);
+for (const k of ["draw"]) if (q.get(k)) workerQuery.set(k, q.get(k)!);
+workerQuery.set("env", [q.get("env"), keys ? "DAH_ROUTE_HANDOFF=1" : ""].filter(Boolean).join(","));
 const worker = new Worker(`/wasm/dah.js?${workerQuery}`);
 worker.onerror = (e) => log(`[PAGE] worker error: ${e.message}`);
 
@@ -39,7 +46,7 @@ worker.onmessage = (e: MessageEvent) => {
     mem = new DataView((d.memory as WebAssembly.Memory).buffer);
     pad = (d.pad as number) >>> 0;   // an i32 from the module: the block is above 2 GB
     log(`[PAGE] guest memory shared (${mem.byteLength} bytes), pad block at 0x${pad.toString(16)}`);
-    if (!q.get("route")) mem.setUint32(pad, 1, true);   // the page's pad drives port 0
+    if (keys) mem.setUint32(pad, 1, true);   // the page's pad drives port 0 (after any route)
   }
 };
 
@@ -51,7 +58,7 @@ addEventListener("keydown", (e) => { held.add(e.code); writePad(); });
 addEventListener("keyup", (e) => { held.delete(e.code); writePad(); });
 let packet = 0;
 function writePad(): void {
-  if (!mem || !pad || q.get("route")) return;
+  if (!mem || !pad || !keys) return;
   const h = (c: string) => held.has(c);
   const buttons = (h("ArrowUp") ? 1 : 0) | (h("ArrowDown") ? 2 : 0) | (h("ArrowLeft") ? 4 : 0) |
     (h("ArrowRight") ? 8 : 0) | (h("Enter") ? 0x10 : 0) | (h("Backspace") ? 0x20 : 0);
@@ -85,7 +92,8 @@ function crypto(): [number, number, number] | null {
 let lastReport = 0;
 function frame(t: number): void {
   const p = crypto();
-  const line = p ? `Crypto ${p.map((v) => v.toFixed(3)).join(" ")}` : "Crypto: not on a level yet";
+  const line = p ? `Crypto ${p.map((v) => v.toFixed(3)).join(" ")}${keys ? "   (keys: WASD move, Z = A jump/jetpack)" : ""}`
+    : `Crypto: not on a level yet - the route "${route}" is playing the front end (nothing is drawn; ~90 s)`;
   stateEl.textContent = line;
   if (report && t - lastReport > 250) { lastReport = t; pending.push(`[STATE] t=${(t / 1000).toFixed(1)} ${line}`); }
   requestAnimationFrame(frame);

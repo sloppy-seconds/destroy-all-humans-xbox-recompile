@@ -259,6 +259,13 @@ int dah_route_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
                               i < step_count ? steps[i].sticks : none);
     }
     if (i >= step_count) {
+        /* DAH_ROUTE_HANDOFF=1: once the route is done, the player's own pad takes
+         * over (the browser page: the route plays the front end it cannot show). */
+        static int handoff = -1;
+        if (handoff < 0)
+            handoff = getenv("DAH_ROUTE_HANDOFF") && *getenv("DAH_ROUTE_HANDOFF") == '1';
+        if (handoff)
+            return 0;
         *buttons = 0;
         memset(analog, 0, 8);
         memset(sticks, 0, 8);
