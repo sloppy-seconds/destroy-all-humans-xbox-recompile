@@ -296,6 +296,7 @@ static void dah_XInputOpen(void)
  *   }
  */
 recomp_func_t dah_readable_lookup(uint32_t va);   /* src/readable/registry.c */
+recomp_func_t dah_capture_lookup(uint32_t va);    /* src/dah_capture.c: DAH_CAPTURE */
 int dah_lua_selftest_armed(void);                 /* src/dah_lua_selftest.c */
 void dah_lua_selftest_open(void);
 int dah_lua_eval_armed(void);                     /* src/dah_lua_eval.c */
@@ -329,6 +330,10 @@ void dah_coverage_hit(uint32_t va);
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     dah_coverage_hit(xbox_va);   /* DAH_COVERAGE=<file>; one branch when off */
+    {
+        recomp_func_t c = dah_capture_lookup(xbox_va);   /* DAH_CAPTURE; off: NULL */
+        if (c) return c;
+    }
     /* Readable C versions of routines (DAH_READABLE=shadow|on); off by default. */
     {
         recomp_func_t r = dah_readable_lookup(xbox_va);

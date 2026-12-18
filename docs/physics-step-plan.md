@@ -292,3 +292,21 @@ trees, fence, cows and truck, the mission beam, the saucer and probe arm, and Cr
 idling (wasm flip 4060, 480 s window; native flip 4486, 420 s). What differs is timing:
 cloud scroll, and an ambient bird on Crypto in the native frame. The flips differ
 because each build paces against its own wall clock.
+
+**The step is exact on the wasm-built world** (issue 042, 2026-12-18).
+`DAH_CAPTURE=<va>:<call>:<dir>` (`src/dah_capture.c`, in both builds) writes the
+harness's two stores and registers at a routine's entry and its return, in process, no
+gdb; unlike `tools/wasm/capture.py` it does not hold the other threads. Call 300 of
+`0x12B2F0` in the wasm game on `farm_from_title.txt`, after the farm's blocks opened
+(600 s run), run through the 047 harnesses:
+
+| comparison | RAM | registers |
+|---|---|---|
+| wasm harness vs native-exact harness | identical | identical |
+| native (host `rsqrtss`) vs native-exact | 9 bytes (issue 051), plus dead stack | identical |
+| the wasm game's own return vs the harness, on the 1,767 bytes the step writes | identical | identical |
+
+The live return differs from the harness elsewhere by 1,195,876 bytes, all in
+`0x81094000-0x811C0000`: the 640x480 front buffer (the game's 2,400 KB framebuffer
+allocation) that the rasteriser thread was drawing during the call. 128 indirect calls
+inside the step, as on the native captures.
