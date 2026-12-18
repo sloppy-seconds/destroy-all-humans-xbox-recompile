@@ -34,6 +34,149 @@ if (!ENVIRONMENT_IS_PTHREAD) {
     }
   };
 }
+// Two ways to get the disc and the saves:
+//   the dev server (web/render/vite.config.ts): /disc-list, /saves-list, ranges by sync XHR;
+//   ?local=1, the static page (GitHub Pages; issue 056): the page posts {dahFiles} with the
+//   player's own disc -- a folder's files, or one .iso read through its XDVDFS -- and
+//   save files to import. Saves then live in this browser (IndexedDB, under /saves/UDATA
+//   and /saves/TDATA), written back every 10 s; {dahExportSaves} posts them as a zip.
+const webQ = new URLSearchParams(self.location.search);
+const webLocal = webQ.get('local') === '1';
+let webFiles = null, webFilesWaiting = null;
+if (!ENVIRONMENT_IS_PTHREAD) {
+  self.addEventListener('message', (e) => {
+    const d = e.data;
+    if (d && d.dahFiles) { webFiles = d.dahFiles; if (webFilesWaiting) webFilesWaiting(); }
+    if (d && d.dahExportSaves) webExportSaves();
+  });
+}
+const CHUNK = 1 << 20;
+const webMade = new Set();
+function webMkdirs(p) {
+  let d = '';
+  for (const part of p.split('/').slice(1, -1)) {
+    d += '/' + part;
+    if (webMade.has(d)) continue;
+    webMade.add(d);
+    try { FS.mkdir(d); } catch (e) { /* exists */ }
+  }
+}
+// A file the game reads lazily: `read(from, toInclusive)` gives the bytes, by the MB.
+function webLazy(full, size, read) {
+  webMkdirs(full);
+  const i = full.lastIndexOf('/');
+  const node = FS.createLazyFile(full.slice(0, i), full.slice(i + 1), 'about:blank', true, false);
+  // The size is known: emscripten's lazy file would otherwise ask a server for it.
+  node.contents.cacheLength = function () {
+    this.setDataGetter((n) => {
+      if (this.chunks[n] === undefined) this.chunks[n] = read(n * CHUNK, Math.min((n + 1) * CHUNK, size) - 1);
+      return this.chunks[n];
+    });
+    this._length = size;
+    this._chunkSize = CHUNK;
+    this.lengthKnown = true;
+  };
+}
+const webReader = () => (webReader.r ??= new FileReaderSync());
+const webSlice = (file, from, toIncl) => new Uint8Array(webReader().readAsArrayBuffer(file.slice(from, toIncl + 1)));
+
+// An Xbox disc image: XDVDFS, its volume descriptor at sector 32 of the game partition,
+// which starts at 0 (an extracted "xiso") or further in (a full image: XGD1 at
+// 0x18300000, XGD2 at 0xFD90000, XGD3 at 0x2080000). Directories are binary trees of
+// entries: left and right subtree offsets (in 4-byte units), first sector, size,
+// attributes (0x10 a directory), name length, name.
+function webIsoFiles(iso) {
+  const MAGIC = 'MICROSOFT*XBOX*MEDIA';
+  let base = -1, rootSector = 0, rootSize = 0;
+  for (const off of [0, 0x18300000, 0xFD90000, 0x2080000]) {
+    if (off + 0x10000 + 2048 > iso.size) continue;
+    const v = webSlice(iso, off + 0x10000, off + 0x10000 + 2047);
+    if (String.fromCharCode(...v.subarray(0, 20)) !== MAGIC) continue;
+    const dv = new DataView(v.buffer);
+    base = off; rootSector = dv.getUint32(20, true); rootSize = dv.getUint32(24, true);
+    break;
+  }
+  if (base < 0) throw new Error('not an Xbox disc image (no XDVDFS volume descriptor)');
+  const out = [];
+  const dir = (sector, size, prefix) => {
+    if (!size) return;
+    const t = webSlice(iso, base + sector * 2048, base + sector * 2048 + size - 1);
+    const dv = new DataView(t.buffer);
+    const seen = new Set();
+    const walk = (o) => {
+      if (o + 14 > size || seen.has(o)) return;
+      seen.add(o);
+      const left = dv.getUint16(o, true), right = dv.getUint16(o + 2, true);
+      if (left === 0xFFFF && right === 0xFFFF && dv.getUint32(o + 4, true) === 0xFFFFFFFF) return;
+      const sec = dv.getUint32(o + 4, true), len = dv.getUint32(o + 8, true);
+      const attr = t[o + 12], nlen = t[o + 13];
+      const name = String.fromCharCode(...t.subarray(o + 14, o + 14 + nlen));
+      if (left && left !== 0xFFFF) walk(left * 4);
+      if (attr & 0x10) dir(sec, len, prefix + name + '/');
+      else out.push([prefix + name, len, base + sec * 2048]);
+      if (right && right !== 0xFFFF) walk(right * 4);
+    };
+    walk(0);
+  };
+  dir(rootSector, rootSize, '');
+  return out;
+}
+
+// The saves this browser keeps, as one zip (stored, no compression) for the page.
+function webCrc32(b) {
+  let t = webCrc32.t;
+  if (!t) {
+    t = webCrc32.t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  }
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < b.length; i++) c = t[(c ^ b[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+function webZip(entries) {
+  const parts = [], central = [];
+  let at = 0;
+  const enc = new TextEncoder();
+  for (const [name, data] of entries) {
+    const n = enc.encode(name), crc = webCrc32(data);
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint32(14, crc, true);
+    h.setUint32(18, data.length, true); h.setUint32(22, data.length, true); h.setUint16(26, n.length, true);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint32(16, crc, true);
+    c.setUint32(20, data.length, true); c.setUint32(24, data.length, true); c.setUint16(28, n.length, true);
+    c.setUint32(42, at, true);
+    parts.push(new Uint8Array(h.buffer), n, data);
+    central.push(new Uint8Array(c.buffer), n);
+    at += 30 + n.length + data.length;
+  }
+  const size = central.reduce((a, b) => a + b.length, 0);
+  const e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, entries.length, true); e.setUint16(10, entries.length, true);
+  e.setUint32(12, size, true); e.setUint32(16, at, true);
+  return new Blob([...parts, ...central, new Uint8Array(e.buffer)], { type: 'application/zip' });
+}
+function webSaveFiles() {
+  const out = [];
+  const walk = (d, rel) => {
+    let names = [];
+    try { names = FS.readdir(d); } catch (e) { return; }
+    for (const n of names) {
+      if (n === '.' || n === '..') continue;
+      const st = FS.stat(d + '/' + n);
+      if (FS.isDir(st.mode)) walk(d + '/' + n, rel + n + '/');
+      else out.push([rel + n, FS.readFile(d + '/' + n)]);
+    }
+  };
+  walk('/saves/UDATA', 'UDATA/');
+  walk('/saves/TDATA', 'TDATA/');
+  return out;
+}
+function webExportSaves() {
+  const files = webSaveFiles();
+  postMessage({ savesZip: webZip(files), count: files.length });
+}
+
 Module.preRun = Module.preRun || [];
 Module.preRun.push(() => {
   postMessage({ log: '[WEB] t=' + webT() + ' preRun (the module is compiled and instantiated)' });
@@ -45,16 +188,6 @@ Module.preRun.push(() => {
     if (x.status !== 200) throw new Error(url + ': HTTP ' + x.status);
     return binary ? new Uint8Array(x.response) : x.responseText;
   };
-  const made = new Set();
-  const mkdirs = (p) => {
-    let d = '';
-    for (const part of p.split('/').slice(1, -1)) {
-      d += '/' + part;
-      if (made.has(d)) continue;
-      made.add(d);
-      try { FS.mkdir(d); } catch (e) { /* exists */ }
-    }
-  };
   // A byte range of a disc file, by synchronous XHR (this is a worker).
   const range = (url, from, to) => {
     const x = new XMLHttpRequest();
@@ -65,37 +198,64 @@ Module.preRun.push(() => {
     if (x.status !== 206 && x.status !== 200) throw new Error(url + ': HTTP ' + x.status);
     return new Uint8Array(x.response);
   };
-  const CHUNK = 1 << 20;
-  const disc = JSON.parse(get('/disc-list'));
-  for (const [path, size] of disc) {
-    const full = '/disc/' + path;
-    mkdirs(full);
-    const i = full.lastIndexOf('/');
-    const url = '/disc/' + path.split('/').map(encodeURIComponent).join('/');
-    const node = FS.createLazyFile(full.slice(0, i), full.slice(i + 1), url, true, false);
-    // The size is in the list: emscripten's lazy file would ask the server for it with
-    // a HEAD request the first time anything looks at it, one file at a time.
-    node.contents.cacheLength = function () {
-      this.setDataGetter((n) => {
-        if (this.chunks[n] === undefined) this.chunks[n] = range(url, n * CHUNK, Math.min((n + 1) * CHUNK, size) - 1);
-        return this.chunks[n];
-      });
-      this._length = size;
-      this._chunkSize = CHUNK;
-      this.lengthKnown = true;
-    };
-  }
-  // Not the partition images: they are the emulated disk's raw devices, sparse on the
-  // host and ~5.2 GB in all, and the runtime makes its own at start (kernel_path.c:
-  // Partition0.img's partition table, the others sized to it). Only that table is read.
-  const saves = JSON.parse(get('/saves-list')).filter((p) => !/^Partition\d\.img$/.test(p));
-  for (const path of saves) {
-    const full = '/saves/' + path;
-    mkdirs(full);
-    FS.writeFile(full, get('/saves/' + path.split('/').map(encodeURIComponent).join('/'), true));
-  }
   try { FS.mkdir('/saves'); } catch (e) { /* exists */ }
-  const q = new URLSearchParams(self.location.search);
+  if (!webLocal) {
+    const disc = JSON.parse(get('/disc-list'));
+    for (const [path, size] of disc) {
+      const url = '/disc/' + path.split('/').map(encodeURIComponent).join('/');
+      webLazy('/disc/' + path, size, (a, b) => range(url, a, b));
+    }
+    // Not the partition images: they are the emulated disk's raw devices, sparse on the
+    // host and ~5.2 GB in all, and the runtime makes its own at start (kernel_path.c:
+    // Partition0.img's partition table, the others sized to it). Only that table is read.
+    const saves = JSON.parse(get('/saves-list')).filter((p) => !/^Partition\d\.img$/.test(p));
+    for (const path of saves) {
+      const full = '/saves/' + path;
+      webMkdirs(full);
+      FS.writeFile(full, get('/saves/' + path.split('/').map(encodeURIComponent).join('/'), true));
+    }
+    postMessage({ log: '[WEB] t=' + webT() + ' disc ' + disc.length + ' files, saves ' + saves.length + ' files' });
+  } else {
+    // The player's own files, from the page; the saves this browser kept, from IndexedDB.
+    addRunDependency('dah-local');
+    const go = () => {
+      webFilesWaiting = null;
+      const f = webFiles;
+      let n = 0;
+      if (f.iso) {
+        for (const [path, size, at] of webIsoFiles(f.iso)) {
+          webLazy('/disc/' + path, size, (a, b) => webSlice(f.iso, at + a, at + b));
+          n++;
+        }
+      } else {
+        for (const [path, file] of f.disc) {
+          webLazy('/disc/' + path, file.size, (a, b) => webSlice(file, a, b));
+          n++;
+        }
+      }
+      postMessage({ log: '[WEB] t=' + webT() + ' disc: ' + n + ' files' + (f.iso ? ' in ' + f.iso.name : '') });
+      for (const d of ['/saves/UDATA', '/saves/TDATA']) {
+        try { FS.mkdir(d); } catch (e) { /* exists */ }
+        FS.mount(IDBFS, {}, d);
+      }
+      FS.syncfs(true, (err) => {
+        if (err) postMessage({ log: '[WEB] saves: IndexedDB not read: ' + err });
+        const kept = webSaveFiles().length;
+        for (const [path, file] of f.saves || []) {
+          webMkdirs('/saves/' + path);
+          FS.writeFile('/saves/' + path, webSlice(file, 0, file.size - 1));
+        }
+        postMessage({ log: '[WEB] saves: ' + kept + ' files kept in this browser' +
+          (f.saves && f.saves.length ? ', ' + f.saves.length + ' imported' : '') });
+        const persist = () => FS.syncfs(false, (e) => { if (e) postMessage({ log: '[WEB] saves not written: ' + e }); });
+        persist();
+        setInterval(persist, 10000);
+        removeRunDependency('dah-local');
+      });
+    };
+    if (webFiles) go(); else webFilesWaiting = go;
+  }
+  const q = webQ;
   const draw = q.get('draw') ?? 'gl';
   Object.assign(ENV, {
     RECOMP_HEADLESS: '1', DAH_GPU_NOWIN: '1', RECOMP_MISSING_FILES: '1', DAH_INTRO: '0',
@@ -120,12 +280,14 @@ Module.preRun.push(() => {
     const i = kv.indexOf('=');
     if (i > 0) ENV[kv.slice(0, i)] = kv.slice(i + 1);
   }
+  // a route: the dev server's tools/routes, or (static page) a routes/ folder beside the
+  // page, which the published build does not have -- for local tests of it only
   if (q.get('route')) {
     FS.mkdir('/routes');
-    FS.writeFile('/routes/route.txt', get('/routes/' + encodeURIComponent(q.get('route')) + '.txt', true));
+    const at = webLocal ? new URL('../routes/', self.location.href).href : '/routes/';
+    FS.writeFile('/routes/route.txt', get(at + encodeURIComponent(q.get('route')) + '.txt', true));
     ENV.DAH_ROUTE = '/routes/route.txt';
   }
-  postMessage({ log: '[WEB] t=' + webT() + ' disc ' + disc.length + ' files, saves ' + saves.length + ' files' });
 });
 // The page reads and writes guest memory directly: hand it the shared memory and the
 // pad block's address once the module is up.

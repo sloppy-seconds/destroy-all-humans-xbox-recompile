@@ -14,6 +14,11 @@ import type { RawPad } from "../../headless/src/systems/input.ts";
 export const JET_STATES = ["closed", "opening", "active", "sputter", "hit", "inactive", "closing"] as const;
 export type JetState = (typeof JET_STATES)[number];
 
+/** The player's own files, for the static page (tools/wasm/web_pre.js ?local=1): a disc
+ *  folder's files by path below the folder, or one disc image; saves to import, by path
+ *  below the save directory (UDATA/..., TDATA/...). */
+export interface LocalFiles { disc?: [string, File][]; iso?: File; saves?: [string, File][] }
+
 export interface GameFrame { seq: number; va: number; pitch: number; x: number; y: number; w: number; h: number; bpp: number; aa: number }
 
 const okVa = (va: number) => (va >= 0x10000 && va < 0x04000000) || (va >= 0x80000000 && va < 0x84000000);
@@ -38,6 +43,7 @@ export class WasmGame {
         this.onLog?.(String(d.log));
         if (this.log.length > 2000) this.log.splice(0, 1000);
       }
+      if (d.savesZip) this.onSavesZip?.(d.savesZip as Blob, d.count as number);
       if (d.bitmap) {
         // a finished frame from the GPU (DAH_WEBGL_PRESENT): the page shows it, or it is let go
         if (this.onBitmap) this.onBitmap(d.bitmap as ImageBitmap, d.seq as number);
@@ -62,16 +68,21 @@ export class WasmGame {
    *  console to a 4:3 TV (default on: the game renders anamorphic 16:9); `picture`: the
    *  picture switches passed to the worker as they are (present, enhance, scale, msaa,
    *  aniso, trilinear: tools/wasm/web_pre.js). */
-  static start(route = "", o: { keys?: boolean; env?: string; draw?: string; widescreen?: boolean; picture?: Record<string, string> } = {}): WasmGame | null {
+  static start(route = "", o: { keys?: boolean; env?: string; draw?: string; widescreen?: boolean; picture?: Record<string, string>; files?: LocalFiles } = {}): WasmGame | null {
     if (!self.crossOriginIsolated) return null;
     const env = [o.env, o.keys === false || !route ? "" : "DAH_ROUTE_HANDOFF=1"].filter(Boolean).join(",");
     const q = new URLSearchParams({ env, ...(route ? { route } : {}), ...(o.draw ? { draw: o.draw } : {}),
-      ...(o.widescreen === false ? { widescreen: "0" } : {}), ...(o.picture ?? {}) });
-    const g = new WasmGame(new Worker(`/wasm/dah.js?${q}`));
+      ...(o.widescreen === false ? { widescreen: "0" } : {}), ...(o.picture ?? {}), ...(o.files ? { local: "1" } : {}) });
+    // relative: the page may live under a path (GitHub Pages serves /<repo>/)
+    const g = new WasmGame(new Worker(`wasm/dah.js?${q}`));
+    if (o.files) g.worker.postMessage({ dahFiles: o.files });
     g.keys = o.keys !== false;
     return g;
   }
   private keys = true;
+  /** ask for the saves this browser keeps (the static page only): onSavesZip gets them */
+  exportSaves(): void { this.worker.postMessage({ dahExportSaves: 1 }); }
+  onSavesZip: ((zip: Blob, count: number) => void) | null = null;
   /** called with each frame the WebGL back end presents from the GPU; it owns the bitmap */
   onBitmap: ((bitmap: ImageBitmap, seq: number) => void) | null = null;
   /** called with each log line as it arrives */

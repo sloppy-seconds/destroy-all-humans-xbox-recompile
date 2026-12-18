@@ -8,7 +8,7 @@
 // (?keys=0: never); ?env=K=V,... more variables for the game; ?draw=gl|cpu|0 (0:
 // nothing drawn, full speed, black screen); ?report=1 sends the log and a state line every 0.25 s to
 // the dev server's /log (DAH_PAGE_LOG). F2 shows the log.
-import { WasmGame, type GameFrame } from "./wasmGame.ts";
+import { WasmGame, type GameFrame, type LocalFiles } from "./wasmGame.ts";
 import { AudioOut } from "./audioOut.ts";
 import { KeyboardPad, gamepadState, gamepadName, mergePads } from "./pad.ts";
 
@@ -32,7 +32,11 @@ const log = (s: string) => {
 if (report) setInterval(() => {
   if (pending.length) fetch("/log", { method: "POST", body: pending.splice(0).join("\n") });
 }, 1000);
-addEventListener("keydown", (e) => { if (e.code === "F2") { document.body.classList.toggle("showlog"); e.preventDefault(); } });
+addEventListener("keydown", (e) => {
+  if (e.code === "F2") { document.body.classList.toggle("showlog"); e.preventDefault(); }
+  // F3: the saves this browser keeps, as a zip (the static page; the dev server's are a scratch copy)
+  if (e.code === "F3" && game) { game.exportSaves(); e.preventDefault(); }
+});
 
 const route = q.get("route") ?? "";
 const draw = q.get("draw") ?? "gl";
@@ -43,9 +47,77 @@ if (widescreen) document.body.classList.add("widescreen");
 // the picture switches (tools/wasm/web_pre.js), passed on as given
 const picture: Record<string, string> = {};
 for (const k of ["present", "enhance", "scale", "msaa", "aniso", "trilinear"]) { const v = q.get(k); if (v !== null) picture[k] = v; }
-const game = WasmGame.start(route, { keys: q.get("keys") !== "0", env: q.get("env") ?? "", draw, widescreen, picture });
-if (!game) log("[PAGE] the game cannot run here: the page is not cross-origin isolated (needs HTTPS or localhost)");
-else game.onLog = log;
+let game: WasmGame | null = null;
+// frames from the GPU (launch): shown as they come, the compositor takes the latest at its vsync
+let gpuSize = "";
+function launch(files?: LocalFiles): void {
+  game = WasmGame.start(route, { keys: q.get("keys") !== "0", env: q.get("env") ?? "", draw, widescreen, picture, files });
+  if (!game) { log("[PAGE] the game cannot run here: the page is not cross-origin isolated (needs HTTPS or localhost)"); return; }
+  game.onLog = log;
+  if (bctx) game.onBitmap = (b) => {
+    gpuSize = `${b.width}x${b.height}`;
+    bctx.transferFromImageBitmap(b);
+    shown++;
+    flips.push(performance.now());
+  };
+  game.onSavesZip = (zip, count) => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(zip);
+    a.download = "destroy-all-humans-saves.zip";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+    log(`[PAGE] saves downloaded: ${count} files`);
+  };
+}
+
+// Where the disc comes from: the dev server when it serves one (web/render/vite.config.ts
+// DAH_DISC), else the player's own, chosen on the page (the static build, issue 056).
+const pick = document.getElementById("pick")!;
+let chosen: LocalFiles = {};
+const below = (f: File) => f.webkitRelativePath.split("/").slice(1).join("/");
+function savePath(f: File): string {
+  // a folder holding UDATA/TDATA, the title's 54510026 folder, or one save's own folder
+  const parts = f.webkitRelativePath.split("/");
+  const at = parts.findIndex((p) => /^(UDATA|TDATA)$/i.test(p));
+  if (at >= 0) return [parts[at].toUpperCase(), ...parts.slice(at + 1)].join("/");
+  const t = parts.indexOf("54510026");
+  if (t >= 0) return ["UDATA", ...parts.slice(t)].join("/");
+  return ["UDATA", "54510026", ...parts].join("/");
+}
+function pickState(): void {
+  const d = chosen.iso ? chosen.iso.name : chosen.disc ? `${chosen.disc.length} files` : "none yet";
+  const xbe = chosen.iso || chosen.disc?.some(([p]) => /^default\.xbe$/i.test(p));
+  document.getElementById("pick-disc")!.textContent = `Disc: ${d}` +
+    (chosen.disc && !xbe ? " (no default.xbe at the top of that folder: is it the disc?)" : "");
+  document.getElementById("pick-saves")!.textContent = chosen.saves ? `Saves to import: ${chosen.saves.length} files` : "";
+  (document.getElementById("pick-go") as HTMLButtonElement).disabled = !xbe;
+}
+(document.getElementById("in-disc") as HTMLInputElement).onchange = (e) => {
+  const files = [...((e.target as HTMLInputElement).files ?? [])];
+  chosen = { ...chosen, disc: files.map((f) => [below(f), f] as [string, File]), iso: undefined };
+  pickState();
+};
+(document.getElementById("in-iso") as HTMLInputElement).onchange = (e) => {
+  const f = (e.target as HTMLInputElement).files?.[0];
+  if (f) chosen = { ...chosen, iso: f, disc: undefined };
+  pickState();
+};
+(document.getElementById("in-saves") as HTMLInputElement).onchange = (e) => {
+  // only the save folders: a whole emulated drive has partition images of gigabytes
+  let files = [...((e.target as HTMLInputElement).files ?? [])].filter((f) => !/\.img$/i.test(f.name));
+  if (files.some((f) => /(^|\/)(UDATA|TDATA)\//i.test(f.webkitRelativePath)))
+    files = files.filter((f) => /(^|\/)(UDATA|TDATA)\//i.test(f.webkitRelativePath));
+  chosen = { ...chosen, saves: files.map((f) => [savePath(f), f] as [string, File]) };
+  pickState();
+};
+document.getElementById("pick-go")!.onclick = () => {
+  document.body.classList.remove("picking");
+  launch(chosen);
+};
+void fetch("disc-config").then((r) => (r.ok ? r.json() : null)).catch(() => null).then((c) => {
+  if (c?.served) launch();
+  else { document.body.classList.add("picking"); pickState(); }
+});
 const pad = new KeyboardPad();
 // the game's sound (?sound=0: none); starts on the first click or key press
 const sound = q.get("sound") === "0" ? null : new AudioOut();
@@ -115,14 +187,6 @@ function present(f: GameFrame, mem: DataView): void {
 // headless check can see the picture
 if (report) setInterval(() => { if (shown) pending.push(`[SHOT] t=${(performance.now() / 1000).toFixed(0)} ${canvas.toDataURL("image/png")}`); }, 10_000);
 
-// frames from the GPU: shown as they come, the compositor takes the latest at its vsync
-let gpuSize = "";
-if (game && bctx) game.onBitmap = (b) => {
-  gpuSize = `${b.width}x${b.height}`;
-  bctx.transferFromImageBitmap(b);
-  shown++;
-  flips.push(performance.now());
-};
 
 let lastReport = 0;
 function frame(t: number): void {

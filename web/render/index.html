@@ -13,13 +13,50 @@
   #log { display: none; position: fixed; bottom: 0; left: 0; right: 0; height: 40%; overflow: auto; white-space: pre;
          background: #000c; padding: 4px 8px; }
   body.showlog #log { display: block; }
+  #pick { display: none; position: fixed; inset: 0; margin: auto; width: min(640px, 92vw); height: fit-content;
+          padding: 20px 24px; background: #101622; border: 1px solid #34405a; border-radius: 6px; font-size: 14px; }
+  body.picking #pick { display: block; }
+  #pick h1 { font-size: 18px; margin: 0 0 10px; }
+  #pick p { margin: 8px 0; }
+  #pick label { display: inline-block; margin: 4px 10px 4px 0; padding: 5px 10px; border: 1px solid #4a5878;
+                border-radius: 4px; cursor: pointer; background: #1a2336; }
+  #pick input[type=file] { display: none; }
+  #pick button { margin-top: 12px; padding: 6px 18px; font: inherit; }
+  #pick .note { opacity: 0.7; font-size: 12px; }
 </style>
+<script>
+  // GitHub Pages cannot send the headers that make a page cross-origin isolated, which
+  // the game needs (SharedArrayBuffer): coi-sw.js adds them to every response, from the
+  // second load on. Not on the dev server, which sends them itself.
+  if (!self.crossOriginIsolated && "serviceWorker" in navigator && self.isSecureContext) {
+    navigator.serviceWorker.register("coi-sw.js").then((r) => {
+      if (!navigator.serviceWorker.controller && !sessionStorage.getItem("coi-reloaded")) {
+        sessionStorage.setItem("coi-reloaded", "1");
+        const go = () => location.reload();
+        if (r.active) go(); else navigator.serviceWorker.addEventListener("controllerchange", go);
+      }
+    });
+  }
+</script>
 </head>
 <body>
 <canvas id="screen" width="640" height="480"></canvas>
 <div id="state">starting…</div>
-<div id="help">Z/X/C/V = A/B/X/Y · Enter = START · Backspace = BACK · WASD move · IJKL camera · arrows d-pad · 1/3 triggers · or a controller · F2 log · click for sound</div>
+<div id="help">Z/X/C/V = A/B/X/Y · Enter = START · Backspace = BACK · WASD move · IJKL camera · arrows d-pad · 1/3 triggers · or a controller · F2 log · F3 download saves · click for sound</div>
 <div id="log"></div>
+<div id="pick">
+  <h1>Destroy All Humans!</h1>
+  <p>This page runs the game from <b>your own copy</b> of the Xbox disc. Nothing is uploaded:
+     the files are read here, in your browser.</p>
+  <p><label>Disc folder…<input id="in-disc" type="file" webkitdirectory></label>
+     <label>Disc image (.iso)…<input id="in-iso" type="file" accept=".iso,.xiso"></label></p>
+  <p id="pick-disc"></p>
+  <p><label>Import saves (optional)…<input id="in-saves" type="file" webkitdirectory></label>
+     <span class="note">a folder holding UDATA, the game's 54510026 folder, or one save</span></p>
+  <p id="pick-saves"></p>
+  <p class="note">Your saves stay in this browser. F3 in the game downloads them as a zip.</p>
+  <button id="pick-go" disabled>Play</button>
+</div>
 <script type="module" src="./src/game.ts"></script>
 </body>
 </html>

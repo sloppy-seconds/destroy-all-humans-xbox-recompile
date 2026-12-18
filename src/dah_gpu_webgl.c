@@ -79,7 +79,7 @@
  * last flip, logged for a flip that took over 50 ms. */
 static struct { double compile, link, upload, hash, read, draw, inputs, uni; double bytes; unsigned ncompile, nlink, nupload, ntexnew; } s_ft;
 /* and over each 300 flips: frame intervals by size, the time in the back end */
-static struct { unsigned n, over34, over50; double sum, draw, read, inputs, uni, bytes; } s_fw;
+static struct { unsigned n, over34, over50, nlink; double sum, draw, read, inputs, uni, bytes, build; } s_fw;
 #define FT_BEGIN() double ft0_ = emscripten_get_now()
 #define FT_END(field) (s_ft.field += emscripten_get_now() - ft0_)
 
@@ -1533,11 +1533,12 @@ static void wg_flip(void)
         double d = now - last;
         s_fw.n++; s_fw.sum += d; s_fw.draw += s_ft.draw; s_fw.read += s_ft.read;
         s_fw.inputs += s_ft.inputs; s_fw.bytes += s_ft.bytes;
+        s_fw.build += s_ft.compile + s_ft.link; s_fw.nlink += s_ft.nlink;
         if (d > 34) s_fw.over34++;
         if (d > 50) s_fw.over50++;
         if (s_fw.n == 300) {
-            LOG("300 flips: mean %.1f ms, %u over 34 ms, %u over 50; per flip %.1f ms drawing (of it %.1f ms vertex inputs, %.1f MB), %.1f ms readback\n",
-                s_fw.sum / 300, s_fw.over34, s_fw.over50, s_fw.draw / 300, s_fw.inputs / 300, s_fw.bytes / 300 / 1e6, s_fw.read / 300);
+            LOG("300 flips: mean %.1f ms, %u over 34 ms, %u over 50; per flip %.1f ms drawing (of it %.1f ms vertex inputs, %.1f MB), %.1f ms readback; shaders built: %u programs, %.0f ms\n",
+                s_fw.sum / 300, s_fw.over34, s_fw.over50, s_fw.draw / 300, s_fw.inputs / 300, s_fw.bytes / 300 / 1e6, s_fw.read / 300, s_fw.nlink, s_fw.build);
             memset(&s_fw, 0, sizeof s_fw);
         }
     }
