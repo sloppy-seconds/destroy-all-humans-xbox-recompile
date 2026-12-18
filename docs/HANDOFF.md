@@ -24,20 +24,33 @@ nothing from `/var/tmp` committed.
   from `0x5FF90`/`0xF8800`); the parked invented colours are dropped. The blip value is
   the energy meter, producer unported (row 5). Next: the right-hand green bar.
 
-## The game runs in the browser (issue 054, 2026-12-18)
+## The game in the browser, on the GPU (issues 054, 055, 2026-12-18)
 
-- `WEB=1 tools/wasm_boot_build.sh`, then in `web/render`: `DAH_DISC=../../game_files
-  DAH_SAVES=<a scratch copy of the saves> DAH_HTTPS_CERT=~/.local/share/dah-dev-cert/cert.pem
-  DAH_HTTPS_KEY=~/.local/share/dah-dev-cert/key.pem npx vite --host 0.0.0.0 --port 5199`,
-  open `https://192.168.86.102:5199/game.html` (Firefox checked, Chrome not). HTTPS
-  because the game's threads need SharedArrayBuffer, which a browser gives only to
-  localhost or HTTPS; the pair is self-signed (accept the warning once). The game runs in a worker; the page feeds the pad (Z/X/C/V = A/B/X/Y,
-  Enter = START, WASD = stick) and reads Crypto's position from the shared memory.
-- No-draw mode (`DAH_WASM_NODRAW`, the page's default): the farm at the game's 30 fps.
+- **Architecture (user's decision, 2026-12-18):** the whole recompiled game in wasm is
+  the core; the browser is its front end (GPU, sound, input). "Cut 1": the game's own
+  draw work, taken at the executor's `Nv2aBackend`, drawn with WebGL2. Cut 2 (three.js
+  drawing the game's objects from its state) can be layered on later. The three.js
+  page with the TypeScript engine is the reconstruction viewer (`/viewer.html`), not
+  the game; it no longer runs the wasm game unless `?wasm=1`.
+- **`/` is the game** (`web/render/index.html`, `src/game.ts`): its frames, your
+  buttons from the logos on. Build `WEB=1 tools/wasm_boot_build.sh`; serve from
+  `web/render`: `DAH_DISC=../../game_files DAH_SAVES=<a scratch copy of the saves>
+  DAH_HTTPS_CERT=~/.local/share/dah-dev-cert/cert.pem
+  DAH_HTTPS_KEY=~/.local/share/dah-dev-cert/key.pem npx vite --host 0.0.0.0 --port 5199`;
+  open `https://192.168.86.102:5199/` (HTTPS for SharedArrayBuffer; self-signed).
+  `?draw=gl|cpu|0`, `?route=<name>` (plays a route, then hands over the pad), F2 log.
+- **WebGL2 back end** `src/dah_gpu_webgl.c` (issue 055): batches, combiners
+  (`src/dah_rc_glsl.c`, shared with the SDL3 back end), vertex programs, render to
+  texture, all on the GPU; the frame read back into the guest surface at each flip.
+  The farm at full speed (30) on the RTX in headless Chromium. Not yet: mips, gamma
+  ramp, readback-free present, a frame-by-frame comparison, sound (silent stub).
+- **Start-up 0.5 s:** the saves list used to carry the 5.2 GB of sparse partition
+  images, copied into the browser at every start (~60 s). The runtime makes its own.
+- **Headless checks:** Chromium, not Firefox (no WebGL headless). Flags and the
+  `?report=1` shots: memory `headless-chromium-gpu`.
 - Crypto's position equals native's over a jump and three jetpack flights
-  (`DAH_POSLOG`, `tools/wasm/cmp_pos.py`). The proxy step is exact on the wasm-built
-  world (`DAH_CAPTURE`). Next: the keyboard by hand, then the three.js scene driven by
-  the game's state instead of `body.ts` (042).
+  (`DAH_POSLOG`, `tools/wasm/cmp_pos.py`); the proxy step is exact on the wasm-built
+  world (`DAH_CAPTURE`).
 
 ## The game runs in wasm and loads the farm (issue 052, 2026-12-18)
 
