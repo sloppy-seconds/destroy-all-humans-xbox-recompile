@@ -94,8 +94,9 @@ the whole batch, so collect several routines first):
 
 **Which file.** The subsystem's file: where its callers' or callees' readable versions
 live (`recomp_query.py callers/callees`, then `grep -l` their names in `src/readable/`).
-One-field accessors go in `small.c` beside the others. Nothing related readable yet: a new
-`src/readable/<topic>.c` (add it to `CMakeLists.txt`), never `leaves.c`.
+One-field accessors and other one-liners go in `small.c` beside the others: no new file
+for one trivial routine. Nothing related readable yet and the routine has substance: a
+new `src/readable/<topic>.c` (add it to `CMakeLists.txt`), never `leaves.c`.
 
 **What is compared.** esp after return; ebx, esi, edi, ebp; the result (eax, al or ST0, by
 the row's result kind); every byte of the declared write ranges, the caller's argument
@@ -120,13 +121,24 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    routine, after k pushes, the same slot is `[esp + 4 + 4*i + 4*k]`: so a store to
    `[esp+0x10]` after 2 pushes is argument (0x10 - 4 - 8) / 4 = 1.
 4. **Declared writes.** Declare generously: the whole struct, not the one field you think
-   changes. An undeclared write is invisible to the live check, and a void routine with
-   nothing declared makes the negative control blind.
+   changes, and any argument slot the routine stores into (trap 3), even on paths where
+   it does not. An undeclared write is invisible to the live check, and a void routine
+   with nothing declared makes the negative control blind. A routine that does nothing
+   at all (a bare `ret 8`): register it `RET_INT` and leave eax alone in the glue, so
+   the control can flip eax (the caller's eax passes through: say so in a comment).
 5. **Calls out.** If the original still holds a value in a register across a call (eax
    unchanged by the callee, say), that register is an input to the callee: set it before
    `guest_call`, exactly as the original had it.
 
 ## Readability (what the grade checks, and what it cannot)
+
+The grade reads your code literally. It fails (R1) any number used as an offset or stride
+in the readable function, `table + 16u * i` as much as `GUEST_U32(x + 0x1C)`: index a typed
+array, and when an address is the result write `sizeof`/`offsetof`. It warns (R2) on
+instruction words in comments of the readable function (`eax`, `ret 8`, `esp`): say what
+the routine returns and pops in the glue's comment instead. A residue the original
+leaves only on some paths is the glue's to write: the readable function returns what
+happened (a `bool *`), the glue does the store under that one `if`.
 
 `readable_check.py` runs `tools/routine_grade.py --va`: **R1 fails** (registers, offsets or
 addresses left in the readable function, logic in the glue). **R2 passes** with a
@@ -143,7 +155,8 @@ the function is under 40 lines; it lives in its subsystem's file, not `leaves.c`
 `src/readable/manifest.json` holds one entry per line. Add one line for your routine,
 in the format of its neighbours, and nothing else (never re-dump the whole file). After
 the fast check passes, the entry is `written`, with the case count the `[PASS]` line
-printed:
+printed (`13 of 14 cases`: record the usable count, 13; an unfaithful call is one the
+replay cannot reproduce, not a failure):
 
 ```json
 {"va": "0x000F34D0", "state": "written", "owner": "<you>", "claimed": "<date>", "name": "lod_index", "file": "src/readable/small.c", "convention": "thiscall 1p; ret 4; eax", "summary": "the detail level for a distance; ...", "replay": {"cases": 16, "mismatches": 0, "route": "farm_from_title", "date": "<date>"}}
