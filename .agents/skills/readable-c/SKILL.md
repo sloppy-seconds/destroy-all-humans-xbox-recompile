@@ -133,10 +133,28 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    the control can flip eax (the caller's eax passes through: say so in a comment).
    A glue that sets `g_eax` needs a row that compares it: `RET_INT`, never `RET_VOID`,
    even when the callers ignore it (`RET_VOID` leaves eax unchecked; the check fails it).
-   A struct with fields you do not know: declare `sizeof` the whole struct.
+   A struct with fields you do not know: declare `sizeof` the whole struct. A glue that
+   leaves eax alone (callers ignore it, the original's is path-dependent residue): the
+   row is `RET_VOID`, but then some range must be declared on every path, and better a
+   data range than only an argument slot, or the control is blind.
+   The harness holds 7 ranges of 512 bytes. A routine that can write more in one call
+   (a pass over a long array) cannot be verified yet: give it up and report it. Never
+   declare part of what it writes: shadow mode restores only the declared ranges before
+   running your version, so a partial declaration makes it run on data the original
+   already changed. That passes replay (which restores all memory) and fails live.
 5. **Calls out.** If the original still holds a value in a register across a call (eax
    unchanged by the callee, say), that register is an input to the callee: set it before
-   `guest_call`, exactly as the original had it.
+   `guest_call`, exactly as the original had it, all 32 bits: a `mov cx, ...` leaves
+   ecx's top half whatever it was, and replay matches ecx exactly. When the callee has a
+   readable twin, calling it directly avoids the question. A routine that tail-jumps on
+   with its own arguments: `guest_thiscall(...)` then `guest_return(0)`. A callee that
+   takes the address of a local: the glue lowers `g_esp` below the local before the
+   call and restores it before `guest_return` (`view_project_point` in view.c); the
+   readable function never touches `g_esp`.
+
+Inputs in other registers (eax, esi, edx: the compiler's own conventions) are read in
+the glue (`g_esi`) and passed to the readable function as ordinary arguments. Plain C
+`float` arithmetic is exact for SSE (`-ffp-contract=off`); only x87 needs `x87_round`.
 
 ## Readability (what the grade checks, and what it cannot)
 
