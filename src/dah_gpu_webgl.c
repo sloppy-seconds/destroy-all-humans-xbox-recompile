@@ -133,8 +133,18 @@ EM_JS(void, dwg_canvas_size, (int w, int h), {
     if (c.height != h) c.height = h;
 });
 EM_JS(void, dwg_post_frame, (unsigned seq), {
-    var b = GL.currentContext.GLctx.canvas.transferToImageBitmap();
-    postMessage({ dahBitmap: b, seq: seq }, [b]);
+    try {
+        var b = GL.currentContext.GLctx.canvas.transferToImageBitmap();
+        postMessage({ dahBitmap: b, seq: seq }, [b]);
+    } catch (e) {
+        if (!Module.dwgPostErr) { Module.dwgPostErr = 1; err("[WEBGL] frame not posted: " + e); }
+    }
+});
+/* The context can be lost (GPU reset, memory pressure, the browser's own limits).
+ * This thread never returns to its event loop, so the webglcontextlost event never
+ * arrives: the flag is read at each flip instead (a property, no GPU round trip). */
+EM_JS(int, dwg_lost, (void), {
+    return GL.currentContext && GL.currentContext.GLctx.isContextLost() ? 1 : 0;
 });
 
 static int s_state;              /* 0 not tried, 1 up, -1 failed */
@@ -1414,8 +1424,11 @@ static void wg_present_sync(void)
     if (s_state <= 0)
         return;
     dah_fb_flip_get(&va, &pitch, &aa);
-    if (!va || !(t = surf_at(va)))
+    if (!va || !(t = surf_at(va))) {
+        static uint32_t said;
+        if (va && va != said) { said = va; LOG("present: surface 0x%08X has no target: no frame this flip\n", va); }
         return;
+    }
     resolve(t);
     if (s_present)
         present_gpu(t, aa);
@@ -1455,11 +1468,62 @@ static void wg_present_sync(void)
     to_guest(va, pitch, w, h, t->w);
 }
 
+/* DAH_WEBGL_LOSE_AT=<flip>: lose the context there on purpose (WEBGL_lose_context),
+ * to check the recovery below. */
+EM_JS(void, dwg_lose, (void), {
+    var x = GL.currentContext.GLctx.getExtension("WEBGL_lose_context");
+    if (x) x.loseContext(); else err("[WEBGL] no WEBGL_lose_context");
+});
+
+/* A lost context: every GL name this file holds is dead. Forget them all and let
+ * ready() make a new context on a new canvas at the next draw; targets then start
+ * again from guest memory and the title redraws them. A few times only: a context
+ * lost again and again is not going to come back. */
+static unsigned s_losses;
+static void lost_reset(void)
+{
+    double mb = 0;
+    int n = 0, ntex = 0;
+    s_losses++;
+    for (int i = 0; i < SURF_MAX; i++)
+        if (s_surf[i].tex) {   /* colour + depth/stencil, times the samples, + the resolve target */
+            n++;
+            mb += (double)s_surf[i].pw * s_surf[i].ph * (8.0 * s_msaa + (s_msaa > 1 ? 4 : 0)) / 1e6;
+        }
+    for (int i = 0; i < TEX_MAX; i++)
+        ntex += s_tex[i].tex != 0;
+    LOG("context LOST at flip %lu (loss %u): %d targets, ~%.0f MB; %d textures; scale %d, MSAA %d; %s\n",
+        s_frame, s_losses, n, mb, ntex, s_scale, s_msaa,
+        s_losses <= 3 ? "making a new context" : "giving up: frames stop");
+    memset(s_surf, 0, sizeof s_surf);
+    memset(s_tex, 0, sizeof s_tex);
+    memset(s_samp, 0, sizeof s_samp); s_nsamp = 0;
+    memset(s_fsc, 0, sizeof s_fsc);
+    memset(s_vsc, 0, sizeof s_vsc);
+    memset(s_link, 0, sizeof s_link);
+    s_copy_prog = s_copy_vao = s_copy_vbo = 0;
+    s_vs = s_fs_plain = 0;
+    s_vao = s_vbo = s_pvao = s_pvbo = s_pibo = 0;
+    s_down_fbo = s_down_rb = 0; s_down_w = s_down_h = 0;
+    s_pp = s_lut_tex = 0; s_pp_on = 0; s_lut_sig = 0;
+    s_state = s_losses <= 3 ? 0 : -1;
+}
+
 static void wg_flip(void)
 {
     static double last;
     double now = emscripten_get_now();
     s_frame++;
+    {
+        static long lose_at = -2;
+        if (lose_at == -2) lose_at = env_int("DAH_WEBGL_LOSE_AT", -1);
+        if (s_state > 0 && lose_at > 0 && s_frame == (unsigned long)lose_at) {
+            LOG("losing the context on purpose (DAH_WEBGL_LOSE_AT)\n");
+            dwg_lose();
+        }
+    }
+    if (s_state > 0 && dwg_lost())
+        lost_reset();
     if (s_check < 0) s_check = getenv("DAH_WEBGL_CHECK") ? atoi(getenv("DAH_WEBGL_CHECK")) : 0;
     if (s_check && last && now - last > 50)
         LOG("slow flip %lu: %.0f ms - compile %.1f (%u), link %.1f (%u), upload %.1f (%u, %u new), hash %.1f, readback %.1f\n",
