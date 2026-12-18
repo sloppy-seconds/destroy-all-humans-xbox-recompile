@@ -12,8 +12,10 @@ Steps, in order (any failure stops that routine):
   1. scope    the working tree changes only files a readable routine may touch
   2. build    cmake --build, no new warning in src/readable/
   3. registry each VA has a row in src/readable/registry.c
-  4. grade    tools/routine_grade.py --va: no mechanical finding (registers or
-              offsets in the readable function, logic in the glue, ...)
+  4. grade    tools/routine_grade.py --va: R1 (transliterated: registers, offsets or
+              addresses in the readable function, logic in the glue) fails; R2
+              (typed, some placeholder names) passes with its findings printed
+              as a warning, for the naming pass; R3? and R3 pass
   5. replay   (default) DAH_READABLE=replay on the stored corpus
               (docs/routines/README.md "Capture and replay"): every captured call
               equal, and the negative control fires on every call. Seconds.
@@ -98,8 +100,8 @@ def grade(va):
     r = subprocess.run([PY, "tools/routine_grade.py", "--va", f"0x{va:X}"], cwd=ROOT,
                        capture_output=True, text=True)
     text = (r.stdout + r.stderr).strip()
-    ok = "no findings" in text
-    return ok, text
+    m = re.search(r"grade (R1|R2|R3\?|R3)\b", text)
+    return (m.group(1) if m else None), text
 
 
 def env_for(extra):
@@ -189,9 +191,13 @@ def main():
         if va not in rows:
             fail(va, "no row in src/readable/registry.c k_routines (step 7 of the procedure)")
             continue
-        ok, text = grade(va)
-        if not ok:
-            fail(va, "routine_grade.py findings:\n" + "\n".join("      " + l for l in text.splitlines()))
+        g, text = grade(va)
+        if g is None or g == "R1":
+            fail(va, f"routine_grade.py says {g or 'nothing'}: R1 is transliterated, not readable:\n"
+                     + "\n".join("      " + l for l in text.splitlines()))
+        elif g == "R2":
+            say("WARN", f"0x{va:08X} grade R2 (passes; the naming pass will need these):\n"
+                + "\n".join("      " + l for l in text.splitlines()[3:]))
     todo = [va for va in vas if va not in failed]
     only = ",".join(f"0x{va:X}" for va in todo)
 
