@@ -254,7 +254,6 @@ static pthread_mutex_t s_cap_mu = PTHREAD_MUTEX_INITIALIZER;
 static int s_cap_ok = -1, s_cap_budget = 24;
 static uint64_t *s_cap_seen, *s_cap_next;
 static int *s_cap_taken;
-static uint64_t *s_hbuf;
 
 static int capture_open(void)
 {
@@ -268,7 +267,6 @@ static int capture_open(void)
     s_cap_next = calloc((size_t)n, sizeof *s_cap_next);
     s_cap_taken = calloc((size_t)n, sizeof *s_cap_taken);
     for (int i = 0; i < n; i++) s_cap_next[i] = 1;
-    s_hbuf = malloc(all_pages() * 2 * sizeof *s_hbuf);
     fprintf(stderr, "[REPLAY] capture into %s: up to %d calls per routine, %zu MB of RAM and the "
             "%u MB contiguous window each (pages stored once)\n", s_dir, s_cap_budget,
             xbox_GetMappedSize() >> 20, CONTIG_SIZE >> 20);
@@ -290,14 +288,21 @@ static void capture_extra(int k)
     snprintf(name, sizeof name, "sub_%08X", s_extra_va[k]);
     capture_slot(dah_readable_routine_count() + k, s_extra_va[k], s_extra_fn[k], 0xFFFFFFFFu, name);
 }
-#define XT(n) static void xtramp_##n(void) { capture_extra(n); }
-#define XT8(a) XT(a##0) XT(a##1) XT(a##2) XT(a##3) XT(a##4) XT(a##5) XT(a##6) XT(a##7)
-#define XT64(b) XT8(b##0) XT8(b##1) XT8(b##2) XT8(b##3) XT8(b##4) XT8(b##5) XT8(b##6) XT8(b##7)
-XT64(0) XT64(1) XT64(2) XT64(3)
-#define XR(n) xtramp_##n,
-#define XR8(a) XR(a##0) XR(a##1) XR(a##2) XR(a##3) XR(a##4) XR(a##5) XR(a##6) XR(a##7)
-#define XR64(b) XR8(b##0) XR8(b##1) XR8(b##2) XR8(b##3) XR8(b##4) XR8(b##5) XR8(b##6) XR8(b##7)
-static const guest_fn k_xtramps[EXTRA_MAX] = { XR64(0) XR64(1) XR64(2) XR64(3) };
+/* 256 trampolines, slot (h * 8 + l): the index is arithmetic, not a pasted token (a
+ * pasted "010" is octal 8 but "100" is decimal 100: slots past 63 went wrong). */
+#define XT(h, l) static void xtramp_##h##_##l(void) { capture_extra((h) * 8 + (l)); }
+#define XT8(h) XT(h,0) XT(h,1) XT(h,2) XT(h,3) XT(h,4) XT(h,5) XT(h,6) XT(h,7)
+XT8(0) XT8(1) XT8(2) XT8(3) XT8(4) XT8(5) XT8(6) XT8(7) XT8(8) XT8(9) XT8(10) XT8(11)
+XT8(12) XT8(13) XT8(14) XT8(15) XT8(16) XT8(17) XT8(18) XT8(19) XT8(20) XT8(21) XT8(22)
+XT8(23) XT8(24) XT8(25) XT8(26) XT8(27) XT8(28) XT8(29) XT8(30) XT8(31)
+#define XR(h, l) xtramp_##h##_##l,
+#define XR8(h) XR(h,0) XR(h,1) XR(h,2) XR(h,3) XR(h,4) XR(h,5) XR(h,6) XR(h,7)
+static const guest_fn k_xtramps[EXTRA_MAX] = {
+    XR8(0) XR8(1) XR8(2) XR8(3) XR8(4) XR8(5) XR8(6) XR8(7) XR8(8) XR8(9) XR8(10) XR8(11)
+    XR8(12) XR8(13) XR8(14) XR8(15) XR8(16) XR8(17) XR8(18) XR8(19) XR8(20) XR8(21) XR8(22)
+    XR8(23) XR8(24) XR8(25) XR8(26) XR8(27) XR8(28) XR8(29) XR8(30) XR8(31)
+};
+_Static_assert(sizeof k_xtramps / sizeof k_xtramps[0] == EXTRA_MAX, "one trampoline per slot");
 
 /* For dah_readable_lookup under DAH_READABLE=capture: a routine named in
  * DAH_CAPTURE_VAS that is not registered. First call on the boot thread. */
@@ -340,31 +345,42 @@ static void capture_slot(int i, uint32_t va, guest_fn lifted, uint32_t ret, cons
         return;
     }
     s_cap_next[i] *= 2;
-    memset(&hd, 0, sizeof hd);
-    memcpy(hd.magic, CASE_MAGIC, 8);
-    hd.va = va; hd.ret = ret; hd.npages = (uint32_t)np; hd.page = PAGE; hd.seq = seq;
-    cpu_save(&hd.in);
-    for (size_t p = 0; p < np; p++) {
-        s_hbuf[p] = page_hash(page_ptr(p));
-        store_page(s_hbuf[p], page_ptr(p));
-    }
-    lifted();
-    cpu_save(&hd.out);
-    for (size_t p = 0; p < np; p++)
-        s_hbuf[np + p] = page_hash(page_ptr(p));
     {
-        char path[700], dir[640];
-        FILE *f;
-        snprintf(dir, sizeof dir, "%s/cases/%08X", s_dir, va);
-        mkdir(dir, 0755);
-        snprintf(path, sizeof path, "%s/%llu.case", dir, (unsigned long long)seq);
-        if ((f = fopen(path, "wb"))) {
-            fwrite(&hd, sizeof hd, 1, f);
-            fwrite(s_hbuf, sizeof *s_hbuf, np * 2, f);
-            fclose(f);
-            s_cap_taken[i]++;
+        /* The lock covers the page store only. Held across the call, a routine that
+         * runs for the rest of the game (one called from start-up does) kept every
+         * other capture out. Nested captures run inside the call, so each capture
+         * has its own hash buffer. */
+        uint64_t *hb = malloc(np * 2 * sizeof *hb);
+        if (!hb) { pthread_mutex_unlock(&s_cap_mu); lifted(); return; }
+        memset(&hd, 0, sizeof hd);
+        memcpy(hd.magic, CASE_MAGIC, 8);
+        hd.va = va; hd.ret = ret; hd.npages = (uint32_t)np; hd.page = PAGE; hd.seq = seq;
+        cpu_save(&hd.in);
+        for (size_t p = 0; p < np; p++) {
+            hb[p] = page_hash(page_ptr(p));
+            store_page(hb[p], page_ptr(p));
         }
         fflush(s_idx);
+        pthread_mutex_unlock(&s_cap_mu);
+        lifted();
+        cpu_save(&hd.out);
+        for (size_t p = 0; p < np; p++)
+            hb[np + p] = page_hash(page_ptr(p));
+        {
+            char path[700], dir[640];
+            FILE *f;
+            snprintf(dir, sizeof dir, "%s/cases/%08X", s_dir, va);
+            mkdir(dir, 0755);
+            snprintf(path, sizeof path, "%s/%llu.case", dir, (unsigned long long)seq);
+            pthread_mutex_lock(&s_cap_mu);
+            if ((f = fopen(path, "wb"))) {
+                fwrite(&hd, sizeof hd, 1, f);
+                fwrite(hb, sizeof *hb, np * 2, f);
+                fclose(f);
+                s_cap_taken[i]++;
+            }
+        }
+        free(hb);
     }
     if (s_cap_taken[i] == 1 || s_cap_taken[i] == s_cap_budget)
         fprintf(stderr, "[REPLAY] captured %s 0x%08X: %d of %d calls (call #%llu)\n",
