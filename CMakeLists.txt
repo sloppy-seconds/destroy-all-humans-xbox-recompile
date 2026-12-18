@@ -181,6 +181,7 @@ set(GAME_SOURCES
     src/readable/leaves.c
     src/dah_gpu_sdl3.c
     src/dah_gpu_draw.c
+    src/dah_rc_glsl.c
     src/dah_intro.c
     src/dah_fb_stub.c
     src/dah_lua_selftest.c

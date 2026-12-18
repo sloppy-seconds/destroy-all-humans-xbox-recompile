@@ -133,9 +133,15 @@ static int nd_program(const Nv2aSurface *s, const Nv2aProgramBatch *b) { (void)s
 static void nd_flip(void) { dah_gpu_flips++; }
 static const Nv2aBackend s_nodraw = { .draw = nd_draw, .draw_program = nd_program, .flip = nd_flip };
 
+void dah_gpu_webgl_register(void);   /* src/dah_gpu_webgl.c */
+
 void dah_gpu_sdl3_start(void)
 {
-    const char *e = getenv("DAH_WASM_NODRAW");
+    const char *e = getenv("DAH_WASM_NODRAW"), *g = getenv("DAH_WASM_WEBGL");
+    if (g && *g == '1') {
+        dah_gpu_webgl_register();       /* the browser: WebGL2 (issue 055) */
+        return;
+    }
     if (e && *e == '1') {
         nv2a_backend_register(&s_nodraw);
         fprintf(stderr, "[WASM] DAH_WASM_NODRAW: batches taken and not drawn (measurement)\n");

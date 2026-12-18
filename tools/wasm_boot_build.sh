@@ -47,7 +47,8 @@ RT="$TP/platform/host_time.c $TP/platform/win32_compat.c $TP/platform/recomp_exi
 # 3. ours: the native GAME_SOURCES minus the GPU draw path and the intro movie
 OURS="src/main.c src/recomp_manual.c src/dah_route.c src/dah_coverage.c tools/wasm/boot_paths.c
  src/dah_settings.c $(ls src/readable/*.c) src/dah_lua_selftest.c src/dah_lua_eval.c
- src/dah_lua_trace.c src/dah_scene_trace.c src/dah_capture.c src/dah_fb_stub.c tools/wasm/boot_stubs.c"
+ src/dah_lua_trace.c src/dah_scene_trace.c src/dah_capture.c src/dah_fb_stub.c tools/wasm/boot_stubs.c
+ src/dah_gpu_webgl.c src/dah_rc_glsl.c"
 
 compile() {  # compile <src> : object name from the path, rebuilt when older
   local s=$1 o
@@ -62,7 +63,7 @@ echo "compile errors: $(cat "$OUT"/o/*.err | grep -c 'error:' || true)"
 
 # 4. link: 4 GB - 64 KB of shared memory, the module's own data from 0x84000000,
 #    so guest RAM, the contiguous window and the apertures sit at their own VAs
-emcc -O2 -pthread -sPROXY_TO_PTHREAD -sPTHREAD_POOL_SIZE=64 -sPTHREAD_POOL_SIZE_STRICT=0 \
+emcc -O2 -pthread -sPROXY_TO_PTHREAD -sMAX_WEBGL_VERSION=2 -sMIN_WEBGL_VERSION=2 -lGL -sPTHREAD_POOL_SIZE=64 -sPTHREAD_POOL_SIZE_STRICT=0 \
   -sINITIAL_MEMORY=4294901760 -sMAXIMUM_MEMORY=4294901760 -sGLOBAL_BASE=$((0x84000000)) \
   -sSTACK_SIZE=8MB -sDEFAULT_PTHREAD_STACK_SIZE=2MB -sNODERAWFS=1 -sEXIT_RUNTIME=1 \
   -sERROR_ON_UNDEFINED_SYMBOLS=1 -sALLOW_BLOCKING_ON_MAIN_THREAD=1 \
@@ -74,7 +75,7 @@ ls -la "$OUT/dah.wasm" 2>/dev/null || echo "link failed"
 #    build/wasm-web/dah.js + dah.wasm, served by web/render's dev server at /wasm/.
 if [ "${WEB:-0}" = 1 ]; then
   mkdir -p build/wasm-web
-  emcc -O2 -pthread -sPROXY_TO_PTHREAD -sPTHREAD_POOL_SIZE=${WEB_POOL:-64} -sPTHREAD_POOL_SIZE_STRICT=0 \
+  emcc -O2 -pthread -sPROXY_TO_PTHREAD -sMAX_WEBGL_VERSION=2 -sMIN_WEBGL_VERSION=2 -lGL -sPTHREAD_POOL_SIZE=${WEB_POOL:-64} -sPTHREAD_POOL_SIZE_STRICT=0 \
     -sINITIAL_MEMORY=4294901760 -sMAXIMUM_MEMORY=4294901760 -sGLOBAL_BASE=$((0x84000000)) \
     -sSTACK_SIZE=8MB -sDEFAULT_PTHREAD_STACK_SIZE=2MB -sENVIRONMENT=worker -sFORCE_FILESYSTEM=1 \
     -sERROR_ON_UNDEFINED_SYMBOLS=1 -sALLOW_BLOCKING_ON_MAIN_THREAD=1 \

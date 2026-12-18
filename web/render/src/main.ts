@@ -141,7 +141,7 @@ const useEngine = new URLSearchParams(location.search).get("engine") !== "0";
 // playing its front end by the route farm_from_title; once it has Crypto on the level
 // the figure is where the game puts him. An experiment: the game is played on its own
 // page (game.html, the site's root), this page is the reconstruction viewer.
-const wasmGame = useEngine && new URLSearchParams(location.search).get("wasm") === "1" ? WasmGame.start("farm_from_title") : null;
+const wasmGame = useEngine && new URLSearchParams(location.search).get("wasm") === "1" ? WasmGame.start("farm_from_title", { draw: "0" }) : null;
 let pageEngine: PageEngine | null = null;
 const keyboardPad = useEngine ? new KeyboardPad() : null;
 // ?session=<name>: replay a recorded live session's clip timeline on the player

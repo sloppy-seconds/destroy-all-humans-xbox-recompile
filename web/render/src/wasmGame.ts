@@ -48,11 +48,12 @@ export class WasmGame {
 
   /** null where the browser cannot run it (no cross-origin isolation: not HTTPS or
    *  localhost). `keys`: the pad takes over when the route ends; `env`: more variables
-   *  for the game, "K=V,K=V"; `draw`: keep the CPU rasteriser (slow, nothing shown). */
-  static start(route = "", o: { keys?: boolean; env?: string; draw?: boolean } = {}): WasmGame | null {
+   *  for the game, "K=V,K=V"; `draw`: "gl" WebGL2 (the default), "cpu" the CPU
+   *  rasteriser, "0" nothing drawn (full speed, black). */
+  static start(route = "", o: { keys?: boolean; env?: string; draw?: string } = {}): WasmGame | null {
     if (!self.crossOriginIsolated) return null;
     const env = [o.env, o.keys === false || !route ? "" : "DAH_ROUTE_HANDOFF=1"].filter(Boolean).join(",");
-    const q = new URLSearchParams({ env, ...(route ? { route } : {}), ...(o.draw ? { draw: "1" } : {}) });
+    const q = new URLSearchParams({ env, ...(route ? { route } : {}), ...(o.draw ? { draw: o.draw } : {}) });
     const g = new WasmGame(new Worker(`/wasm/dah.js?${q}`));
     g.keys = o.keys !== false;
     return g;

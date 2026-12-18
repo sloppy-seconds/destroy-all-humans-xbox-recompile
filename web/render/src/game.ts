@@ -1,12 +1,12 @@
 // The game itself (src/wasmGame.ts): the whole recompiled game in wasm, in a worker,
 // its own frames on the page and the page's keyboard or controller as its pad. The
 // picture is the game's: each flip, the surface it finished is copied from the shared
-// guest memory to the canvas. For now the frames are drawn by the CPU rasteriser in
-// the worker (slow); the WebGL2 back end replaces that (issue 055).
+// guest memory to the canvas. The frames are drawn with WebGL2 in the worker
+// (src/dah_gpu_webgl.c, issue 055); ?draw=cpu uses the CPU rasteriser instead.
 //
 // Query: ?route=<name> plays tools/routes/<name>.txt and then hands over the pad
-// (?keys=0: never); ?env=K=V,... more variables for the game; ?draw=0 nothing drawn
-// (full speed, black screen); ?report=1 sends the log and a state line every 0.25 s to
+// (?keys=0: never); ?env=K=V,... more variables for the game; ?draw=gl|cpu|0 (0:
+// nothing drawn, full speed, black screen); ?report=1 sends the log and a state line every 0.25 s to
 // the dev server's /log (DAH_PAGE_LOG). F2 shows the log.
 import { WasmGame, type GameFrame } from "./wasmGame.ts";
 import { KeyboardPad, gamepadState, gamepadName, mergePads } from "./pad.ts";
@@ -30,7 +30,7 @@ if (report) setInterval(() => {
 addEventListener("keydown", (e) => { if (e.code === "F2") { document.body.classList.toggle("showlog"); e.preventDefault(); } });
 
 const route = q.get("route") ?? "";
-const draw = q.get("draw") !== "0";
+const draw = q.get("draw") ?? "gl";
 const game = WasmGame.start(route, { keys: q.get("keys") !== "0", env: q.get("env") ?? "", draw });
 if (!game) log("[PAGE] the game cannot run here: the page is not cross-origin isolated (needs HTTPS or localhost)");
 else game.onLog = log;

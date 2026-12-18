@@ -82,9 +82,12 @@ Module.preRun.push(() => {
   }
   try { FS.mkdir('/saves'); } catch (e) { /* exists */ }
   const q = new URLSearchParams(self.location.search);
+  const draw = q.get('draw') ?? 'gl';
   Object.assign(ENV, {
     RECOMP_HEADLESS: '1', DAH_GPU_NOWIN: '1', RECOMP_MISSING_FILES: '1', DAH_INTRO: '0',
-    DAH_GAME_DISC: '/disc', DAH_SAVE_DIR: '/saves', DAH_WASM_NODRAW: q.get('draw') === '1' ? '0' : '1',
+    DAH_GAME_DISC: '/disc', DAH_SAVE_DIR: '/saves',
+    // ?draw=gl (default) WebGL2 (src/dah_gpu_webgl.c), cpu the CPU rasteriser, 0 nothing
+    DAH_WASM_WEBGL: draw === 'gl' ? '1' : '0', DAH_WASM_NODRAW: draw === '0' ? '1' : '0',
   });
   // ?env=K=V,K=V: further switches, as on a native command line (e.g. DAH_POSLOG=1)
   for (const kv of (q.get('env') || '').split(',').filter(Boolean)) {
