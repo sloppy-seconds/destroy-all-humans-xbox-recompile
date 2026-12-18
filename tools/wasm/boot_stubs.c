@@ -122,7 +122,25 @@ uint64_t xa2_samples_played(void)
 
 unsigned long dah_gpu_flips;
 void dah_gpu_sdl3_after_layout(void) {}
-void dah_gpu_sdl3_start(void) {}
+
+/* DAH_WASM_NODRAW=1: a back end that takes every batch and draws nothing, so the
+ * pushbuffer, fences and flips run as before with no pixel or vertex-program work.
+ * A measurement of what the CPU rasteriser costs, not a faithful mode: GET_REPORT's
+ * occlusion counts come from the rasteriser and read 0 here. */
+#include "nv2a_backend.h"
+static void nd_draw(const Nv2aSurface *s, const Nv2aBatch *b) { (void)s; (void)b; }
+static int nd_program(const Nv2aSurface *s, const Nv2aProgramBatch *b) { (void)s; (void)b; return 1; }
+static void nd_flip(void) { dah_gpu_flips++; }
+static const Nv2aBackend s_nodraw = { .draw = nd_draw, .draw_program = nd_program, .flip = nd_flip };
+
+void dah_gpu_sdl3_start(void)
+{
+    const char *e = getenv("DAH_WASM_NODRAW");
+    if (e && *e == '1') {
+        nv2a_backend_register(&s_nodraw);
+        fprintf(stderr, "[WASM] DAH_WASM_NODRAW: batches taken and not drawn (measurement)\n");
+    }
+}
 int dah_gpu_sdl3_run_main(int (*guest_main)(void)) { return guest_main(); }
 int dah_intro_run(void) { return 0; }
 
@@ -135,9 +153,23 @@ int dah_intro_run(void) { return 0; }
 #endif
 /* xinput_sdl3.c with no pad open: port 0 falls back to the keyboard. */
 int xbox_InputKeyboardPoll(XBOX_INPUT_STATE *out);
+
+/* The browser page's pad (tools/wasm/web_pre.js hands the page this block's address):
+ *   +0 on       nonzero while the page drives port 0
+ *   +4 packet   the page bumps it on every change, as XInput's dwPacketNumber
+ *   +8 the XBOX_GAMEPAD the page fills from its keyboard or gamepad (18 bytes)
+ * The page writes it in the shared memory; the game reads it when it polls. */
+static volatile struct { uint32_t on, packet; XBOX_GAMEPAD pad; } s_web_pad;
+uint32_t dah_web_pad_addr(void) { return (uint32_t)(uintptr_t)&s_web_pad; }
+
 DWORD xbox_InputGetState(DWORD port, XBOX_INPUT_STATE *state)
 {
     if (port >= 4 || !state) return ERROR_DEVICE_NOT_CONNECTED;
+    if (port == 0 && s_web_pad.on) {
+        state->dwPacketNumber = s_web_pad.packet;
+        memcpy(&state->Gamepad, (const void *)&s_web_pad.pad, sizeof state->Gamepad);
+        return 0;
+    }
     if (port == 0 && xbox_InputKeyboardPoll(state)) return 0;
     return ERROR_DEVICE_NOT_CONNECTED;
 }

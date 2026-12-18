@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Destroy All Humans! - the game in wasm</title>
+<style>
+  body { margin: 0; background: #0b0e14; color: #cfd6e4; font: 13px/1.4 monospace; }
+  #state { position: fixed; top: 8px; left: 8px; white-space: pre; }
+  #log { position: fixed; bottom: 0; left: 0; right: 0; height: 40%; overflow: auto; white-space: pre; opacity: 0.7; padding: 4px 8px; }
+</style>
+</head>
+<body>
+<div id="state">starting…</div>
+<div id="log"></div>
+<script type="module" src="./src/game.ts"></script>
+</body>
+</html>

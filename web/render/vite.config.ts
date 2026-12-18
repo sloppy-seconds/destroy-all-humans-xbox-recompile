@@ -2,7 +2,7 @@
 // player's disc is served at /disc/ for the page to read; nothing is copied. Without
 // it, the page asks the player to pick the folder.
 import { defineConfig, type Plugin } from "vite";
-import { createReadStream, existsSync, statSync, readdirSync } from "node:fs";
+import { appendFileSync, createReadStream, existsSync, statSync, readdirSync } from "node:fs";
 import { resolve, join, normalize } from "node:path";
 
 function disc(): Plugin {
@@ -10,6 +10,14 @@ function disc(): Plugin {
   return {
     name: "dah-disc",
     configureServer(server) {
+      // cross-origin isolation on every response, the middlewares' own included (the
+      // config's server.headers does not reach them): the wasm game's worker and its
+      // threads need SharedArrayBuffer
+      server.middlewares.use((_req, res, next) => {
+        res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+        res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+        next();
+      });
       server.middlewares.use("/disc/", (req, res, next) => {
         if (!root) { res.statusCode = 404; res.end(); return; }
         const rel = normalize(decodeURIComponent((req.url ?? "/").split("?")[0])).replace(/^([/\\])+/, "");
@@ -28,6 +36,8 @@ function disc(): Plugin {
           createReadStream(f, { start, end }).pipe(res);
           return;
         }
+        res.setHeader("Content-Length", String(size));
+        if (req.method === "HEAD") { res.end(); return; }
         createReadStream(f).pipe(res);
       });
       // the extracted scripts (game_files/scripts, tools/lua_decompile.sh), listed for
@@ -71,6 +81,58 @@ function disc(): Plugin {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify(out));
       });
+      // The wasm game (game.html, tools/wasm_boot_build.sh WEB=1). /disc-list: every
+      // file of the disc as [path, size], for the module's lazy files. /saves-list and
+      // /saves/: DAH_SAVES, a directory of save data the game starts from -- give it a
+      // scratch copy, never the player's own: the game writes saves (in memory only
+      // here, but the copy is what it was handed). /routes/: tools/routes. /wasm/:
+      // build/wasm-web.
+      server.middlewares.use("/disc-list", (_req, res) => {
+        const out: [string, number][] = [];
+        const walk = (d: string, rel: string) => {
+          for (const e of readdirSync(d, { withFileTypes: true })) {
+            if (e.isDirectory()) walk(join(d, e.name), rel + e.name + "/");
+            else out.push([rel + e.name, statSync(join(d, e.name)).size]);
+          }
+        };
+        if (root) walk(root, "");
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify(out));
+      });
+      const saves = process.env.DAH_SAVES ? resolve(process.env.DAH_SAVES) : null;
+      server.middlewares.use("/saves-list", (_req, res) => {
+        const out: string[] = [];
+        const walk = (d: string, rel: string) => {
+          for (const e of readdirSync(d, { withFileTypes: true })) {
+            if (e.isDirectory()) walk(join(d, e.name), rel + e.name + "/");
+            else out.push(rel + e.name);
+          }
+        };
+        if (saves && existsSync(saves)) walk(saves, "");
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify(out));
+      });
+      const served = (prefix: string, dir: string | null, type: (name: string) => string) =>
+        server.middlewares.use(prefix, (req, res, next) => {
+          const rel = normalize(decodeURIComponent((req.url ?? "/").split("?")[0])).replace(/^([/\\])+/, "");
+          const f = dir && join(dir, rel);
+          if (!f || !f.startsWith(dir) || !existsSync(f) || !statSync(f).isFile()) return next();
+          res.setHeader("Content-Type", type(rel));
+          createReadStream(f).pipe(res);
+        });
+      served("/saves/", saves, () => "application/octet-stream");
+      served("/routes/", resolve(import.meta.dirname, "../../tools/routes"), () => "text/plain");
+      served("/wasm/", resolve(import.meta.dirname, "../../build/wasm-web"),
+        (n) => n.endsWith(".wasm") ? "application/wasm" : "text/javascript");
+      // DAH_PAGE_LOG=<file>: game.html appends its log here (headless checks)
+      server.middlewares.use("/log", (req, res) => {
+        let body = "";
+        req.on("data", (d) => (body += d));
+        req.on("end", () => {
+          if (process.env.DAH_PAGE_LOG) appendFileSync(process.env.DAH_PAGE_LOG, body + "\n");
+          res.end();
+        });
+      });
       server.middlewares.use("/disc-config", (_req, res) => {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ served: !!root }));
@@ -81,5 +143,7 @@ function disc(): Plugin {
 
 export default defineConfig({
   plugins: [disc()],
-  server: { fs: { allow: [resolve(import.meta.dirname, "..")] } },
+  server: {
+    fs: { allow: [resolve(import.meta.dirname, "..")] },
+  },
 });

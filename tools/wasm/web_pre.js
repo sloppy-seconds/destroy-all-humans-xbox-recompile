@@ -1,0 +1,72 @@
+// The browser build (tools/wasm_boot_build.sh, step 5): the module runs in a Worker the
+// page creates (web/render/src/gameWorker.ts), which is the runtime's main thread; the
+// game's own main runs in a pthread (PROXY_TO_PTHREAD), so this worker stays free to
+// serve the filesystem the game's threads reach through it.
+//
+// Before main, from the dev server (web/render/vite.config.ts):
+//   /disc-list      the player's disc as [path, size]: each file a lazy file under
+//                   /disc, read by byte range only when the game reads it
+//   /saves-list     the save directory (a scratch copy the server names): copied into
+//                   /saves, which the game reads and writes in memory
+//   ?route=<name>   an optional route (tools/routes), as DAH_ROUTE
+//   ?env=K=V,...    further variables
+// The variables are the headless node run's (tools/wasm_boot_run.sh).
+// Only in the runtime's own worker: a pthread worker's messages go to emscripten's
+// handler, which proxies their output here anyway.
+if (!ENVIRONMENT_IS_PTHREAD) {
+  Module.print = (s) => postMessage({ log: String(s) });
+  Module.printErr = (s) => postMessage({ log: String(s) });
+}
+Module.preRun = Module.preRun || [];
+Module.preRun.push(() => {
+  const get = (url, binary) => {
+    const x = new XMLHttpRequest();
+    x.open('GET', url, false);
+    if (binary) x.responseType = 'arraybuffer';
+    x.send();
+    if (x.status !== 200) throw new Error(url + ': HTTP ' + x.status);
+    return binary ? new Uint8Array(x.response) : x.responseText;
+  };
+  const mkdirs = (p) => {
+    let d = '';
+    for (const part of p.split('/').slice(1, -1)) {
+      d += '/' + part;
+      try { FS.mkdir(d); } catch (e) { /* exists */ }
+    }
+  };
+  const disc = JSON.parse(get('/disc-list'));
+  for (const [path] of disc) {
+    const full = '/disc/' + path;
+    mkdirs(full);
+    const i = full.lastIndexOf('/');
+    FS.createLazyFile(full.slice(0, i), full.slice(i + 1), '/disc/' + path.split('/').map(encodeURIComponent).join('/'), true, false);
+  }
+  const saves = JSON.parse(get('/saves-list'));
+  for (const path of saves) {
+    const full = '/saves/' + path;
+    mkdirs(full);
+    FS.writeFile(full, get('/saves/' + path.split('/').map(encodeURIComponent).join('/'), true));
+  }
+  try { FS.mkdir('/saves'); } catch (e) { /* exists */ }
+  const q = new URLSearchParams(self.location.search);
+  Object.assign(ENV, {
+    RECOMP_HEADLESS: '1', DAH_GPU_NOWIN: '1', RECOMP_MISSING_FILES: '1', DAH_INTRO: '0',
+    DAH_GAME_DISC: '/disc', DAH_SAVE_DIR: '/saves', DAH_WASM_NODRAW: q.get('draw') === '1' ? '0' : '1',
+  });
+  // ?env=K=V,K=V: further switches, as on a native command line (e.g. DAH_POSLOG=1)
+  for (const kv of (q.get('env') || '').split(',').filter(Boolean)) {
+    const i = kv.indexOf('=');
+    if (i > 0) ENV[kv.slice(0, i)] = kv.slice(i + 1);
+  }
+  if (q.get('route')) {
+    FS.mkdir('/routes');
+    FS.writeFile('/routes/route.txt', get('/routes/' + encodeURIComponent(q.get('route')) + '.txt', true));
+    ENV.DAH_ROUTE = '/routes/route.txt';
+  }
+  postMessage({ log: '[WEB] disc ' + disc.length + ' files, saves ' + saves.length + ' files' });
+});
+// The page reads and writes guest memory directly: hand it the shared memory and the
+// pad block's address once the module is up.
+Module.onRuntimeInitialized = () => {
+  postMessage({ memory: wasmMemory, pad: Module._dah_web_pad_addr() });
+};

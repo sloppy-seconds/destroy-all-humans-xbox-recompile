@@ -188,6 +188,41 @@ void dah_route_record(uint16_t buttons, const uint8_t analog[8], const int16_t s
         rec_flush();
 }
 
+/* DAH_POSLOG=1: at each new frame-counter loop, Crypto's position as
+ * "[POS] loop <n> <x> <y> <z>", printed when it changed. The chain is the page's
+ * (web/render/src/game.ts): player object [[0x25FCEC]+0x38], focused body +0x30,
+ * position [body+0x28]+0x2C. The same line in the native build, the wasm build in
+ * node and the browser page, so their series compare loop for loop. */
+static int pos_ok(uint32_t va)
+{
+    return (va >= 0x10000u && va < 0x04000000u) || (va >= 0x80000000u && va < 0x84000000u);
+}
+static void poslog(uint32_t rel)
+{
+    static int on = -1;
+    static uint32_t last_rel = 0xFFFFFFFFu;
+    static float last[3];
+    uint32_t v;
+    float p[3];
+
+    if (on < 0)
+        on = getenv("DAH_POSLOG") && *getenv("DAH_POSLOG") == '1';
+    if (!on || rel == last_rel)
+        return;
+    last_rel = rel;
+#define PL32(va) (*(volatile uint32_t *)(g_xbox_mem_offset + (uint32_t)(va)))
+    v = PL32(0x25FCECu);
+    if (!pos_ok(v) || !pos_ok(v = PL32(v + 0x38)) || !pos_ok(v = PL32(v + 0x30))
+        || !pos_ok(v = PL32(v + 0x28)))
+        return;
+#undef PL32
+    memcpy(p, (const void *)(g_xbox_mem_offset + v + 0x2C), sizeof p);
+    if (!memcmp(p, last, sizeof p))
+        return;
+    memcpy(last, p, sizeof p);
+    fprintf(stderr, "[POS] loop %u %.4f %.4f %.4f\n", rel, p[0], p[1], p[2]);
+}
+
 /* Fill the XINPUT_GAMEPAD part (buttons, 8 analog, 4 sticks) for this poll.
  * Returns 0 when no route is active (use the real input). */
 int dah_route_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
@@ -207,6 +242,7 @@ int dah_route_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
         fprintf(stderr, "[ROUTE] first pad poll at frame counter %u\n", now);
     }
     rel = now - origin;
+    poslog(rel);
     for (i = 0; i < step_count; i++) {
         if (rel < at + steps[i].loops)
             break;

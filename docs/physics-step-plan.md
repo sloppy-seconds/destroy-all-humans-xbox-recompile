@@ -310,3 +310,42 @@ The live return differs from the harness elsewhere by 1,195,876 bytes, all in
 `0x81094000-0x811C0000`: the 640x480 front buffer (the game's 2,400 KB framebuffer
 allocation) that the rasteriser thread was drawing during the call. 128 indirect calls
 inside the step, as on the native captures.
+
+### The game in the browser (issue 054, 2026-12-18)
+
+**Feasible, measured.** A probe of the same layout (4 GB shared memory, `GLOBAL_BASE
+0x84000000`, the module in a Worker, a pthread) runs in Firefox 162 when the page is
+cross-origin isolated: data at `0x84000320`, RAM at 0, the window at `0x80000000`, the
+aperture at `0xFD000000`, a thread's writes visible. Chrome is not on this machine:
+unchecked.
+
+**Speed is the rasteriser.** In node, the wasm game on the farm ran 63 flips per 10 s
+with the CPU rasteriser drawing, and 301 with `DAH_WASM_NODRAW=1` (a back end that takes
+every batch and draws nothing; `tools/wasm/boot_stubs.c`): the game's full 30 fps, 80%
+of the time waiting on the vblank. Not faithful where the game reads occlusion counts
+back (`GET_REPORT` reads 0), so it is the page's mode, not a reference.
+
+**The build.** `WEB=1 tools/wasm_boot_build.sh` links the same objects for a Worker
+(`build/wasm-web`); `tools/wasm/web_pre.js` mounts the disc as lazy files read by byte
+range from the dev server (`/disc-list`, `/disc/`), copies the saves (`DAH_SAVES`, a
+scratch copy) into memory, and hands the page the shared memory and the pad block.
+`web/render/game.html?route=<name>&env=K=V&report=1` runs it; `vite.config.ts` puts the
+isolation headers on every response and serves `/wasm/`, `/routes/`, `/saves/`, `/log`.
+
+**First run (Firefox 162 headless, `farm_from_title`):** boot to the farm in 86 s from
+page load; on the farm 301 flips per 10 s (waiting 96%). Crypto's position read by the
+page through the player object (`[[0x25FCEC]+0x38]`, focused body `+0x30`, position
+`[body+0x28]+0x2C`): `974.289 546.506 9.963`, as in the node capture.
+
+**Against native, loop by loop.** `DAH_POSLOG=1` (`src/dah_route.c`) prints Crypto's
+position at each new frame-counter loop in every build; `tools/wasm/cmp_pos.py`
+compares two logs. On `farm_jetpack` (browser 1500 s window, native 900 s):
+- the same jump and the same three jetpack flights at the same loops: peaks 11.721
+  (loop 2602), 23.735 (3130), 23.735 (4048), 23.735 (4966) in both. Loops 2500-5057,
+  2558 frames, every coordinate within 0.0001 (the log's last decimal; a resting-z
+  offset of that size dates from the extra jump below);
+- native has one more jump, at loop 2394: the route's last menu press, which reached
+  the level in native and not in the browser. Not yet traced; the likely reason is
+  that the browser's load is slower (lazy files over HTTP) and the level takes input
+  only once something wall-clock-bound is done, so a press timed in frames lands on
+  different sides of it. Both runs sit on the ground from loop 2500 on, equal.
