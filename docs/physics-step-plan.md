@@ -284,3 +284,11 @@ against wasm:
   the game's threads that the host scheduler decides in either build, and every later
   heap block moves by one page;
 - the rest are counters and pointers of the kinds above.
+
+**The farm renders in wasm** (2026-12-18). With `RECOMP_FB_DUMP=<prefix>
+RECOMP_FB_DUMP_FLIPS=<file>` (the toolkit's flip dump, on while `<file>` exists) armed
+20 s after the route finishes, both builds show the same farm: the same camera, terrain,
+trees, fence, cows and truck, the mission beam, the saucer and probe arm, and Crypto
+idling (wasm flip 4060, 480 s window; native flip 4486, 420 s). What differs is timing:
+cloud scroll, and an ambient bird on Crypto in the native frame. The flips differ
+because each build paces against its own wall clock.

@@ -35,7 +35,8 @@ nothing from `/var/tmp` committed.
 - On `farm_from_title.txt` it boots, draws the front end (CPU rasteriser), loads the
   save and opens the farm's blocks. The hand-over at the switch (progress store, warm
   group, block path) is **byte-identical to native**; `.data` differs no more than two
-  native runs do (`tools/wasm/cmp_dumps.py`, `RECOMP_DUMP_ON_OPEN`).
+  native runs do (`tools/wasm/cmp_dumps.py`, `RECOMP_DUMP_ON_OPEN`). The farm renders
+  the same scene as native (flip dumps; doc).
 - Submodule branch **`feat/wasm-runtime`** (local only, like the others).
 - 045 and 050 closed as superseded. **Next: 042**, Crypto's step from the wasm game.
 - Speed: about the native headless run's pace with the CPU rasteriser: the route's 2988
