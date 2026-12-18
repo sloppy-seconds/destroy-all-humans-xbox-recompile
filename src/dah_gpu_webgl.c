@@ -29,9 +29,11 @@
  * Row order: GL row y is surface row y (NDC y = 2*y/h - 1), so a target's rows,
  * texture uploads and glReadPixels all run top-down like guest memory.
  *
- * Not yet: vertex programs on the GPU (draw_program is NULL, so the executor
- * runs them on the CPU and hands over transformed vertices), mip levels (level 0
- * only), the gamma ramp, occlusion counts.
+ * Vertex programs run on the GPU (draw_program; the toolkit's GLSL translation,
+ * as the SDL3 back end), falling back to the executor's CPU route for a program
+ * that does not translate or compile.
+ *
+ * Not yet: mip levels (level 0 only), the gamma ramp, occlusion counts.
  */
 #ifdef __EMSCRIPTEN__
 
@@ -45,9 +47,17 @@
 
 #include "nv2a_backend.h"
 #include "dah_rc_glsl.h"
+#include "nv2a_vsh_glsl.h"
 #include "d3d/d3d8_swizzle.h"
 
 #define LOG(...) fprintf(stderr, "[WEBGL] " __VA_ARGS__)
+/* DAH_WEBGL_CHECK=1: glGetError after the calls that carry it, the first 40 reported */
+static int s_check = -1, s_checked;
+#define CHECK(tag) do { \
+    if (s_check < 0) s_check = getenv("DAH_WEBGL_CHECK") != NULL; \
+    if (s_check) { GLenum e_ = glGetError(); \
+        if (e_ && s_checked++ < 40) LOG("GL error 0x%04X at %s (line %d)\n", e_, tag, __LINE__); } \
+} while (0)
 
 extern uintptr_t g_xbox_mem_offset;
 #define GUEST(va) ((uint8_t *)((uintptr_t)(uint32_t)(va) + g_xbox_mem_offset))
@@ -343,15 +353,16 @@ static GLint wrap_mode(uint32_t a)
 
 /* ---------------------------------------------------------------- shaders */
 
+/* Pre-transformed batches: the executor did the vertex work. */
 static const char *k_vs =
     "#version 300 es\n"
     "in vec4 aPos; in vec4 aCol; in vec2 aUV; in vec4 aSpec; in vec4 aFog;\n"
     "in vec4 aT0; in vec4 aT1; in vec4 aT2; in vec4 aT3;\n"
     "out vec4 vCol; out vec2 vUV; out vec4 vSpec; out vec4 vFog;\n"
-    "out vec4 vT0; out vec4 vT1; out vec4 vT2; out vec4 vT3;\n"
+    "out vec4 vT0; out vec4 vT1; out vec4 vT2; out vec4 vT3; out vec2 vClip;\n"
     "void main() {\n"
     "  gl_Position = aPos; vCol = aCol; vUV = aUV; vSpec = aSpec; vFog = aFog;\n"
-    "  vT0 = aT0; vT1 = aT1; vT2 = aT2; vT3 = aT3;\n"
+    "  vT0 = aT0; vT1 = aT1; vT2 = aT2; vT3 = aT3; vClip = vec2(1.0);\n"
     "}\n";
 
 /* No combiner from the executor: the stage-0 texture times the vertex colour. */
@@ -359,12 +370,75 @@ static const char *k_fs_plain =
     "#version 300 es\n"
     "precision highp float;\n"
     "in vec4 vCol; in vec2 vUV; in vec4 vSpec; in vec4 vFog;\n"
-    "in vec4 vT0; in vec4 vT1; in vec4 vT2; in vec4 vT3;\n"
+    "in vec4 vT0; in vec4 vT1; in vec4 vT2; in vec4 vT3; in vec2 vClip;\n"
     "uniform sampler2D s0; uniform int uTex;\n"
     "out vec4 oCol;\n"
     "void main() { oCol = uTex != 0 ? texture(s0, vUV) * vCol : vCol; }\n";
 
-static GLuint s_vs;
+/* Vertex programs on the GPU: the toolkit's translation of the title's program
+ * (nv2a_vsh_glsl.h) between this head and tail. The tail is the SDL3 back end's
+ * (dah_gpu_draw.c ddg_prog_tail): what the executor's CPU route does after the
+ * program, per vertex -- the w fix-up, the anti-aliasing scale, the two clip
+ * planes, the colour quantisation, the fog factor, the texture-coordinate scales
+ * -- then this back end's pixels -> clip space. GLSL ES differences: no vertex
+ * input arrays (sixteen inputs gathered into one), no `precise` (stripped from
+ * the translation: the GPU may fuse a multiply-add the interpreter did not, a
+ * last-bit difference), no gl_ClipDistance (vClip, discarded per fragment). */
+static const char *k_pvs_head =
+    "#version 300 es\n"
+    "precision highp float;\nprecision highp int;\n"
+    "in vec4 aV0; in vec4 aV1; in vec4 aV2; in vec4 aV3; in vec4 aV4; in vec4 aV5;\n"
+    "in vec4 aV6; in vec4 aV7; in vec4 aV8; in vec4 aV9; in vec4 aV10; in vec4 aV11;\n"
+    "in vec4 aV12; in vec4 aV13; in vec4 aV14; in vec4 aV15;\n"
+    "out vec4 vCol; out vec2 vUV; out vec4 vSpec; out vec4 vFog;\n"
+    "out vec4 vT0; out vec4 vT1; out vec4 vT2; out vec4 vT3; out vec2 vClip;\n"
+    "uniform vec4 c[192];\n"
+    "uniform vec4 u_aa, u_surf, u_uv, u_fog, u_fogc, u_misc;\n"
+    "uniform vec4 u_tcs[2];\n"
+    "#define NV2A_C(i) c[i]\n";
+
+static const char *k_pvs_tail =
+    "float ddg_fogf(float d) {\n"
+    "    if (u_fog.x == 0.0) return 1.0;\n"
+    "    int mode = int(u_fog.y);\n"
+    "    float px = u_fog.z, py = u_fog.w, f;\n"
+    "    if (isinf(d)) return (mode == 0x801 || mode == 0x802 || mode == 0x803) ? 0.0 : 1.0;\n"
+    "    if (mode == 0x800 || mode == 0x802) f = px + exp2(d * py * 16.0) - 1.5;\n"
+    "    else if (mode == 0x801 || mode == 0x803) f = px + exp2(-d * d * py * py * 32.0) - 1.5;\n"
+    "    else f = px + d * py - 1.0;\n"
+    "    if (mode == 0x802 || mode == 0x803 || mode == 0x804) f = abs(f);\n"
+    "    if (isnan(f)) f = 1.0;\n"
+    "    return clamp(f, 0.0, 1.0);\n"
+    "}\n"
+    "vec4 ddg_q8(vec4 c) { return floor(clamp(c, 0.0, 1.0) * 255.0 + 0.5) / 255.0; }\n"
+    "void main() {\n"
+    "    vec4 aV[16] = vec4[16](aV0, aV1, aV2, aV3, aV4, aV5, aV6, aV7,\n"
+    "                           aV8, aV9, aV10, aV11, aV12, aV13, aV14, aV15);\n"
+    "    vec4 p, d0, d1, fg, t0, t1, t2, t3;\n"
+    "    nv2a_vsh(aV, p, d0, d1, fg, t0, t1, t2, t3);\n"
+    "    float w = p.w;\n"
+    "    if ((w == 0.0 || isinf(w)) && (floatBitsToUint(w) >> 31) == 0u) w = 1.0;\n"
+    "    float x = p.x * u_aa.x;\n"
+    "    float y = p.y * u_aa.y;\n"
+    "    float zw = p.z * w;\n"
+    "    vClip = vec2(w - u_aa.z, u_misc.x != 0.0 ? zw - u_aa.w * w : 1.0);\n"
+    "    float nx = (x / u_surf.x) * 2.0 - 1.0;\n"
+    "    float ny = (y / u_surf.y) * 2.0 - 1.0;\n"
+    "    float nz = clamp((p.z - u_surf.z) / (u_surf.w - u_surf.z), 0.0, 1.0) * 2.0 - 1.0;\n"
+    "    gl_Position = vec4(nx * w, ny * w, nz * w, w);\n"
+    "    vCol = ddg_q8(d0);\n"
+    "    vSpec = ddg_q8(d1);\n"
+    "    float fa = floor(ddg_fogf(fg.x) * 255.0 + 0.5) / 255.0;\n"
+    "    vFog = vec4(u_fogc.rgb, fa);\n"
+    "    vUV = vec2(u_uv.z > 0.0 ? (t0.x * u_uv.x) / u_uv.z : 0.0,\n"
+    "               u_uv.w > 0.0 ? (t0.y * u_uv.y) / u_uv.w : 0.0);\n"
+    "    vT0 = vec4(t0.xy * u_tcs[0].xy, t0.zw);\n"
+    "    vT1 = vec4(t1.xy * u_tcs[0].zw, t1.zw);\n"
+    "    vT2 = vec4(t2.xy * u_tcs[1].xy, t2.zw);\n"
+    "    vT3 = vec4(t3.xy * u_tcs[1].zw, t3.zw);\n"
+    "}\n";
+
+static GLuint s_vs, s_fs_plain;
 
 static GLuint shader(GLenum kind, const char *src)
 {
@@ -374,65 +448,47 @@ static GLuint shader(GLenum kind, const char *src)
     glCompileShader(s);
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
     if (!ok) {
+        static int shown;
         char log[1024];
         glGetShaderInfoLog(s, sizeof log, NULL, log);
-        LOG("shader failed: %s\n%s\n", log, src);
+        LOG("shader failed: %s\n", log);
+        if (shown++ < 2)
+            LOG("source:\n%s\n", src);
         glDeleteShader(s);
         return 0;
     }
     return s;
 }
 
-static GLuint program(const char *fs_src)
+/* Fragment shaders by (combiner, stage count, alpha test): the same combiner
+ * with a different alpha reference is a different shader (dah_gpu_draw.c's
+ * key). Vertex shaders by program hash. Programs by the pair. */
+#define CACHE_MAX 4096
+typedef struct { uint64_t key; GLuint obj; } Entry;
+static Entry s_fsc[CACHE_MAX], s_vsc[CACHE_MAX];
+static char s_src[(1 << 18) + 8192], s_body[1 << 18];
+
+static Entry *lookup(Entry *t, uint64_t key, int *found)
 {
-    static const char *const attr[] = { "aPos", "aCol", "aUV", "aSpec", "aFog", "aT0", "aT1", "aT2", "aT3" };
-    GLuint fs = shader(GL_FRAGMENT_SHADER, fs_src), p;
-    GLint ok = 0;
-    char name[4] = "s0";
-    if (!fs) return 0;
-    p = glCreateProgram();
-    glAttachShader(p, s_vs);
-    glAttachShader(p, fs);
-    for (GLuint i = 0; i < 9; i++)
-        glBindAttribLocation(p, i, attr[i]);
-    glLinkProgram(p);
-    glDeleteShader(fs);
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[1024];
-        glGetProgramInfoLog(p, sizeof log, NULL, log);
-        LOG("link failed: %s\n", log);
-        glDeleteProgram(p);
-        return 0;
+    uint32_t k = (uint32_t)(key ^ (key >> 32)) % CACHE_MAX;
+    for (int i = 0; i < CACHE_MAX; i++) {
+        Entry *e = &t[(k + (uint32_t)i) % CACHE_MAX];
+        if (e->key == key) { *found = 1; return e; }
+        if (!e->key) { *found = 0; return e; }
     }
-    glUseProgram(p);
-    for (int k = 0; k < 4; k++) {
-        GLint u;
-        name[1] = (char)('0' + k);
-        if ((u = glGetUniformLocation(p, name)) >= 0)
-            glUniform1i(u, k);
-    }
-    return p;
+    return NULL;
 }
 
-/* Programs by (combiner, stage count, alpha test): the same combiner with a
- * different alpha reference is a different shader (dah_gpu_draw.c's key). */
-#define PROG_MAX 4096
-typedef struct { uint64_t key; GLuint prog; } Prog;
-static Prog s_prog[PROG_MAX];
-static GLuint s_plain;
-static char s_fs[24576];
-
-static GLuint program_for(const Nv2aCombiner *rc, int ntex, const Nv2aRenderState *rs)
+static GLuint fs_for(const Nv2aCombiner *rc, int ntex, const Nv2aRenderState *rs)
 {
     DahRcGlsl o = { 1, 0, 0, 0, 0x207, 0 };
     uint64_t key;
-    uint32_t k;
-    int i;
+    int found;
+    Entry *e;
 
     if (!rc) {
-        if (!s_plain) s_plain = program(k_fs_plain);
-        return s_plain;
+        if (!s_fs_plain) s_fs_plain = shader(GL_FRAGMENT_SHADER, k_fs_plain);
+        return s_fs_plain;
     }
     if (rs && rs->alpha_test_enable) {
         o.atest = 1;
@@ -442,26 +498,117 @@ static GLuint program_for(const Nv2aCombiner *rc, int ntex, const Nv2aRenderStat
     key = hash_bytes((const uint8_t *)rc, sizeof *rc) ^ ((uint64_t)ntex << 56)
         ^ ((uint64_t)(o.atest ? o.atest_func : 0x207) << 40) ^ ((uint64_t)o.atest_ref << 32);
     if (!key) key = 1;
-    k = (uint32_t)(key ^ (key >> 32)) % PROG_MAX;
-    for (i = 0; i < PROG_MAX; i++) {
-        Prog *e = &s_prog[(k + (uint32_t)i) % PROG_MAX];
-        if (e->key == key) return e->prog;
-        if (!e->key) {
-            if (!dah_rc_glsl(rc, ntex, &o, s_fs, sizeof s_fs)) {
-                LOG("combiner too big (control 0x%08X)\n", rc->control);
-                return 0;
-            }
-            e->key = key;
-            e->prog = program(s_fs);
-            return e->prog;
-        }
+    if (!(e = lookup(s_fsc, key, &found)))
+        return 0;
+    if (found)
+        return e->obj;
+    e->key = key;
+    if (!dah_rc_glsl(rc, ntex, &o, s_src, sizeof s_src)) {
+        LOG("combiner too big (control 0x%08X)\n", rc->control);
+        return 0;
     }
-    return 0;
+    return e->obj = shader(GL_FRAGMENT_SHADER, s_src);
+}
+
+/* The vertex shader for a program, compiled on first sight; 0 keeps its batches
+ * on the CPU (translation or compile failed). */
+static GLuint vs_for(const Nv2aProgramBatch *pb)
+{
+    int found, len;
+    Entry *e = lookup(s_vsc, pb->program_hash, &found);
+    char *d, *q;
+
+    if (!e)
+        return 0;
+    if (found)
+        return e->obj;
+    e->key = pb->program_hash;
+    len = nv2a_vsh_glsl(pb->program, pb->program_start, s_body, sizeof s_body);
+    if (len <= 0) {
+        LOG("vertex program %016llx did not translate (%d)\n", (unsigned long long)pb->program_hash, len);
+        return 0;
+    }
+    /* strip `precise ` */
+    for (d = q = s_body; *q; ) {
+        if (!strncmp(q, "precise ", 8)) { q += 8; continue; }
+        *d++ = *q++;
+    }
+    *d = 0;
+    snprintf(s_src, sizeof s_src, "%s%s%s", k_pvs_head, s_body, k_pvs_tail);
+    e->obj = shader(GL_VERTEX_SHADER, s_src);
+    {
+        static int dumped;
+        if (!dumped++ && getenv("DAH_WEBGL_DUMP"))
+            LOG("first vertex program:\n%s\n", s_src);
+    }
+    return e->obj;
+}
+
+typedef struct {
+    uint64_t key;
+    GLuint prog;
+    GLint utex, c, aa, surf, uv, fog, fogc, tcs, misc;
+} Link;
+static Link s_link[CACHE_MAX];
+
+static Link *link_for(GLuint vs, GLuint fs)
+{
+    static const char *const attr[] = { "aPos", "aCol", "aUV", "aSpec", "aFog", "aT0", "aT1", "aT2", "aT3" };
+    uint64_t key = ((uint64_t)vs << 32) | fs;
+    uint32_t k = (uint32_t)(key * 0x9E3779B97F4A7C15ull >> 40) % CACHE_MAX;
+    Link *l = NULL;
+    GLint ok = 0;
+    char name[8];
+
+    for (int i = 0; i < CACHE_MAX; i++) {
+        Link *e = &s_link[(k + (uint32_t)i) % CACHE_MAX];
+        if (e->key == key) return e->prog ? e : NULL;
+        if (!e->key) { l = e; break; }
+    }
+    if (!l)
+        return NULL;
+    l->key = key;
+    l->prog = glCreateProgram();
+    glAttachShader(l->prog, vs);
+    glAttachShader(l->prog, fs);
+    for (GLuint i = 0; i < 9; i++)
+        glBindAttribLocation(l->prog, i, attr[i]);
+    for (GLuint i = 0; i < 16; i++) {
+        snprintf(name, sizeof name, "aV%u", i);
+        glBindAttribLocation(l->prog, i, name);
+    }
+    glLinkProgram(l->prog);
+    glGetProgramiv(l->prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetProgramInfoLog(l->prog, sizeof log, NULL, log);
+        LOG("link failed: %s\n", log);
+        glDeleteProgram(l->prog);
+        l->prog = 0;
+        return NULL;
+    }
+    glUseProgram(l->prog);
+    for (int t = 0; t < 4; t++) {
+        GLint u;
+        snprintf(name, sizeof name, "s%d", t);
+        if ((u = glGetUniformLocation(l->prog, name)) >= 0)
+            glUniform1i(u, t);
+    }
+    l->utex = glGetUniformLocation(l->prog, "uTex");
+    l->c = glGetUniformLocation(l->prog, "c");
+    l->aa = glGetUniformLocation(l->prog, "u_aa");
+    l->surf = glGetUniformLocation(l->prog, "u_surf");
+    l->uv = glGetUniformLocation(l->prog, "u_uv");
+    l->fog = glGetUniformLocation(l->prog, "u_fog");
+    l->fogc = glGetUniformLocation(l->prog, "u_fogc");
+    l->tcs = glGetUniformLocation(l->prog, "u_tcs");
+    l->misc = glGetUniformLocation(l->prog, "u_misc");
+    return l;
 }
 
 /* ------------------------------------------------------------------ state */
 
-static GLuint s_vao, s_vbo;
+static GLuint s_vao, s_vbo, s_pvao, s_pvbo, s_pibo;
 static float *s_verts;
 static size_t s_verts_cap;
 #define VFLOATS 34
@@ -488,6 +635,16 @@ static int ready(void)
             off += size[i];
         }
     }
+    /* program batches: sixteen float4 inputs per vertex, indexed */
+    glGenVertexArrays(1, &s_pvao);
+    glBindVertexArray(s_pvao);
+    glGenBuffers(1, &s_pvbo);
+    glGenBuffers(1, &s_pibo);
+    glBindBuffer(GL_ARRAY_BUFFER, s_pvbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_pibo);
+    for (GLuint i = 0; i < 16; i++)
+        glEnableVertexAttribArray(i);       /* pointers set per batch */
+    glBindVertexArray(0);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
     s_state = 1;
     LOG("up\n");
@@ -555,21 +712,30 @@ static void wg_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs, uint32_t 
     s_cleared++;
 }
 
-static void wg_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
+static unsigned long s_prog_batches, s_prog_cpu;
+
+/* One batch, pre-transformed (pb NULL) or a vertex program (pb). Returns 0 to
+ * hand a program batch back to the executor's CPU route. */
+static int draw_batch(const Nv2aSurface *sc, const Nv2aBatch *b, const Nv2aProgramBatch *pb)
 {
     const Nv2aRenderState *rs = b->state;
     const Nv2aTexture *st[4] = { b->texture, b->texture1, b->texture2, b->texture3 };
-    GLuint texs[4], prog;
+    GLuint texs[4], vs, fs;
+    Link *l;
     Surf *t;
     int ntex = 0;
     float lo = 0.0f, hi = 1.0f;
 
-    if (!b->count || !b->vertices || !ready())
-        return;
+    if (!ready() || (pb ? !pb->index_count || !pb->input_count : !b->count || !b->vertices))
+        return pb ? 0 : 1;
     /* The farm's shadow marks: colour surface == its own depth buffer, blue only.
      * Not drawn, as in the SDL3 back end (dah_gpu_draw.c, DAH_GPU_ZALIAS). */
     if (rs && rs->zeta_va && rs->zeta_va == sc->color_va && rs->color_mask == 0x00000001u)
-        return;
+        return 1;
+    if (!(vs = pb ? vs_for(pb) : s_vs)) {
+        s_prog_cpu++;
+        return 0;
+    }
     t = surf_for(sc);
 
     for (int i = 0; i < 4 && st[i]; i++) {
@@ -577,13 +743,11 @@ static void wg_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
         if (!g) break;
         texs[ntex++] = g;
     }
-    if (!(prog = program_for(b->rc, ntex, rs)))
-        return;
-    glUseProgram(prog);
-    if (!b->rc) {
-        GLint u = glGetUniformLocation(prog, "uTex");
-        glUniform1i(u, ntex > 0);
-    }
+    if (!(fs = fs_for(b->rc, ntex, rs)) || !(l = link_for(vs, fs)))
+        return pb ? 0 : 1;
+    glUseProgram(l->prog);
+    if (l->utex >= 0)
+        glUniform1i(l->utex, ntex > 0);
     for (int i = 0; i < ntex; i++) {
         uint32_t mn = (st[i]->filter >> 16) & 0xFF, mg = (st[i]->filter >> 24) & 0xF;
         glActiveTexture(GL_TEXTURE0 + (GLenum)i);
@@ -636,12 +800,60 @@ static void wg_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
     glDisable(GL_CULL_FACE);
     if (rs && rs->depth_max > rs->depth_min) { lo = rs->depth_min; hi = rs->depth_max; }
 
+    if (pb) {
+        const Nv2aTexture *t0 = b->texture;
+        float u[4];
+        glUniform4fv(l->c, 192, &pb->constants[0][0]);
+        u[0] = pb->aa_sx; u[1] = pb->aa_sy; u[2] = pb->clip_w; u[3] = pb->clip_z;
+        glUniform4fv(l->aa, 1, u);
+        u[0] = (float)t->w; u[1] = (float)t->h; u[2] = lo; u[3] = hi;
+        glUniform4fv(l->surf, 1, u);
+        u[0] = pb->uv_scale[0]; u[1] = pb->uv_scale[1];
+        u[2] = t0 ? (float)t0->width : 0.0f; u[3] = t0 ? (float)t0->height : 0.0f;
+        glUniform4fv(l->uv, 1, u);
+        u[0] = pb->fog_enable ? 1.0f : 0.0f; u[1] = (float)pb->fog_mode;
+        u[2] = pb->fog_param[0]; u[3] = pb->fog_param[1];
+        glUniform4fv(l->fog, 1, u);
+        u[0] = pb->fog_rgb[0]; u[1] = pb->fog_rgb[1]; u[2] = pb->fog_rgb[2]; u[3] = 0.0f;
+        glUniform4fv(l->fogc, 1, u);
+        {
+            float tcs[8];
+            for (int k = 0; k < 4; k++) { tcs[2 * k] = pb->tc_scale[k][0]; tcs[2 * k + 1] = pb->tc_scale[k][1]; }
+            glUniform4fv(l->tcs, 2, tcs);
+        }
+        u[0] = pb->clip_near_z ? 1.0f : 0.0f; u[1] = u[2] = u[3] = 0.0f;
+        glUniform4fv(l->misc, 1, u);
+        /* Input by input (all of v0, then all of v1, ...): a vertex of sixteen
+         * float4 is 256 bytes, and WebGL refuses a stride over 255. */
+        {
+            uint32_t n = pb->input_count;
+            if ((size_t)n * 64 > s_verts_cap) {
+                free(s_verts);
+                s_verts_cap = (size_t)n * 64 + 4096;
+                s_verts = (float *)malloc(s_verts_cap * 4);
+                if (!s_verts) { s_verts_cap = 0; return 1; }
+            }
+            for (uint32_t v = 0; v < n; v++)
+                for (uint32_t k = 0; k < 16; k++)
+                    memcpy(s_verts + ((size_t)k * n + v) * 4, pb->inputs[v][k], 16);
+            glBindVertexArray(s_pvao);
+            glBindBuffer(GL_ARRAY_BUFFER, s_pvbo);
+            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)n * 256, s_verts, GL_STREAM_DRAW);
+            for (GLuint k = 0; k < 16; k++)
+                glVertexAttribPointer(k, 4, GL_FLOAT, GL_FALSE, 16, (const void *)(uintptr_t)((size_t)k * n * 16));
+        }
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)pb->index_count * 4, pb->indices, GL_STREAM_DRAW);
+        glDrawElements(GL_TRIANGLES, (GLsizei)pb->index_count, GL_UNSIGNED_INT, 0);
+        CHECK("program draw");
+        s_prog_batches++;
+        return 1;
+    }
     /* vertices: surface pixels -> clip space, w restored for perspective */
     if ((size_t)b->count * VFLOATS > s_verts_cap) {
         free(s_verts);
         s_verts_cap = (size_t)b->count * VFLOATS + 4096;
         s_verts = (float *)malloc(s_verts_cap * 4);
-        if (!s_verts) { s_verts_cap = 0; return; }
+        if (!s_verts) { s_verts_cap = 0; return 1; }
     }
     {
         const Nv2aTexture *t0 = b->texture;
@@ -670,8 +882,19 @@ static void wg_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
     glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)b->count * VFLOATS * 4, s_verts, GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)b->count);
+    CHECK("draw");
     s_batches++;
+    return 1;
 }
+
+static void wg_draw(const Nv2aSurface *sc, const Nv2aBatch *b) { draw_batch(sc, b, NULL); }
+
+static int wg_draw_program(const Nv2aSurface *sc, const Nv2aProgramBatch *pb)
+{
+    return draw_batch(sc, &pb->base, pb);
+}
+
+
 
 /* Before the flip's snapshot: the frame the title presents, from its target
  * into the guest surface, top row first, B G R A like X8R8G8B8. */
@@ -711,11 +934,13 @@ static void wg_flip(void)
 {
     s_frame++;
     if (s_frame == 1 || s_frame % 300 == 0)
-        LOG("flip %lu: %lu batches, %lu clears, %lu refused (CPU)\n", s_frame, s_batches, s_cleared, s_refused);
+        LOG("flip %lu: %lu batches (%lu vertex programs on the GPU, %lu on the CPU), %lu clears, %lu refused (CPU)\n",
+            s_frame, s_batches + s_prog_batches, s_prog_batches, s_prog_cpu, s_cleared, s_refused);
 }
 
 static const Nv2aBackend s_webgl = {
     .clear = wg_clear, .accepts = wg_accepts, .draw = wg_draw, .flip = wg_flip,
+    .draw_program = wg_draw_program,
 };
 
 void dah_gpu_webgl_register(void)

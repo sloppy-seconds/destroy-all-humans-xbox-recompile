@@ -95,7 +95,11 @@ int dah_rc_glsl(const Nv2aCombiner *rc, int ntex, const DahRcGlsl *o, char *out,
             "#version 300 es\n"
             "precision highp float;\nprecision highp int;\n"
             "in vec4 vCol;\nin vec2 vUV;\nin vec4 vSpec;\nin vec4 vFog;\n"
-            "in vec4 vT0;\nin vec4 vT1;\nin vec4 vT2;\nin vec4 vT3;\n");
+            "in vec4 vT0;\nin vec4 vT1;\nin vec4 vT2;\nin vec4 vT3;\n"
+            /* the vertex-program clip planes (w >= clip_w, near z), interpolated:
+             * WebGL2 has no gl_ClipDistance, so the fragment is discarded instead,
+             * which removes the same pixels the planes would clip */
+            "in vec2 vClip;\n");
     else
         p = ddg_emit(p, end,
             "#version 450\n"
@@ -141,6 +145,8 @@ int dah_rc_glsl(const Nv2aCombiner *rc, int ntex, const DahRcGlsl *o, char *out,
             "R[5] = %s;\n", o->v0_white ? "vec4(1.0)" : "vCol",
             o->v1_alias ? "vCol" : "vSpec")));
     if (!p)
+        return 0;
+    if (o->es && !(p = ddg_emit(p, end, "if (vClip.x < 0.0 || vClip.y < 0.0) discard;\n")))
         return 0;
     /* Each stage by its SHADER_STAGE_PROGRAM mode, with its OWN coordinates
      * (xemu psh.c; the CPU path's rc_stage_fetch). Until 12-04 every bound

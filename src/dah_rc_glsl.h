@@ -14,7 +14,8 @@ typedef struct {
 } DahRcGlsl;
 
 /* Writes the shader into out[cap]; returns 0 if it did not fit. Inputs vCol,
- * vUV, vSpec, vFog, vT0..vT3; samplers s0..s<ntex-1>; output oCol. */
+ * vUV, vSpec, vFog, vT0..vT3 (and in ES, vClip: discard where either is < 0);
+ * samplers s0..s<ntex-1>; output oCol. */
 int dah_rc_glsl(const Nv2aCombiner *rc, int ntex, const DahRcGlsl *o, char *out, size_t cap);
 
 #endif
