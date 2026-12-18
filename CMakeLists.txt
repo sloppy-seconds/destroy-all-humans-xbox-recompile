@@ -135,6 +135,7 @@ set(GAME_SOURCES
     src/dah_paths.c
     src/dah_settings.c
     src/readable/registry.c
+    src/readable/replay.c
     src/readable/strcrc.c
     src/readable/rng.c
     src/readable/hashtable.c

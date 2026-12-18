@@ -882,6 +882,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     if (!recomp_dispatch_init())
         fprintf(stderr, "[BOOT] flat dispatch unavailable; "
                         "indirect calls will use the binary search\n");
+    {   /* DAH_READABLE=replay: verify readable routines on captured calls, no game
+         * (src/readable/replay.c); exits with its verdict */
+        extern int dah_readable_replay_if_asked(void);
+        int rc = dah_readable_replay_if_asked();
+        if (rc >= 0) { fflush(stdout); fflush(stderr); _exit(rc); }
+    }
 
     /* GPU: route the title's NV2A register writes into the model.
      *

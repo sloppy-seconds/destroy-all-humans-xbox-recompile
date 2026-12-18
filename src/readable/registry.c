@@ -2347,7 +2347,8 @@ typedef struct {
 static Stats s_stats[N_ROUTINES];
 static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
 
-enum { MODE_OFF, MODE_SHADOW, MODE_ON, MODE_SHADOW_ALL, MODE_TRACE };
+enum { MODE_OFF, MODE_SHADOW, MODE_ON, MODE_SHADOW_ALL, MODE_TRACE, MODE_CAPTURE, MODE_REPLAY };
+void dah_readable_capture_call(int i);   /* replay.c */
 static void leaflog_init(void);   /* DAH_READABLE_LEAFLOG, below */
 static int s_mode = -1;
 static unsigned char s_enabled[N_ROUTINES];
@@ -3284,6 +3285,7 @@ static void trace_call(int i)
         if (s_mode == MODE_SHADOW) shadow_call(n); \
         else if (s_mode == MODE_SHADOW_ALL) shadow_call_all(n); \
         else if (s_mode == MODE_TRACE) trace_call(n); \
+        else if (s_mode == MODE_CAPTURE) dah_readable_capture_call(n); \
         else { k_routines[n].glue(); s_stats[n].calls++; } \
     }
 TRAMPOLINE(0) TRAMPOLINE(1) TRAMPOLINE(2) TRAMPOLINE(3) TRAMPOLINE(4) TRAMPOLINE(5) TRAMPOLINE(6) TRAMPOLINE(7)
@@ -3554,7 +3556,9 @@ static void init_mode(void)
     s_mode = !m ? MODE_OFF : !strcmp(m, "shadow") ? MODE_SHADOW
            : !strcmp(m, "shadow-all") ? MODE_SHADOW_ALL
            : !strcmp(m, "trace") ? MODE_TRACE
-           : !strcmp(m, "on") ? MODE_ON : MODE_OFF;
+           : !strcmp(m, "on") ? MODE_ON
+           : !strcmp(m, "capture") ? MODE_CAPTURE
+           : !strcmp(m, "replay") ? MODE_REPLAY : MODE_OFF;
     for (i = 0; i < N_ROUTINES; i++)
         s_enabled[i] = s_mode != MODE_OFF;
     if (only && s_mode != MODE_OFF) {
@@ -3617,8 +3621,10 @@ static void init_mode(void)
     if (s_mode != MODE_OFF) {
         fprintf(stderr, "[READABLE] mode %s, %d routines\n",
                 s_mode == MODE_SHADOW ? "shadow" : s_mode == MODE_SHADOW_ALL ? "shadow-all"
-                : s_mode == MODE_TRACE ? "trace" : "on", N_ROUTINES);
-        atexit(at_exit_summary);
+                : s_mode == MODE_TRACE ? "trace" : s_mode == MODE_CAPTURE ? "capture"
+                : s_mode == MODE_REPLAY ? "replay" : "on", N_ROUTINES);
+        if (s_mode != MODE_REPLAY && s_mode != MODE_CAPTURE)
+            atexit(at_exit_summary);
     }
 }
 
@@ -3836,19 +3842,39 @@ guest_fn dah_readable_lookup(uint32_t va)
 
     if (s_mode < 0)
         init_mode();             /* first call is on the boot thread, single-threaded */
-    if (s_mode == MODE_OFF)
-        return 0;
+    if (s_mode == MODE_OFF || s_mode == MODE_REPLAY)
+        return 0;           /* replay: callees run the lifted code */
     if (s_tr_record && s_tr_depth == 0) {   /* a direct call of the routine under trace */
         s_tr_pending_va = va;
         return trace_rec_tramp;
     }
     i = routine_index(va);
+    if (s_mode == MODE_CAPTURE && (i < 0 || !s_enabled[i])) {
+        extern guest_fn dah_replay_capture_lookup(uint32_t va);   /* replay.c */
+        return dah_replay_capture_lookup(va);
+    }
     if (i >= 0 && s_enabled[i] && s_lf_on && s_lf_depth == 0 && leaflog_is(s_lf_entry, s_lf_nentry, va)) {
         s_lf_pending_va = va;
         s_lf_pending_tramp = k_tramps[i];
         return leaflog_entry_tramp;
     }
     return (i >= 0 && s_enabled[i]) ? k_tramps[i] : 0;
+}
+
+/* For src/readable/replay.c: the table, and which entries DAH_READABLE_ONLY enabled. */
+const ReadableRoutine *dah_readable_routine_at(int i) { return &k_routines[i]; }
+int dah_readable_routine_count(void) { return N_ROUTINES; }
+int dah_readable_enabled(int i) { if (s_mode < 0) init_mode(); return s_enabled[i]; }
+
+/* DAH_READABLE=replay: main.c calls this once the kernel and memory are up, before
+ * the title starts, and exits with its status (replay.c). */
+int dah_readable_replay_main(void);
+int dah_readable_replay_if_asked(void)
+{
+    const char *m = getenv("DAH_READABLE");
+    if (!m || strcmp(m, "replay")) return -1;
+    if (s_mode < 0) init_mode();
+    return dah_readable_replay_main();
 }
 
 /* For the window-close path, which _exits and skips atexit. */
