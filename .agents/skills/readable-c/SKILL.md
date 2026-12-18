@@ -47,7 +47,8 @@ You write, and only write:
   `(kept)` in a comment.
 - Never call a lifted `sub_XXXXXXXX()` directly from the readable function. Call out
   through `guest_call()` (readable.h), or call another routine's readable function if it
-  is already verified.
+  is already verified. Those are `static`: put your routine in the same file as the one
+  it calls (that is the right file anyway); do not add headers to reach across files.
 - Never make `writes` return -1 to get past a check. -1 means "this call writes more than
   the harness can hold" and the call is then not compared at all; the check fails a
   routine whose calls are mostly skipped.
@@ -113,7 +114,11 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
 2. **x87 precision.** The title runs the FPU at 24-bit precision. Every intermediate the
    original stores or rounds goes through `x87_round()` (`x87_add`, `x87_mul` ... in
    readable.h). A plain `float` expression in C gives a different last bit, and the
-   check will find it.
+   check will find it. A routine ending in `fnstsw ax` (a compare) leaves eax as residue:
+   the status word in the low half, whatever was in ax's upper half above it. Worked
+   example: `tween_advance` in geometry.c (eax = the float's high bits | the status of
+   the compare with 1.0, from `x87_compare` + `x87_status_word`, or
+   `x87_compare_pushed` when the compare is against a pushed value).
 3. **Arguments used as scratch.** The original may store a temporary over its own stack
    argument (`[esp+4]`), and the caller's argument area is compared. Leave the same value
    there (see `lod_index` in small.c: the quotient left in the distance's slot). At entry
@@ -126,6 +131,9 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    with nothing declared makes the negative control blind. A routine that does nothing
    at all (a bare `ret 8`): register it `RET_INT` and leave eax alone in the glue, so
    the control can flip eax (the caller's eax passes through: say so in a comment).
+   A glue that sets `g_eax` needs a row that compares it: `RET_INT`, never `RET_VOID`,
+   even when the callers ignore it (`RET_VOID` leaves eax unchecked; the check fails it).
+   A struct with fields you do not know: declare `sizeof` the whole struct.
 5. **Calls out.** If the original still holds a value in a register across a call (eax
    unchanged by the callee, say), that register is an input to the callee: set it before
    `guest_call`, exactly as the original had it.
@@ -136,7 +144,8 @@ The grade reads your code literally. It fails (R1) any number used as an offset 
 in the readable function, `table + 16u * i` as much as `GUEST_U32(x + 0x1C)`: index a typed
 array, and when an address is the result write `sizeof`/`offsetof`. It warns (R2) on
 instruction words in comments of the readable function (`eax`, `ret 8`, `esp`): say what
-the routine returns and pops in the glue's comment instead. A residue the original
+the routine returns and pops in the glue's comment instead. A comment is charged to the
+function below it, so a comment above a helper counts as the helper's. A residue the original
 leaves only on some paths is the glue's to write: the readable function returns what
 happened (a `bool *`), the glue does the store under that one `if`.
 
@@ -153,7 +162,9 @@ the function is under 40 lines; it lives in its subsystem's file, not `leaves.c`
 ## Recording (by hand)
 
 `src/readable/manifest.json` holds one entry per line. Add one line for your routine,
-in the format of its neighbours, and nothing else (never re-dump the whole file). After
+in the format of its neighbours, and nothing else (never re-dump the whole file); added
+after the last entry, the line before it gains a comma. The `[RUN] replay: 900 s` line
+is a timeout, not a time taken. After
 the fast check passes, the entry is `written`, with the case count the `[PASS]` line
 printed (`13 of 14 cases`: record the usable count, 13; an unfaithful call is one the
 replay cannot reproduce, not a failure):

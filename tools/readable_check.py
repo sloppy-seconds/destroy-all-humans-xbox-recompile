@@ -98,6 +98,22 @@ def registry_rows():
     return rows
 
 
+def glue_sets_eax(glue):
+    """True when the glue function's body assigns g_eax."""
+    import glob
+    for f in glob.glob(os.path.join(ROOT, "src/readable/*.c")):
+        src = open(f).read()
+        m = re.search(r"\bvoid\s+" + re.escape(glue) + r"\s*\(void\)\s*\{", src)
+        if not m:
+            continue
+        i, depth = m.end(), 1
+        while depth and i < len(src):
+            depth += {"{": 1, "}": -1}.get(src[i], 0)
+            i += 1
+        return bool(re.search(r"\bg_eax\s*[|&^+-]?=", src[m.end():i]))
+    return False
+
+
 def grade(va):
     r = subprocess.run([PY, "tools/routine_grade.py", "--va", f"0x{va:X}"], cwd=ROOT,
                        capture_output=True, text=True)
@@ -193,6 +209,10 @@ def main():
     for va in vas:
         if va not in rows:
             fail(va, "no row in src/readable/registry.c k_routines (step 7 of the procedure)")
+            continue
+        if rows[va][2] == "RET_VOID" and glue_sets_eax(rows[va][1]):
+            fail(va, f"the row says RET_VOID but {rows[va][1]} sets g_eax: nothing compares that "
+                     "eax. Make the row RET_INT so it is checked")
             continue
         g, text = grade(va)
         if g is None or g == "R1":
