@@ -970,3 +970,42 @@ void small_glue_lod_blend(void)
 }
 
 int small_writes_arg0_98(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(0) + 0x98; out[0].len = 4; return 1; }
+
+/* 0x0006E2F0: a stored comparison. The object holds a value and an operator
+ * (1 ==, 2 !=, 3 >, 4 >=, 5 <, 6 <=); the answer is whether the argument's
+ * value, compared with the stored one, satisfies it (signed). Any other operator
+ * answers false. */
+typedef enum { CMP_EQ_OP = 1, CMP_NE_OP, CMP_GT_OP, CMP_GE_OP, CMP_LT_OP, CMP_LE_OP } CompareOp;
+typedef struct { int32_t value; uint32_t op; } StoredCompare;
+typedef enum { CMP_RESIDUE_NONE, CMP_RESIDUE_RHS, CMP_RESIDUE_OP } CompareResidue;
+
+static bool stored_compare(const StoredCompare *c, const int32_t *arg, CompareResidue *residue)
+{
+    int32_t rhs = *arg, lhs = c->value;
+    *residue = CMP_RESIDUE_NONE;
+    switch (c->op) {
+    case CMP_EQ_OP: return rhs == lhs;
+    case CMP_NE_OP: *residue = CMP_RESIDUE_RHS; return rhs != lhs;
+    case CMP_GT_OP: return rhs > lhs;
+    case CMP_GE_OP: return rhs >= lhs;
+    case CMP_LT_OP: return rhs < lhs;
+    case CMP_LE_OP: return rhs <= lhs;
+    default:        *residue = CMP_RESIDUE_OP; return false;
+    }
+}
+
+void small_glue_stored_compare(void)
+{
+    const StoredCompare *c = GUEST(const StoredCompare, g_ecx);
+    const int32_t *arg = GUEST(const int32_t, guest_arg(0));
+    uint32_t rhs = (uint32_t)*arg, op = c->op;
+    CompareResidue residue;
+    uint32_t r = stored_compare(c, arg, &residue);
+    /* only the low byte is set on two paths: the rest of eax is what was loaded */
+    if (residue == CMP_RESIDUE_RHS)
+        r |= rhs & ~0xFFu;           /* != : the argument's value */
+    else if (residue == CMP_RESIDUE_OP)
+        r |= (op - 1u) & ~0xFFu;     /* unknown operator: the operator - 1 */
+    g_eax = r;
+    guest_return(4);
+}

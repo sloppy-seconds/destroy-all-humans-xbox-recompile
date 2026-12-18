@@ -13,6 +13,7 @@
  */
 #include "readable.h"
 #include "types/objects.h"
+#include "types/arrays.h"
 
 typedef struct { float x, y, z; } Vec3;
 typedef struct { float x, y, z, w; } Quat;
@@ -625,3 +626,207 @@ void matrix_glue_sphere_transform(void)
     g_eax = g_ecx;
     guest_return(4);
 }
+
+/* 0x00167EA0: a 4x4 transform from a triangle and a vector (SSE, four lanes at a
+ * time; lane 3 is carried along too). With the corners P0, P1, P2:
+ *   e0 = P2 - P1, e1 = P0 - P2, e2 = P1 - P0
+ *   n  = scale * (e0 x e1)                               stored to `normal_out`
+ *   rows 0..2 of the result = (b.x * e0) x n, (b.y * e1) x n, (b.z * e2) x n,
+ *   the 3x3 block then transposed, the translation column set from n.xyz, row 3 zero,
+ *   and m[3][0] = -(b.k * b.x) (x87, rounded) -- the rest of row 3 stays zero.
+ * (a x b)[i] = a[i+1] b[i+2] - a[i+2] b[i+1], the lane 3 term a.w b.w - a.w b.w.
+ * The original reads the vector again after it has stored n (kept). Returns the
+ * matrix. */
+typedef struct { float v[4]; } Lanes4;
+typedef struct { Lanes4 corner[3]; } TriangleCorners;
+typedef struct { float dir[3]; float scale; float k; } TriangleVector;
+typedef struct { Lanes4 row[4]; } Lanes4x4;
+
+static Lanes4 lanes4_sub(Lanes4 a, Lanes4 b)
+{
+    Lanes4 r;
+    for (int i = 0; i < 4; i++)
+        r.v[i] = a.v[i] - b.v[i];
+    return r;
+}
+
+static Lanes4 lanes4_scale(float s, Lanes4 a)
+{
+    Lanes4 r;
+    for (int i = 0; i < 4; i++)
+        r.v[i] = s * a.v[i];
+    return r;
+}
+
+static Lanes4 lanes4_cross(Lanes4 a, Lanes4 b)
+{
+    Lanes4 r;
+    for (int i = 0; i < 3; i++)
+        r.v[i] = a.v[(i + 1) % 3] * b.v[(i + 2) % 3] - a.v[(i + 2) % 3] * b.v[(i + 1) % 3];
+    r.v[3] = a.v[3] * b.v[3] - a.v[3] * b.v[3];
+    return r;
+}
+
+static void triangle_basis_matrix(const TriangleCorners *tri, const TriangleVector *b,
+                                  Lanes4x4 *m, Lanes4 *normal_out)
+{
+    Lanes4 e[3], t[3], n;
+    float scale = b->scale;
+    e[0] = lanes4_sub(tri->corner[2], tri->corner[1]);
+    e[1] = lanes4_sub(tri->corner[0], tri->corner[2]);
+    e[2] = lanes4_sub(tri->corner[1], tri->corner[0]);
+    n = lanes4_scale(scale, lanes4_cross(e[0], e[1]));
+    *normal_out = n;
+    for (int i = 0; i < 3; i++) {
+        t[i] = lanes4_scale(b->dir[i], e[i]);
+        m->row[i] = lanes4_cross(t[i], n);
+    }
+    for (int r = 0; r < 3; r++)            /* transpose the 3x3 block through the x87 (exact) */
+        for (int c = r + 1; c < 3; c++) {
+            float upper = m->row[r].v[c], lower = m->row[c].v[r];
+            m->row[r].v[c] = x87_float_copy(lower);
+            m->row[c].v[r] = upper;
+        }
+    for (int r = 0; r < 3; r++)
+        m->row[r].v[3] = normal_out->v[r];
+    for (int i = 0; i < 4; i++)
+        m->row[3].v[i] = 0.0f;
+    m->row[3].v[0] = (float)-x87_mul(b->k, b->dir[0]);
+}
+
+void matrix_glue_triangle_basis_matrix(void)
+{
+    uint32_t out = guest_arg(2);
+    triangle_basis_matrix(GUEST(const TriangleCorners, guest_arg(0)), GUEST(const TriangleVector, guest_arg(1)),
+                          GUEST(Lanes4x4, out), GUEST(Lanes4, guest_arg(3)));
+    g_eax = out;
+    guest_return(0);
+}
+
+int matrix_writes_triangle_basis_matrix(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(2), sizeof(Lanes4x4));
+    return add_write_range(out, max, n, guest_arg(3), sizeof(Lanes4));
+}
+
+/* 0x00167AB0: the closest point to p on the segment from q to r (SSE, four lanes;
+ * the x87 does the compares and the division). With d = r - q:
+ *   a = -(d . (q - p)),  b = d . d,   dot = d.z e.z + (d.y e.y + d.x e.x)
+ * a at or below the threshold at 0x00225C20 (ordered): the point is q, answer 8;
+ * else a >= b (not a < b, and not unordered): the point is q + d, answer 4;
+ * else q + (a / b) * d, answer 0. */
+#define SEGMENT_START_THRESHOLD_VA 0x00225C20u
+enum { SEGMENT_AT_INTERIOR = 0, SEGMENT_AT_END = 4, SEGMENT_AT_START = 8 };
+
+static float lanes4_dot3(Lanes4 a, Lanes4 b)
+{
+    float p[3];
+    for (int i = 0; i < 3; i++)
+        p[i] = a.v[i] * b.v[i];
+    return p[2] + (p[1] + p[0]);
+}
+
+static int segment_closest_point(const Lanes4 *p, const Lanes4 *q, const Lanes4 *r, Lanes4 *out)
+{
+    Lanes4 d = lanes4_sub(*r, *q), e = lanes4_sub(*q, *p), result;
+    float a = -lanes4_dot3(d, e), b = lanes4_dot3(d, d);
+    uint16_t cc = x87_compare(a, *GUEST(const float, SEGMENT_START_THRESHOLD_VA));
+    int where = SEGMENT_AT_INTERIOR;
+
+    if (((cc & X87_C0) != 0) != ((cc & X87_C3) != 0)) {         /* a <= threshold, ordered */
+        *out = *q;
+        return SEGMENT_AT_START;
+    }
+    if (!(x87_compare(a, b) & X87_C0)) {                         /* a >= b */
+        for (int i = 0; i < 4; i++)
+            result.v[i] = q->v[i] + d.v[i];
+        where = SEGMENT_AT_END;
+    } else {
+        Lanes4 along = lanes4_scale((float)x87_div(a, b), d);
+        for (int i = 0; i < 4; i++)
+            result.v[i] = q->v[i] + along.v[i];
+    }
+    *out = result;
+    return where;
+}
+
+void matrix_glue_segment_closest_point(void)
+{
+    g_eax = (uint32_t)segment_closest_point(GUEST(const Lanes4, guest_arg(0)), GUEST(const Lanes4, guest_arg(1)),
+                                            GUEST(const Lanes4, guest_arg(2)), GUEST(Lanes4, guest_arg(3)));
+    guest_return(0);
+}
+
+int matrix_writes_segment_closest_point(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(3), sizeof(Lanes4));
+}
+
+/* 0x00171E80: narrow a parameter interval [lo, hi] by a plane. d = the plane's
+ * direction . (V - origin), summed z, y, x in SSE. The checks are x87 compares:
+ *   d <= lo, or unordered: lo = d + epsilon (0x0023A998) when that is above lo; code 2
+ *   otherwise:             hi = d when d is below hi;                          code 1
+ * Returns 4 when the interval has closed (not lo < hi), else the code. */
+#define PLANE_EPSILON_VA 0x0023A998u
+enum { INTERVAL_HI_CUT = 1, INTERVAL_LO_RAISED = 2, INTERVAL_CLOSED = 4 };
+
+typedef struct {
+    Lanes4   direction;          /* +0x00 */
+    uint8_t  unknown_0x10[4];
+    uint32_t origin;             /* +0x14 guest address of a Lanes4 */
+} IntervalPlane;
+_Static_assert(offsetof(IntervalPlane, origin) == 0x14, "IntervalPlane layout");
+
+static int plane_narrow_interval(const IntervalPlane *pl, const Lanes4 *v, float *lo, float *hi)
+{
+    float d = lanes4_dot3(pl->direction, lanes4_sub(*v, *GUEST(const Lanes4, pl->origin)));
+    int code;
+
+    if (x87_compare(d, *lo) & (X87_C0 | X87_C3)) {
+        double raised = x87_add(d, *GUEST(const float, PLANE_EPSILON_VA));
+        if (!(x87_compare(raised, *lo) & (X87_C0 | X87_C3)))
+            *lo = (float)raised;
+        code = INTERVAL_LO_RAISED;
+    } else {
+        if ((x87_compare(d, *hi) & (X87_C0 | X87_C2)) == X87_C0)
+            *hi = d;
+        code = INTERVAL_HI_CUT;
+    }
+    return (x87_compare(*lo, *hi) & X87_C0) ? code : INTERVAL_CLOSED;
+}
+
+void matrix_glue_plane_narrow_interval(void)
+{
+    g_eax = (uint32_t)plane_narrow_interval(GUEST(const IntervalPlane, g_ecx), GUEST(const Lanes4, guest_arg(0)),
+                                            GUEST(float, guest_arg(1)), GUEST(float, guest_arg(2)));
+    guest_return(12);
+}
+
+int matrix_writes_plane_narrow_interval(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(1), sizeof(float));
+    return add_write_range(out, max, n, guest_arg(2), sizeof(float));
+}
+
+/* 0x001A8760: is a point behind a plane? Sets the flag byte to 1 when
+ * normal . (V - point) (summed z, y, x in SSE) is below the threshold at
+ * 0x00240458, or is a NaN; else 0. The plane (normal, point on it) arrives in eax
+ * and V on the stack; the flag byte is in ecx. Returns the flag's address. */
+#define BEHIND_PLANE_LIMIT_VA 0x00240458u
+
+typedef struct { Lanes4 normal; Lanes4 point; } PlanePoint;
+
+static void point_behind_plane(uint8_t *flag, const PlanePoint *plane, const Lanes4 *v)
+{
+    float d = lanes4_dot3(lanes4_sub(*v, plane->point), plane->normal);
+    *flag = (x87_compare(d, *GUEST(const float, BEHIND_PLANE_LIMIT_VA)) & X87_C0) ? 1 : 0;
+}
+
+void matrix_glue_point_behind_plane(void)
+{
+    point_behind_plane(GUEST(uint8_t, g_ecx), GUEST(const PlanePoint, g_eax), GUEST(const Lanes4, guest_arg(0)));
+    g_eax = g_ecx;
+    guest_return(0);
+}
+
+int matrix_writes_point_behind_plane(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 1); }

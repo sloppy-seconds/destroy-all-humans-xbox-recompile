@@ -54,6 +54,72 @@ int lists_writes_list20_append(GuestRange *out, int max)
     return add_write_range(out, max, n, guest_arg(0), 4);
 }
 
+/* 0x000FDE20: add a 20-byte record (its address is in the caller's ecx) to the
+ * global queue unless the queue is full (length == limit), and keep the highest
+ * node count the queue has reached in the second global. */
+#define QUEUE_VA      0x00285DC8u    /* holds the guest address of the queue */
+#define QUEUE_PEAK_VA 0x00285DCCu
+typedef struct { uint8_t unknown_0x00[8]; uint32_t length; uint32_t limit; } BoundedList;
+_Static_assert(offsetof(BoundedList, limit) == 0x0C, "BoundedList layout");
+
+static void queue_push_tracked(uint32_t record_va)
+{
+    uint32_t queue_va = GUEST_U32(QUEUE_VA);
+    int32_t *peak = GUEST(int32_t, QUEUE_PEAK_VA);
+    const BoundedList *q = GUEST(const BoundedList, queue_va);
+    if (q->length == q->limit)
+        return;
+    list20_append(queue_va, GUEST(const uint32_t, record_va));
+    queue_va = GUEST_U32(QUEUE_VA);
+    if ((int32_t)GUEST(const List20, queue_va)->count > *peak)
+        *peak = (int32_t)GUEST(const List20, queue_va)->count;
+}
+
+/* returns nothing: the record's address arrives in ecx and eax is scratch */
+void lists_glue_queue_push_tracked(void)
+{
+    queue_push_tracked(g_ecx);
+    guest_return(0);
+}
+
+int lists_writes_queue_push_tracked(GuestRange *out, int max)
+{
+    const List20 *q = GUEST(const List20, GUEST_U32(QUEUE_VA));
+    int n = add_write_range(out, max, 0, GUEST_U32(QUEUE_VA), sizeof(List20));
+    n = add_write_range(out, max, n, q->free_list, sizeof(ListNode20));
+    n = add_write_range(out, max, n, q->tail, sizeof(uint32_t));
+    return add_write_range(out, max, n, QUEUE_PEAK_VA, sizeof(uint32_t));
+}
+
+
+/* 0x000FEF00: look a key up in the global list at 0x00258474 (a circular list of
+ * {next, prev, key, index} through a sentinel) and give back the record of that
+ * index in the global array of 0x248-byte records (0x000FF250); 0 when the key
+ * is not in the list. */
+#define KEY_INDEX_LIST_VA 0x00258474u    /* holds the guest address of the sentinel */
+#define RECORD_BY_INDEX_VA 0x000FF250u
+
+typedef struct { uint32_t next, prev, key, index; } KeyIndexNode;
+
+static uint32_t record_by_key(uint32_t key)
+{
+    uint32_t head = GUEST_U32(KEY_INDEX_LIST_VA);
+    for (uint32_t n = GUEST(const KeyIndexNode, head)->next; n != head; n = GUEST(const KeyIndexNode, n)->next)
+        if (GUEST(const KeyIndexNode, n)->key == key) {
+            if (n + (uint32_t)offsetof(KeyIndexNode, key) == 0)
+                return 0;
+            return guest_thiscall(RECORD_BY_INDEX_VA, GUEST(const KeyIndexNode, n)->index, 0, NULL);
+        }
+    return 0;
+}
+
+void lists_glue_record_by_key(void)
+{
+    g_eax = record_by_key(g_ecx);
+    guest_return(0);
+}
+
+
 /* 0x0009DDF0: find the entry with the key in a list of entries (circular,
  * through a sentinel). Returns the entry or 0. */
 typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t key; } KeyedEntry;          /* +0x3C */

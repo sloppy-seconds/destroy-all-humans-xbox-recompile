@@ -246,3 +246,27 @@ void abilities_glue_sub_0x110_field_18(void)
     g_eax = GUEST_U32(sub + 0x18u);
     guest_return(0);
 }
+
+/* 0x0007E570: ask this object's controller the question its method at vtable
+ * +0x94 answers (this -> +0x130 -> +0x88 is the object asked). A tail jump: the
+ * method's result is ours, and it takes no arguments. */
+typedef struct { uint8_t unknown_0x00[0x130]; uint32_t holder; } HasHolder130;        /* +0x130 */
+typedef struct { uint8_t unknown_0x00[0x88]; uint32_t controller; } Holder88;         /* +0x88 */
+typedef struct { uint32_t vtable; } VirtualObject;
+typedef struct { uint8_t unknown_0x00[0x94]; uint32_t method; } Vtable94;             /* +0x94 */
+_Static_assert(offsetof(HasHolder130, holder) == 0x130, "HasHolder130 layout");
+_Static_assert(offsetof(Holder88, controller) == 0x88, "Holder88 layout");
+_Static_assert(offsetof(Vtable94, method) == 0x94, "Vtable94 layout");
+
+static uint32_t controller_query(const HasHolder130 *self)
+{
+    uint32_t controller = GUEST(const Holder88, self->holder)->controller;
+    uint32_t vtable = GUEST(const VirtualObject, controller)->vtable;
+    return guest_thiscall(GUEST(const Vtable94, vtable)->method, controller, 0, NULL);
+}
+
+void abilities_glue_controller_query(void)
+{
+    g_eax = controller_query(GUEST(const HasHolder130, g_ecx));
+    guest_return(0);
+}

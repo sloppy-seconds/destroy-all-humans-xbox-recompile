@@ -1304,3 +1304,36 @@ void vecmath_glue_vec3_key_pack(void)
 }
 
 int vecmath_writes_vec3_key(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(Vec3Key)); }
+
+/* 0x000162A0: out = a 4-vector scaled by the reciprocal of its own squared
+ * length (x87, rounded at each step), with the xyz part negated:
+ *   n = (x.x + y.y + z.z) + w.w       inv = 1 / n, or 1 when |n| < the threshold at
+ *                                     0x0022684C (a NaN gives 1 / n)
+ *   out.xyz = in.xyz * -inv,   out.w = inv * in.w
+ * The reciprocal's conjugate of a quaternion-like value. */
+#define SQUARED_LENGTH_FLOOR_VA 0x0022684Cu
+#define ONE_VA 0x00225C28u
+
+typedef struct { Vec3 xyz; float w; } Vec4Parts;
+
+static void vec4_conjugate_over_length_sq(Vec4Parts *out, const Vec4Parts *in)
+{
+    float n = (float)x87_add(vec3_dot(&in->xyz, &in->xyz), x87_mul(in->w, in->w));
+    float inv;
+    uint16_t cc = x87_compare(scalar_abs(n), *GUEST(const float, SQUARED_LENGTH_FLOOR_VA));
+    if ((cc & (X87_C0 | X87_C2)) == X87_C0)
+        inv = 1.0f;                                          /* |n| < the floor */
+    else
+        inv = (float)x87_div(*GUEST(const float, ONE_VA), n);
+    vec3_scale(&out->xyz, &in->xyz, (float)-(double)inv);
+    out->w = (float)x87_mul(inv, in->w);
+}
+
+/* returns nothing; ecx = out, edx = in */
+void vecmath_glue_vec4_conjugate_over_length_sq(void)
+{
+    vec4_conjugate_over_length_sq(GUEST(Vec4Parts, g_ecx), GUEST(const Vec4Parts, g_edx));
+    guest_return(0);
+}
+
+int vecmath_writes_vec4_parts(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(Vec4Parts)); }

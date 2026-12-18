@@ -4,6 +4,7 @@
  */
 #include "readable.h"
 
+#include <stdbool.h>
 #include <string.h>
 
 typedef struct { float x, y, z, radius; } Sphere;
@@ -166,4 +167,159 @@ int view_writes_draw_list_append_11801(GuestRange *out, int max)
     uint32_t list = guest_arg(1);
     int n = add_write_range(out, max, 0, list, (uint32_t)sizeof(DrawList));
     return add_write_range(out, max, n, GUEST_U32(list + 4u), (uint32_t)sizeof(DrawRecord11801));
+}
+
+/* 0x000E1660: project a world point onto the screen. The point goes through the
+ * view's matrix; when it is in front of the near distance the answer is true and
+ * the screen position is
+ *   ndc_x = (-1 / scale_x) * x / z        ndc_y = y / z * (-1 / scale_y)
+ *   screen_x = (width / 2) * (ndc_x + 1)  screen_y = (ndc_y + 1) * (height / 2)
+ * (SSE single precision, widths halved as signed integers); otherwise the screen
+ * position is (0, 0) and the answer false. */
+#define NEG_ONE_VA 0x002262E8u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x50];
+    float    world_to_view[16];  /* +0x50 */
+    uint8_t  unknown_0x90[0x100 - 0x90];
+    float    scale_x;            /* +0x100 */
+    float    scale_y;            /* +0x104 */
+    float    near_z;             /* +0x108 */
+    uint8_t  unknown_0x10C[0x228 - 0x10C];
+    int32_t  viewport_width;     /* +0x228 */
+    int32_t  viewport_height;    /* +0x22C */
+} ProjectingView;
+_Static_assert(offsetof(ProjectingView, world_to_view) == 0x50, "ProjectingView layout");
+_Static_assert(offsetof(ProjectingView, scale_x) == 0x100, "ProjectingView layout");
+_Static_assert(offsetof(ProjectingView, near_z) == 0x108, "ProjectingView layout");
+_Static_assert(offsetof(ProjectingView, viewport_width) == 0x228, "ProjectingView layout");
+
+static bool view_project_point(const ProjectingView *v, uint32_t v_va, uint32_t point_va,
+                               float screen[2], uint32_t local)
+{
+    uint32_t matrix_va = v_va + (uint32_t)offsetof(ProjectingView, world_to_view);
+    const float *p = GUEST(const float, local);
+    float neg_one = *GUEST(const float, NEG_ONE_VA);
+    float inv_z, ndc_x, ndc_y;
+
+    guest_call(VEC3_TRANSFORM_POINT_VA, local, point_va, 1, &matrix_va);
+    if (!(p[2] > v->near_z)) {
+        screen[0] = 0.0f;
+        screen[1] = 0.0f;
+        return false;
+    }
+    inv_z = 1.0f / p[2];
+    ndc_x = ((neg_one / v->scale_x) * p[0]) * inv_z;
+    ndc_y = (p[1] * inv_z) * (neg_one / v->scale_y);
+    screen[0] = (float)(v->viewport_width >> 1) * (ndc_x + 1.0f);
+    screen[1] = (ndc_y + 1.0f) * (float)(v->viewport_height >> 1);
+    return true;
+}
+
+void view_glue_project_point(void)
+{
+    uint32_t entry = g_esp, out = guest_arg(0), point = guest_arg(1);
+    /* the view-space copy of the point is a local of the original, below its pushes */
+    g_esp = entry - 0x10u;
+    bool in_front = view_project_point(GUEST(const ProjectingView, g_ecx), g_ecx, point,
+                                       GUEST(float, out), entry - 0xCu);
+    g_esp = entry;
+    g_eax = (out & ~0xFFu) | (in_front ? 1u : 0u);
+    guest_return(8);
+}
+
+int view_writes_project_point(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), 2 * sizeof(float));
+}
+
+/* 0x001A7800: build the two-body direction record of a pair of bodies for a
+ * direction L (the frame's third row). Into `out` (two four-lane rows):
+ *   first  = L turned by body 1's axes, or L itself when body 1's flag is set
+ *   second = -L turned by body 2's axes, or -L itself when body 2's flag is set
+ *   (turned: (axis0 L.x + axis1 L.y) + axis2 L.z, lane by lane, SSE)
+ * then the weight of the pair in lane 3 of each row (x87, rounded each step):
+ *   first.w  = 1 / (sum(first^2 body1.s + second^2 body2.s) + epsilon)
+ *   second.w = -((((f1.z f0.z) + (f1.y f0.y)) + f1.x f0.x) * pair weight)
+ * with f0, f1 the frame's first two rows. The draw list gets the one-dword
+ * record 0x4040C and its head moves to the end of `out`. Returns out. */
+#define ONE_VA            0x00225C28u
+#define PAIR_EPSILON_VA   0x00240448u
+#define SIGN_MASK_VA      0x00230E30u
+#define DRAW_RECORD_4040C 0x0004040Cu
+
+typedef struct { float v[4]; } VecLanes;
+typedef struct { VecLanes row[3]; } FrameRows;            /* row 2 is the direction */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint8_t  keep_direction;     /* +0x0C */
+    uint8_t  unknown_0x0D[0x30 - 0x0D];
+    VecLanes inverse_mass;       /* +0x30 */
+    uint8_t  unknown_0x40[0x50 - 0x40];
+    VecLanes axis[3];            /* +0x50 */
+} PairBody;
+_Static_assert(offsetof(PairBody, keep_direction) == 0x0C, "PairBody layout");
+_Static_assert(offsetof(PairBody, inverse_mass) == 0x30, "PairBody layout");
+_Static_assert(offsetof(PairBody, axis) == 0x50, "PairBody layout");
+typedef struct { uint32_t body[2]; uint32_t unknown_0x08; float weight; } PairBodies;
+_Static_assert(offsetof(PairBodies, weight) == 0x0C, "PairBodies layout");
+typedef struct { VecLanes row[2]; } PairRecord;
+
+static VecLanes lanes_negate(VecLanes a)
+{
+    const uint32_t *mask = GUEST(const uint32_t, SIGN_MASK_VA);
+    uint32_t bits[4];
+    for (int i = 0; i < 4; i++) {
+        memcpy(&bits[i], &a.v[i], sizeof bits[i]);
+        bits[i] ^= mask[i];
+    }
+    memcpy(&a, bits, sizeof a);
+    return a;
+}
+
+static VecLanes lanes_turn(const PairBody *b, VecLanes d)
+{
+    VecLanes r;
+    for (int i = 0; i < 4; i++)
+        r.v[i] = (b->axis[0].v[i] * d.v[0] + b->axis[1].v[i] * d.v[1]) + b->axis[2].v[i] * d.v[2];
+    return r;
+}
+
+static uint32_t pair_record_build(const FrameRows *f, const PairBodies *pb, DrawList *list, uint32_t out_va)
+{
+    const PairBody *b0 = GUEST(const PairBody, pb->body[0]), *b1 = GUEST(const PairBody, pb->body[1]);
+    PairRecord *out = GUEST(PairRecord, out_va);
+    VecLanes dir = f->row[2], sum;
+    float s, w;
+
+    out->row[0] = b0->keep_direction ? dir : lanes_turn(b0, dir);
+    out->row[1] = b1->keep_direction ? lanes_negate(dir) : lanes_turn(b1, lanes_negate(dir));
+    for (int i = 0; i < 4; i++)
+        sum.v[i] = out->row[0].v[i] * out->row[0].v[i] * b0->inverse_mass.v[i]
+                 + out->row[1].v[i] * out->row[1].v[i] * b1->inverse_mass.v[i];
+    s = sum.v[2] + (sum.v[1] + sum.v[0]);
+    out->row[0].v[3] = (float)x87_div(*GUEST(const float, ONE_VA), x87_add(s, *GUEST(const float, PAIR_EPSILON_VA)));
+    w = (float)x87_add(x87_add(x87_mul(f->row[1].v[2], f->row[0].v[2]), x87_mul(f->row[1].v[1], f->row[0].v[1])),
+                       x87_mul(f->row[1].v[0], f->row[0].v[0]));
+    out->row[1].v[3] = (float)-x87_mul(w, pb->weight);
+    *GUEST(uint32_t, list->write_position) = DRAW_RECORD_4040C;
+    list->head = out_va + (uint32_t)sizeof(PairRecord);
+    list->write_position += sizeof(uint32_t);
+    return out_va;
+}
+
+void view_glue_pair_record_build(void)
+{
+    uint32_t list = guest_arg(2);
+    g_eax = pair_record_build(GUEST(const FrameRows, guest_arg(0)), GUEST(const PairBodies, guest_arg(1)),
+                              GUEST(DrawList, list), GUEST_U32(list));
+    guest_return(0);
+}
+
+int view_writes_pair_record_build(GuestRange *out, int max)
+{
+    uint32_t list = guest_arg(2);
+    int n = add_write_range(out, max, 0, list, sizeof(DrawList));
+    n = add_write_range(out, max, n, GUEST_U32(list), sizeof(PairRecord));
+    return add_write_range(out, max, n, GUEST_U32(list + (uint32_t)offsetof(DrawList, write_position)), sizeof(uint32_t));
 }

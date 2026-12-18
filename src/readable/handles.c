@@ -33,6 +33,65 @@ void handles_glue_handle_in_use(void)
     guest_return(0);
 }
 
+/* 0x000E6020: set the owner's four handles' "all ready" state. The state word
+ * holds a 31-bit value and a ready bit on top. When the value is already the one
+ * asked for, the answer is the ready bit. Otherwise the value is replaced, and the
+ * ready bit is set if every one of the four handles is ready (reserved, or its
+ * object in use) and cleared at the first that is not. Answers the new ready bit
+ * (kept: after a change, only the low byte of the original's result is defined). */
+#define READY_BIT   0x80000000u
+#define VALUE_MASK  0x7FFFFFFFu
+#define OWNER_HANDLES 4
+
+typedef struct {
+    uint8_t  unknown_0x00[0x6C];
+    int16_t  handle[OWNER_HANDLES][2];   /* +0x6C: a handle in the low half of each dword */
+    uint8_t  unknown_0x7C[0x80 - 0x7C];
+    uint32_t state;                      /* +0x80 */
+} HandleOwner;
+_Static_assert(offsetof(HandleOwner, handle) == 0x6C, "HandleOwner layout");
+_Static_assert(offsetof(HandleOwner, state) == 0x80, "HandleOwner layout");
+
+static bool handle_ready(int16_t h) { return handle_is_reserved(h) || handle_in_use(h); }
+
+/* *changed: the value was replaced (the stored state is returned in *state) */
+static bool owner_set_ready_value(HandleOwner *o, uint32_t value, bool *changed, uint32_t *state)
+{
+    if ((o->state & VALUE_MASK) == value) {
+        *changed = false;
+        return (o->state & READY_BIT) != 0;
+    }
+    *changed = true;
+    o->state = (o->state & READY_BIT) | (value & VALUE_MASK);
+    for (int i = 0; i < OWNER_HANDLES; i++)
+        if (!handle_ready(o->handle[i][0])) {
+            o->state &= VALUE_MASK;
+            *state = o->state;
+            return false;
+        }
+    o->state |= READY_BIT;
+    *state = o->state;
+    return true;
+}
+
+void handles_glue_owner_set_ready_value(void)
+{
+    bool changed;
+    uint32_t state = 0;
+    bool ready = owner_set_ready_value(GUEST(HandleOwner, g_ecx), guest_arg(0), &changed, &state);
+    if (changed)
+        g_eax = (state & ~0xFFu) | (ready ? 1u : 0u);    /* al only; the rest is the state word */
+    else
+        g_eax = ready ? 1u : 0u;
+    guest_return(4);
+}
+
+int handles_writes_owner_set_ready_value(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(HandleOwner, state), sizeof(uint32_t));
+}
+
+
 /* 0x000E6410: count one more use of the handle in cx (bit 14 ignored); a
  * negative handle does nothing. */
 static void handle_add_use(int16_t h)

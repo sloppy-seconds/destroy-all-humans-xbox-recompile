@@ -1243,3 +1243,79 @@ void classes_glue_reset_233a40(void)
     g_eax = g_ecx;
     guest_return(0);
 }
+
+/* 0x0011E430: take the first record off a pool's list and append it to another
+ * list, given as pointers to that list's head and tail indices. Records are 0x38
+ * bytes, linked by 16-bit indices (-1 = none) in an array; the pool keeps a count
+ * and its first record's index. The record gets `value`. Returns the record's
+ * index, or -1 when the pool's count is not above zero (nothing changes). */
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    uint32_t value;              /* +0x30 */
+    int16_t  next;               /* +0x34 */
+    int16_t  prev;               /* +0x36 */
+} LinkedRecord;
+_Static_assert(sizeof(LinkedRecord) == 0x38, "LinkedRecord size");
+_Static_assert(offsetof(LinkedRecord, value) == 0x30, "LinkedRecord layout");
+_Static_assert(offsetof(LinkedRecord, next) == 0x34, "LinkedRecord layout");
+
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t records;            /* +0x04 guest address of LinkedRecord[] */
+    uint32_t unknown_0x08;
+    int16_t  count;              /* +0x0C */
+    int16_t  first;              /* +0x0E */
+} RecordPool;
+_Static_assert(offsetof(RecordPool, records) == 0x04, "RecordPool layout");
+_Static_assert(offsetof(RecordPool, count) == 0x0C, "RecordPool layout");
+
+static int32_t pool_move_first(RecordPool *p, uint32_t value, int16_t *head, int16_t *tail)
+{
+    int16_t index, next, last;
+    if (p->count <= 0)
+        return -1;
+    index = p->first;
+    next = GUEST(LinkedRecord, p->records)[index].next;
+    p->first = next;
+    if (next >= 0)
+        GUEST(LinkedRecord, p->records)[next].prev = -1;
+    GUEST(LinkedRecord, p->records)[index].next = -1;
+    last = *tail;
+    if (last < 0) {                         /* the other list is empty: the record is both ends */
+        GUEST(LinkedRecord, p->records)[index].prev = -1;
+        *tail = index;
+        *head = index;
+    } else {
+        GUEST(LinkedRecord, p->records)[last].next = index;
+        GUEST(LinkedRecord, p->records)[index].prev = *tail;
+        *tail = index;
+    }
+    GUEST(LinkedRecord, p->records)[index].value = value;
+    p->count--;
+    return index;
+}
+
+void classes_glue_pool_move_first(void)
+{
+    g_eax = (uint32_t)pool_move_first(GUEST(RecordPool, g_ecx), guest_arg(0),
+                                      GUEST(int16_t, guest_arg(1)), GUEST(int16_t, guest_arg(2)));
+    guest_return(12);
+}
+
+int classes_writes_pool_move_first(GuestRange *out, int max)
+{
+    const RecordPool *p = GUEST(const RecordPool, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(RecordPool, count), 2 * sizeof(int16_t));
+    n = add_write_range(out, max, n, guest_arg(1), sizeof(int16_t));
+    n = add_write_range(out, max, n, guest_arg(2), sizeof(int16_t));
+    if (p->count > 0) {
+        const LinkedRecord *recs = GUEST(const LinkedRecord, p->records);
+        int16_t first = p->first, last = *GUEST(const int16_t, guest_arg(2));
+        n = add_write_range(out, max, n, p->records + (uint32_t)first * (uint32_t)sizeof(LinkedRecord), sizeof(LinkedRecord));
+        if (recs[first].next >= 0)
+            n = add_write_range(out, max, n, p->records + (uint32_t)recs[first].next * (uint32_t)sizeof(LinkedRecord), sizeof(LinkedRecord));
+        if (last >= 0)
+            n = add_write_range(out, max, n, p->records + (uint32_t)last * (uint32_t)sizeof(LinkedRecord), sizeof(LinkedRecord));
+    }
+    return n;
+}

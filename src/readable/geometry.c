@@ -1044,3 +1044,85 @@ void geometry_glue_max_4_8(void)
     guest_return(4);
     guest_return_st0(m);
 }
+
+/* 0x000D6B40: set a placed 3x4 matrix from a point and a scale: identity rotation,
+ * the point as the translation column, the point's fourth float as all three of the
+ * extra scale floats after the matrix. Returns the point's x (bits). */
+typedef struct {
+    Mat34Bits rot;               /* +0x00: rows of four, column 3 is the translation */
+    uint32_t  scale[3];          /* +0x30 */
+} PlacedMatrix;
+typedef struct { uint32_t pos[3]; uint32_t scale; } PointScale;
+
+static uint32_t placed_matrix_set(PlacedMatrix *pm, const PointScale *src)
+{
+    uint32_t s = src->scale;
+    for (int i = 0; i < 3; i++)
+        pm->scale[i] = s;
+    mat34_set_rotation_identity(&pm->rot);
+    for (int r = 0; r < 3; r++)
+        pm->rot.m[r][3] = src->pos[r];
+    return src->pos[0];
+}
+
+void geometry_glue_placed_matrix_set(void)
+{
+    g_eax = placed_matrix_set(GUEST(PlacedMatrix, g_ecx), GUEST(const PointScale, guest_arg(0)));
+    guest_return(4);
+}
+
+int geometry_writes_placed_matrix(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(PlacedMatrix)); }
+
+/* 0x0005BDE0: store a new value into a smoothed value. When asked to track change
+ * and the new value differs from the old by more than the threshold at 0x0022A628
+ * (x87: the difference rounded to a float, then its magnitude; a NaN counts as
+ * no change), the old second field becomes the first and the age restarts at 0.
+ * The value is stored in every case. */
+#define CHANGE_EPSILON_VA 0x0022A628u
+
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t earlier;       /* +0x04 */
+    uint32_t latest;        /* +0x08 */
+    float    value;         /* +0x0C */
+    uint32_t age;           /* +0x10 */
+} SmoothedValue;
+_Static_assert(offsetof(SmoothedValue, value) == 0x0C, "SmoothedValue layout");
+_Static_assert(offsetof(SmoothedValue, age) == 0x10, "SmoothedValue layout");
+
+typedef enum { VALUE_STORED, VALUE_STORED_SMALL_CHANGE, VALUE_STORED_BIG_CHANGE } ValueStore;
+
+static ValueStore smoothed_value_set(SmoothedValue *s, float new_value, bool track_change)
+{
+    ValueStore result = VALUE_STORED;
+    if (track_change) {
+        float diff = (float)x87_sub(s->value, new_value);
+        if (x87_compare(fabsf(diff), *GUEST(const float, CHANGE_EPSILON_VA)) & (X87_C0 | X87_C3)) {
+            result = VALUE_STORED_SMALL_CHANGE;
+        } else {
+            s->earlier = s->latest;
+            s->age = 0;
+            result = VALUE_STORED_BIG_CHANGE;
+        }
+    }
+    s->value = new_value;
+    return result;
+}
+
+void geometry_glue_smoothed_value_set(void)
+{
+    SmoothedValue *s = GUEST(SmoothedValue, g_ecx);
+    uint32_t value_bits = guest_arg(0);
+    switch (smoothed_value_set(s, *GUEST(float, g_esp + 4u), (uint8_t)guest_arg(1) != 0)) {
+    case VALUE_STORED:              g_eax &= ~0xFFu; break;          /* only al was loaded (0) */
+    case VALUE_STORED_SMALL_CHANGE: g_eax = value_bits; break;       /* the last load */
+    case VALUE_STORED_BIG_CHANGE:   g_eax = s->latest; break;
+    }
+    guest_return(8);
+}
+
+int geometry_writes_smoothed_value_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SmoothedValue, earlier),
+                           (uint32_t)(sizeof(SmoothedValue) - offsetof(SmoothedValue, earlier)));
+}

@@ -362,6 +362,35 @@ int containers_writes_arg0_dword(GuestRange *out, int max)
     return 1;
 }
 
+/* 0x000CE830: the value stored under `key` in the probe table number `slot` of
+ * this object; 0 when that slot has no table or the key is absent. The
+ * original lets the lookup write its answer over the slot argument (kept: the
+ * slot's stack cell is left holding the found entry or the not-found marker). */
+typedef struct {
+    uint8_t  unknown_0x00[0x3404];
+    uint32_t tables[];           /* +0x3404 guest addresses of ProbeTable */
+} TableHolder;
+_Static_assert(offsetof(TableHolder, tables) == 0x3404, "TableHolder layout");
+
+static uint32_t probe_table_value(const TableHolder *h, uint32_t slot, uint32_t key, uint32_t *slot_cell)
+{
+    uint32_t table = h->tables[slot];
+    if (table == 0)
+        return 0;
+    *slot_cell = probe_table_find(table, key);
+    if (*slot_cell == PROBE_NOT_FOUND)
+        return 0;
+    return GUEST(const KeyValue, *slot_cell)->value;
+}
+
+void containers_glue_probe_table_value(void)
+{
+    g_eax = probe_table_value(GUEST(const TableHolder, g_ecx), guest_arg(0), guest_arg(1),
+                              GUEST(uint32_t, g_esp + 4u));
+    guest_return(8);
+}
+
+
 /* ---------------------------------------------------------------- RecordTable */
 
 /* 0x001A1690: find the record whose key is `*key` in an open-addressing table
@@ -489,6 +518,57 @@ int containers_writes_dword3_array_erase(GuestRange *out, int max)
     n = add_write_range(out, max, n, g_esp + 8u, 4);            /* move counter slot */
     if (n >= 0 && p.tail > 0)
         n = add_write_range(out, max, n, p.dst, (uint32_t)p.tail * DWORD3_SIZE);
+    return n;
+}
+
+/* 0x000EBAD0: erase [first, last) of an array of 8-byte elements: the tail after
+ * `last` moves down to `first`, and the count drops by the number removed.
+ * Returns the new count. */
+#define QWORD_SIZE 8u
+typedef struct { uint32_t a, b; } Qword;
+_Static_assert(sizeof(Qword) == QWORD_SIZE, "Qword size");
+typedef struct {
+    uint32_t count;              /* +0x00 elements in use */
+    uint32_t unknown_0x04;
+    uint32_t data;               /* +0x08 guest address of Qword[capacity] */
+} QwordArray;
+_Static_assert(offsetof(QwordArray, data) == 8, "QwordArray layout");
+
+typedef struct { int32_t removed, tail, first_index; } QwordErasePlan;
+
+static QwordErasePlan qword_erase_plan(const QwordArray *arr, uint32_t first, uint32_t last)
+{
+    uint32_t end = arr->data + arr->count * QWORD_SIZE;
+    QwordErasePlan p;
+    p.removed = (int32_t)(last - first) / (int32_t)QWORD_SIZE;       /* arithmetic shift in the original */
+    p.tail = (int32_t)(end - last) / (int32_t)QWORD_SIZE;
+    p.first_index = (int32_t)(first - arr->data) / (int32_t)QWORD_SIZE;
+    return p;
+}
+
+static uint32_t qword_array_erase(QwordArray *arr, uint32_t first, uint32_t last)
+{
+    QwordErasePlan p = qword_erase_plan(arr, first, last);
+    Qword *items = GUEST(Qword, arr->data);
+    for (int32_t k = 0; k < p.tail; k++)
+        items[p.first_index + k] = items[p.first_index + p.removed + k];
+    arr->count -= (uint32_t)p.removed;
+    return arr->count;
+}
+
+void containers_glue_qword_array_erase(void)
+{
+    g_eax = qword_array_erase(GUEST(QwordArray, g_ecx), guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int containers_writes_qword_array_erase(GuestRange *out, int max)
+{
+    QwordErasePlan p = qword_erase_plan(GUEST(QwordArray, g_ecx), guest_arg(0), guest_arg(1));
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));      /* count */
+    if (n >= 0 && p.tail > 0)
+        n = add_write_range(out, max, n, GUEST(QwordArray, g_ecx)->data + (uint32_t)p.first_index * QWORD_SIZE,
+                            (uint32_t)p.tail * QWORD_SIZE);
     return n;
 }
 
@@ -858,6 +938,72 @@ int containers_writes_pair_set_add(GuestRange *out, int max)
     if (set->prev) { out[n].va = set->prev; out[n].len = 4; n++; }
     return n;
 }
+
+/* 0x000F9350: keep the global pair set in step with a direction. For each of two
+ * pairs (this, key) the set is touched when the matching state says so:
+ *   up:   add key 3 when the signed byte is not negative or key 4 is in the set;
+ *         add key 1 when the flag is clear or key 2 is in the set.
+ *   down: add key 4 when the signed byte is negative or key 3 is in the set;
+ *         add key 2 when the flag is set or key 1 is in the set.
+ * (adds are unchecked: a pair already present is added again; kept.) */
+#define PAIR_SET_FIND_VA 0x000F8C10u
+
+enum { PAIR_KEY_UP_FLAG = 1, PAIR_KEY_DOWN_FLAG, PAIR_KEY_UP_SIGN, PAIR_KEY_DOWN_SIGN };
+
+typedef struct {
+    uint8_t unknown_0x00[4];
+    uint8_t flag;                /* +0x04 */
+    uint8_t unknown_0x05[0x5C - 0x05];
+    int8_t  sign;                /* +0x5C */
+} PairOwner;
+_Static_assert(offsetof(PairOwner, flag) == 0x04, "PairOwner layout");
+_Static_assert(offsetof(PairOwner, sign) == 0x5C, "PairOwner layout");
+
+static bool pair_set_has(uint32_t owner, uint32_t key)
+{
+    return guest_call(PAIR_SET_FIND_VA, owner, key, 0, NULL) != 0;
+}
+
+static void pair_set_sync_direction(uint32_t owner_va, bool up)
+{
+    const PairOwner *o = GUEST(const PairOwner, owner_va);
+    if (up) {
+        if (o->sign >= 0 || pair_set_has(owner_va, PAIR_KEY_DOWN_SIGN))
+            pair_set_add(owner_va, PAIR_KEY_UP_SIGN, 0);
+        if (o->flag == 0 || pair_set_has(owner_va, PAIR_KEY_DOWN_FLAG))
+            pair_set_add(owner_va, PAIR_KEY_UP_FLAG, 0);
+    } else {
+        if (o->sign < 0 || pair_set_has(owner_va, PAIR_KEY_UP_SIGN))
+            pair_set_add(owner_va, PAIR_KEY_DOWN_SIGN, 0);
+        if (o->flag != 0 || pair_set_has(owner_va, PAIR_KEY_UP_FLAG))
+            pair_set_add(owner_va, PAIR_KEY_DOWN_FLAG, 0);
+    }
+}
+
+/* returns nothing: eax is whatever the last call left */
+void containers_glue_pair_set_sync_direction(void)
+{
+    pair_set_sync_direction(g_ecx, (uint8_t)guest_arg(0) != 0);
+    guest_return(4);
+}
+
+/* up to two nodes come off the free list, so declare both */
+int containers_writes_pair_set_sync_direction(GuestRange *out, int max)
+{
+    uint32_t head = GUEST_U32(PAIR_SET_HOLDER);
+    const PairSet *set = GUEST(const PairSet, head);
+    int n = add_write_range(out, max, 0, head, sizeof(PairSet));
+    n = add_write_range(out, max, n, PAIR_SET_PEAK, sizeof(uint32_t));
+    n = add_write_range(out, max, n, set->prev, sizeof(PairNode));
+    if (set->free_list) {
+        n = add_write_range(out, max, n, set->free_list, sizeof(PairNode));
+        uint32_t second = GUEST(const PairNode, set->free_list)->next;
+        if (second)
+            n = add_write_range(out, max, n, second, sizeof(PairNode));
+    }
+    return n;
+}
+
 
 /* 0x0012ADC0: attribute `key` of the parent (+0x04), or 0. Like
  * node_attribute_4, it checks the key is present and then calls

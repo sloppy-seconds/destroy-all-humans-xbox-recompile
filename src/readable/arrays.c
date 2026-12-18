@@ -727,6 +727,44 @@ void arrays_glue_bsearch_u32(void)
     guest_return(8);
 }
 
+/* 0x0008A5B0: binary search of a sorted array of 12-byte entries keyed by their
+ * first dword, unsigned. Returns the entry's address, or the end of the array. */
+typedef struct { uint32_t key; uint32_t unknown_0x04[2]; } KeyedEntry12;
+typedef struct {
+    uint32_t unknown_0x00;
+    int32_t  count;              /* +0x04 */
+    uint32_t unknown_0x08;
+    uint32_t data;               /* +0x0C guest address of KeyedEntry12[count] */
+} KeyedEntry12Array;
+_Static_assert(offsetof(KeyedEntry12Array, data) == 0x0C, "KeyedEntry12Array layout");
+
+static uint32_t keyed_entry12_find(const KeyedEntry12Array *a, uint32_t key)
+{
+    const KeyedEntry12 *e = GUEST(const KeyedEntry12, a->data);
+    int32_t lo = 0, hi = a->count - 1, found = a->count;
+    while (lo <= hi) {
+        int32_t mid = (lo + hi) / 2;
+        if (e[mid].key > key) {
+            hi = mid - 1;
+        } else if (e[mid].key < key) {
+            lo = mid + 1;
+        } else {
+            found = mid;
+            break;
+        }
+    }
+    return a->data + (uint32_t)found * (uint32_t)sizeof(KeyedEntry12);
+}
+
+void arrays_glue_keyed_entry12_find(void)
+{
+    uint32_t out = guest_arg(0);
+    GUEST_U32(out) = keyed_entry12_find(GUEST(const KeyedEntry12Array, g_ecx), GUEST_U32(guest_arg(1)));
+    g_eax = out;
+    guest_return(8);
+}
+
+
 /* 0x000B9660: the index of the first nonzero entry, or last + 1 when all
  * are zero (0 when the array is empty: last < 0). */
 typedef struct { uint32_t data; uint32_t unknown_0x04; int32_t last; } LastIndexed;   /* data: uint32_t[] */
