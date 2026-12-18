@@ -122,6 +122,31 @@ export class StandInPlayer {
     this.place();
   }
 
+  /** Follow the game itself (src/wasmGame.ts): the position is the game's, from its
+   *  own step; the camera rig is the page's, as in update(). Not yet the game's: the
+   *  facing (still the page's, from the scripts' request, as in update()) and the
+   *  plain jump's phase: the figure's clips follow "thrust" from the game's jetpack
+   *  state (src/wasmGame.ts), but a jump on foot is "air" by the game's height over the
+   *  terrain (interim, issue 054: the jump's own state is not found yet). */
+  follow(dt: number, cam: readonly [number, number], move: MoveRequest, at: readonly [number, number, number],
+         jet: string | null): void {
+    const [rx, ry] = cam;
+    this.heading -= rx * TURN_SPEED * dt;
+    this.pitch = THREE.MathUtils.clamp(this.pitch + ry * 1.2 * dt, -1.2, 0.6);
+    const f = new THREE.Vector2(Math.cos(this.heading), Math.sin(this.heading));
+    const r = new THREE.Vector2(f.y, -f.x);
+    const mv = f.multiplyScalar(move.forward).add(r.multiplyScalar(move.turn));
+    if (mv.length() > 0.001) this.facing = Math.atan2(mv.y, mv.x);
+    const b = this.body;
+    if (dt > 0) { b.vx = (at[0] - b.x) / dt; b.vy = (at[1] - b.y) / dt; b.vz = (at[2] - b.z) / dt; }
+    b.x = at[0]; b.y = at[1]; b.z = at[2];
+    const ground = this.groundAt(at[0], at[1]);
+    const above = ground === null ? 0 : at[2] - ground;
+    b.phase = jet === "active" ? "thrust" : jet !== null ? "air" : above < 0.15 ? "ground" : "air";
+    this.pos.set(at[0], at[1], at[2]);
+    this.place();
+  }
+
   /** put the player at a game position (test drivers) */
   teleport(x: number, y: number, z: number): void {
     this.pos.set(x, y, z);

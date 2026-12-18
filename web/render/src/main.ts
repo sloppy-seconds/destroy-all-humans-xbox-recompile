@@ -22,6 +22,7 @@ import { readCinematic, shotAt, sampleScalar, EV_SET_ANIM, EV_HIDE, EV_UNHIDE, t
 import { Pointers } from "../../assets/src/reloc.ts";
 import { stringCrc } from "../../headless/src/crc.ts";
 import { KeyboardPad, gamepadState, gamepadName, mergePads } from "./pad.ts";
+import { WasmGame } from "./wasmGame.ts";
 import { StandInPlayer, type PlayerStart } from "./player.ts";
 import { PairAnim, figureBones } from "./skinanim.ts";
 import { Locomotion, readLocomotionType } from "../../headless/src/locomotion.ts";
@@ -133,9 +134,13 @@ for (const id of ["mix", "side"]) $(id).addEventListener("input", layout);
 const animators: { bones: Map<number, THREE.Bone>; clip: Clip; phase: number }[] = [];
 const fixedT = Number(new URLSearchParams(location.search).get("t") ?? NaN);
 const clock = new THREE.Clock();
-// ?engine=1: the level's mission runs in the headless engine; its started layers
-// drive the layer switches
-const useEngine = new URLSearchParams(location.search).get("engine") === "1";
+// The level's mission runs in the headless engine (on unless ?engine=0); its started
+// layers drive the layer switches
+const useEngine = new URLSearchParams(location.search).get("engine") !== "0";
+// The game itself, compiled to wasm, runs under the page (src/wasmGame.ts, issues 042,
+// 054): once it has Crypto on the level, the figure is where the game puts him. Off with
+// ?wasm=0; impossible without cross-origin isolation (HTTPS or localhost).
+const wasmGame = useEngine && new URLSearchParams(location.search).get("wasm") !== "0" ? WasmGame.start() : null;
 let pageEngine: PageEngine | null = null;
 const keyboardPad = useEngine ? new KeyboardPad() : null;
 // ?session=<name>: replay a recorded live session's clip timeline on the player
@@ -218,7 +223,7 @@ function syncEngine(seconds: number) {
     if (st) {
       const d = e.input.devices[0];
       const held = d.buttons.flatMap((b, i) => (b.pressed ? [i] : []));
-      st.textContent = `engine frame ${e.frame}, ${on.size} layer(s) started, ` +
+      st.textContent = `${wasmLine()}\n` + `engine frame ${e.frame}, ${on.size} layer(s) started, ` +
         `Lua errors ${e.failures.length}\n${objectiveLine(e)}\n` +
         `anim: ${playerAnim ? (playerAnim.busy ? "playing " + playerAnim.last.map((x) => (x ?? 0).toString(16).toUpperCase()).join("+") : "holding") : "NONE"} ` +
         `phase ${playerPhase ?? "-"} ` + (playerLoco ? `speed ${playerLoco.speed.toFixed(2)} ${playerLoco.moving ? "band " + playerLoco.state.band : "standing"} ` : "") +
@@ -228,6 +233,19 @@ function syncEngine(seconds: number) {
         (lockView ? `\nlock (LT, A to read a mind): ${lockView.describe()}${e.gui.inGameplay() ? "" : " (no control: a popup or loading)"}` : "");
     }
   });
+}
+// ?report=1: the game's line to the dev server's /log once a second (DAH_PAGE_LOG), for
+// headless checks
+if (new URLSearchParams(location.search).get("report") === "1")
+  setInterval(() => void fetch("/log", { method: "POST", body: `[MAIN] t=${(performance.now() / 1000).toFixed(1)} ` +
+    `${wasmLine()} | stand-in ${standIn ? [standIn.pos.x, standIn.pos.y, standIn.pos.z].map((v) => v.toFixed(2)).join(" ") + " " + standIn.body.phase : "none"}` }), 1000);
+/** what the wasm game is doing, for the panel */
+function wasmLine(): string {
+  if (!wasmGame) return self.crossOriginIsolated ? "the game: off (?wasm=0)" : "the game: cannot run here (needs HTTPS or localhost)";
+  const p = wasmGame.position();
+  if (!p) return "the game: playing the front end by itself (nothing drawn, ~90 s); the stand-in moves until then";
+  const jet = wasmGame.jetpack();
+  return `the game: Crypto at ${p.map((v) => v.toFixed(2)).join(" ")}${jet ? ", jetpack " + jet : ""} (the figure follows him)`;
 }
 /** the active mission's objectives by state (no names: they come from the scripts) */
 function objectiveLine(e: PageEngine["engine"]): string {
@@ -271,6 +289,8 @@ const tick = new THREE.Clock();
 let prevStart = false;
 renderer.setAnimationLoop(() => {
   const dt = Math.min(tick.getDelta(), 0.1);
+  // the same pad the page's engine reads, into the game (it polls it each frame)
+  if (wasmGame && keyboardPad) wasmGame.pad(mergePads(keyboardPad.state(), gamepadState()));
   syncEngine(dt);
   // START skips a playing cinematic, as the game lets the player skip intros. The
   // system's own end check fires the handler's Finished, so the scripts continue
@@ -291,7 +311,9 @@ renderer.setAnimationLoop(() => {
     // only through the GUI input tree, so a menu or the alien mode (which takes the
     // Game access) stops it, as in the game. The camera stays on the pad: it is the
     // page's rig, not the game's.
-    standIn.update(dt, [pad.axes[2] ?? 0, pad.axes[3] ?? 0], pl.move, pl.move.up > 0,
+    const gamePos = wasmGame?.position();
+    if (gamePos) standIn.follow(dt, [pad.axes[2] ?? 0, pad.axes[3] ?? 0], pl.move, gamePos, wasmGame!.jetpack());
+    else standIn.update(dt, [pad.axes[2] ?? 0, pad.axes[3] ?? 0], pl.move, pl.move.up > 0,
       pl.jetPackEnable, pl.jumpRequests > 0);
     pl.jumpRequests = 0;
     // The figure's clips follow the body's phase transitions, because those are the
@@ -977,6 +999,9 @@ async function start(d: Disc) {
   void GameAudio.open(d).then((a) => { audio = a; (globalThis as { dahAudio?: GameAudio | null }).dahAudio = a; });
   const sel = $("group") as HTMLSelectElement;
   sel.innerHTML = d.groups.map((g) => `<option>${g}</option>`).join("");
+  // the farm by default (its mission is what the page plays); ?group=<path> for another
+  const want = new URLSearchParams(location.search).get("group") ?? "sites/farm";
+  if (d.groups.includes(want)) sel.value = want;
   await show();
 }
 

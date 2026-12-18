@@ -211,16 +211,32 @@ static void poslog(uint32_t rel)
         return;
     last_rel = rel;
 #define PL32(va) (*(volatile uint32_t *)(g_xbox_mem_offset + (uint32_t)(va)))
+    uint32_t body, owner, md, st[2] = { 0, 0xFFFFFFFFu };
+    static uint32_t last_st[2];
     v = PL32(0x25FCECu);
-    if (!pos_ok(v) || !pos_ok(v = PL32(v + 0x38)) || !pos_ok(v = PL32(v + 0x30))
+    if (!pos_ok(v) || !pos_ok(v = PL32(v + 0x38)) || !pos_ok(body = v = PL32(v + 0x30))
         || !pos_ok(v = PL32(v + 0x28)))
         return;
+    /* The movement owner [body+0x130] (vtable 0x229C48) points at its active mode at
+     * +0xC4: on foot vtable 0x229B80, the jetpack flight vtable 0x229A50 (measured,
+     * farm_jetpack: it switches at each take-off and landing). The flight mode's state
+     * machine keeps its current state at +0xD8 as a pointer to its record in the table
+     * at 0x247598 (Closed, Opening, Active, Sputter, Hit, Inactive, closing). */
+    if (pos_ok(owner = PL32(body + 0x130)) && pos_ok(md = PL32(owner + 0xC4))) {
+        st[0] = PL32(md);
+        if (st[0] == 0x229A50u) {
+            uint32_t r = PL32(md + 0xD8);
+            st[1] = r >= 0x247598u && r < 0x247608u ? (r - 0x247598u) / 16 : 0xFFFFFFFFu;
+        }
+    }
 #undef PL32
     memcpy(p, (const void *)(g_xbox_mem_offset + v + 0x2C), sizeof p);
-    if (!memcmp(p, last, sizeof p))
+    if (!memcmp(p, last, sizeof p) && !memcmp(st, last_st, sizeof st))
         return;
     memcpy(last, p, sizeof p);
-    fprintf(stderr, "[POS] loop %u %.4f %.4f %.4f\n", rel, p[0], p[1], p[2]);
+    memcpy(last_st, st, sizeof st);
+    fprintf(stderr, "[POS] loop %u %.4f %.4f %.4f mode %06X jet %d\n", rel, p[0], p[1], p[2],
+            st[0], (int)st[1]);
 }
 
 /* Fill the XINPUT_GAMEPAD part (buttons, 8 analog, 4 sticks) for this poll.
