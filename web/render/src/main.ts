@@ -137,10 +137,11 @@ const clock = new THREE.Clock();
 // The level's mission runs in the headless engine (on unless ?engine=0); its started
 // layers drive the layer switches
 const useEngine = new URLSearchParams(location.search).get("engine") !== "0";
-// The game itself, compiled to wasm, runs under the page (src/wasmGame.ts, issues 042,
-// 054): once it has Crypto on the level, the figure is where the game puts him. Off with
-// ?wasm=0; impossible without cross-origin isolation (HTTPS or localhost).
-const wasmGame = useEngine && new URLSearchParams(location.search).get("wasm") !== "0" ? WasmGame.start() : null;
+// ?wasm=1: the game itself, compiled to wasm, runs under this page (src/wasmGame.ts),
+// playing its front end by the route farm_from_title; once it has Crypto on the level
+// the figure is where the game puts him. An experiment: the game is played on its own
+// page (game.html, the site's root), this page is the reconstruction viewer.
+const wasmGame = useEngine && new URLSearchParams(location.search).get("wasm") === "1" ? WasmGame.start("farm_from_title") : null;
 let pageEngine: PageEngine | null = null;
 const keyboardPad = useEngine ? new KeyboardPad() : null;
 // ?session=<name>: replay a recorded live session's clip timeline on the player
@@ -241,7 +242,7 @@ if (new URLSearchParams(location.search).get("report") === "1")
     `${wasmLine()} | stand-in ${standIn ? [standIn.pos.x, standIn.pos.y, standIn.pos.z].map((v) => v.toFixed(2)).join(" ") + " " + standIn.body.phase : "none"}` }), 1000);
 /** what the wasm game is doing, for the panel */
 function wasmLine(): string {
-  if (!wasmGame) return self.crossOriginIsolated ? "the game: off (?wasm=0)" : "the game: cannot run here (needs HTTPS or localhost)";
+  if (!wasmGame) return "the game itself: not under this page (?wasm=1); it is played at /";
   const p = wasmGame.position();
   if (!p) return "the game: playing the front end by itself (nothing drawn, ~90 s); the stand-in moves until then";
   const jet = wasmGame.jetpack();

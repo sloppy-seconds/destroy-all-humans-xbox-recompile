@@ -1,18 +1,22 @@
-// A bare page for the game itself (src/wasmGame.ts): its log, Crypto's position and
-// jetpack state as text, the keyboard as its pad. The main page (index.html) runs the
-// same game under the three.js scene; this one is for checks without WebGL (headless).
+// The game itself (src/wasmGame.ts): the whole recompiled game in wasm, in a worker,
+// its own frames on the page and the page's keyboard or controller as its pad. The
+// picture is the game's: each flip, the surface it finished is copied from the shared
+// guest memory to the canvas. For now the frames are drawn by the CPU rasteriser in
+// the worker (slow); the WebGL2 back end replaces that (issue 055).
 //
-// Query: ?route=<name> (default farm_from_title) plays the front end, then the keyboard
-// takes over (?keys=0: never); ?env=K=V,... more variables (e.g. DAH_POSLOG=1); ?draw=1
-// keeps the CPU rasteriser; ?report=1 sends the log and a state line every 0.25 s to the
-// dev server's /log (DAH_PAGE_LOG).
-import { WasmGame } from "./wasmGame.ts";
-import { KeyboardPad, gamepadState, mergePads } from "./pad.ts";
+// Query: ?route=<name> plays tools/routes/<name>.txt and then hands over the pad
+// (?keys=0: never); ?env=K=V,... more variables for the game; ?draw=0 nothing drawn
+// (full speed, black screen); ?report=1 sends the log and a state line every 0.25 s to
+// the dev server's /log (DAH_PAGE_LOG). F2 shows the log.
+import { WasmGame, type GameFrame } from "./wasmGame.ts";
+import { KeyboardPad, gamepadState, gamepadName, mergePads } from "./pad.ts";
 
 const q = new URLSearchParams(location.search);
 const report = q.get("report") === "1";
 const stateEl = document.getElementById("state")!;
 const logEl = document.getElementById("log")!;
+const canvas = document.getElementById("screen") as HTMLCanvasElement;
+const ctx = canvas.getContext("2d")!;
 const pending: string[] = [];
 const log = (s: string) => {
   logEl.textContent += s + "\n";
@@ -23,21 +27,66 @@ const log = (s: string) => {
 if (report) setInterval(() => {
   if (pending.length) fetch("/log", { method: "POST", body: pending.splice(0).join("\n") });
 }, 1000);
+addEventListener("keydown", (e) => { if (e.code === "F2") { document.body.classList.toggle("showlog"); e.preventDefault(); } });
 
-const route = q.get("route") ?? "farm_from_title";
-const game = WasmGame.start(route, { keys: q.get("keys") !== "0", env: q.get("env") ?? "", draw: q.get("draw") === "1" });
+const route = q.get("route") ?? "";
+const draw = q.get("draw") !== "0";
+const game = WasmGame.start(route, { keys: q.get("keys") !== "0", env: q.get("env") ?? "", draw });
 if (!game) log("[PAGE] the game cannot run here: the page is not cross-origin isolated (needs HTTPS or localhost)");
 else game.onLog = log;
 const pad = new KeyboardPad();
+
+// the last frame shown, and the frame rate over the last second
+let shown = 0;
+let image: ImageData | null = null;
+const flips: number[] = [];
+
+/** copy the finished surface to the canvas: X8R8G8B8 is B G R X in memory, R5G6B5 is
+ *  little-endian 16-bit; with `aa` 2 every other row is shown (the display's own
+ *  downsample is a filter; rows are what the CPU path's window took, fb_present_sdl.c) */
+function present(f: GameFrame, mem: DataView): void {
+  const rows = Math.floor(f.h / Math.max(1, f.aa));
+  if (!f.w || !rows || (f.bpp !== 4 && f.bpp !== 2)) return;
+  if (canvas.width !== f.w || canvas.height !== rows) { canvas.width = f.w; canvas.height = rows; image = null; }
+  image ??= ctx.createImageData(f.w, rows);
+  const px = image.data;
+  const src = new Uint8Array(mem.buffer);
+  for (let y = 0; y < rows; y++) {
+    let s = f.va + (f.y + y * Math.max(1, f.aa)) * f.pitch + f.x * f.bpp;
+    let d = y * f.w * 4;
+    if (f.bpp === 4) {
+      for (let x = 0; x < f.w; x++, s += 4, d += 4) {
+        px[d] = src[s + 2]; px[d + 1] = src[s + 1]; px[d + 2] = src[s]; px[d + 3] = 255;
+      }
+    } else {
+      for (let x = 0; x < f.w; x++, s += 2, d += 4) {
+        const v = src[s] | (src[s + 1] << 8);
+        px[d] = ((v >> 11) & 0x1f) << 3; px[d + 1] = ((v >> 5) & 0x3f) << 2; px[d + 2] = (v & 0x1f) << 3; px[d + 3] = 255;
+      }
+    }
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
+// ?report=1 also sends the canvas every 10 s as a PNG ("[SHOT] t=<s> data:..."), so a
+// headless check can see the picture
+if (report) setInterval(() => { if (shown) pending.push(`[SHOT] t=${(performance.now() / 1000).toFixed(0)} ${canvas.toDataURL("image/png")}`); }, 10_000);
 
 let lastReport = 0;
 function frame(t: number): void {
   if (game) {
     game.pad(mergePads(pad.state(), gamepadState()));
+    const f = game.frame();
+    const mem = game.memory;
+    if (f && mem && f.seq !== shown) {
+      shown = f.seq;
+      flips.push(t);
+      present(f, mem);
+    }
+    while (flips.length && flips[0] < t - 1000) flips.shift();
     const p = game.position();
-    const jet = game.jetpack();
-    const line = p ? `Crypto ${p.map((v) => v.toFixed(3)).join(" ")}${jet ? ", jetpack " + jet : ""}`
-      : `Crypto: not on a level yet - the route "${route}" is playing the front end (nothing is drawn; ~90 s)`;
+    const line = `${flips.length} fps` + (f ? ` · ${f.w}x${f.h}${f.aa > 1 ? " (2 rows per row)" : ""}` : " · waiting for the first frame") +
+      (p ? ` · Crypto ${p.map((v) => v.toFixed(2)).join(" ")}` : "") + ` · pad: ${gamepadName()}`;
     stateEl.textContent = line;
     if (report && t - lastReport > 250) { lastReport = t; pending.push(`[STATE] t=${(t / 1000).toFixed(1)} ${line}`); }
   }

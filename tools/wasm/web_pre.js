@@ -13,12 +13,16 @@
 // The variables are the headless node run's (tools/wasm_boot_run.sh).
 // Only in the runtime's own worker: a pthread worker's messages go to emscripten's
 // handler, which proxies their output here anyway.
+// [WEB] t=... lines: seconds since this worker started, per startup stage.
+const webT = () => (performance.now() / 1000).toFixed(1);
 if (!ENVIRONMENT_IS_PTHREAD) {
   Module.print = (s) => postMessage({ log: String(s) });
   Module.printErr = (s) => postMessage({ log: String(s) });
+  postMessage({ log: '[WEB] t=' + webT() + ' script running' });
 }
 Module.preRun = Module.preRun || [];
 Module.preRun.push(() => {
+  postMessage({ log: '[WEB] t=' + webT() + ' preRun (the module is compiled and instantiated)' });
   const get = (url, binary) => {
     const x = new XMLHttpRequest();
     x.open('GET', url, false);
@@ -27,21 +31,50 @@ Module.preRun.push(() => {
     if (x.status !== 200) throw new Error(url + ': HTTP ' + x.status);
     return binary ? new Uint8Array(x.response) : x.responseText;
   };
+  const made = new Set();
   const mkdirs = (p) => {
     let d = '';
     for (const part of p.split('/').slice(1, -1)) {
       d += '/' + part;
+      if (made.has(d)) continue;
+      made.add(d);
       try { FS.mkdir(d); } catch (e) { /* exists */ }
     }
   };
+  // A byte range of a disc file, by synchronous XHR (this is a worker).
+  const range = (url, from, to) => {
+    const x = new XMLHttpRequest();
+    x.open('GET', url, false);
+    x.setRequestHeader('Range', 'bytes=' + from + '-' + to);
+    x.responseType = 'arraybuffer';
+    x.send();
+    if (x.status !== 206 && x.status !== 200) throw new Error(url + ': HTTP ' + x.status);
+    return new Uint8Array(x.response);
+  };
+  const CHUNK = 1 << 20;
   const disc = JSON.parse(get('/disc-list'));
-  for (const [path] of disc) {
+  for (const [path, size] of disc) {
     const full = '/disc/' + path;
     mkdirs(full);
     const i = full.lastIndexOf('/');
-    FS.createLazyFile(full.slice(0, i), full.slice(i + 1), '/disc/' + path.split('/').map(encodeURIComponent).join('/'), true, false);
+    const url = '/disc/' + path.split('/').map(encodeURIComponent).join('/');
+    const node = FS.createLazyFile(full.slice(0, i), full.slice(i + 1), url, true, false);
+    // The size is in the list: emscripten's lazy file would ask the server for it with
+    // a HEAD request the first time anything looks at it, one file at a time.
+    node.contents.cacheLength = function () {
+      this.setDataGetter((n) => {
+        if (this.chunks[n] === undefined) this.chunks[n] = range(url, n * CHUNK, Math.min((n + 1) * CHUNK, size) - 1);
+        return this.chunks[n];
+      });
+      this._length = size;
+      this._chunkSize = CHUNK;
+      this.lengthKnown = true;
+    };
   }
-  const saves = JSON.parse(get('/saves-list'));
+  // Not the partition images: they are the emulated disk's raw devices, sparse on the
+  // host and ~5.2 GB in all, and the runtime makes its own at start (kernel_path.c:
+  // Partition0.img's partition table, the others sized to it). Only that table is read.
+  const saves = JSON.parse(get('/saves-list')).filter((p) => !/^Partition\d\.img$/.test(p));
   for (const path of saves) {
     const full = '/saves/' + path;
     mkdirs(full);
@@ -63,10 +96,11 @@ Module.preRun.push(() => {
     FS.writeFile('/routes/route.txt', get('/routes/' + encodeURIComponent(q.get('route')) + '.txt', true));
     ENV.DAH_ROUTE = '/routes/route.txt';
   }
-  postMessage({ log: '[WEB] disc ' + disc.length + ' files, saves ' + saves.length + ' files' });
+  postMessage({ log: '[WEB] t=' + webT() + ' disc ' + disc.length + ' files, saves ' + saves.length + ' files' });
 });
 // The page reads and writes guest memory directly: hand it the shared memory and the
 // pad block's address once the module is up.
 Module.onRuntimeInitialized = () => {
-  postMessage({ memory: wasmMemory, pad: Module._dah_web_pad_addr() });
+  postMessage({ log: '[WEB] t=' + webT() + ' runtime initialised' });
+  postMessage({ memory: wasmMemory, pad: Module._dah_web_pad_addr(), frame: Module._dah_web_frame_addr() });
 };

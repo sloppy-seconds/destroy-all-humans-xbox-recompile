@@ -2,9 +2,9 @@
 // under the page (issues 042, 054). The page hands it the pad it already reads and
 // takes the player's state from it, instead of moving a stand-in of its own.
 //
-// The front end is not drawn here, so the route tools/routes/farm_from_title.txt plays
-// it (title, LOAD GAME, the ship menu) and the pad takes over when the route ends
-// (DAH_ROUTE_HANDOFF). Guest memory is the worker's wasm memory, shared with the page,
+// The page shows the game's own frames (src/game.ts) and the player presses through its
+// menus. A route (tools/routes/<name>.txt) can play them instead, for headless checks:
+// the pad then takes over when the route ends (DAH_ROUTE_HANDOFF). Guest memory is the worker's wasm memory, shared with the page,
 // guest VA == offset (tools/wasm/web_pre.js).
 
 import type { RawPad } from "../../headless/src/systems/input.ts";
@@ -14,11 +14,14 @@ import type { RawPad } from "../../headless/src/systems/input.ts";
 export const JET_STATES = ["closed", "opening", "active", "sputter", "hit", "inactive", "closing"] as const;
 export type JetState = (typeof JET_STATES)[number];
 
+export interface GameFrame { seq: number; va: number; pitch: number; x: number; y: number; w: number; h: number; bpp: number; aa: number }
+
 const okVa = (va: number) => (va >= 0x10000 && va < 0x04000000) || (va >= 0x80000000 && va < 0x84000000);
 
 export class WasmGame {
   private mem: DataView | null = null;
   private padAt = 0;
+  private frameAt = 0;
   private packet = 0;
   private last = "";
   /** the worker's log lines, newest last (bounded) */
@@ -36,6 +39,7 @@ export class WasmGame {
       if (d.memory) {
         this.mem = new DataView((d.memory as WebAssembly.Memory).buffer);
         this.padAt = (d.pad as number) >>> 0;   // an i32 from the module
+        this.frameAt = (d.frame as number) >>> 0;
         if (this.keys) this.mem.setUint32(this.padAt, 1, true);   // port 0 is the page's, once the route ends
       }
     };
@@ -45,10 +49,10 @@ export class WasmGame {
   /** null where the browser cannot run it (no cross-origin isolation: not HTTPS or
    *  localhost). `keys`: the pad takes over when the route ends; `env`: more variables
    *  for the game, "K=V,K=V"; `draw`: keep the CPU rasteriser (slow, nothing shown). */
-  static start(route = "farm_from_title", o: { keys?: boolean; env?: string; draw?: boolean } = {}): WasmGame | null {
+  static start(route = "", o: { keys?: boolean; env?: string; draw?: boolean } = {}): WasmGame | null {
     if (!self.crossOriginIsolated) return null;
-    const env = [o.env, o.keys === false ? "" : "DAH_ROUTE_HANDOFF=1"].filter(Boolean).join(",");
-    const q = new URLSearchParams({ route, env, ...(o.draw ? { draw: "1" } : {}) });
+    const env = [o.env, o.keys === false || !route ? "" : "DAH_ROUTE_HANDOFF=1"].filter(Boolean).join(",");
+    const q = new URLSearchParams({ env, ...(route ? { route } : {}), ...(o.draw ? { draw: "1" } : {}) });
     const g = new WasmGame(new Worker(`/wasm/dah.js?${q}`));
     g.keys = o.keys !== false;
     return g;
@@ -101,6 +105,24 @@ export class WasmGame {
     const r = m.getUint32(v + 0xd8, true);
     return r >= 0x247598 && r < 0x247608 ? JET_STATES[(r - 0x247598) / 16] : null;
   }
+
+  /** The frame the game last finished (src/dah_fb_stub.c, s_web_frame): its sequence
+   *  number, then the surface in guest memory, or null before the first flip or while
+   *  the description is being written. `bpp` 4 is X8R8G8B8, 2 is R5G6B5; `aa` 2 means
+   *  the surface has two rows per displayed row. */
+  frame(): GameFrame | null {
+    const m = this.mem;
+    if (!m || !this.frameAt) return null;
+    const at = this.frameAt;
+    const seq = m.getUint32(at, true);
+    if (seq === 0 || seq & 1) return null;
+    const u = (k: number) => m.getUint32(at + 4 * k, true);
+    const f: GameFrame = { seq, va: u(1), pitch: u(2), x: u(3), y: u(4), w: u(5), h: u(6), bpp: u(7), aa: u(8) };
+    return m.getUint32(at, true) === seq ? f : null;
+  }
+
+  /** the guest memory (shared with the worker), once the module is up */
+  get memory(): DataView | null { return this.mem; }
 
   stop(): void { this.worker.terminate(); }
 }

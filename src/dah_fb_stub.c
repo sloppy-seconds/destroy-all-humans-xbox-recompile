@@ -53,11 +53,42 @@ void xbox_FramebufferWindowStart(void)
 {
 }
 
+#ifdef __EMSCRIPTEN__
+/* The browser page shows the frame the executor just finished (web/render/src/
+ * gameScreen.ts). It reads this block from the shared wasm memory: `seq` is odd
+ * while the fields are being written, so a reader that sees the same even value
+ * before and after reading the rest has a consistent frame description. */
+static volatile struct {
+    uint32_t seq, va, pitch, x, y, w, h, bpp, aa;
+} s_web_frame;
+static uint32_t s_rect[5];
+
+uint32_t dah_web_frame_addr(void) { return (uint32_t)(uintptr_t)&s_web_frame; }
+
+void xbox_FramebufferWindowPresentRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bpp)
+{
+    s_rect[0] = x; s_rect[1] = y; s_rect[2] = w; s_rect[3] = h; s_rect[4] = bpp;
+}
+
+void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
+{
+    uint32_t seq = s_web_frame.seq;
+    __atomic_store_n(&s_web_frame.seq, seq | 1, __ATOMIC_SEQ_CST);
+    s_web_frame.va = fb_va;
+    s_web_frame.pitch = pitch;
+    s_web_frame.x = s_rect[0]; s_web_frame.y = s_rect[1];
+    s_web_frame.w = s_rect[2]; s_web_frame.h = s_rect[3];
+    s_web_frame.bpp = s_rect[4];
+    s_web_frame.aa = s_flip_aa;
+    __atomic_store_n(&s_web_frame.seq, (seq | 1) + 1, __ATOMIC_SEQ_CST);
+}
+#else
 void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
 {
     (void)fb_va;
     (void)pitch;
 }
+#endif
 
 /* The title bar belongs to the SDL3 back end, which puts the frame rate there:
  * the fastest way to tell "rendering slowly" from "not rendering at all". */

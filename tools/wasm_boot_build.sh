@@ -74,11 +74,11 @@ ls -la "$OUT/dah.wasm" 2>/dev/null || echo "link failed"
 #    build/wasm-web/dah.js + dah.wasm, served by web/render's dev server at /wasm/.
 if [ "${WEB:-0}" = 1 ]; then
   mkdir -p build/wasm-web
-  emcc -O2 -pthread -sPROXY_TO_PTHREAD -sPTHREAD_POOL_SIZE=64 -sPTHREAD_POOL_SIZE_STRICT=0 \
+  emcc -O2 -pthread -sPROXY_TO_PTHREAD -sPTHREAD_POOL_SIZE=${WEB_POOL:-64} -sPTHREAD_POOL_SIZE_STRICT=0 \
     -sINITIAL_MEMORY=4294901760 -sMAXIMUM_MEMORY=4294901760 -sGLOBAL_BASE=$((0x84000000)) \
     -sSTACK_SIZE=8MB -sDEFAULT_PTHREAD_STACK_SIZE=2MB -sENVIRONMENT=worker -sFORCE_FILESYSTEM=1 \
     -sERROR_ON_UNDEFINED_SYMBOLS=1 -sALLOW_BLOCKING_ON_MAIN_THREAD=1 \
-    -sEXPORTED_FUNCTIONS=_main,_dah_web_pad_addr \
+    -sEXPORTED_FUNCTIONS=_main,_dah_web_pad_addr,_dah_web_frame_addr \
     --pre-js tools/wasm/web_pre.js "$OUT"/o/*.o -o build/wasm-web/dah.js 2>&1 | grep -v "warning:" | head -60 || true
   ls -la build/wasm-web/dah.wasm 2>/dev/null || echo "web link failed"
 fi
