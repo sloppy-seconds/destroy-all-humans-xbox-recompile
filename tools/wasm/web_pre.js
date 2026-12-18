@@ -19,6 +19,20 @@ if (!ENVIRONMENT_IS_PTHREAD) {
   Module.print = (s) => postMessage({ log: String(s) });
   Module.printErr = (s) => postMessage({ log: String(s) });
   postMessage({ log: '[WEB] t=' + webT() + ' script running' });
+  // The WebGL back end's frames (src/dah_gpu_webgl.c dwg_post_frame): its thread posts
+  // {dahBitmap} to this worker, which hands the bitmap on to the page. Listened for
+  // beside emscripten's own handler on each thread's Worker; it ignores a message with
+  // no `cmd`.
+  const BaseWorker = self.Worker;
+  self.Worker = class extends BaseWorker {
+    constructor(...a) {
+      super(...a);
+      this.addEventListener('message', (e) => {
+        const d = e.data;
+        if (d && d.dahBitmap) postMessage({ bitmap: d.dahBitmap, seq: d.seq }, [d.dahBitmap]);
+      });
+    }
+  };
 }
 Module.preRun = Module.preRun || [];
 Module.preRun.push(() => {
@@ -91,6 +105,15 @@ Module.preRun.push(() => {
     // the console's "widescreen TV" setting, on as in tools/play.sh: the game then renders
     // anamorphic 16:9 into its 640x480 frame and the page stretches it (?widescreen=0: 4:3)
     RECOMP_VIDEO_WIDESCREEN: q.get('widescreen') === '0' ? '0' : '1',
+    // The picture (src/dah_gpu_webgl.c; docs/graphics-improvement-plan.md): on as
+    // tools/play.sh has them, each its own query value; ?enhance=0 turns them all off
+    // (the game's own 640x480, level-0 textures, as the console drew it).
+    // ?present=0: the frame goes through guest memory and the page's 2D canvas instead.
+    DAH_WEBGL_PRESENT: q.get('present') ?? '1',
+    ...(q.get('enhance') === '0' ? {} : {
+      DAH_GPU_RES_SCALE: q.get('scale') ?? '2', DAH_GPU_MSAA: q.get('msaa') ?? '4',
+      DAH_GPU_ANISO: q.get('aniso') ?? '16', DAH_GPU_TRILINEAR: q.get('trilinear') ?? '1',
+    }),
   });
   // ?env=K=V,K=V: further switches, as on a native command line (e.g. DAH_POSLOG=1)
   for (const kv of (q.get('env') || '').split(',').filter(Boolean)) {

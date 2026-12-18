@@ -7,8 +7,9 @@
  * register combiner each batch uses, and the flip. This draws that with WebGL2
  * on an OffscreenCanvas the executor's own thread creates (a nested worker can
  * own a WebGL context; it cannot reach the page's canvas), and at each flip
- * reads the finished frame back into the guest surface the title presents, so
- * the page shows it exactly as it shows the CPU rasteriser's
+ * hands the page the finished frame: as an ImageBitmap of that canvas
+ * (DAH_WEBGL_PRESENT, below), or read back into the guest surface the title
+ * presents, which the page shows as it shows the CPU rasteriser's
  * (src/dah_fb_stub.c s_web_frame, web/render/src/game.ts).
  *
  * The model is the SDL3 back end, src/dah_gpu_draw.c, whose measured decisions
@@ -33,7 +34,31 @@
  * as the SDL3 back end), falling back to the executor's CPU route for a program
  * that does not translate or compile.
  *
- * Not yet: mip levels (level 0 only), the gamma ramp, occlusion counts.
+ * Picture switches (docs/graphics-improvement-plan.md; the SDL3 back end's names
+ * and meanings; each off is the output before them):
+ *   DAH_GPU_RES_SCALE=1..4  targets this many times the guest's size; the game
+ *                           still sees 640x480 (positions reach the GPU
+ *                           normalised by the GUEST size, so only the viewport,
+ *                           the scissor and what leaves the GPU change)
+ *   DAH_GPU_MSAA=2|4|8      draws go to a multisampled twin of each target,
+ *                           resolved into the target before it is read
+ *   DAH_GPU_MIPS (on)       the title's own mip chains and SET_TEXTURE_FILTER
+ *   DAH_GPU_TRILINEAR=1     chains made on the GPU for packed textures with none
+ *   DAH_GPU_ANISO=2..16     anisotropic filtering where the filter is linear
+ * The page (tools/wasm/web_pre.js) turns them on as tools/play.sh does.
+ *
+ * DAH_WEBGL_PRESENT=1: at each flip the finished frame goes to the page as an
+ * ImageBitmap of this context's canvas, at the target's own size (scaled,
+ * resolved), so the picture never leaves the GPU. The read-back into guest memory
+ * is then off (DAH_WEBGL_READBACK=1: on, filtered down to the guest's size): it
+ * fed only the page, and beside the bitmap it cost 6-9 ms a flip at 2x with MSAA 4
+ * on the farm (alone 0.5 ms). It cannot be made asynchronous here: WebGL signals a
+ * fence only once the thread returns to its event loop, which this one never does.
+ *
+ * The present pass applies the title's gamma ramp, as the console's DAC does at
+ * scanout (DAH_GAMMA=0: not); guest memory never gets it.
+ *
+ * Not yet: occlusion counts, the filter word's LOD bias (WebGL samplers have none).
  */
 #ifdef __EMSCRIPTEN__
 
@@ -69,12 +94,20 @@ static int s_check = -1, s_checked;
         if (e_ && s_checked++ < 40) LOG("GL error 0x%04X at %s (line %d)\n", e_, tag, __LINE__); } \
 } while (0)
 
+/* the switches above, read once in ready() */
+static int s_scale = 1, s_msaa = 1, s_mips = 1, s_tril, s_aniso, s_present, s_readback = 1;
+static int env_int(const char *k, int dflt)
+{
+    const char *v = getenv(k);
+    return v && v[0] ? atoi(v) : dflt;
+}
+
 extern uintptr_t g_xbox_mem_offset;
 #define GUEST(va) ((uint8_t *)((uintptr_t)(uint32_t)(va) + g_xbox_mem_offset))
 void dah_fb_flip_get(uint32_t *va, uint32_t *pitch, uint32_t *aa);
 
-/* A WebGL2 context on an OffscreenCanvas of this thread's own. The canvas is
- * never shown: frames leave through glReadPixels. */
+/* A WebGL2 context on an OffscreenCanvas of this thread's own. The page never
+ * sees the canvas itself, only bitmaps taken from it (dwg_post_frame). */
 EM_JS(int, dwg_make_context, (void), {
     try {
         var c = new OffscreenCanvas(16, 16);
@@ -92,6 +125,18 @@ EM_JS(int, dwg_make_context, (void), {
     }
 });
 
+/* The canvas's size, and the frame on it to the page: this thread's messages go to
+ * the runtime's worker, which passes {dahBitmap} on (tools/wasm/web_pre.js). */
+EM_JS(void, dwg_canvas_size, (int w, int h), {
+    var c = GL.currentContext.GLctx.canvas;
+    if (c.width != w) c.width = w;
+    if (c.height != h) c.height = h;
+});
+EM_JS(void, dwg_post_frame, (unsigned seq), {
+    var b = GL.currentContext.GLctx.canvas.transferToImageBitmap();
+    postMessage({ dahBitmap: b, seq: seq }, [b]);
+});
+
 static int s_state;              /* 0 not tried, 1 up, -1 failed */
 static unsigned long s_frame;    /* flips seen */
 static unsigned long s_batches, s_cleared, s_refused;
@@ -100,38 +145,145 @@ static unsigned long s_batches, s_cleared, s_refused;
 
 #define SURF_MAX 32
 typedef struct {
-    uint32_t va, w, h;
-    GLuint tex, ds, fbo;
+    uint32_t va, w, h;              /* the guest's size */
+    uint32_t pw, ph;                /* the GPU's: w, h times s_scale */
+    GLuint tex, ds, fbo;            /* the target, single-sampled: what is sampled and read */
+    GLuint mcol, mds, mfbo;         /* with MSAA, the multisampled twin draws go to */
+    int dirty;                      /* the twin has draws the target has not */
     unsigned long used;
 } Surf;
 static Surf s_surf[SURF_MAX];
 static unsigned long s_tick;
+static int s_rebind;                /* a resolve moved the framebuffer binding */
 
-static void surf_make(Surf *t, uint32_t va, uint32_t w, uint32_t h, uint32_t pitch, const Surf *from)
+#define DRAW_FBO(t) ((t)->mfbo ? (t)->mfbo : (t)->fbo)
+
+/* MSAA: the twin's draws into the target, before anything reads the target. */
+static void resolve(Surf *t)
 {
+    if (!t || !t->mfbo || !t->dirty)
+        return;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, t->mfbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glBlitFramebuffer(0, 0, (GLint)t->pw, (GLint)t->ph, 0, 0, (GLint)t->pw, (GLint)t->ph,
+                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    t->dirty = 0;
+    s_rebind = 1;
+}
+
+/* A texture drawn over the bound framebuffer's viewport, unblended, by `prog` (0:
+ * a plain copy): how a target starts from guest bytes or from its smaller self
+ * when it is scaled or multisampled (a blit cannot write a multisampled
+ * framebuffer in WebGL2), and the present pass. tex 0 only makes the quad. */
+static GLuint s_copy_prog, s_copy_vao, s_copy_vbo;
+static void copy_quad(GLuint tex, GLuint prog)
+{
+    if (!s_copy_prog) {
+        static const char *vs =
+            "#version 300 es\nin vec2 aP; out vec2 vT;\n"
+            "void main() { vT = aP; gl_Position = vec4(aP * 2.0 - 1.0, 0.0, 1.0); }\n";
+        static const char *fs =
+            "#version 300 es\nprecision highp float;\nin vec2 vT; uniform sampler2D s; out vec4 o;\n"
+            "void main() { o = texture(s, vT); }\n";
+        static const float quad[12] = { 0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1 };
+        GLuint a, b;
+        extern GLuint wg_shader(GLenum, const char *);
+        a = wg_shader(GL_VERTEX_SHADER, vs);
+        b = wg_shader(GL_FRAGMENT_SHADER, fs);
+        if (!a || !b) return;
+        s_copy_prog = glCreateProgram();
+        glAttachShader(s_copy_prog, a);
+        glAttachShader(s_copy_prog, b);
+        glBindAttribLocation(s_copy_prog, 0, "aP");
+        glLinkProgram(s_copy_prog);
+        glUseProgram(s_copy_prog);
+        glUniform1i(glGetUniformLocation(s_copy_prog, "s"), 0);
+        glGenVertexArrays(1, &s_copy_vao);
+        glBindVertexArray(s_copy_vao);
+        glGenBuffers(1, &s_copy_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, s_copy_vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, 0);
+    }
+    if (!tex || !s_copy_prog)
+        return;
+    glUseProgram(prog ? prog : s_copy_prog);
+    glBindVertexArray(s_copy_vao);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glActiveTexture(GL_TEXTURE0);
+    glBindSampler(0, 0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+static void surf_make(Surf *t, uint32_t va, uint32_t w, uint32_t h, uint32_t pitch, Surf *from)
+{
+    uint32_t pw = w * (uint32_t)s_scale, ph = h * (uint32_t)s_scale;
     glGenTextures(1, &t->tex);
     glBindTexture(GL_TEXTURE_2D, t->tex);
-    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, (GLsizei)w, (GLsizei)h);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, (GLsizei)pw, (GLsizei)ph);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glGenRenderbuffers(1, &t->ds);
-    glBindRenderbuffer(GL_RENDERBUFFER, t->ds);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)w, (GLsizei)h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
     glGenFramebuffers(1, &t->fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex, 0);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, t->ds);
-    t->va = va; t->w = w; t->h = h;
-    if (from) {
+    if (s_msaa > 1) {
+        glGenRenderbuffers(1, &t->mcol);
+        glBindRenderbuffer(GL_RENDERBUFFER, t->mcol);
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, s_msaa, GL_RGBA8, (GLsizei)pw, (GLsizei)ph);
+        glGenRenderbuffers(1, &t->mds);
+        glBindRenderbuffer(GL_RENDERBUFFER, t->mds);
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, s_msaa, GL_DEPTH24_STENCIL8, (GLsizei)pw, (GLsizei)ph);
+        glGenFramebuffers(1, &t->mfbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, t->mfbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, t->mcol);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, t->mds);
+    } else {
+        glGenRenderbuffers(1, &t->ds);
+        glBindRenderbuffer(GL_RENDERBUFFER, t->ds);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)pw, (GLsizei)ph);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, t->ds);
+    }
+    t->va = va; t->w = w; t->h = h; t->pw = pw; t->ph = ph;
+    t->dirty = 0;
+    s_rebind = 1;
+    if (from && !t->mfbo) {
         /* grown: keep what was drawn */
         glBindFramebuffer(GL_READ_FRAMEBUFFER, from->fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
         glDisable(GL_SCISSOR_TEST);
-        glBlitFramebuffer(0, 0, (GLint)from->w, (GLint)from->h, 0, 0, (GLint)from->w, (GLint)from->h,
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_TRUE);
+        glStencilMask(0xFF);
+        glBlitFramebuffer(0, 0, (GLint)from->pw, (GLint)from->ph, 0, 0, (GLint)from->pw, (GLint)from->ph,
                           GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
         glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    } else if (from) {
+        /* grown, multisampled: the colour kept by drawing the old target in; its
+         * depth and stencil are not (no blit writes a multisampled framebuffer) */
+        LOG("surface 0x%08X grew multisampled: colour kept, depth and stencil cleared\n", va);
+        resolve(from);
+        glBindFramebuffer(GL_FRAMEBUFFER, t->mfbo);
+        glViewport(0, 0, (GLsizei)from->pw, (GLsizei)from->ph);
+        copy_quad(from->tex, 0);
+        glViewport(0, 0, (GLsizei)pw, (GLsizei)ph);
+        glDepthMask(GL_TRUE);
+        glStencilMask(0xFF);
+        glClearDepthf(1.0f);
+        glClearStencil(0);
+        glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        t->dirty = 1;
     } else {
         /* new: start from the guest surface, as the CPU rasteriser would */
         uint8_t *px = pitch >= w * 4 ? (uint8_t *)malloc((size_t)w * h * 4) : NULL;
@@ -143,10 +295,27 @@ static void surf_make(Surf *t, uint32_t va, uint32_t w, uint32_t h, uint32_t pit
                     d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
                 }
             }
-            glBindTexture(GL_TEXTURE_2D, t->tex);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            if (pw == w && !t->mfbo) {
+                glBindTexture(GL_TEXTURE_2D, t->tex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            } else {
+                /* scaled or multisampled: through a guest-sized texture */
+                GLuint tmp;
+                glGenTextures(1, &tmp);
+                glBindTexture(GL_TEXTURE_2D, tmp);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+                glBindFramebuffer(GL_FRAMEBUFFER, DRAW_FBO(t));
+                glViewport(0, 0, (GLsizei)pw, (GLsizei)ph);
+                copy_quad(tmp, 0);
+                glDeleteTextures(1, &tmp);
+                t->dirty = t->mfbo != 0;
+            }
             free(px);
         }
+        glBindFramebuffer(GL_FRAMEBUFFER, DRAW_FBO(t));
         glDisable(GL_SCISSOR_TEST);
         glDepthMask(GL_TRUE);
         glStencilMask(0xFF);
@@ -161,6 +330,11 @@ static void surf_free(Surf *t)
     glDeleteFramebuffers(1, &t->fbo);
     glDeleteRenderbuffers(1, &t->ds);
     glDeleteTextures(1, &t->tex);
+    if (t->mfbo) {
+        glDeleteFramebuffers(1, &t->mfbo);
+        glDeleteRenderbuffers(1, &t->mcol);
+        glDeleteRenderbuffers(1, &t->mds);
+    }
     memset(t, 0, sizeof *t);
 }
 
@@ -194,14 +368,16 @@ static Surf *surf_for(const Nv2aSurface *sc)
         surf_make(t, sc->color_va, w, h, sc->pitch, NULL);
     }
     t->used = ++s_tick;
-    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
-    glViewport(0, 0, (GLsizei)t->w, (GLsizei)t->h);
+    glBindFramebuffer(GL_FRAMEBUFFER, DRAW_FBO(t));
+    glViewport(0, 0, (GLsizei)t->pw, (GLsizei)t->ph);
     {
-        uint32_t x0 = sc->clip_x, y0 = sc->clip_y;
+        uint32_t x0 = sc->clip_x, y0 = sc->clip_y, k = (uint32_t)s_scale;
         uint32_t x1 = reach_w < t->w ? reach_w : t->w, y1 = reach_h < t->h ? reach_h : t->h;
         glEnable(GL_SCISSOR_TEST);
-        glScissor((GLint)x0, (GLint)y0, (GLsizei)(x1 > x0 ? x1 - x0 : 0), (GLsizei)(y1 > y0 ? y1 - y0 : 0));
+        glScissor((GLint)(x0 * k), (GLint)(y0 * k), (GLsizei)(x1 > x0 ? (x1 - x0) * k : 0),
+                  (GLsizei)(y1 > y0 ? (y1 - y0) * k : 0));
     }
+    s_rebind = 0;
     return t;
 }
 
@@ -244,6 +420,42 @@ static size_t guest_bytes(const Nv2aTexture *t)
     return (size_t)t->width * t->height * b;
 }
 
+/* One level's guest bytes: NV2A keeps a swizzled or compressed texture's levels
+ * one after another with no padding (xemu pgraph_get_texture_length). */
+static size_t level_bytes(uint32_t color, uint32_t w, uint32_t h)
+{
+    uint32_t block = d3d8_format_dxt_block_bytes(color);
+    if (block)
+        return (size_t)((w + 3) / 4) * ((h + 3) / 4) * block;
+    return (size_t)w * h * guest_bpp(color);
+}
+
+static uint32_t ilog2(uint32_t v)
+{
+    uint32_t r = 0;
+    while (v > 1) { v >>= 1; r++; }
+    return r;
+}
+
+/* A new texture's levels (dah_gpu_draw.c ddg_mip_levels and its trilinear rule):
+ * the title's chain for a packed (swizzled or compressed) power-of-two texture,
+ * less any level under 1x1; with DAH_GPU_TRILINEAR a full chain generated for
+ * such a texture that has none; else 1. A linear texture (pitch) can be a render
+ * target or a video frame, rewritten every frame: never. */
+static void tex_levels(const Nv2aTexture *t, uint32_t *levels, int *gen)
+{
+    uint32_t top = (ilog2(t->width) > ilog2(t->height) ? ilog2(t->width) : ilog2(t->height)) + 1;
+    *levels = 1; *gen = 0;
+    if (!s_mips || t->pitch || (t->width & (t->width - 1)) || (t->height & (t->height - 1)))
+        return;
+    if (t->levels > 1)
+        *levels = t->levels < top ? t->levels : top;
+    else if (s_tril && (t->width > 1 || t->height > 1)) {
+        *levels = top;
+        *gen = 1;
+    }
+}
+
 static uint64_t hash_bytes(const uint8_t *p, size_t n)
 {
     uint64_t h = 0x9E3779B97F4A7C15ull ^ n, v;
@@ -262,6 +474,8 @@ static uint64_t hash_bytes(const uint8_t *p, size_t n)
 #define TEX_PROBE 16
 typedef struct {
     uint32_t offset, color, w, h, pitch;
+    uint32_t levels;                /* GPU levels: the title's chain, generated, or 1 */
+    int gen;                        /* levels 1.. made on the GPU from level 0 */
     uint64_t hash;
     unsigned long checked;          /* s_frame when the guest bytes were last hashed */
     GLuint tex;
@@ -299,6 +513,30 @@ static int tex_upload_(Tex *e, const Nv2aTexture *t)
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)t->width, (GLsizei)t->height, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, s_argb);
+    if (e->gen) {
+        glGenerateMipmap(GL_TEXTURE_2D);
+    } else if (e->levels > 1) {
+        /* the title's own chain: each level after the last, decoded the same way */
+        Nv2aTexture tl = *t;
+        uint32_t lv, w = t->width, h = t->height;
+        for (lv = 1; lv < e->levels; lv++) {
+            tl.offset += (uint32_t)level_bytes(t->color, w, h);
+            w = w > 1 ? w / 2 : 1;
+            h = h > 1 ? h / 2 : 1;
+            tl.width = w; tl.height = h; tl.levels = 1;
+            if (!nv2a_backend_decode_texture(&tl, s_argb))
+                break;
+            for (size_t i = 0; i < (size_t)w * h; i++) {
+                uint32_t v = s_argb[i];
+                s_argb[i] = ((v >> 16) & 0xFFu) | (v & 0xFF00u) | ((v & 0xFFu) << 16) | (v & 0xFF000000u);
+            }
+            glTexImage2D(GL_TEXTURE_2D, (GLint)lv, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, s_argb);
+        }
+        if (lv < e->levels)
+            e->levels = lv;
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)e->levels - 1);
     return 1;
 }
 
@@ -315,8 +553,10 @@ static GLuint tex_for(const Nv2aTexture *t, const Surf *target)
         return 0;
     {
         Surf *s = surf_at(t->offset);
-        if (s && s != target && s->w == t->width && s->h == t->height)
+        if (s && s != target && s->w == t->width && s->h == t->height) {
+            resolve(s);
             return s->tex;
+        }
     }
     if (!guest_bpp(t->color) && !d3d8_format_dxt_block_bytes(t->color))
         return 0;
@@ -344,6 +584,7 @@ static GLuint tex_for(const Nv2aTexture *t, const Surf *target)
             glGenTextures(1, &e->tex);
             e->offset = t->offset; e->color = t->color; e->w = t->width; e->h = t->height;
             e->pitch = t->pitch;
+            tex_levels(t, &e->levels, &e->gen);
             e->checked = s_frame;
             s_ft.ntexnew++;
             e->hash = hash_bytes(GUEST(t->offset), guest_bytes(t));
@@ -376,6 +617,63 @@ static GLint wrap_mode(uint32_t a)
     case 2: return GL_MIRRORED_REPEAT;
     default: return GL_CLAMP_TO_EDGE;
     }
+}
+
+/* A sampler for a stage (dah_gpu_draw.c ddg_sampler_for). With DAH_GPU_MIPS the
+ * SET_TEXTURE_FILTER word as xemu reads it (pgraph/vk/texture.c): min/mag 1 BOX is
+ * point sampling, 2 TENT and 7 the convolution are linear, 0 (never set) linear;
+ * mip mode: 1, 2, 7 level 0 only, 3-4 the nearest level, 5-6 two blended;
+ * DAH_GPU_TRILINEAR blends two everywhere. A texture's MAX_LEVEL caps it, so a
+ * one-level texture or a render target samples level 0 whatever this says. Off:
+ * BOX point, anything else linear, level 0 (the output before 12-18). */
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
+#define SAMP_MAX 256
+static struct { uint32_t key; GLuint s; } s_samp[SAMP_MAX];
+static int s_nsamp;
+
+static GLuint sampler_for(const Nv2aTexture *t)
+{
+    uint32_t minf = (t->filter >> 16) & 0x3F, magf = (t->filter >> 24) & 0xF;
+    int min_lin, mag_lin, mip, aniso;
+    uint32_t key;
+    GLuint s;
+    GLenum mn;
+
+    if (s_mips) {
+        min_lin = minf == 0 || minf == 2 || minf == 4 || minf == 6 || minf == 7;
+        mag_lin = magf != 1;
+        mip = (minf == 3 || minf == 4) ? 1 : (minf == 5 || minf == 6) ? 2 : 0;
+        if (s_tril) mip = 2;
+    } else {
+        min_lin = minf != 1;
+        mag_lin = magf != 1;
+        mip = 0;
+    }
+    aniso = s_aniso > 1 && min_lin ? s_aniso : 0;
+    key = (uint32_t)min_lin | (uint32_t)mag_lin << 1 | (uint32_t)mip << 2
+        | (uint32_t)(t->addr_u & 0xF) << 4 | (uint32_t)(t->addr_v & 0xF) << 8 | (uint32_t)aniso << 12;
+    for (int i = 0; i < s_nsamp; i++)
+        if (s_samp[i].key == key)
+            return s_samp[i].s;
+    if (s_nsamp == SAMP_MAX)
+        return 0;
+    glGenSamplers(1, &s);
+    mn = mip == 0 ? (min_lin ? GL_LINEAR : GL_NEAREST)
+       : mip == 1 ? (min_lin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST)
+       : (min_lin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR);
+    glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, (GLint)mn);
+    glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, mag_lin ? GL_LINEAR : GL_NEAREST);
+    glSamplerParameteri(s, GL_TEXTURE_WRAP_S, wrap_mode(t->addr_u));
+    glSamplerParameteri(s, GL_TEXTURE_WRAP_T, wrap_mode(t->addr_v));
+    if (aniso)
+        glSamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY_EXT, (float)aniso);
+    s_samp[s_nsamp].key = key;
+    s_samp[s_nsamp].s = s;
+    s_nsamp++;
+    return s;
 }
 
 /* ---------------------------------------------------------------- shaders */
@@ -467,6 +765,8 @@ static const char *k_pvs_tail =
 
 static GLuint s_vs, s_fs_plain;
 
+static GLuint shader(GLenum kind, const char *src);
+GLuint wg_shader(GLenum kind, const char *src) { return shader(kind, src); }
 static GLuint shader(GLenum kind, const char *src)
 {
     FT_BEGIN();
@@ -659,6 +959,33 @@ static int ready(void)
     s_state = -1;
     if (!dwg_make_context())
         return 0;
+    s_scale = env_int("DAH_GPU_RES_SCALE", 1);
+    s_scale = s_scale < 1 ? 1 : s_scale > 4 ? 4 : s_scale;
+    s_mips = env_int("DAH_GPU_MIPS", 1) != 0;
+    s_tril = env_int("DAH_GPU_TRILINEAR", 0) != 0;
+    s_present = env_int("DAH_WEBGL_PRESENT", 0) != 0;
+    s_readback = env_int("DAH_WEBGL_READBACK", !s_present) != 0;
+    {
+        GLint most = 0;
+        s_msaa = env_int("DAH_GPU_MSAA", 1);
+        glGetInternalformativ(GL_RENDERBUFFER, GL_RGBA8, GL_SAMPLES, 1, &most);
+        if (s_msaa > most) s_msaa = most;
+        if (s_msaa < 2) s_msaa = 1;
+    }
+    {
+        const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+        GLfloat most = 0;
+        s_aniso = env_int("DAH_GPU_ANISO", 0);
+        if (s_aniso > 1 && ext && strstr(ext, "texture_filter_anisotropic")) {
+            glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &most);
+            if (s_aniso > (int)most) s_aniso = (int)most;
+        } else {
+            s_aniso = 0;
+        }
+    }
+    LOG("picture: scale %d, MSAA %d, mips %d, trilinear %d, anisotropic %d; present %s, readback %s\n",
+        s_scale, s_msaa, s_mips, s_tril, s_aniso, s_present ? "from the GPU" : "off",
+        s_readback ? "on" : "off");
     if (!(s_vs = shader(GL_VERTEX_SHADER, k_vs)))
         return 0;
     glGenVertexArrays(1, &s_vao);
@@ -723,9 +1050,11 @@ static void wg_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs, uint32_t 
     uint32_t zraw;
     float c[4];
 
+    Surf *t;
     if (!sc || !sc->color_va || sc->bytes_per_pixel != 4 || !(flags & 0xF3u) || !ready())
         return;
-    surf_for(sc);
+    t = surf_for(sc);
+    t->dirty = 1;
     if (flags & 0xF0u) {
         /* NV097 colour bits: R 0x10, G 0x20, B 0x40, A 0x80 */
         glColorMask((flags & 0x10u) != 0, (flags & 0x20u) != 0, (flags & 0x40u) != 0, (flags & 0x80u) != 0);
@@ -782,6 +1111,9 @@ static int draw_batch(const Nv2aSurface *sc, const Nv2aBatch *b, const Nv2aProgr
         if (!g) break;
         texs[ntex++] = g;
     }
+    if (s_rebind)           /* a sampled target was resolved: back to this one */
+        t = surf_for(sc);
+    t->dirty = 1;
     if (!(fs = fs_for(b->rc, ntex, rs)) || !(l = link_for(vs, fs)))
         return pb ? 0 : 1;
     glUseProgram(l->prog);
@@ -795,14 +1127,9 @@ static int draw_batch(const Nv2aSurface *sc, const Nv2aBatch *b, const Nv2aProgr
     if (l->aref >= 0)
         glUniform1f(l->aref, rs ? (float)(rs->alpha_ref & 0xFFu) : 0.0f);
     for (int i = 0; i < ntex; i++) {
-        uint32_t mn = (st[i]->filter >> 16) & 0xFF, mg = (st[i]->filter >> 24) & 0xF;
         glActiveTexture(GL_TEXTURE0 + (GLenum)i);
         glBindTexture(GL_TEXTURE_2D, texs[i]);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_mode(st[i]->addr_u));
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_mode(st[i]->addr_v));
-        /* SET_TEXTURE_FILTER: 1 BOX (point), else linear; level 0 only for now */
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mn == 1 ? GL_NEAREST : GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mg == 1 ? GL_NEAREST : GL_LINEAR);
+        glBindSampler((GLuint)i, sampler_for(st[i]));
     }
     glActiveTexture(GL_TEXTURE0);
 
@@ -958,6 +1285,127 @@ static int wg_draw_program(const Nv2aSurface *sc, const Nv2aProgramBatch *pb)
 static uint8_t *s_read;
 static size_t s_read_cap;
 
+static void to_guest(uint32_t va, uint32_t pitch, uint32_t w, uint32_t h, uint32_t rw)
+{
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *s = s_read + (size_t)y * rw * 4;
+        uint8_t *d = GUEST(va + y * pitch);
+        for (uint32_t x = 0; x < w; x++, s += 4, d += 4) {
+            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
+        }
+    }
+}
+
+static GLuint s_down_fbo, s_down_rb;
+static uint32_t s_down_w, s_down_h;
+static unsigned s_posted;
+
+/* The title's gamma ramp (D3DDevice_SetGammaRamp), as src/dah_gpu_sdl3.c gamma_lut
+ * reads it: on the Xbox it is loaded into the video DAC and applied at scanout,
+ * after everything the GPU drew -- on this title the warm grade, blue pulled down
+ * hardest. Read off the recompiled D3DDevice_SetGammaRamp (0x001DA610): the
+ * device pointer is the global at 0x1E8968, two 768-byte ramps (R, G, B) start at
+ * device + 0x1E04, 0x300 apart, and device + 0x240C is the current one's index.
+ * DAH_GAMMA=0 leaves it off. Returns 1 with the ramp in lut when one is set. */
+static int gamma_lut(uint8_t lut[768])
+{
+    static int on = -1;
+    uint32_t dev, idx;
+    if (on < 0)
+        on = env_int("DAH_GAMMA", 1);
+    if (!on)
+        return 0;
+    memcpy(&dev, GUEST(0x1E8968u), 4);
+    /* bounded by guest RAM and its contiguous mirror, not by the pointer itself */
+    if (!((dev >= 0x00010000u && dev + 0x2500u < 0x04000000u) ||
+          (dev >= 0x80000000u && dev + 0x2500u < 0x84000000u)))
+        return 0;
+    memcpy(&idx, GUEST(dev + 0x240Cu), 4);
+    if (idx > 1)
+        return 0;
+    memcpy(lut, GUEST(dev + 0x1E04u + idx * 0x300u), 768);
+    return 1;
+}
+
+/* The present pass: the target onto the canvas, rows flipped (the canvas's row 0
+ * is the bottom), filtered down to one row per `aa` rows, the ramp applied. */
+static GLuint s_pp, s_lut_tex;
+static GLint s_pp_on;
+static uint32_t s_lut_sig;
+
+static void present_gpu(Surf *t, uint32_t aa)
+{
+    uint32_t ow = t->pw, oh = t->ph / (aa > 1 ? aa : 1);
+    uint8_t lut[768];
+    int on = gamma_lut(lut);
+
+    if (!s_pp) {
+        static const char *vs =
+            "#version 300 es\nin vec2 aP; out vec2 vT;\n"
+            "void main() { vT = vec2(aP.x, 1.0 - aP.y); gl_Position = vec4(aP * 2.0 - 1.0, 0.0, 1.0); }\n";
+        static const char *fs =
+            "#version 300 es\nprecision highp float;\nin vec2 vT;\n"
+            "uniform sampler2D s; uniform sampler2D lut; uniform float on; out vec4 o;\n"
+            "void main() {\n"
+            "    vec4 c = texture(s, vT);\n"
+            "    if (on != 0.0) {\n"
+            "        ivec3 i = ivec3(clamp(c.rgb, 0.0, 1.0) * 255.0 + 0.5);\n"
+            "        c.rgb = vec3(texelFetch(lut, ivec2(i.r, 0), 0).r, texelFetch(lut, ivec2(i.g, 0), 0).g,\n"
+            "                     texelFetch(lut, ivec2(i.b, 0), 0).b);\n"
+            "    }\n"
+            "    o = vec4(c.rgb, 1.0);\n"
+            "}\n";
+        GLuint a = shader(GL_VERTEX_SHADER, vs), b = shader(GL_FRAGMENT_SHADER, fs);
+        if (!a || !b) return;
+        s_pp = glCreateProgram();
+        glAttachShader(s_pp, a);
+        glAttachShader(s_pp, b);
+        glBindAttribLocation(s_pp, 0, "aP");
+        glLinkProgram(s_pp);
+        glUseProgram(s_pp);
+        glUniform1i(glGetUniformLocation(s_pp, "s"), 0);
+        glUniform1i(glGetUniformLocation(s_pp, "lut"), 1);
+        s_pp_on = glGetUniformLocation(s_pp, "on");
+        glGenTextures(1, &s_lut_tex);
+        glBindTexture(GL_TEXTURE_2D, s_lut_tex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256, 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        copy_quad(0, 0);    /* makes the quad */
+    }
+    if (on) {
+        uint32_t sig = 2166136261u;
+        int ident = 1;
+        for (int k = 0; k < 768; k++) {
+            sig = (sig ^ lut[k]) * 16777619u;
+            ident &= lut[k] == (uint8_t)(k & 0xFF);
+        }
+        on = !ident;
+        if (on && sig != s_lut_sig) {
+            uint8_t px[256 * 4];
+            s_lut_sig = sig;
+            for (int k = 0; k < 256; k++) {
+                px[4 * k] = lut[k]; px[4 * k + 1] = lut[256 + k]; px[4 * k + 2] = lut[512 + k]; px[4 * k + 3] = 255;
+            }
+            glBindTexture(GL_TEXTURE_2D, s_lut_tex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            LOG("gamma ramp: R 0,64,128,192,255 -> %u %u %u %u %u  G -> %u %u %u %u %u  B -> %u %u %u %u %u\n",
+                lut[0], lut[64], lut[128], lut[192], lut[255], lut[256], lut[320], lut[384], lut[448],
+                lut[511], lut[512], lut[576], lut[640], lut[704], lut[767]);
+        }
+    }
+    dwg_canvas_size((int)ow, (int)oh);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, (GLsizei)ow, (GLsizei)oh);
+    glActiveTexture(GL_TEXTURE1);
+    glBindSampler(1, 0);
+    glBindTexture(GL_TEXTURE_2D, s_lut_tex);
+    glUseProgram(s_pp);
+    glUniform1f(s_pp_on, on ? 1.0f : 0.0f);
+    copy_quad(t->tex, s_pp);
+    dwg_post_frame(++s_posted);
+}
+
 static void wg_present_sync(void)
 {
     uint32_t va = 0, pitch = 0, aa = 1, w, h;
@@ -968,6 +1416,11 @@ static void wg_present_sync(void)
     dah_fb_flip_get(&va, &pitch, &aa);
     if (!va || !(t = surf_at(va)))
         return;
+    resolve(t);
+    if (s_present)
+        present_gpu(t, aa);
+    if (!s_readback)
+        return;
     w = pitch / 4 && pitch / 4 < t->w ? pitch / 4 : t->w;
     h = t->h;
     if ((size_t)t->w * h * 4 > s_read_cap) {
@@ -976,17 +1429,30 @@ static void wg_present_sync(void)
         s_read = (uint8_t *)malloc(s_read_cap);
         if (!s_read) { s_read_cap = 0; return; }
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    if (t->pw != t->w || t->ph != t->h) {
+        /* scaled: down to the guest's size first, filtered */
+        if (s_down_w != t->w || s_down_h != t->h) {
+            if (!s_down_fbo) { glGenFramebuffers(1, &s_down_fbo); glGenRenderbuffers(1, &s_down_rb); }
+            glBindRenderbuffer(GL_RENDERBUFFER, s_down_rb);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, (GLsizei)t->w, (GLsizei)t->h);
+            glBindFramebuffer(GL_FRAMEBUFFER, s_down_fbo);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, s_down_rb);
+            s_down_w = t->w; s_down_h = t->h;
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_down_fbo);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBlitFramebuffer(0, 0, (GLint)t->pw, (GLint)t->ph, 0, 0, (GLint)t->w, (GLint)t->h,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        glBindFramebuffer(GL_FRAMEBUFFER, s_down_fbo);
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    }
     FT_BEGIN();
     glReadPixels(0, 0, (GLsizei)t->w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, s_read);
     FT_END(read);
-    for (uint32_t y = 0; y < h; y++) {
-        const uint8_t *s = s_read + (size_t)y * t->w * 4;
-        uint8_t *d = GUEST(va + y * pitch);
-        for (uint32_t x = 0; x < w; x++, s += 4, d += 4) {
-            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
-        }
-    }
+    to_guest(va, pitch, w, h, t->w);
 }
 
 static void wg_flip(void)

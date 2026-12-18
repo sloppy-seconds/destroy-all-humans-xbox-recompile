@@ -38,6 +38,11 @@ export class WasmGame {
         this.onLog?.(String(d.log));
         if (this.log.length > 2000) this.log.splice(0, 1000);
       }
+      if (d.bitmap) {
+        // a finished frame from the GPU (DAH_WEBGL_PRESENT): the page shows it, or it is let go
+        if (this.onBitmap) this.onBitmap(d.bitmap as ImageBitmap, d.seq as number);
+        else (d.bitmap as ImageBitmap).close();
+      }
       if (d.memory) {
         this.mem = new DataView((d.memory as WebAssembly.Memory).buffer);
         this.padAt = (d.pad as number) >>> 0;   // an i32 from the module
@@ -54,17 +59,21 @@ export class WasmGame {
    *  localhost). `keys`: the pad takes over when the route ends; `env`: more variables
    *  for the game, "K=V,K=V"; `draw`: "gl" WebGL2 (the default), "cpu" the CPU
    *  rasteriser, "0" nothing drawn (full speed, black); `widescreen`: false sets the
-   *  console to a 4:3 TV (default on: the game renders anamorphic 16:9). */
-  static start(route = "", o: { keys?: boolean; env?: string; draw?: string; widescreen?: boolean } = {}): WasmGame | null {
+   *  console to a 4:3 TV (default on: the game renders anamorphic 16:9); `picture`: the
+   *  picture switches passed to the worker as they are (present, enhance, scale, msaa,
+   *  aniso, trilinear: tools/wasm/web_pre.js). */
+  static start(route = "", o: { keys?: boolean; env?: string; draw?: string; widescreen?: boolean; picture?: Record<string, string> } = {}): WasmGame | null {
     if (!self.crossOriginIsolated) return null;
     const env = [o.env, o.keys === false || !route ? "" : "DAH_ROUTE_HANDOFF=1"].filter(Boolean).join(",");
     const q = new URLSearchParams({ env, ...(route ? { route } : {}), ...(o.draw ? { draw: o.draw } : {}),
-      ...(o.widescreen === false ? { widescreen: "0" } : {}) });
+      ...(o.widescreen === false ? { widescreen: "0" } : {}), ...(o.picture ?? {}) });
     const g = new WasmGame(new Worker(`/wasm/dah.js?${q}`));
     g.keys = o.keys !== false;
     return g;
   }
   private keys = true;
+  /** called with each frame the WebGL back end presents from the GPU; it owns the bitmap */
+  onBitmap: ((bitmap: ImageBitmap, seq: number) => void) | null = null;
   /** called with each log line as it arrives */
   onLog: ((line: string) => void) | null = null;
 

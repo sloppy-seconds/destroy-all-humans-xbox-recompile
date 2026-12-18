@@ -17,7 +17,11 @@ const report = q.get("report") === "1";
 const stateEl = document.getElementById("state")!;
 const logEl = document.getElementById("log")!;
 const canvas = document.getElementById("screen") as HTMLCanvasElement;
-const ctx = canvas.getContext("2d")!;
+// With WebGL drawing (the default) the frame comes straight from the GPU as a bitmap;
+// ?present=0 sends it through guest memory and a 2D canvas, as the CPU rasteriser's always is.
+const gpuPresent = (q.get("draw") ?? "gl") === "gl" && q.get("present") !== "0";
+const ctx = gpuPresent ? null : canvas.getContext("2d")!;
+const bctx = gpuPresent ? canvas.getContext("bitmaprenderer")! : null;
 const pending: string[] = [];
 const log = (s: string) => {
   logEl.textContent += s + "\n";
@@ -36,7 +40,10 @@ const draw = q.get("draw") ?? "gl";
 // into 640x480, and the canvas is shaped 16:9 to stretch it back, as a widescreen TV does
 const widescreen = q.get("widescreen") !== "0";
 if (widescreen) document.body.classList.add("widescreen");
-const game = WasmGame.start(route, { keys: q.get("keys") !== "0", env: q.get("env") ?? "", draw, widescreen });
+// the picture switches (tools/wasm/web_pre.js), passed on as given
+const picture: Record<string, string> = {};
+for (const k of ["present", "enhance", "scale", "msaa", "aniso", "trilinear"]) { const v = q.get(k); if (v !== null) picture[k] = v; }
+const game = WasmGame.start(route, { keys: q.get("keys") !== "0", env: q.get("env") ?? "", draw, widescreen, picture });
 if (!game) log("[PAGE] the game cannot run here: the page is not cross-origin isolated (needs HTTPS or localhost)");
 else game.onLog = log;
 const pad = new KeyboardPad();
@@ -80,6 +87,7 @@ const flips: number[] = [];
 function present(f: GameFrame, mem: DataView): void {
   const rows = Math.floor(f.h / Math.max(1, f.aa));
   if (!f.w || !rows || (f.bpp !== 4 && f.bpp !== 2)) return;
+  if (!ctx) return;
   if (canvas.width !== f.w || canvas.height !== rows) { canvas.width = f.w; canvas.height = rows; image = null; }
   image ??= ctx.createImageData(f.w, rows);
   const px = image.data;
@@ -107,6 +115,15 @@ function present(f: GameFrame, mem: DataView): void {
 // headless check can see the picture
 if (report) setInterval(() => { if (shown) pending.push(`[SHOT] t=${(performance.now() / 1000).toFixed(0)} ${canvas.toDataURL("image/png")}`); }, 10_000);
 
+// frames from the GPU: shown as they come, the compositor takes the latest at its vsync
+let gpuSize = "";
+if (game && bctx) game.onBitmap = (b) => {
+  gpuSize = `${b.width}x${b.height}`;
+  bctx.transferFromImageBitmap(b);
+  shown++;
+  flips.push(performance.now());
+};
+
 let lastReport = 0;
 function frame(t: number): void {
   if (game) {
@@ -115,14 +132,14 @@ function frame(t: number): void {
     if (sound && a && !soundStarted) { soundStarted = true; void sound.start(a.buffer, a.at); }
     const f = game.frame();
     const mem = game.memory;
-    if (f && mem && f.seq !== shown) {
+    if (!gpuPresent && f && mem && f.seq !== shown) {
       shown = f.seq;
       flips.push(t);
       present(f, mem);
     }
     while (flips.length && flips[0] < t - 1000) flips.shift();
     const p = game.position();
-    const line = `${flips.length} fps` + (f ? ` · ${f.w}x${f.h}${f.aa > 1 ? " (2 rows per row)" : ""}` : " · waiting for the first frame") +
+    const line = `${flips.length} fps` + (f ? ` · ${f.w}x${f.h}${f.aa > 1 ? " (2 rows per row)" : ""}${gpuSize ? ` shown at ${gpuSize}` : ""}` : " · waiting for the first frame") +
       (p ? ` · Crypto ${p.map((v) => v.toFixed(2)).join(" ")}` : "") + ` · pad: ${gamepadName()}` +
       (sound ? ` · sound: ${sound.state}${soundLine()}` : "");
     stateEl.textContent = line;

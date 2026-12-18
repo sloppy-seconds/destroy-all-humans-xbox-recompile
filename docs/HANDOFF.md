@@ -41,9 +41,11 @@ nothing from `/var/tmp` committed.
   `?draw=gl|cpu|0`, `?route=<name>` (plays a route, then hands over the pad), F2 log.
 - **WebGL2 back end** `src/dah_gpu_webgl.c` (issue 055): batches, combiners
   (`src/dah_rc_glsl.c`, shared with the SDL3 back end), vertex programs, render to
-  texture, all on the GPU; the frame read back into the guest surface at each flip.
-  The farm at full speed (30) on the RTX in headless Chromium. Not yet: mips, gamma
-  ramp, readback-free present, a frame-by-frame comparison.
+  texture, all on the GPU. The frame goes to the page as an ImageBitmap (no readback),
+  at 2x with MSAA 4, aniso 16, trilinear and the title's gamma ramp: the desktop's
+  `play.sh` set (`?enhance=0` the console's own 640x480; `?scale= ?msaa= ?aniso=
+  ?trilinear= ?present=0`). The farm at 30 on the RTX in headless Chromium. Not yet:
+  a frame-by-frame comparison (055 DoD).
 - **Sound** (055 item 6): the APU's output copied to a ring in guest memory, played by
   an AudioWorklet (`web/render/src/audioOut.ts`), which paces the APU while it runs;
   starts on the first click or key (`?sound=0` off). 0 gaps over ~180 s headless.

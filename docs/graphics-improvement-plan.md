@@ -71,6 +71,29 @@ one run each, MSAA 4 + aniso 16 + trilinear:
 At 4× the executor thread is CPU-busy ~60% of the samples; the rest is not yet
 accounted for (a wait on the GPU is the first thing to check).
 
+## Browser (WebGL2 back end, 2026-12-18)
+
+`src/dah_gpu_webgl.c` (issue 055) takes the same switches with the same meanings, read
+from the worker's environment; the page (`tools/wasm/web_pre.js`) sets `play.sh`'s
+values and `?enhance=0` leaves them all off. Query values: `?scale= ?msaa= ?aniso=
+?trilinear=`.
+
+| switch | browser |
+|---|---|
+| `DAH_GPU_RES_SCALE` | targets `w*N x h*N`; viewport and scissor scaled; positions already normalised by the guest size |
+| `DAH_GPU_MSAA` | a multisampled renderbuffer twin per target, resolved (blit) before the target is sampled or presented; capped by `GL_SAMPLES` |
+| `DAH_GPU_MIPS` | the title's chain, decoded level by level; sampler objects from the filter word (xemu's mapping) |
+| `DAH_GPU_TRILINEAR` | `glGenerateMipmap` for packed power-of-two textures, as the desktop |
+| `DAH_GPU_ANISO` | `EXT_texture_filter_anisotropic` on the sampler |
+| gamma ramp | the present pass, as the desktop (`DAH_GAMMA=0` off) |
+
+Differences, from WebGL2: no LOD bias on a sampler (the filter word's bias is
+ignored); a multisampled framebuffer cannot be blitted into, so a target that grows
+under MSAA keeps its colour (drawn in) and loses depth and stencil (logged); FXAA and
+CAS are not ported. The frame leaves as an ImageBitmap at the target's size, so
+present needs no readback. Cost (`farm_loco`, headless Chromium on the RTX): 30.0
+flips/s, drawing ~9.6 ms a flip, against ~5 ms at 1x with the readback.
+
 ## Where the renderer was (before this plan)
 
 | fact | where |
