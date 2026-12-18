@@ -24,6 +24,18 @@ nothing from `/var/tmp` committed.
   from `0x5FF90`/`0xF8800`); the parked invented colours are dropped. The blip value is
   the energy meter, producer unported (row 5). Next: the right-hand green bar.
 
+## The game runs in the browser (issue 054, 2026-12-18)
+
+- `WEB=1 tools/wasm_boot_build.sh`, then in `web/render`: `DAH_DISC=../../game_files
+  DAH_SAVES=<a scratch copy of the saves> npx vite`, open `game.html` (Firefox checked,
+  Chrome not). The game runs in a worker; the page feeds the pad (Z/X/C/V = A/B/X/Y,
+  Enter = START, WASD = stick) and reads Crypto's position from the shared memory.
+- No-draw mode (`DAH_WASM_NODRAW`, the page's default): the farm at the game's 30 fps.
+- Crypto's position equals native's over a jump and three jetpack flights
+  (`DAH_POSLOG`, `tools/wasm/cmp_pos.py`). The proxy step is exact on the wasm-built
+  world (`DAH_CAPTURE`). Next: the keyboard by hand, then the three.js scene driven by
+  the game's state instead of `body.ts` (042).
+
 ## The game runs in wasm and loads the farm (issue 052, 2026-12-18)
 
 - **`tools/wasm_boot_build.sh`** compiles the whole native runtime and the lifted game to
