@@ -22,7 +22,9 @@ Steps, in order (any failure stops that routine):
               No cases for a routine: run with --capture first (one game run).
   6. live     (--live) the gate, all routines in one batch:
               shadow --secs (default 300): calls > 0, mismatches = 0, skipped < 10%;
-              break 60 s (DAH_READABLE_BREAK, all at once): every call a mismatch;
+              break --secs (DAH_READABLE_BREAK, all at once): every call a mismatch
+              (as long as shadow: a routine the route reaches late is not called
+              in a short run, and 0 calls proves nothing);
               on --secs: the route finishes and the game is still running.
               No new Warning: lines in any of the three.
 
@@ -158,6 +160,7 @@ def main():
     store = a.store or f"/var/tmp/dah-replay/{a.route}"
     route = os.path.join(ROOT, "tools/routes", a.route + ".txt")
     failed = {}
+    counts = {}
 
     def fail(va, why):
         if va not in failed:
@@ -221,6 +224,9 @@ def main():
         details = [l for l in text.splitlines() if l.startswith("[REPLAY]   ")]
         for va in todo:
             v = verdicts.get(va)
+            if v:
+                m = re.search(r"cases=(\d+) usable=(\d+)", v)
+                counts[va] = f"{m.group(2)} of {m.group(1)} cases" if m else ""
             if not v:
                 fail(va, f"no replay result (no cases in {store}? run with --capture)")
             elif not v.endswith("VERDICT=PASS"):
@@ -241,7 +247,7 @@ def main():
         common = {"DAH_ROUTE": route, "DAH_READABLE_ONLY": only,
                   "DAH_SAVE_DIR": os.path.join(a.out, "saves")}
         code_s, text_s = run_game("shadow", a.secs, {**common, "DAH_READABLE": "shadow"}, a.out)
-        code_b, text_b = run_game("break", 60, {**common, "DAH_READABLE": "shadow",
+        code_b, text_b = run_game("break", a.secs, {**common, "DAH_READABLE": "shadow",
                                                 "DAH_READABLE_BREAK": only}, a.out)
         code_o, text_o = run_game("on", a.secs, {**common, "DAH_READABLE": "on"}, a.out)
         code_r, text_r = run_game("reference", min(a.secs, 120), {"DAH_ROUTE": route,
@@ -261,9 +267,13 @@ def main():
             elif skipped * 10 > calls + skipped:
                 fail(va, f"shadow: {skipped} of {calls + skipped} calls skipped (writes() returned -1 or "
                          "nesting too deep): most calls were never compared")
+            counts[va] = f"{calls} calls, 0 mismatches, {skipped} skipped"
             bc, bm, _ = b.get(va, (0, 0, 0))
-            if va not in failed and (bc == 0 or bm != bc):
-                fail(va, f"negative control: {bm} of {bc} broken calls caught in 60 s; every one must be "
+            if va not in failed and bc == 0:
+                fail(va, f"negative control: the break run never called it in {a.secs} s (shadow did): "
+                         "rerun; nothing is proven either way")
+            elif va not in failed and bm != bc:
+                fail(va, f"negative control: {bm} of {bc} broken calls caught; every one must be "
                          "(the comparison is not looking at this routine's result)")
         ok_on, fin, hard = alive(code_o, text_o)
         if not ok_on:
@@ -283,7 +293,7 @@ def main():
             say("FAIL", f"0x{va:08X} {name}: {failed[va]}")
         else:
             how = f"live, {a.route}, {a.secs} s" if a.live else f"replay of {store}"
-            say("PASS", f"0x{va:08X} {name} ({how})")
+            say("PASS", f"0x{va:08X} {name} ({how}): {counts.get(va, '')}")
     return 1 if failed else 0
 
 

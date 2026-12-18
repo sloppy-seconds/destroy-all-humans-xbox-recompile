@@ -1233,3 +1233,66 @@ int containers_writes_sorted_ids_subtract(GuestRange *out, int max)
     }
     return n;
 }
+
+/* 0x001342B0: the same shift as dword_array_make_room (0x00040890), for an
+ * array whose elements follow the count inline (count +0, items from +4).
+ * Moves the tail [pos, end) so it starts at `end_pos` instead (this + 4 +
+ * count * 4 is the end), then count += (end_pos - pos) / 4. Returns the new
+ * count. The first loop fills the new slots (skipping a destination of
+ * address 0, kept); the second moves the rest. The tail - n count of the
+ * second loop is left in the first argument's stack slot, as scratch. */
+typedef struct {
+    int32_t  count;              /* +0x00 */
+    uint32_t items[1];           /* +0x04: uint32_t[count] */
+} InlineDwordArray;
+_Static_assert(offsetof(InlineDwordArray, items) == 4, "InlineDwordArray layout");
+
+static uint32_t inline_dword_array_make_room(uint32_t self, uint32_t end_pos, uint32_t pos, uint32_t *end_slot)
+{
+    InlineDwordArray *a = GUEST(InlineDwordArray, self);
+    int32_t idx = a->count;
+    int32_t tail = (int32_t)((uint32_t)idx * 4u + 4u - pos + self) >> 2;
+    int32_t n = (int32_t)(end_pos - pos) >> 2;
+    int32_t rest, fresh;
+
+    if (tail > 0) { rest = tail - n; *end_slot = (uint32_t)rest; }
+    else          { *end_slot = 0; rest = 0; }
+    fresh = tail > 0 ? tail - rest : 0;
+    idx--;
+    for (; fresh > 0; fresh--, idx--) {
+        uint32_t dst = self + 4u + (uint32_t)(idx + n) * (uint32_t)sizeof(uint32_t);
+        if (dst != 0)                   /* placement construct: skips address 0 */
+            *GUEST(uint32_t, dst) = a->items[idx];
+    }
+    for (; rest > 0; rest--, idx--)
+        a->items[idx + n] = a->items[idx];
+    a->count += n;
+    return (uint32_t)a->count;
+}
+
+void containers_glue_inline_make_room(void)
+{
+    g_eax = inline_dword_array_make_room(g_ecx, guest_arg(0), guest_arg(1), GUEST(uint32_t, g_esp + 4));
+    guest_return(8);
+}
+
+int containers_writes_inline_make_room(GuestRange *out, int max)
+{
+    InlineDwordArray *a = GUEST(InlineDwordArray, g_ecx);
+    uint32_t end_pos = guest_arg(0), pos = guest_arg(1);
+    int32_t tail = (int32_t)((uint32_t)a->count * 4u + 4u - pos + g_ecx) >> 2;
+    int32_t n = (int32_t)(end_pos - pos) >> 2, moves;
+    int k = 0;
+    if (add_range(out, &k, max, g_ecx, 4)) return -1;
+    if (add_range(out, &k, max, g_esp + 4u, 4)) return -1;
+    moves = 0;
+    if (tail > 0) {                     /* fresh + rest, as the loops count them */
+        int32_t rest = tail - n, fresh = tail - rest;
+        moves = (fresh > 0 ? fresh : 0) + (rest > 0 ? rest : 0);
+    }
+    if (moves > 0) {
+        if (add_range(out, &k, max, g_ecx + 4u + (uint32_t)(a->count + n - moves) * 4u,
+                      (uint32_t)moves * 4u)) return -1;
+    }
+    return k;
+}

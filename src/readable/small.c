@@ -180,6 +180,7 @@ int small_writes_ecx_44_4(GuestRange *out, int max) { if (max < 1) return 0; out
 
 typedef struct { uint8_t unknown_0x00[0x1C]; float    field_0x1C; } Float1C;
 typedef struct { uint8_t unknown_0x00[0x50]; uint32_t field_0x50; } Dword50;
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t field_0x20; } Dword20;
 typedef struct { uint8_t unknown_0x00[0x40]; uint32_t field_0x40; } Dword40;
 typedef struct { uint8_t unknown_0x00[0x28]; uint16_t field_0x28; } Word28;
 typedef struct { uint8_t unknown_0x00[0x10C]; uint32_t field_0x10C; } Dword10C;
@@ -188,6 +189,7 @@ typedef struct { uint8_t unknown_0x00[0x18]; uint32_t field_0x18; } Dword18;
 typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t field_0x0C; } Dword0C;
 _Static_assert(offsetof(Float1C, field_0x1C) == 0x1C, "layout");
 _Static_assert(offsetof(Dword50, field_0x50) == 0x50, "layout");
+_Static_assert(offsetof(Dword20, field_0x20) == 0x20, "layout");
 _Static_assert(offsetof(Dword40, field_0x40) == 0x40, "layout");
 _Static_assert(offsetof(Word28, field_0x28) == 0x28, "layout");
 _Static_assert(offsetof(Dword10C, field_0x10C) == 0x10C, "layout");
@@ -197,6 +199,7 @@ _Static_assert(offsetof(Dword0C, field_0x0C) == 0x0C, "layout");
 
 static float    float_1c(const Float1C *o)      { return o->field_0x1C; }        /* 0x00012070 */
 static uint32_t dword_50(const Dword50 *o)      { return o->field_0x50; }        /* 0x000120F0 */
+static uint32_t dword_20(const Dword20 *o)      { return o->field_0x20; }        /* 0x0012C4D0 */
 static bool     nonzero_40(const Dword40 *o)    { return o->field_0x40 != 0; }   /* 0x00066820 */
 static bool     zero_word_28(const Word28 *o)   { return o->field_0x28 == 0; }   /* 0x00066830 */
 static bool     nonzero_10c(const Dword10C *o)  { return o->field_0x10C != 0; }  /* 0x0008C1B0 */
@@ -206,6 +209,7 @@ static bool     field_c_is(const Dword0C *o, uint32_t v) { return o->field_0x0C 
 
 void small_glue_float_1c(void)     { double r = float_1c(GUEST(Float1C, g_ecx)); guest_return(0); guest_return_st0(r); }
 void small_glue_dword_50(void)     { g_eax = dword_50(GUEST(Dword50, g_ecx)); guest_return(0); }
+void small_glue_dword_20(void)     { g_eax = dword_20(GUEST(Dword20, g_ecx)); guest_return(0); }
 void small_glue_nonzero_40(void)   { g_eax = nonzero_40(GUEST(Dword40, g_ecx)); guest_return(0); }
 void small_glue_zero_word_28(void) { g_eax = zero_word_28(GUEST(Word28, g_ecx)); guest_return(0); }
 void small_glue_nonzero_10c(void)  { g_eax = nonzero_10c(GUEST(Dword10C, g_ecx)); guest_return(0); }

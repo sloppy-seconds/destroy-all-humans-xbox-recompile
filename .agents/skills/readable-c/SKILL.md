@@ -28,7 +28,10 @@ You write, and only write:
    - the **writes** function `<topic>_writes_<name>(GuestRange *out, int max)`: every
      guest range the routine may write, from the entry state. 0 if it writes nothing.
 2. **One row** in `k_routines` in `src/readable/registry.c` (VA, name, lifted, glue, result
-   kind, writes), plus the `extern` declarations beside it.
+   kind, writes), and **all three** declarations on one line next to the other
+   one-line declarations near the top of the file, the lifted routine included:
+   `void sub_001A7480(void); void view_glue_draw_list_append(void); int view_writes_draw_list_append(GuestRange *, int);`
+   (a missing `sub_` declaration is the commonest build failure).
 3. Your file in `CMakeLists.txt` with the other `src/readable/` files, if it is new.
 4. Your **manifest entry** in `src/readable/manifest.json`, by hand (see "Recording").
 
@@ -49,6 +52,10 @@ You write, and only write:
   the harness can hold" and the call is then not compared at all; the check fails a
   routine whose calls are mostly skipped.
 - Never use names from the 2004 development build. Names are our own, descriptive.
+- Never run the system `python3`, not even for a one-line edit: always `.venv/bin/python`.
+- Never use a file's private helper you have not read. Declare ranges with
+  `add_write_range(out, max, n, va, len)` from readable.h (returns the new count);
+  `containers.c`'s local `add_range` looks similar and returns 0/-1 instead.
 
 ## The loop
 
@@ -58,7 +65,11 @@ You write, and only write:
 .venv/bin/python tools/recomp_query.py callers sub_000F34D0
 .venv/bin/python tools/disasm_va.py 0xF34D0        # when the lifted C is unclear
 
-# 2. write it (contract above), then check. Fast: replays stored calls, ~10 s a routine
+# 2. look for a twin before writing: the same shape may already be readable
+grep -rn "0x<offset>\|<what it does>" src/readable/*.c | head
+.venv/bin/python tools/recomp_query.py callees sub_000F34D0   # readable callees to reuse
+
+# 3. write it (contract above), then check. Fast: replays stored calls, ~10 s a routine
 .venv/bin/python tools/readable_check.py 0xF34D0
 ```
 
@@ -81,6 +92,17 @@ the whole batch, so collect several routines first):
 .venv/bin/python tools/readable_check.py --live 0xA 0xB 0xC
 ```
 
+**Which file.** The subsystem's file: where its callers' or callees' readable versions
+live (`recomp_query.py callers/callees`, then `grep -l` their names in `src/readable/`).
+One-field accessors go in `small.c` beside the others. Nothing related readable yet: a new
+`src/readable/<topic>.c` (add it to `CMakeLists.txt`), never `leaves.c`.
+
+**What is compared.** esp after return; ebx, esi, edi, ebp; the result (eax, al or ST0, by
+the row's result kind); every byte of the declared write ranges, the caller's argument
+area, and (in replay) all of guest memory outside the routine's own stack frame. ecx,
+edx and the flags are scratch in every convention the title uses and are not compared:
+the lifted code setting `g_eflags` or clobbering edx is not something to copy.
+
 ## The five traps (each has cost someone a day)
 
 1. **Partial registers.** `sete al`, `mov al, 1`, `xor al, al` change the low byte only;
@@ -93,8 +115,10 @@ the whole batch, so collect several routines first):
    check will find it.
 3. **Arguments used as scratch.** The original may store a temporary over its own stack
    argument (`[esp+4]`), and the caller's argument area is compared. Leave the same value
-   there (see `lod_index` in small.c: the quotient left in the distance's slot). Count
-   esp at *that* instruction: every push in between moves `[esp+N]` by 4.
+   there (see `lod_index` in small.c: the quotient left in the distance's slot). At entry
+   stack argument i is at `g_esp + 4 + 4*i` (what `guest_arg(i)` reads). Inside the
+   routine, after k pushes, the same slot is `[esp + 4 + 4*i + 4*k]`: so a store to
+   `[esp+0x10]` after 2 pushes is argument (0x10 - 4 - 8) / 4 = 1.
 4. **Declared writes.** Declare generously: the whole struct, not the one field you think
    changes. An undeclared write is invisible to the live check, and a void routine with
    nothing declared makes the negative control blind.
@@ -116,19 +140,20 @@ the function is under 40 lines; it lives in its subsystem's file, not `leaves.c`
 
 ## Recording (by hand)
 
-Add or update only your routine's entry in `src/readable/manifest.json`:
+`src/readable/manifest.json` holds one entry per line. Add one line for your routine,
+in the format of its neighbours, and nothing else (never re-dump the whole file). After
+the fast check passes, the entry is `written`, with the case count the `[PASS]` line
+printed:
 
 ```json
-{ "va": "0x000F34D0", "state": "verified", "owner": "<you>", "claimed": "<date>",
-  "name": "lod_index", "file": "src/readable/small.c", "convention": "thiscall; eax",
-  "summary": "the detail level for a distance; ...",
-  "verified": { "calls": 1234567, "mismatches": 0, "route": "farm_from_title",
-                "window_s": 300, "date": "<date>" } }
+{"va": "0x000F34D0", "state": "written", "owner": "<you>", "claimed": "<date>", "name": "lod_index", "file": "src/readable/small.c", "convention": "thiscall 1p; ret 4; eax", "summary": "the detail level for a distance; ...", "replay": {"cases": 16, "mismatches": 0, "route": "farm_from_title", "date": "<date>"}}
 ```
 
-`state` is `verified` only after `--live` passed; after the fast check alone it is
-`written`. Copy `calls` from the `[READABLE]` summary line in
-`/var/tmp/dah-check/shadow.log`. Then commit your files together:
+After `--live` passes, `state` becomes `verified` and a `verified` block is added, with
+`calls` from the `[PASS]` line:
+`"verified": {"calls": 1234567, "mismatches": 0, "route": "farm_from_title", "window_s": 300, "date": "<date>"}`.
+Check the file still parses: `.venv/bin/python -c "import json; json.load(open('src/readable/manifest.json'))"`.
+Then commit your files together:
 
 ```
 readable: lod_index (0xF34D0) -- 1234567 calls, 0 mismatches, farm_from_title 300 s
