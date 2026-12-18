@@ -97,6 +97,8 @@ function present(f: GameFrame, mem: DataView): void {
   ctx.putImageData(image, 0, 0);
 }
 
+// ?report=1 STATE lines carry "seq <n>": the frame block's seqlock, two per game flip, so the
+// game's own flip rate is the seq difference / 2 over the time difference.
 // ?report=1 also sends the canvas every 10 s as a PNG ("[SHOT] t=<s> data:..."), so a
 // headless check can see the picture
 if (report) setInterval(() => { if (shown) pending.push(`[SHOT] t=${(performance.now() / 1000).toFixed(0)} ${canvas.toDataURL("image/png")}`); }, 10_000);
@@ -120,7 +122,7 @@ function frame(t: number): void {
       (p ? ` · Crypto ${p.map((v) => v.toFixed(2)).join(" ")}` : "") + ` · pad: ${gamepadName()}` +
       (sound ? ` · sound: ${sound.state}${soundLine()}` : "");
     stateEl.textContent = line;
-    if (report && t - lastReport > 250) { lastReport = t; pending.push(`[STATE] t=${(t / 1000).toFixed(1)} ${line}`); }
+    if (report && t - lastReport > 250) { lastReport = t; pending.push(`[STATE] t=${(t / 1000).toFixed(1)} seq ${f?.seq ?? 0} ${line}`); }
   }
   requestAnimationFrame(frame);
 }
