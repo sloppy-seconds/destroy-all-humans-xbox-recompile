@@ -362,6 +362,136 @@ int containers_writes_arg0_dword(GuestRange *out, int max)
     return 1;
 }
 
+/* ---------------------------------------------------------------- RecordTable */
+
+/* 0x001A1690: find the record whose key is `*key` in an open-addressing table
+ * of 16-byte records, probing linearly from key & mask. Key 0 marks an empty
+ * record, so the search stops there, and key 0 itself is never found (kept).
+ * *out = the address of the matching record's key field (record + 4), or the
+ * marker 0xA00FA00F when absent. Returns out. A negative mask means the table
+ * has no storage. The mask is the table's first word, so record 0's first word
+ * is the mask, not a field of its own (kept). */
+typedef struct {
+    uint32_t unknown_0x00;       /* record 0 only: the table's mask (see above) */
+    uint32_t key;                /* +0x04; 0 = empty */
+    uint32_t unknown_0x08;
+    uint32_t unknown_0x0C;
+} RecordSlot;
+_Static_assert(sizeof(RecordSlot) == 16 && offsetof(RecordSlot, key) == 4, "RecordSlot layout");
+
+static uint32_t record_table_find(uint32_t table_va, uint32_t key)
+{
+    int32_t mask = *GUEST(int32_t, table_va);
+    const RecordSlot *slots = GUEST(const RecordSlot, table_va);
+    uint32_t i = key & (uint32_t)mask;
+    int32_t probes = 0;
+    if (mask < 0)
+        return PROBE_NOT_FOUND;
+    do {
+        if (slots[i].key == 0)
+            break;
+        if (slots[i].key == key)
+            return table_va + i * (uint32_t)sizeof(RecordSlot) + (uint32_t)offsetof(RecordSlot, key);
+        i = (i + 1) & (uint32_t)mask;
+        probes++;
+    } while (probes <= mask);
+    return PROBE_NOT_FOUND;
+}
+
+void containers_glue_record_table_find(void)
+{
+    uint32_t out = guest_arg(0);
+    GUEST_U32(out) = record_table_find(g_ecx, GUEST_U32(guest_arg(1)));
+    g_eax = out;
+    guest_return(8);
+}
+
+/* ------------------------------------------------------------ Dword3Array */
+
+/* 0x000950C0: erase the elements [first, last) of an array of 12-byte elements
+ * and close the gap by moving the tail down. The array's count is at +0 and
+ * its data (a guest address) at +8. Returns the new count.
+ *
+ * The timed lists use it (0x000951B0 drops every entry whose time has run out).
+ * Quirks kept: the element count comes from signed division, so last < first
+ * raises the count; a tail is moved only when it is above zero; and the
+ * original keeps its move counter in the last-argument stack slot, which reads
+ * 0 after a move (the glue writes that). */
+#define DWORD3_SIZE 12u
+
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t unknown_0x04;
+    uint32_t unknown_0x08;
+} Dword3;
+_Static_assert(sizeof(Dword3) == DWORD3_SIZE, "Dword3 size");
+
+typedef struct {
+    uint32_t count;              /* +0x00 elements in use */
+    uint32_t unknown_0x04;
+    uint32_t data;               /* +0x08 guest address of Dword3[capacity] */
+} Dword3Array;
+_Static_assert(offsetof(Dword3Array, data) == 8, "Dword3Array layout");
+
+typedef struct {
+    int32_t  removed;            /* (last - first) / 12 */
+    int32_t  tail;               /* elements from last to the end */
+    uint32_t dst;                /* where the tail moves to: first's index */
+    uint32_t src;                /* where the tail is now: index first + removed */
+} Dword3ErasePlan;
+
+static int32_t dword3_div12(uint32_t diff) { return (int32_t)diff / (int32_t)DWORD3_SIZE; }
+
+static Dword3ErasePlan dword3_erase_plan(const Dword3Array *arr, uint32_t first, uint32_t last)
+{
+    uint32_t base = arr->data;
+    uint32_t end = base + arr->count * DWORD3_SIZE;
+    int32_t first_index = dword3_div12(first - base);
+    Dword3ErasePlan p;
+    p.removed = dword3_div12(last - first);
+    p.tail = dword3_div12(end - last);
+    p.dst = base + (uint32_t)first_index * DWORD3_SIZE;
+    p.src = base + (uint32_t)(first_index + p.removed) * DWORD3_SIZE;
+    return p;
+}
+
+static uint32_t dword3_array_erase(Dword3Array *arr, uint32_t first, uint32_t last, bool *tail_moved)
+{
+    Dword3ErasePlan p = dword3_erase_plan(arr, first, last);
+    *tail_moved = p.tail > 0;
+    for (int32_t k = 0; k < p.tail; k++) {
+        uint32_t off = (uint32_t)k * DWORD3_SIZE;
+        Dword3 *to = GUEST(Dword3, p.dst + off);
+        const Dword3 *from = GUEST(const Dword3, p.src + off);
+        to->unknown_0x00 = from->unknown_0x00;
+        to->unknown_0x04 = from->unknown_0x04;
+        to->unknown_0x08 = from->unknown_0x08;
+    }
+    arr->count -= (uint32_t)p.removed;
+    return arr->count;
+}
+
+void containers_glue_dword3_array_erase(void)
+{
+    bool tail_moved;
+    g_eax = dword3_array_erase(GUEST(Dword3Array, g_ecx), guest_arg(0), guest_arg(1), &tail_moved);
+    /* residue: the original's move counter is the last argument's slot (entry
+     * esp + 8), left at 0 by the move; a call with nothing to move leaves it. */
+    if (tail_moved)
+        GUEST_U32(g_esp + 8u) = 0;
+    guest_return(8);
+}
+
+int containers_writes_dword3_array_erase(GuestRange *out, int max)
+{
+    Dword3ErasePlan p = dword3_erase_plan(GUEST(Dword3Array, g_ecx), guest_arg(0), guest_arg(1));
+    int n = add_write_range(out, max, 0, g_ecx, 4);             /* count */
+    n = add_write_range(out, max, n, g_esp + 8u, 4);            /* move counter slot */
+    if (n >= 0 && p.tail > 0)
+        n = add_write_range(out, max, n, p.dst, (uint32_t)p.tail * DWORD3_SIZE);
+    return n;
+}
+
 /* ---------------------------------------------------------------- NodeList */
 
 /* 0x000FACE0: erase the nodes [first, last) of a doubly linked list of

@@ -54,6 +54,8 @@ void sub_0010E290(void);
 void sub_000D4160(void);
 void sub_00133F50(void);
 void sub_0019E6E0(void);
+void sub_001A1690(void);
+void sub_000950C0(void);
 void sub_000FACE0(void);
 void sub_0005BEB0(void);
 void sub_000B8B30(void);
@@ -78,6 +80,7 @@ void sub_000120F0(void);
 void sub_0012C4D0(void);
 void sub_00066820(void);
 void sub_00066830(void);
+void sub_0009F2F0(void);
 void sub_0008C1B0(void);
 void sub_00017510(void);
 void sub_000C2270(void);
@@ -285,9 +288,12 @@ void rng_glue_unit(void);
 void rng_glue_in_range_float(void);
 void rng_glue_in_range_int(void);
 void hash_find_glue(void);        int hash_find_writes(GuestRange *, int);
+void hooks_glue_ignore_two_args(void); int hooks_writes_none(GuestRange *, int);
 void vecmath_glue_sqrt(void);
 void containers_glue_erase_133f50(void);
 void containers_glue_probe_table_find(void);
+void containers_glue_record_table_find(void);
+void containers_glue_dword3_array_erase(void); int containers_writes_dword3_array_erase(GuestRange *, int);
 void containers_glue_node_list_erase(void);
 void objects_glue_spring_step(void);
 void matrix_glue_vec4_transform_point_sse(void);
@@ -1892,6 +1898,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x00139270u, "lua_unref_checked", sub_00139270, objects_glue_lua_unref, RET_VOID, objects_writes_lua_unref },
     { 0x00133F50u, "dword_array_erase_inline", sub_00133F50, containers_glue_erase_133f50, RET_INT, containers_writes_erase_133f50 },
     { 0x0019E6E0u, "probe_table_find", sub_0019E6E0, containers_glue_probe_table_find, RET_INT, containers_writes_arg0_dword },
+    { 0x001A1690u, "record_table_find", sub_001A1690, containers_glue_record_table_find, RET_INT, containers_writes_arg0_dword },
+    { 0x000950C0u, "dword3_array_erase", sub_000950C0, containers_glue_dword3_array_erase, RET_INT, containers_writes_dword3_array_erase },
     { 0x000FACE0u, "node_list_erase", sub_000FACE0, containers_glue_node_list_erase, RET_INT, containers_writes_node_list_erase },
     { 0x0005BEB0u, "spring_step", sub_0005BEB0, objects_glue_spring_step, RET_VOID, objects_writes_spring },
     { 0x000B8B30u, "vec4_transform_point_sse", sub_000B8B30, matrix_glue_vec4_transform_point_sse, RET_INT, matrix_writes_vec4 },
@@ -2343,6 +2351,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00113EC0u, "max_4_8", sub_00113EC0, geometry_glue_max_4_8, RET_ST0, leaves_writes_none },
     { 0x00135E80u, "counter_28_next", sub_00135E80, timing_glue_counter_28_next, RET_INT, timing_writes_ecx_28_1 },
     { 0x00136170u, "construct_238094", sub_00136170, nodes_glue_construct_238094, RET_INT, nodes_writes_ecx_29 },
+    { 0x0009F2F0u, "ignore_two_args", sub_0009F2F0, hooks_glue_ignore_two_args, RET_INT, hooks_writes_none },
 };
 #define N_ROUTINES ((int)(sizeof k_routines / sizeof k_routines[0]))
 
