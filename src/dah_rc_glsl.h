@@ -18,4 +18,12 @@ typedef struct {
  * samplers s0..s<ntex-1>; output oCol. */
 int dah_rc_glsl(const Nv2aCombiner *rc, int ntex, const DahRcGlsl *o, char *out, size_t cap);
 
+/* ES only: the combiner's constant colours are uniforms, `uniform vec4 u_rc[18]`
+ * (factor0[0..7], factor1[0..7], final c0, c1, as r g b a in 0..1), and the alpha
+ * reference `uniform float u_aref` (0..255). dah_rc_glsl_consts fills the array;
+ * dah_rc_glsl_key copies the combiner with the constants zeroed, the part that
+ * decides the shader. */
+void dah_rc_glsl_consts(const Nv2aCombiner *rc, float out[18][4]);
+void dah_rc_glsl_key(const Nv2aCombiner *rc, Nv2aCombiner *key);
+
 #endif

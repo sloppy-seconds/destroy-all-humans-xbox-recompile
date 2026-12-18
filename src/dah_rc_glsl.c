@@ -33,11 +33,38 @@ static char *ddg_emit(char *p, char *end, const char *fmt, ...)
     return p + n;
 }
 
-static char *ddg_rc_const(char *p, char *end, const char *lhs, uint32_t c)
+/* A combiner constant into R[1] or R[2]. ES (WebGL2) reads it from u_rc[slot] --
+ * factor0[i] is slot i, factor1[i] 8 + i, the final combiner's two 16 and 17 --
+ * so a title animating a constant colour does not make a new shader each frame
+ * (dah_rc_glsl_consts fills the array). Otherwise it is a literal. */
+static char *ddg_rc_const(char *p, char *end, const DahRcGlsl *o, const char *lhs,
+                          uint32_t c, int slot)
 {
+    if (o->es)
+        return ddg_emit(p, end, "%s = u_rc[%d];\n", lhs, slot);
     /* nv2a_rc_unpack: alpha is the top byte, then r, g, b. */
     return ddg_emit(p, end, "%s = vec4(%u, %u, %u, %u) / 255.0;\n", lhs,
                     (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, c >> 24);
+}
+
+void dah_rc_glsl_consts(const Nv2aCombiner *rc, float out[18][4])
+{
+    for (int i = 0; i < 18; i++) {
+        uint32_t c = i < 8 ? rc->factor0[i] : i < 16 ? rc->factor1[i - 8]
+                   : i == 16 ? rc->final_c0 : rc->final_c1;
+        out[i][0] = ((c >> 16) & 0xFF) / 255.0f;
+        out[i][1] = ((c >> 8) & 0xFF) / 255.0f;
+        out[i][2] = (c & 0xFF) / 255.0f;
+        out[i][3] = (c >> 24) / 255.0f;
+    }
+}
+
+void dah_rc_glsl_key(const Nv2aCombiner *rc, Nv2aCombiner *key)
+{
+    *key = *rc;
+    memset(key->factor0, 0, sizeof key->factor0);
+    memset(key->factor1, 0, sizeof key->factor1);
+    key->final_c0 = key->final_c1 = 0;
 }
 
 /* Emitted-expression builders. Each writes one GLSL expression; the indices
@@ -99,7 +126,8 @@ int dah_rc_glsl(const Nv2aCombiner *rc, int ntex, const DahRcGlsl *o, char *out,
             /* the vertex-program clip planes (w >= clip_w, near z), interpolated:
              * WebGL2 has no gl_ClipDistance, so the fragment is discarded instead,
              * which removes the same pixels the planes would clip */
-            "in vec2 vClip;\n");
+            "in vec2 vClip;\n"
+            "uniform vec4 u_rc[18];\nuniform float u_aref;\n");
     else
         p = ddg_emit(p, end,
             "#version 450\n"
@@ -183,10 +211,10 @@ int dah_rc_glsl(const Nv2aCombiner *rc, int ntex, const DahRcGlsl *o, char *out,
         uint32_t aicw = rc->alpha_icw[s], aocw = rc->alpha_ocw[s];
         uint32_t fl = ocw >> 12, afl = aocw >> 12;
 
-        if (!(p = ddg_rc_const(p, end, "R[1]",
-                               rc->factor0[(flags & 0x010) ? s : 0])) ||
-            !(p = ddg_rc_const(p, end, "R[2]",
-                               rc->factor1[(flags & 0x100) ? s : 0])) ||
+        if (!(p = ddg_rc_const(p, end, o, "R[1]",
+                               rc->factor0[(flags & 0x010) ? s : 0], (flags & 0x010) ? s : 0)) ||
+            !(p = ddg_rc_const(p, end, o, "R[2]",
+                               rc->factor1[(flags & 0x100) ? s : 0], 8 + ((flags & 0x100) ? s : 0))) ||
             !(p = ddg_emit(p, end, "bool mux%u = %s;\n", s,
                   (flags & 1) ? "(R[12].w >= 0.5)"
                               : "((int(R[12].w * 255.0) & 1) != 0)")))
@@ -280,8 +308,8 @@ int dah_rc_glsl(const Nv2aCombiner *rc, int ntex, const DahRcGlsl *o, char *out,
     if (rc->final0 || rc->final1) {
         uint32_t f0 = rc->final0, f1 = rc->final1, ff = f1 & 0xFF;
 
-        if (!(p = ddg_rc_const(p, end, "R[1]", rc->final_c0)) ||
-            !(p = ddg_rc_const(p, end, "R[2]", rc->final_c1)))
+        if (!(p = ddg_rc_const(p, end, o, "R[1]", rc->final_c0, 16)) ||
+            !(p = ddg_rc_const(p, end, o, "R[2]", rc->final_c1, 17)))
             return 0;
         for (i = 0; i < 3; i++) {
             rc_sum_expr(MO, sizeof MO, ff, comp[i]);
@@ -323,10 +351,17 @@ static int atest_emit(char **pp, char *end, const DahRcGlsl *o)
 {
     char *p = *pp;
     const char *op;
+    char ref[16];
     if (!o->atest || o->atest_func == 0x207)
         return 1;                       /* ALWAYS: nothing to test */
+    /* ES: the reference is a uniform (u_aref, 0..255), so one shader serves every
+     * reference a fading object steps through */
+    if (o->es)
+        snprintf(ref, sizeof ref, "u_aref");
+    else
+        snprintf(ref, sizeof ref, "%u.0", o->atest_ref);
     switch (o->atest_func) {
-    case 0x200: return ddg_emit(p, end, "discard;\n") ? 1 : 0;
+    case 0x200: *pp = ddg_emit(p, end, "discard;\n"); return *pp != NULL;
     case 0x201: op = "<";  break;
     case 0x202: op = "eq"; break;
     case 0x203: op = "le"; break;
@@ -336,23 +371,15 @@ static int atest_emit(char **pp, char *end, const DahRcGlsl *o)
     default:    return 1;
     }
     if (op[0] == 'e')
-        p = ddg_emit(p, end,
-                     "if (!(abs(FC.a * 255.0 - %u.0) < 0.5)) discard;\n",
-                     o->atest_ref);
+        p = ddg_emit(p, end, "if (!(abs(FC.a * 255.0 - %s) < 0.5)) discard;\n", ref);
     else if (op[0] == 'n')
-        p = ddg_emit(p, end,
-                     "if ((abs(FC.a * 255.0 - %u.0) < 0.5)) discard;\n",
-                     o->atest_ref);
+        p = ddg_emit(p, end, "if ((abs(FC.a * 255.0 - %s) < 0.5)) discard;\n", ref);
     else if (op[0] == 'l')
-        p = ddg_emit(p, end,
-                     "if (!(FC.a * 255.0 <= %u.0)) discard;\n", o->atest_ref);
+        p = ddg_emit(p, end, "if (!(FC.a * 255.0 <= %s)) discard;\n", ref);
     else if (op[0] == 'g')
-        p = ddg_emit(p, end,
-                     "if (!(FC.a * 255.0 >= %u.0)) discard;\n", o->atest_ref);
+        p = ddg_emit(p, end, "if (!(FC.a * 255.0 >= %s)) discard;\n", ref);
     else
-        p = ddg_emit(p, end,
-                     "if (!(FC.a * 255.0 %s %u.0)) discard;\n",
-                     op, o->atest_ref);
+        p = ddg_emit(p, end, "if (!(FC.a * 255.0 %s %s)) discard;\n", op, ref);
     *pp = p;
     return p != NULL;
 }

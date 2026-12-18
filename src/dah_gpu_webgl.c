@@ -50,12 +50,22 @@
 #include "nv2a_vsh_glsl.h"
 #include "d3d/d3d8_swizzle.h"
 
+/* Where a flip's time goes (DAH_WEBGL_CHECK=1): milliseconds and counts since the
+ * last flip, logged for a flip that took over 50 ms. */
+static struct { double compile, link, upload, hash, read, draw, inputs, uni; double bytes; unsigned ncompile, nlink, nupload, ntexnew; } s_ft;
+/* and over each 300 flips: frame intervals by size, the time in the back end */
+static struct { unsigned n, over34, over50; double sum, draw, read, inputs, uni, bytes; } s_fw;
+#define FT_BEGIN() double ft0_ = emscripten_get_now()
+#define FT_END(field) (s_ft.field += emscripten_get_now() - ft0_)
+
 #define LOG(...) fprintf(stderr, "[WEBGL] " __VA_ARGS__)
-/* DAH_WEBGL_CHECK=1: glGetError after the calls that carry it, the first 40 reported */
+/* DAH_WEBGL_CHECK=1: where each flip's time goes (wg_flip); =2 also glGetError after
+ * each draw, the first 40 reported -- a round trip to the GPU process per draw, so
+ * =2 makes the timing meaningless */
 static int s_check = -1, s_checked;
 #define CHECK(tag) do { \
-    if (s_check < 0) s_check = getenv("DAH_WEBGL_CHECK") != NULL; \
-    if (s_check) { GLenum e_ = glGetError(); \
+    if (s_check < 0) s_check = getenv("DAH_WEBGL_CHECK") ? atoi(getenv("DAH_WEBGL_CHECK")) : 0; \
+    if (s_check >= 2) { GLenum e_ = glGetError(); \
         if (e_ && s_checked++ < 40) LOG("GL error 0x%04X at %s (line %d)\n", e_, tag, __LINE__); } \
 } while (0)
 
@@ -248,7 +258,8 @@ static uint64_t hash_bytes(const uint8_t *p, size_t n)
     return h;
 }
 
-#define TEX_MAX 2048
+#define TEX_MAX 4096
+#define TEX_PROBE 16
 typedef struct {
     uint32_t offset, color, w, h, pitch;
     uint64_t hash;
@@ -260,7 +271,15 @@ static int s_tex_next;
 static uint32_t *s_argb;
 static size_t s_argb_cap;
 
+static int tex_upload_(Tex *e, const Nv2aTexture *t);
 static int tex_upload(Tex *e, const Nv2aTexture *t)
+{
+    FT_BEGIN();
+    int r = tex_upload_(e, t);
+    FT_END(upload); s_ft.nupload++;
+    return r;
+}
+static int tex_upload_(Tex *e, const Nv2aTexture *t)
 {
     size_t n = (size_t)t->width * t->height;
     if (n > s_argb_cap) {
@@ -302,18 +321,23 @@ static GLuint tex_for(const Nv2aTexture *t, const Surf *target)
     if (!guest_bpp(t->color) && !d3d8_format_dxt_block_bytes(t->color))
         return 0;
     {
-        uint32_t k = (t->offset * 2654435761u ^ t->color * 40503u ^ t->width * 97u ^ t->height) % TEX_MAX;
-        for (i = 0; i < 8; i++) {
+        /* The index from the top bits of a 64-bit product: textures sit on 2 KB
+         * boundaries, and the low bits of (offset * odd) are then all zero, which
+         * put every texture of one size and format in the same probe window. */
+        uint64_t x = (uint64_t)t->offset * 0x9E3779B97F4A7C15ull
+                   ^ (uint64_t)(t->color << 24 ^ t->width << 12 ^ t->height) * 0xC2B2AE3D27D4EB4Full;
+        uint32_t k = (uint32_t)(x >> 40) % TEX_MAX;
+        for (i = 0; i < TEX_PROBE; i++) {
             Tex *c = &s_tex[(k + (uint32_t)i) % TEX_MAX];
             if (c->tex && c->offset == t->offset && c->color == t->color && c->w == t->width
                 && c->h == t->height && c->pitch == t->pitch) { e = c; break; }
         }
         if (!e) {
-            for (i = 0; i < 8 && !e; i++)
+            for (i = 0; i < TEX_PROBE && !e; i++)
                 if (!s_tex[(k + (uint32_t)i) % TEX_MAX].tex)
                     e = &s_tex[(k + (uint32_t)i) % TEX_MAX];
             if (!e)
-                e = &s_tex[(k + (uint32_t)(s_tex_next++ & 7)) % TEX_MAX];
+                e = &s_tex[(k + (uint32_t)(s_tex_next++ % TEX_PROBE)) % TEX_MAX];
             if (e->tex)
                 glDeleteTextures(1, &e->tex);
             memset(e, 0, sizeof *e);
@@ -321,6 +345,7 @@ static GLuint tex_for(const Nv2aTexture *t, const Surf *target)
             e->offset = t->offset; e->color = t->color; e->w = t->width; e->h = t->height;
             e->pitch = t->pitch;
             e->checked = s_frame;
+            s_ft.ntexnew++;
             e->hash = hash_bytes(GUEST(t->offset), guest_bytes(t));
             if (!tex_upload(e, t)) {
                 glDeleteTextures(1, &e->tex);
@@ -331,7 +356,9 @@ static GLuint tex_for(const Nv2aTexture *t, const Surf *target)
         }
     }
     if (e->checked != s_frame) {
+        FT_BEGIN();
         uint64_t h = hash_bytes(GUEST(t->offset), guest_bytes(t));
+        FT_END(hash);
         e->checked = s_frame;
         if (h != e->hash) {
             e->hash = h;
@@ -442,11 +469,13 @@ static GLuint s_vs, s_fs_plain;
 
 static GLuint shader(GLenum kind, const char *src)
 {
+    FT_BEGIN();
     GLuint s = glCreateShader(kind);
     GLint ok = 0;
     glShaderSource(s, 1, &src, NULL);
     glCompileShader(s);
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    FT_END(compile); s_ft.ncompile++;
     if (!ok) {
         static int shown;
         char log[1024];
@@ -495,8 +524,14 @@ static GLuint fs_for(const Nv2aCombiner *rc, int ntex, const Nv2aRenderState *rs
         o.atest_func = rs->alpha_func ? rs->alpha_func : 0x207;
         o.atest_ref = rs->alpha_ref & 0xFFu;
     }
-    key = hash_bytes((const uint8_t *)rc, sizeof *rc) ^ ((uint64_t)ntex << 56)
-        ^ ((uint64_t)(o.atest ? o.atest_func : 0x207) << 40) ^ ((uint64_t)o.atest_ref << 32);
+    {
+        /* the constant colours and the alpha reference are uniforms (dah_rc_glsl.h):
+         * not part of what makes the shader */
+        Nv2aCombiner shape;
+        dah_rc_glsl_key(rc, &shape);
+        key = hash_bytes((const uint8_t *)&shape, sizeof shape) ^ ((uint64_t)ntex << 56)
+            ^ ((uint64_t)(o.atest ? o.atest_func : 0x207) << 40);
+    }
     if (!key) key = 1;
     if (!(e = lookup(s_fsc, key, &found)))
         return 0;
@@ -547,7 +582,7 @@ static GLuint vs_for(const Nv2aProgramBatch *pb)
 typedef struct {
     uint64_t key;
     GLuint prog;
-    GLint utex, c, aa, surf, uv, fog, fogc, tcs, misc;
+    GLint utex, c, aa, surf, uv, fog, fogc, tcs, misc, rc, aref;
 } Link;
 static Link s_link[CACHE_MAX];
 
@@ -577,8 +612,10 @@ static Link *link_for(GLuint vs, GLuint fs)
         snprintf(name, sizeof name, "aV%u", i);
         glBindAttribLocation(l->prog, i, name);
     }
+    FT_BEGIN();
     glLinkProgram(l->prog);
     glGetProgramiv(l->prog, GL_LINK_STATUS, &ok);
+    FT_END(link); s_ft.nlink++;
     if (!ok) {
         char log[1024];
         glGetProgramInfoLog(l->prog, sizeof log, NULL, log);
@@ -603,6 +640,8 @@ static Link *link_for(GLuint vs, GLuint fs)
     l->fogc = glGetUniformLocation(l->prog, "u_fogc");
     l->tcs = glGetUniformLocation(l->prog, "u_tcs");
     l->misc = glGetUniformLocation(l->prog, "u_misc");
+    l->rc = glGetUniformLocation(l->prog, "u_rc");
+    l->aref = glGetUniformLocation(l->prog, "u_aref");
     return l;
 }
 
@@ -748,6 +787,13 @@ static int draw_batch(const Nv2aSurface *sc, const Nv2aBatch *b, const Nv2aProgr
     glUseProgram(l->prog);
     if (l->utex >= 0)
         glUniform1i(l->utex, ntex > 0);
+    if (b->rc && l->rc >= 0) {
+        float k[18][4];
+        dah_rc_glsl_consts(b->rc, k);
+        glUniform4fv(l->rc, 18, &k[0][0]);
+    }
+    if (l->aref >= 0)
+        glUniform1f(l->aref, rs ? (float)(rs->alpha_ref & 0xFFu) : 0.0f);
     for (int i = 0; i < ntex; i++) {
         uint32_t mn = (st[i]->filter >> 16) & 0xFF, mg = (st[i]->filter >> 24) & 0xF;
         glActiveTexture(GL_TEXTURE0 + (GLenum)i);
@@ -825,6 +871,8 @@ static int draw_batch(const Nv2aSurface *sc, const Nv2aBatch *b, const Nv2aProgr
         glUniform4fv(l->misc, 1, u);
         /* Input by input (all of v0, then all of v1, ...): a vertex of sixteen
          * float4 is 256 bytes, and WebGL refuses a stride over 255. */
+        FT_BEGIN();
+        s_ft.bytes += (double)pb->input_count * 256 + pb->index_count * 4;
         {
             uint32_t n = pb->input_count;
             if ((size_t)n * 64 > s_verts_cap) {
@@ -842,6 +890,7 @@ static int draw_batch(const Nv2aSurface *sc, const Nv2aBatch *b, const Nv2aProgr
             for (GLuint k = 0; k < 16; k++)
                 glVertexAttribPointer(k, 4, GL_FLOAT, GL_FALSE, 16, (const void *)(uintptr_t)((size_t)k * n * 16));
         }
+        FT_END(inputs);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)pb->index_count * 4, pb->indices, GL_STREAM_DRAW);
         glDrawElements(GL_TRIANGLES, (GLsizei)pb->index_count, GL_UNSIGNED_INT, 0);
         CHECK("program draw");
@@ -887,11 +936,19 @@ static int draw_batch(const Nv2aSurface *sc, const Nv2aBatch *b, const Nv2aProgr
     return 1;
 }
 
-static void wg_draw(const Nv2aSurface *sc, const Nv2aBatch *b) { draw_batch(sc, b, NULL); }
+static void wg_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
+{
+    FT_BEGIN();
+    draw_batch(sc, b, NULL);
+    FT_END(draw);
+}
 
 static int wg_draw_program(const Nv2aSurface *sc, const Nv2aProgramBatch *pb)
 {
-    return draw_batch(sc, &pb->base, pb);
+    FT_BEGIN();
+    int r = draw_batch(sc, &pb->base, pb);
+    FT_END(draw);
+    return r;
 }
 
 
@@ -920,7 +977,9 @@ static void wg_present_sync(void)
         if (!s_read) { s_read_cap = 0; return; }
     }
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    FT_BEGIN();
     glReadPixels(0, 0, (GLsizei)t->w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, s_read);
+    FT_END(read);
     for (uint32_t y = 0; y < h; y++) {
         const uint8_t *s = s_read + (size_t)y * t->w * 4;
         uint8_t *d = GUEST(va + y * pitch);
@@ -932,7 +991,28 @@ static void wg_present_sync(void)
 
 static void wg_flip(void)
 {
+    static double last;
+    double now = emscripten_get_now();
     s_frame++;
+    if (s_check < 0) s_check = getenv("DAH_WEBGL_CHECK") ? atoi(getenv("DAH_WEBGL_CHECK")) : 0;
+    if (s_check && last && now - last > 50)
+        LOG("slow flip %lu: %.0f ms - compile %.1f (%u), link %.1f (%u), upload %.1f (%u, %u new), hash %.1f, readback %.1f\n",
+            s_frame, now - last, s_ft.compile, s_ft.ncompile, s_ft.link, s_ft.nlink, s_ft.upload,
+            s_ft.nupload, s_ft.ntexnew, s_ft.hash, s_ft.read);
+    if (s_check && last) {
+        double d = now - last;
+        s_fw.n++; s_fw.sum += d; s_fw.draw += s_ft.draw; s_fw.read += s_ft.read;
+        s_fw.inputs += s_ft.inputs; s_fw.bytes += s_ft.bytes;
+        if (d > 34) s_fw.over34++;
+        if (d > 50) s_fw.over50++;
+        if (s_fw.n == 300) {
+            LOG("300 flips: mean %.1f ms, %u over 34 ms, %u over 50; per flip %.1f ms drawing (of it %.1f ms vertex inputs, %.1f MB), %.1f ms readback\n",
+                s_fw.sum / 300, s_fw.over34, s_fw.over50, s_fw.draw / 300, s_fw.inputs / 300, s_fw.bytes / 300 / 1e6, s_fw.read / 300);
+            memset(&s_fw, 0, sizeof s_fw);
+        }
+    }
+    memset(&s_ft, 0, sizeof s_ft);
+    last = now;
     if (s_frame == 1 || s_frame % 300 == 0)
         LOG("flip %lu: %lu batches (%lu vertex programs on the GPU, %lu on the CPU), %lu clears, %lu refused (CPU)\n",
             s_frame, s_batches + s_prog_batches, s_prog_batches, s_prog_cpu, s_cleared, s_refused);
