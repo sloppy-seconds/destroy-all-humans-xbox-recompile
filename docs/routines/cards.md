@@ -15,30 +15,23 @@ them. Take the first one nobody has claimed in your class. The skill:
 
 | class | count |
 |---|---:|
-| easy | 134 |
-| medium | 33 |
+| easy | 127 |
+| medium | 32 |
 | hard | 2837 |
 
 ## easy
 
 | VA | tier | insns | callers | route calls | flags | lifted C |
 |---|---|---:|---:|---:|---|---|
-| 0x0003A3F0 | T1 | 3 | 6 | 3 |  | [recomp_0004.c:21807](../../src/recomp/gen/recomp_0004.c#L21807) |
-| 0x0008A690 | T2 | 64 | 5 | 4 |  | [recomp_0012.c:28168](../../src/recomp/gen/recomp_0012.c#L28168) |
+| 0x000B83C0 | T2 | 6 | 5 | 2 | callees: 0x3A3F0 | [recomp_0017.c:13245](../../src/recomp/gen/recomp_0017.c#L13245) |
 | 0x0009E0D0 | T2 | 73 | 5 | 1 |  | [recomp_0014.c:25542](../../src/recomp/gen/recomp_0014.c#L25542) |
-| 0x000D3D70 | T2 | 90 | 5 | 3 | callees: 0xCFE50, 0xD03C0 | [recomp_0020.c:5916](../../src/recomp/gen/recomp_0020.c#L5916) |
-| 0x00132030 | T1 | 3 | 4 | 2 |  | [recomp_0030.c:12796](../../src/recomp/gen/recomp_0030.c#L12796) |
-| 0x0006DC70 | T1 | 2 | 3 | 4 |  | [recomp_0009.c:23886](../../src/recomp/gen/recomp_0009.c#L23886) |
-| 0x000D9BE0 | T1 | 2 | 3 | 3 |  | [recomp_0021.c:2786](../../src/recomp/gen/recomp_0021.c#L2786) |
 | 0x001226E0 | T1 | 2 | 3 | 1 |  | [recomp_0028.c:16953](../../src/recomp/gen/recomp_0028.c#L16953) |
 | 0x001226F0 | T1 | 2 | 3 | 1 |  | [recomp_0028.c:16975](../../src/recomp/gen/recomp_0028.c#L16975) |
-| 0x0008A620 | T2 | 45 | 3 | 4 |  | [recomp_0012.c:28072](../../src/recomp/gen/recomp_0012.c#L28072) |
 | 0x00037230 | T1 | 2 | 2 | 1 |  | [recomp_0004.c:11640](../../src/recomp/gen/recomp_0004.c#L11640) |
 | 0x0006ACF0 | T1 | 3 | 2 | 2 |  | [recomp_0009.c:13961](../../src/recomp/gen/recomp_0009.c#L13961) |
 | 0x0006AD00 | T1 | 3 | 2 | 1 |  | [recomp_0009.c:13978](../../src/recomp/gen/recomp_0009.c#L13978) |
 | 0x001AA1C0 | T1 | 4 | 2 | 1 |  | [recomp_0040.c:26196](../../src/recomp/gen/recomp_0040.c#L26196) |
 | 0x0008C0B0 | T2 | 9 | 2 | 1 | callees: 0xD51D0 | [recomp_0013.c:1729](../../src/recomp/gen/recomp_0013.c#L1729) |
-| 0x0010DCA0 | T2 | 9 | 2 | 5 | callees: 0x10DAC0 | [recomp_0026.c:8251](../../src/recomp/gen/recomp_0026.c#L8251) |
 | 0x001A9880 | T1 | 13 | 2 | 6 |  | [recomp_0040.c:24111](../../src/recomp/gen/recomp_0040.c#L24111) |
 | 0x0007B9C0 | T2 | 14 | 2 | 5 | callees: 0xE27D0, 0x112E90 | [recomp_0011.c:8060](../../src/recomp/gen/recomp_0011.c#L8060) |
 | 0x000AA6C0 | T2 | 26 | 2 | 6 | callees: 0x10D940 | [recomp_0016.c:2360](../../src/recomp/gen/recomp_0016.c#L2360) |
@@ -162,7 +155,6 @@ them. Take the first one nobody has claimed in your class. The skill:
 
 | VA | tier | insns | callers | route calls | flags | lifted C |
 |---|---|---:|---:|---:|---|---|
-| 0x000B83C0 | T2 | 6 | 5 | 2 | callees: 0x3A3F0 (not readable) | [recomp_0017.c:13245](../../src/recomp/gen/recomp_0017.c#L13245) |
 | 0x00082330 | T1 | 3 | 2 | 1 | x87 | [recomp_0012.c:2352](../../src/recomp/gen/recomp_0012.c#L2352) |
 | 0x0017BD70 | T2 | 105 | 2 | 3 | x87 | [recomp_0036.c:11977](../../src/recomp/gen/recomp_0036.c#L11977) |
 | 0x00051000 | T1 | 3 | 1 | 1 | x87 | [recomp_0007.c:1863](../../src/recomp/gen/recomp_0007.c#L1863) |
