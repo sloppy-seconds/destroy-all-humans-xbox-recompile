@@ -1543,3 +1543,150 @@ int geometry_writes_spread_diagonals(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, guest_arg(0), sizeof(SpreadShape));
 }
+
+/* ---- the pivot: a control with a body that is swung to match its angle ---- */
+
+/* 0x001317E0: store the new angle and lay out the body's four-lane frame at +0x20 from it.
+ * With w = (0.01 * old angle) * 0.5 (the old angle, read before the store) and a = the new
+ * angle, by the kind byte:
+ *     kind 1:   (-w,  a * 0.5, -w)
+ *     kind 2:   (a * 0.5, -w, -w)
+ *     else:     (-w, -w, a)
+ * where -w is 0 - w. The fourth lane is the body's word at +0x0C, copied as it is. The
+ * original first stores another layout (w with a * -0.5, or w and 0) and overwrites it at
+ * once; only the last is written here. Returns the body (0 when there is no pivot body). */
+#define PIVOT_SPAN_SCALE_VA  0x002594F4u   /* 0.01f (a game global) */
+enum { PIVOT_KIND_1 = 1, PIVOT_KIND_2 = 2 };
+
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t word_0x0C;          /* +0x0C */
+    uint8_t  unknown_0x10[0x10];
+    float    frame[3];           /* +0x20 */
+    uint32_t frame_word;         /* +0x2C  a copy of word_0x0C */
+} PivotBody;
+_Static_assert(offsetof(PivotBody, frame) == 0x20 && offsetof(PivotBody, frame_word) == 0x2C, "PivotBody layout");
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t body; } PivotLink;   /* +0x0C */
+typedef struct {
+    uint8_t  unknown_0x00[0x24];
+    uint32_t link;               /* +0x24  a PivotLink, or 0 */
+    uint8_t  unknown_0x28[0x34];
+    float    body_angle;         /* +0x5C  (set by 0x00131540) */
+    float    angle;              /* +0x60 */
+    uint8_t  kind;               /* +0x64 */
+} Pivot;
+_Static_assert(offsetof(Pivot, link) == 0x24 && offsetof(Pivot, body_angle) == 0x5C && offsetof(Pivot, angle) == 0x60 && offsetof(Pivot, kind) == 0x64,
+               "Pivot layout");
+
+static uint32_t pivot_set_angle(Pivot *p, float angle)
+{
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    float w = (*GUEST(const float, PIVOT_SPAN_SCALE_VA) * p->angle) * half;
+    float neg_w = 0.0f - w;
+    PivotBody *body;
+
+    p->angle = angle;
+    if (!p->link)
+        return 0;
+    body = GUEST(PivotBody, GUEST(const PivotLink, p->link)->body);
+    if (p->kind == PIVOT_KIND_1) {
+        body->frame[0] = neg_w;  body->frame[1] = p->angle * half;  body->frame[2] = neg_w;
+    } else if (p->kind == PIVOT_KIND_2) {
+        body->frame[0] = p->angle * half;  body->frame[1] = neg_w;  body->frame[2] = neg_w;
+    } else {
+        body->frame[0] = neg_w;  body->frame[1] = neg_w;  body->frame[2] = p->angle;
+    }
+    body->frame_word = body->word_0x0C;
+    return GUEST(const PivotLink, p->link)->body;
+}
+
+/* thiscall, (angle as a float by value); ret 4; eax = the body, or 0 */
+void geometry_glue_pivot_set_angle(void)
+{
+    uint32_t bits = guest_arg(0);
+    float angle;
+    memcpy(&angle, &bits, sizeof angle);
+    g_eax = pivot_set_angle(GUEST(Pivot, g_ecx), angle);
+    guest_return(4);
+}
+
+static int pivot_ranges(GuestRange *out, int max, int n, uint32_t pivot, uint32_t body_from, uint32_t body_len)
+{
+    const Pivot *p = GUEST(const Pivot, pivot);
+    n = add_write_range(out, max, n, pivot + (uint32_t)offsetof(Pivot, angle), sizeof(float));
+    if (p->link)
+        n = add_write_range(out, max, n, GUEST(const PivotLink, p->link)->body + body_from, body_len);
+    return n;
+}
+
+int geometry_writes_pivot_set_angle(GuestRange *out, int max)
+{
+    return pivot_ranges(out, max, 0, g_ecx, (uint32_t)offsetof(PivotBody, frame), 16);
+}
+
+/* 0x0012B280: set a controller's targets: the angle at +0x70 and the pivot's body angle
+ * at +0x5C (0x00131540, not readable yet: it also copies it to the body's word at +0x0C),
+ * the pivot's swing (pivot_set_angle), and five more values, one each at +0x6C, +0x40,
+ * +0x44, +0x60 and +0x64. (The first angle is stored before the pivot is called.) */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t pivot;              /* +0x18  a Pivot */
+    uint8_t  unknown_0x1C[0x24];
+    float    value_0x40;         /* +0x40 */
+    float    value_0x44;         /* +0x44 */
+    uint8_t  unknown_0x48[0x18];
+    float    value_0x60;         /* +0x60 */
+    float    value_0x64;         /* +0x64 */
+    uint8_t  unknown_0x68[4];
+    float    value_0x6C;         /* +0x6C */
+    float    angle;              /* +0x70 */
+} PivotController;
+_Static_assert(offsetof(PivotController, value_0x40) == 0x40 && offsetof(PivotController, value_0x44) == 0x44,
+               "PivotController layout");
+_Static_assert(offsetof(PivotController, value_0x60) == 0x60 && offsetof(PivotController, value_0x64) == 0x64,
+               "PivotController layout");
+_Static_assert(offsetof(PivotController, value_0x6C) == 0x6C && offsetof(PivotController, angle) == 0x70,
+               "PivotController layout");
+
+#define PIVOT_SET_BODY_ANGLE_VA 0x00131540u
+
+static uint32_t pivot_controller_set(PivotController *c, const float v[7])
+{
+    uint32_t ret;
+    uint32_t angle_bits;
+    memcpy(&angle_bits, &v[0], sizeof angle_bits);
+    c->angle = v[0];
+    guest_thiscall(PIVOT_SET_BODY_ANGLE_VA, c->pivot, 1, &angle_bits);
+    ret = pivot_set_angle(GUEST(Pivot, c->pivot), v[1]);
+    c->value_0x6C = v[2];
+    c->value_0x40 = v[3];
+    c->value_0x44 = v[4];
+    c->value_0x60 = v[5];
+    c->value_0x64 = v[6];
+    return ret;
+}
+
+/* thiscall, seven floats by value; ret 0x1c; eax = what pivot_set_angle returns */
+void geometry_glue_pivot_controller_set(void)
+{
+    float v[7];
+    PivotController *c = GUEST(PivotController, g_ecx);
+    for (unsigned i = 0; i < 7; i++) {
+        uint32_t bits = guest_arg(i);
+        memcpy(&v[i], &bits, sizeof v[i]);
+    }
+    g_eax = pivot_controller_set(c, v);
+    guest_return(28);
+}
+
+int geometry_writes_pivot_controller_set(GuestRange *out, int max)
+{
+    const PivotController *c = GUEST(const PivotController, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PivotController, value_0x40),
+                            (uint32_t)(offsetof(PivotController, angle) + sizeof(float) - offsetof(PivotController, value_0x40)));
+    n = add_write_range(out, max, n, c->pivot + (uint32_t)offsetof(Pivot, body_angle), 2 * sizeof(float));
+    if (GUEST(const Pivot, c->pivot)->link)
+        n = add_write_range(out, max, n, GUEST(const PivotLink, GUEST(const Pivot, c->pivot)->link)->body
+                                          + (uint32_t)offsetof(PivotBody, word_0x0C), sizeof(uint32_t));
+    return pivot_ranges(out, max, n, c->pivot, (uint32_t)offsetof(PivotBody, frame), 16);
+}

@@ -225,3 +225,102 @@ int vertex_writes_format_set_one(GuestRange *out, int max)
     /* the field is at most 4 + 16 bytes into the data, and a dword wide */
     return add_write_range(out, max, 0, b->data, 0x20);
 }
+
+/* 0x000AA610: construct the object with the vtable at 0x0022AE78: its id, a vector, a
+ * second dword, four fixed-point values (each of the four floats of a colour-like quad
+ * scaled by 32768 and converted to an integer) and the defaults of a placed object
+ * (counts 1, scales 1.0). The two flag words at +0x08 and +0x0C are both the last
+ * argument or 2. */
+#define OBJECT_22AE78_VTABLE   0x0022AE78u
+#define FIXED_POINT_SCALE_VA   0x002302C4u   /* 32768.0f */
+#define CRT_FTOL_VA            0x00139AF0u   /* the runtime's float-to-int, argument and result on the x87 */
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t id;                 /* +0x04 */
+    uint32_t flags_0x08;         /* +0x08 */
+    uint32_t flags_0x0C;         /* +0x0C */
+    uint32_t vector[3];          /* +0x10 */
+    uint16_t fixed[4];           /* +0x1C */
+    uint32_t field_0x24;         /* +0x24 */
+    uint16_t count_0x28;         /* +0x28 */
+    uint16_t count_0x2A;         /* +0x2A */
+    float    scale_0x2C;         /* +0x2C */
+    float    scale_0x30;         /* +0x30 */
+    float    scale_0x34;         /* +0x34 */
+    uint32_t zero_0x38;          /* +0x38 */
+} Object22AE78;
+_Static_assert(offsetof(Object22AE78, vector) == 0x10, "Object22AE78 layout");
+_Static_assert(offsetof(Object22AE78, fixed) == 0x1C, "Object22AE78 layout");
+_Static_assert(offsetof(Object22AE78, zero_0x38) == 0x38, "Object22AE78 layout");
+_Static_assert(sizeof(Object22AE78) == 0x3C, "Object22AE78 size");
+
+/* the runtime's float-to-int of (value * 32768); the objects keep its low half */
+static int32_t fixed_point_of(float value)
+{
+    guest_push_st0(x87_mul((double)value, (double)*GUEST(const float, FIXED_POINT_SCALE_VA)));
+    return (int32_t)guest_call(CRT_FTOL_VA, 0, 0, 0, NULL);
+}
+
+static void object_22ae78_construct(Object22AE78 *o, uint32_t id, const uint32_t vector[3],
+                                    const float quad[4], uint32_t field_0x24, uint32_t flags)
+{
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    int i;
+    o->id = id;
+    o->flags_0x08 = flags | 2;
+    o->flags_0x0C = flags | 2;
+    o->vtable = OBJECT_22AE78_VTABLE;
+    for (i = 0; i < 3; i++)
+        o->vector[i] = vector[i];
+    o->count_0x28 = 1;
+    o->count_0x2A = 1;
+    o->field_0x24 = field_0x24;
+    o->scale_0x2C = one;
+    o->scale_0x30 = one;
+    o->scale_0x34 = one;
+    o->zero_0x38 = 0;
+    for (i = 0; i < 4; i++)
+        o->fixed[i] = (uint16_t)fixed_point_of(quad[i]);
+}
+
+/* thiscall, (id, vector, quad, field, flags); ret 0x14; returns the object */
+void vertex_glue_construct_22ae78(void)
+{
+    uint32_t self = g_ecx;
+    object_22ae78_construct(GUEST(Object22AE78, self), guest_arg(0), GUEST(const uint32_t, guest_arg(1)),
+                            GUEST(const float, guest_arg(2)), guest_arg(3), guest_arg(4));
+    g_eax = self;
+    guest_return(20);
+}
+
+int vertex_writes_construct_22ae78(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Object22AE78));
+}
+
+/* 0x000A9D80: set the four fixed-point values of the same kind of object (the four floats
+ * of a quad, each scaled by 32768 and converted, the low half stored). Returns the last
+ * conversion, whole (what the original leaves in its result register). */
+static int32_t object_22ae78_set_fixed(Object22AE78 *o, const float quad[4])
+{
+    int32_t last = 0;
+    int i;
+    for (i = 0; i < 4; i++) {
+        last = fixed_point_of(quad[i]);
+        o->fixed[i] = (uint16_t)last;
+    }
+    return last;
+}
+
+/* thiscall, (quad by pointer); ret 4; eax = the last conversion */
+void vertex_glue_object_22ae78_set_fixed(void)
+{
+    g_eax = (uint32_t)object_22ae78_set_fixed(GUEST(Object22AE78, g_ecx), GUEST(const float, guest_arg(0)));
+    guest_return(4);
+}
+
+int vertex_writes_object_22ae78_set_fixed(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Object22AE78, fixed), sizeof(uint16_t[4]));
+}

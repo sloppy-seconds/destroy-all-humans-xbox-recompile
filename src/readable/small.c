@@ -2404,3 +2404,52 @@ void small_glue_record_set_message_slot(void)
     g_eax = record_set_message_slot(g_ecx, guest_arg(0));
     guest_return(4);
 }
+
+/* 0x00035040: clear the byte at +0x7C of the object (what it means is not known yet).
+ * The caller's eax passes through. */
+typedef struct { uint8_t unknown_0x00[0x7C]; uint8_t flag; } ByteFlag7C;   /* +0x7C */
+_Static_assert(offsetof(ByteFlag7C, flag) == 0x7C, "ByteFlag7C layout");
+
+static void byte_flag_7c_clear(ByteFlag7C *o) { o->flag = 0; }
+
+void small_glue_byte_flag_7c_clear(void) { byte_flag_7c_clear(GUEST(ByteFlag7C, g_ecx)); guest_return(0); }
+
+int small_writes_byte_flag_7c(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(ByteFlag7C));
+}
+
+/* 0x0011D550: a virtual method of no arguments that says yes (true). */
+static bool always_yes(void) { return true; }
+
+void small_glue_true_0args(void)
+{
+    /* the answer is in al; the rest of eax is the caller's (no static caller reads it) */
+    g_eax = (g_eax & ~0xFFu) | always_yes();
+    guest_return(0);
+}
+
+/* 0x0011C750: a virtual method of no arguments that answers 1 (the whole result, not only
+ * its low byte). */
+static uint32_t always_one(void) { return 1; }
+
+void small_glue_always_one(void) { g_eax = always_one(); guest_return(0); }
+
+/* 0x00081850: the value of the object the owner holds at +0x130, as the routine at
+ * 0x00082330 reads it (a float at +0x14 of the object that one holds at +0x0C): the
+ * result, on the x87 stack, is that routine's. */
+typedef struct { uint8_t unknown_0x00[0x130]; uint32_t inner; } InnerHolder;   /* +0x130 */
+_Static_assert(offsetof(InnerHolder, inner) == 0x130, "InnerHolder layout");
+#define INNER_VALUE_VA 0x00082330u
+
+static double inner_value_of(const InnerHolder *h)
+{
+    guest_thiscall(INNER_VALUE_VA, h->inner, 0, NULL);
+    return guest_pop_st0();
+}
+
+void small_glue_inner_value(void)
+{
+    guest_return_st0(inner_value_of(GUEST(const InnerHolder, g_ecx)));
+    guest_return(0);
+}

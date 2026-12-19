@@ -261,3 +261,49 @@ int rng_writes_spread_list_fill(GuestRange *out, int max)
         return n;
     return add_write_range(out, max, n, list->triples, (uint32_t)list->count * (uint32_t)sizeof(SpreadTriple));
 }
+
+/* 0x0010EA10: three random values, each base + unit * scale (the unit draw first, each
+ * operation rounded as the x87 rounds it), drawn from the game's own generator at
+ * 0x00278A58: the first stored twice (+0x00 and +0x04), the second at +0x0C, the third at
+ * +0x10; the word at +0x08 is cleared. Returns the object. */
+#define GAME_RNG_VA 0x00278A58u
+
+typedef struct { float base, scale; } ScaledRange;
+typedef struct {
+    float    first;              /* +0x00 */
+    float    first_again;        /* +0x04 */
+    uint32_t zero;               /* +0x08 */
+    float    second;             /* +0x0C */
+    float    third;              /* +0x10 */
+} RandomTriple;
+_Static_assert(offsetof(RandomTriple, second) == 0x0C && sizeof(RandomTriple) == 0x14, "RandomTriple layout");
+
+static float random_in(Rng *rng, const ScaledRange *r)
+{
+    return (float)x87_add(x87_mul(rng_unit(rng), r->scale), r->base);
+}
+
+static void random_triple_set(RandomTriple *t, const ScaledRange r[3])
+{
+    Rng *rng = GUEST(Rng, GAME_RNG_VA);
+    t->first = random_in(rng, &r[0]);
+    t->zero = 0;
+    t->first_again = t->first;
+    t->second = random_in(rng, &r[1]);
+    t->third = random_in(rng, &r[2]);
+}
+
+/* thiscall, (three {base, scale} pairs by pointer); ret 4; eax = the object */
+void rng_glue_random_triple_set(void)
+{
+    uint32_t self = g_ecx;
+    random_triple_set(GUEST(RandomTriple, self), GUEST(const ScaledRange, guest_arg(0)));
+    g_eax = self;
+    guest_return(4);
+}
+
+int rng_writes_random_triple_set(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(RandomTriple));
+    return add_write_range(out, max, n, GAME_RNG_VA, sizeof(uint32_t));
+}

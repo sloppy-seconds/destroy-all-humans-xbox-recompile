@@ -1722,6 +1722,45 @@ int matrix_writes_quat_to_rotation_rows(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, sizeof(RotationRows));
 }
 
+/* 0x000D6AE0: set up a placement from an orientation, a position and an extent: the
+ * orientation's rotation rows (quat_to_rotation_rows), the position stored in the fourth
+ * column of the three rows, and half the extent in the three floats after the rows:
+ *     half extent = extent * 0.5     (each axis)
+ * Returns the position's last dword (what the original leaves in its result register). */
+typedef struct {
+    RotationRows rotation;       /* +0x00  the fourth column of each row is the position */
+    float half_extent[3];        /* +0x30 */
+} Placement;
+_Static_assert(offsetof(Placement, half_extent) == 0x30, "Placement layout");
+_Static_assert(sizeof(Placement) == 0x3C, "Placement size");
+
+static uint32_t placement_set(Placement *p, const Quat *orientation, const uint32_t position[3],
+                              const Vec3 *extent)
+{
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    quat_to_rotation_rows(&p->rotation, orientation);
+    p->half_extent[0] = extent->x * half;
+    p->half_extent[1] = extent->y * half;
+    p->half_extent[2] = extent->z * half;
+    memcpy(&p->rotation.m[0][3], &position[0], sizeof(uint32_t));
+    memcpy(&p->rotation.m[1][3], &position[1], sizeof(uint32_t));
+    memcpy(&p->rotation.m[2][3], &position[2], sizeof(uint32_t));
+    return position[2];
+}
+
+/* thiscall, (orientation, position, extent) all by pointer; ret 0xC */
+void matrix_glue_placement_set(void)
+{
+    g_eax = placement_set(GUEST(Placement, g_ecx), GUEST(const Quat, guest_arg(0)),
+                          GUEST(const uint32_t, guest_arg(1)), GUEST(const Vec3, guest_arg(2)));
+    guest_return(12);
+}
+
+int matrix_writes_placement_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Placement));
+}
+
 /* 0x000C83B0: reset a mass-properties block to "empty": the solid's volume, mass, centre
  * of mass and inertia all zero, and the second 3x3 matrix after it (rows 16 bytes apart,
  * a fourth row of zeros) set to the identity. The two words at +0x08 are not touched. */

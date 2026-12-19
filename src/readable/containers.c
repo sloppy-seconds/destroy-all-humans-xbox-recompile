@@ -1945,6 +1945,64 @@ int containers_writes_inline_dword_array_append(GuestRange *out, int max)
     return add_write_range(out, max, n, guest_arg(0), sizeof(uint32_t));
 }
 
+/* 0x00134340: append a value to an inline dword array like inline_dword_array_append, but
+ * the value is read through a pointer, after the room is made. The new element's address
+ * goes to the output pointer. (thiscall, (output pointer, value pointer); returns the output pointer) */
+static uint32_t inline_dword_array_append_from(uint32_t self, uint32_t value_ptr)
+{
+    uint32_t end = self + (uint32_t)offsetof(InlineDwordArray, items) +
+                   GUEST(const InlineDwordArray, self)->count * (uint32_t)sizeof(uint32_t);
+    uint32_t scratch;                   /* make_room's scratch slot */
+
+    inline_dword_array_make_room(self, end + (uint32_t)sizeof(uint32_t), end, &scratch);
+    if (end != 0)                       /* placement construct: skips address 0 */
+        *GUEST(uint32_t, end) = *GUEST(const uint32_t, value_ptr);
+    return end;
+}
+
+void containers_glue_inline_dword_array_append_from(void)
+{
+    uint32_t out = guest_arg(0);
+    *GUEST(uint32_t, out) = inline_dword_array_append_from(g_ecx, guest_arg(1));
+    g_eax = out;
+    guest_return(8);
+}
+
+/* 0x00134450: the address of a value in the inline dword array at +0x3A78 of the object,
+ * appending it first when it is not there. */
+typedef struct {
+    uint8_t unknown_0x00[0x3A78];
+    InlineDwordArray ids;        /* +0x3A78 */
+} InlineIdsOwner;
+_Static_assert(offsetof(InlineIdsOwner, ids) == 0x3A78, "InlineIdsOwner layout");
+
+static uint32_t inline_ids_find_or_append(uint32_t owner, uint32_t value)
+{
+    uint32_t array = owner + (uint32_t)offsetof(InlineIdsOwner, ids);
+    uint32_t p = array + (uint32_t)offsetof(InlineDwordArray, items);
+    uint32_t end = p + GUEST(const InlineDwordArray, array)->count * (uint32_t)sizeof(uint32_t);
+
+    for (; p != end; p += (uint32_t)sizeof(uint32_t))
+        if (*GUEST(const uint32_t, p) == value)
+            return p;
+    return inline_dword_array_append(array, value);
+}
+
+void containers_glue_inline_ids_find_or_append(void)
+{
+    g_eax = inline_ids_find_or_append(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int containers_writes_inline_ids_find_or_append(GuestRange *out, int max)
+{
+    uint32_t array = g_ecx + (uint32_t)offsetof(InlineIdsOwner, ids);
+    uint32_t end = array + (uint32_t)offsetof(InlineDwordArray, items) +
+                   GUEST(const InlineDwordArray, array)->count * (uint32_t)sizeof(uint32_t);
+    int n = add_write_range(out, max, 0, array, sizeof(int32_t));
+    return add_write_range(out, max, n, end, sizeof(uint32_t));
+}
+
 /* ---- make room in arrays of 8- and 12-byte elements ---- */
 
 /* 0x000A7130 / 0x000923C0: dword_array_make_room (0x00040890) for arrays of 8-byte and of
@@ -3278,4 +3336,171 @@ int containers_writes_dword_lists_remove(GuestRange *out, int max)
     if (n < 0)
         return -1;
     return dword_list_erase_ranges(out, max, n, first, dword_list_find(first, value));
+}
+
+/* ---- classes of indices merged by size (a disjoint-set forest) ---- */
+
+/* A vector of int32 indices: data pointer, count, capacity (top bit a flag). */
+typedef struct {
+    uint32_t data;               /* int32_t[count] */
+    int32_t  count;
+    uint32_t capacity;
+} IndexVector;
+
+/* The merger: the forest (parents[i] >= 0 is the parent of i; a negative entry marks a
+ * root and holds minus the size of its class) and a vector of class indices to resolve. */
+typedef struct {
+    uint32_t parents;            /* IndexVector */
+    uint32_t members;            /* IndexVector */
+} ClassMerger;
+
+static int32_t *index_vector_items(uint32_t vector)
+{
+    return GUEST(int32_t, GUEST(const IndexVector, vector)->data);
+}
+
+/* The root of index i's class; every index on the path is re-pointed straight at it. */
+static int32_t class_root_compress(int32_t *parents, int32_t i)
+{
+    int32_t root = i, at = i;
+    if (parents[i] >= 0) {
+        int32_t next = parents[i];
+        do {
+            root = next;
+            next = parents[root];
+        } while (next >= 0);
+        do {
+            int32_t parent = parents[at];
+            parents[at] = root;
+            at = parent;
+        } while (parents[at] >= 0);
+    }
+    return root;
+}
+
+/* 0x00180A30: merge the classes of indices a and b, the one with the lower root keeping
+ * it (the sizes add), and return that root. b's parent, read after a's path has been
+ * compressed, is left in the first argument's slot (scratch of the original). */
+static int32_t class_merge(const ClassMerger *m, int32_t a, int32_t b, uint32_t *b_parent_slot)
+{
+    int32_t *parents = index_vector_items(m->parents);
+    int32_t root_a = class_root_compress(parents, a);
+    int32_t root_b;
+
+    *b_parent_slot = (uint32_t)parents[b];
+    root_b = class_root_compress(parents, b);
+    if (root_a == root_b)
+        return root_b;
+    if (root_a < root_b) {
+        parents[root_a] += parents[root_b];
+        parents[root_b] = root_a;
+        return root_a;
+    }
+    parents[root_b] += parents[root_a];
+    parents[root_a] = root_b;
+    return root_b;
+}
+
+/* thiscall, (a, b); ret 8; eax = the merged class's root */
+void containers_glue_class_merge(void)
+{
+    g_eax = (uint32_t)class_merge(GUEST(const ClassMerger, g_ecx), (int32_t)guest_arg(0),
+                                  (int32_t)guest_arg(1), GUEST(uint32_t, g_esp + 4));
+    guest_return(8);
+}
+
+int containers_writes_class_merge(GuestRange *out, int max)
+{
+    const ClassMerger *m = GUEST(const ClassMerger, g_ecx);
+    const IndexVector *parents = GUEST(const IndexVector, m->parents);
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+    return add_write_range(out, max, n, parents->data, (uint32_t)parents->count * (uint32_t)sizeof(int32_t));
+}
+
+/* 0x00180AF0: replace every member index by the root of its class (the forest read as it
+ * is, nothing compressed beyond the members themselves): first the forest's own entries
+ * that point at a non-root, then the members. Returns the end of the member data (what
+ * the original leaves in its result register). */
+/* Point entry `at` straight at its class's root, one step at a time. */
+static void class_entry_resolve(const int32_t *parents, int32_t *at)
+{
+    while (parents[*at] >= 0)
+        *at = parents[*at];
+}
+
+static uint32_t class_resolve_all(const ClassMerger *m)
+{
+    const IndexVector *forest = GUEST(const IndexVector, m->parents);
+    const IndexVector *members = GUEST(const IndexVector, m->members);
+    int32_t *parents = index_vector_items(m->parents);
+    uint32_t at, end;
+
+    end = forest->data + (uint32_t)forest->count * (uint32_t)sizeof(int32_t);
+    for (at = forest->data; at != end; at += (uint32_t)sizeof(int32_t)) {
+        int32_t *entry = GUEST(int32_t, at);
+        if (*entry >= 0)
+            class_entry_resolve(parents, entry);
+    }
+    end = members->data + (uint32_t)members->count * (uint32_t)sizeof(int32_t);
+    for (at = members->data; at != end; at += (uint32_t)sizeof(int32_t))
+        class_entry_resolve(parents, GUEST(int32_t, at));
+    return end;
+}
+
+/* thiscall, no arguments; eax = the end of the member data */
+void containers_glue_class_resolve_all(void)
+{
+    g_eax = class_resolve_all(GUEST(const ClassMerger, g_ecx));
+    guest_return(0);
+}
+
+int containers_writes_class_resolve_all(GuestRange *out, int max)
+{
+    const ClassMerger *m = GUEST(const ClassMerger, g_ecx);
+    const IndexVector *forest = GUEST(const IndexVector, m->parents);
+    const IndexVector *members = GUEST(const IndexVector, m->members);
+    int n = add_write_range(out, max, 0, forest->data, (uint32_t)forest->count * (uint32_t)sizeof(int32_t));
+    return add_write_range(out, max, n, members->data, (uint32_t)members->count * (uint32_t)sizeof(int32_t));
+}
+
+/* 0x0001E770: erase [first, last) of an array of 8-byte elements (count +0x04, data +0x0C):
+ * the tail after `last` moves down to `first` and the count drops by the number removed
+ * (as qword_array_erase, for a layout with the count and data further in). Returns the new
+ * count. */
+static QwordErasePlan sized_qword_erase_plan(const SizedArray *arr, uint32_t first, uint32_t last)
+{
+    uint32_t end = arr->data + (uint32_t)arr->count * QWORD_SIZE;
+    QwordErasePlan p;
+    p.removed = (int32_t)(last - first) / (int32_t)QWORD_SIZE;       /* arithmetic shift in the original */
+    p.tail = (int32_t)(end - last) / (int32_t)QWORD_SIZE;
+    p.first_index = (int32_t)(first - arr->data) / (int32_t)QWORD_SIZE;
+    return p;
+}
+
+static uint32_t sized_qword_array_erase(SizedArray *arr, uint32_t first, uint32_t last)
+{
+    QwordErasePlan p = sized_qword_erase_plan(arr, first, last);
+    for (int32_t k = 0; k < p.tail; k++) {
+        Qword *items = GUEST(Qword, arr->data);
+        items[p.first_index + k] = items[p.first_index + p.removed + k];
+    }
+    arr->count -= p.removed;
+    return (uint32_t)arr->count;
+}
+
+void containers_glue_sized_qword_array_erase(void)
+{
+    g_eax = sized_qword_array_erase(GUEST(SizedArray, g_ecx), guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int containers_writes_sized_qword_array_erase(GuestRange *out, int max)
+{
+    const SizedArray *arr = GUEST(const SizedArray, g_ecx);
+    QwordErasePlan p = sized_qword_erase_plan(arr, guest_arg(0), guest_arg(1));
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SizedArray, count), sizeof(int32_t));
+    if (n >= 0 && p.tail > 0)
+        n = add_write_range(out, max, n, arr->data + (uint32_t)p.first_index * QWORD_SIZE,
+                            (uint32_t)p.tail * QWORD_SIZE);
+    return n;
 }
