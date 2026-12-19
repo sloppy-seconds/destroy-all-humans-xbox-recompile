@@ -1982,3 +1982,33 @@ int vecmath_writes_timed_track_append(GuestRange *out, int max)
         return n;
     return add_write_range(out, max, n, track->keys + track->count * (uint32_t)sizeof(TimedKey), sizeof(TimedKey));
 }
+
+/* 0x000D5EF0: the unit quaternion of a rotation given by three angles: they make a 4x4
+ * rotation matrix (0x000D6370) in a scratch block of the frame, which the matrix-to-
+ * quaternion conversion (0x000D5710) turns into the quaternion at the destination. */
+#define EULER_TO_MATRIX_VA 0x000D6370u   /* ecx = the matrix to fill, edx = the angles */
+#define MATRIX_TO_QUAT_VA  0x000D5710u   /* ecx = the quaternion, edx = the matrix */
+
+static void quat_from_euler(uint32_t quat, uint32_t angles, uint32_t scratch)
+{
+    guest_call(EULER_TO_MATRIX_VA, scratch, angles, 0, NULL);
+    guest_call(MATRIX_TO_QUAT_VA, quat, scratch, 0, NULL);
+}
+
+/* thiscall, one argument (the angles); ret 4. The original aligns its frame to 16 bytes
+ * (the scratch matrix is 0x40 of it) and calls from 0x50 below that; eax is what the
+ * conversion leaves. */
+void vecmath_glue_quat_from_euler(void)
+{
+    const uint32_t quat = g_ecx, angles = guest_arg(0), entry_esp = g_esp;
+    const uint32_t frame = (entry_esp - 4u) & ~15u;
+    g_esp = frame - 0x50u;
+    quat_from_euler(quat, angles, frame - 0x40u);
+    g_esp = entry_esp;
+    guest_return(4);
+}
+
+int vecmath_writes_quat_from_euler(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 4u * sizeof(float));
+}

@@ -157,3 +157,55 @@ void memstr_glue_copy_block(void)
 }
 
 int memstr_writes_copy_block(GuestRange *out, int max) { return one_range(out, max, guest_arg(1), guest_arg(2)); }
+
+/* 0x000D6B90: copy a placement: its 3x4 matrix (48 bytes, mem_copy), then the three
+ * words that follow it (the matrix is copied first, as the original does). Returns dst. */
+typedef struct {
+    uint8_t  matrix[48];
+    uint32_t tail[3];           /* +0x30 */
+} Placement;
+_Static_assert(offsetof(Placement, tail) == 0x30, "Placement layout");
+
+static uint32_t placement_copy(uint32_t dst, uint32_t src)
+{
+    Placement *to = GUEST(Placement, dst);
+    const Placement *from = GUEST(const Placement, src);
+    mem_copy(dst, src, sizeof to->matrix);
+    for (unsigned i = 0; i < 3; i++)
+        to->tail[i] = from->tail[i];
+    return dst;
+}
+
+/* thiscall, one argument (the source), pops 4; eax = the destination */
+void memstr_glue_placement_copy(void)
+{
+    g_eax = placement_copy(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+int memstr_writes_placement_copy(GuestRange *out, int max) { return one_range(out, max, g_ecx, sizeof(Placement)); }
+
+/* 0x000D5410: printf into a buffer of `size` bytes (the runtime's vsnprintf, 0x0013AE22),
+ * then force the last byte to NUL so the text is always terminated. A size of 0 writes
+ * dst[-1] (kept). Returns what vsnprintf returned. */
+#define CRT_VSNPRINTF_VA 0x0013AE22u   /* cdecl (dst, size, format, pointer to the arguments) */
+
+static uint32_t format_into(uint32_t dst, uint32_t size, uint32_t format, uint32_t varargs)
+{
+    const uint32_t args[4] = { dst, size, format, varargs };
+    uint32_t written = guest_thiscall(CRT_VSNPRINTF_VA, format, 4, args);
+    GUEST(char, dst)[(int32_t)(size - 1u)] = 0;
+    return written;
+}
+
+/* cdecl (dst, size, format, ...): the caller pops; the variable arguments start after format */
+void memstr_glue_format_into(void)
+{
+    g_eax = format_into(guest_arg(0), guest_arg(1), guest_arg(2), g_esp + 4u + 3u * sizeof(uint32_t));
+    guest_return(0);
+}
+
+int memstr_writes_format_into(GuestRange *out, int max)
+{
+    uint32_t dst = guest_arg(0), size = guest_arg(1);
+    return size ? add_write_range(out, max, 0, dst, size) : add_write_range(out, max, 0, dst - 1u, 1);
+}

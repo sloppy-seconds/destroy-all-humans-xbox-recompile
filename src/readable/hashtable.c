@@ -536,3 +536,77 @@ int hash_writes_get_nested_value(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
 }
+
+/* ---- the object table: handles (TargetRef) to live objects ---- */
+#define OBJECT_TABLE_VA 0x00286778u   /* the title's table of live objects, keyed by id */
+
+/* A reference to an object: where it was when taken, and the object's id. */
+typedef struct {
+    float    x, y, z;
+    float    radius;
+    uint32_t id;                 /* +0x10 */
+} TargetRef;
+_Static_assert(offsetof(TargetRef, id) == 0x10, "TargetRef layout");
+
+/* 0x0010BC40: the object that the id at `id_ptr` names in the title's object table,
+ * or 0 when it is gone. */
+static uint32_t object_by_id(uint32_t id_ptr)
+{
+    return table_owner_get_value(GUEST_U32(OBJECT_TABLE_VA), GUEST_U32(id_ptr));
+}
+
+/* Thiscall, plain ret: ecx = a pointer to the id; eax = the object or 0. */
+void hash_glue_object_by_id(void)
+{
+    g_eax = object_by_id(g_ecx);
+    guest_return(0);
+}
+
+/* 0x000A6F60: the object a TargetRef names, or 0 when it no longer exists. */
+static uint32_t target_ref_resolve(uint32_t ref)
+{
+    return object_by_id(ref + offsetof(TargetRef, id));
+}
+
+/* Thiscall, plain ret: ecx = the TargetRef; eax = the object or 0. */
+void hash_glue_target_ref_resolve(void)
+{
+    g_eax = target_ref_resolve(g_ecx);
+    guest_return(0);
+}
+
+/* 0x000A6F50: whether a TargetRef still names a live object. */
+static bool target_ref_is_live(uint32_t ref)
+{
+    return target_ref_resolve(ref) != 0;
+}
+
+/* Thiscall, plain ret: ecx = the TargetRef; eax = 1 when live, else 0 (all of eax). */
+void hash_glue_target_ref_is_live(void)
+{
+    g_eax = target_ref_is_live(g_ecx) ? 1u : 0u;
+    guest_return(0);
+}
+
+/* 0x000221A0: the address of whichever of an object's two TargetRefs (at +0x108 and
+ * +0x130) to use: the first while it still names a live object, else the second. */
+typedef struct {
+    uint8_t   unknown_0x00[0x108];
+    TargetRef primary;           /* +0x108 */
+    uint8_t   unknown_0x11C[0x14];
+    TargetRef fallback;          /* +0x130 */
+} TwoTargetRefs;
+_Static_assert(offsetof(TwoTargetRefs, fallback) == 0x130, "TwoTargetRefs layout");
+
+static uint32_t live_target_ref(uint32_t self)
+{
+    uint32_t primary = self + offsetof(TwoTargetRefs, primary);
+    return target_ref_is_live(primary) ? primary : self + offsetof(TwoTargetRefs, fallback);
+}
+
+/* thiscall, plain ret; eax = the address of the chosen ref */
+void hash_glue_live_target_ref(void)
+{
+    g_eax = live_target_ref(g_ecx);
+    guest_return(0);
+}

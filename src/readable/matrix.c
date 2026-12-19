@@ -1231,6 +1231,26 @@ void matrix_glue_quat_from_rotation_matrix_sse(void)
     guest_return(0);
 }
 
+/* 0x000D6B80: the unit quaternion of this rotation matrix, written to the destination
+ * the one argument names. */
+static void rotation_matrix_to_quat(const Mat4 *matrix, uint32_t out)
+{
+    quat_from_rotation_matrix_sse(GUEST(float, out), matrix);
+}
+
+/* thiscall, one argument (the destination quaternion), pops 4; eax is the conversion's
+ * residue, which callers overwrite (RET_VOID) */
+void matrix_glue_rotation_matrix_to_quat(void)
+{
+    rotation_matrix_to_quat(GUEST(const Mat4, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+int matrix_writes_rotation_matrix_to_quat(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(Quat));
+}
+
 /* 0x000B80F0: the box around a sphere (this: radius at +0xC; the centre is the
  * vec4 at +0x30 of an object): r = margin + radius (x87, rounded to single),
  * bounds.min = centre - r and bounds.max = centre + r in all four lanes. The

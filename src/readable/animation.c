@@ -17,6 +17,7 @@
 #include "types/animation.h"
 #include "types/anim.h"   /* tick_time, SECONDS_PER_TICK_VA */
 
+#include <stdbool.h>
 #include <string.h>
 
 _Static_assert(sizeof(ClipKey) == 0x0C, "ClipKey size");
@@ -1594,4 +1595,42 @@ int animation_writes_clip_start(GuestRange *out, int max)
     n = add_write_range(out, max, n, animator + 0xF4u, 2u);
     n = add_write_range(out, max, n, animator + 0x164u, 2u);
     return n;
+}
+
+/* ---- 0x00107D50: has the animation table an entry for this object's kind? ----
+ *
+ * The object's class (the table its first word points to) names a record at +0x18, whose
+ * +4 is the kind's key (0 when there is no record). The key is looked up among the
+ * animation table's kinds (0x000CE640); a kind found is asked (0x000CE8A0) about the
+ * argument. An object with nothing at +0x28 never has one. */
+#define ANIM_TABLE_PTR_VA 0x002745B4u
+#define KIND_INDEX_VA     0x000CE640u   /* thiscall (key): the kind's slot, or -1 */
+#define KIND_HAS_VA       0x000CE8A0u   /* thiscall (slot, what): whether the slot's table has it */
+
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t kind_record; } KindClass;       /* +0x18 */
+typedef struct { uint32_t unknown_0x00; uint32_t key; } KindRecord;                    /* +0x04 */
+typedef struct { uint32_t kind_class; uint8_t unknown_0x04[0x24]; uint32_t source; } KindObject;  /* +0x28 */
+_Static_assert(offsetof(KindObject, source) == 0x28, "KindObject layout");
+
+static bool kind_has_entry(uint32_t self, uint32_t what)
+{
+    const KindObject *obj = GUEST(const KindObject, self);
+    if (obj->source == 0)
+        return false;
+    const uint32_t record = GUEST(const KindClass, obj->kind_class)->kind_record;
+    const uint32_t key = record ? GUEST(const KindRecord, record)->key : 0u;
+    const uint32_t table = GUEST_U32(ANIM_TABLE_PTR_VA);
+    const uint32_t slot = guest_thiscall(KIND_INDEX_VA, table, 1, &key);
+    if (slot == 0xFFFFFFFFu)
+        return false;
+    const uint32_t args[2] = { slot, what };
+    return (guest_thiscall(KIND_HAS_VA, table, 2, args) & 0xFFu) != 0;
+}
+
+/* thiscall, one argument; ret 4; the callers read al only */
+void animation_glue_kind_has_entry(void)
+{
+    const bool has = kind_has_entry(g_ecx, guest_arg(0));
+    g_eax = (g_eax & ~0xFFu) | (has ? 1u : 0u);
+    guest_return(4);
 }

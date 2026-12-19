@@ -818,6 +818,23 @@ void sub_00110230(void); void table_owner_glue_get_value(void); int table_owner_
 void small_glue_nothing(void);
 void small_glue_global_250b6c_field_24(void);
 int hash_writes_none(GuestRange *, int);
+void sub_001047C0(void); void objects_glue_handle_place_object(void); int objects_writes_handle_place_object(GuestRange *, int);
+void sub_000F86F0(void); void objects_glue_gui_script_number(void); int objects_writes_gui_script_number(GuestRange *, int);
+void sub_000F87A0(void); void objects_glue_gui_script_vector(void); int objects_writes_gui_script_vector(GuestRange *, int);
+void sub_0006DCB0(void); void objects_glue_holder_set_property(void); int objects_writes_holder_set_property(GuestRange *, int);
+void sub_00111540(void); void objects_glue_variant_set_pick(void); int objects_writes_variant_set_pick(GuestRange *, int);
+void sub_000D5410(void); void memstr_glue_format_into(void); int memstr_writes_format_into(GuestRange *, int);
+void sub_000D5EF0(void); void vecmath_glue_quat_from_euler(void); int vecmath_writes_quat_from_euler(GuestRange *, int);
+void sub_00107D50(void); void animation_glue_kind_has_entry(void);
+void sub_000221A0(void); void hash_glue_live_target_ref(void);
+void sub_001392C0(void); void objects_glue_lua_pop_one(void); int objects_writes_lua_pop_one(GuestRange *, int);
+void sub_001392D0(void); void objects_glue_lua_pop(void); int objects_writes_lua_pop(GuestRange *, int);
+void sub_00139430(void); void objects_glue_lua_is_number(void); int objects_writes_lua_is_number(GuestRange *, int);
+void sub_000D6B80(void); void matrix_glue_rotation_matrix_to_quat(void); int matrix_writes_rotation_matrix_to_quat(GuestRange *, int);
+void sub_000D6B90(void); void memstr_glue_placement_copy(void); int memstr_writes_placement_copy(GuestRange *, int);
+void sub_0010BC40(void); void hash_glue_object_by_id(void);
+void sub_000A6F60(void); void hash_glue_target_ref_resolve(void);
+void sub_000A6F50(void); void hash_glue_target_ref_is_live(void);
 int vecmath_writes_ecx_vec(GuestRange *, int);
 int vecmath_writes_none(GuestRange *, int);
 
@@ -3049,6 +3066,23 @@ static const ReadableRoutine k_routines[] = {
     { 0x000BA030u, "element_size", sub_000BA030, small_glue_element_size, RET_INT, small_writes_none },
     { 0x000E25B0u, "tree_preorder_next", sub_000E25B0, objects_glue_tree_preorder_next, RET_VOID, objects_writes_tree_preorder_next },
     { 0x0006E240u, "name_classify", sub_0006E240, small_glue_name_classify, RET_INT, small_writes_name_classify },
+    { 0x0010BC40u, "object_by_id", sub_0010BC40, hash_glue_object_by_id, RET_INT, hash_writes_none },
+    { 0x000A6F60u, "target_ref_resolve", sub_000A6F60, hash_glue_target_ref_resolve, RET_INT, hash_writes_none },
+    { 0x000A6F50u, "target_ref_is_live", sub_000A6F50, hash_glue_target_ref_is_live, RET_INT, hash_writes_none },
+    { 0x001392C0u, "lua_pop_one", sub_001392C0, objects_glue_lua_pop_one, RET_INT, objects_writes_lua_pop_one },
+    { 0x001392D0u, "lua_pop", sub_001392D0, objects_glue_lua_pop, RET_INT, objects_writes_lua_pop },
+    { 0x00139430u, "lua_is_number", sub_00139430, objects_glue_lua_is_number, RET_INT, objects_writes_lua_is_number },
+    { 0x000D6B80u, "rotation_matrix_to_quat", sub_000D6B80, matrix_glue_rotation_matrix_to_quat, RET_VOID, matrix_writes_rotation_matrix_to_quat },
+    { 0x000D6B90u, "placement_copy", sub_000D6B90, memstr_glue_placement_copy, RET_INT, memstr_writes_placement_copy },
+    { 0x000F86F0u, "gui_script_number", sub_000F86F0, objects_glue_gui_script_number, RET_ST0, objects_writes_gui_script_number },
+    { 0x000F87A0u, "gui_script_vector", sub_000F87A0, objects_glue_gui_script_vector, RET_INT, objects_writes_gui_script_vector },
+    { 0x0006DCB0u, "holder_set_property", sub_0006DCB0, objects_glue_holder_set_property, RET_INT, objects_writes_holder_set_property },
+    { 0x00111540u, "variant_set_pick", sub_00111540, objects_glue_variant_set_pick, RET_INT, objects_writes_variant_set_pick },
+    { 0x000D5410u, "format_into", sub_000D5410, memstr_glue_format_into, RET_INT, memstr_writes_format_into },
+    { 0x000D5EF0u, "quat_from_euler", sub_000D5EF0, vecmath_glue_quat_from_euler, RET_INT, vecmath_writes_quat_from_euler },
+    { 0x00107D50u, "kind_has_entry", sub_00107D50, animation_glue_kind_has_entry, RET_AL, small_writes_none },
+    { 0x000221A0u, "live_target_ref", sub_000221A0, hash_glue_live_target_ref, RET_INT, hash_writes_none },
+    { 0x001047C0u, "handle_place_object", sub_001047C0, objects_glue_handle_place_object, RET_INT, objects_writes_handle_place_object },
 };
 #define N_ROUTINES ((int)(sizeof k_routines / sizeof k_routines[0]))
 

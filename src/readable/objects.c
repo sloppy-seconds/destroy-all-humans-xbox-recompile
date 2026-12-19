@@ -645,6 +645,242 @@ int objects_writes_lua_unref(GuestRange *out, int max)
     return 2;
 }
 
+/* ---------------------------------------------------------------- Lua stack: pop, number test
+ * The interpreter's state keeps the stack top (+0x00), its end (+0x08) and its base
+ * (+0x10); a slot is 8 bytes: a type tag and a 4-byte value (a tag of 2 is a number,
+ * 3 a string, 1 nil). Indexes count from 1 at the base, or negative from the top. */
+#define LUA_SETTOP_VA   0x00190AE0u   /* thiscall (state), edx = the new top: an index */
+#define LUA_TONUMBER_VA 0x00190C20u   /* thiscall (state), edx = index: 1 when it is (or converts to) a number */
+
+typedef struct {
+    uint32_t top;                /* +0x00 first free slot */
+    uint32_t unknown_0x04;
+    uint32_t end;                /* +0x08 one past the last slot of the allocation */
+    uint32_t unknown_0x0C;
+    uint32_t base;               /* +0x10 slot 1 */
+} LuaState;
+_Static_assert(offsetof(LuaState, base) == 0x10, "LuaState layout");
+
+typedef struct { int32_t tag; uint32_t value; } LuaSlot;
+
+/* The slot an index names, or 0 when it is above the top (negative indexes are not
+ * checked, as the interpreter does not). Only the address is worked out here. */
+static uint32_t lua_slot_address(const LuaState *L, int32_t index)
+{
+    if (index < 0)
+        return L->top + (uint32_t)index * (uint32_t)sizeof(LuaSlot);
+    uint32_t slot = L->base + ((uint32_t)index - 1u) * (uint32_t)sizeof(LuaSlot);
+    return slot < L->top ? slot : 0u;
+}
+
+/* 0x001392C0: drop the top value of the stack (set the top to index -2). */
+static void lua_pop_one(uint32_t L)
+{
+    guest_call(LUA_SETTOP_VA, L, (uint32_t)-2, 0, NULL);
+}
+
+void objects_glue_lua_pop_one(void)
+{
+    lua_pop_one(g_ecx);          /* eax: what the callee leaves */
+    guest_return(0);
+}
+
+int objects_writes_lua_pop_one(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + offsetof(LuaState, top), sizeof(uint32_t));
+}
+
+/* 0x001392D0: drop the top `count` values (set the top to index -1 - count). */
+static void lua_pop(uint32_t L, uint32_t count)
+{
+    guest_call(LUA_SETTOP_VA, L, ~count, 0, NULL);
+}
+
+void objects_glue_lua_pop(void)
+{
+    lua_pop(g_ecx, guest_arg(0));   /* eax: what the callee leaves */
+    guest_return(4);
+}
+
+/* A negative count makes the call grow the stack instead (nil-filled slots from the top);
+ * that is bounded only while the stack has room, and past it the interpreter reallocates
+ * (unbounded): such a call is -1. */
+int objects_writes_lua_pop(GuestRange *out, int max)
+{
+    const LuaState *L = GUEST(const LuaState, g_ecx);
+    int32_t count = (int32_t)guest_arg(0);
+    int n = add_write_range(out, max, 0, g_ecx + offsetof(LuaState, top), sizeof(uint32_t));
+    if (count >= 0)
+        return n;
+    uint32_t wanted = ~(uint32_t)count;            /* the new depth */
+    uint32_t depth = (L->top - L->base) / (uint32_t)sizeof(LuaSlot);
+    if (wanted <= depth)
+        return n;
+    uint32_t grow = wanted - depth;
+    if (grow >= (L->end - L->top) / (uint32_t)sizeof(LuaSlot))
+        return -1;
+    return add_write_range(out, max, n, L->top, grow * (uint32_t)sizeof(LuaSlot));
+}
+
+/* 0x00139430: whether the value at `index` is a number, or a string that converts to
+ * one (the conversion rewrites the slot as a number). */
+static bool lua_is_number(uint32_t L, int32_t index)
+{
+    return guest_call(LUA_TONUMBER_VA, L, (uint32_t)index, 0, NULL) != 0;
+}
+
+void objects_glue_lua_is_number(void)
+{
+    g_eax = lua_is_number(g_ecx, (int32_t)guest_arg(0)) ? 1u : 0u;
+    guest_return(4);
+}
+
+int objects_writes_lua_is_number(GuestRange *out, int max)
+{
+    uint32_t slot = lua_slot_address(GUEST(const LuaState, g_ecx), (int32_t)guest_arg(0));
+    return slot ? add_write_range(out, max, 0, slot, sizeof(LuaSlot)) : 0;
+}
+
+/* ---------------------------------------------------------------- script numbers
+ * Numbers a script hands to the native code, read from the Lua stack. The checked read
+ * (0x00139510) is the interpreter's tonumber that raises a script error when the value is
+ * not a number; the number comes back on the x87 stack. */
+#define LUA_CHECK_NUMBER_VA 0x00139510u   /* thiscall (state), one argument (index): the number, in ST0 */
+#define GUI_SCRIPT_STATE_VA 0x00285DA4u   /* the GUI's Lua state (what 0x000FBCB0 returns) */
+#define SCRIPT_ANGLE_SCALE_VA 0x002342B4u /* the factor script angles are multiplied by */
+
+static double lua_check_number(uint32_t L, int32_t index)
+{
+    uint32_t arg = (uint32_t)index;
+    guest_thiscall(LUA_CHECK_NUMBER_VA, L, 1, &arg);
+    return guest_pop_st0();
+}
+
+/* The slots the checked read of `count` consecutive indexes may rewrite (a string that
+ * converts is made a number in place). An error raised on a non-number is not covered:
+ * it is a script mistake and leaves the title's own write set. */
+static int lua_number_slot_ranges(GuestRange *out, int max, int n, uint32_t L, int32_t index, unsigned count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        uint32_t slot = lua_slot_address(GUEST(const LuaState, L), index + (int32_t)i);
+        if (slot)
+            n = add_write_range(out, max, n, slot, sizeof(LuaSlot));
+    }
+    return n;
+}
+
+/* 0x000F86F0: the number at `index` of the GUI script's stack. */
+static double gui_script_number(int32_t index)
+{
+    return lua_check_number(GUEST_U32(GUI_SCRIPT_STATE_VA), index);
+}
+
+/* thiscall-less, one argument (index); ret 4; the number is the result on the x87 stack */
+void objects_glue_gui_script_number(void)
+{
+    guest_return_st0(gui_script_number((int32_t)guest_arg(0)));
+    guest_return(4);
+}
+
+int objects_writes_gui_script_number(GuestRange *out, int max)
+{
+    return lua_number_slot_ranges(out, max, 0, GUEST_U32(GUI_SCRIPT_STATE_VA), (int32_t)guest_arg(0), 1);
+}
+
+/* 0x000F87A0: three consecutive numbers from `index`, each multiplied by the script angle
+ * factor (x87, rounded) and stored as floats to the destination. */
+static void gui_script_vector(int32_t index, float out[3])
+{
+    const double scale = *GUEST(const float, SCRIPT_ANGLE_SCALE_VA);
+    for (unsigned i = 0; i < 3; i++)
+        out[i] = (float)x87_mul(gui_script_number(index + (int32_t)i), scale);
+}
+
+/* two arguments (the destination, index); ret 8 */
+void objects_glue_gui_script_vector(void)
+{
+    gui_script_vector((int32_t)guest_arg(1), GUEST(float, guest_arg(0)));
+    guest_return(8);
+}
+
+int objects_writes_gui_script_vector(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(0), 3u * sizeof(float));
+    return lua_number_slot_ranges(out, max, n, GUEST_U32(GUI_SCRIPT_STATE_VA), (int32_t)guest_arg(1), 3);
+}
+
+/* 0x0006DCB0: set a property from the script: the one name this class knows (0xEF56903C)
+ * takes the number at `index` of the object's own script state; any other name is -1,
+ * success 0. */
+typedef struct {
+    uint8_t  unknown_0x00[0x50];
+    uint32_t script_state;       /* +0x50 */
+    float    number;             /* +0x54 */
+} ScriptNumberHolder;
+_Static_assert(offsetof(ScriptNumberHolder, number) == 0x54, "ScriptNumberHolder layout");
+#define HOLDER_NUMBER_NAME 0xEF56903Cu
+
+static int32_t holder_set_property(uint32_t self, uint32_t name, int32_t index)
+{
+    if (name != HOLDER_NUMBER_NAME)
+        return -1;
+    uint32_t state = GUEST(const ScriptNumberHolder, self)->script_state;
+    GUEST(ScriptNumberHolder, self)->number = (float)lua_check_number(state, index);
+    return 0;
+}
+
+/* thiscall, two arguments (name, index); ret 8; eax = -1 or 0 */
+void objects_glue_holder_set_property(void)
+{
+    g_eax = (uint32_t)holder_set_property(g_ecx, guest_arg(0), (int32_t)guest_arg(1));
+    guest_return(8);
+}
+
+int objects_writes_holder_set_property(GuestRange *out, int max)
+{
+    const ScriptNumberHolder *h = GUEST(const ScriptNumberHolder, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + offsetof(ScriptNumberHolder, number), sizeof h->number);
+    return lua_number_slot_ranges(out, max, n, h->script_state, (int32_t)guest_arg(1), 1);
+}
+
+/* ---------------------------------------------------------------- a set of variants
+ * An object tagged 0x07066922 holds a table of weighted variants (+0x70); the first time
+ * it is asked, a random draw from the shared generator picks one and it is kept (+0x74).
+ * Any other object stands for itself. */
+#define VARIANT_SET_MAGIC 0x07066922u
+#define VARIANT_PICK_VA   0x00119400u   /* thiscall: draws and stores the pick at +0x74 */
+#define SHARED_RNG_STATE_VA 0x00278A58u
+
+typedef struct {
+    uint32_t magic;              /* +0x00 */
+    uint8_t  unknown_0x04[0x6C];
+    uint32_t variants;           /* +0x70 */
+    uint32_t picked;             /* +0x74 */
+} VariantSet;
+_Static_assert(offsetof(VariantSet, picked) == 0x74, "VariantSet layout");
+
+static uint32_t variant_set_pick(uint32_t self)
+{
+    if (GUEST(const VariantSet, self)->magic != VARIANT_SET_MAGIC)
+        return self;
+    if (GUEST(const VariantSet, self)->picked == 0)
+        guest_thiscall(VARIANT_PICK_VA, self, 0, NULL);
+    return GUEST(const VariantSet, self)->picked;
+}
+
+/* thiscall, plain ret; eax = the pick, or the object itself when it is not a variant set */
+void objects_glue_variant_set_pick(void)
+{
+    g_eax = variant_set_pick(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_variant_set_pick(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + offsetof(VariantSet, picked), sizeof(uint32_t));
+    return add_write_range(out, max, n, SHARED_RNG_STATE_VA, sizeof(uint32_t));
+}
+
 /* ---------------------------------------------------------------- Spring */
 
 /* A damped spring pulling `position` toward `target`. */
@@ -2312,6 +2548,81 @@ int objects_writes_object_group_place(GuestRange *out, int max)
         }
     }
     return n;
+}
+
+/* 0x001047C0: place the object a handle holds (0x0011BDC0, not readable yet): the object
+ * keeps the position at +0x68, the orientation at +0x58 and a flag word (the third
+ * argument) at +0xB0, marks itself changed (+0xA8 bit 6) and, when it belongs to a group
+ * (+0xA0), places the whole group there (object_group_place). A handle holding nothing
+ * does nothing. */
+#define PLACE_OBJECT_VA 0x0011BDC0u   /* thiscall (position, orientation, flag) */
+
+typedef struct { uint32_t object; } ObjectHandle;
+typedef struct {
+    uint8_t      unknown_0x00[0x58];
+    Orientation4 orientation;    /* +0x58 */
+    Vec3         position;       /* +0x68 */
+    uint8_t      unknown_0x74[0x2C];
+    uint32_t     group;          /* +0xA0 */
+    uint32_t     unknown_0xA4;
+    uint32_t     flags;          /* +0xA8 */
+    uint32_t     unknown_0xAC;
+    uint32_t     flag;           /* +0xB0 */
+} HandledObject;
+_Static_assert(offsetof(HandledObject, orientation) == 0x58, "HandledObject layout");
+_Static_assert(offsetof(HandledObject, group) == 0xA0, "HandledObject layout");
+_Static_assert(offsetof(HandledObject, flag) == 0xB0, "HandledObject layout");
+
+static void handle_place_object(uint32_t handle, uint32_t position, uint32_t orientation, uint32_t flag)
+{
+    const uint32_t object = GUEST(const ObjectHandle, handle)->object;
+    const uint32_t args[3] = { position, orientation, flag };
+    if (object)
+        guest_thiscall(PLACE_OBJECT_VA, object, 3, args);
+}
+
+/* thiscall, (position, orientation, flag); ret 12; eax is what the callee leaves */
+void objects_glue_handle_place_object(void)
+{
+    handle_place_object(g_ecx, guest_arg(0), guest_arg(1), guest_arg(2));
+    guest_return(12);
+}
+
+/* what object_group_place changes, as ranges: the group's placement and flags, each list's
+ * cursor and every listed object's position and orientation (walked from the entry state) */
+static int group_place_ranges(GuestRange *out, int max, int n, uint32_t group_va)
+{
+    const ObjectGroup *group = GUEST(const ObjectGroup, group_va);
+    n = add_write_range(out, max, n, group_va + (uint32_t)offsetof(ObjectGroup, position),
+                        sizeof group->position + sizeof group->orientation);
+    n = add_write_range(out, max, n, group_va + (uint32_t)offsetof(ObjectGroup, flags), sizeof group->flags);
+    for (int32_t i = 0; i < group->list_count && n >= 0; i++) {
+        uint32_t list_va = GUEST(const uint32_t, group->lists)[i];
+        n = add_write_range(out, max, n, list_va + (uint32_t)offsetof(ObjectList, cursor), sizeof(uint32_t));
+        for (uint32_t node_va = GUEST(const ObjectList, list_va)->head; node_va && n >= 0;
+             node_va = GUEST(const ObjectNode, node_va)->next) {
+            uint32_t object = GUEST(const ObjectNode, node_va)->object;
+            if (object) {
+                n = add_write_range(out, max, n, object + (uint32_t)offsetof(PlacedObject, position), sizeof(Vec3));
+                n = add_write_range(out, max, n, object + (uint32_t)offsetof(PlacedObject, orientation),
+                                    sizeof(Orientation4));
+            }
+        }
+    }
+    return n;
+}
+
+int objects_writes_handle_place_object(GuestRange *out, int max)
+{
+    const uint32_t object_va = GUEST(const ObjectHandle, g_ecx)->object;
+    if (!object_va)
+        return 0;
+    const HandledObject *object = GUEST(const HandledObject, object_va);
+    int n = add_write_range(out, max, 0, object_va + (uint32_t)offsetof(HandledObject, orientation),
+                            sizeof object->orientation + sizeof object->position);
+    n = add_write_range(out, max, n, object_va + (uint32_t)offsetof(HandledObject, flags), sizeof(uint32_t));
+    n = add_write_range(out, max, n, object_va + (uint32_t)offsetof(HandledObject, flag), sizeof(uint32_t));
+    return object->group ? group_place_ranges(out, max, n, object->group) : n;
 }
 
 /* 0x00102FE0: squeeze an interval against the active objects in a list. The interval
