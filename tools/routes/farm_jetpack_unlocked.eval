@@ -1,0 +1,3 @@
+# farm_jetpack_unlocked's set-up: abilities unlocked, the player beside the cows (game-derived
+# Lua, kept out of the repo in /var/tmp/dah-eval)
+3400:/var/tmp/dah-eval/unlock_all.lua;3600:/var/tmp/dah-eval/pk_place.lua
