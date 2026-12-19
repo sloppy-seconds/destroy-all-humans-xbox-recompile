@@ -319,8 +319,18 @@ def main():
             open(ref_path, "w").write("\n".join(warnings(text_r)))
         ref = set(open(ref_path).read().splitlines())
         s, b = summaries(text_s), summaries(text_b)
+        # every MISMATCH line counts, whatever the last summary said: a summary prints
+        # at most every 30 s, so one taken before a routine's last calls undercounts
+        reported = {}
+        for m in re.finditer(r"\[READABLE\] MISMATCH .*?\(0x([0-9A-F]{8})\)", text_s):
+            reported[int(m.group(1), 16)] = reported.get(int(m.group(1), 16), 0) + 1
+        if not re.search(r"\[READABLE\] final ", text_s):
+            for va in todo:
+                fail(va, "shadow: no final summary (the run ended without SIGTERM's report): "
+                         "the counts may be stale")
         for va in todo:
             calls, mism, skipped = s.get(va, (0, 0, 0))
+            mism = max(mism, reported.get(va, 0))
             if calls == 0:
                 fail(va, f"shadow: 0 calls in {a.secs} s on {a.route}: the route does not reach it")
             elif mism:

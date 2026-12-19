@@ -612,6 +612,7 @@ static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
 }
 
 static void self_prof_report(void);
+void dah_readable_terminate_summary(void);   /* src/readable/registry.c */
 
 static void posix_terminate_handler(int sig)
 {
@@ -621,6 +622,7 @@ static void posix_terminate_handler(int sig)
      * is exactly the case where the recorded indirect-branch targets matter. */
     self_prof_report();
     RECOMP_ICALL_FEEDBACK_DUMP();
+    dah_readable_terminate_summary();   /* DAH_READABLE shadow/on: final counts */
     signal(sig, SIG_DFL);
     raise(sig);
 }

@@ -3320,10 +3320,26 @@ static void report(int i, const Regs *in, const Regs *a, const Regs *b,
             b->eax, b->esp, b->fp[b->fp_top & 7], b->fp_top);
 }
 
-static void print_summary(const char *when)
+static void print_summary_locked(const char *when, int locked);
+static void print_summary(const char *when) { print_summary_locked(when, 1); }
+
+/* main.c's SIGTERM/SIGINT handler: `timeout` ends every gate run with SIGTERM, which
+ * skips atexit, and the periodic summary prints only when a compared routine runs
+ * and 30 s have passed. A routine called in one burst (a level load) was never
+ * reported, and a mismatch after a routine's last summary went uncounted. This
+ * prints the final counts. A handler must not wait on a lock the thread it
+ * interrupted may hold: it takes s_mu only if free. */
+void dah_readable_terminate_summary(void)
 {
-    int i;
-    pthread_mutex_lock(&s_mu);
+    if (s_mode == MODE_SHADOW || s_mode == MODE_SHADOW_ALL || s_mode == MODE_ON
+        || s_mode == MODE_TRACE)
+        print_summary_locked("final", 0);
+}
+
+static void print_summary_locked(const char *when, int locked)
+{
+    int i, held;
+    held = locked ? (pthread_mutex_lock(&s_mu), 1) : pthread_mutex_trylock(&s_mu) == 0;
     for (i = 0; i < N_ROUTINES; i++) {
         if (!s_enabled[i]) continue;
         fprintf(stderr, "[READABLE] %s %-20s 0x%08X calls=%llu mismatches=%llu mode=%s skipped=%llu nested=%llu\n",
@@ -3333,7 +3349,8 @@ static void print_summary(const char *when)
                 : s_mode == MODE_TRACE ? "trace" : s_mode == MODE_ON ? "on" : "off",
                 s_stats[i].skipped, s_stats[i].nested);
     }
-    pthread_mutex_unlock(&s_mu);
+    if (held) pthread_mutex_unlock(&s_mu);
+    fflush(stderr);
 }
 
 static int s_full_selftest;            /* DAH_READABLE_SNAP_SELFTEST: lifted vs lifted */
@@ -4710,9 +4727,12 @@ static void init_mode(void)
     for (i = 0; i < N_ROUTINES; i++)
         s_enabled[i] = s_mode != MODE_OFF;
     if (only && s_mode != MODE_OFF) {
-        char buf[512], *tok, *save = NULL;
+        static char buf[16384];
+        char *tok, *save = NULL;
         memset(s_enabled, 0, sizeof s_enabled);
-        snprintf(buf, sizeof buf, "%s", only);
+        if (snprintf(buf, sizeof buf, "%s", only) >= (int)sizeof buf)
+            fprintf(stderr, "Warning: DAH_READABLE_ONLY is longer than %d characters; "
+                    "the routines past the cut are not enabled\n", (int)sizeof buf - 1);
         for (tok = strtok_r(buf, ", ", &save); tok; tok = strtok_r(NULL, ", ", &save)) {
             int k = routine_index((uint32_t)strtoul(tok, NULL, 16));
             if (k >= 0) s_enabled[k] = 1;
