@@ -695,6 +695,49 @@ int hash_writes_probe_table_remove_shifted(GuestRange *out, int max)
     return probe_table_ranges(out, max, g_ecx, 2);
 }
 
+/* 0x000B9900: take a key out of the table of probe_table_remove_shifted: find its
+ * slot (home slot, then linear probing to the first empty one) and empty it, closing
+ * the gap. Returns false when the key is not in the table. The slot is compared
+ * as a signed number against the mask, as the original does (kept). */
+static uint32_t probe_table_slot_of_key(const ProbeTable *t, uint32_t key)
+{
+    const uint32_t *keys = GUEST(const uint32_t, t->slots);
+    uint32_t i = ((key >> HASH_KEY_SHIFT) * PROBE_HASH_MULTIPLIER) & t->mask;
+    while (keys[i] != 0) {
+        if (keys[i] == key)
+            return i;
+        i = (i + 1u) & t->mask;
+    }
+    return t->mask + 1u;
+}
+
+static bool probe_table_erase_key(ProbeTable *t, uint32_t key)
+{
+    uint32_t slot = probe_table_slot_of_key(t, key), scratch;
+    if ((int32_t)slot > (int32_t)t->mask)
+        return false;
+    probe_table_remove_shifted(t, slot, &scratch);
+    return true;
+}
+
+/* thiscall, one argument (the key); ret 4; eax = 0 when the key was taken out, else 1 */
+void hash_glue_probe_table_erase_key(void)
+{
+    g_eax = probe_table_erase_key(GUEST(ProbeTable, g_ecx), guest_arg(0)) ? 0u : 1u;
+    guest_return(4);
+}
+
+/* the count, and the key array and the value array, when the key is in the table */
+int hash_writes_probe_table_erase_key(GuestRange *out, int max)
+{
+    const ProbeTable *t = GUEST(const ProbeTable, g_ecx);
+    int n;
+    if ((int32_t)probe_table_slot_of_key(t, guest_arg(0)) > (int32_t)t->mask)
+        return 0;
+    n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ProbeTable, used), sizeof t->used);
+    return add_write_range(out, max, n, t->slots, 2u * (t->mask + 1u) * (uint32_t)sizeof(uint32_t));
+}
+
 /* 0x001A9A60: the same for a table whose empty marker is 0xFFFFFFFF and whose home slot is
  * the key & mask; two value arrays. */
 #define PROBE_EMPTY_ALL_ONES 0xFFFFFFFFu

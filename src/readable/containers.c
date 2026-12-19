@@ -603,6 +603,43 @@ int containers_writes_arg0_slot(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
 }
 
+/* 0x001A1740: keyed_span's twin for the tables whose records hold the two
+ * 16-bit values two bytes further on: the span of the record for the 16-bit
+ * key, as a float (0.0 when absent). The argument slot is left holding the key
+ * widened, or the span when found, as keyed_span does. */
+typedef struct {
+    uint32_t key;                /* +0x00: the record's key field (record + 4) */
+    int16_t  unknown_0x04;
+    int16_t  first;              /* +0x06 */
+    int16_t  unknown_0x08;
+    int16_t  second;             /* +0x0A */
+} WideKeyedSpan;
+_Static_assert(offsetof(WideKeyedSpan, first) == 6 && offsetof(WideKeyedSpan, second) == 0x0A, "WideKeyedSpan layout");
+
+static float wide_keyed_span_float(const SpanOwner *owner, uint16_t key, int32_t *left_in_slot)
+{
+    uint32_t table_va = owner->store + (uint32_t)offsetof(SpanStore, table);
+    uint32_t found = record_table_find(table_va, key);
+    int32_t span = 0;
+    *left_in_slot = (int32_t)key;
+    if (found != PROBE_NOT_FOUND) {
+        const WideKeyedSpan *record = GUEST(const WideKeyedSpan, found);
+        span = (int32_t)record->second - (int32_t)record->first;
+        *left_in_slot = span;
+    }
+    return (float)span;
+}
+
+void containers_glue_wide_keyed_span(void)
+{
+    uint32_t slot = g_esp + 4u;
+    int32_t left;
+    double r = wide_keyed_span_float(GUEST(const SpanOwner, g_ecx), (uint16_t)guest_arg(0), &left);
+    *GUEST(int32_t, slot) = left;
+    guest_return(4);
+    guest_return_st0(r);
+}
+
 /* ------------------------------------------------------------ Dword3Array */
 
 /* 0x000950C0: erase the elements [first, last) of an array of 12-byte elements

@@ -1722,6 +1722,78 @@ void vecmath_glue_points_within_tolerance(void)
     guest_return(4);
 }
 
+/* 0x000D4CF0: points_within_tolerance for two 2D points. */
+static bool vec2_within_tolerance(const Vec2 *a, const Vec2 *b, float tolerance)
+{
+    const float da[2] = { a->x - b->x, a->y - b->y };
+    for (int i = 0; i < 2; i++)
+        if (!((double)tolerance >= scalar_abs(da[i])))
+            return false;
+    return true;
+}
+
+/* a in ecx, b in edx, the tolerance on the stack (callee pops it) */
+void vecmath_glue_vec2_within_tolerance(void)
+{
+    g_eax = vec2_within_tolerance(GUEST(const Vec2, g_ecx), GUEST(const Vec2, g_edx), STACK_FLOAT(0));
+    guest_return(4);
+}
+
+/* 0x000C8490: the mass properties of a solid box from its half-extents and a
+ * mass: its volume, the mass, a centre of mass at the origin and the diagonal
+ * inertia. A mass that is not above zero (NaN is) builds nothing.
+ *   inertia_x = (y*y + z*z) * (mass * 1/3), and likewise for y and z
+ *   volume    = z * y * x * 8 */
+#define BOX_ONE_THIRD_VA 0x00232958u    /* 1/3 */
+#define BOX_EIGHT_VA     0x002288F4u    /* 8.0 */
+
+typedef struct {
+    float volume;                /* +0x00 */
+    float mass;                  /* +0x04 */
+    float unknown_0x08[2];
+    float centre_of_mass[4];     /* +0x10: left at zero */
+    float inertia[3][4];         /* +0x20: rows of the diagonal inertia tensor */
+} BoxMassProperties;
+_Static_assert(offsetof(BoxMassProperties, inertia) == 0x20 && sizeof(BoxMassProperties) == 0x50, "BoxMassProperties layout");
+
+static bool box_mass_properties(const Vec3 *half, float mass, BoxMassProperties *out)
+{
+    const float third = *GUEST(const float, BOX_ONE_THIRD_VA);
+    double scaled, xx, yy, zz;
+    float xx_stored, yy_stored;
+    if (mass <= 0.0f)
+        return false;
+    scaled = x87_mul(mass, third);
+    zz = x87_mul(half->z, half->z);
+    yy = x87_mul(half->y, half->y);
+    yy_stored = (float)yy;
+    xx = x87_mul(half->x, half->x);
+    xx_stored = (float)xx;
+    memset(out->centre_of_mass, 0, sizeof out->centre_of_mass);
+    memset(out->inertia, 0, sizeof out->inertia);
+    out->inertia[0][0] = (float)x87_mul(x87_add(yy, zz), scaled);
+    out->inertia[1][1] = (float)x87_mul(x87_add(xx, zz), scaled);
+    out->inertia[2][2] = (float)x87_mul(x87_add(xx_stored, yy_stored), scaled);
+    out->mass = mass;
+    out->volume = (float)x87_mul(x87_mul(x87_mul(half->z, half->y), half->x), *GUEST(const float, BOX_EIGHT_VA));
+    return true;
+}
+
+/* cdecl: (half-extents, mass, out); the result is 0 when it built the box, else 1 */
+void vecmath_glue_box_mass_properties(void)
+{
+    float mass;
+    uint32_t bits = guest_arg(1);
+    memcpy(&mass, &bits, sizeof mass);
+    g_eax = box_mass_properties(GUEST(const Vec3, guest_arg(0)), mass, GUEST(BoxMassProperties, guest_arg(2))) ? 0u : 1u;
+    guest_return(0);
+}
+
+int vecmath_writes_box_mass_properties(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(2), sizeof(BoxMassProperties));
+}
+
 /* 0x000CCF10: pack four floats into three 16-bit words as 12-bit fixed point
  * (each float * 2000, truncated, low 12 bits kept). Words 1, 2 and 3 take the
  * first, third and fourth value in their low 12 bits; the second value is

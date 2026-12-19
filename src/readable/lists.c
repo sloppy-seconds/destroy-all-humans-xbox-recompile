@@ -2277,3 +2277,190 @@ int lists_writes_tracked_object_init(GuestRange *out, int max)
         n = add_write_range(out, max, n, l->link_offset + g_ecx, sizeof(IntrusiveLink));
     return add_write_range(out, max, n, l->prev, sizeof(uint32_t));
 }
+
+/* 0x00116AF0: give an object back to the pool the game's manager keeps for a
+ * kind of object. The kind arrives as a name hash; a hash the manager has no
+ * pool for releases nothing. */
+#define MANAGER_GLOBAL_VA 0x002867E8u
+#define POOL_KEY_A 0x4B7FF973u           /* the pool chained through +0x08 at +0x260 */
+#define POOL_KEY_B 0x9E3BE033u           /* the pool chained through +0x08 at +0x278 */
+#define POOL_KEY_C 0xFA102823u           /* the pool chained through +0x14 at +0x248 */
+#define RELEASE_CHAIN_14_VA 0x001166B0u  /* release_to_free_list_at with next at +0x14 (not readable yet) */
+#define RELEASE_CHAIN_08_VA 0x00116710u
+
+typedef struct { ObjectPool pool; uint32_t unknown_0x14; } ManagedPool;
+/* The manager's pools, one after another from +0x170, 0x18 bytes each. */
+#define POOL_COUNT 12
+typedef struct {
+    uint8_t unknown_0x00[0x170];
+    ManagedPool pool[POOL_COUNT];
+} PoolManager;
+_Static_assert(offsetof(PoolManager, pool) == 0x170 && sizeof(ManagedPool) == 0x18, "PoolManager layout");
+_Static_assert(offsetof(PoolManager, pool[9]) == 0x248 && offsetof(PoolManager, pool[11]) == 0x278, "PoolManager layout");
+#define POOL_AT(index) ((uint32_t)offsetof(PoolManager, pool[index]))
+
+/* The pool for a kind, its chain offset and the routine that releases into
+ * it; 0 when the manager has no pool for the kind. */
+static uint32_t managed_pool_for_key(uint32_t key, uint32_t *release_va, uint32_t *next_offset)
+{
+    uint32_t mgr = GUEST_U32(MANAGER_GLOBAL_VA);
+    switch (key) {
+    case POOL_KEY_A:
+        *release_va = RELEASE_CHAIN_08_VA; *next_offset = 0x08u;
+        return mgr + POOL_AT(10);
+    case POOL_KEY_B:
+        *release_va = RELEASE_CHAIN_08_VA; *next_offset = 0x08u;
+        return mgr + POOL_AT(11);
+    case POOL_KEY_C:
+        *release_va = RELEASE_CHAIN_14_VA; *next_offset = 0x14u;
+        return mgr + POOL_AT(9);
+    }
+    return 0;
+}
+
+static void release_object_by_kind(uint32_t key, uint32_t obj)
+{
+    uint32_t release_va, next_offset, pool = managed_pool_for_key(key, &release_va, &next_offset);
+    if (pool)
+        guest_thiscall(release_va, pool, 1, &obj);
+}
+
+/* ecx = the kind's hash, edx = the object; the release routine leaves eax and edx. */
+void lists_glue_release_object_by_kind(void)
+{
+    release_object_by_kind(g_ecx, g_edx);
+    guest_return(0);
+}
+
+/* what release_to_free_list_at changes, for plain arguments */
+static int release_ranges(GuestRange *out, int max, uint32_t pool_va, uint32_t obj, uint32_t next_offset)
+{
+    bool found;
+    uint32_t prev;
+    int n;
+    if (!obj)
+        return 0;
+    prev = live_list_prev_at(GUEST(const ObjectPool, pool_va), obj, next_offset, &found);
+    if (!found)
+        return 0;
+    n = add_write_range(out, max, 0, pool_va + (uint32_t)offsetof(ObjectPool, live), sizeof(ObjectPool) - offsetof(ObjectPool, live));
+    n = add_write_range(out, max, n, obj + next_offset, 4);
+    if (prev)
+        n = add_write_range(out, max, n, prev + next_offset, 4);
+    return n;
+}
+
+int lists_writes_release_object_by_kind(GuestRange *out, int max)
+{
+    uint32_t release_va, next_offset, pool = managed_pool_for_key(g_ecx, &release_va, &next_offset);
+    if (!pool)
+        return 0;
+    return release_ranges(out, max, pool, g_edx, next_offset);
+}
+
+/* 0x00116A90: release_object_by_kind for the manager's other three pools. */
+#define POOL_KEY_D 0x722B0F02u           /* the pool chained through +0x140 at +0x200 */
+#define POOL_KEY_E 0x9805A0A6u           /* the pool chained through +0x140 at +0x218 */
+#define POOL_KEY_F 0x753E7CD7u           /* the pool chained through +0x150 at +0x230 */
+#define RELEASE_CHAIN_140_VA 0x001165F0u
+#define RELEASE_CHAIN_150_VA 0x00116650u /* release_to_free_list_at with next at +0x150 (not readable yet) */
+
+static uint32_t managed_pool_for_hash(uint32_t key, uint32_t *release_va, uint32_t *next_offset)
+{
+    uint32_t mgr = GUEST_U32(MANAGER_GLOBAL_VA);
+    switch (key) {
+    case POOL_KEY_D:
+        *release_va = RELEASE_CHAIN_140_VA; *next_offset = 0x140u;
+        return mgr + POOL_AT(6);
+    case POOL_KEY_E:
+        *release_va = RELEASE_CHAIN_140_VA; *next_offset = 0x140u;
+        return mgr + POOL_AT(7);
+    case POOL_KEY_F:
+        *release_va = RELEASE_CHAIN_150_VA; *next_offset = 0x150u;
+        return mgr + POOL_AT(8);
+    }
+    return 0;
+}
+
+static void release_object_by_hash(uint32_t key, uint32_t obj)
+{
+    uint32_t release_va, next_offset, pool = managed_pool_for_hash(key, &release_va, &next_offset);
+    if (pool)
+        guest_thiscall(release_va, pool, 1, &obj);
+}
+
+/* ecx = the kind's hash, edx = the object; the release routine leaves eax and edx. */
+void lists_glue_release_object_by_hash(void)
+{
+    release_object_by_hash(g_ecx, g_edx);
+    guest_return(0);
+}
+
+int lists_writes_release_object_by_hash(GuestRange *out, int max)
+{
+    uint32_t release_va, next_offset, pool = managed_pool_for_hash(g_ecx, &release_va, &next_offset);
+    if (!pool)
+        return 0;
+    return release_ranges(out, max, pool, g_edx, next_offset);
+}
+
+/* 0x001169E0: release_object_by_kind for the manager's first six pools,
+ * which chain through four different offsets. */
+#define POOL_KEY_G 0x5FE84C61u           /* pool 5, chained through +0x44 */
+#define POOL_KEY_H 0x29DB78F2u           /* pool 1, chained through +0x200 */
+#define POOL_KEY_I 0x1CCAFDCCu           /* pool 0, chained through +0x5C */
+#define POOL_KEY_J 0x83B41B3Bu           /* pool 2, chained through +0x44 */
+#define POOL_KEY_K 0xE33D5641u           /* pool 3, chained through +0xC8 */
+#define POOL_KEY_L 0xB6B5B8C9u           /* pool 4, chained through +0x44 */
+#define RELEASE_CHAIN_44_VA  0x00116530u
+#define RELEASE_CHAIN_200_VA 0x001164D0u /* release_to_free_list_at with next at +0x200 (not readable yet) */
+#define RELEASE_CHAIN_5C_VA  0x00116470u /* ... at +0x5C (not readable yet) */
+#define RELEASE_CHAIN_C8_VA  0x00116590u /* ... at +0xC8 (not readable yet) */
+
+static uint32_t managed_pool_for_name(uint32_t key, uint32_t *release_va, uint32_t *next_offset)
+{
+    uint32_t mgr = GUEST_U32(MANAGER_GLOBAL_VA);
+    switch (key) {
+    case POOL_KEY_G:
+        *release_va = RELEASE_CHAIN_44_VA; *next_offset = 0x44u;
+        return mgr + POOL_AT(5);
+    case POOL_KEY_H:
+        *release_va = RELEASE_CHAIN_200_VA; *next_offset = 0x200u;
+        return mgr + POOL_AT(1);
+    case POOL_KEY_I:
+        *release_va = RELEASE_CHAIN_5C_VA; *next_offset = 0x5Cu;
+        return mgr + POOL_AT(0);
+    case POOL_KEY_J:
+        *release_va = RELEASE_CHAIN_44_VA; *next_offset = 0x44u;
+        return mgr + POOL_AT(2);
+    case POOL_KEY_K:
+        *release_va = RELEASE_CHAIN_C8_VA; *next_offset = 0xC8u;
+        return mgr + POOL_AT(3);
+    case POOL_KEY_L:
+        *release_va = RELEASE_CHAIN_44_VA; *next_offset = 0x44u;
+        return mgr + POOL_AT(4);
+    }
+    return 0;
+}
+
+static void release_object_by_name(uint32_t key, uint32_t obj)
+{
+    uint32_t release_va, next_offset, pool = managed_pool_for_name(key, &release_va, &next_offset);
+    if (pool)
+        guest_thiscall(release_va, pool, 1, &obj);
+}
+
+/* ecx = the kind's hash, edx = the object; the release routine leaves eax and edx. */
+void lists_glue_release_object_by_name(void)
+{
+    release_object_by_name(g_ecx, g_edx);
+    guest_return(0);
+}
+
+int lists_writes_release_object_by_name(GuestRange *out, int max)
+{
+    uint32_t release_va, next_offset, pool = managed_pool_for_name(g_ecx, &release_va, &next_offset);
+    if (!pool)
+        return 0;
+    return release_ranges(out, max, pool, g_edx, next_offset);
+}

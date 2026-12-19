@@ -1384,6 +1384,40 @@ int matrix_writes_body_set_orientation(GuestRange *out, int max)
     return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, matrix), sizeof(Mat4));
 }
 
+/* 0x000C0950: move the body's frame: the matrix's translation row is set, the carried
+ * position is recomputed through the matrix, and the old carried position (with the old
+ * lane that follows it) becomes the "previous" one. Motion jumped on top of that lane
+ * (the lane is the fourth one of the old carried position, not the old motion; kept),
+ * and the carried position's fourth lane is zeroed. */
+static void body_set_translation(PlacedBody *body, const Quat *translation)
+{
+    Quat row = *translation;
+    memcpy(body->matrix.m[3], &row, sizeof row);
+    vec4_transform_point_sse(&body->carried_position, &body->matrix, &body->position);
+    body->previous_carried[0] = body->carried_position.x;
+    body->previous_carried[1] = body->carried_position.y;
+    body->previous_carried[2] = body->carried_position.z;
+    body->motion = body->carried_position.w;
+    body_bump_motion(body);
+    body->carried_position.w = 0.0f;
+}
+
+/* thiscall, one argument (the translation row); eax ends as the matrix's address */
+void matrix_glue_body_set_translation(void)
+{
+    uint32_t body = g_ecx;
+    body_set_translation(GUEST(PlacedBody, body), GUEST(const Quat, guest_arg(0)));
+    g_eax = body + (uint32_t)offsetof(PlacedBody, matrix);
+    guest_return(4);
+}
+
+int matrix_writes_body_set_translation(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacedBody, previous_carried),
+                            offsetof(PlacedBody, carried_position) + sizeof(Quat) - offsetof(PlacedBody, previous_carried));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, matrix) + offsetof(Mat4, m[3]), sizeof(Quat));
+}
+
 /* 0x00165B50: the corner of a triangle furthest along a direction (a support
  * point). The triangle's three corners are the vec4s at +0x10, +0x20 and +0x30;
  * each corner's projection is (x*dx + y*dy) + z*dz in single precision. The corner

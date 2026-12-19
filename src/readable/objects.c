@@ -3118,3 +3118,46 @@ int objects_writes_construct_counted_object(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(CountedObject));
 }
+
+/* 0x0005A4F0: may this object's check go ahead? Only while the 0x002867F4 flag
+ * allows it (0x00122720) and the object pool is back at its starting fill (0x100
+ * plain objects and 0x10 flagged ones free); then the object itself answers
+ * (0x000DB3A0). Otherwise the answer is no. */
+#define FLAG_ALLOWS_CHECK_VA 0x00122720u   /* thiscall, no arguments; al = the flag is clear */
+#define OBJECT_CHECK_VA      0x000DB3A0u   /* thiscall, no arguments: not readable yet */
+#define POOL_STARTING_PLAIN   0x100u
+#define POOL_STARTING_FLAGGED 0x10u
+
+typedef enum { CHECK_FLAG_SET, CHECK_POOL_IN_USE, CHECK_ASK_OBJECT } CheckGate;
+
+static CheckGate object_check_gate(uint32_t self, uint32_t *pool_va)
+{
+    const ObjectPool *pool;
+    if ((guest_thiscall(FLAG_ALLOWS_CHECK_VA, self, 0, NULL) & 0xFFu) == 0)
+        return CHECK_FLAG_SET;
+    *pool_va = GUEST_U32(OBJECT_POOL_GLOBAL_VA);
+    pool = GUEST(const ObjectPool, *pool_va);
+    if (pool->plain_count != POOL_STARTING_PLAIN || pool->flagged_count != POOL_STARTING_FLAGGED)
+        return CHECK_POOL_IN_USE;
+    return CHECK_ASK_OBJECT;
+}
+
+/* thiscall, no arguments, no static callers (a vtable): all of eax is the result.
+ * A "no" leaves the rest of eax as it was (the flag routine's, or the pool's
+ * address); the object's answer is returned as it leaves it. */
+void objects_glue_object_check_gate(void)
+{
+    uint32_t self = g_ecx, pool_va = 0;
+    switch (object_check_gate(self, &pool_va)) {
+    case CHECK_FLAG_SET:
+        g_eax &= ~0xFFu;
+        break;
+    case CHECK_POOL_IN_USE:
+        g_eax = pool_va & ~0xFFu;
+        break;
+    case CHECK_ASK_OBJECT:
+        guest_thiscall(OBJECT_CHECK_VA, self, 0, NULL);
+        break;
+    }
+    guest_return(0);
+}
