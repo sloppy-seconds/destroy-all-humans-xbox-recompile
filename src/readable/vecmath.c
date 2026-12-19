@@ -1904,3 +1904,32 @@ int vecmath_writes_colour_ramp_fill(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx + offsetof(ColourRamp, colours) + 4u * (uint32_t)first,
                            4u * ((uint32_t)(last - first) + 1u));
 }
+
+/* 0x000FC600 / 0x000FC620: out = a + (b - a) * t for two (four) components, and return out
+ * (the plain versions at 0x000D4BC0 / 0x000D4C70 return b). */
+static Vec2 *vec2_lerp_to(Vec2 *out, const Vec2 *a, const Vec2 *b, float t)
+{
+    vec2_lerp(out, a, b, t);
+    return out;
+}
+
+static Vec4 *vec4_lerp_to(Vec4 *out, const Vec4 *a, const Vec4 *b, float t)
+{
+    vec4_lerp(out, a, b, t);
+    return out;
+}
+
+/* (out, a, b, t); ret 0x10; the result is out. */
+void vecmath_glue_vec2_lerp_to(void)
+{
+    (void)vec2_lerp_to(VEC2(guest_arg(0)), VEC2(guest_arg(1)), VEC2(guest_arg(2)), STACK_FLOAT(3));
+    g_eax = guest_arg(0);
+    guest_return(16);
+}
+
+void vecmath_glue_vec4_lerp_to(void)
+{
+    (void)vec4_lerp_to(VEC4(guest_arg(0)), VEC4(guest_arg(1)), VEC4(guest_arg(2)), STACK_FLOAT(3));
+    g_eax = guest_arg(0);
+    guest_return(16);
+}

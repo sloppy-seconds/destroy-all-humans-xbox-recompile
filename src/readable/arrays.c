@@ -114,6 +114,15 @@ static bool slot_70_has_20(const HasSlotArray *o, uint32_t i)
 
 void arrays_glue_slot_70_has_20(void) { g_eax = slot_70_has_20(GUEST(HasSlotArray, g_ecx), guest_arg(0)); guest_return(4); }
 
+/* 0x00018A70: does the first slot of the slot array embedded in this object hold an object
+ * whose +0x20 is set? (0x0001A8A0 asked of slot 0.) */
+typedef struct { uint8_t unknown_0x00[0x230]; HasSlotArray slots; } HasEmbeddedSlotArray;   /* +0x230 */
+_Static_assert(offsetof(HasEmbeddedSlotArray, slots) == 0x230, "HasEmbeddedSlotArray layout");
+
+static bool first_slot_flagged(const HasEmbeddedSlotArray *o) { return slot_70_has_20(&o->slots, 0); }
+
+void arrays_glue_first_slot_flagged(void) { g_eax = first_slot_flagged(GUEST(const HasEmbeddedSlotArray, g_ecx)); guest_return(0); }
+
 /* 0x000F8C10: find the pair (a = ecx, b = edx) in the global pair set
  * (*0x00285D48, see containers.c: a circular list of {next, prev, a, b}
  * through a sentinel). Returns the pair's address (node + 8), or 0. */

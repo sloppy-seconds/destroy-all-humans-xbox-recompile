@@ -2666,3 +2666,24 @@ int containers_writes_slot_group_reset(GuestRange *out, int max)
                             sizeof(uint16_t));
     return n;
 }
+
+/* 0x000F8E30: remove the last element of a counted array of dwords stored inline after the
+ * count (erase of the range holding just that element, 0x00133F50's), and return the new
+ * count. An empty array goes to a count of -1 (kept). */
+static uint32_t inline_array_pop_back(uint32_t self)
+{
+    uint32_t last_item = self + (uint32_t)offsetof(InlineDwordArray, items)
+                         + ((uint32_t)GUEST(const InlineDwordArray, self)->count - 1u) * (uint32_t)sizeof(uint32_t);
+    return dword_array_erase(self, 0, DATA_INLINE, last_item, last_item + (uint32_t)sizeof(uint32_t));
+}
+
+void containers_glue_inline_array_pop_back(void)
+{
+    g_eax = inline_array_pop_back(g_ecx);
+    guest_return(0);
+}
+
+int containers_writes_inline_array_pop_back(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+}

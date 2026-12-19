@@ -1781,6 +1781,21 @@ void sub_00165B50(void); void matrix_glue_triangle_support_point(void); int matr
 void sub_000C1190(void); void matrix_glue_placement_cache_first(void); int matrix_writes_placement_cache_first(GuestRange *, int);
 
 void sub_000C1260(void); void matrix_glue_placement_cache_second(void); int matrix_writes_placement_cache_second(GuestRange *, int);
+void sub_001009A0(void); void small_glue_successor(void); int small_writes_none(GuestRange *, int);
+void sub_0011EFA0(void); void small_glue_embedded_block_address(void); int small_writes_none(GuestRange *, int);
+void sub_00018A70(void); void arrays_glue_first_slot_flagged(void); int leaves_writes_none(GuestRange *, int);
+void sub_0012C630(void); void objects_glue_source_flag_set(void); int objects_writes_none(GuestRange *, int);
+void sub_000B0DA0(void); void small_glue_saved_pair_set(void); int small_writes_saved_pair_set(GuestRange *, int);
+void sub_000D0AA0(void); void small_glue_global_2789ac(void); int small_writes_none(GuestRange *, int);
+void sub_00114740(void); void small_glue_cleared_pair_clear(void); int small_writes_cleared_pair(GuestRange *, int);
+void sub_0007E6A0(void); void small_glue_flag_15c(void); int small_writes_none(GuestRange *, int);
+void sub_000A7450(void); void small_glue_field_84_clear(void); int small_writes_field_84_clear(GuestRange *, int);
+void sub_000FC600(void); void vecmath_glue_vec2_lerp_to(void); int vecmath_writes_arg0_vec2(GuestRange *, int);
+void sub_0006BD10(void); void small_glue_global_24883c_flag(void); int small_writes_none(GuestRange *, int);
+void sub_000F8E30(void); void containers_glue_inline_array_pop_back(void); int containers_writes_inline_array_pop_back(GuestRange *, int);
+void sub_000FC620(void); void vecmath_glue_vec4_lerp_to(void); int vecmath_writes_arg0_vec4(GuestRange *, int);
+void sub_000C3700(void); void classes_glue_init_c3700(void); int classes_writes_init_c3700(GuestRange *, int);
+void sub_00106040(void); void objects_glue_setup_find_id(void); int objects_writes_setup_find_id(GuestRange *, int);
 
 void sub_000C0EC0(void); void matrix_glue_body_step_wide(void); int matrix_writes_body_step(GuestRange *, int);
 void sub_000C1000(void); void matrix_glue_body_step(void); int matrix_writes_body_step(GuestRange *, int);
@@ -2766,6 +2781,21 @@ static const ReadableRoutine k_routines[] = {
     { 0x000F2C30u, "grid_collect_objects", sub_000F2C30, objects_glue_grid_collect_objects, RET_VOID, objects_writes_grid_collect_objects },
     { 0x000D9120u, "chain_radix_sort", sub_000D9120, lists_glue_chain_radix_sort, RET_INT, lists_writes_chain_radix_sort },
     { 0x001720E0u, "point_plane_from_points", sub_001720E0, matrix_glue_point_plane_from_points, RET_VOID, matrix_writes_point_plane_from_points },
+    { 0x001009A0u, "successor", sub_001009A0, small_glue_successor, RET_INT, small_writes_none },
+    { 0x0011EFA0u, "embedded_block_address", sub_0011EFA0, small_glue_embedded_block_address, RET_INT, small_writes_none },
+    { 0x00018A70u, "first_slot_flagged", sub_00018A70, arrays_glue_first_slot_flagged, RET_INT, leaves_writes_none },
+    { 0x0012C630u, "source_flag_set", sub_0012C630, objects_glue_source_flag_set, RET_INT, objects_writes_none },
+    { 0x000B0DA0u, "saved_pair_set", sub_000B0DA0, small_glue_saved_pair_set, RET_VOID, small_writes_saved_pair_set },
+    { 0x000D0AA0u, "global_2789ac", sub_000D0AA0, small_glue_global_2789ac, RET_INT, small_writes_none },
+    { 0x00114740u, "cleared_pair_clear", sub_00114740, small_glue_cleared_pair_clear, RET_VOID, small_writes_cleared_pair },
+    { 0x0007E6A0u, "flag_15c", sub_0007E6A0, small_glue_flag_15c, RET_INT, small_writes_none },
+    { 0x000A7450u, "field_84_clear", sub_000A7450, small_glue_field_84_clear, RET_VOID, small_writes_field_84_clear },
+    { 0x000FC600u, "vec2_lerp_to", sub_000FC600, vecmath_glue_vec2_lerp_to, RET_INT, vecmath_writes_arg0_vec2 },
+    { 0x0006BD10u, "global_24883c_flag", sub_0006BD10, small_glue_global_24883c_flag, RET_INT, small_writes_none },
+    { 0x000F8E30u, "inline_array_pop_back", sub_000F8E30, containers_glue_inline_array_pop_back, RET_INT, containers_writes_inline_array_pop_back },
+    { 0x000FC620u, "vec4_lerp_to", sub_000FC620, vecmath_glue_vec4_lerp_to, RET_INT, vecmath_writes_arg0_vec4 },
+    { 0x000C3700u, "init_c3700", sub_000C3700, classes_glue_init_c3700, RET_INT, classes_writes_init_c3700 },
+    { 0x00106040u, "setup_find_id", sub_00106040, objects_glue_setup_find_id, RET_AL, objects_writes_setup_find_id },
 };
 #define N_ROUTINES ((int)(sizeof k_routines / sizeof k_routines[0]))
 

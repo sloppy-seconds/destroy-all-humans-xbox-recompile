@@ -1843,3 +1843,83 @@ int objects_writes_grid_collect_objects(GuestRange *out, int max)
         n = add_write_range(out, max, n, seen[i] + (uint32_t)offsetof(TreeNode, flags), sizeof(uint32_t));
     return n;
 }
+
+/* 0x0012C630: is the flag byte of the object this one's source has attached set? (0x000BAF50's
+ * byte for the source at +0x20, tested for non-zero.) */
+static bool source_flag_set(const VectorUser *o)
+{
+    return attached_byte_29(GUEST(const HasAttachment, o->source)) != 0;
+}
+
+/* thiscall, no arguments; al = the answer. The original asks 0x000BAF50 to store the byte in a
+ * one-byte local of its own frame (the byte just below the return address) and that routine
+ * returns the local's address, which the rest of eax keeps: the glue sets it the same way. */
+void objects_glue_source_flag_set(void)
+{
+    uint32_t local_va = g_esp - 1u;
+    g_eax = (local_va & ~0xFFu) | (source_flag_set(GUEST(const VectorUser, g_ecx)) ? 1u : 0u);
+    guest_return(0);
+}
+
+/* 0x00106040: find an id in the two tables of this object's setup record. The first table
+ * holds big entries (0xF0 bytes) keyed by id; the second, small entries (0x44 bytes)
+ * keyed by id, each naming an entry of the first table by index. Writes the entry found in
+ * the first table to *wide_out and the entry found in the second to *narrow_out (both zero
+ * first), and says whether the id was found. A null id finds nothing. An id found in the
+ * first table leaves *narrow_out zero; one found in the second also gives *wide_out the
+ * entry its index names, when the index is not negative and the first table exists. */
+typedef struct { uint8_t unknown_0x00[4]; uint32_t id; uint8_t unknown_0x08[0xE8]; } WideEntry;
+typedef struct { uint32_t id; uint16_t unknown_0x04; int16_t wide_index; uint8_t unknown_0x08[0x3C]; } NarrowEntry;
+typedef struct { uint8_t unknown_0x00[0x48]; uint16_t count; uint8_t unknown_0x4A[2]; uint32_t entries_va; } WideTable;
+typedef struct { uint32_t entries_va; int32_t count; } NarrowTable;
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t narrow_table_va; uint32_t wide_table_va; } SetupRecord;
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t setup_va; } HasSetupRecord;
+_Static_assert(sizeof(WideEntry) == 0xF0, "WideEntry size");
+_Static_assert(sizeof(NarrowEntry) == 0x44, "NarrowEntry size");
+_Static_assert(offsetof(WideTable, entries_va) == 0x4C, "WideTable layout");
+_Static_assert(offsetof(SetupRecord, wide_table_va) == 0x28, "SetupRecord layout");
+_Static_assert(offsetof(HasSetupRecord, setup_va) == 0x28, "HasSetupRecord layout");
+
+static bool setup_find_id(const HasSetupRecord *o, uint32_t id, uint32_t *wide_out, uint32_t *narrow_out)
+{
+    const SetupRecord *setup = GUEST(const SetupRecord, o->setup_va);
+    const WideTable *wide = setup->wide_table_va ? GUEST(const WideTable, setup->wide_table_va) : NULL;
+    const NarrowTable *narrow = setup->narrow_table_va ? GUEST(const NarrowTable, setup->narrow_table_va) : NULL;
+
+    *wide_out = 0;
+    *narrow_out = 0;
+    if (id == 0)
+        return false;
+    for (int i = 0; wide && i < wide->count; i++) {
+        if (GUEST(const WideEntry, wide->entries_va)[i].id == id) {
+            *wide_out = wide->entries_va + (uint32_t)i * (uint32_t)sizeof(WideEntry);
+            return true;
+        }
+    }
+    for (int i = 0; narrow && i < narrow->count; i++) {
+        const NarrowEntry *e = &GUEST(const NarrowEntry, narrow->entries_va)[i];
+        if (e->id != id)
+            continue;
+        *narrow_out = narrow->entries_va + (uint32_t)i * (uint32_t)sizeof(NarrowEntry);
+        if (e->wide_index >= 0 && wide)
+            *wide_out = wide->entries_va + (uint32_t)(int32_t)e->wide_index * (uint32_t)sizeof(WideEntry);
+        return true;
+    }
+    return false;
+}
+
+/* thiscall, (id, wide_out, narrow_out); ret 12; al = found. The caller reads only al, so the
+ * result kind is RET_AL (the rest of eax is path-dependent residue of the table walk). */
+void objects_glue_setup_find_id(void)
+{
+    bool found = setup_find_id(GUEST(const HasSetupRecord, g_ecx), guest_arg(0),
+                               GUEST(uint32_t, guest_arg(1)), GUEST(uint32_t, guest_arg(2)));
+    g_eax = (g_eax & ~0xFFu) | (found ? 1u : 0u);
+    guest_return(12);
+}
+
+int objects_writes_setup_find_id(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(1), sizeof(uint32_t));
+    return add_write_range(out, max, n, guest_arg(2), sizeof(uint32_t));
+}

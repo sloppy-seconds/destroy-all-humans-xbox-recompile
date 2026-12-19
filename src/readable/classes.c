@@ -1686,3 +1686,33 @@ int classes_writes_named_record_construct(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(NamedRecord));
 }
+
+/* 0x000C3700: the 0x000C36D0 initialisation, then a flag byte set to 1 and a word set to
+ * 0xFFFF (none) just past it. Returns the object. */
+typedef struct {
+    InitC36D0 base;              /* +0x00 */
+    uint8_t   flag;              /* +0x18 */
+    uint8_t   unknown_0x19;
+    uint16_t  index;             /* +0x1A  0xFFFF = none */
+} InitC3700;
+_Static_assert(offsetof(InitC3700, flag) == 0x18, "InitC3700 layout");
+_Static_assert(offsetof(InitC3700, index) == 0x1A, "InitC3700 layout");
+
+static void init_c3700(InitC3700 *o)
+{
+    init_c36d0(&o->base);
+    o->flag = 1;
+    o->index = 0xFFFF;
+}
+
+void classes_glue_init_c3700(void)
+{
+    init_c3700(GUEST(InitC3700, g_ecx));
+    g_eax = g_ecx;
+    guest_return(0);
+}
+
+int classes_writes_init_c3700(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(InitC3700));
+}

@@ -1713,3 +1713,120 @@ int small_writes_byte_swap_record_convert(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx, sizeof(ByteSwapRecord));
     return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
 }
+
+/* 0x001009A0: the value after this one (this + 1); the "object" is a plain number. */
+static uint32_t successor(uint32_t value) { return value + 1u; }
+
+void small_glue_successor(void) { g_eax = successor(g_ecx); guest_return(0); }
+
+/* 0x0011EFA0: the address of the block 0x44 bytes into the object this one points at. */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t target; } HasEmbeddedBlock;
+_Static_assert(offsetof(HasEmbeddedBlock, target) == 0x14, "HasEmbeddedBlock layout");
+enum { EMBEDDED_BLOCK_OFFSET = 0x44 };
+
+static uint32_t embedded_block_address(const HasEmbeddedBlock *o) { return o->target + EMBEDDED_BLOCK_OFFSET; }
+
+void small_glue_embedded_block_address(void) { g_eax = embedded_block_address(GUEST(const HasEmbeddedBlock, g_ecx)); guest_return(0); }
+
+/* 0x000B0DA0: remember a pair of values (this and the caller's second value) in the two
+ * globals at 0x00270904 and 0x00270908. What they are for: not yet known. */
+#define SAVED_PAIR_VA 0x00270904u
+
+typedef struct { uint32_t first, second; } SavedPair;
+
+static void saved_pair_set(SavedPair *p, uint32_t first, uint32_t second)
+{
+    p->first = first;
+    p->second = second;
+}
+
+/* fastcall-style: the two values come in the first two scratch registers; no result
+ * (the caller's eax passes through), no arguments. */
+void small_glue_saved_pair_set(void)
+{
+    saved_pair_set(GUEST(SavedPair, SAVED_PAIR_VA), g_ecx, g_edx);
+    guest_return(0);
+}
+
+int small_writes_saved_pair_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, SAVED_PAIR_VA, sizeof(SavedPair));
+}
+
+/* 0x000D0AA0: the value of the global at 0x002789AC. */
+#define GLOBAL_2789AC_VA 0x002789ACu
+
+static uint32_t global_2789ac(void) { return GUEST_U32(GLOBAL_2789AC_VA); }
+
+void small_glue_global_2789ac(void) { g_eax = global_2789ac(); guest_return(0); }
+
+/* 0x00114740: clear a pair of dwords (set both to zero). */
+typedef struct { uint32_t first, second; } ClearedPair;
+
+static void cleared_pair_clear(ClearedPair *p)
+{
+    p->first = 0;
+    p->second = 0;
+}
+
+/* thiscall, no arguments; no result (the caller's eax passes through). */
+void small_glue_cleared_pair_clear(void)
+{
+    cleared_pair_clear(GUEST(ClearedPair, g_ecx));
+    guest_return(0);
+}
+
+int small_writes_cleared_pair(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(ClearedPair));
+}
+
+/* 0x0007E6A0: the flag byte at +0x15C of the object. */
+typedef struct { uint8_t unknown_0x00[0x15C]; uint8_t flag; } HasFlag15C;
+_Static_assert(offsetof(HasFlag15C, flag) == 0x15C, "HasFlag15C layout");
+
+static uint8_t flag_15c(const HasFlag15C *o) { return o->flag; }
+
+/* thiscall, no arguments; al = the byte (the rest of eax is the caller's). */
+void small_glue_flag_15c(void)
+{
+    g_eax = (g_eax & ~0xFFu) | flag_15c(GUEST(const HasFlag15C, g_ecx));
+    guest_return(0);
+}
+
+/* 0x000A7450: set the dword at +0x84 of the object to zero. */
+typedef struct { uint8_t unknown_0x00[0x84]; uint32_t field_0x84; } ClearsField84;
+_Static_assert(offsetof(ClearsField84, field_0x84) == 0x84, "ClearsField84 layout");
+
+static void field_84_clear(ClearsField84 *o) { o->field_0x84 = 0; }
+
+/* thiscall, no arguments; no result (the caller's eax passes through). */
+void small_glue_field_84_clear(void)
+{
+    field_84_clear(GUEST(ClearsField84, g_ecx));
+    guest_return(0);
+}
+
+int small_writes_field_84_clear(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(ClearsField84));
+}
+
+/* 0x0006BD10: the flag byte at +0x38 of the object the global at 0x0024883C points to. */
+#define GLOBAL_24883C_VA 0x0024883Cu
+
+typedef struct { uint8_t unknown_0x00[0x38]; uint8_t flag; } Global24883C;
+_Static_assert(offsetof(Global24883C, flag) == 0x38, "Global24883C layout");
+
+static uint8_t global_24883c_flag(void)
+{
+    return GUEST(const Global24883C, GUEST_U32(GLOBAL_24883C_VA))->flag;
+}
+
+/* no arguments; al = the byte, and the rest of eax keeps the object's address (the original
+ * loads the byte into the low byte of the register that held the pointer). */
+void small_glue_global_24883c_flag(void)
+{
+    g_eax = (GUEST_U32(GLOBAL_24883C_VA) & ~0xFFu) | global_24883c_flag();
+    guest_return(0);
+}
