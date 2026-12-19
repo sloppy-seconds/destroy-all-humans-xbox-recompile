@@ -72,6 +72,8 @@ You write, and only write:
   function only reads: never store to guest memory or change `g_ecx`/`g_esp` in one.
   To reuse a callee's ranges with different inputs, split its writes into a helper
   taking plain arguments (`link_pool_release_chain_ranges` in lists.c) and call that.
+  When the helper does not exist yet, write your own in your file: never edit another
+  routine's code (the reviewer may move it into a shared helper later).
 - Never pass `g_edx` to `guest_call` from the readable function (the grade fails it):
   `guest_thiscall` carries edx through. Before writing a loop a callee already does,
   look for its readable twin: `grep -n "0x00<VA>" src/readable/*.c`; a few are exported
@@ -165,7 +167,9 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    compare (`fcom; fnstsw ax; test ah, N; jcc`): N=0x01 is "below or unordered",
    0x40 "equal or unordered", 0x41 "below, equal or unordered"; 0x05 with `jp` is
    "unordered or below" via the parity flag. Write the C comparison so NaN takes the
-   same branch as the original (`!(a >= b)`, not `a < b`, for 0x01 + `jne`).
+   same branch as the original (`!(a >= b)`, not `a < b`, for 0x01 + `jne`). SSE is the
+   same: `comiss a, b` then `jbe` jumps when `!(a > b)`, `jb` when `!(a >= b)` (NaN
+   jumps); `ja`/`jae` are `a > b` / `a >= b` (NaN falls through).
 3. **Arguments used as scratch.** The original may store a temporary over its own stack
    argument (`[esp+4]`), and the caller's argument area is compared. Leave the same value
    there (see `lod_index` in small.c: the quotient left in the distance's slot). At entry
