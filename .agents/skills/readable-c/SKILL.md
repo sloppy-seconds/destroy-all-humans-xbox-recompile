@@ -61,7 +61,7 @@ You write, and only write:
 - Never guess a constant or a table: `tools/read_va.py 0x225C28` (`tools/read_va.py
   0x6F3D4 6 --as dword` for a 6-entry jump table; an SSE operand is 16 bytes: read all
   four lanes, a "mask" may be `~0 ~0 ~0 0`, not an abs mask) reads the image; past a section's file data it says "written at run time".
-  The common floats have names in readable.h (`GAME_FLOAT_1_VA` ...). Do not assume a
+  `--as string` prints a C string. The common floats have names in readable.h (`GAME_FLOAT_1_VA` ...). Do not assume a
   file includes `<string.h>` or `<stdbool.h>`: add what you use.
 - Never share a glue between registry rows: one glue per row. The grade counts every
   other function as readable code, so shared logic takes plain C arguments and never
@@ -74,7 +74,15 @@ You write, and only write:
 - Never pass `g_edx` to `guest_call` from the readable function (the grade fails it):
   `guest_thiscall` carries edx through. Before writing a loop a callee already does,
   look for its readable twin: `grep -n "0x00<VA>" src/readable/*.c`; a few are exported
-  through `types/*.h`.
+  through `types/*.h`. A callee that takes no `this`: `guest_thiscall(va, 0, n, args)`
+  with ecx as the original has it at the call (read in the glue, passed in as an
+  argument: never a made-up 0), edx passing through as the original leaves it.
+  `args` holds argument values, guest addresses for pointers, never host pointers.
+- Never name a type without `grep -n "} Name;" src/readable/*.c src/readable/types/*.h`
+  first: shared headers make some names clash at the first build.
+- A constant routine (`return 1`) still has a readable function; logic in the glue
+  fails R1. Compiler idioms are plain C: `imul 0x2AAAAAAB` + shifts is a signed `/ 12`,
+  `sar` on a signed value is a floor shift, not `/`.
 - Never use a file's private helper you have not read. Declare ranges with
   `add_write_range(out, max, n, va, len)` from readable.h (returns the new count);
   `containers.c`'s local `add_range` looks similar and returns 0/-1 instead.
