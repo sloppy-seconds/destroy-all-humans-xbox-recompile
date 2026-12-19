@@ -57,7 +57,7 @@ box is ticked.
         (`guest_return(bytes)`).
       - `xxx_writes(GuestRange *, int)`, declaring every guest range the routine may write
         (the harness compares and restores exactly these; return 0 if it writes nothing).
-        At most 7 ranges of 512 bytes each: return **-1** when a call would write more,
+        At most `READABLE_MAX_RANGES` (64) ranges of 512 bytes each: return **-1** when a call would write more,
         and the harness runs only the original for that call. Never declare less than
         is written for a routine that moves data in place -- it would run twice over
         the undeclared part.

@@ -139,7 +139,7 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    leaves eax alone (callers ignore it, the original's is path-dependent residue): the
    row is `RET_VOID`, but then some range must be declared on every path, and better a
    data range than only an argument slot, or the control is blind.
-   The harness holds 7 ranges of 512 bytes. A routine that can write more in one call
+   The harness holds 64 ranges of 512 bytes (32 KB, `READABLE_MAX_RANGES`). A routine that can write more in one call
    (a pass over a long array) cannot be verified yet: give it up and report it. Never
    declare part of what it writes: shadow mode restores only the declared ranges before
    running your version, so a partial declaration makes it run on data the original
