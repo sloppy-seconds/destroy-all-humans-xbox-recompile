@@ -333,3 +333,102 @@ int records_writes_record_mark_unlisted_slots(GuestRange *out, int max)
                            (uint32_t)(offsetof(Record248Slots, cleared) + sizeof(((Record248Slots *)0)->cleared)
                                       - offsetof(Record248Slots, slot)));
 }
+
+/* 0x000FEFD0: note that `self` uses record `index`: zero the record's first
+ * two float entries (marking it dirty when it is live), then register the
+ * pair in the global registry at *0x00258474 — an object already listed gets
+ * its record index refreshed, a new one takes a node from the registry's free
+ * range and is appended, and an exhausted range leaves the registry alone.
+ * Returns the registry header. */
+#define UPDATE_REGISTRY_VA 0x00258474u
+
+typedef struct {
+    uint32_t first;              /* +0x00  first node (the walk starts here) */
+    uint32_t tail;               /* +0x04 */
+    uint32_t used;               /* +0x08  nodes taken so far */
+    uint32_t limit;              /* +0x0C  nodes available */
+    uint8_t  unknown_0x10[0xC];
+    uint32_t free_nodes;         /* +0x1C  free-node chain head */
+    uint32_t count;              /* +0x20 */
+} UpdateRegistry;
+typedef struct {
+    uint32_t next;               /* +0x00 */
+    uint32_t prev;               /* +0x04 */
+    uint32_t key;                /* +0x08  the registered object */
+    uint32_t value;              /* +0x0C  the record index */
+} UpdateNode;
+_Static_assert(offsetof(UpdateRegistry, free_nodes) == 0x1C, "UpdateRegistry layout");
+_Static_assert(offsetof(UpdateRegistry, count) == 0x20, "UpdateRegistry layout");
+
+static uint32_t record_use_register(uint32_t self, uint32_t index)
+{
+    const uint32_t record = record_248_address(index);
+    for (uint32_t i = 0; i < 2; i++)
+        record_248_set_float(GUEST(Record248Handle, record), i, 0);
+
+    const uint32_t hdr = GUEST_U32(UPDATE_REGISTRY_VA);
+    UpdateRegistry *reg = GUEST(UpdateRegistry, hdr);
+    uint32_t node = reg->first;
+    while (node != hdr) {
+        UpdateNode *n = GUEST(UpdateNode, node);
+        if (n->key == self) {
+            if (node + 8u) {                 /* the original's never-taken guard (kept) */
+                *GUEST(uint32_t, node + (uint32_t)offsetof(UpdateNode, value)) = index;
+                return hdr;
+            }
+            break;
+        }
+        node = n->next;
+    }
+    if (reg->used == reg->limit)
+        return hdr;                          /* no node to be had */
+    const uint32_t fresh = reg->free_nodes;
+    const uint32_t tail = reg->tail;
+    reg->used++;
+    reg->free_nodes = GUEST_U32(fresh);      /* the chain's next sits at the node's +0 */
+    UpdateNode *n = GUEST(UpdateNode, fresh);
+    n->next = hdr;
+    n->prev = tail;
+    n->key = self;
+    n->value = index;
+    *GUEST(uint32_t, tail) = fresh;
+    reg->tail = fresh;
+    reg->count++;
+    return hdr;
+}
+
+/* thiscall (self), edx = the record index; ret 0; eax = the registry header */
+void records_glue_record_use_register(void)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t index = g_edx;
+    g_eax = record_use_register(self, index);
+    guest_return(0);
+}
+
+int records_writes_record_use_register(GuestRange *out, int max)
+{
+    const uint32_t record = record_248_address(g_edx);
+    int n = 0;
+    if (*GUEST(const uint8_t, record + 4u)) {      /* live: the two entries and the dirty byte */
+        n = add_write_range(out, max, 0, record + (uint32_t)offsetof(Record248, tail.at_1f8.value), 8);
+        n = add_write_range(out, max, n, record + (uint32_t)offsetof(Record248, tail.at_1f8.dirty), 1);
+    }
+    const uint32_t hdr = GUEST_U32(UPDATE_REGISTRY_VA);
+    const UpdateRegistry *reg = GUEST(const UpdateRegistry, hdr);
+    uint32_t node = reg->first;
+    while (node != hdr) {
+        const UpdateNode *nd = GUEST(const UpdateNode, node);
+        if (nd->key == g_ecx && node + 8u)
+            return add_write_range(out, max, n, node + (uint32_t)offsetof(UpdateNode, value), 4);
+        node = nd->next;
+    }
+    n = add_write_range(out, max, n, hdr + (uint32_t)offsetof(UpdateRegistry, tail),
+                        (uint32_t)(offsetof(UpdateRegistry, limit) + 4 - offsetof(UpdateRegistry, tail)));
+    n = add_write_range(out, max, n, hdr + (uint32_t)offsetof(UpdateRegistry, free_nodes), 8);
+    if (reg->used != reg->limit) {
+        n = add_write_range(out, max, n, reg->tail, 4);
+        n = add_write_range(out, max, n, reg->free_nodes, sizeof(UpdateNode));
+    }
+    return n;
+}

@@ -576,6 +576,118 @@ void geometry_glue_set_scale_2d(void)
 
 int geometry_writes_ecx_20_20(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x20u, 0x20); }
 
+/* 0x000E52C0: set the 2D scale of every render element this object draws.
+ * Its list holder (+0x08, first node at +0x0C of that) chains nodes through
+ * +0x10; each node's attached record (+0x18) is either one element array
+ * (kind 0xC) or a group of element arrays (kind 7, gated on the first group
+ * being kind 0xC — only the first is checked, kept). Every element gets
+ * set_scale_2d with the caller's scale pair. Returns 0. */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t holder; } Scale2dOwner;       /* +0x08 */
+typedef struct { uint8_t unknown_0x00[0xC]; uint32_t first; } Scale2dListHead;   /* +0x0C */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t next;               /* +0x10 */
+    uint8_t  unknown_0x14[4];
+    uint32_t attached;           /* +0x18  Scale2dAttached * */
+} Scale2dNode;
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t kind;               /* +0x10  7 = groups, 0xC = one element array */
+    uint8_t  unknown_0x14[0xC];
+    uint32_t groups;             /* +0x20  kind 7: inline Scale2dGroup *[group_count] array */
+    uint32_t elements;           /* +0x24  kind 0xC: Scale2D *[count] */
+    uint32_t count;              /* +0x28  kind 0xC */
+    uint8_t  unknown_0x2C[0xC];
+    uint32_t group_count;        /* +0x38  kind 7 */
+} Scale2dAttached;
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t kind;               /* +0x10 */
+    uint8_t  unknown_0x14[0x10];
+    uint32_t elements;           /* +0x24  Scale2D *[count] */
+    uint32_t count;              /* +0x28 */
+} Scale2dGroup;
+_Static_assert(offsetof(Scale2dNode, attached) == 0x18, "Scale2dNode layout");
+_Static_assert(offsetof(Scale2dAttached, group_count) == 0x38, "Scale2dAttached layout");
+_Static_assert(offsetof(Scale2dGroup, elements) == 0x24, "Scale2dGroup layout");
+
+static void scale_2d_walk(uint32_t self_va, uint32_t scale_va,
+                          void (*each)(uint32_t element_va, const uint32_t *scale))
+{
+    const uint32_t *scale = GUEST(const uint32_t, scale_va);
+    uint32_t node_va = GUEST(const Scale2dListHead,
+                             GUEST(const Scale2dOwner, self_va)->holder)->first;
+    while (node_va) {
+        const Scale2dNode *node = GUEST(const Scale2dNode, node_va);
+        const uint32_t att_va = node->attached;
+        if (att_va) {
+            const Scale2dAttached *a = GUEST(const Scale2dAttached, att_va);
+            if (a->kind == 7u) {
+                const uint32_t *group_vas = GUEST(const uint32_t, att_va + (uint32_t)offsetof(Scale2dAttached, groups));
+                if (GUEST(const Scale2dGroup, group_vas[0])->kind == 0xCu) {
+                    for (uint32_t i = 0; i < a->group_count; i++) {
+                        const Scale2dGroup *g = GUEST(const Scale2dGroup, group_vas[i]);
+                        const uint32_t *els = GUEST(const uint32_t, g->elements);
+                        for (uint32_t j = 0; j < g->count; j++)
+                            each(els[j], scale);
+                    }
+                }
+            } else if (a->kind == 0xCu) {
+                const uint32_t *els = GUEST(const uint32_t, a->elements);
+                for (uint32_t j = 0; j < a->count; j++)
+                    each(els[j], scale);
+            }
+        }
+        node_va = node->next;
+    }
+}
+
+static void scale_2d_set_each(uint32_t element_va, const uint32_t *scale)
+{
+    set_scale_2d(GUEST(Scale2D, element_va), scale);
+}
+
+void geometry_glue_scale_2d_apply(void)
+{
+    const uint32_t self = g_ecx;
+    scale_2d_walk(self, guest_arg(0), scale_2d_set_each);
+    g_eax = 0;                    /* both exits leave the result zero */
+    guest_return(4);
+}
+
+int geometry_writes_scale_2d_apply(GuestRange *out, int max)
+{
+    /* every byte written is the 0x20 bytes at +0x20 of an element reached
+     * from the entry state; the walk is the routine's own */
+    int n = 0;
+    const uint32_t head_va = GUEST(const Scale2dOwner, g_ecx)->holder;
+    uint32_t node_va = GUEST(const Scale2dListHead, head_va)->first;
+    while (node_va) {
+        const Scale2dNode *node = GUEST(const Scale2dNode, node_va);
+        const uint32_t att_va = node->attached;
+        if (att_va) {
+            const Scale2dAttached *a = GUEST(const Scale2dAttached, att_va);
+            if (a->kind == 7u) {
+                const uint32_t *group_vas = GUEST(const uint32_t, att_va + (uint32_t)offsetof(Scale2dAttached, groups));
+                if (GUEST(const Scale2dGroup, group_vas[0])->kind == 0xCu) {
+                    for (uint32_t i = 0; i < a->group_count && n >= 0; i++) {
+                        const Scale2dGroup *g = GUEST(const Scale2dGroup, group_vas[i]);
+                        const uint32_t *els = GUEST(const uint32_t, g->elements);
+                        for (uint32_t j = 0; j < g->count && n >= 0; j++)
+                            n = add_write_range(out, max, n, els[j] + 0x20u, 0x20);
+                    }
+                }
+            } else if (a->kind == 0xCu) {
+                const uint32_t *els = GUEST(const uint32_t, a->elements);
+                for (uint32_t j = 0; j < a->count && n >= 0; j++)
+                    n = add_write_range(out, max, n, els[j] + 0x20u, 0x20);
+            }
+        }
+        node_va = node->next;
+    }
+    return n;
+}
+
 /* 0x000C8260: out[k] := m times v[k] for three vectors, each a combination
  * of m's rows as in mat3_combine_rows (all four lanes, SSE single), one
  * vector at a time. */

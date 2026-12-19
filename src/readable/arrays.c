@@ -379,6 +379,55 @@ int arrays_writes_record18_erase(GuestRange *out, int max)
     return k;
 }
 
+/* 0x00067480: erase the record range [first, last) from a vector of 64-byte
+ * records held inline at +0x04: the records after `last` move down to `first`
+ * one record at a time, forward, and the count drops by the number removed.
+ * Returns the vector itself (the callers all ignore it). */
+typedef struct { uint8_t bytes[64]; } Record64;
+typedef struct {
+    uint32_t count;              /* +0x00 */
+    Record64 records[];          /* +0x04  inline, count of them */
+} Record64Vector;
+_Static_assert(sizeof(Record64) == 64, "Record64 size");
+_Static_assert(offsetof(Record64Vector, records) == 4, "Record64Vector layout");
+
+static uint32_t record64_erase(uint32_t self_va, uint32_t first, uint32_t last)
+{
+    Record64Vector *v = GUEST(Record64Vector, self_va);
+    const uint32_t base = self_va + (uint32_t)offsetof(Record64Vector, records);
+    const int32_t size = (int32_t)sizeof(Record64);
+    /* record counts from byte differences, arithmetic-shifted as the original does */
+    int32_t n = (int32_t)(v->count * (uint32_t)size - last + base) >> 6;
+    int32_t removed = (int32_t)(last - first) >> 6;
+    int32_t at = (int32_t)(first - base) >> 6;
+    for (int32_t i = 0; i < n; i++)
+        v->records[at + i] = v->records[at + removed + i];
+    v->count -= (uint32_t)removed;
+    return self_va;
+}
+
+void arrays_glue_record64_erase(void)
+{
+    g_eax = record64_erase(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int arrays_writes_record64_erase(GuestRange *out, int max)
+{
+    const Record64Vector *v = GUEST(const Record64Vector, g_ecx);
+    const uint32_t base = g_ecx + (uint32_t)offsetof(Record64Vector, records);
+    const int32_t size = (int32_t)sizeof(Record64);
+    int32_t n = (int32_t)(v->count * (uint32_t)size - guest_arg(1) + base) >> 6;
+    int32_t at = (int32_t)(guest_arg(0) - base) >> 6;
+    int k = add_write_range(out, max, 0, g_ecx, 4);
+    if (n > 0) {
+        if (n > 512)                       /* 32 KB harness cap */
+            return -1;
+        k = add_write_range(out, max, k, base + (uint32_t)at * size, (uint32_t)n * size);
+    }
+    return k;
+}
+
 /* 0x00089870: the address of entry i of the table of 16-byte entries at
  * *0x00249AE0. */
 #define TABLE_249AE0_HOLDER 0x00249AE0u
@@ -1610,4 +1659,66 @@ void arrays_glue_ring_slot_equal_to(void)
 {
     g_eax = ring_slot_equal_to(g_ecx, guest_arg(0));
     guest_return(4);
+}
+
+/* 0x00069480: open a gap in a vector of 56-byte records: arg1/56 is the index
+ * it opens at and (arg0-arg1)/56 the number of slots, so the records from
+ * that index up slide down (higher) by the gap and the count grows by it.
+ * The lifted code shifts the tail twice — once for the last `gap` records and
+ * once for the whole tail, the second pass repeating the first where they
+ * overlap — and both passes are reproduced. eax ends at the last source index
+ * the tail pass stopped on. */
+#define REC56 56u
+
+static int32_t vector56_open_gap(uint32_t self_va, int32_t arg0, int32_t arg1)
+{
+    uint32_t *count_p = GUEST(uint32_t, self_va);
+    const int32_t count = (int32_t)*count_p;
+    const int32_t gap = ((int32_t)arg0 - arg1) / 56;
+    const int32_t at = arg1 / 56;
+    const int32_t span = (count - at > 0) ? (count - at) : 0;   /* the original's magic-divide gate */
+    int32_t tail = (count - at > 0) ? (count - at) - gap : 0;
+    int32_t eax = count - 1;
+    uint8_t *base = (uint8_t *)count_p + 4;
+    if (span > 0 && gap > 0) {
+        for (int32_t i = 0; i < gap; i++) {
+            uint8_t *dst = base + (uint32_t)(count - 1 + gap - i) * REC56;
+            if (dst)
+                memcpy(dst, base + (uint32_t)(count - 1 - i) * REC56, REC56);
+        }
+    }
+    if (tail > 0) {
+        for (int32_t j = 0; j < tail; j++) {
+            uint8_t *dst = base + (uint32_t)(count - 1 + gap - j) * REC56;
+            if (dst)
+                memcpy(dst, base + (uint32_t)(count - 1 - j) * REC56, REC56);
+        }
+        eax = count - 1 + gap - tail;
+    }
+    *count_p = (uint32_t)(count + gap);
+    return eax;
+}
+
+/* thiscall, (arg0, arg1) as byte offsets; ret 8 */
+void arrays_glue_vector56_open_gap(void)
+{
+    g_eax = (uint32_t)vector56_open_gap(g_ecx, (int32_t)guest_arg(0), (int32_t)guest_arg(1));
+    guest_return(8);
+}
+
+int arrays_writes_vector56_open_gap(GuestRange *out, int max)
+{
+    const uint32_t *count_p = GUEST(const uint32_t, g_ecx);
+    const int32_t count = (int32_t)*count_p;
+    const int32_t gap = ((int32_t)guest_arg(0) - (int32_t)guest_arg(1)) / 56;
+    const int32_t at = (int32_t)guest_arg(1) / 56;
+    const int32_t tail = (count - at > 0) ? (count - at) - gap : 0;
+    const uint32_t base = g_ecx + 4u;
+    int n = add_write_range(out, max, 0, g_ecx, 4);
+    if (count - at > 0 && gap > 0)
+        n = add_write_range(out, max, n, base + (uint32_t)count * REC56, (uint32_t)gap * REC56);
+    if (tail > 0)
+        n = add_write_range(out, max, n,
+                            base + (uint32_t)(count + gap - tail) * REC56, (uint32_t)tail * REC56);
+    return n;
 }

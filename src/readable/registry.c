@@ -298,6 +298,12 @@ void sub_00107A90(void); void matrix_glue_object_composed_matrix(void); int matr
 void sub_001078C0(void); void animation_glue_object_record_for_key(void);
 void sub_0010EF50(void); void vecmath_glue_spherical_to_vec3(void); int vecmath_writes_spherical_to_vec3(GuestRange *, int);
 void sub_000D03C0(void); void objects_glue_object_pool_construct(void); int objects_writes_object_pool_construct(GuestRange *, int);
+void sub_000D19D0(void); void objects_glue_pool_object_spawn(void); int objects_writes_pool_object_spawn(GuestRange *, int);
+void sub_00067480(void); void arrays_glue_record64_erase(void); int arrays_writes_record64_erase(GuestRange *, int);
+void sub_000DBCE0(void); void objects_glue_init_233bc4(void); int objects_writes_init_233bc4(GuestRange *, int);
+void sub_000E52C0(void); void geometry_glue_scale_2d_apply(void); int geometry_writes_scale_2d_apply(GuestRange *, int);
+void sub_000FEFD0(void); void records_glue_record_use_register(void); int records_writes_record_use_register(GuestRange *, int);
+void sub_00069480(void); void arrays_glue_vector56_open_gap(void); int arrays_writes_vector56_open_gap(GuestRange *, int);
 void sub_000D8850(void);
 void sub_00111590(void);
 void sub_00111620(void);
@@ -3214,6 +3220,12 @@ static const ReadableRoutine k_routines[] = {
     { 0x000221A0u, "live_target_ref", sub_000221A0, hash_glue_live_target_ref, RET_INT, hash_writes_none },
     { 0x001047C0u, "handle_place_object", sub_001047C0, objects_glue_handle_place_object, RET_INT, objects_writes_handle_place_object },
     { 0x000D03C0u, "object_pool_construct", sub_000D03C0, objects_glue_object_pool_construct, RET_INT, objects_writes_object_pool_construct },
+    { 0x000D19D0u, "pool_object_spawn", sub_000D19D0, objects_glue_pool_object_spawn, RET_INT, objects_writes_pool_object_spawn },
+    { 0x00067480u, "record64_erase", sub_00067480, arrays_glue_record64_erase, RET_INT, arrays_writes_record64_erase },
+    { 0x000DBCE0u, "init_233bc4", sub_000DBCE0, objects_glue_init_233bc4, RET_INT, objects_writes_init_233bc4 },
+    { 0x000E52C0u, "scale_2d_apply", sub_000E52C0, geometry_glue_scale_2d_apply, RET_INT, geometry_writes_scale_2d_apply },
+    { 0x000FEFD0u, "record_use_register", sub_000FEFD0, records_glue_record_use_register, RET_INT, records_writes_record_use_register },
+    { 0x00069480u, "vector56_open_gap", sub_00069480, arrays_glue_vector56_open_gap, RET_INT, arrays_writes_vector56_open_gap },
     { 0x0010EF50u, "spherical_to_vec3", sub_0010EF50, vecmath_glue_spherical_to_vec3, RET_VOID, vecmath_writes_spherical_to_vec3 },
     { 0x001078C0u, "object_record_for_key", sub_001078C0, animation_glue_object_record_for_key, RET_INT, small_writes_none },
     { 0x00107A90u, "object_composed_matrix", sub_00107A90, matrix_glue_object_composed_matrix, RET_INT, matrix_writes_object_composed_matrix },

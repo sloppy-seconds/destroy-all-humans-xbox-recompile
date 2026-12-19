@@ -2824,13 +2824,16 @@ int objects_writes_object_pool_construct(GuestRange *out, int max)
 typedef struct { uint8_t unknown_0x00[0x0A]; uint8_t flags; uint8_t unknown_0x0B[5]; uint32_t key; } SlotRequest;
 typedef struct { uint32_t unknown_0x00; uint32_t object; } ActiveSlot;
 typedef struct {
-    uint8_t  unknown_0x00[0x3C];
+    uint8_t  unknown_0x00[0x1C];
+    float    unknown_0x1C;       /* +0x1C  a caller-supplied value; meaning unknown */
+    uint8_t  unknown_0x20[0x1C];
     uint32_t slot;               /* +0x3C */
     uint32_t definition;         /* +0x40  a SlotRequest-shaped record */
     uint16_t mode;               /* +0x44 */
     uint16_t flags;              /* +0x46 */
 } SlotObject;
 _Static_assert(offsetof(SlotRequest, key) == 0x10, "SlotRequest layout");
+_Static_assert(offsetof(SlotObject, unknown_0x1C) == 0x1C, "SlotObject layout");
 _Static_assert(offsetof(SlotObject, slot) == 0x3C, "SlotObject layout");
 _Static_assert(offsetof(SlotObject, flags) == 0x46, "SlotObject layout");
 
@@ -2900,6 +2903,144 @@ int objects_writes_active_slot_claim(GuestRange *out, int max)
                                 sizeof(uint16_t));
     }
     return n;
+}
+
+/* 0x000D19D0: take an object for `request` from the pool and start it up: mode 1,
+ * given to no slot and not held (0x000CFE50 with a null slot), flag bit 2 set, and
+ * the caller's float kept at +0x1C. The callers all pass the global pool; an empty
+ * pool yields no object and nothing else happens. */
+static uint32_t pool_object_spawn(uint32_t pool_va, uint32_t request_va, float value)
+{
+    const uint32_t take[1] = { request_va };
+    const uint32_t obj = guest_thiscall(POOL_CONSTRUCT_VA, pool_va, 1, take);
+    if (!obj)
+        return 0;                       /* the pool's own zero */
+    SlotObject *o = GUEST(SlotObject, obj);
+    o->mode = 1;
+    const uint32_t give[2] = { 0, 0 };
+    const uint32_t given = guest_thiscall(SLOT_GIVE_OBJECT_VA, obj, 2, give);
+    o->flags = (uint16_t)((o->flags & 0xFF00u) | ((o->flags | 2u) & 0xFFu));  /* byte-wide or (kept) */
+    o->unknown_0x1C = value;
+    return given;
+}
+
+/* thiscall (pool), two stack arguments (request, float by value); ret 8; eax */
+void objects_glue_pool_object_spawn(void)
+{
+    const uint32_t pool = g_ecx;        /* the calls out clobber ecx */
+    const uint32_t request = guest_arg(0);
+    uint32_t bits = guest_arg(1);
+    float value;
+    memcpy(&value, &bits, sizeof value);
+    g_eax = pool_object_spawn(pool, request, value);
+    guest_return(8);
+}
+
+int objects_writes_pool_object_spawn(GuestRange *out, int max)
+{
+    /* the pool's counters and, when one is to be had, the whole new object: every
+     * byte this routine and its callees touch sits inside those */
+    return object_pool_construct_ranges(out, max, 0, g_ecx, guest_arg(0));
+}
+
+/* 0x000DBCE0: constructor of the large system object whose vtable is 0x233BC4
+ * (three base vtables at +0x00/+0x04/+0x08; the class is not identified yet).
+ * It keeps the constructor's request (+0x0C), option byte (+0x18) and third
+ * argument (+0x1C), clears its counters, points four embedded list heads at
+ * their own storage, and starts several sentinels at -1 / -2. The flags byte
+ * at +0x19 is read from the memory being overwritten: its top five bits
+ * survive (kept). The first writes of the original to +0x04/+0x08 are
+ * overwritten before anything reads them and are not reproduced. */
+typedef struct {
+    uint32_t vtable;             /* +0x00 := 0x233BC4 */
+    uint32_t base_vtable_0x04;   /* +0x04 := 0x233BC0 */
+    uint32_t base_vtable_0x08;   /* +0x08 := 0x233BBC */
+    uint32_t request;            /* +0x0C  first argument */
+    uint32_t zero_0x10;          /* +0x10 := 0 */
+    uint32_t minus1_0x14;        /* +0x14 := -1 */
+    uint8_t  option;             /* +0x18  second argument (byte) */
+    uint8_t  flags_0x19;         /* +0x19 := (old & 0xF9) | 1 (kept) */
+    uint8_t  unknown_0x1A[2];
+    uint32_t third;              /* +0x1C  third argument */
+    uint32_t zero_0x20[16];      /* +0x20..0x5C := 0 */
+    uint32_t minus1_0x60[3];     /* +0x60..0x68 := -1 */
+    uint8_t  list_0x6C[0x9C];    /* head storage listed at +0x108 */
+    uint32_t list_head_0x108;    /* +0x108 := &list_0x6C */
+    uint8_t  list_0x10C[0x248];  /* head storage listed at +0x354 */
+    uint32_t list_head_0x354;    /* +0x354 := &list_0x10C */
+    uint32_t zero_0x358;         /* +0x358 := 0 */
+    uint8_t  list_0x35C[0x94];   /* head storage listed at +0x3F0 */
+    uint32_t list_head_0x3F0;    /* +0x3F0 := &list_0x35C */
+    uint32_t zero_0x3F4;         /* +0x3F4 := 0 */
+    uint8_t  list_0x3F8[0xBC];   /* head storage listed at +0x4B4 */
+    uint32_t list_head_0x4B4;    /* +0x4B4 := &list_0x3F8 */
+    uint32_t zero_0x4B8[8];      /* +0x4B8..0x4D4 := 0 */
+    uint8_t  zero_0x4D8;         /* +0x4D8 := 0 */
+    uint8_t  unknown_0x4D9[0x1F];
+    uint32_t zero_0x4F8[5];      /* +0x4F8..0x508 := 0 */
+    uint8_t  unknown_0x50C[0x690];
+    uint32_t zero_0xB9C[3];      /* +0xB9C..0xBA4 := 0 */
+    uint32_t minus1_0xBA8[8];    /* +0xBA8..0xBC4 := -1 */
+    uint32_t minus1_0xBC8[8];    /* +0xBC8..0xBE4 := -1 */
+    uint32_t minus1_0xBE8[4];    /* +0xBE8..0xBF4 := -1 */
+    uint32_t zero_0xBF8;         /* +0xBF8 := 0 */
+    uint32_t minus2_0xBFC;       /* +0xBFC := -2 */
+    uint32_t minus2_0xC00;       /* +0xC00 := -2 */
+} Obj233BC4;
+_Static_assert(offsetof(Obj233BC4, request) == 0x0C, "Obj233BC4 layout");
+_Static_assert(offsetof(Obj233BC4, list_head_0x108) == 0x108, "Obj233BC4 layout");
+_Static_assert(offsetof(Obj233BC4, list_head_0x354) == 0x354, "Obj233BC4 layout");
+_Static_assert(offsetof(Obj233BC4, list_head_0x3F0) == 0x3F0, "Obj233BC4 layout");
+_Static_assert(offsetof(Obj233BC4, list_head_0x4B4) == 0x4B4, "Obj233BC4 layout");
+_Static_assert(offsetof(Obj233BC4, minus2_0xC00) == 0xC00, "Obj233BC4 layout");
+
+static uint32_t init_233bc4(uint32_t self_va, uint32_t request, uint8_t option, uint32_t third)
+{
+    Obj233BC4 *o = GUEST(Obj233BC4, self_va);
+    o->vtable = 0x00233BC4u;
+    o->base_vtable_0x04 = 0x00233BC0u;
+    o->base_vtable_0x08 = 0x00233BBCu;
+    o->request = request;
+    o->zero_0x10 = 0;
+    o->minus1_0x14 = 0xFFFFFFFFu;
+    o->option = option;
+    o->flags_0x19 = (uint8_t)((o->flags_0x19 & 0xF9u) | 1u);   /* top bits of the old byte survive (kept) */
+    o->third = third;
+    memset(o->zero_0x20, 0, sizeof o->zero_0x20);
+    memset(o->minus1_0x60, 0xFF, sizeof o->minus1_0x60);
+    o->list_head_0x108 = self_va + (uint32_t)offsetof(Obj233BC4, list_0x6C);
+    o->list_head_0x354 = self_va + (uint32_t)offsetof(Obj233BC4, list_0x10C);
+    o->zero_0x358 = 0;
+    o->list_head_0x3F0 = self_va + (uint32_t)offsetof(Obj233BC4, list_0x35C);
+    o->zero_0x3F4 = 0;
+    o->list_head_0x4B4 = self_va + (uint32_t)offsetof(Obj233BC4, list_0x3F8);
+    memset(o->zero_0x4B8, 0, sizeof o->zero_0x4B8);
+    o->zero_0x4D8 = 0;
+    memset(o->zero_0x4F8, 0, sizeof o->zero_0x4F8);
+    memset(o->zero_0xB9C, 0, sizeof o->zero_0xB9C);
+    memset(o->minus1_0xBA8, 0xFF, sizeof o->minus1_0xBA8);
+    memset(o->minus1_0xBC8, 0xFF, sizeof o->minus1_0xBC8);
+    memset(o->minus1_0xBE8, 0xFF, sizeof o->minus1_0xBE8);
+    o->zero_0xBF8 = 0;
+    o->minus2_0xBFC = 0xFFFFFFFEu;
+    o->minus2_0xC00 = 0xFFFFFFFEu;
+    return self_va;
+}
+
+/* thiscall, three stack arguments (request, option byte, third); ret 0xC; eax = the object */
+void objects_glue_init_233bc4(void)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t request = guest_arg(0);
+    const uint8_t option = (uint8_t)guest_arg(1);
+    const uint32_t third = guest_arg(2);
+    g_eax = init_233bc4(self, request, option, third);
+    guest_return(0xC);
+}
+
+int objects_writes_init_233bc4(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Obj233BC4));
 }
 
 /* 0x000E2970: hang `child` under this node as its first child, and mark this node's
