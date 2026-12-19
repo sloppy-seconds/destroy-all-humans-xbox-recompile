@@ -2221,3 +2221,59 @@ int lists_writes_tint_group_set(GuestRange *out, int max)
     }
     return n;
 }
+
+/* 0x00093C10: set an object to its starting state (its first two words point at itself, a
+ * 1.0 in four floats, nine halves of 1, the rest zero) and add it at the tail of the
+ * intrusive list the global at 0x00265CA8 points to. Returns the object. */
+#define OBJECT_LIST_GLOBAL_VA 0x00265CA8u
+
+typedef struct {
+    uint32_t self_next, self_prev;   /* +0x00, +0x04  both the object's own address */
+    uint32_t zero_0x08, zero_0x0C, zero_0x10;
+    float    one[4];                 /* +0x14 .. +0x20 */
+    uint32_t zero_0x24;
+    uint16_t halves_of_one[9];       /* +0x28 .. +0x38 */
+    uint8_t  unknown_0x3A[2];
+    uint32_t zero_0x3C;
+    uint8_t  zero_0x40;
+} TrackedObject;
+_Static_assert(offsetof(TrackedObject, one) == 0x14, "TrackedObject layout");
+_Static_assert(offsetof(TrackedObject, halves_of_one) == 0x28, "TrackedObject layout");
+_Static_assert(offsetof(TrackedObject, zero_0x40) == 0x40, "TrackedObject layout");
+
+static void tracked_object_init(uint32_t self)
+{
+    TrackedObject *o = GUEST(TrackedObject, self);
+    o->self_next = self;
+    o->self_prev = self;
+    o->zero_0x08 = o->zero_0x0C = o->zero_0x10 = 0;
+    for (unsigned i = 0; i < 4; i++)
+        o->one[i] = 1.0f;
+    o->zero_0x24 = 0;
+    for (unsigned i = 0; i < 9; i++)
+        o->halves_of_one[i] = 1;
+    o->zero_0x3C = 0;
+    o->zero_0x40 = 0;
+    intrusive_append(GUEST_U32(OBJECT_LIST_GLOBAL_VA), self);
+}
+
+/* thiscall, no arguments; eax = the object */
+void lists_glue_tracked_object_init(void)
+{
+    uint32_t self = g_ecx;
+    tracked_object_init(self);
+    g_eax = self;
+    guest_return(0);
+}
+
+/* the object, the list's head, the object's link in it, and the old tail's next */
+int lists_writes_tracked_object_init(GuestRange *out, int max)
+{
+    uint32_t list = GUEST_U32(OBJECT_LIST_GLOBAL_VA);
+    const IntrusiveList *l = GUEST(const IntrusiveList, list);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(TrackedObject));
+    n = add_write_range(out, max, n, list, sizeof(IntrusiveList));
+    if (l->link_offset + g_ecx != 0)
+        n = add_write_range(out, max, n, l->link_offset + g_ecx, sizeof(IntrusiveLink));
+    return add_write_range(out, max, n, l->prev, sizeof(uint32_t));
+}

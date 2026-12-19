@@ -2453,3 +2453,123 @@ void small_glue_inner_value(void)
     guest_return_st0(inner_value_of(GUEST(const InnerHolder, g_ecx)));
     guest_return(0);
 }
+
+/* ------------------------------------------- batch: easy vtable getters (057) */
+
+/* Constant getters (virtual: a class's kind). Each is its own routine. */
+static uint32_t const_8(void)    { return 8; }       /* 0x001A5E50 */
+static uint32_t const_9(void)    { return 9; }       /* 0x00184940 */
+static uint32_t const_10(void)   { return 10; }      /* 0x00185910 */
+static uint32_t const_12(void)   { return 12; }      /* 0x00184460 */
+static uint32_t const_17(void)   { return 0x11; }    /* 0x00163630 */
+void small_glue_const_8(void)  { g_eax = const_8();  guest_return(0); }
+void small_glue_const_9(void)  { g_eax = const_9();  guest_return(0); }
+void small_glue_const_10(void) { g_eax = const_10(); guest_return(0); }
+void small_glue_const_12(void) { g_eax = const_12(); guest_return(0); }
+void small_glue_const_17(void) { g_eax = const_17(); guest_return(0); }
+
+/* 0x000C00C0: the address 0x00270B14 (a constant the original loads into the result). */
+enum { CONST_ADDRESS_270B14 = 0x00270B14 };
+static uint32_t const_address_270b14(void) { return CONST_ADDRESS_270B14; }
+void small_glue_const_address_270b14(void) { g_eax = const_address_270b14(); guest_return(0); }
+
+/* 0x0017BC20: the value of the global at 0x002871F8. */
+#define GLOBAL_2871F8_VA 0x002871F8u
+static uint32_t global_2871f8(void) { return GUEST_U32(GLOBAL_2871F8_VA); }
+void small_glue_global_2871f8(void) { g_eax = global_2871f8(); guest_return(0); }
+
+/* 0x00164CB0: the dword at +0x10 of the object. */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t field_0x10; } Dword10;
+_Static_assert(offsetof(Dword10, field_0x10) == 0x10, "Dword10 layout");
+static uint32_t dword_10(const Dword10 *o) { return o->field_0x10; }
+void small_glue_dword_10(void) { g_eax = dword_10(GUEST(Dword10, g_ecx)); guest_return(0); }
+
+/* 0x001AA330: the address of the member at +0x90. */
+typedef struct { uint8_t unknown_0x00[0x90]; uint8_t member_0x90[1]; } HasMember90;
+_Static_assert(offsetof(HasMember90, member_0x90) == 0x90, "HasMember90 layout");
+static uint32_t member_90_address(uint32_t self) { return self + (uint32_t)offsetof(HasMember90, member_0x90); }
+void small_glue_addr_90(void) { g_eax = member_90_address(g_ecx); guest_return(0); }
+
+/* 0x00011F30: the address of the member at +0x38 of the child at +0x10. */
+typedef struct { uint8_t unknown_0x00[0x38]; uint8_t member_0x38[1]; } HasMember38;
+_Static_assert(offsetof(HasMember38, member_0x38) == 0x38, "HasMember38 layout");
+static uint32_t child_member_38_address(const HasChild10 *o)
+{
+    return o->child + (uint32_t)offsetof(HasMember38, member_0x38);
+}
+void small_glue_child_10_plus_38(void) { g_eax = child_member_38_address(GUEST(HasChild10, g_ecx)); guest_return(0); }
+
+/* Class flag words: one of the two globals with the class's own bits added. */
+/* 0x00043440: the flag word at 0x00235C84 with bits 0x10101 added. */
+static uint32_t flags_235c84_10101(void) { return GUEST_U32(FLAGS_235C84_VA) | 0x10101u; }
+void small_glue_flags_235c84_10101(void) { g_eax = flags_235c84_10101(); guest_return(0); }
+
+/* 0x0007F3D0: the flag word at 0x00235C80 with bits 0x10040B00 added. */
+static uint32_t flags_235c80_10040b00(void) { return GUEST_U32(FLAGS_235C80_VA) | 0x10040B00u; }
+void small_glue_flags_235c80_10040b00(void) { g_eax = flags_235c80_10040b00(); guest_return(0); }
+
+/* 0x00087F70: the flag word at 0x00235C80 with bits 0x20040100 added. */
+static uint32_t flags_235c80_20040100(void) { return GUEST_U32(FLAGS_235C80_VA) | 0x20040100u; }
+void small_glue_flags_235c80_20040100(void) { g_eax = flags_235c80_20040100(); guest_return(0); }
+
+/* 0x0006B810: field +0xBF8 of the object the owner (at +0x4A28) points to. */
+typedef struct { uint8_t unknown_0x00[0xBF8]; uint32_t field_0xBF8; } Owner4A28Target;
+typedef struct { uint8_t unknown_0x00[0x4A28]; uint32_t owner; } HasOwner4A28;
+_Static_assert(offsetof(Owner4A28Target, field_0xBF8) == 0xBF8, "Owner4A28Target layout");
+_Static_assert(offsetof(HasOwner4A28, owner) == 0x4A28, "HasOwner4A28 layout");
+static uint32_t owner_field_bf8(const HasOwner4A28 *o)
+{
+    return GUEST(const Owner4A28Target, o->owner)->field_0xBF8;
+}
+void small_glue_owner_field_bf8(void) { g_eax = owner_field_bf8(GUEST(HasOwner4A28, g_ecx)); guest_return(0); }
+
+/* 0x0007E2A0: store the argument in the dword at +0x338; the stored value stays in the result. */
+typedef struct { uint8_t unknown_0x00[0x338]; uint32_t field_0x338; } Dword338;
+_Static_assert(offsetof(Dword338, field_0x338) == 0x338, "Dword338 layout");
+static uint32_t set_field_338(Dword338 *o, uint32_t v) { o->field_0x338 = v; return v; }
+void small_glue_set_field_338(void) { g_eax = set_field_338(GUEST(Dword338, g_ecx), guest_arg(0)); guest_return(4); }
+int small_writes_set_field_338(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Dword338, field_0x338), sizeof(uint32_t));
+}
+
+/* 0x000740B0: a message with the crc 0x768FCBA6 and four payload words, stored at +0x08,
+ * +0x10, +0x0C and +0x14 for the arguments in the order 0, 1, 2, 3: the base message, then
+ * the payload and its vtable set again (the same one). Returns the message. */
+#define MESSAGE_768F_CRC 0x768FCBA6u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t crc;                /* +0x04 */
+    uint32_t first;              /* +0x08 */
+    uint32_t third;              /* +0x0C */
+    uint32_t second;             /* +0x10 */
+    uint32_t fourth;             /* +0x14 */
+} FourWordMessage;
+_Static_assert(offsetof(FourWordMessage, fourth) == 0x14, "FourWordMessage layout");
+
+static void four_word_message_init(uint32_t self, const uint32_t payload[4])
+{
+    FourWordMessage *m = GUEST(FourWordMessage, self);
+    object_229c38_init(GUEST(Object229C38, self), MESSAGE_768F_CRC);
+    m->first = payload[0];
+    m->fourth = payload[3];
+    m->vtable = OBJECT_229C38_VTABLE;
+    m->third = payload[2];
+    m->second = payload[1];
+}
+
+/* Thiscall, ret 16: ecx = the message; four stack arguments. eax = the message. */
+void small_glue_four_word_message_init(void)
+{
+    uint32_t self = g_ecx;
+    const uint32_t payload[4] = { guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3) };
+    four_word_message_init(self, payload);
+    g_eax = self;
+    guest_return(16);
+}
+
+int small_writes_four_word_message(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(FourWordMessage));
+}

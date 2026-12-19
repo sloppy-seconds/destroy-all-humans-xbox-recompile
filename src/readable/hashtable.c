@@ -610,3 +610,127 @@ void hash_glue_live_target_ref(void)
     g_eax = live_target_ref(g_ecx);
     guest_return(0);
 }
+
+/* ---- removing a slot from an open-addressing table that is closed up behind it ----
+ *
+ * A table of power-of-two capacity (the mask is capacity - 1): a key array, then one value
+ * array per kind of value, each capacity long, in one block. An empty slot holds the
+ * table's own empty marker. Probing is linear (back to the previous slot). After a slot
+ * is emptied, the cluster of entries behind it is walked: each entry whose home slot
+ * (hash of its key & mask) does not lie cyclically after the hole moves back into it. */
+typedef struct {
+    uint32_t slots;              /* +0x00  the key array (the value arrays follow it) */
+    int32_t  used;               /* +0x04  entries in use */
+    uint32_t mask;               /* +0x08 */
+} ProbeTable;
+_Static_assert(offsetof(ProbeTable, used) == 0x04, "ProbeTable layout");
+_Static_assert(offsetof(ProbeTable, mask) == 0x08, "ProbeTable layout");
+
+#define PROBE_HASH_MULTIPLIER 0x9E3779B1u   /* 2^32 / golden ratio */
+#define HASH_KEY_SHIFT  4
+
+/* the first slot of the cluster slot i is in: step back until an empty slot, then forward one */
+static uint32_t cluster_start(const uint32_t *keys, uint32_t mask, uint32_t i, uint32_t empty)
+{
+    uint32_t p = (i + mask) & mask;
+    while (keys[p] != empty)
+        p = (p + mask) & mask;
+    return (p + 1u) & mask;
+}
+
+/* does the entry at slot j, with the home slot given, move back into the hole? (the
+ * cyclic range test, written as the original compares, unsigned) */
+static bool entry_moves_back(uint32_t j, uint32_t hole, uint32_t start, uint32_t home)
+{
+    if (j >= start && home > hole)
+        return false;
+    if (j < hole && (home > hole || home <= j))
+        return false;
+    return home <= hole || home >= start;
+}
+
+/* 0x000B9840: empty slot i of a table whose empty marker is 0 and whose home slot is
+ * ((key >> 4) * 0x9E3779B1) & mask; one value array. The cluster start is left in the
+ * argument's slot (kept). Returns the slot where the walk stopped, an empty one. */
+static uint32_t probe_table_remove_shifted(ProbeTable *t, uint32_t i, uint32_t *arg_slot)
+{
+    uint32_t *keys = GUEST(uint32_t, t->slots);
+    uint32_t *values = keys + (t->mask + 1u);
+    uint32_t start, hole = i, j;
+    t->used--;
+    keys[i] = 0;
+    start = cluster_start(keys, t->mask, i, 0);
+    *arg_slot = start;
+    for (j = (i + 1u) & t->mask; keys[j] != 0; j = (j + 1u) & t->mask) {
+        uint32_t home = ((keys[j] >> HASH_KEY_SHIFT) * PROBE_HASH_MULTIPLIER) & t->mask;
+        if (entry_moves_back(j, hole, start, home)) {
+            keys[hole] = keys[j];
+            values[hole] = values[j];
+            keys[j] = 0;
+            hole = j;
+        }
+    }
+    return j;
+}
+
+/* thiscall, one argument (the slot; its slot is scratch); ret 4; eax = where the walk stopped */
+void hash_glue_probe_table_remove_shifted(void)
+{
+    uint32_t arg = g_esp + 4u;
+    g_eax = probe_table_remove_shifted(GUEST(ProbeTable, g_ecx), guest_arg(0), GUEST(uint32_t, arg));
+    guest_return(4);
+}
+
+/* the argument's slot, the count, and the key array and the value array */
+static int probe_table_ranges(GuestRange *out, int max, uint32_t table_va, uint32_t arrays)
+{
+    const ProbeTable *t = GUEST(const ProbeTable, table_va);
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+    n = add_write_range(out, max, n, table_va + (uint32_t)offsetof(ProbeTable, used), sizeof t->used);
+    return add_write_range(out, max, n, t->slots, arrays * (t->mask + 1u) * (uint32_t)sizeof(uint32_t));
+}
+
+int hash_writes_probe_table_remove_shifted(GuestRange *out, int max)
+{
+    return probe_table_ranges(out, max, g_ecx, 2);
+}
+
+/* 0x001A9A60: the same for a table whose empty marker is 0xFFFFFFFF and whose home slot is
+ * the key & mask; two value arrays. */
+#define PROBE_EMPTY_ALL_ONES 0xFFFFFFFFu
+
+static uint32_t probe_table_remove_masked(ProbeTable *t, uint32_t i, uint32_t *arg_slot)
+{
+    uint32_t *keys = GUEST(uint32_t, t->slots);
+    uint32_t *values_a = keys + (t->mask + 1u);
+    uint32_t *values_b = values_a + (t->mask + 1u);
+    uint32_t start, hole = i, j;
+    t->used--;
+    keys[i] = PROBE_EMPTY_ALL_ONES;
+    start = cluster_start(keys, t->mask, i, PROBE_EMPTY_ALL_ONES);
+    *arg_slot = start;
+    for (j = (i + 1u) & t->mask; keys[j] != PROBE_EMPTY_ALL_ONES; j = (j + 1u) & t->mask) {
+        uint32_t home = keys[j] & t->mask;
+        if (entry_moves_back(j, hole, start, home)) {
+            keys[hole] = keys[j];
+            values_a[hole] = values_a[j];
+            values_b[hole] = values_b[j];
+            keys[j] = PROBE_EMPTY_ALL_ONES;
+            hole = j;
+        }
+    }
+    return j;
+}
+
+/* thiscall, one argument (the slot; its slot is scratch); ret 4; eax = where the walk stopped */
+void hash_glue_probe_table_remove_masked(void)
+{
+    uint32_t arg = g_esp + 4u;
+    g_eax = probe_table_remove_masked(GUEST(ProbeTable, g_ecx), guest_arg(0), GUEST(uint32_t, arg));
+    guest_return(4);
+}
+
+int hash_writes_probe_table_remove_masked(GuestRange *out, int max)
+{
+    return probe_table_ranges(out, max, g_ecx, 3);
+}

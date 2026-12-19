@@ -3504,3 +3504,42 @@ int containers_writes_sized_qword_array_erase(GuestRange *out, int max)
                             (uint32_t)p.tail * QWORD_SIZE);
     return n;
 }
+
+/* 0x0008AF50: remove the entry for a key from the owner's sorted pair table (at +0x3A4C).
+ * Look the key up as 0x0008AD10 does; when it is there, erase that one 8-byte entry (the
+ * tail moves down, the count drops by one). Returns whether an entry was removed, and the
+ * new count then. The search leaves the entry's address in the argument's own slot (kept). */
+static bool sorted_pair_table_erase(uint32_t table_va, uint32_t key, uint32_t key_local,
+                                    uint32_t result_slot, uint32_t *remaining)
+{
+    uint32_t entry = sorted_pair_table_find(table_va, key, key_local, result_slot);
+    if (entry == 0)
+        return false;
+    *remaining = sized_qword_array_erase(GUEST(SizedArray, table_va), entry, entry + (uint32_t)sizeof(KeyValue));
+    return true;
+}
+
+/* thiscall, one argument (the key); ret 4. eax is the new count when an entry went, else
+ * what the search left in the argument's slot (the end of the entries). The search's key
+ * local and the callees' frames sit where the original's did. */
+void containers_glue_sorted_pair_table_erase(void)
+{
+    uint32_t entry = g_esp, owner = g_ecx, key = guest_arg(0), remaining = 0;
+    bool erased;
+    g_esp = entry - 0x14u;
+    erased = sorted_pair_table_erase(owner + (uint32_t)offsetof(OwnerOfPairTable, table), key,
+                                     entry - 0x10u, entry + 4u, &remaining);
+    g_esp = entry;
+    g_eax = erased ? remaining : GUEST_U32(entry + 4u);
+    guest_return(4);
+}
+
+/* the argument's slot, the count, and every entry (the tail that moves is part of them) */
+int containers_writes_sorted_pair_table_erase(GuestRange *out, int max)
+{
+    uint32_t table_va = g_ecx + (uint32_t)offsetof(OwnerOfPairTable, table);
+    const SortedPairTable *table = GUEST(const SortedPairTable, table_va);
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+    n = add_write_range(out, max, n, table_va + (uint32_t)offsetof(SortedPairTable, count), sizeof(uint32_t));
+    return add_write_range(out, max, n, table->entries, table->count * (uint32_t)sizeof(KeyValue));
+}

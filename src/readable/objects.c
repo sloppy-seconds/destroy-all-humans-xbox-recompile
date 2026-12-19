@@ -3051,3 +3051,70 @@ int objects_writes_linked_node_attach(GuestRange *out, int max)
     }
     return n;
 }
+
+/* 0x000E2910: find a node of a tree by its key. Walks the tree below `root` in pre-order
+ * (the root itself is stepped off first, not compared) and returns the first node whose
+ * key (+0x04) is the one asked for, or 0. The walk's iterator and depth are locals. */
+typedef struct { uint32_t unknown_0x00; uint32_t key; } KeyedTreeNode;   /* +0x04 */
+
+static uint32_t tree_find_by_key(uint32_t root, uint32_t key)
+{
+    uint32_t iterator = root;
+    int32_t depth = 0;
+    tree_preorder_next(root, &iterator, &depth);
+    while (iterator != 0) {
+        if (GUEST(const KeyedTreeNode, iterator)->key == key)
+            return iterator;
+        tree_preorder_next(root, &iterator, &depth);
+    }
+    return 0;
+}
+
+/* thiscall, one argument (the key); ret 4; eax = the node or 0. Writes only its own locals. */
+void objects_glue_tree_find_by_key(void)
+{
+    uint32_t root = g_ecx;
+    g_eax = tree_find_by_key(root, guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x0003BF90: construct an object from one argument (its first word); a zero byte at +0x04,
+ * a sub-object at +0x08 (0x000CFB50), zeroes in the fields after it except two counters
+ * at +0x30 and +0x34 that start at 1. Returns the object. */
+typedef struct {
+    uint32_t first;              /* +0x00 */
+    uint8_t  flag_0x04;
+    uint8_t  unknown_0x05[3];
+    Object232A14 sub;            /* +0x08 */
+    uint32_t zero_0x10[8];       /* +0x10 .. +0x2C */
+    uint32_t count_0x30, count_0x34;
+    uint32_t zero_0x38[8];       /* +0x38 .. +0x54 */
+} CountedObject;
+_Static_assert(offsetof(CountedObject, sub) == 0x08, "CountedObject layout");
+_Static_assert(offsetof(CountedObject, count_0x30) == 0x30, "CountedObject layout");
+_Static_assert(sizeof(CountedObject) == 0x58, "CountedObject layout");
+
+static void construct_counted_object(CountedObject *o, uint32_t first)
+{
+    o->first = first;
+    o->flag_0x04 = 0;
+    construct_232a14(&o->sub);
+    memset(o->zero_0x10, 0, sizeof o->zero_0x10);
+    o->count_0x30 = 1;
+    o->count_0x34 = 1;
+    memset(o->zero_0x38, 0, sizeof o->zero_0x38);
+}
+
+/* thiscall, one argument; ret 4; eax = the object */
+void objects_glue_construct_counted_object(void)
+{
+    uint32_t self = g_ecx;
+    construct_counted_object(GUEST(CountedObject, self), guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int objects_writes_construct_counted_object(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(CountedObject));
+}
