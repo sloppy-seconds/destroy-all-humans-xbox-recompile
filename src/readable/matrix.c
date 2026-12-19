@@ -1949,3 +1949,86 @@ int matrix_writes_plane_set_rebuild(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlaneSet, plane_count), sizeof(uint32_t));
     return add_write_range(out, max, n, o->planes, PLANE_COUNT * (uint32_t)sizeof(PlaneRecord));
 }
+
+/* 0x000E1730: copy a 4x4 matrix, scaling its upper-left 3x3 by a factor (rows 0-2, columns
+ * 0-2: dst = src * scale, single precision); every other element is copied as it is. ecx =
+ * the destination, edx = the source, one argument: the scale. Returns the last word the
+ * routine reads from the source's fourth row before the final one (src[3][2], as bits). */
+enum { SCALED_ROWS = 3, SCALED_COLUMNS = 3, MATRIX_SIDE = 4 };
+
+static uint32_t matrix_copy_scaling_3x3(Mat4 *dst, const Mat4 *src, float scale)
+{
+    uint32_t last_word = 0;
+    for (int r = 0; r < MATRIX_SIDE; r++) {
+        for (int c = 0; c < MATRIX_SIDE; c++) {
+            if (r < SCALED_ROWS && c < SCALED_COLUMNS)
+                dst->m[r][c] = src->m[r][c] * scale;
+            else
+                memcpy(&dst->m[r][c], &src->m[r][c], sizeof(float));
+        }
+    }
+    memcpy(&last_word, &src->m[MATRIX_SIDE - 1][MATRIX_SIDE - 2], sizeof last_word);
+    return last_word;
+}
+
+/* custom convention: ecx = destination, edx = source, one stack argument (the scale, a float
+ * by value); ret 4 */
+void matrix_glue_copy_scaling_3x3(void)
+{
+    uint32_t dst = g_ecx, src = g_edx, scale_bits = guest_arg(0);
+    float scale;
+    memcpy(&scale, &scale_bits, sizeof scale);
+    g_eax = matrix_copy_scaling_3x3(GUEST(Mat4, dst), GUEST(const Mat4, src), scale);
+    guest_return(4);
+}
+
+int matrix_writes_copy_scaling_3x3(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Mat4));
+}
+
+/* 0x001A6380: the world box of a point with an extent. The half size of each lane is
+ *   (|row0 * extent.x| + |row1 * extent.y|) + (|row2 * extent.z| + margin)
+ * (the rows of the matrix, lane by lane), the centre is the point through the matrix,
+ *   (row0 * x + row1 * y) + (row2 * z + row3),
+ * and the box is {centre - half, centre + half}. The half size is stored first (min as its
+ * negation, max), then the centre is read and added (kept: a point inside the output would
+ * see the half size). */
+static void world_box_of_extent_and_point(const Mat4 *M, const Quat *extent, const Quat *point,
+                                          float margin, Bounds4 *out)
+{
+    float half[4], neg_half[4], centre[4], lo[4], hi[4];
+    for (int c = 0; c < 4; c++) {
+        half[c] = (fabsf(M->m[0][c] * extent->x) + fabsf(M->m[1][c] * extent->y))
+                  + (fabsf(M->m[2][c] * extent->z) + margin);
+        neg_half[c] = -half[c];
+    }
+    store4(&out->max, half);
+    store4(&out->min, neg_half);
+    for (int c = 0; c < 4; c++)
+        centre[c] = (M->m[0][c] * point->x + M->m[1][c] * point->y) + (M->m[2][c] * point->z + M->m[3][c]);
+    hi[0] = out->max.x + centre[0]; hi[1] = out->max.y + centre[1];
+    hi[2] = out->max.z + centre[2]; hi[3] = out->max.w + centre[3];
+    store4(&out->max, hi);
+    lo[0] = out->min.x + centre[0]; lo[1] = out->min.y + centre[1];
+    lo[2] = out->min.z + centre[2]; lo[3] = out->min.w + centre[3];
+    store4(&out->min, lo);
+}
+
+/* cdecl, (matrix, extent, point, margin as a float by value, out); ret. eax is the matrix
+ * pointer (the first argument, loaded and never replaced). */
+void matrix_glue_world_box_of_extent_and_point(void)
+{
+    uint32_t margin_bits = guest_arg(3);
+    float margin;
+    memcpy(&margin, &margin_bits, sizeof margin);
+    g_eax = guest_arg(0);
+    world_box_of_extent_and_point(GUEST(const Mat4, guest_arg(0)), GUEST(const Quat, guest_arg(1)),
+                                  GUEST(const Quat, guest_arg(2)), margin, GUEST(Bounds4, guest_arg(4)));
+    guest_return(0);
+}
+
+int matrix_writes_world_box_of_extent_and_point(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(4), sizeof(Bounds4));
+}

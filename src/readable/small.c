@@ -1972,3 +1972,131 @@ void small_glue_part_plus_owner_sum(void)
     guest_return_st0(part_plus_owner_sum(g_ecx));
     guest_return(0);
 }
+
+/* ---------------------------------------------------------------- batch: accessors and forwarders */
+
+/* 0x00060260: the word at +0x128 of the object (what it is: not yet known). */
+typedef struct { uint8_t unknown_0x00[0x128]; uint32_t field_0x128; } HasField128;
+_Static_assert(offsetof(HasField128, field_0x128) == 0x128, "HasField128 layout");
+
+static uint32_t field_0x128_of(const HasField128 *o) { return o->field_0x128; }
+
+void small_glue_field_0x128(void)
+{
+    g_eax = field_0x128_of(GUEST(const HasField128, g_ecx));
+    guest_return(0);
+}
+
+/* 0x00029A00: the word at +4 of the object. */
+typedef struct { uint32_t unknown_0x00; uint32_t field_0x04; } HasField04Word;
+
+static uint32_t field_0x04_word_of(const HasField04Word *o) { return o->field_0x04; }
+
+void small_glue_field_0x04_word(void)
+{
+    g_eax = field_0x04_word_of(GUEST(const HasField04Word, g_ecx));
+    guest_return(0);
+}
+
+/* 0x000508A0: the byte at +0xC4 of the object. */
+typedef struct { uint8_t unknown_0x00[0xC4]; uint8_t field_0xC4; } HasByteC4;
+_Static_assert(offsetof(HasByteC4, field_0xC4) == 0xC4, "HasByteC4 layout");
+
+static uint8_t byte_c4_of(const HasByteC4 *o) { return o->field_0xC4; }
+
+/* thiscall; the result is in al, the rest of eax is the caller's (a byte move) */
+void small_glue_byte_c4(void)
+{
+    uint8_t value = byte_c4_of(GUEST(const HasByteC4, g_ecx));
+    g_eax = (g_eax & ~0xFFu) | value;
+    guest_return(0);
+}
+
+/* 0x0004F540: always false. */
+static bool always_false(void) { return false; }
+
+/* the result is in al (cleared), the rest of eax is the caller's */
+void small_glue_always_false(void)
+{
+    g_eax = (g_eax & ~0xFFu) | (always_false() ? 1u : 0u);
+    guest_return(0);
+}
+
+/* 0x00076DB0: the address of the sub-object embedded at +0x70. */
+typedef struct { uint8_t unknown_0x00[0x70]; uint8_t sub_object[1]; } HasSubObject70;
+_Static_assert(offsetof(HasSubObject70, sub_object) == 0x70, "HasSubObject70 layout");
+
+static uint32_t sub_object_70_address(uint32_t self)
+{
+    return self + (uint32_t)offsetof(HasSubObject70, sub_object);
+}
+
+void small_glue_sub_object_70_address(void)
+{
+    g_eax = sub_object_70_address(g_ecx);
+    guest_return(0);
+}
+
+/* 0x00012040: the first word of the object that has this sub-object embedded at +0x98
+ * (ecx points at the sub-object). */
+typedef struct { uint32_t first; uint8_t unknown_0x04[0x94]; uint8_t sub_object[1]; } HasSubObject98;
+_Static_assert(offsetof(HasSubObject98, sub_object) == 0x98, "HasSubObject98 layout");
+
+static uint32_t owner_of_sub_98_first_word(uint32_t sub_object)
+{
+    return GUEST(const HasSubObject98, sub_object - (uint32_t)offsetof(HasSubObject98, sub_object))->first;
+}
+
+void small_glue_owner_of_sub_98_first_word(void)
+{
+    g_eax = owner_of_sub_98_first_word(g_ecx);
+    guest_return(0);
+}
+
+/* 0x0003C650: a tail jump to the empty method 0x00029B30 (it returns nothing; the result
+ * register is the caller's, left alone). */
+#define EMPTY_METHOD_VA 0x00029B30u
+
+static void forward_to_empty_method(uint32_t self)
+{
+    guest_thiscall(EMPTY_METHOD_VA, self, 0, NULL);
+}
+
+void small_glue_forward_to_empty_method(void)
+{
+    forward_to_empty_method(g_ecx);
+    guest_return(0);
+}
+
+/* 0x0007D430: a tail jump to 0x00128B20 (child_24_has_8: does the object at +0x24 have a
+ * word at +8), whose result it returns. */
+#define CHILD_24_HAS_8_VA 0x00128B20u
+
+static uint32_t forward_to_child_24_has_8(uint32_t self)
+{
+    return guest_thiscall(CHILD_24_HAS_8_VA, self, 0, NULL);
+}
+
+void small_glue_forward_to_child_24_has_8(void)
+{
+    g_eax = forward_to_child_24_has_8(g_ecx);
+    guest_return(0);
+}
+
+/* 0x000122C0: the object that has this sub-object embedded at +0xBC: step back to it and
+ * ask 0x0004F510 (returns its own this). */
+#define SELF_METHOD_VA 0x0004F510u
+
+typedef struct { uint8_t unknown_0x00[0xBC]; uint8_t sub_object[1]; } HasSubObjectBC;
+_Static_assert(offsetof(HasSubObjectBC, sub_object) == 0xBC, "HasSubObjectBC layout");
+
+static uint32_t owner_of_sub_bc(uint32_t sub_object)
+{
+    return guest_thiscall(SELF_METHOD_VA, sub_object - (uint32_t)offsetof(HasSubObjectBC, sub_object), 0, NULL);
+}
+
+void small_glue_owner_of_sub_bc(void)
+{
+    g_eax = owner_of_sub_bc(g_ecx);
+    guest_return(0);
+}

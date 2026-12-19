@@ -456,3 +456,54 @@ int view_writes_pair_record_weighted(GuestRange *out, int max)
     n = add_write_range(out, max, n, l->head, sizeof(PairRecord));
     return add_write_range(out, max, n, l->write_position, sizeof(DrawRecord4100A));
 }
+
+/* 0x001A00C0 / 0x001A0110: append a three-word record (a fixed tag, then two caller values)
+ * to a command buffer: the buffer keeps the words in an array (+0xC8) and how many are used
+ * (+0xC4); the used count moves on by three. Returns the used count from before. No bounds
+ * check (kept). The two routines differ only in the tag. What the commands are for is not
+ * yet known. */
+#define COMMAND_TAG_C9FCFE2A 0xC9FCFE2Au
+#define COMMAND_TAG_571FF221 0x571FF221u
+
+typedef struct { uint32_t tag, value_a, value_b; } CommandRecord;
+
+typedef struct {
+    uint8_t  unknown_0x00[0xC4];
+    uint32_t used;               /* +0xC4  words used */
+    uint32_t words;              /* +0xC8  -> the word array */
+} CommandBuffer;
+_Static_assert(offsetof(CommandBuffer, used) == 0xC4, "CommandBuffer layout");
+_Static_assert(offsetof(CommandBuffer, words) == 0xC8, "CommandBuffer layout");
+
+static uint32_t command_append(CommandBuffer *buffer, uint32_t tag, uint32_t value_a, uint32_t value_b)
+{
+    uint32_t used = buffer->used;
+    CommandRecord *record = GUEST(CommandRecord, buffer->words + used * (uint32_t)sizeof(uint32_t));
+
+    record->tag = tag;
+    record->value_a = value_a;
+    record->value_b = value_b;
+    buffer->used = used + (uint32_t)(sizeof(CommandRecord) / sizeof(uint32_t));
+    return used;
+}
+
+/* thiscall, (value_a, value_b); ret 8; eax = the used count before */
+void view_glue_command_append_c9fcfe2a(void)
+{
+    g_eax = command_append(GUEST(CommandBuffer, g_ecx), COMMAND_TAG_C9FCFE2A, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+void view_glue_command_append_571ff221(void)
+{
+    g_eax = command_append(GUEST(CommandBuffer, g_ecx), COMMAND_TAG_571FF221, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int view_writes_command_append(GuestRange *out, int max)
+{
+    const CommandBuffer *buffer = GUEST(const CommandBuffer, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(CommandBuffer, used), sizeof(uint32_t));
+    return add_write_range(out, max, n, buffer->words + buffer->used * (uint32_t)sizeof(uint32_t),
+                           sizeof(CommandRecord));
+}

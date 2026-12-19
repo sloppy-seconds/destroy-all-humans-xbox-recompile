@@ -2018,3 +2018,181 @@ int objects_writes_setup_find_id(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, guest_arg(1), sizeof(uint32_t));
     return add_write_range(out, max, n, guest_arg(2), sizeof(uint32_t));
 }
+
+/* ---------------------------------------------------------------- element lists of a source */
+
+/* 0x00108070 / 0x001080D0: how many elements a source has, and element `index` (the same
+ * lookup the tint routine above calls). A source (ecx) keeps its owner at +0 and a fallback
+ * store at +0x28. The owner has a selector (+0x18) and a store (+0x1C). When the selector
+ * (or the one it wraps, kind 7, at +0x20) is of kind 0, the elements are the owner store's:
+ * its list, or for a wrapped selector the list of the store it points to (+0x40). The list
+ * keeps the element array at +0x40 and the count at +0x44. Otherwise the fallback store's
+ * array (+0x84) and count (+0x88) are used; with no fallback the answer is 0. (The original
+ * tests the selector's kind a second time; it cannot differ.) */
+#define SELECTOR_KIND_WRAPPER 7u
+
+typedef struct { uint32_t owner; uint8_t unknown_0x04[0x24]; uint32_t fallback; } ElementSource;   /* +0x28 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t selector; uint32_t store; } ElementOwner;     /* +0x18 */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t kind; uint8_t unknown_0x14[0xC]; uint32_t wrapped; } ElementSelector;
+typedef struct { uint8_t unknown_0x00[0x40]; uint32_t elements; uint32_t count; } ElementList;       /* +0x40 */
+typedef struct { uint8_t unknown_0x00[0x84]; uint32_t elements; uint32_t count; } FallbackElements;   /* +0x84 */
+_Static_assert(offsetof(ElementSource, fallback) == 0x28, "ElementSource layout");
+_Static_assert(offsetof(ElementOwner, store) == 0x1C, "ElementOwner layout");
+_Static_assert(offsetof(ElementSelector, wrapped) == 0x20, "ElementSelector layout");
+_Static_assert(offsetof(ElementList, count) == 0x44, "ElementList layout");
+_Static_assert(offsetof(FallbackElements, count) == 0x88, "FallbackElements layout");
+
+/* Where the source's element array pointer and count live, as guest addresses; false when
+ * it has none. */
+static bool source_element_fields(uint32_t source_va, uint32_t *elements_slot, uint32_t *count_slot)
+{
+    const ElementSource *source = GUEST(const ElementSource, source_va);
+    const ElementOwner *owner = GUEST(const ElementOwner, source->owner);
+
+    if (owner->selector) {
+        const ElementSelector *selector = GUEST(const ElementSelector, owner->selector);
+        const ElementSelector *inner = selector;
+        if (selector->kind == SELECTOR_KIND_WRAPPER)
+            inner = GUEST(const ElementSelector, selector->wrapped);
+        if (inner && inner->kind == 0) {
+            uint32_t list_va = owner->store;
+            if (selector->kind == SELECTOR_KIND_WRAPPER)
+                list_va = GUEST(const ElementList, owner->store)->elements;
+            *elements_slot = list_va + (uint32_t)offsetof(ElementList, elements);
+            *count_slot = list_va + (uint32_t)offsetof(ElementList, count);
+            return true;
+        }
+    }
+    if (!source->fallback)
+        return false;
+    *elements_slot = source->fallback + (uint32_t)offsetof(FallbackElements, elements);
+    *count_slot = source->fallback + (uint32_t)offsetof(FallbackElements, count);
+    return true;
+}
+
+static uint32_t source_element_count(uint32_t source_va)
+{
+    uint32_t elements_slot, count_slot;
+    if (!source_element_fields(source_va, &elements_slot, &count_slot))
+        return 0;
+    return GUEST_U32(count_slot);
+}
+
+static uint32_t source_element_at(uint32_t source_va, uint32_t index)
+{
+    uint32_t elements_slot, count_slot;
+    if (!source_element_fields(source_va, &elements_slot, &count_slot))
+        return 0;
+    return GUEST_U32(GUEST_U32(elements_slot) + index * (uint32_t)sizeof(uint32_t));
+}
+
+/* thiscall, no arguments; eax = the count */
+void objects_glue_source_element_count(void)
+{
+    g_eax = source_element_count(g_ecx);
+    guest_return(0);
+}
+
+/* thiscall, (index); ret 4; eax = the element */
+void objects_glue_source_element_at(void)
+{
+    g_eax = source_element_at(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* ---------------------------------------------------------------- moving a group */
+
+/* 0x0011AB50: place a group of objects: store a position (3 words, argument 0) at +0xE0 and
+ * an orientation (4 words, argument 1) at +0xEC, mark the group changed (flags +0x110 |= 3),
+ * and give the same position (+0x40) and orientation (+0x60) to every object of every list
+ * of the group. The group keeps its lists as an array (+0xD0, count at +0xC8); a list keeps
+ * the head of its nodes (+0x1C) and a walk cursor (+0x20) that ends at 0. A node is {object,
+ * next}; an object that is 0 is skipped. Returns the number of lists. */
+typedef struct { float x, y, z, w; } Orientation4;
+typedef struct { uint32_t object; uint32_t next; } ObjectNode;
+
+typedef struct {
+    uint8_t      unknown_0x00[0x40];
+    Vec3         position;       /* +0x40 */
+    uint8_t      unknown_0x4C[0x14];
+    Orientation4 orientation;    /* +0x60 */
+} PlacedObject;
+_Static_assert(offsetof(PlacedObject, orientation) == 0x60, "PlacedObject layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t head;               /* +0x1C */
+    uint32_t cursor;             /* +0x20 */
+} ObjectList;
+_Static_assert(offsetof(ObjectList, cursor) == 0x20, "ObjectList layout");
+
+typedef struct {
+    uint8_t      unknown_0x00[0xC8];
+    int32_t      list_count;     /* +0xC8 */
+    uint8_t      unknown_0xCC[4];
+    uint32_t     lists;          /* +0xD0  -> uint32_t[list_count], each an ObjectList */
+    uint8_t      unknown_0xD4[0xC];
+    Vec3         position;       /* +0xE0 */
+    Orientation4 orientation;    /* +0xEC */
+    uint8_t      unknown_0xFC[0x14];
+    uint32_t     flags;          /* +0x110 */
+} ObjectGroup;
+_Static_assert(offsetof(ObjectGroup, lists) == 0xD0, "ObjectGroup layout");
+_Static_assert(offsetof(ObjectGroup, orientation) == 0xEC, "ObjectGroup layout");
+_Static_assert(offsetof(ObjectGroup, flags) == 0x110, "ObjectGroup layout");
+
+#define GROUP_PLACED_FLAGS 3u
+
+static uint32_t object_group_place(ObjectGroup *group, const Vec3 *position, const Orientation4 *orientation)
+{
+    group->position = *position;
+    group->orientation = *orientation;
+    group->flags |= GROUP_PLACED_FLAGS;
+    for (int32_t i = 0; i < group->list_count; i++) {
+        ObjectList *list = GUEST(ObjectList, GUEST(const uint32_t, group->lists)[i]);
+        list->cursor = list->head;
+        while (list->cursor) {
+            const ObjectNode *node = GUEST(const ObjectNode, list->cursor);
+            if (node->object) {
+                PlacedObject *object = GUEST(PlacedObject, node->object);
+                object->position = *position;
+                object->orientation = *orientation;
+            }
+            list->cursor = GUEST(const ObjectNode, list->cursor)->next;
+        }
+    }
+    return (uint32_t)group->list_count;
+}
+
+/* thiscall, (position, orientation); ret 8; eax = the list count */
+void objects_glue_object_group_place(void)
+{
+    g_eax = object_group_place(GUEST(ObjectGroup, g_ecx), GUEST(const Vec3, guest_arg(0)),
+                               GUEST(const Orientation4, guest_arg(1)));
+    guest_return(8);
+}
+
+int objects_writes_object_group_place(GuestRange *out, int max)
+{
+    const ObjectGroup *group = GUEST(const ObjectGroup, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ObjectGroup, position),
+                            sizeof group->position + sizeof group->orientation);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ObjectGroup, flags), sizeof group->flags);
+    for (int32_t i = 0; i < group->list_count && n >= 0; i++) {
+        uint32_t list_va = GUEST(const uint32_t, group->lists)[i];
+        const ObjectList *list = GUEST(const ObjectList, list_va);
+        uint32_t node_va = list->head;
+        n = add_write_range(out, max, n, list_va + (uint32_t)offsetof(ObjectList, cursor), sizeof(uint32_t));
+        while (node_va && n >= 0) {
+            const ObjectNode *node = GUEST(const ObjectNode, node_va);
+            if (node->object) {
+                n = add_write_range(out, max, n, node->object + (uint32_t)offsetof(PlacedObject, position),
+                                    sizeof(Vec3));
+                n = add_write_range(out, max, n, node->object + (uint32_t)offsetof(PlacedObject, orientation),
+                                    sizeof(Orientation4));
+            }
+            node_va = node->next;
+        }
+    }
+    return n;
+}

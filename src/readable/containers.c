@@ -2822,3 +2822,46 @@ int containers_writes_inline_array_pop_back(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
 }
+
+/* ---------------------------------------------------------------- binary search in a table of pairs */
+
+/* 0x0010BCB0: binary search of a table (a count, then 8-byte entries) sorted by an unsigned
+ * key held at `key_offset` inside each entry. The entry found is reported by its address
+ * (the entry's start, without the key offset: kept); when the key is not there the address
+ * past the last entry is reported. The middle is (low + high) / 2, rounding toward zero. */
+typedef struct { uint32_t first, second; } SearchEntry;
+typedef struct {
+    uint32_t    count;
+    SearchEntry entries[1];      /* count of them */
+} SearchTable;
+_Static_assert(offsetof(SearchTable, entries) == 4, "SearchTable layout");
+
+static uint32_t search_table_find(uint32_t table_va, uint32_t key, uint32_t key_offset)
+{
+    const SearchTable *table = GUEST(const SearchTable, table_va);
+    uint32_t entries = table_va + (uint32_t)offsetof(SearchTable, entries);
+    int32_t low = 0, high = (int32_t)(table->count - 1u);
+
+    while (low <= high) {
+        int32_t middle = (int32_t)((uint32_t)low + (uint32_t)high) / 2;
+        uint32_t entry = entries + (uint32_t)middle * (uint32_t)sizeof(SearchEntry);
+        uint32_t entry_key = GUEST_U32(entry + key_offset);
+        if (entry_key > key)
+            high = middle - 1;
+        else if (entry_key < key)
+            low = middle + 1;
+        else
+            return entry;
+    }
+    return entries + table->count * (uint32_t)sizeof(SearchEntry);
+}
+
+/* thiscall, (result slot, key by pointer, key offset); ret 12; the result slot gets the
+ * address, eax = the result slot */
+void containers_glue_search_table_find(void)
+{
+    uint32_t out = guest_arg(0);
+    GUEST_U32(out) = search_table_find(g_ecx, GUEST_U32(guest_arg(1)), guest_arg(2));
+    g_eax = out;
+    guest_return(12);
+}

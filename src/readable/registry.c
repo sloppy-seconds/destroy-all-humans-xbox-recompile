@@ -1906,6 +1906,27 @@ void sub_000F2C30(void); void objects_glue_grid_collect_objects(void); int objec
 void sub_000D9120(void); void lists_glue_chain_radix_sort(void); int lists_writes_chain_radix_sort(GuestRange *, int);
 void sub_001720E0(void); void matrix_glue_point_plane_from_points(void); int matrix_writes_point_plane_from_points(GuestRange *, int);
 
+void sub_000E1730(void); void matrix_glue_copy_scaling_3x3(void); int matrix_writes_copy_scaling_3x3(GuestRange *, int);
+void sub_00060260(void); void small_glue_field_0x128(void);
+void sub_0003C650(void); void small_glue_forward_to_empty_method(void);
+void sub_001A6380(void); void matrix_glue_world_box_of_extent_and_point(void); int matrix_writes_world_box_of_extent_and_point(GuestRange *, int);
+void sub_001A00C0(void); void view_glue_command_append_c9fcfe2a(void); int view_writes_command_append(GuestRange *, int);
+void sub_001A0110(void); void view_glue_command_append_571ff221(void);
+void sub_00108070(void); void objects_glue_source_element_count(void);
+void sub_001080D0(void); void objects_glue_source_element_at(void);
+void sub_0007D430(void); void small_glue_forward_to_child_24_has_8(void);
+void sub_00076DB0(void); void small_glue_sub_object_70_address(void);
+void sub_000FD1D0(void); void hash_glue_table_owner_b0_get_value(void);
+void sub_000D7040(void); void geometry_glue_sphere_touches_oriented_box(void);
+void sub_0004F540(void); void small_glue_always_false(void);
+void sub_000508A0(void); void small_glue_byte_c4(void);
+void sub_00029A00(void); void small_glue_field_0x04_word(void);
+void sub_000122C0(void); void small_glue_owner_of_sub_bc(void);
+void sub_0011AB50(void); void objects_glue_object_group_place(void); int objects_writes_object_group_place(GuestRange *, int);
+void sub_000F4700(void); void geometry_glue_spread_diagonals(void); int geometry_writes_spread_diagonals(GuestRange *, int);
+void sub_0010BCB0(void); void containers_glue_search_table_find(void);
+void sub_00012040(void); void small_glue_owner_of_sub_98_first_word(void);
+
 static const ReadableRoutine k_routines[] = {
     { 0x000D54A0u, "string_crc",         sub_000D54A0, strcrc_glue,             RET_INT,  strcrc_writes },
     { 0x00136220u, "string_class_mask", sub_00136220, containers_glue_string_class_mask, RET_INT, small_writes_none },
@@ -2852,6 +2873,26 @@ static const ReadableRoutine k_routines[] = {
     { 0x00086540u, "tint_parts_from_element", sub_00086540, objects_glue_tint_parts_from_element, RET_VOID, objects_writes_tint_parts_from_element },
     { 0x00172430u, "plane_set_rebuild", sub_00172430, matrix_glue_plane_set_rebuild, RET_VOID, matrix_writes_plane_set_rebuild },
     { 0x0007E490u, "part_plus_owner_sum", sub_0007E490, small_glue_part_plus_owner_sum, RET_ST0, small_writes_none },
+    { 0x000E1730u, "copy_scaling_3x3", sub_000E1730, matrix_glue_copy_scaling_3x3, RET_INT, matrix_writes_copy_scaling_3x3 },
+    { 0x00060260u, "field_0x128", sub_00060260, small_glue_field_0x128, RET_INT, small_writes_none },
+    { 0x0003C650u, "forward_to_empty_method", sub_0003C650, small_glue_forward_to_empty_method, RET_INT, small_writes_none },
+    { 0x001A6380u, "world_box_of_extent_and_point", sub_001A6380, matrix_glue_world_box_of_extent_and_point, RET_INT, matrix_writes_world_box_of_extent_and_point },
+    { 0x001A00C0u, "command_append_c9fcfe2a", sub_001A00C0, view_glue_command_append_c9fcfe2a, RET_INT, view_writes_command_append },
+    { 0x001A0110u, "command_append_571ff221", sub_001A0110, view_glue_command_append_571ff221, RET_INT, view_writes_command_append },
+    { 0x00108070u, "source_element_count", sub_00108070, objects_glue_source_element_count, RET_INT, small_writes_none },
+    { 0x001080D0u, "source_element_at", sub_001080D0, objects_glue_source_element_at, RET_INT, small_writes_none },
+    { 0x0007D430u, "forward_to_child_24_has_8", sub_0007D430, small_glue_forward_to_child_24_has_8, RET_INT, small_writes_none },
+    { 0x00076DB0u, "sub_object_70_address", sub_00076DB0, small_glue_sub_object_70_address, RET_INT, small_writes_none },
+    { 0x000FD1D0u, "table_owner_b0_get_value", sub_000FD1D0, hash_glue_table_owner_b0_get_value, RET_INT, small_writes_none },
+    { 0x000D7040u, "sphere_touches_oriented_box", sub_000D7040, geometry_glue_sphere_touches_oriented_box, RET_AL, small_writes_none },
+    { 0x0004F540u, "always_false", sub_0004F540, small_glue_always_false, RET_INT, small_writes_none },
+    { 0x000508A0u, "byte_c4", sub_000508A0, small_glue_byte_c4, RET_INT, small_writes_none },
+    { 0x00029A00u, "field_0x04_word", sub_00029A00, small_glue_field_0x04_word, RET_INT, small_writes_none },
+    { 0x000122C0u, "owner_of_sub_bc", sub_000122C0, small_glue_owner_of_sub_bc, RET_INT, small_writes_none },
+    { 0x0011AB50u, "object_group_place", sub_0011AB50, objects_glue_object_group_place, RET_INT, objects_writes_object_group_place },
+    { 0x000F4700u, "spread_diagonals", sub_000F4700, geometry_glue_spread_diagonals, RET_INT, geometry_writes_spread_diagonals },
+    { 0x0010BCB0u, "search_table_find", sub_0010BCB0, containers_glue_search_table_find, RET_INT, containers_writes_arg0_word },
+    { 0x00012040u, "owner_of_sub_98_first_word", sub_00012040, small_glue_owner_of_sub_98_first_word, RET_INT, small_writes_none },
 };
 #define N_ROUTINES ((int)(sizeof k_routines / sizeof k_routines[0]))
 

@@ -362,3 +362,24 @@ int hash_writes_key_allocator_next(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(KeyAllocator, cursor), sizeof(int32_t));
 }
+
+/* 0x000FD1D0: the value stored under a key in the hash table that sits at +0xB0 of an object
+ * (its class is not known yet), or 0 when the key is absent. */
+typedef struct {
+    uint8_t   unknown_0x00[0xB0];
+    HashTable table;             /* +0xB0 */
+} TableOwnerB0;
+_Static_assert(offsetof(TableOwnerB0, table) == 0xB0, "TableOwnerB0 layout");
+
+static uint32_t table_owner_b0_get_value(uint32_t self, uint32_t key)
+{
+    return hash_get_value(&GUEST(const TableOwnerB0, self)->table, key);
+}
+
+/* thiscall, (key by value); ret 4. The original passes the key to hash_find by the address
+ * of its own argument slot and does not store to it. */
+void hash_glue_table_owner_b0_get_value(void)
+{
+    g_eax = table_owner_b0_get_value(g_ecx, guest_arg(0));
+    guest_return(4);
+}

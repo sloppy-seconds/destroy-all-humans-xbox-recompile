@@ -1438,3 +1438,108 @@ int geometry_writes_spheres_touching_region(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_esp + 8u, sizeof(uint32_t));
     return add_write_range(out, max, n, guest_arg(1), sizeof(SphereFound));
 }
+
+/* 0x000D7040: does a sphere touch an oriented box (the box of oriented_box_set)? The sphere's
+ * centre, relative to the box centre, is taken onto the box's three axes (row k of the
+ * rotation dotted with it, summed z, then y, then x); on each axis the part of that distance
+ * beyond the half extent, if any, is squared and added up, and the sphere touches when the
+ * total never exceeds radius * radius (checked after every axis, so it stops at the first
+ * axis that goes over). All single precision. Returns true or false (al). */
+typedef struct { float centre[3]; float radius; } QuerySphere;
+
+enum { BOX_AXES = 3 };
+
+static float bits_as_float(uint32_t bits)
+{
+    float f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+static bool sphere_touches_oriented_box(const QuerySphere *sphere, const OrientedBox *box)
+{
+    float rel[BOX_AXES], local[BOX_AXES];
+    float radius_sq = sphere->radius * sphere->radius;
+    float excess_sq = 0.0f;
+
+    for (int i = 0; i < BOX_AXES; i++)
+        rel[i] = sphere->centre[i] - bits_as_float(box->row[i].centre);
+    for (int k = 0; k < BOX_AXES; k++)
+        local[k] = (box->row[k].rotation[2] * rel[2] + box->row[k].rotation[1] * rel[1])
+                   + box->row[k].rotation[0] * rel[0];
+    for (int k = 0; k < BOX_AXES; k++) {
+        float extent = box->half_extent[k];
+        if ((0.0f - extent) > local[k])
+            excess_sq = (local[k] + extent) * (local[k] + extent) + excess_sq;
+        else if (local[k] > extent)
+            excess_sq = (local[k] - extent) * (local[k] - extent) + excess_sq;
+        if (excess_sq > radius_sq)
+            return false;
+    }
+    return true;
+}
+
+/* custom convention: ecx = the sphere, edx = the box; ret; the result is in al (the rest of
+ * eax is the original's residue, not read by the caller) */
+void geometry_glue_sphere_touches_oriented_box(void)
+{
+    bool touches = sphere_touches_oriented_box(GUEST(const QuerySphere, g_ecx), GUEST(const OrientedBox, g_edx));
+    g_eax = (g_eax & ~0xFFu) | (touches ? 1u : 0u);
+    guest_return(0);
+}
+
+/* 0x000F4700: spread the two diagonals of a four-cornered shape (corners 0-2 and 1-3, x and y
+ * only) about their midpoints. With h = 0.5, t = argument + 1.0 and k = the constant at
+ * 0x002279D0 (single precision throughout):
+ *   first diagonal   d = (corner2 - corner0) * h,  m = corner0 + d
+ *     corner0 = (m.x - d.x * t - d.y * k,  m.y - d.y * t + d.x * k)
+ *     corner2 = (m.x + d.x * t - d.y * k,  d.x * k + m.y + d.y * t)
+ *   second diagonal  e = (corner3 - corner1) * h,  n = corner1 + e
+ *     corner1 = n - e * t,   corner3 = n + e * t
+ * Returns the shape (the pointer argument). */
+#define SPREAD_SPIN_VA 0x002279D0u
+
+typedef struct { float x, y, z, w; } SpreadCorner;
+typedef struct { SpreadCorner corner[4]; } SpreadShape;
+
+static void spread_diagonals(SpreadShape *shape, float t_arg)
+{
+    const float h = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    const float k = *GUEST(const float, SPREAD_SPIN_VA);
+    const float t = t_arg + one;
+    SpreadCorner *c = shape->corner;
+
+    float dx = (c[2].x - c[0].x) * h, dy = (c[2].y - c[0].y) * h;
+    float mx = c[0].x + dx, my = c[0].y + dy;
+    float dx_k = dx * k, dx_t = dx * t, dy_k = dy * k;
+    float dy_t = dy * t;
+    float ex = (c[3].x - c[1].x) * h, ey = (c[3].y - c[1].y) * h;
+    float nx = c[1].x + ex, ny = c[1].y + ey;
+    float ex_t = ex * t, ey_t = ey * t;
+
+    c[0].x = (mx - dx_t) - dy_k;
+    c[0].y = (my - dy_t) + dx_k;
+    c[2].x = (mx + dx_t) - dy_k;
+    c[2].y = (dx_k + my) + dy_t;
+    c[1].x = nx - ex_t;
+    c[3].x = nx + ex_t;
+    c[1].y = ny - ey_t;
+    c[3].y = ny + ey_t;
+}
+
+/* stdcall, (shape, t as a float by value); ret 8; eax = the shape */
+void geometry_glue_spread_diagonals(void)
+{
+    uint32_t shape = guest_arg(0), t_bits = guest_arg(1);
+    float t;
+    memcpy(&t, &t_bits, sizeof t);
+    spread_diagonals(GUEST(SpreadShape, shape), t);
+    g_eax = shape;
+    guest_return(8);
+}
+
+int geometry_writes_spread_diagonals(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(SpreadShape));
+}
