@@ -401,10 +401,17 @@ static RunResult *s_res;                /* shared: one result */
 
 enum { RUN_LIFTED, RUN_GLUE, RUN_BREAK };
 
+/* The byte the negative control flips for a void routine, found from the entry
+ * state (undeclared_writes): the first declared range, else the first word the
+ * original changes. 0: nothing to flip (blind). Not from inside the child: by
+ * then the routine has overwritten what writes() reads (its argument slots). */
+static uint32_t s_flip_va;
+
 static void corrupt(const ReadableRoutine *rt, const CpuState *in, uint8_t *ram)
 {
-    /* As DAH_READABLE_BREAK: flip the result; for a void routine, the first byte
-     * of its first declared write range (none declared: nothing to flip, blind). */
+    /* As DAH_READABLE_BREAK: flip the result; for a void routine, one byte the
+     * routine writes. */
+    (void)in; (void)ram;
     if (rt->ret == RET_INT || rt->ret == RET_AL) { g_eax ^= 1u; return; }
     if (rt->ret == RET_ST0) {
         uint64_t bits;
@@ -413,17 +420,9 @@ static void corrupt(const ReadableRoutine *rt, const CpuState *in, uint8_t *ram)
         memcpy(&g_fp_stack[g_fp_top & 7], &bits, 8);
         return;
     }
-    (void)ram;
-    s_res->sig = -1;            /* "no range": reported as a blind control */
-    if (rt->writes) {
-        GuestRange r[8];
-        CpuState now;
-        cpu_save(&now);
-        cpu_load(in);           /* writes() reads the entry state */
-        int n = rt->writes(r, 7);
-        cpu_load(&now);
-        if (n > 0 && r[0].len) { GUEST(uint8_t, r[0].va)[0] ^= 1u; s_res->sig = 0; }
-    }
+    if (!s_flip_va) { s_res->sig = -1; return; }   /* "nothing to flip": a blind control */
+    GUEST(uint8_t, s_flip_va)[0] ^= 1u;
+    s_res->sig = 0;
 }
 
 /* Load the case's RAM, run one version in a child, leave RAM-after in `out`. */
@@ -470,11 +469,14 @@ static int run_case(const ReadableRoutine *rt, const CaseHdr *hd, const uint64_t
 static int undeclared_writes(const ReadableRoutine *rt, const CaseHdr *hd, const uint64_t *before,
                              const uint8_t *after, size_t np, uint32_t *at)
 {
-    GuestRange r[8];
+    GuestRange r[READABLE_MAX_RANGES];
     CpuState now;
     int n = 0, words = 0;
     uint32_t args_lo = hd->in.esp, args_hi = hd->in.esp + 4u + 0x40u;
     static uint8_t entry[PAGE];
+    uint32_t first_changed = 0;
+
+    s_flip_va = 0;
 
     /* Guest memory is a shared mapping (the RAM mirrors alias it), so a child's
      * writes show in the parent: restore the entry state before asking writes(). */
@@ -484,9 +486,10 @@ static int undeclared_writes(const ReadableRoutine *rt, const CaseHdr *hd, const
     if (rt->writes) {
         cpu_save(&now);
         cpu_load(&hd->in);
-        n = rt->writes(r, 7);
+        n = rt->writes(r, READABLE_MAX_RANGES);
         cpu_load(&now);
-        if (n < 0) return -1;
+        s_flip_va = n > 0 && r[0].len ? r[0].va : 0;
+        if (n < 0) { n = 0; words = -1; }
         for (int k = 0; k < n; k++)       /* the routine's own locals: dead on return, never compared */
             if (r[k].len && r[k].va < hd->in.esp && r[k].va + FRAME_WINDOW >= hd->in.esp) {
                 *at = r[k].va;
@@ -502,12 +505,15 @@ static int undeclared_writes(const ReadableRoutine *rt, const CaseHdr *hd, const
             memcpy(&v, after + p * PAGE + o, 4);
             if (u == v) continue;
             if (va < args_hi && va + FRAME_WINDOW >= args_lo) continue;   /* frame and argument area */
+            if (!first_changed) first_changed = va;
+            if (words < 0) continue;                    /* writes() overflowed: count nothing */
             int in = 0;
             for (int k = 0; k < n && !in; k++)
                 in = va + 4u > r[k].va && va < r[k].va + r[k].len;
             if (!in && !words++) *at = va;
         }
     }
+    if (!s_flip_va) s_flip_va = first_changed;
     return words;
 }
 
@@ -658,6 +664,10 @@ int dah_readable_replay_main(void)
             if (*why) {
                 mism++;
                 if (shown++ < 3) {
+                    /* the children's writes show here (shared mapping): the entry stack first */
+                    for (size_t p = 0; p < np; p++)
+                        if (page_va(p) == ((hd.in.esp + 4u) & ~(PAGE - 1u)) || page_va(p) == ((hd.in.esp + 20u) & ~(PAGE - 1u)))
+                            load_page(hashes[p], page_ptr(p));
                     fprintf(stderr, "[REPLAY]   call #%llu MISMATCH in %s. entry eax=%08X ecx=%08X edx=%08X "
                             "esp=%08X args %08X %08X %08X %08X\n", (unsigned long long)seq, why,
                             hd.in.eax, hd.in.ecx, hd.in.edx, hd.in.esp,

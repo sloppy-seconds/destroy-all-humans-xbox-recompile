@@ -744,6 +744,8 @@ void sub_0017BAA0(void); void vecmath_glue_fast_atan2(void);
 void sub_0007B880(void); void vecmath_glue_follow_step(void); int vecmath_writes_follow_step(GuestRange *, int);
 void sub_0018CFB0(void); void vecmath_glue_quat_cross_dot(void); int vecmath_writes_quat_cross_dot(GuestRange *, int);
 void sub_00053FF0(void); void vecmath_glue_ease_toward(void);
+void sub_000F29B0(void); void lists_glue_link_pool_release_chain(void); int lists_writes_link_pool_release_chain(GuestRange *, int);
+void sub_0017F670(void); void fft_glue_split_pass(void); int fft_writes_split_pass(GuestRange *, int);
 void sub_000AB910(void); void rng_glue_random_offset_point(void); int rng_writes_offset_point(GuestRange *, int);
 void sub_000D7330(void); void vecmath_glue_sphere_grow(void); int vecmath_writes_sphere_grow(GuestRange *, int);
 void vecmath_glue_add(void);
@@ -1690,6 +1692,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D4260u, "rng_set_seed",       sub_000D4260, rng_glue_set_seed,       RET_VOID, rng_writes },
     { 0x000D4290u, "rng_below",          sub_000D4290, rng_glue_below,          RET_INT,  rng_writes },
     { 0x000D42C0u, "rng_unit",           sub_000D42C0, rng_glue_unit,           RET_ST0,  rng_writes },
+    { 0x000F29B0u, "link_pool_release_chain", sub_000F29B0, lists_glue_link_pool_release_chain, RET_INT, lists_writes_link_pool_release_chain },
+    { 0x0017F670u, "fft_split_pass", sub_0017F670, fft_glue_split_pass, RET_VOID, fft_writes_split_pass },
     { 0x000AB910u, "random_offset_point", sub_000AB910, rng_glue_random_offset_point, RET_INT, rng_writes_offset_point },
     { 0x000D4300u, "rng_in_range_float", sub_000D4300, rng_glue_in_range_float, RET_ST0,  rng_writes },
     { 0x000D4350u, "rng_in_range_int",   sub_000D4350, rng_glue_in_range_int,   RET_INT,  rng_writes },
@@ -1704,8 +1708,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x0007B880u, "follow_step", sub_0007B880, vecmath_glue_follow_step, RET_INT, vecmath_writes_follow_step },
     { 0x00053FF0u, "ease_toward", sub_00053FF0, vecmath_glue_ease_toward, RET_ST0, vecmath_writes_none },
     { 0x0018CFB0u, "quat_cross_dot", sub_0018CFB0, vecmath_glue_quat_cross_dot, RET_INT, vecmath_writes_quat_cross_dot },
-    { 0x000D4770u, "vec3_add", sub_000D4770, vecmath_glue_add, RET_VOID, vecmath_writes_ecx_vec },
-    { 0x000D4820u, "vec3_sub", sub_000D4820, vecmath_glue_sub, RET_VOID, vecmath_writes_ecx_vec },
+    { 0x000D4770u, "vec3_add", sub_000D4770, vecmath_glue_add, RET_INT, vecmath_writes_ecx_vec },
+    { 0x000D4820u, "vec3_sub", sub_000D4820, vecmath_glue_sub, RET_INT, vecmath_writes_ecx_vec },
     { 0x000D4A10u, "vec3_scale", sub_000D4A10, vecmath_glue_scale, RET_VOID, vecmath_writes_ecx_vec },
     { 0x000D4B10u, "vec3_add_scaled", sub_000D4B10, vecmath_glue_add_scaled, RET_VOID, vecmath_writes_ecx_vec },
     { 0x000D4DD0u, "vec3_dot", sub_000D4DD0, vecmath_glue_dot, RET_ST0, vecmath_writes_none },
@@ -1728,7 +1732,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D49A0u, "vec4_mul_in_place", sub_000D49A0, vecmath_glue_vec4_mul_in_place, RET_VOID, vecmath_writes_ecx_vec4 },
     { 0x000D4DF0u, "vec4_dot_wzyx", sub_000D4DF0, vecmath_glue_vec4_dot_wzyx, RET_ST0, vecmath_writes_none },
     { 0x000E5B00u, "mat_map_point2", sub_000E5B00, vecmath_glue_mat_map_point2, RET_INT, vecmath_writes_arg0_vec2 },
-    { 0x00093290u, "mat_map_point2_in_place", sub_00093290, vecmath_glue_mat_map_point2_in_place, RET_VOID, vecmath_writes_edx_vec2 },
+    { 0x00093290u, "mat_map_point2_in_place", sub_00093290, vecmath_glue_mat_map_point2_in_place, RET_INT, vecmath_writes_edx_vec2 },
     { 0x00092C90u, "spin_angles_advance", sub_00092C90, weapons_glue_spin_angles_advance, RET_INT, weapons_writes_spin_angles },
     { 0x00093260u, "anim_cursors_reset", sub_00093260, weapons_glue_anim_cursors_reset, RET_INT, weapons_writes_anim_cursors },
     { 0x000932C0u, "record37_copy", sub_000932C0, weapons_glue_record37_copy, RET_INT, weapons_writes_record37 },
@@ -1742,7 +1746,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0007E880u, "gauge_drain", sub_0007E880, damage_glue_gauge_drain, RET_INT, damage_writes_gauge },
     { 0x000D8E80u, "spline_eval", sub_000D8E80, vecmath_glue_spline_eval, RET_VOID, vecmath_writes_spline_eval },
     { 0x000D8FF0u, "spline_eval_at", sub_000D8FF0, vecmath_glue_spline_eval_at, RET_VOID, vecmath_writes_spline_eval_at },
-    { 0x00092330u, "spline_path_point", sub_00092330, vecmath_glue_spline_path_point, RET_VOID, vecmath_writes_spline_path_point },
+    { 0x00092330u, "spline_path_point", sub_00092330, vecmath_glue_spline_path_point, RET_INT, vecmath_writes_spline_path_point },
     { 0x001A7480u, "draw_list_append_11801", sub_001A7480, view_glue_draw_list_append_11801, RET_INT, view_writes_draw_list_append_11801 },
     { 0x001342B0u, "inline_dword_array_make_room", sub_001342B0, containers_glue_inline_make_room, RET_INT, containers_writes_inline_make_room },
     { 0x000DFED0u, "frustum_sphere_test", sub_000DFED0, view_glue_frustum_sphere_test, RET_AL, view_writes_frustum_sphere_test },
@@ -1756,7 +1760,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000CF390u, "track_entry_sample", sub_000CF390, animation_glue_track_entry, RET_VOID, animation_writes_track_entry },
     { 0x000CB330u, "clip_sample", sub_000CB330, animation_glue_clip_sample, RET_VOID, animation_writes_clip_sample },
     { 0x000CC970u, "channel_resample", sub_000CC970, animation_glue_channel_resample, RET_VOID, animation_writes_channel_resample },
-    { 0x000CCD90u, "animator_tick", sub_000CCD90, animation_glue_animator_tick, RET_VOID, animation_writes_animator_tick },
+    { 0x000CCD90u, "animator_tick", sub_000CCD90, animation_glue_animator_tick, RET_INT, animation_writes_animator_tick },
     { 0x000883A0u, "speed_band_select", sub_000883A0, locomotion_glue_speed_band_select, RET_INT, locomotion_writes_speed_band_select },
     { 0x00056DC0u, "locomotion_drive", sub_00056DC0, locomotion_glue_drive, RET_VOID, locomotion_writes_drive },
     { 0x000CC780u, "clip_start", sub_000CC780, animation_glue_clip_start, RET_VOID, animation_writes_clip_start },
@@ -1848,8 +1852,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x00029B30u, "nothing", sub_00029B30, small_glue_nothing, RET_VOID, small_writes_none },
     { 0x000DAAF0u, "global_250b6c_field_24", sub_000DAAF0, small_glue_global_250b6c_field_24, RET_INT, small_writes_none },
     { 0x000D4270u, "rng_next", sub_000D4270, rng_glue_next, RET_INT, rng_writes },
-    { 0x000D4740u, "vec2_add", sub_000D4740, vecmath_glue_vec2_add, RET_VOID, vecmath_writes_ecx_vec2 },
-    { 0x000D4860u, "vec4_sub", sub_000D4860, vecmath_glue_vec4_sub, RET_VOID, vecmath_writes_ecx_vec4 },
+    { 0x000D4740u, "vec2_add", sub_000D4740, vecmath_glue_vec2_add, RET_INT, vecmath_writes_ecx_vec2 },
+    { 0x000D4860u, "vec4_sub", sub_000D4860, vecmath_glue_vec4_sub, RET_INT, vecmath_writes_ecx_vec4 },
     { 0x000D47B0u, "vec3_add_to", sub_000D47B0, vecmath_glue_vec3_add_to, RET_VOID, vecmath_writes_ecx_vec },
     { 0x000D47E0u, "vec4_add_to", sub_000D47E0, vecmath_glue_vec4_add_to, RET_VOID, vecmath_writes_ecx_vec4 },
     { 0x000D48A0u, "vec2_sub_from", sub_000D48A0, vecmath_glue_vec2_sub_from, RET_VOID, vecmath_writes_ecx_vec2 },
@@ -1862,13 +1866,13 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D4110u, "float_to_int_nearest", sub_000D4110, vecmath_glue_float_to_int_nearest, RET_INT, vecmath_writes_control_scratch },
     { 0x000D4150u, "x87_cos", sub_000D4150, vecmath_glue_fcos, RET_ST0, vecmath_writes_none },
     { 0x000D4B60u, "vec4_add_scaled", sub_000D4B60, vecmath_glue_vec4_add_scaled, RET_VOID, vecmath_writes_ecx_vec4 },
-    { 0x000D4BC0u, "vec2_lerp", sub_000D4BC0, vecmath_glue_vec2_lerp, RET_VOID, vecmath_writes_ecx_vec2 },
-    { 0x000D4C10u, "vec3_lerp", sub_000D4C10, vecmath_glue_vec3_lerp, RET_VOID, vecmath_writes_ecx_vec },
-    { 0x000D4C70u, "vec4_lerp", sub_000D4C70, vecmath_glue_vec4_lerp, RET_VOID, vecmath_writes_ecx_vec4 },
+    { 0x000D4BC0u, "vec2_lerp", sub_000D4BC0, vecmath_glue_vec2_lerp, RET_INT, vecmath_writes_ecx_vec2 },
+    { 0x000D4C10u, "vec3_lerp", sub_000D4C10, vecmath_glue_vec3_lerp, RET_INT, vecmath_writes_ecx_vec },
+    { 0x000D4C70u, "vec4_lerp", sub_000D4C70, vecmath_glue_vec4_lerp, RET_INT, vecmath_writes_ecx_vec4 },
     { 0x000D4E80u, "vec2_length_sq", sub_000D4E80, vecmath_glue_vec2_length_sq, RET_ST0, vecmath_writes_none },
-    { 0x000D5070u, "vec3_cross", sub_000D5070, vecmath_glue_vec3_cross, RET_VOID, vecmath_writes_ecx_vec },
-    { 0x000D50D0u, "vec3_min", sub_000D50D0, vecmath_glue_vec3_min, RET_VOID, vecmath_writes_ecx_vec },
-    { 0x000D5120u, "vec3_max", sub_000D5120, vecmath_glue_vec3_max, RET_VOID, vecmath_writes_ecx_vec },
+    { 0x000D5070u, "vec3_cross", sub_000D5070, vecmath_glue_vec3_cross, RET_INT, vecmath_writes_ecx_vec },
+    { 0x000D50D0u, "vec3_min", sub_000D50D0, vecmath_glue_vec3_min, RET_INT, vecmath_writes_ecx_vec },
+    { 0x000D5120u, "vec3_max", sub_000D5120, vecmath_glue_vec3_max, RET_INT, vecmath_writes_ecx_vec },
     { 0x000D5170u, "vec3_clamp", sub_000D5170, vecmath_glue_vec3_clamp, RET_VOID, vecmath_writes_ecx_vec },
     { 0x000D60A0u, "mat4_set_identity", sub_000D60A0, vecmath_glue_mat4_set_identity, RET_VOID, vecmath_writes_ecx_mat4 },
     { 0x000D51D0u, "mem_fill", sub_000D51D0, memstr_glue_fill, RET_INT, memstr_writes_fill_copy },
@@ -1877,12 +1881,12 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D5280u, "str_copy", sub_000D5280, memstr_glue_str_copy, RET_INT, memstr_writes_str_copy },
     { 0x000D52C0u, "str_append", sub_000D52C0, memstr_glue_str_append, RET_INT, memstr_writes_str_append },
     { 0x000D6100u, "mat4_copy", sub_000D6100, memstr_glue_copy64, RET_INT, memstr_writes_copy64 },
-    { 0x000D6830u, "vec3_transform_direction", sub_000D6830, matrix_glue_transform_direction, RET_VOID, matrix_writes_vec3 },
-    { 0x000D68C0u, "vec3_transform_point", sub_000D68C0, matrix_glue_transform_point, RET_VOID, matrix_writes_vec3 },
+    { 0x000D6830u, "vec3_transform_direction", sub_000D6830, matrix_glue_transform_direction, RET_INT, matrix_writes_vec3 },
+    { 0x000D68C0u, "vec3_transform_point", sub_000D68C0, matrix_glue_transform_point, RET_INT, matrix_writes_vec3 },
     { 0x000D58C0u, "quat_to_mat4", sub_000D58C0, matrix_glue_quat_to_mat4, RET_VOID, matrix_writes_mat4 },
     { 0x000D5FD0u, "mat4_from_quat_scale_pos", sub_000D5FD0, matrix_glue_from_quat_scale_pos, RET_INT, matrix_writes_mat4 },
-    { 0x000D5D30u, "vec3_rotate_by_quat", sub_000D5D30, matrix_glue_rotate_by_quat, RET_VOID, matrix_writes_vec3 },
-    { 0x000D64A0u, "mat4_multiply_transposed", sub_000D64A0, matrix_glue_multiply_transposed, RET_VOID, matrix_writes_mat4 },
+    { 0x000D5D30u, "vec3_rotate_by_quat", sub_000D5D30, matrix_glue_rotate_by_quat, RET_INT, matrix_writes_vec3 },
+    { 0x000D64A0u, "mat4_multiply_transposed", sub_000D64A0, matrix_glue_multiply_transposed, RET_INT, matrix_writes_mat4 },
     { 0x000D4520u, "fast_acos", sub_000D4520, vecmath_glue_acos, RET_ST0, vecmath_writes_none },
     { 0x000D4660u, "fast_asin", sub_000D4660, vecmath_glue_asin, RET_ST0, vecmath_writes_none },
     { 0x000D4680u, "vec2_angle", sub_000D4680, vecmath_glue_vec2_angle, RET_ST0, vecmath_writes_none },
@@ -2478,7 +2482,7 @@ static void regs_load(const Regs *r)
 }
 
 /* ---- memory snapshots of the declared ranges ---- */
-#define MAX_RANGES 8
+#define MAX_RANGES (READABLE_MAX_RANGES + 1)   /* + the stack arguments */
 #define SNAP_BYTES 512
 #define STACK_ARGS 64          /* bytes above the return address compared */
 #define SHADOW_DEPTH 8         /* nested compared calls per thread */

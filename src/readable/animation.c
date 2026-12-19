@@ -1004,7 +1004,7 @@ void animation_glue_track_entry_cursor(void)
 {
     track_entry_cursor(g_ecx, guest_arg(0), guest_arg(1), guest_arg(2),
                        guest_arg(3), guest_arg(4), guest_arg(5), guest_arg(6));
-    guest_return(0x20);
+    guest_return(0x1C);   /* seven arguments */
 }
 
 int animation_writes_track_entry_cursor(GuestRange *out, int max)
@@ -1288,7 +1288,10 @@ static int animator_tick(uint32_t animator, uint32_t dt_bits)
 void animation_glue_animator_tick(void)
 {
     uint32_t mark = g_esp - 4u, saved = GUEST_U32(mark);
-    g_eax = (uint32_t)animator_tick(g_ecx, guest_arg(0));
+    int ran = animator_tick(g_ecx, guest_arg(0));
+    /* the result is al only: above it, whatever the last channel_resample left
+     * in eax (the entry eax when no channel ran) */
+    g_eax = (g_eax & ~0xFFu) | (uint32_t)ran;
     GUEST_U32(mark) = saved;
     guest_return(4);
 }

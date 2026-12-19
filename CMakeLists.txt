@@ -139,6 +139,7 @@ set(GAME_SOURCES
     src/readable/strcrc.c
     src/readable/rng.c
     src/readable/hashtable.c
+    src/readable/fft.c
     src/readable/hooks.c
     src/readable/vecmath.c
     src/readable/small.c

@@ -1209,3 +1209,150 @@ int lists_writes_index_slot_link_newest(GuestRange *out, int max)
         n = add_write_range(out, max, n, index_slot_va(slots, list->newest), sizeof(IndexSlot));
     return n;
 }
+
+/* ------------------------------------------- a pool of links with bucket tails */
+
+#define LINK_NONE 0xFFFFu
+
+/* One link: its neighbours in its bucket's list (prev, next), the next link of a
+ * chain being released, and the bucket it is in (signed; the bucket's tail word
+ * is in the pool's bucket table). */
+typedef struct {
+    uint16_t prev;               /* +0x00 */
+    uint16_t next;               /* +0x02 */
+    uint16_t chain;              /* +0x04 */
+    int16_t  bucket;             /* +0x06 */
+    uint32_t unknown_0x08;       /* cleared when released */
+} LinkEntry;
+_Static_assert(sizeof(LinkEntry) == 12, "LinkEntry size");
+_Static_assert(offsetof(LinkEntry, chain) == 0x04, "LinkEntry layout");
+_Static_assert(offsetof(LinkEntry, bucket) == 0x06, "LinkEntry layout");
+
+typedef struct {
+    uint32_t links;              /* +0x00  LinkEntry[] */
+    uint32_t bucket_tails;       /* +0x04  uint16_t[]: the last link of each bucket */
+    uint8_t  unknown_0x08[8];
+    uint16_t free_head;          /* +0x10 */
+} LinkPool;
+_Static_assert(offsetof(LinkPool, bucket_tails) == 0x04, "LinkPool layout");
+_Static_assert(offsetof(LinkPool, free_head) == 0x10, "LinkPool layout");
+
+/* 0x000F29B0: release the chain of links that starts at *head. Each link is taken
+ * out of its bucket's list (its prev's next and its next's prev; when it was the
+ * last, the bucket's tail becomes its prev), cleared, and pushed onto the pool's
+ * free list. *head becomes -1. */
+static void link_pool_release_chain(LinkPool *pool, uint16_t *head)
+{
+    LinkEntry *links = GUEST(LinkEntry, pool->links);
+    uint16_t *tails = GUEST(uint16_t, pool->bucket_tails);
+    uint16_t idx = *head;
+
+    while (idx != LINK_NONE) {
+        LinkEntry *e = &links[idx];
+        uint16_t chain;
+        if (e->prev != LINK_NONE)
+            links[e->prev].next = e->next;
+        if (e->next != LINK_NONE)
+            links[e->next].prev = e->prev;
+        else
+            tails[e->bucket] = e->prev;
+        chain = e->chain;
+        e->unknown_0x08 = 0;
+        e->chain = pool->free_head;
+        pool->free_head = idx;
+        idx = chain;
+    }
+    *head = LINK_NONE;
+}
+
+/* The writes depend on the links the release itself changes (two links of one
+ * chain can be neighbours), so they are found by running the same steps on host
+ * copies of the links it touches. More than LINK_SHADOW_MAX links, or more ranges
+ * than the harness holds, and the call is not compared. */
+#define LINK_SHADOW_MAX 20
+
+typedef struct {
+    uint16_t idx[LINK_SHADOW_MAX];
+    LinkEntry e[LINK_SHADOW_MAX + 1];    /* [LINK_SHADOW_MAX] is scratch once full */
+    int n;
+    int full;
+    uint16_t free_head;
+    uint16_t buckets[LINK_SHADOW_MAX];
+    int nbuckets;
+} LinkShadow;
+
+static LinkEntry *link_shadow_entry(LinkShadow *s, const LinkPool *pool, uint16_t idx)
+{
+    const LinkEntry *links = GUEST(const LinkEntry, pool->links);
+    for (int i = 0; i < s->n; i++)
+        if (s->idx[i] == idx)
+            return &s->e[i];
+    if (s->n >= LINK_SHADOW_MAX) {
+        s->full = 1;
+        return &s->e[LINK_SHADOW_MAX];
+    }
+    s->idx[s->n] = idx;
+    s->e[s->n] = links[idx];
+    return &s->e[s->n++];
+}
+
+static void link_shadow_bucket(LinkShadow *s, int16_t bucket)
+{
+    for (int i = 0; i < s->nbuckets; i++)
+        if (s->buckets[i] == (uint16_t)bucket)
+            return;
+    if (s->nbuckets >= LINK_SHADOW_MAX) {
+        s->full = 1;
+        return;
+    }
+    s->buckets[s->nbuckets++] = (uint16_t)bucket;
+}
+
+int lists_writes_link_pool_release_chain(GuestRange *out, int max)
+{
+    const LinkPool *pool = GUEST(const LinkPool, g_ecx);
+    uint32_t head_va = guest_arg(0);
+    LinkShadow s;
+    uint16_t cur = *GUEST(uint16_t, head_va);
+    int n;
+
+    memset(&s, 0, sizeof s);
+    s.free_head = pool->free_head;
+    while (cur != LINK_NONE && !s.full) {
+        LinkEntry *e = link_shadow_entry(&s, pool, cur);
+        uint16_t chain;
+        if (e->prev != LINK_NONE)
+            link_shadow_entry(&s, pool, e->prev)->next = e->next;
+        if (e->next != LINK_NONE)
+            link_shadow_entry(&s, pool, e->next)->prev = e->prev;
+        else
+            link_shadow_bucket(&s, e->bucket);
+        chain = e->chain;
+        e->chain = s.free_head;
+        s.free_head = cur;
+        cur = chain;
+    }
+    if (s.full)
+        return -1;
+
+    n = add_write_range(out, max, 0, head_va, 2);
+    n = add_write_range(out, max, n, g_ecx + offsetof(LinkPool, free_head), 2);
+    {
+        uint32_t links = pool->links, tails = pool->bucket_tails;
+        for (int i = 0; i < s.n && n >= 0; i++)
+            n = add_write_range(out, max, n, links + (uint32_t)s.idx[i] * sizeof(LinkEntry), sizeof(LinkEntry));
+        for (int i = 0; i < s.nbuckets && n >= 0; i++)
+            n = add_write_range(out, max, n, tails + (uint32_t)(int32_t)(int16_t)s.buckets[i] * 2u, 2);
+    }
+    return n;
+}
+
+/* Stdcall-like, ret 4 with the pool in ecx; one stack argument, the head word's
+ * address. eax on return is that address, as the original leaves it. */
+void lists_glue_link_pool_release_chain(void)
+{
+    uint32_t head = guest_arg(0);
+    link_pool_release_chain(GUEST(LinkPool, g_ecx), GUEST(uint16_t, head));
+    g_eax = head;
+    guest_return(4);
+}

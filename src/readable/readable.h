@@ -211,6 +211,11 @@ uint32_t highest_bit(uint32_t v);   /* small.c, 0x000DA190 */
 
 typedef struct { uint32_t va, len; } GuestRange;
 
+/* The most ranges a writes() function may declare for one call (shadow keeps a
+ * snapshot of each, of at most 512 bytes: 32 KB a call). A call declaring more
+ * returns -1 and is not compared (counted as skipped). */
+#define READABLE_MAX_RANGES 64
+
 /* Declare [va, va + len) in ranges of at most 512 bytes, from out[n] on.
  * Returns the new count, or -1 when that would take more than `max`
  * ranges (or n is already -1), so calls chain. */
