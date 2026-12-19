@@ -597,6 +597,33 @@ void geometry_glue_mat3_transform3(void)
 
 int geometry_writes_ecx_48(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 48); }
 
+/* 0x000C82D0: mat3_transform3 of the TRANSPOSE of the source's 3x3 part (its
+ * fourth lane, w, stays). The three source rows are copied to a local frame;
+ * the three pairs across the diagonal are swapped, the ones read back through
+ * the x87 (bit-exact, but a signalling NaN comes out quiet). */
+typedef struct { float row[3][4]; } Mat3Rows;
+
+static void mat3_transform3_transposed(float *out, const Mat34F *m, const Mat3Rows *src)
+{
+    Mat3Rows t = *src;
+    float first;
+
+    first = t.row[0][1];  t.row[0][1] = x87_float_copy(t.row[1][0]);  t.row[1][0] = first;
+    first = t.row[0][2];  t.row[0][2] = x87_float_copy(t.row[2][0]);  t.row[2][0] = first;
+    first = t.row[1][2];  t.row[1][2] = x87_float_copy(t.row[2][1]);  t.row[2][1] = first;
+    mat3_transform3(out, m, &t.row[0][0]);
+}
+
+/* out in ecx; arguments m, then the source (callee pops both). The original
+ * returns what mat3_transform3 leaves in eax (an address in its own frame):
+ * callers do not read it, so eax is left alone and the row is RET_VOID. */
+void geometry_glue_mat3_transform3_transposed(void)
+{
+    mat3_transform3_transposed(GUEST(float, g_ecx), GUEST(const Mat34F, guest_arg(0)),
+                               GUEST(const Mat3Rows, guest_arg(1)));
+    guest_return(8);
+}
+
 /* 0x000C28D0: the inverse scale := the reciprocals of the matrix's
  * diagonal, x87. The argument slot is overwritten by field_0xEC, which is
  * stored back unchanged (kept). */

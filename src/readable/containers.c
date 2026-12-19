@@ -13,6 +13,7 @@
 #include "readable.h"
 #include "types/slot_pool.h"
 #include "types/resources.h"
+#include <string.h>
 
 /* ---------------------------------------------------------------- ValueList */
 
@@ -435,6 +436,105 @@ void containers_glue_record_table_find(void)
     guest_return(8);
 }
 
+/* The tables of keyed spans: the record found for a key holds, after its key,
+ * two 16-bit values whose difference is the span (second - first), as a signed
+ * number. The table is at +0x10 of an object that the owner keeps at +4. */
+typedef struct {
+    uint32_t key;                /* +0x00: the record's key field (record + 4) */
+    int16_t  first;              /* +0x04 */
+    int16_t  unknown_0x06;
+    int16_t  second;             /* +0x08 */
+} KeyedSpan;
+_Static_assert(offsetof(KeyedSpan, first) == 4 && offsetof(KeyedSpan, second) == 8, "KeyedSpan layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint8_t  table[1];           /* +0x10: the RecordTable (mask, then 16-byte records) */
+} SpanStore;
+_Static_assert(offsetof(SpanStore, table) == 0x10, "SpanStore layout");
+
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t store;              /* +0x04: guest address of the SpanStore */
+} SpanOwner;
+_Static_assert(offsetof(SpanOwner, store) == 4, "SpanOwner layout");
+
+/* The span of the record with `key`; false (span 0) when there is none. */
+static bool keyed_span(const SpanOwner *owner, uint16_t key, int32_t *span)
+{
+    uint32_t table_va = owner->store + (uint32_t)offsetof(SpanStore, table);
+    uint32_t found = record_table_find(table_va, key);
+    *span = 0;
+    if (found == PROBE_NOT_FOUND)
+        return false;
+    const KeyedSpan *record = GUEST(const KeyedSpan, found);
+    *span = (int32_t)record->second - (int32_t)record->first;
+    return true;
+}
+
+/* 0x001A16F0: the span of the record for the 16-bit key, as a float (0.0 when
+ * absent). The original uses its argument slot as scratch: the key widened to
+ * 32 bits, then (when found) the span (the glue writes that). */
+static float keyed_span_float(const SpanOwner *owner, uint16_t key, int32_t *left_in_slot)
+{
+    int32_t span;
+    bool found = keyed_span(owner, key, &span);
+    *left_in_slot = found ? span : (int32_t)key;
+    return (float)span;
+}
+
+void containers_glue_keyed_span(void)
+{
+    uint32_t slot = g_esp + 4u;
+    int32_t left;
+    double r = keyed_span_float(GUEST(const SpanOwner, g_ecx), (uint16_t)guest_arg(0), &left);
+    *GUEST(int32_t, slot) = left;
+    guest_return(4);
+    guest_return_st0(r);
+}
+
+/* 0x001A1790: the spans of a list of keys added up (in single precision, in
+ * order) and scaled. The list: 16-bit keys at +0x10, their count at +0x14, the
+ * scale at +0x08. The argument slot is left holding the last key widened
+ * (when there is one). */
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    float    scale;              /* +0x08 */
+    uint32_t unknown_0x0C;
+    uint32_t keys;               /* +0x10: guest address of uint16_t[count] */
+    int32_t  count;              /* +0x14 */
+} KeyList;
+_Static_assert(offsetof(KeyList, scale) == 8 && offsetof(KeyList, keys) == 0x10
+               && offsetof(KeyList, count) == 0x14, "KeyList layout");
+
+static double key_list_span(const SpanOwner *owner, const KeyList *list, uint32_t *last_key)
+{
+    const uint16_t *keys = GUEST(const uint16_t, list->keys);
+    float sum = 0.0f;
+    for (int32_t i = 0; i < list->count; i++) {
+        int32_t span;
+        *last_key = keys[i];
+        keyed_span(owner, keys[i], &span);
+        sum = (float)span + sum;
+    }
+    return x87_mul(sum, list->scale);
+}
+
+void containers_glue_key_list_span(void)
+{
+    const KeyList *list = GUEST(const KeyList, guest_arg(0));
+    uint32_t slot = g_esp + 4u, last_key = guest_arg(0);
+    double r = key_list_span(GUEST(const SpanOwner, g_ecx), list, &last_key);
+    GUEST_U32(slot) = last_key;
+    guest_return(4);
+    guest_return_st0(r);
+}
+
+int containers_writes_arg0_slot(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}
+
 /* ------------------------------------------------------------ Dword3Array */
 
 /* 0x000950C0: erase the elements [first, last) of an array of 12-byte elements
@@ -519,6 +619,55 @@ int containers_writes_dword3_array_erase(GuestRange *out, int max)
     if (n >= 0 && p.tail > 0)
         n = add_write_range(out, max, n, p.dst, (uint32_t)p.tail * DWORD3_SIZE);
     return n;
+}
+
+/* 0x000951B0: age a list of timed entries by `dt` and drop the ones that have
+ * run out. Each entry's time left (+4, a float) goes down by dt (x87, stored
+ * as a float); an entry at zero or below is erased with dword3_array_erase and
+ * the entry that moved into its place is looked at next. A NaN time stays. */
+typedef struct {
+    uint32_t unknown_0x00;
+    float    time_left;          /* +0x04 */
+    uint32_t unknown_0x08;
+} TimedEntry;
+_Static_assert(sizeof(TimedEntry) == DWORD3_SIZE && offsetof(TimedEntry, time_left) == 4, "TimedEntry layout");
+
+static void timed_list_age(Dword3Array *list, float dt)
+{
+    if (list->count == 0)
+        return;
+    uint32_t it = list->data;
+    uint32_t end = it + list->count * (uint32_t)sizeof(TimedEntry);
+    if (it == end)
+        return;
+    do {
+        TimedEntry *e = GUEST(TimedEntry, it);
+        bool tail_moved;
+        e->time_left = (float)x87_sub(e->time_left, dt);
+        if (e->time_left <= 0.0f)
+            dword3_array_erase(list, it, it + (uint32_t)sizeof(TimedEntry), &tail_moved);
+        else
+            it += (uint32_t)sizeof(TimedEntry);
+        end = list->data + list->count * (uint32_t)sizeof(TimedEntry);
+    } while (it != end);
+}
+
+/* the list is in ecx, dt the argument (callee pops it); eax is residue of
+ * the last compare: the row is RET_VOID */
+void containers_glue_timed_list_age(void)
+{
+    float dt;
+    uint32_t bits = guest_arg(0);
+    memcpy(&dt, &bits, sizeof dt);
+    timed_list_age(GUEST(Dword3Array, g_ecx), dt);
+    guest_return(4);
+}
+
+int containers_writes_timed_list_age(GuestRange *out, int max)
+{
+    const Dword3Array *list = GUEST(const Dword3Array, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(Dword3Array));
+    return add_write_range(out, max, n, list->data, list->count * (uint32_t)sizeof(TimedEntry));
 }
 
 /* 0x000EBAD0: erase [first, last) of an array of 8-byte elements: the tail after
@@ -1048,6 +1197,80 @@ int containers_writes_pair_set_sync_direction(GuestRange *out, int max)
             n = add_write_range(out, max, n, second, sizeof(PairNode));
     }
     return n;
+}
+
+
+/* 0x000FC120: one step of an object easing a value toward its target and
+ * handing the matching blend to the pair set. Per call (SSE single):
+ *   progress = (target - progress) * rate + progress
+ * and the edge value chosen by the mode (modes 0 and 1: edge[0]; 2 and 3:
+ * edge[1]; other modes do nothing more) is moved to progress -- when it is
+ * more than 0.01 away (scalar_abs, called out), else nothing more happens. Then
+ * the four blend values are reset to the four source values and the one the
+ * mode names is overwritten by interpolating its source pair with progress:
+ *   mode 0: blend[0] = (source[2] - source[0]) * (1 - progress) + source[0]
+ *   mode 1: blend[2] = (source[2] - source[0]) * progress + source[0]
+ *   mode 2: blend[1] = (source[3] - source[1]) * (1 - progress) + source[1]
+ *   mode 3: blend[3] = (source[3] - source[1]) * progress + source[1]
+ * and the pair (this, 7) is added to the pair set, checking for it first. */
+#define SCALAR_ABS_VA        0x000D41A0u
+#define EASE_THRESHOLD_VA    0x00226E38u     /* 0.01f */
+#define PAIR_KEY_BLEND_STEP  7u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x80];
+    float    edge[2];            /* +0x80 */
+    uint8_t  unknown_0x88[0xC0 - 0x88];
+    float    blend[4];           /* +0xC0 */
+    uint8_t  unknown_0xD0[0xFC - 0xD0];
+    float    source[4];          /* +0xFC */
+    uint8_t  unknown_0x10C[0x14C - 0x10C];
+    uint32_t mode;               /* +0x14C */
+    float    progress;           /* +0x150 */
+    float    target;             /* +0x154 */
+    float    rate;               /* +0x158 */
+} EaseBlend;
+_Static_assert(offsetof(EaseBlend, edge) == 0x80 && offsetof(EaseBlend, blend) == 0xC0
+               && offsetof(EaseBlend, source) == 0xFC && offsetof(EaseBlend, mode) == 0x14C
+               && offsetof(EaseBlend, rate) == 0x158, "EaseBlend layout");
+
+static void ease_blend_step(uint32_t self_va)
+{
+    EaseBlend *o = GUEST(EaseBlend, self_va);
+    float t = (o->target - o->progress) * o->rate + o->progress;
+    o->progress = t;
+    if (o->mode > 3)
+        return;
+    float *edge = &o->edge[o->mode / 2];             /* modes 0, 1 and 2, 3 */
+    float gap = *edge - t, *src = o->source;
+    uint32_t gap_bits;
+    memcpy(&gap_bits, &gap, sizeof gap_bits);
+    guest_thiscall(SCALAR_ABS_VA, self_va, 1, &gap_bits);
+    if (!(guest_pop_st0() > *GUEST(const float, EASE_THRESHOLD_VA)))
+        return;
+    *edge = t;
+    memcpy(o->blend, o->source, sizeof o->blend);
+    switch (o->mode) {
+    case 0: o->blend[0] = (src[2] - src[0]) * (1.0f - t) + src[0]; break;
+    case 1: o->blend[2] = (src[2] - src[0]) * t + src[0]; break;
+    case 2: o->blend[1] = (src[3] - src[1]) * (1.0f - t) + src[1]; break;
+    case 3: o->blend[3] = (src[3] - src[1]) * t + src[1]; break;
+    }
+    pair_set_add(self_va, PAIR_KEY_BLEND_STEP, 1);
+}
+
+void containers_glue_ease_blend_step(void)
+{
+    ease_blend_step(g_ecx);
+    guest_return(0);
+}
+
+int containers_writes_ease_blend_step(GuestRange *out, int max)
+{
+    int n = containers_writes_pair_set_add(out, max);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(EaseBlend, edge), sizeof(float[2]));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(EaseBlend, blend), sizeof(float[4]));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(EaseBlend, progress), sizeof(float));
 }
 
 

@@ -21,6 +21,7 @@
 #include "types/anim.h"
 
 #include <math.h>
+#include <stdbool.h>
 #include <string.h>
 
 typedef struct { float x, y, z; } Vec3;
@@ -1645,4 +1646,23 @@ void vecmath_glue_quat_cross_dot(void)
 int vecmath_writes_quat_cross_dot(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(Vec4));   /* not the local below esp: dead once it returns */
+}
+
+/* 0x000D4D50: are two points within `tolerance` of each other on every axis?
+ * Each |a - b| (the difference in SSE single, then scalar_abs) is compared with
+ * the tolerance by the x87; one beyond it, or a NaN, answers false at once. */
+static bool points_within_tolerance(const Vec3 *a, const Vec3 *b, float tolerance)
+{
+    const float da[3] = { a->x - b->x, a->y - b->y, a->z - b->z };
+    for (int i = 0; i < 3; i++)
+        if (!((double)tolerance >= scalar_abs(da[i])))
+            return false;
+    return true;
+}
+
+/* a in ecx, b in edx, the tolerance on the stack (callee pops it) */
+void vecmath_glue_points_within_tolerance(void)
+{
+    g_eax = points_within_tolerance(GUEST(const Vec3, g_ecx), GUEST(const Vec3, g_edx), STACK_FLOAT(0));
+    guest_return(4);
 }

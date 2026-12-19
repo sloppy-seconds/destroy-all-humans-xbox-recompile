@@ -866,3 +866,115 @@ void matrix_glue_point_behind_plane(void)
 }
 
 int matrix_writes_point_behind_plane(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 1); }
+
+/* 0x000B8870 (x87, single precision): the unit quaternion of a rotation matrix.
+ * Positive trace: s = sqrt(trace + 1), r = 0.5 / s, w = s * 0.5 and the vector
+ * part is the antisymmetric differences times r. Otherwise the largest diagonal
+ * element i is picked (j, k the next two, cyclic):
+ *   s = sqrt(m[i][i] - (m[k][k] + m[j][j]) + 1), r = 0.5 / s
+ *   q[i] = s * 0.5, w = (m[j][k] - m[k][j]) * r,
+ *   q[j] = (m[j][i] + m[i][j]) * r, q[k] = (m[k][i] + m[i][k]) * r
+ * Every x87 operation is rounded to single precision. */
+#define QUAT_ZERO_VA 0x00225C20u     /* 0.0f */
+#define QUAT_ONE_VA  0x00225C28u     /* 1.0f */
+#define QUAT_HALF_VA 0x00225C3Cu     /* 0.5f */
+
+static void quat_from_rotation_matrix(float q[4], const Mat4 *M)
+{
+    const float (*m)[4] = M->m;
+    const double one = *GUEST(const float, QUAT_ONE_VA), half = *GUEST(const float, QUAT_HALF_VA);
+    double trace = x87_add(x87_add(m[1][1], m[0][0]), m[2][2]);
+
+    if (trace > *GUEST(const float, QUAT_ZERO_VA)) {
+        double s = x87_round(sqrt(x87_add(trace, one)));
+        double r = x87_div(half, s);
+        q[0] = (float)x87_mul(x87_sub(m[1][2], m[2][1]), r);
+        q[1] = (float)x87_mul(x87_sub(m[2][0], m[0][2]), r);
+        q[2] = (float)x87_mul(x87_sub(m[0][1], m[1][0]), r);
+        q[3] = (float)x87_mul(s, half);
+        return;
+    }
+    static const int next_axis[3] = { 1, 2, 0 };
+    int i = 0;
+    if (m[1][1] > m[0][0]) i = 1;
+    if (m[2][2] > m[i][i]) i = 2;
+    int j = next_axis[i], k = next_axis[j];
+    double s = x87_round(sqrt(x87_add(x87_sub(m[i][i], x87_add(m[k][k], m[j][j])), one)));
+    double r = x87_div(half, s);
+    q[i] = (float)x87_mul(s, half);
+    q[3] = (float)x87_mul(x87_sub(m[j][k], m[k][j]), r);
+    q[j] = (float)x87_mul(x87_add(m[j][i], m[i][j]), r);
+    q[k] = (float)x87_mul(x87_add(m[k][i], m[i][k]), r);
+}
+
+/* the quaternion goes to ecx, the matrix is the argument (callee pops it) */
+void matrix_glue_quat_from_rotation_matrix(void)
+{
+    quat_from_rotation_matrix(GUEST(float, g_ecx), GUEST(const Mat4, guest_arg(0)));
+    guest_return(4);
+}
+
+int matrix_writes_quat_from_rotation_matrix(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Quat));
+}
+
+/* 0x00119470: is the point, put through the matrix, inside the cube from -1 to
+ * +1 on every axis? Returns 1 when all three coordinates are within it (the
+ * bounds included), 0 when one is outside or a NaN. */
+#define CUBE_MIN_VA 0x002262E8u      /* -1.0f */
+#define CUBE_MAX_VA 0x00225C28u      /*  1.0f */
+
+static bool point_in_matrix_cube(const Mat4 *M, const Vec3 *point)
+{
+    Vec3 p;
+    const float lo = *GUEST(const float, CUBE_MIN_VA), hi = *GUEST(const float, CUBE_MAX_VA);
+    vec3_transform_point(&p, point, M);
+    return p.x >= lo && p.x <= hi && p.y >= lo && p.y <= hi && p.z >= lo && p.z <= hi;
+}
+
+/* the matrix is in ecx, the point is the argument (callee pops it) */
+void matrix_glue_point_in_matrix_cube(void)
+{
+    g_eax = point_in_matrix_cube(GUEST(const Mat4, g_ecx), GUEST(const Vec3, guest_arg(0)));
+    guest_return(4);
+}
+
+/* 0x0018D070: scale a 4-vector by the reciprocal length of its x, y, z part
+ * (w is not in the length; SSE, the rsqrtss estimate and one Newton step):
+ *   s = z^2 + (y^2 + x^2), r = rsqrt(s), k = (0.5 r)(3 - (s r) r)
+ * and negate all four lanes when the original's w is below zero (a NaN w
+ * leaves it). The sign flips by xor with the mask at 0x00230E30. */
+#define QUAT_SIGN_MASK_VA 0x00230E30u
+
+static void quat_scale_to_unit_xyz(Quat *out, const Quat *q)
+{
+    float s = q->z * q->z + (q->y * q->y + q->x * q->x);
+    float r = sse_rsqrtss(s);
+    float k = (0.5f * r) * (3.0f - (s * r) * r);
+    out->x = k * q->x;
+    out->y = k * q->y;
+    out->z = k * q->z;
+    out->w = k * q->w;
+    if (q->w < *GUEST(const float, QUAT_ZERO_VA)) {      /* read after the stores (kept) */
+        const uint32_t *mask = GUEST(const uint32_t, QUAT_SIGN_MASK_VA);
+        uint32_t bits[4];
+        memcpy(bits, out, sizeof bits);
+        for (int i = 0; i < 4; i++)
+            bits[i] ^= mask[i];
+        memcpy(out, bits, sizeof bits);
+    }
+}
+
+/* the source is in ecx, the destination the argument (callee pops it); the
+ * original leaves the x87 compare's status in eax (not compared: RET_VOID) */
+void matrix_glue_quat_scale_to_unit_xyz(void)
+{
+    quat_scale_to_unit_xyz(GUEST(Quat, guest_arg(0)), GUEST(const Quat, g_ecx));
+    guest_return(4);
+}
+
+int matrix_writes_arg0_vec4(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(Quat));
+}

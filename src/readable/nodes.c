@@ -413,6 +413,35 @@ void nodes_glue_construct_230e90(void)
 
 int nodes_writes_ecx_20b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x20); }
 
+/* 0x000B7370: the same node class built from a bare 16-byte extent vector and
+ * one value (kept in the second word; the first word is 0). The node's
+ * smallest extent is worked out as above. The vector's fourth float is copied
+ * and at once overwritten by the smallest. */
+static float smallest_of_three(const float extent[3])
+{
+    float m = ((x87_compare(extent[0], extent[1]) & (X87_C0 | X87_C2)) == X87_C0) ? extent[0] : extent[1];
+    if (!(x87_compare(m, extent[2]) & (X87_C0 | X87_C3)))
+        m = extent[2];
+    return x87_float_copy(m);
+}
+
+static void construct_extent_node(ExtentNode *d, const float extent[3], uint32_t value)
+{
+    d->ref_count = 1;
+    d->a = 0;
+    d->b = value;
+    d->vtable = VTABLE_230E90;
+    memcpy(d->extent, extent, sizeof d->extent);
+    d->smallest = smallest_of_three(d->extent);
+}
+
+void nodes_glue_construct_extent_node(void)
+{
+    construct_extent_node(GUEST(ExtentNode, g_ecx), GUEST(const float, guest_arg(0)), guest_arg(1));
+    g_eax = g_ecx;
+    guest_return(8);
+}
+
 /* 0x000C6480: construct_2320d8 (batch 29) with the vtable 0x002320C8. */
 #define VTABLE_2320C8 0x002320C8u
 

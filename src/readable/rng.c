@@ -189,3 +189,75 @@ int rng_writes_offset_point(GuestRange *out, int max)
     n = add_write_range(out, max, n, g_ecx + 0x28u, 4);
     return add_write_range(out, max, n, 0x00278A58u, sizeof(Rng));   /* the generator the draws advance */   /* the generator the draws advance */
 }
+
+/* ------------------------------------------- a list of random spread triples */
+
+#define SPREAD_SHARED_RNG_VA 0x00278A58u     /* the shared generator */
+#define SPREAD_UNIT_SCALE_VA 0x0022897Cu     /* a float: the scale of the first value */
+
+/* The settings: two scales applied to a draw each, and two half-widths of the
+ * ranges the draws are taken from. What they mean in game terms is not known. */
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    float    scale_b;            /* +0x04: scales the third value */
+    float    half_width_b;       /* +0x08: the range of the third value */
+    float    scale_a;            /* +0x0C: scales the second value */
+    float    half_width_a;       /* +0x10: the range of the second value */
+} SpreadSettings;
+_Static_assert(offsetof(SpreadSettings, scale_b) == 0x04 && offsetof(SpreadSettings, half_width_a) == 0x10,
+               "SpreadSettings layout");
+
+typedef struct { float unit_scaled, second, third; } SpreadTriple;
+
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t settings;           /* +0x18: guest address of SpreadSettings, or 0 */
+    uint8_t  unknown_0x1C[4];
+    int32_t  count;              /* +0x20 */
+    uint8_t  unknown_0x24[4];
+    uint32_t triples;            /* +0x28: guest address of SpreadTriple[count] */
+} SpreadList;
+_Static_assert(offsetof(SpreadList, settings) == 0x18 && offsetof(SpreadList, count) == 0x20
+               && offsetof(SpreadList, triples) == 0x28, "SpreadList layout");
+
+/* 0x00092A40: fill every triple of the list with fresh random numbers from the
+ * shared generator, each triple in this order:
+ *   first  = unit * [0x0022897C]
+ *   second = (draw(-hwa, hwa) + 1) * scale_a, negated when the draw of
+ *            "below 1" is 0 (it always is, but it is drawn; kept)
+ *   third  = (draw(-hwb, hwb) + 1) * scale_b
+ * (the second's range is drawn first, then the unit, then the "below 1"). All x87,
+ * rounded each step. Nothing happens without settings or with a count of 0. */
+static void spread_list_fill(const SpreadList *list)
+{
+    if (list->settings == 0)
+        return;
+    Rng *rng = GUEST(Rng, SPREAD_SHARED_RNG_VA);
+    const SpreadSettings *s = GUEST(const SpreadSettings, list->settings);
+    RangeF range_a = { -s->half_width_a, s->half_width_a };
+    RangeF range_b = { -s->half_width_b, s->half_width_b };
+    for (int32_t i = 0; i < list->count; i++) {
+        SpreadTriple *t = GUEST(SpreadTriple, list->triples) + i;
+        float second = (float)x87_mul(x87_add(rng_in_range_float(rng, &range_a), 1.0), s->scale_a);
+        t->unit_scaled = (float)x87_mul(rng_unit(rng), *GUEST(const float, SPREAD_UNIT_SCALE_VA));
+        if (rng_below(rng, 1) == 0)
+            second = -second;
+        t->second = second;
+        t->third = (float)x87_mul(x87_add(rng_in_range_float(rng, &range_b), 1.0), s->scale_b);
+    }
+}
+
+void rng_glue_spread_list_fill(void)
+{
+    spread_list_fill(GUEST(const SpreadList, g_ecx));
+    guest_return(0);
+}
+
+int rng_writes_spread_list_fill(GuestRange *out, int max)
+{
+    const SpreadList *list = GUEST(const SpreadList, g_ecx);
+    int n = add_write_range(out, max, 0, SPREAD_SHARED_RNG_VA, sizeof(Rng));
+    if (list->settings == 0 || list->count <= 0)
+        return n;
+    return add_write_range(out, max, n, list->triples, (uint32_t)list->count * (uint32_t)sizeof(SpreadTriple));
+}

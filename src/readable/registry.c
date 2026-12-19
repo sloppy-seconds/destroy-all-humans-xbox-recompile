@@ -122,6 +122,28 @@ void sub_00017500(void);
 void sub_00013D80(void);
 void sub_00013D90(void);
 void sub_00011FF0(void);
+void sub_000D4D50(void); void vecmath_glue_points_within_tolerance(void);
+void sub_000F8950(void); void small_glue_scaled_by_285d58(void);
+void sub_000F8960(void); void small_glue_scaled_by_285d5c(void);
+void sub_000FC120(void); void containers_glue_ease_blend_step(void); int containers_writes_ease_blend_step(GuestRange *, int);
+void sub_00092A40(void); void rng_glue_spread_list_fill(void); int rng_writes_spread_list_fill(GuestRange *, int);
+void sub_000951B0(void); void containers_glue_timed_list_age(void); int containers_writes_timed_list_age(GuestRange *, int);
+void sub_000C82D0(void); void geometry_glue_mat3_transform3_transposed(void);
+void sub_0006F340(void); void small_glue_stored_float_compare(void);
+void sub_0018D070(void); void matrix_glue_quat_scale_to_unit_xyz(void); int matrix_writes_arg0_vec4(GuestRange *, int);
+void sub_000B7370(void); void nodes_glue_construct_extent_node(void);
+void sub_001A16F0(void); void containers_glue_keyed_span(void); int containers_writes_arg0_slot(GuestRange *, int);
+void sub_001A1790(void); void containers_glue_key_list_span(void);
+void sub_0007DDD0(void); void small_glue_body_field_78(void);
+void sub_00132140(void); void small_glue_global_286884_field_10(void);
+void sub_0007E0D0(void); void small_glue_const_22c87c(void);
+void sub_00111AA0(void); void small_glue_inner_field_bc(void);
+void sub_00119470(void); void matrix_glue_point_in_matrix_cube(void);
+void sub_000B8870(void); void matrix_glue_quat_from_rotation_matrix(void); int matrix_writes_quat_from_rotation_matrix(GuestRange *, int);
+void sub_00081800(void);
+void sub_00081820(void);
+void small_glue_body_field_18(void);
+void small_glue_body_field_1c(void);
 void sub_00012030(void);
 void sub_0012AC10(void);
 void sub_00043600(void);
@@ -2019,6 +2041,26 @@ static const ReadableRoutine k_routines[] = {
     { 0x00017500u, "addr_274", sub_00017500, small_glue_addr_274, RET_INT, small_writes_none },
     { 0x00013D80u, "addr_28c", sub_00013D80, small_glue_addr_28c, RET_INT, small_writes_none },
     { 0x00013D90u, "addr_348", sub_00013D90, small_glue_addr_348, RET_INT, small_writes_none },
+    { 0x00081800u, "body_field_18", sub_00081800, small_glue_body_field_18, RET_ST0, small_writes_none },
+    { 0x00081820u, "body_field_1c", sub_00081820, small_glue_body_field_1c, RET_ST0, small_writes_none },
+    { 0x000B8870u, "quat_from_rotation_matrix", sub_000B8870, matrix_glue_quat_from_rotation_matrix, RET_VOID, matrix_writes_quat_from_rotation_matrix },
+    { 0x00119470u, "point_in_matrix_cube", sub_00119470, matrix_glue_point_in_matrix_cube, RET_INT, small_writes_none },
+    { 0x0007DDD0u, "body_field_78", sub_0007DDD0, small_glue_body_field_78, RET_ST0, small_writes_none },
+    { 0x00132140u, "global_286884_field_10", sub_00132140, small_glue_global_286884_field_10, RET_ST0, small_writes_none },
+    { 0x0007E0D0u, "const_22c87c", sub_0007E0D0, small_glue_const_22c87c, RET_ST0, small_writes_none },
+    { 0x00111AA0u, "inner_field_bc", sub_00111AA0, small_glue_inner_field_bc, RET_ST0, small_writes_none },
+    { 0x001A16F0u, "keyed_span", sub_001A16F0, containers_glue_keyed_span, RET_ST0, containers_writes_arg0_slot },
+    { 0x001A1790u, "key_list_span", sub_001A1790, containers_glue_key_list_span, RET_ST0, containers_writes_arg0_slot },
+    { 0x000B7370u, "construct_extent_node", sub_000B7370, nodes_glue_construct_extent_node, RET_INT, nodes_writes_ecx_20b },
+    { 0x0018D070u, "quat_scale_to_unit_xyz", sub_0018D070, matrix_glue_quat_scale_to_unit_xyz, RET_VOID, matrix_writes_arg0_vec4 },
+    { 0x0006F340u, "stored_float_compare", sub_0006F340, small_glue_stored_float_compare, RET_INT, small_writes_none },
+    { 0x000C82D0u, "mat3_transform3_transposed", sub_000C82D0, geometry_glue_mat3_transform3_transposed, RET_VOID, geometry_writes_ecx_48 },
+    { 0x000951B0u, "timed_list_age", sub_000951B0, containers_glue_timed_list_age, RET_VOID, containers_writes_timed_list_age },
+    { 0x00092A40u, "spread_list_fill", sub_00092A40, rng_glue_spread_list_fill, RET_VOID, rng_writes_spread_list_fill },
+    { 0x000FC120u, "ease_blend_step", sub_000FC120, containers_glue_ease_blend_step, RET_VOID, containers_writes_ease_blend_step },
+    { 0x000F8950u, "scaled_by_285d58", sub_000F8950, small_glue_scaled_by_285d58, RET_ST0, small_writes_none },
+    { 0x000F8960u, "scaled_by_285d5c", sub_000F8960, small_glue_scaled_by_285d5c, RET_ST0, small_writes_none },
+    { 0x000D4D50u, "points_within_tolerance", sub_000D4D50, vecmath_glue_points_within_tolerance, RET_INT, vecmath_writes_none },
     { 0x00011FF0u, "float_6c", sub_00011FF0, small_glue_float_6c, RET_ST0, small_writes_none },
     { 0x00012030u, "zero_18", sub_00012030, small_glue_zero_18, RET_INT, small_writes_none },
     { 0x0012AC10u, "nothing_3args", sub_0012AC10, small_glue_nothing_3args, RET_INT, small_writes_none },

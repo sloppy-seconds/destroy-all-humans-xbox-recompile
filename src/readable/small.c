@@ -1047,3 +1047,158 @@ void small_glue_stored_compare(void)
     g_eax = r;
     guest_return(4);
 }
+
+/* ------------------------------------------- float getters through a body */
+
+/* Objects that keep their body (the physical part) as a pointer at +0x130; the
+ * four getters below read one float of it. What each float is: not yet known. */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    float    field_0x18;         /* +0x18 */
+    float    field_0x1C;         /* +0x1C */
+    uint8_t  unknown_0x20[0x78 - 0x20];
+    float    field_0x78;         /* +0x78 */
+} BodyFloats;
+_Static_assert(offsetof(BodyFloats, field_0x18) == 0x18, "BodyFloats layout");
+_Static_assert(offsetof(BodyFloats, field_0x1C) == 0x1C, "BodyFloats layout");
+_Static_assert(offsetof(BodyFloats, field_0x78) == 0x78, "BodyFloats layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x130];
+    uint32_t body;               /* +0x130: guest address of a BodyFloats */
+} HasBody130;
+_Static_assert(offsetof(HasBody130, body) == 0x130, "HasBody130 layout");
+
+/* 0x00081800, 0x00081820, 0x0007DDD0: the float is the result. */
+static float body_field_18(const HasBody130 *o) { return GUEST(const BodyFloats, o->body)->field_0x18; }
+static float body_field_1c(const HasBody130 *o) { return GUEST(const BodyFloats, o->body)->field_0x1C; }
+static float body_field_78(const HasBody130 *o) { return GUEST(const BodyFloats, o->body)->field_0x78; }
+
+void small_glue_body_field_18(void)
+{ double r = body_field_18(GUEST(HasBody130, g_ecx)); guest_return(0); guest_return_st0(r); }
+void small_glue_body_field_1c(void)
+{ double r = body_field_1c(GUEST(HasBody130, g_ecx)); guest_return(0); guest_return_st0(r); }
+void small_glue_body_field_78(void)
+{ double r = body_field_78(GUEST(HasBody130, g_ecx)); guest_return(0); guest_return_st0(r); }
+
+/* ------------------------------------------------------- other float getters */
+
+/* 0x00132140: field +0x10 of the object the global at 0x00286884 points to.
+ * What it is: not yet known. */
+#define GLOBAL_286884_VA 0x00286884u
+
+typedef struct {
+    uint8_t unknown_0x00[0x10];
+    float   field_0x10;          /* +0x10 */
+} Global286884;
+_Static_assert(offsetof(Global286884, field_0x10) == 0x10, "Global286884 layout");
+
+static float global_286884_field_10(void)
+{
+    return GUEST(const Global286884, GUEST_U32(GLOBAL_286884_VA))->field_0x10;
+}
+
+void small_glue_global_286884_field_10(void)
+{
+    double r = global_286884_field_10();
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+/* 0x0007E0D0: a constant float, the one stored at 0x0022C87C. */
+#define CONST_22C87C_VA 0x0022C87Cu
+
+static float const_22c87c(void) { return *GUEST(const float, CONST_22C87C_VA); }
+
+void small_glue_const_22c87c(void)
+{
+    double r = const_22c87c();
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+/* 0x00111AA0: field +0xBC of the object at +0x10 of this. */
+typedef struct {
+    uint8_t unknown_0x00[0xBC];
+    float   field_0xBC;          /* +0xBC */
+} Inner0xBC;
+_Static_assert(offsetof(Inner0xBC, field_0xBC) == 0xBC, "Inner0xBC layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t inner;              /* +0x10: guest address of an Inner0xBC */
+} HasInner10;
+_Static_assert(offsetof(HasInner10, inner) == 0x10, "HasInner10 layout");
+
+static float inner_field_bc(const HasInner10 *o) { return GUEST(const Inner0xBC, o->inner)->field_0xBC; }
+
+void small_glue_inner_field_bc(void)
+{
+    double r = inner_field_bc(GUEST(HasInner10, g_ecx));
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+/* 0x0006F340: the same stored comparison over floats: the argument's float is
+ * compared with the stored one with the operator of CompareOp. A NaN on either
+ * side makes every answer false except "!=". Any other operator answers false. */
+typedef struct { float value; uint32_t op; } StoredFloatCompare;
+_Static_assert(offsetof(StoredFloatCompare, op) == 4, "StoredFloatCompare layout");
+
+static bool stored_float_compare(const StoredFloatCompare *c, const float *arg)
+{
+    float rhs = *arg, lhs = c->value;
+    switch (c->op) {
+    case CMP_EQ_OP: return rhs == lhs;
+    case CMP_NE_OP: return rhs != lhs;
+    case CMP_GT_OP: return rhs > lhs;
+    case CMP_GE_OP: return rhs >= lhs;
+    case CMP_LT_OP: return rhs < lhs;
+    case CMP_LE_OP: return rhs <= lhs;
+    default:        return false;
+    }
+}
+
+void small_glue_stored_float_compare(void)
+{
+    const StoredFloatCompare *c = GUEST(const StoredFloatCompare, g_ecx);
+    uint32_t op = c->op;
+    uint32_t r = stored_float_compare(c, GUEST(const float, guest_arg(0)));
+    /* an unknown operator sets only al: the rest of eax is the operator - 1 */
+    if (op - 1u > CMP_LE_OP - 1u)
+        r |= (op - 1u) & ~0xFFu;
+    g_eax = r;
+    guest_return(4);
+}
+
+/* 0x000F8950, 0x000F8960: the argument float times a float global (0x00285D58
+ * and 0x00285D5C), x87 rounded. What the two numbers are: not yet known. */
+#define GLOBAL_285D58_VA 0x00285D58u
+#define GLOBAL_285D5C_VA 0x00285D5Cu
+
+static double scaled_by_global(uint32_t global_va, float v)
+{
+    return x87_mul(*GUEST(const float, global_va), v);
+}
+
+static float float_arg(unsigned i)
+{
+    uint32_t bits = guest_arg(i);
+    float v;
+    memcpy(&v, &bits, sizeof v);
+    return v;
+}
+
+void small_glue_scaled_by_285d58(void)
+{
+    double r = scaled_by_global(GLOBAL_285D58_VA, float_arg(0));
+    guest_return(4);
+    guest_return_st0(r);
+}
+
+void small_glue_scaled_by_285d5c(void)
+{
+    double r = scaled_by_global(GLOBAL_285D5C_VA, float_arg(0));
+    guest_return(4);
+    guest_return_st0(r);
+}
