@@ -175,10 +175,15 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    ecx's top half whatever it was, and replay matches ecx exactly. When the callee has a
    readable twin, calling it directly avoids the question. A routine that tail-jumps on
    with its own arguments: `guest_thiscall(va, ecx, nargs, args)` with the same arguments,
-   then `guest_return(4 * nargs)` (the callee's `ret` popped them for both). A callee that
+   then `guest_return(4 * nargs)` (the callee's `ret` popped them for both). When the
+   callee stores into its argument slots (scratch), that copy hides the stores: use
+   `guest_tail_jump(va, ecx)` and no `guest_return` (readable.h says why). A callee that
    takes the address of a local: the glue lowers `g_esp` below the local before the
    call and restores it before `guest_return` (`view_project_point` in view.c); the
-   readable function never touches `g_esp`. Pushed arguments: the last push before the
+   readable function never touches `g_esp`. Read every `guest_arg()` first: it is
+   relative to `g_esp`. Replay and shadow run callees for real (only
+   `DAH_READABLE=trace` answers them from a recording), so a callee that writes a
+   local through a pointer works as long as the local sits in your frame. Pushed arguments: the last push before the
    call is argument 0. A pushed value is the value, not a pointer to it, even when the
    compiler builds it through `mov ecx, esp; mov [ecx], v`.
 
