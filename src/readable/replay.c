@@ -517,6 +517,11 @@ static int undeclared_writes(const ReadableRoutine *rt, const CaseHdr *hd, const
     return words;
 }
 
+/* The caller's argument area, compared as the live shadow compares it (64 bytes
+ * from entry esp + 4) even when the routine popped it: below the final esp, but
+ * not the routine's own frame. Set per case. */
+static uint32_t s_args_lo, s_args_hi;
+
 /* Lifted vs other: "" when equal, else what differs (and where, for memory). */
 static const char *compare(const ReadableRoutine *rt, const RunResult *a, const uint8_t *ma,
                            const RunResult *b, const uint8_t *mb, size_t size,
@@ -537,7 +542,8 @@ static const char *compare(const ReadableRoutine *rt, const RunResult *a, const 
         if (page_ignored(pg) || !memcmp(ma + pg * PAGE, mb + pg * PAGE, PAGE)) continue;
         for (size_t o = pg * PAGE; o < (pg + 1) * PAGE; o += 4) {
             uint32_t va = page_va(pg) + (uint32_t)(o - pg * PAGE);
-            if (va >= lo && va < hi) continue;          /* the callee's frame */
+            if (va >= lo && va < hi && !(va >= s_args_lo && va < s_args_hi))
+                continue;                               /* the callee's frame */
             uint32_t u, v;
             memcpy(&u, ma + o, 4); memcpy(&v, mb + o, 4);
             if (u != v) {
@@ -594,6 +600,8 @@ int dah_readable_replay_main(void)
             }
             fclose(f);
             cases++;
+            s_args_lo = hd.in.esp + 4u;
+            s_args_hi = hd.in.esp + 4u + 0x40u;
             if (!run_case(rt, &hd, hashes, RUN_LIFTED, s_ram_a, &a)) {
                 crash++;
                 if (shown++ < 3)
