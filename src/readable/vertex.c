@@ -85,3 +85,89 @@ void vertex_glue_vertex_size_9(void)
     g_ecx = f->flags;                    /* residue */
     guest_return(0);
 }
+
+/* 0x000AA590: take over what a vertex format block (+0x4C of the object) holds. The block
+ * is a flags word and a pointer to its data; the data's fields sit at offsets the flags
+ * choose, and the routines that find them (0x0010DB60, 0x0010DC10, 0x0010DCC0, 0x0010DD70)
+ * are not readable yet.
+ *   flag 0x10 set: the first field (three words) becomes the object's +0x10, and the
+ *                  next 8 bytes are copied to +0x1C (0x000D5200);
+ *   flag 0x04 set: a field is set to 1.0;
+ *   flag 0x80 set: the field found by 0x0010DC10 is written back through 0x0010DD70.
+ * The flags are read again before each step (a step may change them). Finally the
+ * object's +0x08 flags gain 0x800 and are returned. */
+#define FORMAT_FIND_FIRST_VA   0x0010DB60u
+#define FORMAT_SET_ONE_VA      0x0010DCC0u
+#define FORMAT_FIND_LAST_VA    0x0010DC10u
+#define FORMAT_WRITE_LAST_VA   0x0010DD70u
+#define MEMORY_COPY_VA         0x000D5200u
+#define FORMAT_HAS_FIRST       0x10u
+#define FORMAT_HAS_ONE         0x04u
+#define FORMAT_HAS_LAST        0x80u
+#define OBJECT_FORMAT_TAKEN    0x800u
+#define FORMAT_COPY_BYTES      8u
+
+typedef struct { uint32_t flags; uint32_t data; } FormatBlock;
+typedef struct {
+    uint8_t     unknown_0x00[0x08];
+    uint32_t    flags;          /* +0x08 */
+    uint8_t     unknown_0x0C[0x04];
+    uint32_t    first[3];       /* +0x10 */
+    uint8_t     unknown_0x1C[0x08]; /* +0x1C: copied from the format's data */
+    uint8_t     unknown_0x24[0x28];
+    FormatBlock format;         /* +0x4C */
+} FormatOwner;
+_Static_assert(offsetof(FormatOwner, flags) == 0x08, "FormatOwner layout");
+_Static_assert(offsetof(FormatOwner, first) == 0x10, "FormatOwner layout");
+_Static_assert(offsetof(FormatOwner, format) == 0x4C, "FormatOwner layout");
+
+/* the first field of a format's data: three words, then 8 bytes */
+typedef struct { uint32_t words[3]; uint8_t tail[FORMAT_COPY_BYTES]; } FormatFirstField;
+
+/* `one_local` is the guest address of a local the original keeps below its pushes */
+static uint32_t format_take_over(FormatOwner *o, uint32_t self, uint32_t one_local)
+{
+    uint32_t block = self + (uint32_t)offsetof(FormatOwner, format);
+    if (o->format.flags & FORMAT_HAS_FIRST) {
+        uint32_t first_va = guest_thiscall(FORMAT_FIND_FIRST_VA, block, 0, NULL);
+        const FormatFirstField *first = GUEST(const FormatFirstField, first_va);
+        const uint32_t copy_length = FORMAT_COPY_BYTES;
+        o->first[0] = first->words[0];
+        o->first[1] = first->words[1];
+        o->first[2] = first->words[2];
+        guest_call(MEMORY_COPY_VA, self + (uint32_t)offsetof(FormatOwner, unknown_0x1C),
+                   first_va + (uint32_t)offsetof(FormatFirstField, tail), 1, &copy_length);
+    }
+    if (o->format.flags & FORMAT_HAS_ONE) {
+        const float one = 1.0f;
+        memcpy(GUEST(float, one_local), &one, sizeof one);
+        guest_thiscall(FORMAT_SET_ONE_VA, block, 1, &one_local);
+    }
+    if (o->format.flags & FORMAT_HAS_LAST) {
+        uint32_t last = guest_thiscall(FORMAT_FIND_LAST_VA, block, 0, NULL);
+        guest_thiscall(FORMAT_WRITE_LAST_VA, block, 1, &last);
+    }
+    o->flags |= OBJECT_FORMAT_TAKEN;
+    return o->flags;
+}
+
+/* thiscall, no arguments; eax ends as the object's new flags. The local holding 1.0 is
+ * below the pushes. */
+void vertex_glue_format_take_over(void)
+{
+    uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 0xCu;
+    g_eax = format_take_over(GUEST(FormatOwner, self), self, entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int vertex_writes_format_take_over(GuestRange *out, int max)
+{
+    const FormatOwner *o = GUEST(const FormatOwner, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(FormatOwner, flags), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(FormatOwner, first), sizeof(uint32_t) * 3 + FORMAT_COPY_BYTES);
+    if (o->format.flags & (FORMAT_HAS_ONE | FORMAT_HAS_LAST))
+        n = add_write_range(out, max, n, o->format.data, 0x80);   /* the fields the format's flags choose, at most this far in */
+    return n;
+}

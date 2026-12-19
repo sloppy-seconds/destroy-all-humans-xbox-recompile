@@ -449,6 +449,10 @@ void objects_glue_lua_is_nil(void)   { g_eax = lua_type_of(g_ecx, (int32_t)guest
 void objects_glue_lua_is_none(void)  { g_eax = lua_type_of(g_ecx, (int32_t)guest_arg(0)) == -1; guest_return(4); }
 void objects_glue_lua_is_table(void) { g_eax = lua_type_of(g_ecx, (int32_t)guest_arg(0)) == 4;  guest_return(4); }
 
+/* 0x00139470 and 0x001393F0: the same for userdata (0) and function (5) */
+void objects_glue_lua_is_userdata(void) { g_eax = lua_type_of(g_ecx, (int32_t)guest_arg(0)) == 0;  guest_return(4); }
+void objects_glue_lua_is_function(void) { g_eax = lua_type_of(g_ecx, (int32_t)guest_arg(0)) == 5;  guest_return(4); }
+
 /* 0x00139410: the interpreter's "is string" test (a string or a number),
  * normalised to 0/1. */
 static bool lua_is_string(uint32_t L, int32_t index)
@@ -1118,3 +1122,108 @@ void objects_glue_velocity_step(void)
 }
 
 int objects_writes_arg1_vec3(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(1); out[0].len = 12; return 1; }
+
+/* 0x000CFB60: destructor of the 0x00232A14 class: the vtable is reset, the object is
+ * released from the manager (global 0x002789A8; the routine at 0x000D2260, not readable
+ * yet, clears the manager's slots that hold it), and the object it points at (+4) is
+ * detached: its link (+0x3C) cleared, its flags (+0x46) get 0x0004 set and 0x0100
+ * cleared, and this class forgets it. */
+#define OBJECT_MANAGER_GLOBAL_VA 0x002789A8u
+#define MANAGER_RELEASE_VA 0x000D2260u
+#define DETACH_FLAG_SET 0x0004u
+#define DETACH_FLAG_CLEARED 0x0100u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t link;              /* +0x3C */
+    uint8_t  unknown_0x40[6];
+    uint16_t flags;             /* +0x46 */
+} LinkedObject;
+_Static_assert(offsetof(LinkedObject, link) == 0x3C, "LinkedObject layout");
+_Static_assert(offsetof(LinkedObject, flags) == 0x46, "LinkedObject layout");
+
+/* returns the object that was linked (0 if none) */
+static uint32_t destroy_232a14(Object232A14 *o, uint32_t self)
+{
+    uint32_t linked;
+    o->vtable = OBJECT_232A14_VTABLE;
+    guest_thiscall(MANAGER_RELEASE_VA, GUEST_U32(OBJECT_MANAGER_GLOBAL_VA), 1, &self);
+    linked = o->field_0x04;
+    if (linked) {
+        LinkedObject *l = GUEST(LinkedObject, linked);
+        l->link = 0;
+        l->flags = (uint16_t)((l->flags & ~DETACH_FLAG_CLEARED) | DETACH_FLAG_SET);
+        o->field_0x04 = 0;
+    }
+    return linked;
+}
+
+/* thiscall, no arguments; eax ends as the object that was linked (0 if none) */
+void objects_glue_destroy_232a14(void)
+{
+    uint32_t self = g_ecx;
+    g_eax = destroy_232a14(GUEST(Object232A14, self), self);
+    guest_return(0);
+}
+
+int objects_writes_destroy_232a14(GuestRange *out, int max)
+{
+    uint32_t manager = GUEST_U32(OBJECT_MANAGER_GLOBAL_VA);
+    uint32_t linked = GUEST(const Object232A14, g_ecx)->field_0x04;
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(Object232A14));
+    n = add_write_range(out, max, n, manager, 3 * sizeof(uint32_t));
+    if (linked)
+        n = add_write_range(out, max, n, linked + (uint32_t)offsetof(LinkedObject, link),
+                            (uint32_t)(sizeof(LinkedObject) - offsetof(LinkedObject, link)));
+    return n;
+}
+
+/* 0x00107E80: look up a value held by an object: its own helper (+0x28) says it at +0x80;
+ * without a helper the object's first field (an owner) is asked for its sub-object
+ * (0x000E2850, not readable yet; asked for 0) and that one's value (+0x38) is used. The
+ * value is stored through the argument pointer and the answer is whether it is non-zero;
+ * when nothing could be asked, nothing is stored and the answer is false. */
+#define OWNER_SUB_OBJECT_VA 0x000E2850u
+
+typedef struct { uint8_t unknown_0x00[0x80]; uint32_t value; } HelperWithValue;        /* +0x80 */
+typedef struct { uint8_t unknown_0x00[0x38]; uint32_t value; } SubObjectWithValue;     /* +0x38 */
+typedef struct {
+    uint32_t owner;             /* +0x00 */
+    uint8_t  unknown_0x04[0x24];
+    uint32_t helper;            /* +0x28 */
+} ObjectWithHelper;
+_Static_assert(offsetof(HelperWithValue, value) == 0x80, "HelperWithValue layout");
+_Static_assert(offsetof(SubObjectWithValue, value) == 0x38, "SubObjectWithValue layout");
+_Static_assert(offsetof(ObjectWithHelper, helper) == 0x28, "ObjectWithHelper layout");
+
+/* returns whether a value was found; the value goes to *value_out */
+static bool helper_value(const ObjectWithHelper *o, uint32_t *value_out)
+{
+    if (o->helper) {
+        *value_out = GUEST(const HelperWithValue, o->helper)->value;
+    } else {
+        const uint32_t zero = 0;
+        uint32_t sub_object = guest_thiscall(OWNER_SUB_OBJECT_VA, o->owner, 1, &zero);
+        if (!sub_object)
+            return false;
+        *value_out = GUEST(const SubObjectWithValue, sub_object)->value;
+    }
+    return true;
+}
+
+/* thiscall, one argument (where to store the value); eax = the value with its low byte
+ * replaced by the answer (non-zero), or 0 when nothing could be asked */
+void objects_glue_helper_value(void)
+{
+    uint32_t out = guest_arg(0), value;
+    bool found = helper_value(GUEST(const ObjectWithHelper, g_ecx), &value);
+    if (found)
+        *GUEST(uint32_t, out) = value;
+    g_eax = found ? ((value & ~0xFFu) | (value != 0 ? 1u : 0u)) : 0u;
+    guest_return(4);
+}
+
+int objects_writes_helper_value(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+}

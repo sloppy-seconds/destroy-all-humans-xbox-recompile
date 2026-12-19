@@ -1403,3 +1403,46 @@ int matrix_writes_body_step(GuestRange *out, int max)
     return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, previous_carried),
                            (uint32_t)(sizeof(PlacedBody) - offsetof(PlacedBody, previous_carried)));
 }
+
+/* 0x000C0EC0: the same step as 0x000C1000 (advance a body by dt seconds), reached through
+ * a three-argument entry: the dt pointer, an argument it does not use, and a third whose
+ * value plus the matrix offset comes back as the result. */
+/* thiscall, three arguments (dt by pointer, unused, a base address); eax ends as that
+ * base address plus the matrix's offset in a body */
+void matrix_glue_body_step_wide(void)
+{
+    uint32_t base = guest_arg(2);
+    body_step(GUEST(PlacedBody, g_ecx), *GUEST(const float, guest_arg(0)));
+    g_eax = base + (uint32_t)offsetof(PlacedBody, matrix);
+    guest_return(12);
+}
+
+/* 0x0014358B (not readable yet): out = a x b for 4x4 matrices, three arguments, which
+ * writes all 64 bytes at out. */
+#define MAT4_MULTIPLY_SSE_VA 0x0014358Bu
+
+static uint32_t mat4_multiply_sse(uint32_t out, uint32_t a, uint32_t b)
+{
+    const uint32_t args[3] = { out, a, b };
+    return guest_thiscall(MAT4_MULTIPLY_SSE_VA, out, 3, args);
+}
+
+/* 0x000D6480: this = a x b, the matrices being (this, edx, argument) */
+/* thiscall, one argument with a second matrix in edx; eax ends as this */
+void matrix_glue_multiply_to_this(void)
+{
+    g_eax = mat4_multiply_sse(g_ecx, g_edx, guest_arg(0));
+    guest_return(4);
+}
+
+int matrix_writes_mat4_this(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Mat4));
+}
+
+/* 0x000D6490: this = this x edx, through the same multiply */
+void matrix_glue_multiply_in_place(void)
+{
+    g_eax = mat4_multiply_sse(g_ecx, g_ecx, g_edx);
+    guest_return(0);
+}

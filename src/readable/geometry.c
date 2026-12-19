@@ -1153,3 +1153,45 @@ int geometry_writes_smoothed_value_set(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SmoothedValue, earlier),
                            (uint32_t)(sizeof(SmoothedValue) - offsetof(SmoothedValue, earlier)));
 }
+
+/* 0x000D7430: set up an oriented box from an orientation, a centre and a size. The
+ * rotation (the matrix of the orientation, 0x000D7990, not readable yet) fills the
+ * first three floats of each of three rows; the centre's components are copied into
+ * each row's fourth word, and the half extents are the size times 0.5 (SSE single). */
+#define ROTATION_FROM_QUAT_VA 0x000D7990u
+
+typedef struct {
+    float    rotation[3];
+    uint32_t centre;            /* one component of the centre, as bits */
+} OrientedBoxRow;
+typedef struct {
+    OrientedBoxRow row[3];      /* +0x00 */
+    float    half_extent[3];    /* +0x30 */
+} OrientedBox;
+_Static_assert(offsetof(OrientedBox, half_extent) == 0x30, "OrientedBox layout");
+
+static void oriented_box_set(OrientedBox *box, uint32_t box_va, uint32_t orientation_va,
+                             const uint32_t centre[3], const float size[3])
+{
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    guest_call(ROTATION_FROM_QUAT_VA, box_va, orientation_va, 0, NULL);
+    for (int i = 0; i < 3; i++)
+        box->half_extent[i] = size[i] * half;
+    for (int i = 0; i < 3; i++)
+        box->row[i].centre = centre[i];
+}
+
+/* thiscall, arguments (orientation, centre, size); eax ends as this */
+void geometry_glue_oriented_box_set(void)
+{
+    uint32_t box = g_ecx;
+    oriented_box_set(GUEST(OrientedBox, box), box, guest_arg(0), GUEST(const uint32_t, guest_arg(1)),
+                     GUEST(const float, guest_arg(2)));
+    g_eax = box;
+    guest_return(12);
+}
+
+int geometry_writes_oriented_box_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(OrientedBox));
+}

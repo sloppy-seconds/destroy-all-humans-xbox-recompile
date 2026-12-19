@@ -167,6 +167,8 @@ set(GAME_SOURCES
     src/readable/x87.c
     src/readable/memstr.c
     src/readable/matrix.c
+    src/readable/lod.c
+    src/readable/clipping.c
     src/readable/objects.c
     src/readable/containers.c
     src/readable/lists.c

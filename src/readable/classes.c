@@ -1319,3 +1319,177 @@ int classes_writes_pool_move_first(GuestRange *out, int max)
     }
     return n;
 }
+
+/* 0x0001AFD0: construct the class with the vtable at 0x00226E60: its owner stored, a
+ * count of 4, a flag set, a constant seed (0x76E67B07), a 24-byte array of zeros
+ * (cleared by the routine at 0x00094CB0, not readable yet) and five more flags set. */
+#define VTABLE_226E60 0x00226E60u
+#define ZEROED_ARRAY_CLEAR_VA 0x00094CB0u
+#define CLASS_226E60_SEED 0x76E67B07u
+
+typedef struct {
+    uint32_t vtable;            /* +0x00 */
+    uint32_t owner;             /* +0x04 */
+    uint32_t unknown_0x08;      /* +0x08 */
+    uint32_t count;             /* +0x0C */
+    uint8_t  flag_0x10;         /* +0x10 */
+    uint8_t  unknown_0x11[3];
+    uint32_t unknown_0x14;      /* +0x14 */
+    uint32_t seed;              /* +0x18 */
+    uint32_t unknown_0x1C;      /* +0x1C */
+    uint32_t unknown_0x20;      /* +0x20 */
+    uint32_t zeroed[6];         /* +0x24 */
+    uint8_t  unknown_0x3C[4];
+    uint8_t  flags[5];          /* +0x40 */
+} Class226E60;
+_Static_assert(offsetof(Class226E60, zeroed) == 0x24, "Class226E60 layout");
+_Static_assert(offsetof(Class226E60, flags) == 0x40, "Class226E60 layout");
+
+static void construct_226e60(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    d->owner = owner;
+    d->vtable = VTABLE_226E60;
+    d->unknown_0x08 = 0;
+    d->count = 4;
+    d->flag_0x10 = 1;
+    d->unknown_0x14 = 0;
+    d->seed = CLASS_226E60_SEED;
+    d->unknown_0x1C = 0;
+    d->unknown_0x20 = 0;
+    guest_thiscall(ZEROED_ARRAY_CLEAR_VA, self + (uint32_t)offsetof(Class226E60, zeroed), 0, NULL);
+    for (int i = 0; i < 5; i++)
+        d->flags[i] = 1;
+}
+
+/* thiscall, one argument (the owner); eax ends as this */
+void classes_glue_construct_226e60(void)
+{
+    uint32_t self = g_ecx;
+    construct_226e60(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int classes_writes_construct_226e60(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Class226E60));
+}
+
+/* An object that keeps time in a state: elapsed seconds (+0x08), the last step (+0x0C),
+ * the state (+0x10) and flags (+0x14). The routine at 0x000329F0 (not readable yet) calls
+ * the virtual method for the state, which may write anywhere in the object. */
+typedef struct {
+    uint32_t vtable;            /* +0x00 */
+    uint32_t unknown_0x04;      /* +0x04 */
+    float    elapsed;           /* +0x08 */
+    float    last_step;         /* +0x0C */
+    uint32_t state;             /* +0x10 */
+    uint32_t flags;             /* +0x14 */
+    uint8_t  unknown_0x18[0xE8];  /* the state methods of the subclasses write here too (up to +0x90 seen); declared generously */
+} TimedStateObject;
+_Static_assert(offsetof(TimedStateObject, elapsed) == 0x08, "TimedStateObject layout");
+_Static_assert(offsetof(TimedStateObject, flags) == 0x14, "TimedStateObject layout");
+
+#define TIMED_STATE_UPDATE_VA 0x000329F0u
+#define TIMED_STATE_ACTIVE 0x01u
+
+/* 0x00032B90: advance the time by a step: the step is remembered, added to the elapsed
+ * time (x87 single precision), and the state's update runs. While the active flag is set
+ * and the elapsed time is above one half, the flag is cleared. */
+static void timed_state_advance(TimedStateObject *o, uint32_t self, float step)
+{
+    o->last_step = step;
+    o->elapsed = (float)x87_add(step, o->elapsed);
+    guest_thiscall(TIMED_STATE_UPDATE_VA, self, 0, NULL);
+    if ((o->flags & TIMED_STATE_ACTIVE) && o->elapsed > *GUEST(const float, GAME_FLOAT_HALF_VA))
+        o->flags &= ~TIMED_STATE_ACTIVE;
+}
+
+/* thiscall, one argument (the step, a float); the original's eax is leftover state (the
+ * compare's status word on one path), which callers ignore, so eax is left as the update
+ * routine left it */
+void classes_glue_timed_state_advance(void)
+{
+    uint32_t self = g_ecx;
+    uint32_t bits = guest_arg(0);
+    float step;
+    memcpy(&step, &bits, sizeof step);
+    timed_state_advance(GUEST(TimedStateObject, self), self, step);
+    guest_return(4);
+}
+
+int classes_writes_timed_state_advance(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(TimedStateObject));
+}
+
+/* 0x001363C0: construct the class with the vtable at 0x002380C0, a derived class whose
+ * base (0x00132350, not readable yet, given the number 5) fills the first part. The seven
+ * arguments are stored into the derived part, beside some constants (12 and 6 and a
+ * flag set); the fourth is a 16-bit value, sign-extended. Most fields are not understood. */
+#define VTABLE_2380C0 0x002380C0u
+#define CLASS_2380C0_BASE_CONSTRUCT_VA 0x00132350u
+#define CLASS_2380C0_BASE_ARGUMENT 5u
+
+typedef struct {
+    uint8_t  base_part[0x88];   /* written by the base constructor (vtable at +0 replaced) */
+    uint32_t arg0;              /* +0x88 */
+    uint32_t constant_12;       /* +0x8C */
+    uint32_t arg1;              /* +0x90 */
+    uint32_t arg2;              /* +0x94 */
+    uint8_t  flag_0x98;         /* +0x98 */
+    uint8_t  unknown_0x99[3];
+    uint32_t constant_6;        /* +0x9C */
+    int32_t  arg3;              /* +0xA0 */
+    uint32_t unknown_0xA4;      /* +0xA4 */
+    uint32_t unknown_0xA8;      /* +0xA8 */
+    uint32_t unknown_0xAC;      /* +0xAC */
+    uint32_t unknown_0xB0;      /* +0xB0 */
+    uint32_t unknown_0xB4;      /* +0xB4 */
+    uint32_t arg5;              /* +0xB8 */
+    uint32_t arg6;              /* +0xBC */
+    uint32_t arg4;              /* +0xC0 */
+    uint32_t unknown_0xC4;      /* +0xC4 */
+} Class2380C0;
+_Static_assert(offsetof(Class2380C0, arg0) == 0x88, "Class2380C0 layout");
+_Static_assert(offsetof(Class2380C0, arg4) == 0xC0, "Class2380C0 layout");
+
+static void construct_2380c0(Class2380C0 *d, uint32_t self, const uint32_t arg[7])
+{
+    const uint32_t base_argument = CLASS_2380C0_BASE_ARGUMENT;
+    guest_thiscall(CLASS_2380C0_BASE_CONSTRUCT_VA, self, 1, &base_argument);
+    *(uint32_t *)d = VTABLE_2380C0;
+    d->unknown_0xA8 = 0;
+    d->unknown_0xB0 = 0;
+    d->unknown_0xAC = 0;
+    d->unknown_0xA4 = 0;
+    d->unknown_0xB4 = 1;
+    d->unknown_0xC4 = 0;
+    d->arg0 = arg[0];
+    d->arg1 = arg[1];
+    d->arg2 = arg[2];
+    d->arg3 = (int16_t)arg[3];
+    d->flag_0x98 = 1;
+    d->arg4 = arg[4];
+    d->constant_12 = 12;
+    d->constant_6 = 6;
+    d->arg5 = arg[5];
+    d->arg6 = arg[6];
+}
+
+/* thiscall, seven arguments (the fourth a 16-bit value); eax ends as this */
+void classes_glue_construct_2380c0(void)
+{
+    uint32_t self = g_ecx;
+    uint32_t arg[7];
+    for (unsigned i = 0; i < 7; i++)
+        arg[i] = guest_arg(i);
+    construct_2380c0(GUEST(Class2380C0, self), self, arg);
+    g_eax = self;
+    guest_return(28);
+}
+
+int classes_writes_construct_2380c0(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Class2380C0));
+}
