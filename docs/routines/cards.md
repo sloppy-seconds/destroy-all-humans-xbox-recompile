@@ -15,8 +15,8 @@ them. Take the first one nobody has claimed in your class. The skill:
 
 | class | count |
 |---|---:|
-| easy | 196 |
-| medium | 45 |
+| easy | 198 |
+| medium | 43 |
 | hard | 2849 |
 
 ## easy
@@ -28,6 +28,7 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x000E52C0 | T2 | 76 | 6 | 6 | callees: 0xE5A40 | [recomp_0022.c:14521](../../src/recomp/gen/recomp_0022.c#L14521) |
 | 0x0008A690 | T2 | 64 | 5 | 4 |  | [recomp_0012.c:28168](../../src/recomp/gen/recomp_0012.c#L28168) |
 | 0x0009E0D0 | T2 | 73 | 5 | 1 |  | [recomp_0014.c:25542](../../src/recomp/gen/recomp_0014.c#L25542) |
+| 0x000D3D70 | T2 | 90 | 5 | 3 | callees: 0xCFE50, 0xD03C0 | [recomp_0020.c:5916](../../src/recomp/gen/recomp_0020.c#L5916) |
 | 0x00132030 | T1 | 3 | 4 | 2 |  | [recomp_0030.c:12796](../../src/recomp/gen/recomp_0030.c#L12796) |
 | 0x00067480 | T2 | 45 | 4 | 7 |  | [recomp_0009.c:2444](../../src/recomp/gen/recomp_0009.c#L2444) |
 | 0x0006DC70 | T1 | 2 | 3 | 4 |  | [recomp_0009.c:23886](../../src/recomp/gen/recomp_0009.c#L23886) |
@@ -35,6 +36,7 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x000DA390 | T1 | 2 | 3 | 8 |  | [recomp_0021.c:4591](../../src/recomp/gen/recomp_0021.c#L4591) |
 | 0x001226E0 | T1 | 2 | 3 | 1 |  | [recomp_0028.c:16953](../../src/recomp/gen/recomp_0028.c#L16953) |
 | 0x001226F0 | T1 | 2 | 3 | 1 |  | [recomp_0028.c:16975](../../src/recomp/gen/recomp_0028.c#L16975) |
+| 0x000D19D0 | T2 | 17 | 3 | 8 | callees: 0xCFE50, 0xD03C0 | [recomp_0019.c:31364](../../src/recomp/gen/recomp_0019.c#L31364) |
 | 0x00093C10 | T2 | 44 | 3 | 12 |  | [recomp_0013.c:24369](../../src/recomp/gen/recomp_0013.c#L24369) |
 | 0x0008A620 | T2 | 45 | 3 | 4 |  | [recomp_0012.c:28072](../../src/recomp/gen/recomp_0012.c#L28072) |
 | 0x00037230 | T1 | 2 | 2 | 1 |  | [recomp_0004.c:11640](../../src/recomp/gen/recomp_0004.c#L11640) |
@@ -225,8 +227,6 @@ them. Take the first one nobody has claimed in your class. The skill:
 | VA | tier | insns | callers | route calls | flags | lifted C |
 |---|---|---:|---:|---:|---|---|
 | 0x000B83C0 | T2 | 6 | 5 | 2 | callees: 0x3A3F0 (not readable) | [recomp_0017.c:13245](../../src/recomp/gen/recomp_0017.c#L13245) |
-| 0x000D3D70 | T2 | 90 | 5 | 3 | callees: 0xCFE50, 0xD03C0 (not readable) | [recomp_0020.c:5916](../../src/recomp/gen/recomp_0020.c#L5916) |
-| 0x000D19D0 | T2 | 17 | 3 | 8 | callees: 0xCFE50, 0xD03C0 (not readable) | [recomp_0019.c:31364](../../src/recomp/gen/recomp_0019.c#L31364) |
 | 0x00082330 | T1 | 3 | 2 | 1 | x87 | [recomp_0012.c:2352](../../src/recomp/gen/recomp_0012.c#L2352) |
 | 0x00116AF0 | T2 | 21 | 2 | 13 | callees: 0x1166B0 (not readable), 0x116710 | [recomp_0027.c:9791](../../src/recomp/gen/recomp_0027.c#L9791) |
 | 0x001A1740 | T2 | 23 | 2 | 12 | x87; callees: 0x1A1690 | [recomp_0040.c:2727](../../src/recomp/gen/recomp_0040.c#L2727) |
@@ -310,7 +310,7 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x0010D950 | T3 | 17 | 16 | 15 | indirect calls; callees: 0xD8110 | [recomp_0026.c:6929](../../src/recomp/gen/recomp_0026.c#L6929) |
 | 0x000FC870 | T3 | 28 | 16 | 30 | reaches indirect calls (via 0x6B710); callees: 0x6B710, 0x909C0 | [recomp_0024.c:16123](../../src/recomp/gen/recomp_0024.c#L16123) |
 | 0x000954F0 | T3 | 43 | 16 | 70 | x87; callees: 0x6B6F0 (not readable) | [recomp_0013.c:29454](../../src/recomp/gen/recomp_0013.c#L29454) |
-| 0x00107C40 | T3 | 50 | 16 | 44 | reaches indirect calls (via 0xD1870); x87; callees: 0xCFC00 (not readable), 0xCFD00, 0xCFE90, 0xD1790, 0xD17C0, 0xD17F0, 0xD1870 (not readable) | [recomp_0025.c:20328](../../src/recomp/gen/recomp_0025.c#L20328) |
+| 0x00107C40 | T3 | 50 | 16 | 44 | reaches indirect calls (via 0xD1870); x87; callees: 0xCFC00, 0xCFD00, 0xCFE90, 0xD1790, 0xD17C0, 0xD17F0, 0xD1870 (not readable) | [recomp_0025.c:20328](../../src/recomp/gen/recomp_0025.c#L20328) |
 | 0x00110570 | T3 | 24 | 15 | 110 | indirect calls; callees: 0xDAAF0, 0x19E6E0 | [recomp_0026.c:16159](../../src/recomp/gen/recomp_0026.c#L16159) |
 | 0x0002EB60 | T3 | 29 | 15 | 110 | reaches indirect calls (via 0x6B710); callees: 0x6B710 | [recomp_0003.c:20868](../../src/recomp/gen/recomp_0003.c#L20868) |
 | 0x0001B500 | T3 | 50 | 15 | 1 | reaches indirect calls (via 0x3C120); callees: 0x3BF80 (not readable), 0x3C120 (not readable) | [recomp_0001.c:14293](../../src/recomp/gen/recomp_0001.c#L14293) |
@@ -335,7 +335,7 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x0010AE50 | T3 | 160 | 12 | 117 | reaches indirect calls (via 0x1092A0); x87; callees: 0x6B6F0 (not readable), 0xD4290, 0xD42C0, 0x107DA0 (not readable), 0x108000, 0x1092A0 (not readable), 0x109390 (not readable), 0x109E20 (not readable), 0x10AC70 (not readable), 0x10C4D0, 0x10CD40 (not readable), 0x10DFE0 (not readable), 0x10E150, 0x111620, 0x11CC60 (not readable) | [recomp_0025.c:30498](../../src/recomp/gen/recomp_0025.c#L30498) |
 | 0x000F99F0 | T4 | 455 | 12 | 30839 | reaches Lua core (0x191A40); x87; callees: 0xD54A0, 0xF86F0, 0xF9270, 0xF9350, 0xFBC00 (not readable), 0xFBC20 (not readable), 0xFBCB0, 0xFBD60, 0xFBF90, 0xFBFF0, 0xFC6D0 (not readable), 0x1390D0 (not readable), 0x139120 (not readable), 0x1391E0 (not readable), 0x139410, 0x139490, 0x139510 (not readable), 0x139520 (not readable), 0x139AF0 (not readable) | [recomp_0024.c:7545](../../src/recomp/gen/recomp_0024.c#L7545) |
 | 0x00132F60 | T3 | 68 | 11 | 7372 | reaches indirect calls (via 0x12BFC0); x87; indirect calls; callees: 0x755B0 (not readable), 0xD4770, 0xD5D30, 0x12BFC0 (not readable), 0x12C890 (not readable), 0x132140 | [recomp_0030.c:15668](../../src/recomp/gen/recomp_0030.c#L15668) |
-| 0x0010E1B0 | T3 | 93 | 11 | 11 | reaches indirect calls (via 0x10E0C0); indirect calls; callees: 0x6B6F0 (not readable), 0x1078C0 (not readable), 0x10DEC0 (not readable), 0x10E0C0 (not readable) | [recomp_0026.c:9488](../../src/recomp/gen/recomp_0026.c#L9488) |
+| 0x0010E1B0 | T3 | 93 | 11 | 11 | reaches indirect calls (via 0x10E0C0); indirect calls; callees: 0x6B6F0 (not readable), 0x1078C0, 0x10DEC0 (not readable), 0x10E0C0 (not readable) | [recomp_0026.c:9488](../../src/recomp/gen/recomp_0026.c#L9488) |
 | 0x0010B4C0 | T3 | 101 | 11 | 1032930 | reaches indirect calls (via 0x109C40); indirect calls; callees: 0x115F0 (not readable), 0x2FB70, 0x9E310, 0x109730 (not readable), 0x109C40 (not readable), 0x111650 | [recomp_0025.c:31551](../../src/recomp/gen/recomp_0025.c#L31551) |
 | 0x000BA420 | T3 | 13 | 10 | 15 | indirect calls; callees: 0xBB700 tail | [recomp_0017.c:20053](../../src/recomp/gen/recomp_0017.c#L20053) |
 | 0x0017BD40 | T3 | 15 | 10 | 21 | reaches indirect calls (via 0x140C99); indirect calls (tail jump: vtable); callees: 0x13F74D (not readable) | [recomp_0036.c:11917](../../src/recomp/gen/recomp_0036.c#L11917) |
@@ -348,7 +348,7 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x000BB0A0 | T3 | 26 | 9 | 57833 | reaches indirect calls (via 0xB9FA0); callees: 0xBC370 tail (not readable) | [recomp_0017.c:22272](../../src/recomp/gen/recomp_0017.c#L22272) |
 | 0x0001E580 | T3 | 28 | 9 | 10 | reaches indirect calls (via 0x1E9F0); indirect calls; callees: 0x1E9F0 (not readable), 0x29B30, 0x41730, 0xDAAF0 | [recomp_0001.c:24039](../../src/recomp/gen/recomp_0001.c#L24039) |
 | 0x00043BD0 | T3 | 30 | 9 | 7 | reaches indirect calls (via 0x991A0); callees: 0x4F6B0, 0x991A0 | [recomp_0005.c:23051](../../src/recomp/gen/recomp_0005.c#L23051) |
-| 0x000E2630 | T3 | 33 | 9 | 2904 | indirect calls; callees: 0xD69B0, 0xF2850 (not readable) | [recomp_0022.c:5607](../../src/recomp/gen/recomp_0022.c#L5607) |
+| 0x000E2630 | T3 | 33 | 9 | 2904 | indirect calls; callees: 0xD69B0, 0xF2850 | [recomp_0022.c:5607](../../src/recomp/gen/recomp_0022.c#L5607) |
 | 0x000AA740 | T3 | 35 | 9 | 9 | reaches indirect calls (via 0x1105F0); callees: 0xAA610, 0x10D940, 0x1105F0 (not readable) | [recomp_0016.c:2445](../../src/recomp/gen/recomp_0016.c#L2445) |
 | 0x00063E60 | T3 | 39 | 9 | 94073 | indirect calls; callees: 0x109F70, 0x10E290 | [recomp_0008.c:20262](../../src/recomp/gen/recomp_0008.c#L20262) |
 | 0x00061F50 | T3 | 40 | 9 | 21 | reaches indirect calls (via 0x4C920); callees: 0x4C920 (not readable) | [recomp_0008.c:13424](../../src/recomp/gen/recomp_0008.c#L13424) |
@@ -384,7 +384,7 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x0001E630 | T3 | 54 | 7 | 10 | reaches indirect calls (via 0x1E5D0); indirect calls; callees: 0x1E5D0 (not readable), 0x29B30, 0x41730, 0xDAAF0 | [recomp_0001.c:24211](../../src/recomp/gen/recomp_0001.c#L24211) |
 | 0x00124460 | T3 | 68 | 7 | 34 | reaches indirect calls (via 0xBD700); indirect calls; callees: 0xBD700 (not readable), 0xC0660, 0xC0820 (not readable), 0x132020, 0x132050, 0x136330 | [recomp_0028.c:21847](../../src/recomp/gen/recomp_0028.c#L21847) |
 | 0x000327F0 | T3 | 70 | 7 | 10 | x87; indirect calls; callees: 0x32770 (not readable), 0xD4680, 0xD5D30 | [recomp_0003.c:32789](../../src/recomp/gen/recomp_0003.c#L32789) |
-| 0x000E2BC0 | T3 | 79 | 7 | 3327727 | indirect calls; callees: 0xF2850 (not readable), 0xE2AB0 tail (not readable) | [recomp_0022.c:6755](../../src/recomp/gen/recomp_0022.c#L6755) |
+| 0x000E2BC0 | T3 | 79 | 7 | 3327727 | indirect calls; callees: 0xF2850, 0xE2AB0 tail (not readable) | [recomp_0022.c:6755](../../src/recomp/gen/recomp_0022.c#L6755) |
 | 0x000C71B0 | T3 | 90 | 7 | 238671 | reaches indirect calls (via 0xBCA80); indirect calls; callees: 0xBCA80 (not readable), 0xBCB10 (not readable), 0xC6FE0, 0x1436C0 (not readable), 0x143950 (not readable) | [recomp_0019.c:4608](../../src/recomp/gen/recomp_0019.c#L4608) |
 | 0x00166D40 | T3 | 266 | 7 | 465794 | x87; indirect calls; callees: 0x15D300 (not readable) | [recomp_0035.c:10320](../../src/recomp/gen/recomp_0035.c#L10320) |
 | 0x000112D0 | T3 | 4 | 6 | 302879 | indirect calls | [recomp_0000.c:752](../../src/recomp/gen/recomp_0000.c#L752) |
@@ -419,9 +419,9 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x0016B050 | T3 | 100 | 6 | 69 | indirect calls | [recomp_0035.c:19057](../../src/recomp/gen/recomp_0035.c#L19057) |
 | 0x000123B0 | T3 | 114 | 6 | 10 | reaches indirect calls (via 0x10B070); x87; callees: 0x1A270 (not readable), 0x3BF90 (not readable), 0x6B6F0 (not readable), 0x6EA40 (not readable), 0x94F80 (not readable), 0x95220 (not readable), 0x961A0 (not readable), 0xD42C0, 0x1072E0 (not readable) | [recomp_0000.c:5195](../../src/recomp/gen/recomp_0000.c#L5195) |
 | 0x00160A70 | T3 | 165 | 6 | 14322 | hw; indirect calls; callees: 0xC7FF0 | [recomp_0034.c:27190](../../src/recomp/gen/recomp_0034.c#L27190) |
-| 0x0009BAD0 | T3 | 180 | 6 | 9 | reaches indirect calls (via 0x109400); indirect calls; callees: 0x6B6F0 (not readable), 0x92EF0 (not readable), 0x93190 (not readable), 0x93380 (not readable), 0x93C10 (not readable), 0xDAAF0, 0x1047E0 (not readable), 0x1078C0 (not readable), 0x109400 (not readable), 0x110910 (not readable) | [recomp_0014.c:18045](../../src/recomp/gen/recomp_0014.c#L18045) |
+| 0x0009BAD0 | T3 | 180 | 6 | 9 | reaches indirect calls (via 0x109400); indirect calls; callees: 0x6B6F0 (not readable), 0x92EF0 (not readable), 0x93190 (not readable), 0x93380 (not readable), 0x93C10 (not readable), 0xDAAF0, 0x1047E0 (not readable), 0x1078C0, 0x109400 (not readable), 0x110910 (not readable) | [recomp_0014.c:18045](../../src/recomp/gen/recomp_0014.c#L18045) |
 | 0x0015F7D0 | T4 | 575 | 6 | 23128 | reaches indirect calls (via 0xB9F30); x87; indirect calls; callees: 0xB9F30 (not readable), 0xC7FF0, 0x1444C0 (not readable), 0x15F530, 0x15F5B0 (not readable), 0x15F650 (not readable) | [recomp_0034.c:24185](../../src/recomp/gen/recomp_0034.c#L24185) |
-| 0x0016C930 | T4 | 1020 | 6 | 15680 | reaches indirect calls (via 0x16BE60); x87; indirect calls (tail jump: vtable); callees: 0x167810 (not readable), 0x16B3F0 (not readable), 0x16B5D0 (not readable), 0x16B830 (not readable), 0x16BE60 (not readable) | [recomp_0035.c:22198](../../src/recomp/gen/recomp_0035.c#L22198) |
+| 0x0016C930 | T4 | 1020 | 6 | 15680 | reaches indirect calls (via 0x16BE60); x87; indirect calls (tail jump: vtable); callees: 0x167810, 0x16B3F0 (not readable), 0x16B5D0 (not readable), 0x16B830 (not readable), 0x16BE60 (not readable) | [recomp_0035.c:22198](../../src/recomp/gen/recomp_0035.c#L22198) |
 | 0x0003A3C0 | T2 | 4 | 5 | 7161 | reaches indirect calls (via 0x3A340); callees: 0x3A340 tail (not readable) | [recomp_0004.c:21762](../../src/recomp/gen/recomp_0004.c#L21762) |
 | 0x00133270 | T3 | 7 | 5 | 66 | reaches indirect calls (via 0x1329E0); callees: 0x1329E0 (not readable) | [recomp_0030.c:16216](../../src/recomp/gen/recomp_0030.c#L16216) |
 | 0x000E5850 | T3 | 10 | 5 | 17 | indirect calls; callees: 0xDAAF0 | [recomp_0022.c:15536](../../src/recomp/gen/recomp_0022.c#L15536) |
@@ -459,13 +459,13 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x000FC7A0 | T3 | 65 | 5 | 31 | reaches Lua core (0x191A40); x87; callees: 0xD54A0, 0x10E290, 0x139430, 0x1394F0 (not readable), 0x139510 (not readable) | [recomp_0024.c:15963](../../src/recomp/gen/recomp_0024.c#L15963) |
 | 0x001A98F0 | T3 | 69 | 5 | 294 | reaches indirect calls (via 0x1A9BC0); callees: 0xB9AA0, 0x1A9BC0 (not readable) | [recomp_0040.c:24238](../../src/recomp/gen/recomp_0040.c#L24238) |
 | 0x000C7E90 | T3 | 74 | 5 | 3 | reaches indirect calls (via 0xB9FA0); indirect calls; callees: 0xBB050 (not readable), 0xBB1A0 (not readable) | [recomp_0019.c:7164](../../src/recomp/gen/recomp_0019.c#L7164) |
-| 0x000F2420 | T3 | 75 | 5 | 98243 | callees: 0xD64A0, 0xD69B0, 0xF2850 (not readable) | [recomp_0023.c:24225](../../src/recomp/gen/recomp_0023.c#L24225) |
+| 0x000F2420 | T3 | 75 | 5 | 98243 | callees: 0xD64A0, 0xD69B0, 0xF2850 | [recomp_0023.c:24225](../../src/recomp/gen/recomp_0023.c#L24225) |
 | 0x000468A0 | T3 | 76 | 5 | 9 | reaches indirect calls (via 0x6B710); indirect calls; callees: 0x46610 (not readable), 0x6B710, 0x104690 (not readable), 0x108F70 (not readable), 0x111BD0 | [recomp_0006.c:6555](../../src/recomp/gen/recomp_0006.c#L6555) |
 | 0x00123DC0 | T3 | 102 | 5 | 9 | reaches indirect calls (via 0xBD830); indirect calls; callees: 0xBD830 (not readable), 0xC3430, 0x132020, 0x134400 | [recomp_0028.c:20929](../../src/recomp/gen/recomp_0028.c#L20929) |
 | 0x0006DD60 | T3 | 108 | 5 | 15177 | reaches indirect calls (via 0x6B710); reaches Lua core (0x190F50); indirect calls; callees: 0x6B6F0 (not readable), 0x6B710, 0xD54A0, 0x1390A0 (not readable), 0x1390B0 (not readable), 0x1390C0 (not readable), 0x1391E0 (not readable), 0x139210 (not readable), 0x1392A0 (not readable), 0x1392C0, 0x1393F0 | [recomp_0009.c:24167](../../src/recomp/gen/recomp_0009.c#L24167) |
 | 0x00092B20 | T3 | 116 | 5 | 14474 | x87; callees: 0x162A0, 0xD4820, 0xD4E40, 0xD5D30, 0xD5EF0 | [recomp_0013.c:21776](../../src/recomp/gen/recomp_0013.c#L21776) |
 | 0x000D6110 | T3 | 134 | 5 | 7166 |  | [recomp_0020.c:11955](../../src/recomp/gen/recomp_0020.c#L11955) |
-| 0x00034140 | T3 | 135 | 5 | 14393 | x87; callees: 0x13F60, 0x5BC90 (not readable), 0xD41A0, 0xD4420, 0xD44D0, 0xD4680, 0xD5010 | [recomp_0004.c:2869](../../src/recomp/gen/recomp_0004.c#L2869) |
+| 0x00034140 | T3 | 135 | 5 | 14393 | x87; callees: 0x13F60, 0x5BC90, 0xD41A0, 0xD4420, 0xD44D0, 0xD4680, 0xD5010 | [recomp_0004.c:2869](../../src/recomp/gen/recomp_0004.c#L2869) |
 | 0x000945D0 | T3 | 135 | 5 | 880 |  | [recomp_0013.c:26491](../../src/recomp/gen/recomp_0013.c#L26491) |
 | 0x000BD2C0 | T3 | 136 | 5 | 214 | reaches indirect calls (via 0xBCA80); x87; indirect calls; callees: 0xB9F30 (not readable), 0xBCA80 (not readable), 0xBCB10 (not readable), 0xBCFC0 (not readable), 0xC4D50 (not readable), 0x1436C0 (not readable) | [recomp_0018.c:5815](../../src/recomp/gen/recomp_0018.c#L5815) |
 | 0x0016B3F0 | T3 | 137 | 5 | 896 | x87 | [recomp_0035.c:19534](../../src/recomp/gen/recomp_0035.c#L19534) |
@@ -474,4 +474,6 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x00139290 | T3 | 3 | 4 | 77 | reaches Lua core (0x191480); callees: 0x191480 (not readable) | [recomp_0031.c:8261](../../src/recomp/gen/recomp_0031.c#L8261) |
 | 0x00182A70 | T1 | 3 | 4 | 184 | indirect calls (tail jump: vtable) | [recomp_0036.c:28740](../../src/recomp/gen/recomp_0036.c#L28740) |
 | 0x000E3320 | T3 | 4 | 4 | 630 | indirect calls | [recomp_0022.c:8359](../../src/recomp/gen/recomp_0022.c#L8359) |
-| ... | 2649 more | | | | | |
+| ... | 2649 more not shown | | | | | |
+
+**2649 hard cards are not in this table.** List them all: `readable_cards.py --coverage ... --route ... --vas hard --max 9999`.

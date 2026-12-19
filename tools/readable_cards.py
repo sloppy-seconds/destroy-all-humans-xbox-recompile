@@ -209,7 +209,10 @@ def write_md(cards, route, cov_path):
                 r["va"], r["tier"], r["insns"], r["callers"], r["route_calls"],
                 "; ".join(r["flags"]), r["file"], r["line"], r["file"], r["line"]))
         if len(cards[k]) > 200:
-            lines.append(f"| ... | {len(cards[k]) - 200} more | | | | | |")
+            lines.append(f"| ... | {len(cards[k]) - 200} more not shown | | | | | |")
+            lines.append("")
+            lines.append(f"**{len(cards[k]) - 200} {k} cards are not in this table.** List them all: "
+                         f"`readable_cards.py --coverage ... --route ... --vas {k} --max 9999`.")
     path = os.path.join(ROOT, "docs", "routines", "cards.md")
     open(path, "w").write("\n".join(lines) + "\n")
     return path
