@@ -54,6 +54,10 @@ You write, and only write:
   routine whose calls are mostly skipped.
 - Never use names from the 2004 development build. Names are our own, descriptive.
 - Never run the system `python3`, not even for a one-line edit: always `.venv/bin/python`.
+- Never turn a host pointer back into a guest address: `(uint32_t)(uintptr_t)&t->field`
+  is the host address truncated, plausible in its low bits and wrong. A guest address
+  is guest arithmetic: `self + offsetof(Struct, field)`. A float passed by value on the
+  stack is its bits at `guest_arg(i)` (`memcpy` into a float), not a pointer to one.
 - Never use a file's private helper you have not read. Declare ranges with
   `add_write_range(out, max, n, va, len)` from readable.h (returns the new count);
   `containers.c`'s local `add_range` looks similar and returns 0/-1 instead.
