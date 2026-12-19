@@ -13,6 +13,7 @@
 #include "types/heap.h"
 #include "types/globals.h"
 #include "types/objects.h"
+#include "types/resources.h"
 #include <stdbool.h>
 #include <string.h>
 
@@ -2572,4 +2573,797 @@ void small_glue_four_word_message_init(void)
 int small_writes_four_word_message(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(FourWordMessage));
+}
+
+/* ---------------------------------------------------------------- easy batch 12 */
+
+/* 0x000A12C0: the first dword of the object the owner (at +0xD4) points to. */
+typedef struct { uint8_t unknown_0x00[0xD4]; uint32_t owner; } HasOwnerD4;
+_Static_assert(offsetof(HasOwnerD4, owner) == 0xD4, "HasOwnerD4 layout");
+static uint32_t owner_first_dword(const HasOwnerD4 *o) { return *GUEST(const uint32_t, o->owner); }
+void small_glue_owner_first_dword(void) { g_eax = owner_first_dword(GUEST(HasOwnerD4, g_ecx)); guest_return(0); }
+
+/* 0x000E9080: count one more use in the byte at +0x92 of the object the global
+ * 0x00251D6C points to. Returns that object. */
+typedef struct { uint8_t unknown_0x00[0x92]; uint8_t use_count; } UseCounted92;
+_Static_assert(offsetof(UseCounted92, use_count) == 0x92, "UseCounted92 layout");
+#define USE_COUNTED_HOLDER_VA 0x00251D6Cu
+static uint32_t use_counted_bump(void)
+{
+    uint32_t holder = GUEST_U32(USE_COUNTED_HOLDER_VA);
+    GUEST(UseCounted92, holder)->use_count++;
+    return holder;
+}
+void small_glue_use_counted_bump(void) { g_eax = use_counted_bump(); guest_return(0); }
+int small_writes_use_counted_bump(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, GUEST_U32(USE_COUNTED_HOLDER_VA) + (uint32_t)offsetof(UseCounted92, use_count), 1);
+}
+
+/* 0x0012B5F0: store the low byte of the argument in the byte at +0xB1. The result
+ * keeps its upper bits and has that byte in al. */
+typedef struct { uint8_t unknown_0x00[0xB1]; uint8_t flag_0xB1; } ByteB1;
+_Static_assert(offsetof(ByteB1, flag_0xB1) == 0xB1, "ByteB1 layout");
+static void set_byte_b1(ByteB1 *o, uint8_t v) { o->flag_0xB1 = v; }
+void small_glue_set_byte_b1(void)
+{
+    uint8_t v = (uint8_t)guest_arg(0);
+    set_byte_b1(GUEST(ByteB1, g_ecx), v);
+    g_eax = (g_eax & ~0xFFu) | v;
+    guest_return(4);
+}
+int small_writes_set_byte_b1(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ByteB1, flag_0xB1), 1);
+}
+
+/* 0x0001AF50 and 0x000214A0: does the flag word whose address is the argument have the
+ * bit (1 or 0xF mask) set? The game's own flags_any (0x000417A0) answers. */
+#define FLAGS_ANY_METHOD_VA 0x000417A0u
+static uint32_t flags_any_with_mask(uint32_t flags_va, uint32_t mask)
+{
+    return guest_thiscall(FLAGS_ANY_METHOD_VA, flags_va, 1, &mask);
+}
+void small_glue_flags_any_1(void) { g_eax = flags_any_with_mask(guest_arg(0), 0x1u); guest_return(4); }
+void small_glue_flags_any_f(void) { g_eax = flags_any_with_mask(guest_arg(0), 0xFu); guest_return(4); }
+
+/* 0x001A18E0: clear the two words at +0x1C and +0x1E. Returns 0. */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint16_t word_0x1C; uint16_t word_0x1E; } Words1C;
+_Static_assert(offsetof(Words1C, word_0x1E) == 0x1E, "Words1C layout");
+static uint32_t clear_words_1c(Words1C *o) { o->word_0x1E = 0; o->word_0x1C = 0; return 0; }
+void small_glue_clear_words_1c(void) { g_eax = clear_words_1c(GUEST(Words1C, g_ecx)); guest_return(0); }
+int small_writes_clear_words_1c(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Words1C, word_0x1C), 4);
+}
+
+/* 0x001AA300: set a four-dword record (the argument) to 0, 0x110, 0x44, 7. Returns it. */
+typedef struct { uint32_t zero; uint32_t size_0x110; uint32_t size_0x44; uint32_t count_7; } FourDwordInit;
+_Static_assert(sizeof(FourDwordInit) == 16, "FourDwordInit layout");
+static uint32_t four_dword_init(FourDwordInit *r, uint32_t va)
+{
+    r->zero = 0;
+    r->size_0x44 = 0x44;
+    r->size_0x110 = 0x110;
+    r->count_7 = 7;
+    return va;
+}
+void small_glue_four_dword_init(void) { uint32_t r = guest_arg(0); g_eax = four_dword_init(GUEST(FourDwordInit, r), r); guest_return(4); }
+int small_writes_four_dword_init(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(FourDwordInit));
+}
+
+/* 0x0012AED0: does the object the child (at +0x20) points to have a nonzero dword at +8?
+ * Returns the answer in al. */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t value_0x08; } HasValue08;
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t child; } HasChild20;
+_Static_assert(offsetof(HasValue08, value_0x08) == 8, "HasValue08 layout");
+_Static_assert(offsetof(HasChild20, child) == 0x20, "HasChild20 layout");
+static bool child_value_08_set(const HasChild20 *o) { return GUEST(const HasValue08, o->child)->value_0x08 != 0; }
+void small_glue_child_value_08_set(void)
+{
+    uint32_t child = GUEST(HasChild20, g_ecx)->child;
+    bool set = child_value_08_set(GUEST(HasChild20, g_ecx));
+    g_eax = (child & ~0xFFu) | (set ? 1u : 0u);   /* al only: the child's address above */
+    guest_return(0);
+}
+
+/* 0x001A5E80: copy three dwords (+0x00, +0x10, +0x20) of the object at +0x30 into the
+ * first three words of a four-word record (the argument), the fourth set to 0. Returns it. */
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t source; } HasSource30;
+typedef struct { uint32_t first; uint8_t unknown_0x04[0x0C]; uint32_t second; uint8_t unknown_0x14[0x0C]; uint32_t third; } Source3Words;
+typedef struct { uint32_t first; uint32_t second; uint32_t third; uint32_t zero; } FourWordRecord;
+_Static_assert(offsetof(HasSource30, source) == 0x30, "HasSource30 layout");
+_Static_assert(offsetof(Source3Words, second) == 0x10, "Source3Words layout");
+_Static_assert(offsetof(Source3Words, third) == 0x20, "Source3Words layout");
+_Static_assert(sizeof(FourWordRecord) == 16, "FourWordRecord layout");
+static uint32_t source_words_copy(const HasSource30 *o, FourWordRecord *r, uint32_t r_va)
+{
+    const Source3Words *s = GUEST(const Source3Words, o->source);
+    r->first = s->first;
+    r->second = s->second;
+    r->third = s->third;
+    r->zero = 0;
+    return r_va;
+}
+void small_glue_source_words_copy(void)
+{
+    uint32_t r = guest_arg(0);
+    g_eax = source_words_copy(GUEST(HasSource30, g_ecx), GUEST(FourWordRecord, r), r);
+    guest_return(4);
+}
+int small_writes_source_words_copy(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(FourWordRecord));
+}
+
+/* 0x00070670: an empty method (0x000C7E80) takes the message id; message 0x84EBAEED
+ * then copies the world's clock dword (at +0x0C) into the dword at +0x5C. Returns
+ * true when it did (the result register then holds the world's address). */
+#define CLOCK_COPY_MESSAGE 0x84EBAEEDu
+#define CLOCK_COPY_NOOP_VA 0x000C7E80u
+typedef struct { uint8_t unknown_0x00[0x5C]; uint32_t clock_0x5C; } ClockCopy5C;
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t clock_bits; } WorldClockBits;
+_Static_assert(offsetof(ClockCopy5C, clock_0x5C) == 0x5C, "ClockCopy5C layout");
+_Static_assert(offsetof(WorldClockBits, clock_bits) == 0x0C, "WorldClockBits layout");
+static bool clock_copy_on_message(uint32_t self, uint32_t message)
+{
+    guest_thiscall(CLOCK_COPY_NOOP_VA, self, 1, &message);
+    if (message != CLOCK_COPY_MESSAGE) return false;
+    GUEST(ClockCopy5C, self)->clock_0x5C = GUEST(const WorldClockBits, GUEST_U32(WORLD_VA))->clock_bits;
+    return true;
+}
+void small_glue_clock_copy_on_message(void)
+{
+    uint32_t self = g_ecx;
+    if (clock_copy_on_message(self, guest_arg(0))) g_eax = GUEST_U32(WORLD_VA);
+    guest_return(4);
+}
+int small_writes_clock_copy_on_message(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ClockCopy5C, clock_0x5C), 4);
+}
+
+/* 0x001360B0: should two objects interact? The answer byte goes to the first argument
+ * (filters_interact, as for 0x00135F00), for the filter word at +0x24 of the second
+ * object and the one at +0x1C of the third. Returns the first argument. */
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t filter; } Filter24;   /* +0x24 */
+_Static_assert(offsetof(Filter24, filter) == 0x24, "Filter24 layout");
+static uint32_t objects_interact_24_1c(uint32_t out, const Filter24 *a, const Filtered *b)
+{
+    *GUEST(uint8_t, out) = (uint8_t)filters_interact(a->filter, b->filter);
+    return out;
+}
+void small_glue_objects_interact_24_1c(void)
+{
+    g_eax = objects_interact_24_1c(guest_arg(0), GUEST(Filter24, guest_arg(1)), GUEST(Filtered, guest_arg(2)));
+    guest_return(12);
+}
+
+/* 0x0009C120: remember the byte argument at +0x116. The group this one holds (+0x10), if
+ * any, then gets the flag-0x20 call (0x00021E10) with 1 when both the argument and the
+ * byte at +0x117 are nonzero, else 0; that value is also left in the argument's low byte.
+ * Returns the group call's result, or this when there is no group. */
+#define GROUP_FLAG_CALL_VA 0x00021E10u
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t group;              /* +0x10 */
+    uint8_t  unknown_0x14[0x116 - 0x14];
+    uint8_t  enabled;            /* +0x116 */
+    uint8_t  armed;              /* +0x117 */
+} Switchable;
+_Static_assert(offsetof(Switchable, group) == 0x10, "Switchable layout");
+_Static_assert(offsetof(Switchable, enabled) == 0x116, "Switchable layout");
+_Static_assert(offsetof(Switchable, armed) == 0x117, "Switchable layout");
+static uint32_t switchable_set_enabled(uint32_t self, Switchable *o, uint32_t *arg)
+{
+    o->enabled = (uint8_t)*arg;
+    if (!o->group) return self;
+    *arg = (*arg & ~0xFFu) | ((o->armed && (uint8_t)*arg) ? 1u : 0u);
+    return guest_thiscall(GROUP_FLAG_CALL_VA, o->group, 1, arg);
+}
+void small_glue_switchable_set_enabled(void)
+{
+    uint32_t self = g_ecx;
+    uint32_t arg = guest_arg(0);
+    g_eax = switchable_set_enabled(self, GUEST(Switchable, self), &arg);
+    GUEST_U32(g_esp + 4) = arg;
+    guest_return(4);
+}
+
+/* What 0x00021E10 may write: the group's flags (+0x4C), its node's flags (+0x2C) and the
+ * flags of each member node (walking the group's own member array, counted at +0x18). */
+typedef struct {
+    uint32_t node;               /* +0x00 */
+    uint8_t  unknown_0x04[0x14];
+    int32_t  member_count;       /* +0x18 */
+    uint8_t  unknown_0x1C[0x04];
+    uint32_t members;            /* +0x20  uint32_t[member_count] */
+    uint8_t  unknown_0x24[0x28];
+    uint32_t flags;              /* +0x4C */
+} GroupWalk;
+typedef struct { uint8_t unknown_0x00[0x2C]; uint32_t flags; } NodeFlags2C;
+_Static_assert(offsetof(GroupWalk, member_count) == 0x18, "GroupWalk layout");
+_Static_assert(offsetof(GroupWalk, members) == 0x20, "GroupWalk layout");
+_Static_assert(offsetof(GroupWalk, flags) == 0x4C, "GroupWalk layout");
+_Static_assert(offsetof(NodeFlags2C, flags) == 0x2C, "NodeFlags2C layout");
+int small_writes_switchable_set_enabled(GuestRange *out, int max)
+{
+    const Switchable *o = GUEST(const Switchable, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Switchable, enabled), 1);
+    const GroupWalk *g;
+    n = add_write_range(out, max, n, g_esp + 4, sizeof(uint32_t));
+    if (!o->group) return n;
+    g = GUEST(const GroupWalk, o->group);
+    n = add_write_range(out, max, n, o->group + (uint32_t)offsetof(GroupWalk, flags), sizeof g->flags);
+    n = add_write_range(out, max, n, g->node + (uint32_t)offsetof(NodeFlags2C, flags), sizeof(uint32_t));
+    for (int32_t i = 0; i < g->member_count && n >= 0; i++)
+        n = add_write_range(out, max, n, GUEST(const uint32_t, g->members)[i] + (uint32_t)offsetof(NodeFlags2C, flags),
+                            sizeof(uint32_t));
+    return n;
+}
+
+/* 0x000C3990: fold a four-int sample (the second argument; the first is unused) into a
+ * running record: +0x08 becomes the largest of itself and the sample's first two ints
+ * (signed), and the sample's second, third and fourth ints are added to +0x0C, +0x10 and
+ * +0x18. Returns the new +0x18. */
+typedef struct {
+    uint8_t unknown_0x00[0x08];
+    int32_t peak;                /* +0x08 */
+    int32_t total_0x0C;          /* +0x0C */
+    int32_t total_0x10;          /* +0x10 */
+    uint8_t unknown_0x14[0x04];
+    int32_t total_0x18;          /* +0x18 */
+} SampleRecord;
+typedef struct { int32_t first; int32_t second; int32_t third; int32_t fourth; } SampleInts;
+_Static_assert(offsetof(SampleRecord, peak) == 0x08, "SampleRecord layout");
+_Static_assert(offsetof(SampleRecord, total_0x10) == 0x10, "SampleRecord layout");
+_Static_assert(offsetof(SampleRecord, total_0x18) == 0x18, "SampleRecord layout");
+static int32_t sample_record_fold(SampleRecord *r, const SampleInts *s)
+{
+    int32_t peak = r->peak > s->first ? r->peak : s->first;
+    r->peak = peak > s->second ? peak : s->second;
+    r->total_0x0C += s->second;
+    r->total_0x10 += s->third;
+    r->total_0x18 += s->fourth;
+    return r->total_0x18;
+}
+void small_glue_sample_record_fold(void)
+{
+    g_eax = (uint32_t)sample_record_fold(GUEST(SampleRecord, g_ecx), GUEST(const SampleInts, guest_arg(1)));
+    guest_return(8);
+}
+int small_writes_sample_record_fold(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SampleRecord, peak),
+                           (uint32_t)(offsetof(SampleRecord, total_0x18) + sizeof(int32_t) - offsetof(SampleRecord, peak)));
+}
+
+/* 0x000E4E50: set the vector at +0x28 to the third row of the 3x3 rotation part of the
+ * matrix at +0x50 of the argument object (the transposed matrix applied to (0, 0, 1)),
+ * then scale it by the float at +0x38 of that object. The matrix copy and the (0, 0, 1)
+ * live in locals of the original; here they are `locals` (0x3C bytes of guest stack, the
+ * matrix copy last: the result is its address, left by the transposed multiply). */
+#define COPY_ROWS3X3_VA      0x000D7870u   /* ecx = destination, (source matrix) */
+#define MAT3_TRANSPOSE_MUL_VA 0x000D7900u  /* ecx = out, edx = vector, (matrix) */
+#define VEC3_SCALE_IN_PLACE_VA 0x000D4A90u /* ecx = vector, (float) */
+typedef struct {
+    uint8_t  unknown_0x00[0x38];
+    uint32_t scale;              /* +0x38  float bits */
+    uint8_t  unknown_0x3C[0x50 - 0x3C];
+    uint8_t  matrix[0x30];       /* +0x50  3x4 floats, rows 16 bytes apart */
+} ScaledAxisSource;
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t axis[3]; } ScaledAxisHolder;
+typedef struct { uint32_t unit_z[3]; uint8_t matrix_copy[0x30]; } ScaledAxisLocals;
+_Static_assert(offsetof(ScaledAxisSource, scale) == 0x38, "ScaledAxisSource layout");
+_Static_assert(offsetof(ScaledAxisSource, matrix) == 0x50, "ScaledAxisSource layout");
+_Static_assert(offsetof(ScaledAxisHolder, axis) == 0x28, "ScaledAxisHolder layout");
+static uint32_t scaled_forward_axis(uint32_t self, uint32_t src_va, uint32_t locals_va, uint32_t edx)
+{
+    const ScaledAxisSource *src = GUEST(const ScaledAxisSource, src_va);
+    ScaledAxisLocals *loc = GUEST(ScaledAxisLocals, locals_va);
+    uint32_t matrix_copy_va = locals_va + (uint32_t)offsetof(ScaledAxisLocals, matrix_copy);
+    uint32_t axis_va = self + (uint32_t)offsetof(ScaledAxisHolder, axis);
+    uint32_t matrix_va = src_va + (uint32_t)offsetof(ScaledAxisSource, matrix);
+
+    guest_call(COPY_ROWS3X3_VA, matrix_copy_va, edx, 1, &matrix_va);
+    loc->unit_z[0] = 0;
+    loc->unit_z[1] = 0;
+    loc->unit_z[2] = GUEST_U32(GAME_FLOAT_1_VA);
+    guest_call(MAT3_TRANSPOSE_MUL_VA, axis_va, locals_va + (uint32_t)offsetof(ScaledAxisLocals, unit_z), 1,
+               &matrix_copy_va);
+    return guest_thiscall(VEC3_SCALE_IN_PLACE_VA, axis_va, 1, &src->scale);
+}
+void small_glue_scaled_forward_axis(void)
+{
+    uint32_t entry = g_esp, self = g_ecx, edx = g_edx, src = guest_arg(0);
+    g_esp = entry - sizeof(ScaledAxisLocals);     /* the original's locals sit below its pushes */
+    g_eax = scaled_forward_axis(self, src, g_esp, edx);
+    g_esp = entry;
+    guest_return(4);
+}
+int small_writes_scaled_forward_axis(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ScaledAxisHolder, axis), sizeof(uint32_t[3]));
+}
+
+/* An object that follows a target (+0x80) and caches the target's anchor point (three
+ * floats, handled as bits) at +0x84. */
+typedef struct { uint32_t x, y, z; } PointBits3;
+typedef struct {
+    uint8_t    unknown_0x00[0x80];
+    uint32_t   target;           /* +0x80  0 when there is none */
+    PointBits3 anchor;           /* +0x84 */
+} AnchorCache;
+_Static_assert(offsetof(AnchorCache, target) == 0x80, "AnchorCache layout");
+_Static_assert(offsetof(AnchorCache, anchor) == 0x84, "AnchorCache layout");
+
+/* 0x0012B470: the cached anchor, refreshed first from the target's point (the address
+ * the getter 0x000A9DE0 gives) when there is a target. Copies it to the output vector
+ * (the argument) and returns that. */
+#define TARGET_POINT_GETTER_VA 0x000A9DE0u
+static uint32_t anchor_cache_get(AnchorCache *c, uint32_t out)
+{
+    if (c->target) {
+        uint32_t point = guest_thiscall(TARGET_POINT_GETTER_VA, c->target, 0, NULL);
+        c->anchor = *GUEST(const PointBits3, point);
+    }
+    *GUEST(PointBits3, out) = c->anchor;
+    return out;
+}
+void small_glue_anchor_cache_get(void)
+{
+    uint32_t self = g_ecx, out = guest_arg(0);
+    g_eax = anchor_cache_get(GUEST(AnchorCache, self), out);
+    guest_return(4);
+}
+int small_writes_anchor_cache_get(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(AnchorCache, anchor), sizeof(PointBits3));
+    return add_write_range(out, max, n, guest_arg(0), sizeof(PointBits3));
+}
+
+/* 0x0012BB30: set the cached anchor to the point (the argument); with a target, hand it
+ * the point too, as a four-lane vector with 0 in the last lane, in the target's +0x10
+ * (0x0018A4E0). Returns this when there is no target, else what that call leaves. */
+#define VEC4_SET_AT_10_VA 0x0018A4E0u
+static void anchor_cache_set(AnchorCache *c, const PointBits3 *p, uint32_t local_va)
+{
+    uint32_t vec_va = local_va;
+    uint32_t *vec = GUEST(uint32_t, local_va);
+    c->anchor = *p;
+    if (!c->target) return;
+    vec[0] = c->anchor.x;
+    vec[1] = c->anchor.y;
+    vec[2] = c->anchor.z;
+    vec[3] = 0;
+    guest_thiscall(VEC4_SET_AT_10_VA, c->target, 1, &vec_va);
+}
+void small_glue_anchor_cache_set(void)
+{
+    uint32_t entry = g_esp, self = g_ecx, point = guest_arg(0);
+    g_eax = self;
+    g_esp = ((entry - sizeof(uint32_t)) & ~0xFu) - sizeof(uint32_t[4]);   /* the original's 16-aligned local */
+    anchor_cache_set(GUEST(AnchorCache, self), GUEST(const PointBits3, point), g_esp);
+    g_esp = entry;
+    guest_return(4);
+}
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t vector[4]; } VectorHolder10;
+_Static_assert(offsetof(VectorHolder10, vector) == 0x10, "VectorHolder10 layout");
+int small_writes_anchor_cache_set(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(AnchorCache, anchor), sizeof(PointBits3));
+    uint32_t target = GUEST(const AnchorCache, g_ecx)->target;
+    if (target) n = add_write_range(out, max, n, target + (uint32_t)offsetof(VectorHolder10, vector), sizeof(uint32_t[4]));
+    return n;
+}
+
+/* 0x00123B90: set the base point (+0x40, four lanes) from the argument's point (0x0009D490),
+ * then the placed point (+0x50) = (the offset at +0xB0..+0xB8, 0) * the scale at +0xBC + the
+ * base point, lane by lane (SSE single). Returns what the base-point call leaves. */
+#define SET_BASE_POINT_VA 0x0009D490u
+typedef struct {
+    uint8_t unknown_0x00[0x40];
+    float   base[4];             /* +0x40 */
+    float   placed[4];           /* +0x50 */
+    uint8_t unknown_0x60[0xB0 - 0x60];
+    float   offset[3];           /* +0xB0 */
+    float   scale;               /* +0xBC */
+} OffsetPlacer;
+_Static_assert(offsetof(OffsetPlacer, base) == 0x40, "OffsetPlacer layout");
+_Static_assert(offsetof(OffsetPlacer, placed) == 0x50, "OffsetPlacer layout");
+_Static_assert(offsetof(OffsetPlacer, offset) == 0xB0, "OffsetPlacer layout");
+_Static_assert(offsetof(OffsetPlacer, scale) == 0xBC, "OffsetPlacer layout");
+static uint32_t offset_placer_update(uint32_t self, OffsetPlacer *o, uint32_t point_va)
+{
+    uint32_t result = guest_thiscall(SET_BASE_POINT_VA, self, 1, &point_va);
+    float scale = o->scale;
+    for (int lane = 0; lane < 3; lane++)
+        o->placed[lane] = o->offset[lane] * scale + o->base[lane];
+    o->placed[3] = 0.0f * scale + o->base[3];     /* the fourth lane of the offset is 0 */
+    return result;
+}
+void small_glue_offset_placer_update(void)
+{
+    uint32_t self = g_ecx, point = guest_arg(0);
+    g_eax = point;                       /* the original loads it before the call */
+    g_eax = offset_placer_update(self, GUEST(OffsetPlacer, self), point);
+    guest_return(4);
+}
+int small_writes_offset_placer_update(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(OffsetPlacer, base),
+                           (uint32_t)(offsetof(OffsetPlacer, placed) + sizeof(float[4]) - offsetof(OffsetPlacer, base)));
+}
+
+/* 0x0012FEC0: is any of the objects in the list (pointer array at +0x18, count at +0x1C)
+ * flagged? Each is asked for its attached byte (0x000BAF50, into a local byte); the first
+ * nonzero one answers yes. The count and the end are read again after each object.
+ * Returns the answer in al; the upper bits of the result register are what the original
+ * leaves (`residue`): the count when the list is empty, the address of the local byte when
+ * one answered, else the end of the list. */
+#define ATTACHED_BYTE_VA 0x000BAF50u
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t items;              /* +0x18  uint32_t[count], each an object */
+    uint32_t count;              /* +0x1C */
+} ObjectList18;
+_Static_assert(offsetof(ObjectList18, items) == 0x18, "ObjectList18 layout");
+_Static_assert(offsetof(ObjectList18, count) == 0x1C, "ObjectList18 layout");
+static bool any_object_flagged(const ObjectList18 *l, uint32_t local_byte_va, uint32_t *residue)
+{
+    const uint32_t *item = GUEST(const uint32_t, l->items);
+    *residue = l->count;
+    while (item != GUEST(const uint32_t, l->items) + l->count) {
+        uint32_t byte_va = guest_thiscall(ATTACHED_BYTE_VA, *item, 1, &local_byte_va);
+        *residue = byte_va;
+        if (*GUEST(const uint8_t, byte_va)) return true;
+        item++;
+        *residue = (uint32_t)(l->items + l->count * (uint32_t)sizeof(uint32_t));
+    }
+    return false;
+}
+void small_glue_any_object_flagged(void)
+{
+    uint32_t entry = g_esp, self = g_ecx, residue;
+    bool found;
+    g_esp = entry - 12u;     /* the original's saved registers, the local byte in the top of its first */
+    found = any_object_flagged(GUEST(const ObjectList18, self), entry - 1u, &residue);
+    g_esp = entry;
+    g_eax = (residue & ~0xFFu) | (found ? 1u : 0u);
+    guest_return(0);
+}
+
+/* 0x00124FA0: the point of the source that this one tracks, copied to the output (the
+ * argument): the source (+0x20 of the tracker state at +0x18) is asked for its attached
+ * byte (0x000BAF50); when set, its holder's point (holder +0x3C, point at +0x40), else the
+ * default point at 0x00278BEC. A state whose +0x04 is 0 does nothing (returns 0). Returns
+ * the output otherwise. */
+#define DEFAULT_POINT_VA 0x00278BECu
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t state; } PointTracker;
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t active;             /* +0x04 */
+    uint8_t  unknown_0x08[0x18];
+    uint32_t source;             /* +0x20 */
+} TrackerState;
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t holder; } TrackedSource;
+typedef struct { uint8_t unknown_0x00[0x40]; PointBits3 point; } TrackedHolder;
+_Static_assert(offsetof(PointTracker, state) == 0x18, "PointTracker layout");
+_Static_assert(offsetof(TrackerState, active) == 0x04, "TrackerState layout");
+_Static_assert(offsetof(TrackerState, source) == 0x20, "TrackerState layout");
+_Static_assert(offsetof(TrackedSource, holder) == 0x3C, "TrackedSource layout");
+_Static_assert(offsetof(TrackedHolder, point) == 0x40, "TrackedHolder layout");
+static uint32_t tracked_point(const PointTracker *t, uint32_t out, uint32_t local_byte_va)
+{
+    const TrackerState *s = GUEST(const TrackerState, t->state);
+    uint32_t byte_va;
+    if (!s->active) return 0;
+    byte_va = guest_thiscall(ATTACHED_BYTE_VA, s->source, 1, &local_byte_va);
+    if (*GUEST(const uint8_t, byte_va))
+        *GUEST(PointBits3, out) = GUEST(const TrackedHolder, GUEST(const TrackedSource, s->source)->holder)->point;
+    else
+        *GUEST(PointBits3, out) = *GUEST(const PointBits3, DEFAULT_POINT_VA);
+    return out;
+}
+void small_glue_tracked_point(void)
+{
+    uint32_t entry = g_esp, self = g_ecx, out = guest_arg(0);
+    g_esp = entry - 8u;      /* the original's two saved registers */
+    g_eax = tracked_point(GUEST(const PointTracker, self), out, entry - 1u);
+    g_esp = entry;
+    guest_return(4);
+}
+int small_writes_tracked_point(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(PointBits3));
+}
+
+/* ---------------------------------------------------------------- slotted actor records
+ * An actor has an owner object (+0x4A28, or the one embedded at +0x261C for three message
+ * ids when its flag 0x20, at +0x4A30, is set). The owner's current entry (a pointer chosen
+ * by the index at +0xBA4 from the two at +0xB9C) holds a lookup object (+0x240) with a
+ * probe table of key -> record index (+0x18), the records (+0x0C, 24 bytes each after a
+ * header dword) and the extras (+0x08, 40 bytes each after a header dword). The key is
+ * the message id xor a salt. */
+#define SLOT_MESSAGE_A 0xDCC321D2u
+#define SLOT_MESSAGE_B 0x270248B1u
+#define SLOT_MESSAGE_C 0x1520E7AFu
+#define SLOT_ACTOR_FLAG_EMBEDDED 0x20u
+typedef struct {
+    uint8_t  unknown_0x00[0x261C];
+    uint8_t  embedded_owner[0x4A28 - 0x261C];   /* +0x261C */
+    uint32_t owner;              /* +0x4A28 */
+    uint8_t  unknown_0x4A2C[4];
+    uint8_t  flags;              /* +0x4A30 */
+} SlottedActor;
+typedef struct {
+    uint8_t  unknown_0x00[0xB9C];
+    uint32_t entries[2];         /* +0xB9C  (indexed by `current`, kept unchecked) */
+    uint32_t current;            /* +0xBA4 */
+    uint32_t kinds[8];           /* +0xBA8 */
+} SlotOwner;
+typedef struct { uint8_t unknown_0x00[0x240]; uint32_t lookup; } SlotEntry;
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t extras;             /* +0x08 */
+    uint32_t records;            /* +0x0C */
+    uint8_t  unknown_0x10[8];
+    uint32_t table;              /* +0x18 */
+} SlotLookup;
+typedef struct { uint32_t unknown_0x00[2]; uint32_t extra_index; uint32_t add; uint32_t third; uint32_t unknown_0x14; } SlotRecord;
+typedef struct { uint32_t kind; uint32_t base; uint32_t unknown_0x08[8]; } SlotExtra;
+typedef struct { uint32_t header; SlotRecord items[]; } SlotRecords;
+typedef struct { uint32_t header; SlotExtra items[]; } SlotExtras;
+_Static_assert(offsetof(SlottedActor, embedded_owner) == 0x261C, "SlottedActor layout");
+_Static_assert(offsetof(SlottedActor, owner) == 0x4A28, "SlottedActor layout");
+_Static_assert(offsetof(SlottedActor, flags) == 0x4A30, "SlottedActor layout");
+_Static_assert(offsetof(SlotOwner, entries) == 0xB9C, "SlotOwner layout");
+_Static_assert(offsetof(SlotOwner, current) == 0xBA4, "SlotOwner layout");
+_Static_assert(offsetof(SlotOwner, kinds) == 0xBA8, "SlotOwner layout");
+_Static_assert(offsetof(SlotEntry, lookup) == 0x240, "SlotEntry layout");
+_Static_assert(offsetof(SlotLookup, extras) == 0x08, "SlotLookup layout");
+_Static_assert(offsetof(SlotLookup, records) == 0x0C, "SlotLookup layout");
+_Static_assert(offsetof(SlotLookup, table) == 0x18, "SlotLookup layout");
+_Static_assert(sizeof(SlotRecord) == 24 && offsetof(SlotRecord, third) == 0x10, "SlotRecord layout");
+_Static_assert(sizeof(SlotExtra) == 40, "SlotExtra layout");
+
+/* The owner object the message id selects, or 0. */
+static uint32_t slot_owner_for(uint32_t self, const SlottedActor *a, uint32_t id)
+{
+    if ((a->flags & SLOT_ACTOR_FLAG_EMBEDDED) &&
+        (id == SLOT_MESSAGE_A || id == SLOT_MESSAGE_B || id == SLOT_MESSAGE_C))
+        return self + (uint32_t)offsetof(SlottedActor, embedded_owner);
+    return a->owner;
+}
+
+/* Look up the record for (id ^ salt) in the owner's current entry. The key and the answer
+ * (the table entry, or the not-found marker) are left in the caller's two argument slots,
+ * as the original does. Returns the table entry's record, or 0 when there is no owner or
+ * no entry; `owner_va` and `lookup_va` are set when the owner exists. */
+typedef struct { uint32_t owner_va; uint32_t lookup_va; uint32_t record_index; uint32_t answer; } SlotFound;
+static bool slot_record_find(uint32_t self, uint32_t id, uint32_t salt, uint32_t key_slot_va,
+                             uint32_t answer_slot_va, SlotFound *f)
+{
+    const SlotOwner *owner;
+    uint32_t entry_va;
+    f->owner_va = slot_owner_for(self, GUEST(const SlottedActor, self), id);
+    if (!f->owner_va) return false;
+    owner = GUEST(const SlotOwner, f->owner_va);
+    entry_va = GUEST(const uint32_t, f->owner_va + (uint32_t)offsetof(SlotOwner, entries))[owner->current];
+    f->lookup_va = GUEST(const SlotEntry, entry_va)->lookup;
+    GUEST_U32(key_slot_va) = id ^ salt;
+    f->answer = probe_table_find(GUEST(const SlotLookup, f->lookup_va)->table, GUEST_U32(key_slot_va));
+    GUEST_U32(answer_slot_va) = f->answer;
+    if (f->answer == PROBE_NOT_FOUND) return false;
+    f->record_index = GUEST(const KeyValuePair, f->answer)->value;
+    return true;
+}
+
+/* 0x000DB750: the record of the actor for a message id and salt (above), or 0. */
+static uint32_t slot_record_address(uint32_t self, uint32_t id, uint32_t salt, uint32_t key_slot_va,
+                                    uint32_t answer_slot_va)
+{
+    SlotFound f;
+    if (!slot_record_find(self, id, salt, key_slot_va, answer_slot_va, &f)) return 0;
+    return GUEST(const SlotLookup, f.lookup_va)->records + (uint32_t)offsetof(SlotRecords, items)
+           + f.record_index * (uint32_t)sizeof(SlotRecord);
+}
+void small_glue_slot_record_address(void)
+{
+    g_eax = slot_record_address(g_ecx, guest_arg(0), guest_arg(1), g_esp + 4u, g_esp + 8u);
+    guest_return(8);
+}
+/* both argument slots are used as scratch (the key, then the answer) */
+int small_writes_slot_record(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, 2 * sizeof(uint32_t));
+}
+
+/* 0x000DB7F0: the same lookup, then fill the output (third argument): the owner's kind
+ * for the record's extra (kind & 7), the extra's base plus the record's add, and the
+ * record's third value. Returns true in al when found. The upper bits of the result
+ * register are what the original has left: the id when there is no owner, the marker
+ * when nothing was found, else the record's third value. */
+typedef struct { uint32_t kind; uint32_t value; uint32_t third; } SlotOutput;
+static bool slot_record_fill(uint32_t self, uint32_t id, uint32_t salt, uint32_t key_slot_va,
+                             uint32_t answer_slot_va, SlotOutput *out, uint32_t *residue)
+{
+    SlotFound f;
+    const SlotLookup *lookup;
+    const SlotRecord *r;
+    const SlotExtra *x;
+    *residue = id;
+    if (!slot_record_find(self, id, salt, key_slot_va, answer_slot_va, &f)) {
+        if (f.owner_va) *residue = f.answer;
+        return false;
+    }
+    lookup = GUEST(const SlotLookup, f.lookup_va);
+    r = &GUEST(const SlotRecords, lookup->records)->items[f.record_index];
+    x = &GUEST(const SlotExtras, lookup->extras)->items[r->extra_index];
+    out->kind = GUEST(const SlotOwner, f.owner_va)->kinds[x->kind & 7u];
+    out->value = x->base + r->add;
+    out->third = r->third;
+    *residue = r->third;
+    return true;
+}
+void small_glue_slot_record_fill(void)
+{
+    uint32_t residue, out = guest_arg(2);
+    bool found = slot_record_fill(g_ecx, guest_arg(0), guest_arg(1), g_esp + 4u, g_esp + 8u,
+                                  GUEST(SlotOutput, out), &residue);
+    g_eax = (residue & ~0xFFu) | (found ? 1u : 0u);
+    guest_return(12);
+}
+int small_writes_slot_record_fill(GuestRange *out, int max)
+{
+    int n = small_writes_slot_record(out, max);
+    return add_write_range(out, max, n, guest_arg(2), sizeof(SlotOutput));
+}
+
+/* ---------------------------------------------------------------- stepped meter
+ * 0x000D2DB0: advance a meter by an amount (the third argument; the others are unused). A
+ * negative amount advances by the current step (+0x30); otherwise the amount is noted in
+ * the sample ring (three pairs from +0x14, written at the cursor +0x0C, which then moves
+ * on, wrapping at 3). The position (+0x28) goes up by the amount and what remains (+0x2C)
+ * down by it. A meter with the loop flag (bit 0 of +0x40) that has run out reloads the
+ * remaining, position and step from +0x4C, +0x48, +0x34. When less remains than a full
+ * step (+0x34), the step shrinks to what remains. The flag 2 is cleared. Returns what the
+ * result register holds apart from its low byte: the remaining after a negative amount,
+ * the new cursor otherwise (before it wraps); the glue puts the flags in al. */
+#define METER_FLAG_LOOP    0x01u
+#define METER_FLAG_PENDING 0x02u
+#define METER_RING_SIZE    3
+typedef struct { int32_t amount; int32_t unknown_0x04; } MeterSample;
+typedef struct {
+    uint8_t     unknown_0x00[0x0C];
+    int32_t     cursor;          /* +0x0C */
+    uint8_t     unknown_0x10[4];
+    MeterSample ring_head[2];    /* +0x14 (the ring goes on at the same stride, past this) */
+    uint8_t     unknown_0x24[4];
+    int32_t     position;        /* +0x28 */
+    int32_t     remaining;       /* +0x2C */
+    int32_t     step;            /* +0x30 */
+    int32_t     full_step;       /* +0x34 */
+    uint8_t     unknown_0x38[8];
+    uint8_t     flags;           /* +0x40 */
+    uint8_t     unknown_0x41[7];
+    int32_t     reload_position; /* +0x48 */
+    int32_t     reload_remaining;/* +0x4C */
+} SteppedMeter;
+_Static_assert(offsetof(SteppedMeter, cursor) == 0x0C, "SteppedMeter layout");
+_Static_assert(offsetof(SteppedMeter, ring_head) == 0x14, "SteppedMeter layout");
+_Static_assert(offsetof(SteppedMeter, position) == 0x28, "SteppedMeter layout");
+_Static_assert(offsetof(SteppedMeter, full_step) == 0x34, "SteppedMeter layout");
+_Static_assert(offsetof(SteppedMeter, flags) == 0x40, "SteppedMeter layout");
+_Static_assert(offsetof(SteppedMeter, reload_remaining) == 0x4C, "SteppedMeter layout");
+
+static uint32_t stepped_meter_advance(uint32_t self, int32_t amount)
+{
+    SteppedMeter *m = GUEST(SteppedMeter, self);
+    int32_t cursor = m->cursor;
+    uint32_t residue;
+    int32_t used = amount;
+    if (amount < 0) {
+        used = m->step;
+    } else {
+        GUEST(MeterSample, self + (uint32_t)offsetof(SteppedMeter, ring_head))[cursor].amount = amount;
+    }
+    m->position += used;
+    m->remaining -= used;
+    if (m->remaining == 0 && (m->flags & METER_FLAG_LOOP)) {
+        m->remaining = m->reload_remaining;
+        m->position = m->reload_position;
+        m->step = m->full_step;
+    }
+    if (m->remaining < m->full_step) m->step = m->remaining;
+    if (amount < 0) {
+        residue = (uint32_t)m->remaining;
+    } else {
+        residue = (uint32_t)(cursor + 1);
+        m->cursor = (cursor + 1 == METER_RING_SIZE) ? 0 : cursor + 1;
+    }
+    m->flags &= (uint8_t)~METER_FLAG_PENDING;
+    return residue;
+}
+void small_glue_stepped_meter_advance(void)
+{
+    uint32_t self = g_ecx;
+    uint32_t residue = stepped_meter_advance(self, (int32_t)guest_arg(2));
+    g_eax = (residue & ~0xFFu) | GUEST(const SteppedMeter, self)->flags;
+    guest_return(16);
+}
+int small_writes_stepped_meter_advance(GuestRange *out, int max)
+{
+    const SteppedMeter *m = GUEST(const SteppedMeter, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SteppedMeter, cursor), sizeof m->cursor);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SteppedMeter, ring_head)
+                        + (uint32_t)m->cursor * (uint32_t)sizeof(MeterSample), sizeof(int32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SteppedMeter, position),
+                        3 * sizeof(int32_t));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SteppedMeter, flags), sizeof m->flags);
+}
+
+/* ---------------------------------------------------------------- sphere set bounds */
+
+/* 0x00163A20: the box that holds a set of spheres after a transform. The set (count at +0x0C,
+ * then four-lane points at +0x10: centre xyz, radius in w) has each centre carried through
+ * the matrix (first argument, four rows of four floats):
+ *     p = (row0 x + row1 y) + (row2 z + row3)     per lane, SSE single
+ * and the box is the lane-wise min of (p - radius) and max of (p + radius) over the set
+ * (a minimum over nothing is +FLT_MAX, a maximum -FLT_MAX), widened by the second argument
+ * (a float) each way. The two four-lane corners (low, then high) go to the third argument,
+ * which is returned. The original keeps the carried points in a stack array; here each
+ * is used as it is made. */
+#define SPHERE_SET_FLT_MAX_BITS 0x7F7FFFFFu
+typedef struct { float lane[4]; } SphereLanes;
+typedef struct { SphereLanes row[4]; } SphereMatrix;
+typedef struct { uint8_t unknown_0x00[0x0C]; int32_t count; SphereLanes points[]; } SphereSet;
+typedef struct { SphereLanes low; SphereLanes high; } SphereBox;
+_Static_assert(offsetof(SphereSet, count) == 0x0C, "SphereSet layout");
+_Static_assert(offsetof(SphereSet, points) == 0x10, "SphereSet layout");
+_Static_assert(sizeof(SphereBox) == 32, "SphereBox layout");
+
+static uint32_t sphere_set_bounds(const SphereSet *set, const SphereMatrix *m, float margin, SphereBox *box,
+                                  uint32_t box_va)
+{
+    uint32_t big_bits = SPHERE_SET_FLT_MAX_BITS, neg_big_bits = SPHERE_SET_FLT_MAX_BITS | 0x80000000u;
+    float big, neg_big;
+    memcpy(&big, &big_bits, sizeof big);
+    memcpy(&neg_big, &neg_big_bits, sizeof neg_big);
+    for (int l = 0; l < 4; l++) {
+        box->low.lane[l] = big;
+        box->high.lane[l] = neg_big;
+    }
+    for (int32_t i = 0; i < set->count; i++) {
+        const SphereLanes *s = &set->points[i];
+        float radius = s->lane[3];
+        for (int l = 0; l < 4; l++) {
+            float p = ((m->row[0].lane[l] * s->lane[0]) + (m->row[1].lane[l] * s->lane[1]))
+                    + ((m->row[2].lane[l] * s->lane[2]) + m->row[3].lane[l]);
+            float below = p - radius, above = p + radius;
+            box->low.lane[l] = (box->low.lane[l] < below) ? box->low.lane[l] : below;     /* minps */
+            box->high.lane[l] = (box->high.lane[l] > above) ? box->high.lane[l] : above;  /* maxps */
+        }
+    }
+    for (int l = 0; l < 4; l++) {
+        box->low.lane[l] = box->low.lane[l] - margin;
+        box->high.lane[l] = box->high.lane[l] + margin;
+    }
+    return box_va;
+}
+void small_glue_sphere_set_bounds(void)
+{
+    uint32_t box = guest_arg(2);
+    float margin;
+    uint32_t margin_bits = guest_arg(1);
+    memcpy(&margin, &margin_bits, sizeof margin);
+    g_eax = sphere_set_bounds(GUEST(const SphereSet, g_ecx), GUEST(const SphereMatrix, guest_arg(0)), margin,
+                              GUEST(SphereBox, box), box);
+    guest_return(12);
+}
+int small_writes_sphere_set_bounds(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(2), sizeof(SphereBox));
 }
