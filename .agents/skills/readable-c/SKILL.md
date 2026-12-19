@@ -58,6 +58,8 @@ You write, and only write:
   is the host address truncated, plausible in its low bits and wrong. A guest address
   is guest arithmetic: `self + offsetof(Struct, field)`. A float passed by value on the
   stack is its bits at `guest_arg(i)` (`memcpy` into a float), not a pointer to one.
+  An array of guest pointers is `uint32_t[]`: `GUEST(T, GUEST(const uint32_t, arr)[i])`,
+  never `T *[]` (8 bytes a slot on the host: it compiles and crashes).
 - Never guess a constant or a table: `tools/read_va.py 0x225C28` (`tools/read_va.py
   0x6F3D4 6 --as dword` for a 6-entry jump table; an SSE operand is 16 bytes: read all
   four lanes, a "mask" may be `~0 ~0 ~0 0`, not an abs mask) reads the image; past a section's file data it says "written at run time".
@@ -96,7 +98,8 @@ You write, and only write:
   `RET_INT` and reproduce all of eax (`g_eax = (g_eax & ~0xFFu) | v` for `mov al`).
 - A constant routine (`return 1`) still has a readable function; logic in the glue
   fails R1. Compiler idioms are plain C: `imul 0x2AAAAAAB` + shifts is a signed `/ 12`,
-  `sar` on a signed value is a floor shift, not `/`.
+  `sar` on a signed value is a floor shift, not `/`; `cdq; sub eax, edx; sar eax, 1` is
+  a signed `/ 2` (towards zero), the midpoint of a binary search.
 - Never use a file's private helper you have not read. Declare ranges with
   `add_write_range(out, max, n, va, len)` from readable.h (returns the new count);
   `containers.c`'s local `add_range` looks similar and returns 0/-1 instead.
