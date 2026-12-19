@@ -194,7 +194,10 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    address you saw in replay (a 0x40-byte guess failed live, 14 calls in 4859). Declare
    it only from a fact: the size the constructor or the allocator gives. Without one,
    give the routine up and report it.
-5. **Calls out.** If the original still holds a value in a register across a call (eax
+5. **Calls out.** `guest_call` and `guest_thiscall` leave `g_ecx`/`g_edx` as the callee
+   left them: read every register input (`self = g_ecx`) at the top of the glue, before
+   the readable function runs, never after (a constructor returning `g_ecx` returned the
+   callee's value that way, three times in one batch). If the original still holds a value in a register across a call (eax
    unchanged by the callee, say), that register is an input to the callee: set it before
    `guest_call`, exactly as the original had it, all 32 bits: a `mov cx, ...` leaves
    ecx's top half whatever it was, and replay matches ecx exactly. When the callee has a
