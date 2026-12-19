@@ -76,6 +76,9 @@ def call_graph():
     return calls, indirect
 
 
+LUA_LO, LUA_HI = 0x190AC0, 0x19E4C0
+
+
 def reaches(va, calls, targets, depth=REACH_DEPTH):
     """The first routine in `targets` reached from va's callees within `depth` calls."""
     seen, frontier = {va}, [va]
@@ -115,6 +118,7 @@ def classify(rows, man, cov):
     names = json.load(open(os.path.join(ROOT, "analysis", "ghidra_names_xbe.json")))
     d3d = {int(k, 16) for k, v in names.items() if v.startswith(("D3D", "D3DDevice"))}
     graph, indirect = call_graph()
+    lua_core = {v for v in set(graph) | {c for cs in graph.values() for c in cs} if LUA_LO <= v <= LUA_HI}
     cards = {"easy": [], "medium": [], "hard": []}
     for va, r in rows.items():
         if RS.section_of(va, secs) != ".text" or va in man or va in ghidra:
@@ -147,7 +151,12 @@ def classify(rows, man, cov):
         lib = reaches(va, graph, d3d)
         if lib:
             flags.append("reaches D3D (%s)" % names.get("0x%08X" % lib, hex(lib)))
-        unbounded = bool(via or lib)
+        # the Lua 4.0 core (docs/lua-api.md: its 290 functions sit in 0x190AC0-0x19E4C0)
+        # grows its stack and tables through luaM_realloc: unbounded heap writes
+        lua = va if LUA_LO <= va <= LUA_HI else reaches(va, graph, lua_core)
+        if lua:
+            flags.append("reaches Lua core (0x%X)" % lua)
+        unbounded = bool(via or lib or lua)
         if r["x87"]: flags.append("x87")
         if r["sse"]: flags.append("sse")
         if r["hw"]: flags.append("hw")
