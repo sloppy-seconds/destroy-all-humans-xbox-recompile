@@ -58,10 +58,15 @@ You write, and only write:
   is the host address truncated, plausible in its low bits and wrong. A guest address
   is guest arithmetic: `self + offsetof(Struct, field)`. A float passed by value on the
   stack is its bits at `guest_arg(i)` (`memcpy` into a float), not a pointer to one.
-- Never guess a constant or a table: `tools/read_va.py 0x225C28` (`--as dword` for a jump
-  table) reads the image; past a section's file data it says "written at run time".
+- Never guess a constant or a table: `tools/read_va.py 0x225C28` (`tools/read_va.py
+  0x6F3D4 6 --as dword` for a 6-entry jump table; an SSE operand is 16 bytes: read all
+  four lanes, a "mask" may be `~0 ~0 ~0 0`, not an abs mask) reads the image; past a section's file data it says "written at run time".
   The common floats have names in readable.h (`GAME_FLOAT_1_VA` ...). Do not assume a
   file includes `<string.h>` or `<stdbool.h>`: add what you use.
+- Never share a glue between registry rows: one glue per row. The grade counts every
+  other function as readable code, so shared logic takes plain C arguments and never
+  touches `g_eax`, `g_ecx` or `guest_arg`. Another routine's public writes function
+  (`leaves_writes_...`) may be called from yours: declare it `extern` in your file.
 - Never use a file's private helper you have not read. Declare ranges with
   `add_write_range(out, max, n, va, len)` from readable.h (returns the new count);
   `containers.c`'s local `add_range` looks similar and returns 0/-1 instead.
@@ -159,7 +164,8 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    `guest_call`, exactly as the original had it, all 32 bits: a `mov cx, ...` leaves
    ecx's top half whatever it was, and replay matches ecx exactly. When the callee has a
    readable twin, calling it directly avoids the question. A routine that tail-jumps on
-   with its own arguments: `guest_thiscall(...)` then `guest_return(0)`. A callee that
+   with its own arguments: `guest_thiscall(va, ecx, nargs, args)` with the same arguments,
+   then `guest_return(4 * nargs)` (the callee's `ret` popped them for both). A callee that
    takes the address of a local: the glue lowers `g_esp` below the local before the
    call and restores it before `guest_return` (`view_project_point` in view.c); the
    readable function never touches `g_esp`.
