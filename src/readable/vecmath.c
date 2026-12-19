@@ -2012,3 +2012,183 @@ int vecmath_writes_quat_from_euler(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, 4u * sizeof(float));
 }
+
+/* 0x0010EF50: the point at distance `radius` from the origin in the direction given by two
+ * angles, written to `out`:
+ *   out = ( cos(azimuth) * sin(-polar) * radius,
+ *           sin(azimuth) * sin(-polar) * radius,
+ *           cos(-polar)               * radius )
+ * with the table sine/cosine (0x000D44D0, 0x000D4420). The original leaves -polar in its
+ * second argument's stack slot (kept: the glue stores it there). */
+static float spherical_to_vec3(Vec3 *out, float polar, float azimuth, float radius)
+{
+    float scratch;
+    float cos_azimuth = fast_cos(azimuth, &scratch);
+    float sin_azimuth = fast_sin(azimuth);
+    float negated_polar = -polar;
+    double sin_polar = fast_sin(negated_polar);   /* kept on the x87 stack */
+
+    out->x = (float)x87_mul(x87_mul((double)cos_azimuth, sin_polar), radius);
+    out->y = (float)x87_mul(x87_mul(sin_polar, sin_azimuth), radius);
+    out->z = (float)x87_mul(fast_cos(negated_polar, &scratch), radius);
+    return negated_polar;
+}
+
+void vecmath_glue_spherical_to_vec3(void)
+{
+    Vec3 *out = VEC(g_ecx);
+    float negated = spherical_to_vec3(out, STACK_FLOAT(0), STACK_FLOAT(1), STACK_FLOAT(2));
+    STACK_FLOAT(1) = negated;
+    guest_return(12);
+}
+
+int vecmath_writes_spherical_to_vec3(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(Vec3));
+    return add_write_range(out, max, n, g_esp + 8u, sizeof(float));   /* the second argument's slot */
+}
+
+/* 0x0010EE10: the signed turn between two angles, in radians: both are first brought into
+ * [0, 2 pi) with fmod (a negative remainder gets 2 pi added), then the shorter way round is
+ * taken: positive when the first is below the second, negative otherwise (kept: the
+ * original compares against the other arc, so equal arcs give the negative one). The
+ * argument slots are the original's scratch: the first ends holding the other arc, the
+ * second the normalised second angle (kept). */
+#define TWO_PI_VA 0x0022897Cu   /* 2 pi, as stored */
+
+static float angle_in_turn(float angle)
+{
+    const float two_pi = *GUEST(const float, TWO_PI_VA);
+    double r = float_fmod(angle, TWO_PI_F);
+    float turned = (float)r;
+    if (r < (double)*GUEST(const float, GAME_FLOAT_0_VA))
+        turned = (float)x87_add((double)turned, (double)two_pi);
+    return turned;
+}
+
+static double angle_turn_between(float *first_slot, float *second_slot)
+{
+    const double two_pi = (double)*GUEST(const float, TWO_PI_VA);
+    float first, second, other_arc;
+    double arc;
+
+    first = angle_in_turn(*first_slot);
+    *first_slot = first;
+    second = angle_in_turn(*second_slot);
+    *second_slot = second;
+
+    if (first < second) {
+        arc = x87_sub((double)second, (double)first);
+        other_arc = (float)x87_add(x87_sub(two_pi, (double)second), (double)first);
+    } else {
+        arc = x87_add(x87_sub(two_pi, (double)first), (double)second);
+        other_arc = (float)x87_sub((double)first, (double)second);
+    }
+    *first_slot = other_arc;
+    return (arc < (double)other_arc) ? arc : -(double)other_arc;
+}
+
+void vecmath_glue_angle_turn_between(void)
+{
+    double r = angle_turn_between(&STACK_FLOAT(0), &STACK_FLOAT(1));
+    guest_return(8);
+    guest_return_st0(r);
+}
+
+int vecmath_writes_angle_turn_between(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, 2u * sizeof(float));
+}
+
+/* 0x000D55D0: the unit quaternion of a rotation by `angle` about `axis`, written to `out`:
+ *   inv = 1 / sqrt(|axis|^2),  half = angle * 0.5,  s = sin(half) * inv
+ *   out = ( s * axis.x, s * axis.y, s * axis.z, cos(half) )
+ * An axis whose squared length is not above a tiny threshold (1e-6) gives the identity
+ * (0, 0, 0, 1). The half angle is left in the angle's argument slot (kept). */
+#define AXIS_MIN_LENGTH_SQ_VA 0x00233648u   /* 1e-6 */
+
+static void quat_from_axis_angle(Vec4 *out, const Vec3 *axis, float *angle_slot)
+{
+    float length_sq = (float)vec3_length_sq(axis);
+    float half, inv_length, scratch, w;
+    double s;
+
+    if (!(length_sq > *GUEST(const float, AXIS_MIN_LENGTH_SQ_VA))) {
+        out->x = out->y = out->z = 0.0f;
+        out->w = *GUEST(const float, GAME_FLOAT_1_VA);
+        return;
+    }
+    half = (float)x87_mul((double)*angle_slot, (double)*GUEST(const float, GAME_FLOAT_HALF_VA));
+    *angle_slot = half;
+    inv_length = (float)scalar_div_sqrt(1.0f, length_sq);
+    s = x87_mul((double)fast_sin(half), (double)inv_length);
+    out->x = (float)x87_mul(s, axis->x);
+    out->y = (float)x87_mul(s, axis->y);
+    out->z = (float)x87_mul(s, axis->z);
+    w = fast_cos(half, &scratch);
+    out->w = w;
+}
+
+void vecmath_glue_quat_from_axis_angle(void)
+{
+    quat_from_axis_angle(VEC4(g_ecx), VEC(g_edx), &STACK_FLOAT(0));
+    guest_return(4);
+}
+
+int vecmath_writes_quat_from_axis_angle(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(Vec4));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
+}
+
+/* 0x000CDB80: a track of points (16-byte keys: a tick in 1/60 s, then a Vec3) sampled at t, searching
+ * from key `start`: the first key i with time(i-1) <= t < time(i) (a NaN fails the test).
+ * Found: the straight line between the two keys, out = (p(i) - p(i-1)) u + p(i-1) with
+ * u = (t - time(i-1)) / (time(i) - time(i-1)), which is left in the start argument's slot
+ * (kept). Not found (i reaches the count): the last key's point. A start past the count
+ * is not "not found" and interpolates at that index anyway (kept). Returns i. */
+typedef struct {
+    int16_t tick;                /* +0x00 time in 1/60 s */
+    int16_t unknown_0x02;
+    Vec3    point;               /* +0x04 */
+} PointKey;
+_Static_assert(sizeof(PointKey) == 16, "PointKey size");
+
+static int32_t point_track_sample(const KeyTrack *tr, float t, Vec3 *out, int32_t start, float *u_slot)
+{
+    const PointKey *k = GUEST(const PointKey, tr->keys_va);
+    Vec3 from, to;
+    float t0, u;
+    int32_t i;
+
+    for (i = start; i < tr->count; i++)
+        if (t >= tick_time(k[i - 1].tick) && tick_time(k[i].tick) > t)
+            break;
+    if (i == tr->count) {
+        *out = k[tr->count - 1].point;
+        return i;
+    }
+    from = k[i - 1].point;
+    to = k[i].point;
+    t0 = tick_time(k[i - 1].tick);
+    u = (t - t0) / (tick_time(k[i].tick) - t0);
+    *u_slot = u;
+    vec3_sub(out, &to, &from);
+    vec3_scale_by(out, u);
+    vec3_add_to(out, &from);
+    return i;
+}
+
+void vecmath_glue_point_track_sample(void)
+{
+    g_eax = (uint32_t)point_track_sample(GUEST(const KeyTrack, g_ecx), STACK_FLOAT(0),
+                                         GUEST(Vec3, guest_arg(1)), (int32_t)guest_arg(2),
+                                         &STACK_FLOAT(2));
+    guest_return(12);
+}
+
+int vecmath_writes_point_track_sample(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(1), sizeof(Vec3));
+    return add_write_range(out, max, n, g_esp + 12u, sizeof(float));
+}

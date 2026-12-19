@@ -1690,3 +1690,106 @@ int geometry_writes_pivot_controller_set(GuestRange *out, int max)
                                           + (uint32_t)offsetof(PivotBody, word_0x0C), sizeof(uint32_t));
     return pivot_ranges(out, max, n, c->pivot, (uint32_t)offsetof(PivotBody, frame), 16);
 }
+
+/* 0x0005BC90: move an angle toward a target by a step. The step times the rate is the
+ * progress, clamped to 0..1 (stored; NaN counts as 0). At 1 the value is the target as
+ * given. Otherwise value and target are brought into [0, 2 pi) (fmod, a negative remainder
+ * gets 2 pi added), the two arcs between them are measured -- forward (up from the value
+ * to the target, through 2 pi if need be) and back (the rest of the turn) -- and, going
+ * back by default or forward when `shortest` is set and back is not the shorter, the new
+ * value is the value moved along that arc by the progress:
+ *     forward:  value + forward * progress
+ *     back:     (1 - progress) * back + target     (the same point, kept as written)
+ * normalised into [0, 2 pi) again. The argument slots are the original's scratch (kept):
+ * the target ends holding the forward arc, the step the old value's bits and `shortest` the
+ * point before the last normalisation. */
+#define ANGLE_FMOD_VA 0x000D41B0u   /* stdcall (x, m): ST0 = x mod m */
+
+typedef struct { float value; float progress; float rate; } AngleTween;
+typedef struct { float target; float step; uint32_t shortest; } AngleTweenArgs;
+_Static_assert(offsetof(AngleTween, rate) == 8, "AngleTween layout");
+
+static uint32_t angle_bits(float f) { uint32_t u; memcpy(&u, &f, sizeof u); return u; }
+
+/* x mod 2 pi, a negative remainder brought up by 2 pi; *before = the remainder as fmod gave it */
+static double angle_wrap(uint32_t x_bits, uint32_t ecx, uint32_t edx, double *before)
+{
+    const uint32_t args[2] = { x_bits, angle_bits(*GUEST(const float, ANGLE_PERIOD_VA)) };
+    double r;
+    guest_call(ANGLE_FMOD_VA, ecx, edx, 2, args);
+    r = guest_pop_st0();
+    *before = r;
+    if ((x87_compare(r, (double)*GUEST(const float, CONST_225C20)) & (X87_C0 | X87_C2)) == X87_C0)
+        r = x87_add(r, (double)*GUEST(const float, ANGLE_PERIOD_VA));
+    return r;
+}
+
+/* The arcs from the value to the target: *forward (stored as a float) and the returned back. */
+static double angle_arcs(double target, float value, float *forward)
+{
+    const double period = (double)*GUEST(const float, ANGLE_PERIOD_VA);
+    if (target > (double)value) {
+        *forward = (float)x87_sub(target, value);
+        return x87_add(x87_sub(period, target), value);
+    }
+    *forward = (float)x87_add(x87_sub(period, value), target);
+    return x87_sub(value, target);
+}
+
+/* Returns true when the tween has arrived (progress 1); otherwise *status is the status
+ * word of the last compare. */
+static bool angle_tween_step(AngleTween *t, AngleTweenArgs *a, uint16_t *status)
+{
+    const float one = CONST_225C28_F;
+    float progress = (float)x87_mul(a->step, t->rate);
+    double target, back, remainder, moved;
+    float forward;
+    uint32_t old_bits, ecx, edx;
+
+    a->step = progress;
+    if (!(progress > *GUEST(const float, CONST_225C20)))
+        progress = *GUEST(const float, CONST_225C20);
+    else if (progress > one)
+        progress = one;
+    t->progress = progress;
+    if (progress == one) {
+        t->value = a->target;
+        return true;
+    }
+
+    old_bits = angle_bits(t->value);
+    a->step = t->value;
+    ecx = edx = old_bits;
+    t->value = (float)angle_wrap(old_bits, ecx, edx, &remainder);
+    target = angle_wrap(angle_bits(a->target), ecx, edx, &remainder);
+    back = angle_arcs(target, t->value, &forward);
+    a->target = forward;
+    if (a->shortest && back >= (double)forward) {
+        a->shortest = angle_bits((float)x87_add(x87_mul(forward, t->progress), t->value));
+        ecx = a->shortest;
+    } else {
+        a->shortest = angle_bits((float)x87_add(x87_mul(x87_sub(one, t->progress), back), target));
+        edx = a->shortest;
+    }
+    moved = angle_wrap(a->shortest, ecx, edx, &remainder);
+    x87_compare_pushed(remainder, remainder, (double)*GUEST(const float, CONST_225C20), status);
+    t->value = (float)moved;
+    return false;
+}
+
+void geometry_glue_angle_tween_step(void)
+{
+    uint16_t status = 0;
+    AngleTweenArgs *args = GUEST(AngleTweenArgs, g_esp + 4u);
+    if (angle_tween_step(GUEST(AngleTween, g_ecx), args, &status))
+        g_eax = angle_bits(args->target);
+    else
+        g_eax = (g_eax & 0xFFFF0000u) | status;
+    guest_return(12);
+}
+
+int geometry_writes_angle_tween_step(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 2u * sizeof(float));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(AngleTweenArgs));
+}

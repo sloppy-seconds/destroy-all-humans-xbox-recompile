@@ -1627,6 +1627,44 @@ static bool kind_has_entry(uint32_t self, uint32_t what)
     return (guest_thiscall(KIND_HAS_VA, table, 2, args) & 0xFFu) != 0;
 }
 
+/* ---- 0x001078C0: the record an object holds for a key ----
+ *
+ * No key, or the key of the object's own class record: the class record itself. Otherwise
+ * the key is looked up among the 0xF0-byte records of the table at +0x28 (0x000E17E0, an
+ * index or -1) when it has any; failing that, among the class record's tree of nodes
+ * (0x000E2910, a node or 0). Nothing here writes. */
+#define RECORD_F0_FIND_VA   0x000E17E0u   /* thiscall (key): index of the record, or -1 */
+#define RECORD_TREE_FIND_VA 0x000E2910u   /* thiscall (key): the node with that key, or 0 */
+#define RECORD_F0_SIZE      0xF0u
+
+typedef struct { uint32_t unknown_0x00; uint32_t key; } RecordLookupClass;               /* +0x04 */
+typedef struct { uint8_t unknown_0x00[0x48]; uint16_t count; uint8_t unknown_0x4A[2]; uint32_t records; } RecordLookupTable;
+typedef struct { uint32_t record_class; uint8_t unknown_0x04[0x24]; uint32_t table; } RecordLookupObject;  /* +0x28 */
+_Static_assert(offsetof(RecordLookupTable, count) == 0x48, "RecordLookupTable layout");
+_Static_assert(offsetof(RecordLookupTable, records) == 0x4C, "RecordLookupTable layout");
+_Static_assert(offsetof(RecordLookupObject, table) == 0x28, "RecordLookupObject layout");
+
+static uint32_t object_record_for_key(uint32_t self, uint32_t key)
+{
+    const RecordLookupObject *obj = GUEST(const RecordLookupObject, self);
+    if (key == 0 || key == GUEST(const RecordLookupClass, obj->record_class)->key)
+        return obj->record_class;
+    if (obj->table && GUEST(const RecordLookupTable, obj->table)->count != 0) {
+        int32_t index = (int32_t)guest_thiscall(RECORD_F0_FIND_VA, obj->table, 1, &key);
+        if (index >= 0)
+            return GUEST(const RecordLookupTable, obj->table)->records + (uint32_t)index * RECORD_F0_SIZE;
+    }
+    return guest_thiscall(RECORD_TREE_FIND_VA, obj->record_class, 1, &key);
+}
+
+/* thiscall, one argument; ret 4; eax = the record */
+void animation_glue_object_record_for_key(void)
+{
+    const uint32_t self = g_ecx;
+    g_eax = object_record_for_key(self, guest_arg(0));
+    guest_return(4);
+}
+
 /* thiscall, one argument; ret 4; the callers read al only */
 void animation_glue_kind_has_entry(void)
 {

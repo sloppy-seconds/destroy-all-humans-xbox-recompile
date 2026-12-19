@@ -2721,3 +2721,333 @@ int objects_writes_interval_squeeze(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, guest_arg(2), sizeof(float));
     return add_write_range(out, max, n, guest_arg(3), sizeof(float));
 }
+
+/* 0x000D03C0: take a free object out of the pool the manager keeps -- the one for
+ * messages flagged in bit 1 of the byte at +0x0A of the argument, else the plain one --
+ * and construct it (0x000D23E0) over the argument. A pool with nothing in it hands out
+ * nothing. Returns the constructed object, or 0. */
+#define POOL_PLAIN_MAX   0x200
+#define POOL_FLAGGED_MAX 0x20
+#define POOL_OBJECT_SIZE 0x64   /* what 0x000D23E0 (and the base constructor under it) writes */
+#define POOL_OBJECT_CONSTRUCT_VA 0x000D23E0u
+
+typedef struct { uint8_t unknown_0x00[0x0A]; uint8_t flags; } PoolRequest;
+_Static_assert(offsetof(PoolRequest, flags) == 0x0A, "PoolRequest layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x54];
+    uint32_t plain[POOL_PLAIN_MAX];       /* +0x054  free objects, last one on top */
+    uint16_t plain_count;                 /* +0x854 */
+    uint8_t  unknown_0x856[2];
+    uint32_t flagged[POOL_FLAGGED_MAX];   /* +0x858 */
+    uint16_t flagged_count;               /* +0x8D8 */
+} ObjectPool;
+_Static_assert(offsetof(ObjectPool, plain_count) == 0x854, "ObjectPool layout");
+_Static_assert(offsetof(ObjectPool, flagged) == 0x858, "ObjectPool layout");
+_Static_assert(offsetof(ObjectPool, flagged_count) == 0x8D8, "ObjectPool layout");
+
+/* The free object the pool gives for this request, popping it; 0 when none. The
+ * index is read as a signed 16-bit value (kept). */
+static uint32_t object_pool_take(ObjectPool *pool, const PoolRequest *request)
+{
+    uint16_t *count;
+    uint32_t *objects;
+    if ((request->flags >> 1) & 1) {
+        count = &pool->flagged_count;
+        objects = pool->flagged;
+    } else {
+        count = &pool->plain_count;
+        objects = pool->plain;
+    }
+    if (*count == 0)
+        return 0;
+    (*count)--;
+    return objects[(int16_t)*count];
+}
+
+void objects_glue_object_pool_construct(void)
+{
+    uint32_t pool = g_ecx;
+    uint32_t request = guest_arg(0);
+    uint32_t object = object_pool_take(GUEST(ObjectPool, pool), GUEST(const PoolRequest, request));
+    if (object) {
+        uint32_t args[1] = { request };
+        g_eax = guest_thiscall(POOL_OBJECT_CONSTRUCT_VA, object, 1, args);
+    } else {
+        g_eax = 0;
+    }
+    guest_return(4);
+}
+
+/* What taking an object from the pool for `request` writes: the pool's count and the
+ * object, from n on. */
+static int object_pool_construct_ranges(GuestRange *out, int max, int n, uint32_t pool_va,
+                                        uint32_t request_va)
+{
+    const ObjectPool *pool = GUEST(const ObjectPool, pool_va);
+    const PoolRequest *request = GUEST(const PoolRequest, request_va);
+    bool flagged = (request->flags >> 1) & 1;
+    uint16_t count = flagged ? pool->flagged_count : pool->plain_count;
+    uint32_t object = flagged ? pool->flagged[(int16_t)(count - 1)] : pool->plain[(int16_t)(count - 1)];
+
+    n = add_write_range(out, max, n, pool_va + (flagged ? offsetof(ObjectPool, flagged_count)
+                                                        : offsetof(ObjectPool, plain_count)),
+                        sizeof(uint16_t));
+    if (count != 0 && object)
+        n = add_write_range(out, max, n, object, POOL_OBJECT_SIZE);
+    return n;
+}
+
+int objects_writes_object_pool_construct(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));   /* the argument slot */
+    return object_pool_construct_ranges(out, max, n, g_ecx, guest_arg(0));
+}
+
+/* 0x000CFC00: make sure the slot holds an object for `request`, and set it up.
+ * A held object is let go first when `replace` is set or the request's key differs from
+ * its definition's (a held object already flagged in bit 9 is kept); a let-go object is
+ * marked released (flags bit 2, bit 8 cleared) when `replace` is set or its definition
+ * says so (bit 0 of the definition's flags). With no object held, one is taken from the
+ * pool (0x000D03C0) and starts in mode 1; no object to be had returns false. The object is
+ * then given to the slot (0x000CFE50), flagged when the request's bit 3 is set, which
+ * also tells the object manager's current object about the request (0x000D2200).
+ * Returns whether the slot holds an object. */
+#define POOL_CONSTRUCT_VA       0x000D03C0u   /* thiscall (request): see object_pool_construct */
+#define OBJECT_POOL_GLOBAL_VA   0x0024B87Cu   /* the global holding the pool manager */
+#define SLOT_GIVE_OBJECT_VA     0x000CFE50u   /* thiscall (slot, flagged) */
+#define MANAGER_NOTE_REQUEST_VA 0x000D2200u   /* thiscall (request, slot) */
+#define HELD_FLAG_PINNED        0x0200u
+#define HELD_FLAGS_RELEASED_SET 0x0004u
+#define HELD_FLAGS_RELEASED_CLEAR 0x0100u
+
+typedef struct { uint8_t unknown_0x00[0x0A]; uint8_t flags; uint8_t unknown_0x0B[5]; uint32_t key; } SlotRequest;
+typedef struct { uint32_t unknown_0x00; uint32_t object; } ActiveSlot;
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t slot;               /* +0x3C */
+    uint32_t definition;         /* +0x40  a SlotRequest-shaped record */
+    uint16_t mode;               /* +0x44 */
+    uint16_t flags;              /* +0x46 */
+} SlotObject;
+_Static_assert(offsetof(SlotRequest, key) == 0x10, "SlotRequest layout");
+_Static_assert(offsetof(SlotObject, slot) == 0x3C, "SlotObject layout");
+_Static_assert(offsetof(SlotObject, flags) == 0x46, "SlotObject layout");
+
+#define OBJECT_MANAGER_CALL_VA 0x000D0A90u   /* object_manager: mov eax, [0x2789A8] */
+
+static bool active_slot_claim(uint32_t slot_va, uint32_t request_va, bool replace)
+{
+    ActiveSlot *slot = GUEST(ActiveSlot, slot_va);
+    const SlotRequest *request = GUEST(const SlotRequest, request_va);
+
+    if (slot->object) {
+        SlotObject *held = GUEST(SlotObject, slot->object);
+        const SlotRequest *definition = GUEST(const SlotRequest, held->definition);
+        if (!(held->flags & HELD_FLAG_PINNED) && (replace || request->key != definition->key)) {
+            if (replace || (definition->flags & 1))
+                held->flags = (held->flags & ~HELD_FLAGS_RELEASED_CLEAR) | HELD_FLAGS_RELEASED_SET;
+            held->slot = 0;
+            slot->object = 0;
+        }
+    }
+    if (!slot->object) {
+        slot->object = guest_thiscall(POOL_CONSTRUCT_VA, GUEST_U32(OBJECT_POOL_GLOBAL_VA), 1, &request_va);
+        if (!slot->object)
+            return false;
+        GUEST(SlotObject, slot->object)->mode = 1;
+    }
+    const bool flagged = (request->flags >> 3) & 1;
+    const uint32_t give[2] = { slot_va, flagged };
+    guest_thiscall(SLOT_GIVE_OBJECT_VA, slot->object, 2, give);
+    if (flagged) {
+        const uint32_t note[2] = { request_va, slot_va };
+        /* through the guest, not object_manager(): its eax (the manager) is what the
+         * caller sees above al when the note returns without changing eax */
+        const uint32_t manager = guest_thiscall(OBJECT_MANAGER_CALL_VA, 0, 0, NULL);   /* reads no ecx */
+        guest_thiscall(MANAGER_NOTE_REQUEST_VA, manager, 2, note);
+    }
+    return true;
+}
+
+/* thiscall, two arguments (request, replace byte); ret 8; al = success, the rest of eax
+ * as the last call left it */
+void objects_glue_active_slot_claim(void)
+{
+    const uint32_t slot = g_ecx, request = guest_arg(0);
+    const bool replace = (guest_arg(1) & 0xFFu) != 0;
+    const bool ok = active_slot_claim(slot, request, replace);
+    g_eax = (g_eax & ~0xFFu) | (ok ? 1u : 0u);
+    guest_return(8);
+}
+
+int objects_writes_active_slot_claim(GuestRange *out, int max)
+{
+    const ActiveSlot *slot = GUEST(const ActiveSlot, g_ecx);
+    const SlotRequest *request = GUEST(const SlotRequest, guest_arg(0));
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ActiveSlot, object), sizeof(uint32_t));
+
+    if (slot->object)           /* let go, or kept and given to the slot again */
+        n = add_write_range(out, max, n, slot->object + (uint32_t)offsetof(SlotObject, slot),
+                            0x18u);
+    n = object_pool_construct_ranges(out, max, n, GUEST_U32(OBJECT_POOL_GLOBAL_VA), guest_arg(0));
+    if ((request->flags >> 3) & 1) {
+        const uint32_t manager = object_manager();
+        const uint32_t current = GUEST_U32(manager);
+        n = add_write_range(out, max, n, manager, 0x10u);   /* current, +8 slot, +0xC request */
+        if (current && GUEST_U32(current + 4u))
+            n = add_write_range(out, max, n, GUEST_U32(current + 4u) + (uint32_t)offsetof(SlotObject, flags),
+                                sizeof(uint16_t));
+    }
+    return n;
+}
+
+/* 0x000E2970: hang `child` under this node as its first child, and mark this node's
+ * ancestors as changed. With `keep_world` the child's own placement is rewritten so that
+ * it keeps its world position under the new parent: the child's world matrix times this
+ * node's inverse world matrix (refreshed first when this node's flag 0x10 says it is
+ * stale) gives its new rotation (as a quaternion scaled by 1 / scale), position (the
+ * matrix's translation row) and scale (its world scale times this node's inverse world
+ * scale). The child is flagged with bit 1 either way. */
+#define MAT4_INVERSE_RIGID_VA  0x000D69B0u   /* ecx = out, edx = source */
+#define MAT4_MULTIPLY_VA       0x000D6480u   /* ecx = out, edx = a, (b): out = a x b */
+#define MAT3_TO_QUAT_VA        0x000D5710u   /* ecx = the quaternion, edx = the matrix */
+#define QUAT_SCALE_BY_VA       0x000D5E90u   /* thiscall (float): every lane times the float */
+#define LINKED_NODE_STALE      0x10u
+#define LINKED_NODE_CHANGED    0x02u
+#define LINKED_NODE_CHILD_CHANGED 0x01u
+
+typedef struct { float m[4][4]; } LinkedMat4;
+typedef struct { float x, y, z, w; } LinkedQuat;
+typedef struct {
+    uint8_t    unknown_0x00[8];
+    uint32_t   parent;               /* +0x08 */
+    uint32_t   first_child;          /* +0x0C */
+    uint32_t   next_sibling;         /* +0x10 */
+    uint32_t   previous_sibling;     /* +0x14 */
+    uint8_t    unknown_0x18[8];
+    float      position[3];          /* +0x20 */
+    uint32_t   flags;                /* +0x2C */
+    float      scale;                /* +0x30 */
+    float      world_scale;          /* +0x34 */
+    float      inverse_world_scale;  /* +0x38 */
+    uint32_t   unknown_0x3C;
+    LinkedQuat orientation;          /* +0x40 */
+    LinkedMat4 world;                /* +0x50 */
+    LinkedMat4 inverse_world;        /* +0x90 */
+} LinkedNode;
+_Static_assert(offsetof(LinkedNode, first_child) == 0x0C, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, flags) == 0x2C, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, previous_sibling) == 0x14, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, position) == 0x20, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, inverse_world_scale) == 0x38, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, orientation) == 0x40, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, world) == 0x50, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, inverse_world) == 0x90, "LinkedNode layout");
+
+/* The original's frame under its aligned stack pointer: what the matrix work is built in. */
+typedef struct {
+    float      scale;                /* the child's new scale */
+    LinkedQuat orientation;
+    LinkedMat4 first_product;        /* computed and not used again (kept) */
+    LinkedMat4 second_product;
+} LinkedNodeFrame;
+_Static_assert(sizeof(LinkedNodeFrame) == 0x94, "LinkedNodeFrame size");
+
+static void linked_node_refresh_inverse(uint32_t node_va)
+{
+    LinkedNode *node = GUEST(LinkedNode, node_va);
+    if (node->flags & LINKED_NODE_STALE) {
+        guest_call(MAT4_INVERSE_RIGID_VA, node_va + (uint32_t)offsetof(LinkedNode, inverse_world),
+                   node_va + (uint32_t)offsetof(LinkedNode, world), 0, NULL);
+        node->flags &= ~LINKED_NODE_STALE;
+    }
+}
+
+static void linked_node_keep_world(uint32_t parent_va, uint32_t child_va, uint32_t frame_va)
+{
+    LinkedNode *parent = GUEST(LinkedNode, parent_va);
+    LinkedNode *child = GUEST(LinkedNode, child_va);
+    LinkedNodeFrame *frame = GUEST(LinkedNodeFrame, frame_va);
+    const uint32_t inverse = parent_va + (uint32_t)offsetof(LinkedNode, inverse_world);
+    const uint32_t child_world = child_va + (uint32_t)offsetof(LinkedNode, world);
+    uint32_t scale_bits;
+    float inverse_scale;
+
+    linked_node_refresh_inverse(parent_va);
+    guest_call(MAT4_MULTIPLY_VA, frame_va + (uint32_t)offsetof(LinkedNodeFrame, first_product),
+               child_world, 1, &inverse);
+    frame->scale = child->world_scale * parent->inverse_world_scale;
+    linked_node_refresh_inverse(parent_va);
+    guest_call(MAT4_MULTIPLY_VA, frame_va + (uint32_t)offsetof(LinkedNodeFrame, second_product),
+               child_world, 1, &inverse);
+    guest_call(MAT3_TO_QUAT_VA, frame_va + (uint32_t)offsetof(LinkedNodeFrame, orientation),
+               frame_va + (uint32_t)offsetof(LinkedNodeFrame, second_product), 0, NULL);
+    inverse_scale = *GUEST(const float, GAME_FLOAT_1_VA) / frame->scale;
+    memcpy(&scale_bits, &inverse_scale, sizeof scale_bits);
+    guest_thiscall(QUAT_SCALE_BY_VA, frame_va + (uint32_t)offsetof(LinkedNodeFrame, orientation), 1,
+                   &scale_bits);
+    child->orientation = frame->orientation;
+    child->scale = frame->scale;
+    for (int axis = 0; axis < 3; axis++)
+        child->position[axis] = frame->second_product.m[3][axis];
+}
+
+static void linked_node_attach(uint32_t parent_va, uint32_t child_va, bool keep_world, uint32_t frame_va)
+{
+    LinkedNode *parent = GUEST(LinkedNode, parent_va);
+    LinkedNode *child = GUEST(LinkedNode, child_va);
+
+    child->parent = parent_va;
+    child->next_sibling = parent->first_child;
+    child->previous_sibling = 0;
+    if (parent->first_child)
+        GUEST(LinkedNode, parent->first_child)->previous_sibling = child_va;
+    parent->first_child = child_va;
+    if (keep_world)
+        linked_node_keep_world(parent_va, child_va, frame_va);
+    child->flags |= LINKED_NODE_CHANGED;
+    if (child->parent && !(GUEST(LinkedNode, child->parent)->flags & LINKED_NODE_CHILD_CHANGED))
+        mark_up_tree(GUEST(TreeNode, child->parent), LINKED_NODE_CHILD_CHANGED);
+}
+
+/* thiscall, two arguments (child, keep_world byte); ret 8. The original aligns its frame to
+ * 16 bytes and keeps the matrix work in 0x94 bytes under it; the calls are made from 0xA0
+ * below. */
+void objects_glue_linked_node_attach(void)
+{
+    const uint32_t parent = g_ecx, child = guest_arg(0), entry_esp = g_esp;
+    const bool keep_world = (guest_arg(1) & 0xFFu) != 0;
+    const uint32_t aligned = (entry_esp - 4u) & ~15u;
+    g_esp = aligned - 0xA0u;
+    linked_node_attach(parent, child, keep_world, aligned - (uint32_t)sizeof(LinkedNodeFrame));
+    g_esp = entry_esp;
+    guest_return(8);
+}
+
+/* the ancestors that get marked: this node up to the first that is already marked */
+#define LINKED_NODE_CHAIN_MAX 64
+
+int objects_writes_linked_node_attach(GuestRange *out, int max)
+{
+    const LinkedNode *parent = GUEST(const LinkedNode, g_ecx);
+    const uint32_t child = guest_arg(0);
+    int n = add_write_range(out, max, 0, child + (uint32_t)offsetof(LinkedNode, parent),
+                            (uint32_t)(offsetof(LinkedNode, inverse_world) - offsetof(LinkedNode, parent)));
+    uint32_t node = g_ecx;
+    int links = 0;
+
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(LinkedNode, first_child), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(LinkedNode, flags), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(LinkedNode, inverse_world), sizeof(LinkedMat4));
+    if (parent->first_child)
+        n = add_write_range(out, max, n, parent->first_child + (uint32_t)offsetof(LinkedNode, previous_sibling),
+                            sizeof(uint32_t));
+    while (node && !(GUEST(const LinkedNode, node)->flags & LINKED_NODE_CHILD_CHANGED)) {
+        if (++links > LINKED_NODE_CHAIN_MAX)
+            return -1;
+        n = add_write_range(out, max, n, node + (uint32_t)offsetof(LinkedNode, flags), sizeof(uint32_t));
+        node = GUEST(const LinkedNode, node)->parent;
+    }
+    return n;
+}
