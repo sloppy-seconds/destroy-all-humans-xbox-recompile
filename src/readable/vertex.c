@@ -324,3 +324,23 @@ int vertex_writes_object_22ae78_set_fixed(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Object22AE78, fixed), sizeof(uint16_t[4]));
 }
+
+/* 0x0010DCA0: this buffer's vertex bytes: when the format flag's bit 0x400 is
+ * set, vertex_size (0x0010DAC0) plus the dword at +4; zero when it is not. */
+#define VERTEX_SIZE_VA 0x0010DAC0u
+
+typedef struct { uint32_t flags; uint32_t extra_0x04; } VertexSized;
+
+static uint32_t vertex_sized_total(uint32_t self_va)
+{
+    const VertexSized *v = GUEST(const VertexSized, self_va);
+    if (!(v->flags & 0x400u))
+        return 0;
+    return guest_thiscall(VERTEX_SIZE_VA, self_va, 0, NULL) + v->extra_0x04;
+}
+
+void vertex_glue_vertex_sized_total(void)
+{
+    g_eax = vertex_sized_total(g_ecx);
+    guest_return(0);
+}

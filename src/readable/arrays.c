@@ -1722,3 +1722,85 @@ int arrays_writes_vector56_open_gap(GuestRange *out, int max)
                             base + (uint32_t)(count + gap - tail) * REC56, (uint32_t)tail * REC56);
     return n;
 }
+
+/* 0x0008A620: binary-search this sorted vector of 72-byte records (count at
+ * +4, data at +0xC) for the key the caller points at. The output pointer gets
+ * the matching record's address, or the vector's end when none matches; eax
+ * returns that output pointer. The first argument is not read. */
+typedef struct { uint32_t key; uint8_t unknown_0x04[68]; } Record72;
+typedef struct { uint8_t unknown_0x00[4]; uint32_t count; uint8_t unknown_0x08[4]; uint32_t data; } Vector72;
+_Static_assert(sizeof(Record72) == 72, "Record72 size");
+
+static uint32_t record72_find(uint32_t self_va, uint32_t key_va, uint32_t out_va)
+{
+    const Vector72 *v = GUEST(const Vector72, self_va);
+    const Record72 *recs = GUEST(const Record72, v->data);
+    const uint32_t target = *GUEST(const uint32_t, key_va);
+    int32_t lo = 0, hi = (int32_t)v->count - 1;
+    uint32_t found = v->data + v->count * (uint32_t)sizeof(Record72);
+    while (lo <= hi) {
+        const int32_t mid = (lo + hi) / 2;
+        if (recs[mid].key > target)
+            hi = mid - 1;
+        else if (recs[mid].key < target)
+            lo = mid + 1;
+        else {
+            found = v->data + (uint32_t)mid * (uint32_t)sizeof(Record72);
+            break;
+        }
+    }
+    *GUEST(uint32_t, out_va) = found;
+    return out_va;
+}
+
+/* thiscall, (out *, key *, unused); ret 8; eax = the output pointer */
+void arrays_glue_record72_find(void)
+{
+    g_eax = record72_find(g_ecx, guest_arg(1), guest_arg(0));
+    guest_return(8);
+}
+
+int arrays_writes_record72_find(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), 4);
+}
+
+/* 0x0008A690: erase the record range [arg0, arg1) — absolute addresses into
+ * the data — from this vector of 12-byte records: the records past the range
+ * slide down and the count drops by the number of records removed. eax
+ * returns the new count. */
+typedef struct { uint8_t bytes[12]; } Record12;
+typedef struct { uint8_t unknown_0x00[4]; uint32_t count; uint8_t unknown_0x08[4]; uint32_t data; } Vector12;
+_Static_assert(sizeof(Record12) == 12, "Record12 size");
+
+static uint32_t record12_erase(uint32_t self_va, uint32_t from, uint32_t to)
+{
+    Vector12 *v = GUEST(Vector12, self_va);
+    Record12 *recs = GUEST(Record12, v->data);
+    const int32_t size = (int32_t)sizeof(Record12);
+    const int32_t n = (int32_t)(to - from) / size;
+    const int32_t at = (int32_t)(from - v->data) / size;
+    const int32_t tail = (int32_t)(v->count * (uint32_t)size + v->data - to) / size;
+    for (int32_t i = 0; i < tail; i++)
+        recs[at + i] = recs[at + n + i];
+    v->count = (uint32_t)((int32_t)v->count - n);
+    return v->count;
+}
+
+/* thiscall, (from, to) as data addresses; ret 8; eax = the new count */
+void arrays_glue_record12_erase(void)
+{
+    g_eax = record12_erase(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int arrays_writes_record12_erase(GuestRange *out, int max)
+{
+    const Vector12 *v = GUEST(const Vector12, g_ecx);
+    const int32_t at = (int32_t)(guest_arg(0) - v->data) / 12;
+    const int32_t tail = (int32_t)(v->data + v->count * 12u - guest_arg(1)) / 12;
+    int n = add_write_range(out, max, 0, g_ecx + 4u, 4);
+    if (tail > 0)
+        n = add_write_range(out, max, n, v->data + (uint32_t)at * 12u, (uint32_t)tail * 12u);
+    return n;
+}

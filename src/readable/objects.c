@@ -3522,3 +3522,135 @@ int objects_writes_buffer_grow(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Buffer2240, buffer), BUFFER_CAPACITY);
     return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(Buffer2240, used), sizeof(uint32_t));
 }
+
+/* 0x000D3D70: hand this setup's request to a slot object. The request and the
+ * caller's three floats are kept (+0x24..+0x30) and the flags byte gains bit 2;
+ * without bit 1 nothing else happens and the answer is false. With it, a held
+ * object whose definition key differs from the request's is let go (slot
+ * cleared, flags bit 8 cleared and bit 2 set) and a fresh one is taken from
+ * the pool (0x000D03C0); no object to be had answers false. The object gets
+ * mode 1, or 2/3 by the request's kind when the flags' bit 0 is set, the three
+ * dwords at +0x34, the setup as its slot (0x000CFE50), flag bit 1, and the
+ * floats at +0x1C/+0x48/+0x4C. al says whether an object was set up. */
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t object;             /* +0x04  the slot object held */
+    uint8_t  unknown_0x08[0x1C];
+    uint32_t request;            /* +0x24  the request record */
+    float    arg_0x28;           /* +0x28  -> object +0x48 */
+    float    arg_0x2C;           /* +0x2C  -> object +0x4C */
+    float    arg_0x30;           /* +0x30  -> object +0x1C */
+    uint32_t at_0x34;            /* +0x34..0x3C copied to the object's +4..+0xC */
+    uint32_t at_0x38;
+    uint32_t at_0x3C;
+    uint8_t  unknown_0x40[0x40];
+    uint8_t  flags;              /* +0x80  bit 1 runs the body, bit 0 selects the mode */
+} SlotSetup;
+typedef struct {
+    uint8_t  unknown_0x00[0x0B];
+    int8_t   kind;               /* +0x0B */
+    uint8_t  unknown_0x0C[0x10];
+    uint32_t holder;             /* +0x1C */
+} SetupRequest;
+typedef struct { uint8_t unknown_0x00[2]; uint16_t word; } SetupHolderWord;  /* +0x02 of the request's holder */
+typedef struct { uint8_t unknown_0x00[4]; uint32_t at_0x04[3]; } SetupObjectHead;   /* object +4..+0xC */
+typedef struct { uint8_t unknown_0x00[0x48]; float at_0x48; float at_0x4C; } SetupObjectTail;
+_Static_assert(offsetof(SetupRequest, kind) == 0x0B, "SetupRequest layout");
+_Static_assert(offsetof(SetupRequest, holder) == 0x1C, "SetupRequest layout");
+_Static_assert(offsetof(SlotSetup, flags) == 0x80, "SlotSetup layout");
+_Static_assert(offsetof(SlotSetup, request) == 0x24, "SlotSetup layout");
+
+static uint8_t slot_object_setup(uint32_t self_va, uint32_t request_va, float a28, float a2c, float a30)
+{
+    SlotSetup *s = GUEST(SlotSetup, self_va);
+    s->arg_0x30 = a30;
+    s->arg_0x28 = a28;
+    s->request = request_va;
+    s->arg_0x2C = a2c;
+    s->flags = (uint8_t)(s->flags | 4u);
+    if (!(s->flags & 2u))
+        return 0;
+
+    if (s->object) {
+        SlotObject *held = GUEST(SlotObject, s->object);
+        if (GUEST(const SlotRequest, request_va)->key !=
+            GUEST(const SlotRequest, held->definition)->key) {
+            held->slot = 0;
+            held->flags = (uint16_t)((held->flags & 0xFEFFu) | 4u);   /* word-wide (kept) */
+            s->object = 0;
+        }
+    }
+    if (!s->object) {
+        const uint32_t take[1] = { request_va };
+        s->object = guest_thiscall(POOL_CONSTRUCT_VA, GUEST_U32(OBJECT_POOL_GLOBAL_VA), 1, take);
+        if (!s->object)
+            return 0;
+    }
+
+    SlotObject *o = GUEST(SlotObject, s->object);
+    const SetupRequest *rq = GUEST(const SetupRequest, request_va);
+    if (s->flags & 1u) {
+        if (rq->kind > 1)
+            o->mode = 2;
+        else if (GUEST(const SetupHolderWord, rq->holder)->word == 1u)
+            o->mode = 3;
+        else
+            o->mode = 2;
+    } else {
+        o->mode = 1;
+    }
+    SetupObjectHead *head = GUEST(SetupObjectHead, s->object);
+    head->at_0x04[0] = s->at_0x34;
+    head->at_0x04[1] = s->at_0x38;
+    head->at_0x04[2] = s->at_0x3C;
+    const uint32_t give[2] = { self_va, 0 };
+    guest_thiscall(SLOT_GIVE_OBJECT_VA, s->object, 2, give);
+    o->flags = (uint16_t)((o->flags & 0xFF00u) | ((o->flags | 2u) & 0xFFu));  /* byte-wide or (kept) */
+    o->unknown_0x1C = a30;
+    SetupObjectTail *tail = GUEST(SetupObjectTail, s->object);
+    tail->at_0x48 = a28;
+    tail->at_0x4C = a2c;
+    return 1;                              /* the original's ebx := 1 on this path */
+}
+
+/* thiscall, (request, float, float, float); ret 0x10; al = 1 when an object was set up, else 0 */
+void objects_glue_slot_object_setup(void)
+{
+    const uint32_t self = g_ecx;            /* the pool and slot calls clobber ecx */
+    const uint32_t request = guest_arg(0);
+    uint32_t b28 = guest_arg(1), b2c = guest_arg(2), b30 = guest_arg(3);
+    float a28, a2c, a30;
+    memcpy(&a28, &b28, sizeof a28);
+    memcpy(&a2c, &b2c, sizeof a2c);
+    memcpy(&a30, &b30, sizeof a30);
+    const uint8_t result = slot_object_setup(self, request, a28, a2c, a30);
+    g_eax = (g_eax & ~0xFFu) | result;
+    guest_return(0x10);
+}
+
+int objects_writes_slot_object_setup(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint8_t flags = *GUEST(const uint8_t, self + 0x80u);
+    const uint32_t held = GUEST_U32(self + 4u);
+    int n = add_write_range(out, max, 0, self + 4u, 4);
+    n = add_write_range(out, max, n, self + 0x24u, 0x10);
+    n = add_write_range(out, max, n, self + 0x80u, 1);
+    if (!(flags & 2u))
+        return n;
+    const uint32_t request = guest_arg(0);
+    uint32_t obj = held;
+    if (obj && GUEST(const SlotRequest, request)->key !=
+               GUEST(const SlotRequest, GUEST(const SlotObject, obj)->definition)->key) {
+        n = add_write_range(out, max, n, obj + 0x3Cu, 4);
+        n = add_write_range(out, max, n, obj + 0x46u, 2);
+        obj = 0;
+    }
+    if (obj) {                             /* the held object survives and is set up */
+        n = add_write_range(out, max, n, obj + 4u, 0x48u);
+        n = add_write_range(out, max, n, obj + 0x4Cu, 4u);
+    } else {
+        n = object_pool_construct_ranges(out, max, n, GUEST_U32(OBJECT_POOL_GLOBAL_VA), request);
+    }
+    return n;
+}

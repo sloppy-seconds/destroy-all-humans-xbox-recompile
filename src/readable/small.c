@@ -3417,3 +3417,53 @@ void small_glue_vtable_23399c_set_self(void)
     g_eax = self;
     guest_return(4);
 }
+
+/* 0x0006DC70: point an object at vtable 0x22B894 (a constructor step). */
+#define VTABLE_22B894 0x0022B894u
+
+static void vtable_22b894_set(VtableHead *o) { o->vtable = VTABLE_22B894; }
+
+void small_glue_vtable_22b894_set(void)
+{
+    vtable_22b894_set(GUEST(VtableHead, g_ecx));
+    guest_return(0);
+}
+
+/* 0x0003A3F0: clear an object's vtable pointer and return the object. */
+static void vtable_clear(VtableHead *o) { o->vtable = 0; }
+
+void small_glue_vtable_clear(void)
+{
+    const uint32_t self = g_ecx;
+    vtable_clear(GUEST(VtableHead, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+/* 0x000D9BE0: the global at 0x250B0C. */
+#define GLOBAL_250B0C_VA 0x00250B0Cu
+
+static uint32_t global_250b0c_get(void) { return GUEST_U32(GLOBAL_250B0C_VA); }
+
+void small_glue_global_250b0c_get(void)
+{
+    g_eax = global_250b0c_get();
+    guest_return(0);
+}
+
+/* 0x00132030: the dword at +8 of the object the global at 0x286884 points at. */
+#define GLOBAL_286884_VA 0x00286884u
+
+typedef struct { uint8_t unknown_0x00[8]; uint32_t child; } Global286884Object;
+_Static_assert(offsetof(Global286884Object, child) == 8, "Global286884Object layout");
+
+static uint32_t global_286884_child(void)
+{
+    return GUEST(const Global286884Object, GUEST_U32(GLOBAL_286884_VA))->child;
+}
+
+void small_glue_global_286884_child(void)
+{
+    g_eax = global_286884_child();
+    guest_return(0);
+}
