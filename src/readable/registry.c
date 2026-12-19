@@ -1823,6 +1823,25 @@ void sub_000A7130(void); void containers_glue_element8_make_room(void); int cont
 void sub_000923C0(void); void containers_glue_element12_make_room(void); int containers_writes_element12_make_room(GuestRange *, int);
 void sub_000E01D0(void); void small_glue_true_2args(void); int small_writes_none(GuestRange *, int);
 void sub_000FF100(void); void small_glue_first_dword(void); int small_writes_none(GuestRange *, int);
+void sub_000FF270(void); void small_glue_dword_table_2584f8(void); int small_writes_none(GuestRange *, int);
+void sub_00128B10(void); void small_glue_object_field_24(void); int small_writes_none(GuestRange *, int);
+void sub_00163D00(void); void small_glue_object_field_24_increment(void); int small_writes_object_field_24_increment(GuestRange *, int);
+void sub_00181320(void); void small_glue_object_field_0c(void); int small_writes_none(GuestRange *, int);
+void sub_0003A400(void); void small_glue_set_vtable_228a60(void); int small_writes_set_vtable_228a60(GuestRange *, int);
+void sub_000C08F0(void); void small_glue_object_field_2c_set(void); int small_writes_object_field_2c_set(GuestRange *, int);
+void sub_000D0430(void); void small_glue_object_field_50_set(void); int small_writes_object_field_50_set(GuestRange *, int);
+void sub_0004DAB0(void); void small_glue_first_dword_set(void); int small_writes_first_dword_set(GuestRange *, int);
+void sub_000D2260(void); void small_glue_two_references_clear(void); int small_writes_two_references_clear(GuestRange *, int);
+void sub_001A98A0(void); void string_table_glue_third_array_entry(void); int hash_writes_none(GuestRange *, int);
+void sub_001A98C0(void); void string_table_glue_next_used_slot(void); int hash_writes_none(GuestRange *, int);
+void sub_000D83A0(void); void memstr_glue_copy_block(void); int memstr_writes_copy_block(GuestRange *, int);
+void sub_000D3910(void); void arrays_glue_map_insert_nonzero(void); int arrays_writes_map_insert_nonzero(GuestRange *, int);
+void sub_00182AA0(void); void small_glue_target_holder_construct(void); int small_writes_target_holder_construct(GuestRange *, int);
+void sub_00094CB0(void); void small_glue_seven_dwords_clear(void); int small_writes_seven_dwords_clear(GuestRange *, int);
+void sub_00111AF0(void); void objects_glue_optional_record_copy(void); int objects_writes_optional_record_copy(GuestRange *, int);
+void sub_0003BF50(void); void objects_glue_value_commit_or_release(void); int objects_writes_value_commit_or_release(GuestRange *, int);
+void sub_000E31B0(void); void hash_glue_contains(void); int hash_writes_none(GuestRange *, int);
+void sub_0010DB30(void); void vertex_glue_vertex_part2_end(void); int objects_writes_none(GuestRange *, int);
 
 static const ReadableRoutine k_routines[] = {
     { 0x000D54A0u, "string_crc",         sub_000D54A0, strcrc_glue,             RET_INT,  strcrc_writes },
@@ -2688,6 +2707,25 @@ static const ReadableRoutine k_routines[] = {
     { 0x000923C0u, "element12_make_room", sub_000923C0, containers_glue_element12_make_room, RET_INT, containers_writes_element12_make_room },
     { 0x000E01D0u, "true_2args", sub_000E01D0, small_glue_true_2args, RET_AL, small_writes_none },
     { 0x000FF100u, "first_dword", sub_000FF100, small_glue_first_dword, RET_INT, small_writes_none },
+    { 0x000FF270u, "dword_table_2584f8", sub_000FF270, small_glue_dword_table_2584f8, RET_INT, small_writes_none },
+    { 0x00128B10u, "object_field_24", sub_00128B10, small_glue_object_field_24, RET_INT, small_writes_none },
+    { 0x00163D00u, "object_field_24_increment", sub_00163D00, small_glue_object_field_24_increment, RET_VOID, small_writes_object_field_24_increment },
+    { 0x00181320u, "object_field_0c", sub_00181320, small_glue_object_field_0c, RET_INT, small_writes_none },
+    { 0x0003A400u, "set_vtable_228a60", sub_0003A400, small_glue_set_vtable_228a60, RET_INT, small_writes_set_vtable_228a60 },
+    { 0x000C08F0u, "object_field_2c_set", sub_000C08F0, small_glue_object_field_2c_set, RET_INT, small_writes_object_field_2c_set },
+    { 0x000D0430u, "object_field_50_set", sub_000D0430, small_glue_object_field_50_set, RET_INT, small_writes_object_field_50_set },
+    { 0x0004DAB0u, "first_dword_set", sub_0004DAB0, small_glue_first_dword_set, RET_INT, small_writes_first_dword_set },
+    { 0x000D2260u, "two_references_clear", sub_000D2260, small_glue_two_references_clear, RET_INT, small_writes_two_references_clear },
+    { 0x001A98A0u, "string_table_third_array_entry", sub_001A98A0, string_table_glue_third_array_entry, RET_INT, hash_writes_none },
+    { 0x001A98C0u, "string_table_next_used_slot", sub_001A98C0, string_table_glue_next_used_slot, RET_INT, hash_writes_none },
+    { 0x000D83A0u, "copy_block", sub_000D83A0, memstr_glue_copy_block, RET_INT, memstr_writes_copy_block },
+    { 0x000D3910u, "map_insert_nonzero", sub_000D3910, arrays_glue_map_insert_nonzero, RET_INT, arrays_writes_map_insert_nonzero },
+    { 0x00182AA0u, "target_holder_construct", sub_00182AA0, small_glue_target_holder_construct, RET_INT, small_writes_target_holder_construct },
+    { 0x00094CB0u, "seven_dwords_clear", sub_00094CB0, small_glue_seven_dwords_clear, RET_INT, small_writes_seven_dwords_clear },
+    { 0x00111AF0u, "optional_record_copy", sub_00111AF0, objects_glue_optional_record_copy, RET_AL, objects_writes_optional_record_copy },
+    { 0x0003BF50u, "value_commit_or_release", sub_0003BF50, objects_glue_value_commit_or_release, RET_INT, objects_writes_value_commit_or_release },
+    { 0x000E31B0u, "hash_contains", sub_000E31B0, hash_glue_contains, RET_AL, hash_writes_none },
+    { 0x0010DB30u, "vertex_part2_end", sub_0010DB30, vertex_glue_vertex_part2_end, RET_INT, objects_writes_none },
 };
 #define N_ROUTINES ((int)(sizeof k_routines / sizeof k_routines[0]))
 

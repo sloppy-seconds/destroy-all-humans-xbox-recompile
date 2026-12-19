@@ -1046,3 +1046,41 @@ int arrays_writes_random_pick_for_key(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, SHARED_RNG_VA, sizeof(uint32_t));
 }
+
+/* 0x000D3910: add (key -> value) to the open map, unless the value is 0. The entry's
+ * address is stored over the value's own argument slot (the original passes that slot
+ * to the insert as its output; kept). Returns whether it inserted. */
+static bool map_insert_nonzero(OpenMap *map, uint32_t key, uint32_t value, uint32_t *entry_out)
+{
+    if (!value)
+        return false;
+    *entry_out = map_insert(map, key, value);
+    return true;
+}
+
+/* thiscall, (key, value); eax = the address of the value's argument slot when it
+ * inserted, else the value (0) */
+void arrays_glue_map_insert_nonzero(void)
+{
+    uint32_t value_slot = g_esp + 8u;
+    bool inserted = map_insert_nonzero(GUEST(OpenMap, g_ecx), guest_arg(0), guest_arg(1),
+                                       GUEST(uint32_t, value_slot));
+    g_eax = inserted ? value_slot : 0u;
+    guest_return(8);
+}
+
+/* the value's argument slot, and (when it inserts) what map_insert writes */
+int arrays_writes_map_insert_nonzero(GuestRange *out, int max)
+{
+    const OpenMap *map = GUEST(const OpenMap, g_ecx);
+    int n = add_write_range(out, max, 0, g_esp + 8u, sizeof(uint32_t));
+    uint32_t h;
+
+    if (!guest_arg(1))
+        return n;
+    h = map_probe_free(map, guest_arg(0));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(OpenMap, count), sizeof(uint32_t));
+    n = add_write_range(out, max, n, map->free + h * (uint32_t)sizeof(uint32_t), sizeof(uint32_t));
+    return add_write_range(out, max, n, map->entries + h * (uint32_t)sizeof(KeyValuePair),
+                           sizeof(KeyValuePair));
+}

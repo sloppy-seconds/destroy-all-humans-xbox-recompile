@@ -1537,3 +1537,86 @@ void objects_glue_clip_for_state(void)
     g_eax = clip_for_state(GUEST(const ClipOwner, g_ecx), g_ecx);
     guest_return(0);
 }
+
+/* 0x00111AF0: copies the object's optional record (at +0x20) into the caller's, when the
+ * object has one (a flag byte at +0x18). Returns whether it copied. */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint8_t  has_record;
+    uint8_t  unknown_0x19[7];
+    Record38 record;
+} OptionalRecordOwner;
+_Static_assert(offsetof(OptionalRecordOwner, record) == 0x20, "OptionalRecordOwner layout");
+
+static bool optional_record_copy(const OptionalRecordOwner *o, Record38 *dst)
+{
+    if (!o->has_record)
+        return false;
+    record38_copy(dst, &o->record);
+    return true;
+}
+
+/* thiscall, (destination record); al = whether it copied (callers read al only) */
+void objects_glue_optional_record_copy(void)
+{
+    bool copied = optional_record_copy(GUEST(const OptionalRecordOwner, g_ecx),
+                                       GUEST(Record38, guest_arg(0)));
+    g_eax = (g_eax & ~0xFFu) | (copied ? 1u : 0u);
+    guest_return(4);
+}
+
+/* the destination record, when the object has one to copy */
+int objects_writes_optional_record_copy(GuestRange *out, int max)
+{
+    if (!GUEST(const OptionalRecordOwner, g_ecx)->has_record)
+        return 0;
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(Record38));
+}
+
+/* 0x0003BF50: either copies the pending value (+0x18) into the current one (+0x10),
+ * when the object is not flagged (bit 0 of the byte at +0x28) and the argument is 0; or
+ * clears the byte at +4 and, if the object points at a target (+0x0C), marks the
+ * target (clear flag bit 8, set bit 2: flags_46_update). Returns the pending value in
+ * the first case, the target (0 for none) in the second. */
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint8_t  field_0x04;
+    uint8_t  unknown_0x05[3];
+    Handle4  target_ref;             /* +0x08, the target at +0x0C */
+    uint32_t current;                /* +0x10 */
+    uint8_t  unknown_0x14[4];
+    uint32_t pending;                /* +0x18 */
+    uint8_t  unknown_0x1C[0x0C];
+    uint8_t  flags;                  /* +0x28 */
+} TargetedValueOwner;
+_Static_assert(offsetof(TargetedValueOwner, target_ref) == 0x08, "TargetedValueOwner layout");
+_Static_assert(offsetof(TargetedValueOwner, flags) == 0x28, "TargetedValueOwner layout");
+
+static uint32_t value_commit_or_release(TargetedValueOwner *o, bool argument)
+{
+    if (!(o->flags & 1u) && !argument) {
+        o->current = o->pending;
+        return o->pending;
+    }
+    o->field_0x04 = 0;
+    if (o->target_ref.target)
+        flags_46_update(&o->target_ref);
+    return o->target_ref.target;
+}
+
+/* thiscall, (flag byte); eax = the value returned above */
+void objects_glue_value_commit_or_release(void)
+{
+    g_eax = value_commit_or_release(GUEST(TargetedValueOwner, g_ecx), (uint8_t)guest_arg(0) != 0);
+    guest_return(4);
+}
+
+int objects_writes_value_commit_or_release(GuestRange *out, int max)
+{
+    const TargetedValueOwner *o = GUEST(const TargetedValueOwner, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(TargetedValueOwner));
+    if (o->target_ref.target)
+        n = add_write_range(out, max, n, o->target_ref.target + (uint32_t)offsetof(HandleTarget, flags),
+                            sizeof(uint16_t));
+    return n;
+}

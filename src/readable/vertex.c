@@ -171,3 +171,16 @@ int vertex_writes_format_take_over(GuestRange *out, int max)
         n = add_write_range(out, max, n, o->format.data, 0x80);   /* the fields the format's flags choose, at most this far in */
     return n;
 }
+
+/* 0x0010DB30: the end of the first two parts of a vertex (base + their sizes), or 0
+ * unless the format has part 2. */
+static uint32_t vertex_part2_end(const VertexFormat *f)
+{
+    return (f->flags & 0x04u) ? f->base + vertex_parts_size(f->flags, 2) : 0u;
+}
+
+void vertex_glue_vertex_part2_end(void)
+{
+    g_eax = vertex_part2_end(GUEST(VertexFormat, g_ecx));
+    guest_return(0);
+}

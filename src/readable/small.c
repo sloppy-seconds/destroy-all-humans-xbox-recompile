@@ -1457,3 +1457,203 @@ typedef struct { uint32_t first; } FirstDword;
 static uint32_t first_dword(const FirstDword *o) { return o->first; }
 
 void small_glue_first_dword(void) { g_eax = first_dword(GUEST(const FirstDword, g_ecx)); guest_return(0); }
+
+/* 0x000FF270: looks an entry up in a table of dwords (at 0x002584F8) by index. */
+#define DWORD_TABLE_2584F8_VA 0x002584F8u
+
+static uint32_t dword_table_2584f8(uint32_t index)
+{
+    return GUEST(const uint32_t, DWORD_TABLE_2584F8_VA)[index];
+}
+
+void small_glue_dword_table_2584f8(void) { g_eax = dword_table_2584f8(g_ecx); guest_return(0); }
+
+/* 0x00128B10: the object's dword at +0x24 (unknown meaning; the caller reads it back). */
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t field_0x24; } ObjectField24;
+_Static_assert(offsetof(ObjectField24, field_0x24) == 0x24, "ObjectField24 layout");
+
+static uint32_t object_field_24(const ObjectField24 *o) { return o->field_0x24; }
+
+void small_glue_object_field_24(void) { g_eax = object_field_24(GUEST(const ObjectField24, g_ecx)); guest_return(0); }
+
+/* 0x00163D00: adds one to the dword at +0x24 (a count; unknown meaning). Returns nothing. */
+static void object_field_24_increment(ObjectField24 *o) { o->field_0x24++; }
+
+/* thiscall, no arguments; the caller's eax passes through untouched */
+void small_glue_object_field_24_increment(void)
+{
+    object_field_24_increment(GUEST(ObjectField24, g_ecx));
+    guest_return(0);
+}
+
+int small_writes_object_field_24_increment(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(ObjectField24));
+}
+
+/* 0x00181320: the object's dword at +0x0C (unknown meaning). */
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t field_0x0C; } ObjectField0C;
+_Static_assert(offsetof(ObjectField0C, field_0x0C) == 0x0C, "ObjectField0C layout");
+
+static uint32_t object_field_0c(const ObjectField0C *o) { return o->field_0x0C; }
+
+void small_glue_object_field_0c(void) { g_eax = object_field_0c(GUEST(const ObjectField0C, g_ecx)); guest_return(0); }
+
+/* 0x0003A400: the base-class constructor step of the class whose vtable is at 0x00228A60:
+ * puts that vtable in the object's first word and returns the object. */
+#define OBJECT_228A60_VTABLE 0x00228A60u
+
+static void object_228a60_set_vtable(VtableOnly *o) { o->vtable = OBJECT_228A60_VTABLE; }
+
+/* thiscall, no arguments; eax = this */
+void small_glue_set_vtable_228a60(void)
+{
+    object_228a60_set_vtable(GUEST(VtableOnly, g_ecx));
+    g_eax = g_ecx;
+    guest_return(0);
+}
+
+int small_writes_set_vtable_228a60(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(VtableOnly));
+}
+
+/* 0x000C08F0: stores its argument in the object's dword at +0x2C (unknown meaning). */
+typedef struct { uint8_t unknown_0x00[0x2C]; uint32_t field_0x2C; } ObjectField2C;
+_Static_assert(offsetof(ObjectField2C, field_0x2C) == 0x2C, "ObjectField2C layout");
+
+static void object_field_2c_set(ObjectField2C *o, uint32_t value) { o->field_0x2C = value; }
+
+/* thiscall, (value); eax = value (left there by the original) */
+void small_glue_object_field_2c_set(void)
+{
+    uint32_t value = guest_arg(0);
+    object_field_2c_set(GUEST(ObjectField2C, g_ecx), value);
+    g_eax = value;
+    guest_return(4);
+}
+
+int small_writes_object_field_2c_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(ObjectField2C));
+}
+
+/* 0x000D0430: stores its argument in the object's dword at +0x50 (unknown meaning). */
+typedef struct { uint8_t unknown_0x00[0x50]; uint32_t field_0x50; } ObjectField50;
+_Static_assert(offsetof(ObjectField50, field_0x50) == 0x50, "ObjectField50 layout");
+
+static void object_field_50_set(ObjectField50 *o, uint32_t value) { o->field_0x50 = value; }
+
+/* thiscall, (value); eax = value (left there by the original) */
+void small_glue_object_field_50_set(void)
+{
+    uint32_t value = guest_arg(0);
+    object_field_50_set(GUEST(ObjectField50, g_ecx), value);
+    g_eax = value;
+    guest_return(4);
+}
+
+int small_writes_object_field_50_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(ObjectField50));
+}
+
+/* 0x0004DAB0: stores its argument in the object's first dword and returns the object. */
+static void first_dword_set(FirstDword *o, uint32_t value) { o->first = value; }
+
+/* thiscall, (value); eax = this */
+void small_glue_first_dword_set(void)
+{
+    first_dword_set(GUEST(FirstDword, g_ecx), guest_arg(0));
+    g_eax = g_ecx;
+    guest_return(4);
+}
+
+int small_writes_first_dword_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(FirstDword));
+}
+
+/* 0x000D2260: forgets a reference. The object holds two (at +0 and +8);
+ * whichever one equals the argument is cleared. */
+typedef struct { uint32_t first; uint32_t unknown_0x04; uint32_t second; } TwoReferences;
+_Static_assert(offsetof(TwoReferences, second) == 8, "TwoReferences layout");
+
+static void two_references_clear(TwoReferences *o, uint32_t ref)
+{
+    if (o->first == ref)
+        o->first = 0;
+    if (o->second == ref)
+        o->second = 0;
+}
+
+/* thiscall, (reference); eax = reference (left there by the compare) */
+void small_glue_two_references_clear(void)
+{
+    uint32_t ref = guest_arg(0);
+    two_references_clear(GUEST(TwoReferences, g_ecx), ref);
+    g_eax = ref;
+    guest_return(4);
+}
+
+int small_writes_two_references_clear(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(TwoReferences));
+}
+
+/* 0x00182AA0: constructs a holder of a counted object (the class whose vtable is at
+ * 0x0023D960): remembers the target and a flag byte, and counts one more holder on
+ * the target (a 16-bit count at +6). Returns the holder. */
+#define OBJECT_23D960_VTABLE 0x0023D960u
+
+typedef struct { uint8_t unknown_0x00[6]; uint16_t holders; } HeldTarget;
+_Static_assert(offsetof(HeldTarget, holders) == 6, "HeldTarget layout");
+
+typedef struct {
+    uint32_t vtable;
+    uint32_t unknown_0x04;
+    uint32_t target;            /* -> HeldTarget */
+    uint8_t  flag;
+} TargetHolder;
+_Static_assert(offsetof(TargetHolder, flag) == 0x0C, "TargetHolder layout");
+
+static void target_holder_construct(TargetHolder *h, uint32_t target, uint8_t flag)
+{
+    h->vtable = OBJECT_23D960_VTABLE;
+    h->target = target;
+    h->flag = flag;
+    GUEST(HeldTarget, target)->holders++;
+}
+
+/* thiscall, (target, flag); eax = this */
+void small_glue_target_holder_construct(void)
+{
+    target_holder_construct(GUEST(TargetHolder, g_ecx), guest_arg(0), (uint8_t)guest_arg(1));
+    g_eax = g_ecx;
+    guest_return(8);
+}
+
+int small_writes_target_holder_construct(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(TargetHolder));
+    return add_write_range(out, max, n, guest_arg(0) + (uint32_t)offsetof(HeldTarget, holders),
+                           sizeof(uint16_t));
+}
+
+/* 0x00094CB0: clears the seven dwords of the object (an empty record) and returns it. */
+typedef struct { uint32_t words[7]; } SevenDwords;
+
+static void seven_dwords_clear(SevenDwords *o) { memset(o, 0, sizeof *o); }
+
+/* thiscall, no arguments; eax = this */
+void small_glue_seven_dwords_clear(void)
+{
+    seven_dwords_clear(GUEST(SevenDwords, g_ecx));
+    g_eax = g_ecx;
+    guest_return(0);
+}
+
+int small_writes_seven_dwords_clear(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(SevenDwords));
+}

@@ -142,3 +142,18 @@ static uint32_t str_find_char(uint32_t s, int8_t c)
 }
 
 void memstr_glue_str_find_char(void) { g_eax = str_find_char(g_ecx, (int8_t)g_edx); guest_return(0); }
+
+/* 0x000D83A0: copy n bytes from src to dst (mem_copy); says yes. The call takes a
+ * fourth argument that it ignores. */
+static void copy_block(uint32_t dst, uint32_t src, uint32_t n) { mem_copy(dst, src, n); }
+
+/* stdcall, (src, dst, n, unused); al = 1, the rest of eax is the copy's result (dst) */
+void memstr_glue_copy_block(void)
+{
+    uint32_t src = guest_arg(0), dst = guest_arg(1);
+    copy_block(dst, src, guest_arg(2));
+    g_eax = (dst & ~0xFFu) | 1u;
+    guest_return(16);
+}
+
+int memstr_writes_copy_block(GuestRange *out, int max) { return one_range(out, max, guest_arg(1), guest_arg(2)); }

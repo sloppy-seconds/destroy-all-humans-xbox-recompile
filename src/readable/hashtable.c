@@ -20,6 +20,7 @@
  * Evidence: src/recomp/gen/recomp_0026.c, sub_0010E290.
  */
 #include "readable.h"
+#include <stdbool.h>
 
 enum { SLOT_IN_USE = 0, SLOT_DELETED = 1, SLOT_NEVER_USED = 2 };
 #define HASH_NOT_FOUND 0xA00FA00Fu
@@ -182,5 +183,62 @@ static uint32_t string_table_find(const StringKeyedTable *t, uint32_t name_va)
 void string_table_glue_find(void)
 {
     g_eax = string_table_find(GUEST(const StringKeyedTable, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x001A98A0: the third per-slot array of the string-keyed table (after the hashes and
+ * the names; what it holds is unknown), entry `slot`. */
+enum { ARRAYS_BEFORE_THIRD = 2 };
+
+static uint32_t string_table_third_array_entry(const StringKeyedTable *t, uint32_t slot)
+{
+    uint32_t entries_per_array = t->mask + 1u;
+    return GUEST(const uint32_t, t->slots)[ARRAYS_BEFORE_THIRD * entries_per_array + slot];
+}
+
+/* thiscall, (slot); eax = the entry */
+void string_table_glue_third_array_entry(void)
+{
+    g_eax = string_table_third_array_entry(GUEST(const StringKeyedTable, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x001A98C0: the first slot after `slot` that is in use (its hash is not the empty
+ * marker). Returns mask + 1 when there is none; when slot + 1 is already past the mask
+ * it is returned as it is (kept). Signed compares, as the original. */
+static int32_t string_table_next_used_slot(const StringKeyedTable *t, int32_t slot)
+{
+    const uint32_t *hashes = GUEST(const uint32_t, t->slots);
+    int32_t next = slot + 1;
+
+    while (next <= (int32_t)t->mask) {
+        if (hashes[next] != EMPTY_SLOT_HASH)
+            break;
+        next++;
+    }
+    return next;
+}
+
+/* thiscall, (slot); eax = the slot found */
+void string_table_glue_next_used_slot(void)
+{
+    g_eax = (uint32_t)string_table_next_used_slot(GUEST(const StringKeyedTable, g_ecx),
+                                                  (int32_t)guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x000E31B0: is the key in the hash table (hash_find does not say "not found")?
+ * The iterator hash_find returns is kept in the routine's own frame. */
+static bool hash_contains(const HashTable *table, uint32_t key)
+{
+    return hash_find(table, key) != HASH_NOT_FOUND;
+}
+
+/* thiscall, (key); al = the answer, the rest of eax is the address of the frame slot the
+ * original gave hash_find (compared by al only) */
+void hash_glue_contains(void)
+{
+    bool found = hash_contains(GUEST(const HashTable, g_ecx), guest_arg(0));
+    g_eax = (g_eax & ~0xFFu) | (found ? 1u : 0u);
     guest_return(4);
 }
