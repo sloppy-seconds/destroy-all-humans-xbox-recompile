@@ -197,6 +197,113 @@ int small_writes_input_message(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, sizeof(InputMessage));
 }
 
+/* 0x00107790: a message with the crc 0x96AE7AC4 and one payload word: the base
+ * message, then the payload and its vtable set again (the same one). Returns the message. */
+#define MESSAGE_96AE_CRC 0x96AE7AC4u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t crc;                /* +0x04 */
+    uint32_t payload;            /* +0x08 */
+} SingleWordMessage;
+_Static_assert(offsetof(SingleWordMessage, payload) == 0x08, "SingleWordMessage layout");
+
+static void single_word_message_init(uint32_t self, uint32_t payload)
+{
+    SingleWordMessage *m = GUEST(SingleWordMessage, self);
+    object_229c38_init(GUEST(Object229C38, self), MESSAGE_96AE_CRC);
+    m->payload = payload;
+    m->vtable = OBJECT_229C38_VTABLE;
+}
+
+/* Thiscall, ret 4: ecx = the message; the stack argument is the payload. eax = the message. */
+void small_glue_single_word_message_init(void)
+{
+    uint32_t self = g_ecx;
+    single_word_message_init(self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int small_writes_single_word_message(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(SingleWordMessage));
+}
+
+/* 0x0011CCD0: set the byte at +0x40 of the object to 1 (what it means is not known yet).
+ * The caller's eax passes through. */
+typedef struct { uint8_t unknown_0x00[0x40]; uint8_t flag; } ByteFlag40;   /* +0x40 */
+_Static_assert(offsetof(ByteFlag40, flag) == 0x40, "ByteFlag40 layout");
+
+static void byte_flag_40_set(ByteFlag40 *o) { o->flag = 1; }
+
+void small_glue_byte_flag_40_set(void) { byte_flag_40_set(GUEST(ByteFlag40, g_ecx)); guest_return(0); }
+
+int small_writes_byte_flag_40(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(ByteFlag40));
+}
+
+/* 0x001058E0: the category number (1 to 9) of a name crc, 0 for any crc not in the table.
+ * The crcs are the ones the game's names hash to; which names they are is not known yet. */
+static const struct { uint32_t crc; uint32_t category; } k_crc_categories[] = {
+    { 0x1A8F3D2Du, 1 }, { 0x57BE223Au, 2 }, { 0xEDDB0655u, 3 }, { 0xFCDBD17Eu, 4 },
+    { 0xF40D135Fu, 5 }, { 0xA312AB8Cu, 6 }, { 0xA14D28C7u, 7 }, { 0xE6ECF2D6u, 8 },
+    { 0x2DD5259Fu, 9 },
+};
+
+static uint32_t crc_category(uint32_t crc)
+{
+    for (unsigned i = 0; i < sizeof k_crc_categories / sizeof k_crc_categories[0]; i++)
+        if (k_crc_categories[i].crc == crc)
+            return k_crc_categories[i].category;
+    return 0;
+}
+
+/* the crc in ecx; no stack arguments; eax = the category */
+void small_glue_crc_category(void)
+{
+    g_eax = crc_category(g_ecx);
+    guest_return(0);
+}
+
+/* 0x0006E240: classify a name: the category (1 to 6, 0 for an unknown name) of the string's
+ * name crc (0x000D54A0, edx 0), stored at +0x04 of the object and returned. */
+#define STRING_CRC_VA 0x000D54A0u   /* fastcall: ecx = the string, edx = the seed */
+
+static const struct { uint32_t crc; uint32_t category; } k_name_categories[] = {
+    { 0x37307ED3u, 1 }, { 0x5408AB08u, 1 }, { 0x049D4D4Cu, 2 }, { 0xE80D873Bu, 2 },
+    { 0x594B8DD1u, 3 }, { 0x45DB2100u, 4 }, { 0x50C9B6BFu, 5 }, { 0xE529BF0Fu, 6 },
+};
+
+typedef struct { uint32_t unknown_0x00; uint32_t category; } CategorisedName;   /* +0x04 */
+_Static_assert(offsetof(CategorisedName, category) == 4, "CategorisedName layout");
+
+static uint32_t name_classify(CategorisedName *o, uint32_t name_va)
+{
+    uint32_t crc = guest_call(STRING_CRC_VA, name_va, 0, 0, NULL);
+    uint32_t category = 0;
+
+    for (unsigned i = 0; i < sizeof k_name_categories / sizeof k_name_categories[0]; i++)
+        if (k_name_categories[i].crc == crc)
+            category = k_name_categories[i].category;
+    o->category = category;
+    return o->category;
+}
+
+/* thiscall, (name string); ret 4; eax = the category */
+void small_glue_name_classify(void)
+{
+    uint32_t self = g_ecx;   /* the crc call clobbers ecx */
+    g_eax = name_classify(GUEST(CategorisedName, self), guest_arg(0));
+    guest_return(4);
+}
+
+int small_writes_name_classify(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(CategorisedName));
+}
+
 /* 0x00163F20: clear +0x44; returns this. */
 typedef struct {
     uint8_t  unknown_0x00[0x44];
@@ -1293,6 +1400,21 @@ int small_writes_set_vtable_230c9c(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, sizeof(VtableOnly));
 }
 
+/* 0x000DAA10: the base-class constructor step of the 0x00233A08 class: its vtable in the
+ * object's first word. Returns the object. */
+#define OBJECT_233A08_VTABLE 0x00233A08u
+
+static void object_233a08_set_vtable(VtableOnly *o) { o->vtable = OBJECT_233A08_VTABLE; }
+
+/* thiscall, no arguments; eax = this */
+void small_glue_set_vtable_233a08(void)
+{
+    uint32_t self = g_ecx;
+    object_233a08_set_vtable(GUEST(VtableOnly, self));
+    g_eax = self;
+    guest_return(0);
+}
+
 /* 0x0001E3A0: store a pair of values into the object (two dwords) and return it. */
 typedef struct { uint32_t first, second; } DwordPair;
 
@@ -1911,6 +2033,30 @@ _Static_assert(offsetof(HoldsField14, field_0x14) == 0x14, "HoldsField14 layout"
 static uint32_t field_14(const HoldsField14 *o) { return o->field_0x14; }
 
 void small_glue_field_14(void) { g_eax = field_14(GUEST(const HoldsField14, g_ecx)); guest_return(0); }
+
+/* 0x000BA030: the size in bytes of one element of a described kind (the 16-bit kind at +0x0A):
+ * from the table of sizes at 0x002312B0 (the nested kind, 0x15, has none: its size is the
+ * dword at +0x14 of the description its +0x04 points at). Returns the size. */
+#define ELEMENT_SIZE_TABLE_VA 0x002312B0u
+#define ELEMENT_KIND_NESTED   0x15u
+
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t nested;             /* +0x04  the nested description */
+    uint8_t  unknown_0x08[2];
+    uint16_t kind;               /* +0x0A */
+} ElementDescription;
+_Static_assert(offsetof(ElementDescription, nested) == 0x04, "ElementDescription layout");
+_Static_assert(offsetof(ElementDescription, kind) == 0x0A, "ElementDescription layout");
+
+static uint32_t element_size(const ElementDescription *d)
+{
+    if (d->kind == ELEMENT_KIND_NESTED)
+        return field_14(GUEST(const HoldsField14, d->nested));
+    return GUEST(const uint32_t, ELEMENT_SIZE_TABLE_VA)[d->kind];
+}
+
+void small_glue_element_size(void) { g_eax = element_size(GUEST(const ElementDescription, g_ecx)); guest_return(0); }
 
 /* 0x000BA010 / 0x000BA020: the 16-bit field at +0x0A of the object, zero-extended / sign-extended
  * to the full result register. */

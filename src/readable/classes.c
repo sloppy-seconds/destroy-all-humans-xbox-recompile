@@ -775,6 +775,41 @@ void classes_glue_init_67450(void)
 
 int classes_writes_ecx_34(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x34); }
 
+/* 0x000674F0: initialise an object of a leading dword (cleared) and five 0x38-byte records,
+ * each one set up as 0x00067450 does (its last dword is left alone). What the object is is
+ * not known yet. */
+typedef struct {
+    Init67450 initialised;       /* +0x00 */
+    uint32_t  unknown_0x34;
+} Record67450;
+typedef struct {
+    uint32_t    first;           /* +0x00 */
+    Record67450 records[5];      /* +0x04 */
+} Init674F0;
+_Static_assert(sizeof(Record67450) == 0x38, "Record67450 size");
+_Static_assert(sizeof(Init674F0) == 0x11C, "Init674F0 size");
+
+static void init_674f0(Init674F0 *o)
+{
+    o->first = 0;
+    for (int i = 0; i < 5; i++)
+        init_67450(&o->records[i].initialised);
+}
+
+/* thiscall, no arguments; eax = this */
+void classes_glue_init_674f0(void)
+{
+    uint32_t self = g_ecx;
+    init_674f0(GUEST(Init674F0, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_init_674f0(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Init674F0));
+}
+
 /* 0x0018CB80: initialise: zeros, three scales of 1.0, a rate of 0.05, a 4
  * and a cleared flag (+0x28, +0x2C untouched). */
 typedef struct {
@@ -1804,6 +1839,63 @@ void classes_glue_init_121810(void)
 int classes_writes_init_121810(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(SmallBase11D260));
+}
+
+/* 0x00121A70: the same as 0x00121810 with the vtable 0x00236F78: run 0x0011D260 on the
+ * object, then give it that vtable. Returns the object. */
+enum { VTABLE_121A70 = 0x00236F78 };
+
+static void init_121a70(SmallBase11D260 *o, uint32_t self)
+{
+    guest_thiscall(BASE_INIT_11D260_VA, self, 0, NULL);
+    o->vtable = VTABLE_121A70;
+}
+
+void classes_glue_init_121a70(void)
+{
+    uint32_t self = g_ecx;   /* the callee clobbers ecx */
+    init_121a70(GUEST(SmallBase11D260, self), self);
+    g_eax = self;
+    guest_return(0);
+}
+
+/* 0x000DA360: construct the 0x002339C0 class: its vtable, three cleared dwords and a
+ * 0x80-byte buffer at +0x14 cleared by the byte fill (0x000D51D0, which takes the byte in
+ * edx). The dword at +0x0C is left alone. Returns the object. */
+#define MEM_FILL_VA 0x000D51D0u
+enum { VTABLE_2339C0 = 0x002339C0, BUFFER_2339C0_SIZE = 0x80 };
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t field_0x04;         /* +0x04 */
+    uint32_t field_0x08;         /* +0x08 */
+    uint32_t unknown_0x0C;
+    uint32_t field_0x10;         /* +0x10 */
+    uint8_t  buffer[BUFFER_2339C0_SIZE];   /* +0x14 */
+} Class2339C0;
+_Static_assert(offsetof(Class2339C0, buffer) == 0x14, "Class2339C0 layout");
+
+static void construct_2339c0(Class2339C0 *o, uint32_t self)
+{
+    uint32_t fill_args[1] = { BUFFER_2339C0_SIZE };
+    o->vtable = VTABLE_2339C0;
+    o->field_0x04 = 0;
+    o->field_0x08 = 0;
+    o->field_0x10 = 0;
+    guest_call(MEM_FILL_VA, self + (uint32_t)offsetof(Class2339C0, buffer), 0, 1, fill_args);
+}
+
+void classes_glue_construct_2339c0(void)
+{
+    uint32_t self = g_ecx;   /* the fill clobbers ecx */
+    construct_2339c0(GUEST(Class2339C0, self), self);
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_construct_2339c0(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Class2339C0));
 }
 
 /* 0x000E0110: initialise a record the way 0x000E4F90 starts its own: id -1 (none), the name hash

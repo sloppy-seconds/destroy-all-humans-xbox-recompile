@@ -2068,6 +2068,51 @@ int containers_writes_element12_make_room(GuestRange *out, int max)
     return make_room_ranges(out, max, g_ecx, tail, (int32_t)(end - pos) / (int32_t)sizeof(Element12), sizeof(Element12));
 }
 
+/* 0x0008AE80: insert a 12-byte element into a sized array (count +4, data +0xC) at the
+ * address `pos` inside it: make room for one element there (0x000923C0), then copy the
+ * element from the argument in (unless its address is 0, which the placement skips) and
+ * store the new element's address through the result slot. */
+static uint32_t element12_insert(uint32_t self, uint32_t pos, uint32_t value_va)
+{
+    const SizedArray *a = GUEST(const SizedArray, self);
+    int32_t index = (int32_t)(pos - a->data) / (int32_t)sizeof(Element12);
+    uint32_t end_slot, pos_slot;
+    uint32_t element;
+
+    element12_array_make_room(self, pos + (uint32_t)sizeof(Element12), pos, &end_slot, &pos_slot);
+    element = a->data + (uint32_t)index * (uint32_t)sizeof(Element12);
+    if (element != 0) {
+        const Element12 *value = GUEST(const Element12, value_va);
+        Element12 *slot = GUEST(Element12, element);
+        slot->first = value->first;
+        slot->second = value->second;
+        slot->third = value->third;
+    }
+    return a->data + (uint32_t)index * (uint32_t)sizeof(Element12);
+}
+
+/* thiscall, (result slot, position, element by pointer); ret 12; eax = the result slot */
+void containers_glue_element12_insert(void)
+{
+    uint32_t out = guest_arg(0);
+    GUEST_U32(out) = element12_insert(g_ecx, guest_arg(1), guest_arg(2));
+    g_eax = out;
+    guest_return(12);
+}
+
+/* the result slot, the count, and the elements from the new one to the end (they move up) */
+int containers_writes_element12_insert(GuestRange *out, int max)
+{
+    const SizedArray *a = GUEST(const SizedArray, g_ecx);
+    int32_t index = (int32_t)(guest_arg(1) - a->data) / (int32_t)sizeof(Element12);
+    uint32_t start = a->data + (uint32_t)index * (uint32_t)sizeof(Element12);
+    uint32_t elements_after = index < a->count ? (uint32_t)(a->count - index) : 0;
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SizedArray, count), sizeof(int32_t));
+    return add_write_range(out, max, n, start, (elements_after + 1) * (uint32_t)sizeof(Element12));
+}
+
 /* ---------------------------------------------------------------- sorted pair table */
 
 /* A table of {key, value} pairs sorted by key, with a count (+4) and the entries (+0xC);
@@ -2975,6 +3020,92 @@ void containers_glue_search_table_find(void)
     guest_return(12);
 }
 
+/* ---------------------------------------------------------------- binary search in 20-byte records */
+
+/* 0x00037E30 and 0x00038050: binary search of a table of 20-byte records sorted by a signed
+ * key in their first dword (a count, the records' address at +8). The pointer to the record
+ * is stored through the result slot. 0x00037E30 gives the record holding the key, or the
+ * address past the last record. 0x00038050 gives the record holding the key, or the first
+ * one with a larger key (the address past the last when none is). The middle is
+ * (low + high) / 2, rounding toward zero. */
+typedef struct { int32_t key; uint32_t unknown_0x04[4]; } KeyedRecord20;
+typedef struct {
+    int32_t  count;              /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t records;            /* +0x08  KeyedRecord20[count] */
+} KeyedRecordTable;
+_Static_assert(sizeof(KeyedRecord20) == 20, "KeyedRecord20 size");
+_Static_assert(offsetof(KeyedRecordTable, records) == 8, "KeyedRecordTable layout");
+
+/* True when a record holds the key; `last` is the index of the last record looked at
+ * (0 when none was). */
+static bool keyed_records_search(const KeyedRecordTable *table, int32_t key, int32_t *last)
+{
+    const KeyedRecord20 *records = GUEST(const KeyedRecord20, table->records);
+    int32_t low = 0, high = table->count - 1;
+
+    *last = 0;
+    while (low <= high) {
+        int32_t middle = (low + high) / 2;
+        *last = middle;
+        if (records[middle].key > key)
+            high = middle - 1;
+        else if (records[middle].key < key)
+            low = middle + 1;
+        else
+            return true;
+    }
+    return false;
+}
+
+static uint32_t keyed_record_address(const KeyedRecordTable *table, uint32_t index)
+{
+    return table->records + index * (uint32_t)sizeof(KeyedRecord20);
+}
+
+static uint32_t keyed_records_find(const KeyedRecordTable *table, int32_t key)
+{
+    int32_t middle;
+
+    if (keyed_records_search(table, key, &middle))
+        return keyed_record_address(table, (uint32_t)middle);
+    return keyed_record_address(table, (uint32_t)table->count);
+}
+
+static uint32_t keyed_records_lower_bound(const KeyedRecordTable *table, int32_t key)
+{
+    int32_t middle;
+
+    if (table->count == 0)
+        return table->records;
+    if (!keyed_records_search(table, key, &middle) && GUEST(const KeyedRecord20, table->records)[middle].key < key)
+        middle++;
+    return keyed_record_address(table, (uint32_t)middle);
+}
+
+/* thiscall, (result slot, key by pointer); ret 8; eax = the result slot */
+void containers_glue_keyed_records_find(void)
+{
+    uint32_t out = guest_arg(0);
+    GUEST_U32(out) = keyed_records_find(GUEST(const KeyedRecordTable, g_ecx), (int32_t)GUEST_U32(guest_arg(1)));
+    g_eax = out;
+    guest_return(8);
+}
+
+void containers_glue_keyed_records_lower_bound(void)
+{
+    uint32_t out = guest_arg(0);
+    GUEST_U32(out) = keyed_records_lower_bound(GUEST(const KeyedRecordTable, g_ecx), (int32_t)GUEST_U32(guest_arg(1)));
+    g_eax = out;
+    guest_return(8);
+}
+
+/* both store the result slot only */
+int containers_writes_keyed_records(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+}
+
 /* ---------------------------------------------------------------- unique id lists */
 
 /* 0x00134390: add a value to the inline array of ids at +0x38E4 of the object, unless it
@@ -3018,6 +3149,43 @@ int containers_writes_inline_ids_add(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, array, sizeof(uint32_t));
     return add_write_range(out, max, n, array + (uint32_t)offsetof(InlineDwordArray, items) + count * (uint32_t)sizeof(uint32_t),
                            sizeof(uint32_t));
+}
+
+/* 0x00134400: take a value out of the inline array of ids at +0x38E4 of the object: the
+ * first element equal to it is erased (the ones after it move down). Returns the new count
+ * when something was erased, otherwise the address just past the last element. */
+static uint32_t inline_ids_remove(uint32_t self, uint32_t value)
+{
+    uint32_t array = self + (uint32_t)offsetof(HasInlineIds, ids);
+    const InlineDwordArray *a = GUEST(const InlineDwordArray, array);
+    uint32_t index = inline_dword_array_index_of(a, value);
+    uint32_t element = array + (uint32_t)offsetof(InlineDwordArray, items) + index * (uint32_t)sizeof(uint32_t);
+
+    if (index == (uint32_t)a->count)
+        return element;
+    return dword_array_erase(array, 0, DATA_INLINE, element, element + (uint32_t)sizeof(uint32_t));
+}
+
+/* thiscall, (value); ret 4 */
+void containers_glue_inline_ids_remove(void)
+{
+    g_eax = inline_ids_remove(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* the count, and the elements from the one erased on (they move down) */
+int containers_writes_inline_ids_remove(GuestRange *out, int max)
+{
+    uint32_t array = g_ecx + (uint32_t)offsetof(HasInlineIds, ids);
+    const InlineDwordArray *a = GUEST(const InlineDwordArray, array);
+    uint32_t index = inline_dword_array_index_of(a, guest_arg(0));
+    int n = add_write_range(out, max, 0, array, sizeof(uint32_t));
+
+    if (index == (uint32_t)a->count)
+        return n;
+    return add_write_range(out, max, n,
+                           array + (uint32_t)offsetof(InlineDwordArray, items) + index * (uint32_t)sizeof(uint32_t),
+                           ((uint32_t)a->count - index) * (uint32_t)sizeof(uint32_t));
 }
 
 /* 0x0008DA50: take a value out of an object's three dword lists: out of the first of the

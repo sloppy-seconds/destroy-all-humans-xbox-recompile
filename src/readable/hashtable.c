@@ -440,3 +440,99 @@ int hash_writes_record_acquire_b(GuestRange *out, int max)
 {
     return record_acquire_writes(out, max, RECORD_TABLE_B_VA, g_ecx);
 }
+
+/* ---------------------------------------------------------------- set a value under a key */
+
+/* 0x000E3590: store a value under a key. A key already in the table has its value
+ * replaced and the old value is returned; otherwise the pair is inserted (0x000E33D0,
+ * arrays.c, which takes key and value by reference: the caller's own argument slots)
+ * and 0 is returned. */
+#define HASH_INSERT_VA 0x000E33D0u
+
+typedef struct { uint32_t key, value; } KeyValueArgs;
+
+static uint32_t hash_set_value(uint32_t table_va, uint32_t args_va, uint32_t iterator_va)
+{
+    const KeyValueArgs *args = GUEST(const KeyValueArgs, args_va);
+    uint32_t entry = hash_find(GUEST(const HashTable, table_va), args->key);
+
+    if (entry != HASH_NOT_FOUND) {
+        HashEntry *found = GUEST(HashEntry, entry);
+        uint32_t old = found->value;
+        found->value = args->value;
+        return old;
+    }
+    uint32_t insert_args[3] = { iterator_va, args_va + (uint32_t)offsetof(KeyValueArgs, key),
+                                args_va + (uint32_t)offsetof(KeyValueArgs, value) };
+    guest_thiscall(HASH_INSERT_VA, table_va, 3, insert_args);
+    return 0;
+}
+
+/* thiscall (key, value by value); ret 8; eax = the old value or 0. The original's one
+ * local, the iterator the lookup and the insert write, sits just below the entry esp. */
+void hash_glue_set_value(void)
+{
+    uint32_t entry = g_esp, table = g_ecx;
+    g_esp = entry - 8u;                  /* the saved ecx (the iterator's slot) and esi */
+    g_eax = hash_set_value(table, entry + 4u, entry - 4u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* the replaced value, or what the insert changes: the count, the slot's state, the entry */
+int hash_writes_set_value(GuestRange *out, int max)
+{
+    const CountedHashTable *table = GUEST(const CountedHashTable, g_ecx);
+    uint32_t key = guest_arg(0);
+    uint32_t entry = hash_find((const HashTable *)table, key);
+
+    if (entry != HASH_NOT_FOUND)
+        return add_write_range(out, max, 0, entry + (uint32_t)offsetof(HashEntry, value), sizeof(uint32_t));
+    uint32_t slot = key & (uint32_t)table->mask;
+    while (GUEST(const uint32_t, table->states)[slot] == SLOT_IN_USE)
+        slot = (slot + 1) & (uint32_t)table->mask;
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(CountedHashTable, used), sizeof(uint32_t));
+    n = add_write_range(out, max, n, table->states + slot * (uint32_t)sizeof(uint32_t), sizeof(uint32_t));
+    return add_write_range(out, max, n, table->entries + slot * (uint32_t)sizeof(HashEntry), sizeof(HashEntry));
+}
+
+/* ---------------------------------------------------------------- a table of tables */
+
+/* 0x000E2FE0: the value stored under a second key in the table that a first key's entry points
+ * at (the nested table sits at +0x08 of the object the entry's value points at), or 0 when
+ * either key is absent. The original stores the second lookup's iterator over its own first
+ * argument slot (scratch), which is kept: `iterator_slot` receives it, and only when the first
+ * key was found. */
+typedef struct {
+    uint8_t   unknown_0x00[8];
+    HashTable table;             /* +0x08 */
+} NestedTableHolder;
+_Static_assert(offsetof(NestedTableHolder, table) == 8, "NestedTableHolder layout");
+
+static uint32_t hash_get_nested_value(const HashTable *outer, uint32_t outer_key, uint32_t inner_key,
+                                      uint32_t *iterator_slot)
+{
+    uint32_t outer_entry = hash_find(outer, outer_key);
+    if (outer_entry == HASH_NOT_FOUND)
+        return 0;
+    const NestedTableHolder *holder = GUEST(const NestedTableHolder, GUEST(const HashEntry, outer_entry)->value);
+    uint32_t inner_entry = hash_find(&holder->table, inner_key);
+    *iterator_slot = inner_entry;
+    if (inner_entry == HASH_NOT_FOUND)
+        return 0;
+    return GUEST(const HashEntry, inner_entry)->value;
+}
+
+/* thiscall (outer key, inner key by value); ret 8; eax = the value or 0. The first key's
+ * stack slot is the original's scratch for the second lookup's iterator. */
+void hash_glue_get_nested_value(void)
+{
+    g_eax = hash_get_nested_value(GUEST(const HashTable, g_ecx), guest_arg(0), guest_arg(1),
+                                  GUEST(uint32_t, g_esp + 4u));
+    guest_return(8);
+}
+
+int hash_writes_get_nested_value(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}

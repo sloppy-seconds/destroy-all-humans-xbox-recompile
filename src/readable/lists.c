@@ -92,6 +92,49 @@ int lists_writes_queue_push_tracked(GuestRange *out, int max)
 }
 
 
+/* 0x000FDF40: queue a message of kind 11 on the same global queue as 0x000FDE20 (unless it
+ * is full): the record is the owner, the kind, a flag word, the dword at +0x2C of the
+ * source (0 when there is none) and a 0. The flag word is a local of the original of which
+ * only the low byte is set (0): the three bytes above it are stack residue and are copied
+ * into the record (kept). Returns the queue's length when it was full, otherwise the count
+ * of nodes taken. */
+#define QUEUE_MESSAGE_KIND 11u
+typedef struct { uint8_t unknown_0x00[0x2C]; uint32_t field_0x2C; } MessageSource;
+typedef struct { uint8_t flag; uint8_t unknown_0x01[3]; } FlagWord;
+_Static_assert(offsetof(MessageSource, field_0x2C) == 0x2C, "MessageSource layout");
+
+static uint32_t queue_push_message(uint32_t owner, uint32_t source_va, uint32_t flag_word_va)
+{
+    GUEST(FlagWord, flag_word_va)->flag = 0;
+    uint32_t source_field = source_va ? GUEST(const MessageSource, source_va)->field_0x2C : 0;
+    uint32_t queue_va = GUEST_U32(QUEUE_VA);
+    int32_t *peak = GUEST(int32_t, QUEUE_PEAK_VA);
+    const BoundedList *q = GUEST(const BoundedList, queue_va);
+
+    if (q->length == q->limit)
+        return q->length;
+    uint32_t record[5] = { owner, QUEUE_MESSAGE_KIND, GUEST_U32(flag_word_va), source_field, 0 };
+    list20_append(queue_va, record);
+    queue_va = GUEST_U32(QUEUE_VA);
+    if ((int32_t)GUEST(const List20, queue_va)->count > *peak)
+        *peak = (int32_t)GUEST(const List20, queue_va)->count;
+    return GUEST(const List20, queue_va)->count;
+}
+
+/* thiscall, (source); ret 4. The flag word is the original's local, 12 bytes below the
+ * entry esp. */
+void lists_glue_queue_push_message(void)
+{
+    uint32_t entry = g_esp;
+    g_eax = queue_push_message(g_ecx, guest_arg(0), entry - 0xCu);
+    guest_return(4);
+}
+
+int lists_writes_queue_push_message(GuestRange *out, int max)
+{
+    return lists_writes_queue_push_tracked(out, max);
+}
+
 /* 0x000FEF00: look a key up in the global list at 0x00258474 (a circular list of
  * {next, prev, key, index} through a sentinel) and give back the record of that
  * index in the global array of 0x248-byte records (0x000FF250); 0 when the key
@@ -2098,4 +2141,83 @@ void lists_glue_listed_kind_flag_or_absent(void)
     bool v = listed_kind_flag_or_absent(GUEST(const ListedObjects, g_ecx), guest_arg(0));
     g_eax = (g_eax & ~0xFFu) | (v ? 1u : 0u);
     guest_return(4);
+}
+
+/* 0x0011AAA0: set the four-dword tint (a colour, copied bit for bit) of a group and of every
+ * element its members list: the group keeps it at +0xEC and sets the low two bits of its flags;
+ * each member (an array of pointers at +0xD0, member_count of them) holds a list of links, each
+ * pointing at an element whose tint is at +0x60. The member's cursor (+0x20) follows the walk
+ * and ends at 0. Returns the member count. */
+typedef struct { uint32_t value[4]; } Tint4;
+typedef struct { uint32_t element; uint32_t next; } ElementLink;
+typedef struct { uint8_t unknown_0x00[0x60]; Tint4 tint; } TintedElement;      /* +0x60 */
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t first_link;         /* +0x1C  ElementLink * */
+    uint32_t cursor;             /* +0x20  ElementLink * */
+} TintMember;
+typedef struct {
+    uint8_t  unknown_0x00[0xC8];
+    int32_t  member_count;       /* +0xC8 */
+    uint32_t unknown_0xCC;
+    uint32_t members;            /* +0xD0  guest addresses of TintMember[member_count] */
+    uint8_t  unknown_0xD4[0xEC - 0xD4];
+    Tint4    tint;               /* +0xEC */
+    uint8_t  unknown_0xFC[0x110 - 0xFC];
+    uint32_t flags;              /* +0x110 */
+} TintGroup;
+_Static_assert(offsetof(TintedElement, tint) == 0x60, "TintedElement layout");
+_Static_assert(offsetof(TintMember, cursor) == 0x20, "TintMember layout");
+_Static_assert(offsetof(TintGroup, member_count) == 0xC8, "TintGroup layout");
+_Static_assert(offsetof(TintGroup, members) == 0xD0, "TintGroup layout");
+_Static_assert(offsetof(TintGroup, tint) == 0xEC, "TintGroup layout");
+_Static_assert(offsetof(TintGroup, flags) == 0x110, "TintGroup layout");
+#define TINT_FLAGS_SET 3u
+
+static int32_t tint_group_set(TintGroup *group, uint32_t tint_va)
+{
+    const Tint4 *tint = GUEST(const Tint4, tint_va);
+
+    group->tint = *tint;
+    group->flags |= TINT_FLAGS_SET;
+    for (int32_t i = 0; i < group->member_count; i++) {
+        TintMember *member = GUEST(TintMember, GUEST(const uint32_t, group->members)[i]);
+        member->cursor = member->first_link;
+        while (member->cursor) {
+            uint32_t element = GUEST(const ElementLink, member->cursor)->element;
+            if (element)
+                GUEST(TintedElement, element)->tint = *tint;
+            member->cursor = GUEST(const ElementLink, member->cursor)->next;
+        }
+    }
+    return group->member_count;
+}
+
+/* thiscall, (tint by pointer); ret 4; eax = the member count */
+void lists_glue_tint_group_set(void)
+{
+    g_eax = (uint32_t)tint_group_set(GUEST(TintGroup, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* the group's tint and flags, and for each member its cursor and the tint of each element on
+ * its list (walked from the entry state); -1 when that is more than the harness holds */
+int lists_writes_tint_group_set(GuestRange *out, int max)
+{
+    const TintGroup *group = GUEST(const TintGroup, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(TintGroup, tint), sizeof(Tint4));
+
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(TintGroup, flags), sizeof(uint32_t));
+    for (int32_t i = 0; i < group->member_count && n >= 0; i++) {
+        uint32_t member_va = GUEST_U32(group->members + (uint32_t)i * (uint32_t)sizeof(uint32_t));
+        const TintMember *member = GUEST(const TintMember, member_va);
+
+        n = add_write_range(out, max, n, member_va + (uint32_t)offsetof(TintMember, cursor), sizeof(uint32_t));
+        for (uint32_t link = member->first_link; link && n >= 0; link = GUEST(const ElementLink, link)->next)
+            if (GUEST(const ElementLink, link)->element)
+                n = add_write_range(out, max, n,
+                                    GUEST(const ElementLink, link)->element + (uint32_t)offsetof(TintedElement, tint),
+                                    sizeof(Tint4));
+    }
+    return n;
 }

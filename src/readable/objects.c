@@ -328,6 +328,68 @@ int objects_writes_mark_up_tree(GuestRange *out, int max)
     return n;
 }
 
+/* 0x000E25B0: step an iterator to the next node of a tree in pre-order, counting the depth.
+ * Nodes have a parent (+8), a first child (+0xC) and a next sibling (+0x10); `root` is the
+ * node the tree hangs from, the iterator is a slot holding the current node (0 when done).
+ * Down to a first child: depth + 1. Otherwise to the next sibling, or up through the parents
+ * (depth - 1 per step) to the first one with a next sibling. Stepping off the root's last
+ * subtree sets the iterator to 0. */
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t parent;             /* +0x08 */
+    uint32_t first_child;        /* +0x0C */
+    uint32_t next_sibling;       /* +0x10 */
+} ChildTreeNode;
+_Static_assert(offsetof(ChildTreeNode, first_child) == 0x0C, "ChildTreeNode layout");
+_Static_assert(offsetof(ChildTreeNode, next_sibling) == 0x10, "ChildTreeNode layout");
+
+static void tree_preorder_next(uint32_t root, uint32_t *iterator, int32_t *depth)
+{
+    const ChildTreeNode *node = GUEST(const ChildTreeNode, *iterator);
+
+    if (node->first_child) {
+        *iterator = node->first_child;
+        (*depth)++;
+        return;
+    }
+    if (*iterator == root) {
+        *iterator = 0;
+        return;
+    }
+    if (node->next_sibling) {
+        *iterator = node->next_sibling;
+        return;
+    }
+    if (node->parent != root) {
+        do {
+            uint32_t parent = GUEST(const ChildTreeNode, *iterator)->parent;
+            if (GUEST(const ChildTreeNode, parent)->next_sibling)
+                break;
+            *iterator = parent;
+            (*depth)--;
+        } while (GUEST(const ChildTreeNode, *iterator)->parent != root);
+    }
+    uint32_t parent = GUEST(const ChildTreeNode, *iterator)->parent;
+    *iterator = parent == root ? 0 : GUEST(const ChildTreeNode, parent)->next_sibling;
+    (*depth)--;
+}
+
+/* ecx = root, edx = the iterator slot, one stack argument: the depth counter; ret 4. eax is
+ * left as the original leaves it (a node or the counter's address, depending on the path:
+ * the callers do not read it). */
+void objects_glue_tree_preorder_next(void)
+{
+    tree_preorder_next(g_ecx, GUEST(uint32_t, g_edx), GUEST(int32_t, guest_arg(0)));
+    guest_return(4);
+}
+
+/* the iterator slot and the depth counter */
+int objects_writes_tree_preorder_next(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_edx, sizeof(uint32_t));
+    return add_write_range(out, max, n, guest_arg(0), sizeof(int32_t));
+}
+
 /* ---------------------------------------------------------------- constructors */
 
 /* 0x000CFB50: vtable 0x00232A14, field +4 = 0. Returns the object. */

@@ -2056,3 +2056,43 @@ int matrix_writes_world_box_of_extent_and_point(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, guest_arg(4), sizeof(Bounds4));
 }
+
+/* 0x000E4D50: the object's local z axis in world space: the unit vector (0, 0, 1)
+ * turned by the quaternion argument, stored as the object's direction. The turn is
+ * vec3_rotate_by_quat (0x000D5D30), reached by a guest call: it works through guest
+ * addresses, so the vectors live in the frame passed in. */
+typedef struct { uint8_t unknown_0x00[0x28]; Vec3 z_axis; } ZAxisObject;   /* +0x28 */
+_Static_assert(offsetof(ZAxisObject, z_axis) == 0x28, "ZAxisObject layout");
+
+typedef struct { Vec3 unit_z; Vec3 turned; } ZAxisFrame;
+#define VEC3_ROTATE_BY_QUAT_VA 0x000D5D30u
+
+static void object_set_z_axis(uint32_t self, uint32_t q_va, uint32_t frame_va)
+{
+    ZAxisFrame *frame = GUEST(ZAxisFrame, frame_va);
+    frame->unit_z.x = 0.0f;
+    frame->unit_z.y = 0.0f;
+    frame->unit_z.z = *GUEST(const float, GAME_FLOAT_1_VA);
+    uint32_t args[1] = { q_va };
+    guest_call(VEC3_ROTATE_BY_QUAT_VA, frame_va + offsetof(ZAxisFrame, turned),
+               frame_va + offsetof(ZAxisFrame, unit_z), 1, args);
+    GUEST(ZAxisObject, self)->z_axis = frame->turned;
+}
+
+/* thiscall(q); ret 4. eax is the quaternion pointer, as the rotation leaves it. The
+ * original's locals sit 0x18 bytes below the entry esp. */
+void matrix_glue_object_set_z_axis(void)
+{
+    uint32_t entry = g_esp, self = g_ecx, q = guest_arg(0);
+    uint32_t frame = entry - sizeof(ZAxisFrame);
+    g_esp = frame - 4u;
+    object_set_z_axis(self, q, frame);
+    g_esp = entry;
+    g_eax = q;
+    guest_return(4);
+}
+
+int matrix_writes_object_set_z_axis(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + offsetof(ZAxisObject, z_axis), sizeof(Vec3));
+}

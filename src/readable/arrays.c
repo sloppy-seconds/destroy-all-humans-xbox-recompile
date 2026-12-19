@@ -841,6 +841,44 @@ void arrays_glue_keyed_entry12_find(void)
     guest_return(8);
 }
 
+/* 0x0008A850: where a key belongs in the same sorted array: the entry holding it, or the
+ * first entry with a larger key (the address past the last when there is none). An empty
+ * array gives the data address. */
+static uint32_t keyed_entry12_lower_bound(const KeyedEntry12Array *a, uint32_t key)
+{
+    const KeyedEntry12 *e = GUEST(const KeyedEntry12, a->data);
+    int32_t lo = 0, hi = a->count - 1, mid = 0;
+
+    if (a->count == 0)
+        return a->data;
+    while (lo <= hi) {
+        mid = (lo + hi) / 2;
+        if (e[mid].key > key)
+            hi = mid - 1;
+        else if (e[mid].key < key)
+            lo = mid + 1;
+        else
+            return a->data + (uint32_t)mid * (uint32_t)sizeof(KeyedEntry12);
+    }
+    if (e[mid].key < key)
+        mid++;
+    return a->data + (uint32_t)mid * (uint32_t)sizeof(KeyedEntry12);
+}
+
+/* thiscall, (result slot, key by pointer); ret 8; eax = the result slot */
+void arrays_glue_keyed_entry12_lower_bound(void)
+{
+    uint32_t out = guest_arg(0);
+    GUEST_U32(out) = keyed_entry12_lower_bound(GUEST(const KeyedEntry12Array, g_ecx), GUEST_U32(guest_arg(1)));
+    g_eax = out;
+    guest_return(8);
+}
+
+int arrays_writes_keyed_entry12_lower_bound(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+}
+
 /* 0x0008AD60: the entry with the key in the sorted 12-byte entries of the object at
  * +0x3A5C (their count and data pointer are at +4 and +0xC of that), or 0. The
  * original leaves the entry (or the end of the array) in its argument slot, which it
