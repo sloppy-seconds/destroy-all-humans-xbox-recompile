@@ -54,6 +54,9 @@ You write, and only write:
   routine whose calls are mostly skipped.
 - Never use names from the 2004 development build. Names are our own, descriptive.
 - Never run the system `python3`, not even for a one-line edit: always `.venv/bin/python`.
+- Never rename with a file-wide `sed`: it rewrites other routines' code too. Before
+  adding a name (type, `#define`, helper) `grep -nw` it in the file; after any edit,
+  `git diff src/readable | grep '^-[^-]'` must show only lines you meant to change.
 - Never turn a host pointer back into a guest address: `(uint32_t)(uintptr_t)&t->field`
   is the host address truncated, plausible in its low bits and wrong. A guest address
   is guest arithmetic: `self + offsetof(Struct, field)`. A float passed by value on the
@@ -207,6 +210,9 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    that getter leaves when a later callee returns without changing it. Replay can miss
    this (active_slot_claim 0xCFC00 passed 8/8 and failed 2 of 99 live): when residue
    matters, make each of the original's calls through `guest_thiscall`.
+   An eax that is a stack address (a callee returning the pointer to a local it was
+   given) is compared too: put that local at the original's address, counted from entry
+   (pushes and `sub esp` before it; `and esp, -16` makes it `((entry - 4) & ~15) - size`).
    The harness holds 512 ranges (`READABLE_MAX_RANGES`) covering at most 32 KB together
    (`READABLE_SNAP_BYTES`): a word in each of 300 list members fits. A routine that can write more in one call
    (a pass over a long array) cannot be verified yet: give it up and report it. Never
