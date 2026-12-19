@@ -1682,3 +1682,215 @@ int lists_writes_chain_release_to_pool(GuestRange *out, int max)
         n = add_write_range(out, max, n, nodes[i] + (uint32_t)offsetof(ChainNode04, pool_next), sizeof(uint32_t));
     return n;
 }
+
+/* 0x000E2680: set the links of a tree of nodes, a node's first child (+0x0C) and the chain
+ * of siblings (+0x10) after it, all the way down. Each child gets the node as its parent
+ * (+0x08); each sibling gets the node's own parent, and the node as its head (+0x14, kept:
+ * every sibling points at the first, not at the one before it). */
+typedef struct {
+    uint8_t  unknown_0x00[0x08];
+    uint32_t parent;            /* +0x08 */
+    uint32_t first_child;       /* +0x0C */
+    uint32_t next_sibling;      /* +0x10 */
+    uint32_t chain_head;        /* +0x14 */
+} LinkTreeNode;
+_Static_assert(offsetof(LinkTreeNode, parent) == 0x08, "LinkTreeNode layout");
+_Static_assert(offsetof(LinkTreeNode, chain_head) == 0x14, "LinkTreeNode layout");
+
+static void link_tree_fix(uint32_t node_va)
+{
+    LinkTreeNode *node = GUEST(LinkTreeNode, node_va);
+    if (node->first_child != 0) {
+        GUEST(LinkTreeNode, node->first_child)->parent = node_va;
+        link_tree_fix(node->first_child);
+    }
+    for (uint32_t sib_va = node->next_sibling; sib_va != 0; sib_va = GUEST(LinkTreeNode, sib_va)->next_sibling) {
+        LinkTreeNode *sib = GUEST(LinkTreeNode, sib_va);
+        sib->parent = node->parent;
+        sib->chain_head = node_va;
+        if (sib->first_child != 0) {
+            GUEST(LinkTreeNode, sib->first_child)->parent = sib_va;
+            link_tree_fix(sib->first_child);
+        }
+    }
+}
+
+/* thiscall, no arguments. The result register ends 0 on every path (the last thing it
+ * holds is a null child, or the result of the recursion). */
+void lists_glue_link_tree_fix(void)
+{
+    link_tree_fix(g_ecx);
+    g_eax = 0;
+    guest_return(0);
+}
+
+/* the links of every node in the tree: the node's own link words, down the whole tree */
+static int link_tree_ranges(GuestRange *out, int max, int n, uint32_t node_va)
+{
+    const LinkTreeNode *node = GUEST(const LinkTreeNode, node_va);
+    n = add_write_range(out, max, n, node_va + (uint32_t)offsetof(LinkTreeNode, parent),
+                        (uint32_t)(sizeof(LinkTreeNode) - offsetof(LinkTreeNode, parent)));
+    if (n >= 0 && node->first_child != 0)
+        n = link_tree_ranges(out, max, n, node->first_child);
+    for (uint32_t sib = node->next_sibling; sib != 0 && n >= 0; sib = GUEST(const LinkTreeNode, sib)->next_sibling) {
+        n = add_write_range(out, max, n, sib + (uint32_t)offsetof(LinkTreeNode, parent),
+                            (uint32_t)(sizeof(LinkTreeNode) - offsetof(LinkTreeNode, parent)));
+        if (n >= 0 && GUEST(const LinkTreeNode, sib)->first_child != 0)
+            n = link_tree_ranges(out, max, n, GUEST(const LinkTreeNode, sib)->first_child);
+    }
+    return n;
+}
+
+int lists_writes_link_tree_fix(GuestRange *out, int max)
+{
+    return link_tree_ranges(out, max, 0, g_ecx);
+}
+
+/* 0x000E7A30: take a chain of entries (linked by 16-bit indices through each entry's +0x34,
+ * ending at a negative index; the chain's first index is read through the first argument)
+ * and push them one by one on the front of the owner's own doubly linked list (head index
+ * at +0x0E, count at +0x0C). Each entry's payload (+0x30) is cleared, its previous link
+ * (+0x36) set to none, its next link to the old head, and the old head's previous to it.
+ * The first argument ends up holding the chain's end; the second is set to -1. Returns
+ * whether there was anything to move. */
+#define ENTRY_NONE  (-1)
+
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    uint32_t payload;            /* +0x30 */
+    int16_t  next;               /* +0x34 */
+    int16_t  previous;           /* +0x36 */
+} IndexedEntry;
+_Static_assert(sizeof(IndexedEntry) == 0x38, "IndexedEntry layout");
+_Static_assert(offsetof(IndexedEntry, next) == 0x34, "IndexedEntry layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t entries;            /* +0x04  IndexedEntry[] */
+    uint8_t  unknown_0x08[4];
+    uint16_t count;              /* +0x0C */
+    int16_t  head;               /* +0x0E */
+} IndexedEntryList;
+_Static_assert(offsetof(IndexedEntryList, entries) == 0x04, "IndexedEntryList layout");
+_Static_assert(offsetof(IndexedEntryList, count) == 0x0C, "IndexedEntryList layout");
+_Static_assert(offsetof(IndexedEntryList, head) == 0x0E, "IndexedEntryList layout");
+
+static bool entry_list_take_chain(IndexedEntryList *list, int16_t *chain, int16_t *end_marker)
+{
+    IndexedEntry *entries = GUEST(IndexedEntry, list->entries);
+    bool moved = *chain >= 0;
+
+    while (*chain >= 0) {
+        int16_t index = *chain;
+        entries = GUEST(IndexedEntry, list->entries);
+        int16_t next_in_chain = entries[index].next;
+        int16_t old_head = list->head;
+        if (old_head >= 0)
+            entries[old_head].previous = index;
+        entries = GUEST(IndexedEntry, list->entries);
+        entries[index].next = old_head;
+        entries[index].previous = ENTRY_NONE;
+        entries[index].payload = 0;
+        list->head = *chain;
+        *chain = next_in_chain;
+        list->count++;
+    }
+    if (moved)
+        *end_marker = ENTRY_NONE;
+    return moved;
+}
+
+/* thiscall, (pointer to the chain's first index, pointer to the end marker); ret 8; eax is the
+ * second pointer when anything moved, the first when not */
+void lists_glue_entry_list_take_chain(void)
+{
+    uint32_t chain_va = guest_arg(0), end_va = guest_arg(1);
+    bool moved = entry_list_take_chain(GUEST(IndexedEntryList, g_ecx), GUEST(int16_t, chain_va), GUEST(int16_t, end_va));
+    g_eax = moved ? end_va : chain_va;
+    guest_return(8);
+}
+
+int lists_writes_entry_list_take_chain(GuestRange *out, int max)
+{
+    const IndexedEntryList *list = GUEST(const IndexedEntryList, g_ecx);
+    const IndexedEntry *entries = GUEST(const IndexedEntry, list->entries);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(IndexedEntryList, count), 2 * sizeof(uint16_t));
+    n = add_write_range(out, max, n, guest_arg(0), sizeof(int16_t));
+    n = add_write_range(out, max, n, guest_arg(1), sizeof(int16_t));
+    if (list->head >= 0)
+        n = add_write_range(out, max, n, list->entries + (uint32_t)list->head * (uint32_t)sizeof(IndexedEntry)
+                                         + (uint32_t)offsetof(IndexedEntry, previous), sizeof(int16_t));
+    for (int16_t i = *GUEST(const int16_t, guest_arg(0)); i >= 0 && n >= 0; i = entries[i].next)
+        n = add_write_range(out, max, n, list->entries + (uint32_t)i * (uint32_t)sizeof(IndexedEntry)
+                                         + (uint32_t)offsetof(IndexedEntry, payload),
+                            (uint32_t)(sizeof(IndexedEntry) - offsetof(IndexedEntry, payload)));
+    return n;
+}
+
+/* 0x000D9120: sort a chain of 8-byte records by their first `passes` key bytes. The records
+ * are linked by the 16-bit index at +0x06 (0xFFFF ends a chain) and the chain starts at
+ * record 0. It is a stable radix sort, one byte per pass, byte 0 first (so the last byte
+ * ends up the most significant): each pass deals the records into 256 buckets by that byte
+ * (appending to the bucket's tail) and joins the buckets, highest byte last in the chain
+ * from the back, into one chain again. Only the link words change. Returns the first record
+ * of the sorted chain (0xFFFF for an empty one). */
+#define RECORD_CHAIN_END   0xFFFFu
+#define RADIX_BUCKETS      256
+
+typedef struct {
+    uint8_t  key[6];             /* the key bytes (a pass past byte 5 reads into the next record: kept) */
+    uint16_t next;               /* +0x06 */
+} ChainRecord;
+_Static_assert(sizeof(ChainRecord) == 8, "ChainRecord size");
+_Static_assert(offsetof(ChainRecord, next) == 6, "ChainRecord layout");
+
+static uint16_t chain_radix_sort(uint32_t records_va, uint32_t passes)
+{
+    ChainRecord *records = GUEST(ChainRecord, records_va);
+    const uint8_t *bytes = GUEST(const uint8_t, records_va);
+    uint16_t head[RADIX_BUCKETS], tail[RADIX_BUCKETS];
+    uint16_t first = 0;
+
+    for (uint32_t pass = 0; pass < passes; pass++) {
+        memset(head, 0xFF, sizeof head);
+        for (uint16_t i = first; i != RECORD_CHAIN_END; ) {
+            uint8_t key = bytes[(uint32_t)i * (uint32_t)sizeof(ChainRecord) + pass];
+            if (head[key] == RECORD_CHAIN_END)
+                head[key] = i;
+            else
+                records[tail[key]].next = i;
+            tail[key] = i;
+            i = records[i].next;
+        }
+        first = RECORD_CHAIN_END;
+        for (int key = RADIX_BUCKETS - 1; key >= 0; key--)
+            if (head[key] != RECORD_CHAIN_END) {
+                records[tail[key]].next = first;
+                first = head[key];
+                head[key] = RECORD_CHAIN_END;
+            }
+    }
+    return first;
+}
+
+/* thiscall with the pass count in dl (the compiler's own convention); no stack arguments.
+ * The result is the low half of eax; the high half is all ones (the original's leftover). */
+void lists_glue_chain_radix_sort(void)
+{
+    g_eax = 0xFFFF0000u | chain_radix_sort(g_ecx, g_edx & 0xFFu);
+    guest_return(0);
+}
+
+/* only the link words change, and only of the records on the chain from record 0: declare the
+ * records up to the highest index on it */
+int lists_writes_chain_radix_sort(GuestRange *out, int max)
+{
+    const ChainRecord *records = GUEST(const ChainRecord, g_ecx);
+    uint32_t highest = 0, steps = 0;
+    for (uint16_t i = 0; i != RECORD_CHAIN_END && steps < 0x10000u; i = records[i].next, steps++)
+        if (i > highest)
+            highest = i;
+    if (steps >= 0x10000u)
+        return -1;
+    return add_write_range(out, max, 0, g_ecx, (highest + 1u) * (uint32_t)sizeof(ChainRecord));
+}

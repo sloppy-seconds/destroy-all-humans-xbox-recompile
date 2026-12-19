@@ -1084,3 +1084,99 @@ int arrays_writes_map_insert_nonzero(GuestRange *out, int max)
     return add_write_range(out, max, n, map->entries + h * (uint32_t)sizeof(KeyValuePair),
                            sizeof(KeyValuePair));
 }
+
+/* 0x000810F0: find a key in a sorted tree map: walk down from the root, left for a smaller
+ * key (unsigned compares) and right for a bigger, until a node with the key is found. The
+ * answer is the node, or the map's end marker when the walk reaches the end of a branch or
+ * either of the two marker nodes inside the map (+0x04 and +0x18) -- or the root is empty.
+ * The answer is stored through the first argument. */
+typedef struct {
+    uint32_t left;              /* +0x00 */
+    uint32_t right;             /* +0x04 */
+    uint8_t  unknown_0x08[4];
+    uint32_t key;               /* +0x0C */
+} SortedMapNode;
+_Static_assert(offsetof(SortedMapNode, key) == 0x0C, "SortedMapNode layout");
+
+typedef struct {
+    uint32_t root;              /* +0x00 */
+    uint32_t nil_marker;        /* +0x04  the first word of a marker node */
+    uint8_t  unknown_0x08[0x10];
+    uint32_t end_marker;        /* +0x18  the first word of the end node */
+} SortedMap;
+_Static_assert(offsetof(SortedMap, nil_marker) == 0x04, "SortedMap layout");
+_Static_assert(offsetof(SortedMap, end_marker) == 0x18, "SortedMap layout");
+
+static uint32_t sorted_map_find(uint32_t map_va, uint32_t key)
+{
+    const SortedMap *map = GUEST(const SortedMap, map_va);
+    uint32_t end = map_va + (uint32_t)offsetof(SortedMap, end_marker);
+    uint32_t nil = map_va + (uint32_t)offsetof(SortedMap, nil_marker);
+    uint32_t node = map->root;
+
+    while (node != 0 && node != end && node != nil) {
+        const SortedMapNode *n = GUEST(const SortedMapNode, node);
+        if (n->key > key)
+            node = n->left;
+        else if (n->key < key)
+            node = n->right;
+        else
+            return node;
+    }
+    return end;
+}
+
+/* thiscall, (where to store the node, pointer to the key); ret 8; eax = where it stored */
+void arrays_glue_sorted_map_find(void)
+{
+    uint32_t out_va = guest_arg(0);
+    GUEST_U32(out_va) = sorted_map_find(g_ecx, GUEST_U32(guest_arg(1)));
+    g_eax = out_va;
+    guest_return(8);
+}
+
+int arrays_writes_sorted_map_find(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+}
+
+/* 0x0008A540: binary search of a sorted array of 8-byte {key, value} entries (count at +0x04,
+ * entries at +0x0C) for a key (unsigned compares, the key read through the second argument).
+ * The entry's address, or the address just past the last entry when the key is absent, is
+ * stored through the first argument. */
+typedef struct { uint32_t key; uint32_t value; } SortedPair;
+
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    int32_t  count;              /* +0x04 */
+    uint8_t  unknown_0x08[4];
+    uint32_t pairs;              /* +0x0C  SortedPair[count] */
+} SortedPairArray;
+_Static_assert(offsetof(SortedPairArray, count) == 0x04, "SortedPairArray layout");
+_Static_assert(offsetof(SortedPairArray, pairs) == 0x0C, "SortedPairArray layout");
+
+static uint32_t sorted_pairs_find(const SortedPairArray *a, uint32_t key)
+{
+    const SortedPair *pairs = GUEST(const SortedPair, a->pairs);
+    int32_t low = 0, high = a->count - 1;
+
+    while (low <= high) {
+        int32_t mid = (low + high) / 2;          /* truncates toward zero, as the original does */
+        if (pairs[mid].key > key)
+            high = mid - 1;
+        else if (pairs[mid].key < key)
+            low = mid + 1;
+        else
+            return a->pairs + (uint32_t)mid * (uint32_t)sizeof(SortedPair);
+    }
+    return a->pairs + (uint32_t)a->count * (uint32_t)sizeof(SortedPair);
+}
+
+/* thiscall, (where to store the entry's address, pointer to the key); ret 8; eax = where it stored */
+void arrays_glue_sorted_pairs_find(void)
+{
+    uint32_t out_va = guest_arg(0);
+    GUEST_U32(out_va) = sorted_pairs_find(GUEST(const SortedPairArray, g_ecx), GUEST_U32(guest_arg(1)));
+    g_eax = out_va;
+    guest_return(8);
+}

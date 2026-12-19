@@ -1657,3 +1657,59 @@ int small_writes_seven_dwords_clear(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(SevenDwords));
 }
+
+/* 0x00163D30: take a value (stored at +0x20) and mark the object as having one (+0x24 = 1).
+ * Unless the object is already marked converted (+0x10 is 0xFF), the four dwords at the start
+ * are then byte-swapped (big-endian to little-endian, or back), and the object is marked
+ * converted. Returns whether it swapped, and the last dword's swapped value. */
+#define RECORD_CONVERTED 0xFFu
+#define RECORD_SWAP_WORDS 4
+
+typedef struct {
+    uint32_t words[RECORD_SWAP_WORDS];   /* +0x00 */
+    uint32_t converted;                  /* +0x10 */
+    uint8_t  unknown_0x14[0x0C];
+    uint32_t value;                      /* +0x20 */
+    uint32_t has_value;                  /* +0x24 */
+} ByteSwapRecord;
+_Static_assert(offsetof(ByteSwapRecord, converted) == 0x10, "ByteSwapRecord layout");
+_Static_assert(offsetof(ByteSwapRecord, value) == 0x20, "ByteSwapRecord layout");
+_Static_assert(offsetof(ByteSwapRecord, has_value) == 0x24, "ByteSwapRecord layout");
+
+static uint32_t swap_bytes_32(uint32_t v)
+{
+    return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+}
+
+static bool byte_swap_record_convert(ByteSwapRecord *r, uint32_t value, uint32_t *last_swapped)
+{
+    r->value = value;
+    r->has_value = 1;
+    if (r->converted == RECORD_CONVERTED)
+        return false;
+    for (int i = 0; i < RECORD_SWAP_WORDS; i++) {
+        *last_swapped = swap_bytes_32(r->words[i]);
+        r->words[i] = *last_swapped;
+    }
+    r->converted = RECORD_CONVERTED;
+    return true;
+}
+
+/* thiscall, (value); ret 4. The original swaps through its own argument slot (kept): when it
+ * swaps, that slot ends holding the last swapped dword, and so does the result register; when
+ * it does not, the result register holds the converted marker. */
+void small_glue_byte_swap_record_convert(void)
+{
+    uint32_t last = 0;
+    bool swapped = byte_swap_record_convert(GUEST(ByteSwapRecord, g_ecx), guest_arg(0), &last);
+    if (swapped)
+        GUEST_U32(g_esp + 4u) = last;
+    g_eax = swapped ? last : RECORD_CONVERTED;
+    guest_return(4);
+}
+
+int small_writes_byte_swap_record_convert(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(ByteSwapRecord));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+}

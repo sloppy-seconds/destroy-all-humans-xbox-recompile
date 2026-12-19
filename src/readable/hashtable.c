@@ -242,3 +242,123 @@ void hash_glue_contains(void)
     g_eax = (g_eax & ~0xFFu) | (found ? 1u : 0u);
     guest_return(4);
 }
+
+/* 0x001139E0: remove a key from the hash table that sits at +0x0C of an object (its class
+ * is not known yet): find the key's entry, and release the slot it is in (0x000909C0, in
+ * containers.c). The slot is the entry's index, counted in 8-byte entries from the start of
+ * the entries array. Returns what the release returns. A key that is absent makes hash_find
+ * answer its end marker, and the slot index then comes out of that: not guarded (kept). */
+#define SLOT_TABLE_RELEASE_VA 0x000909C0u
+
+typedef struct {
+    int32_t  mask;
+    uint32_t entries;           /* -> HashEntry[mask + 1] */
+    uint32_t states;            /* -> uint32_t[mask + 1] */
+    uint32_t used;              /* +0x0C  how many slots are in use */
+} CountedHashTable;
+
+typedef struct {
+    uint8_t          unknown_0x00[0x0C];
+    CountedHashTable table;     /* +0x0C */
+} CountedTableOwner;
+_Static_assert(offsetof(CountedTableOwner, table) == 0x0C, "CountedTableOwner layout");
+
+static int32_t counted_table_slot_of(const CountedHashTable *t, uint32_t key)
+{
+    return (int32_t)(hash_find((const HashTable *)t, key) - t->entries) >> 3;   /* signed: sar */
+}
+
+static uint32_t counted_table_erase(uint32_t self, uint32_t key)
+{
+    uint32_t table_va = self + (uint32_t)offsetof(CountedTableOwner, table);
+    uint32_t slot = (uint32_t)counted_table_slot_of(GUEST(const CountedHashTable, table_va), key);
+    return guest_thiscall(SLOT_TABLE_RELEASE_VA, table_va, 1, &slot);
+}
+
+/* thiscall, (key by value); ret 4; eax = the release's result */
+void hash_glue_counted_table_erase(void)
+{
+    g_eax = counted_table_erase(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int hash_writes_counted_table_erase(GuestRange *out, int max)
+{
+    const CountedHashTable *t = &GUEST(const CountedTableOwner, g_ecx)->table;
+    uint32_t used_va = g_ecx + (uint32_t)(offsetof(CountedTableOwner, table) + offsetof(CountedHashTable, used));
+    int32_t slot = counted_table_slot_of(t, guest_arg(0));
+    int n = add_write_range(out, max, 0, used_va, sizeof t->used);
+    if (slot < 0 || slot > t->mask)
+        return -1;                       /* an absent key: the release goes off the table */
+    /* the release clears this slot and the deleted run before it: any of the states */
+    return add_write_range(out, max, n, t->states, sizeof(uint32_t) * ((uint32_t)t->mask + 1u));
+}
+
+/* 0x00115D00: the value stored under a key in a hash table (the same layout as hash_find's),
+ * or 0 when there is none. Unlike hash_find it does not stop at a never-used slot: it looks
+ * at every slot of the probe run (kept), and only an in-use slot with the key counts. */
+static uint32_t hash_value_full_probe(const HashTable *table, uint32_t key)
+{
+    const uint32_t *states = GUEST(const uint32_t, table->states);
+    const HashEntry *entries = GUEST(const HashEntry, table->entries);
+    uint32_t slot = key & (uint32_t)table->mask;
+
+    for (int32_t probes = 0; table->mask >= 0 && probes <= table->mask; probes++) {
+        if (states[slot] == SLOT_IN_USE && entries[slot].key == key)
+            return entries[slot].value;
+        slot = (slot + 1) & (uint32_t)table->mask;
+    }
+    return 0;
+}
+
+/* thiscall, (pointer to the key); ret 4; eax = the value or 0 */
+void hash_glue_value_full_probe(void)
+{
+    g_eax = hash_value_full_probe(GUEST(const HashTable, g_ecx), GUEST_U32(guest_arg(0)));
+    guest_return(4);
+}
+
+/* 0x00113970: hand out the next key in [first, last] that the hash table at +0x0C does not
+ * hold, searching from the cursor (+0x08) with wrap-around from last to first. The cursor is
+ * first clamped into the range, and is left one past the key handed out. Never returns when
+ * every key of the range is taken (kept). */
+typedef struct {
+    int32_t   first;            /* +0x00 */
+    int32_t   last;             /* +0x04 */
+    int32_t   cursor;           /* +0x08 */
+    HashTable taken;            /* +0x0C */
+} KeyAllocator;
+_Static_assert(offsetof(KeyAllocator, cursor) == 0x08, "KeyAllocator layout");
+_Static_assert(offsetof(KeyAllocator, taken) == 0x0C, "KeyAllocator layout");
+
+static int32_t key_allocator_next(KeyAllocator *a)
+{
+    const int32_t first = a->first, last = a->last;
+    int32_t key = first < a->cursor ? a->cursor : first;
+    bool found = false;
+    int32_t result = -1;
+
+    if (key > last)
+        key = last;
+    a->cursor = key;
+    while (!found) {
+        if (hash_find(&a->taken, (uint32_t)a->cursor) == HASH_NOT_FOUND) {
+            result = a->cursor;
+            found = true;
+        }
+        a->cursor = a->cursor == last ? first : a->cursor + 1;
+    }
+    return result;
+}
+
+/* thiscall, no arguments; eax = the key */
+void hash_glue_key_allocator_next(void)
+{
+    g_eax = (uint32_t)key_allocator_next(GUEST(KeyAllocator, g_ecx));
+    guest_return(0);
+}
+
+int hash_writes_key_allocator_next(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(KeyAllocator, cursor), sizeof(int32_t));
+}

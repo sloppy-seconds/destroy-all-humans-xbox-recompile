@@ -304,3 +304,43 @@ int handles_writes_slot_2789b0_claim(GuestRange *out, int max)
     n = add_write_range(out, max, 0, g_ecx, 4);
     return add_write_range(out, max, n, SLOT_GENERATION_VA, 4);
 }
+
+/* 0x000E6340: the two words (+0x08, +0x0C) of the object a handle names, written to two
+ * outputs. A negative handle (kept: only the sign is tested, not the issued bit) names
+ * nothing: both outputs are zeroed. Returns whether the handle named an object. */
+typedef struct {
+    uint8_t  unknown_0x00[0x08];
+    uint32_t first;             /* +0x08 */
+    uint32_t second;            /* +0x0C */
+} HandleSpan;
+_Static_assert(offsetof(HandleSpan, first) == 0x08, "HandleSpan layout");
+_Static_assert(offsetof(HandleSpan, second) == 0x0C, "HandleSpan layout");
+
+static bool handle_object_span(int16_t h, uint32_t *first, uint32_t *second)
+{
+    if (h < 0) {
+        *first = 0;
+        *second = 0;
+        return false;
+    }
+    const HandleSpan *span = GUEST(const HandleSpan, GUEST(const HandleEntry, HANDLE_TABLE_VA)[h].object);
+    *first = span->first;
+    *second = span->second;
+    return true;
+}
+
+/* 16-bit handle in cx, first output (guest address) in edx, second output as the one
+ * argument; ret 4. eax: the second word, or the second output's address for a negative handle. */
+void handles_glue_handle_object_span(void)
+{
+    uint32_t second_va = guest_arg(0);
+    bool named = handle_object_span((int16_t)(g_ecx & 0xFFFFu), GUEST(uint32_t, g_edx), GUEST(uint32_t, second_va));
+    g_eax = named ? *GUEST(uint32_t, second_va) : second_va;
+    guest_return(4);
+}
+
+int handles_writes_handle_object_span(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_edx, sizeof(uint32_t));
+    return add_write_range(out, max, n, guest_arg(0), sizeof(uint32_t));
+}

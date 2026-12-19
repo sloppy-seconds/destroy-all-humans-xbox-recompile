@@ -1620,3 +1620,226 @@ int objects_writes_value_commit_or_release(GuestRange *out, int max)
                             sizeof(uint16_t));
     return n;
 }
+
+/* 0x00021E10: a group of nodes: the group's own node takes the 0x20 flag off (when the
+ * argument is nonzero and the node has it) or puts it on (when the argument is zero and it
+ * does not), noting the change in the group's flags (+0x4C, bit 3). Then, whatever the
+ * argument, every member node gets the 0x20 flag (kept). Returns how many members it
+ * visited: the member count, or 0 when it is not above zero. */
+#define NODE_FLAG_20          0x20u
+#define GROUP_FLAG_CHANGED    0x08u
+
+typedef struct {
+    uint32_t node;               /* +0x00  TreeNode * */
+    uint8_t  unknown_0x04[0x14];
+    int32_t  member_count;       /* +0x18 */
+    uint8_t  unknown_0x1C[0x04];
+    uint32_t members;            /* +0x20  TreeNode *[member_count] */
+    uint8_t  unknown_0x24[0x28];
+    uint32_t flags;              /* +0x4C */
+} NodeGroup;
+_Static_assert(offsetof(NodeGroup, member_count) == 0x18, "NodeGroup layout");
+_Static_assert(offsetof(NodeGroup, members) == 0x20, "NodeGroup layout");
+_Static_assert(offsetof(NodeGroup, flags) == 0x4C, "NodeGroup layout");
+
+static int32_t node_group_set_flag20(NodeGroup *g, bool clear)
+{
+    TreeNode *node = GUEST(TreeNode, g->node);
+    int32_t i;
+    if (clear ? (node->flags & NODE_FLAG_20) : !(node->flags & NODE_FLAG_20)) {
+        node->flags = clear ? node->flags & ~NODE_FLAG_20 : node->flags | NODE_FLAG_20;
+        g->flags |= GROUP_FLAG_CHANGED;
+    }
+    for (i = 0; i < g->member_count; i++)
+        GUEST(TreeNode, GUEST(const uint32_t, g->members)[i])->flags |= NODE_FLAG_20;
+    return i;
+}
+
+/* thiscall, (byte: nonzero clears the flag); ret 4; eax = members visited */
+void objects_glue_node_group_set_flag20(void)
+{
+    g_eax = (uint32_t)node_group_set_flag20(GUEST(NodeGroup, g_ecx), (guest_arg(0) & 0xFFu) != 0);
+    guest_return(4);
+}
+
+int objects_writes_node_group_set_flag20(GuestRange *out, int max)
+{
+    const NodeGroup *g = GUEST(const NodeGroup, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(NodeGroup, flags), sizeof g->flags);
+    n = add_write_range(out, max, n, g->node + (uint32_t)offsetof(TreeNode, flags), sizeof(uint32_t));
+    for (int32_t i = 0; i < g->member_count && n >= 0; i++)
+        n = add_write_range(out, max, n, GUEST(const uint32_t, g->members)[i] + (uint32_t)offsetof(TreeNode, flags),
+                            sizeof(uint32_t));
+    return n;
+}
+
+/* 0x000CB2C0: is the object backed by something in the big sink object (the global at
+ * 0x002745B4, see animation.c)? Objects of kind 1 or 10 are looked up by their key (+0x04)
+ * among the sink's 256 keys (find_in_table_2c04), and answer whether the sink's slot for
+ * that index (the table at +0x3404) is set. A kind 7 object does the same when the object
+ * at +0x20 is of kind 1 or 10, but when its key is not found answers from its own +0x58.
+ * Any other kind says no. For kinds 1 and 10 a key that is not found is not checked: the
+ * slot before the table is read (kept). */
+#define SINK_GLOBAL_VA        0x002745B4u
+#define KIND_PLAIN_A          1u
+#define KIND_PLAIN_B          10u
+#define KIND_WRAPPED          7u
+
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t key;                /* +0x04 */
+    uint8_t  unknown_0x08[8];
+    uint32_t kind;               /* +0x10 */
+    uint8_t  unknown_0x14[0x0C];
+    uint32_t inner;              /* +0x20  KindedObject * */
+    uint8_t  unknown_0x24[0x34];
+    uint32_t backing;            /* +0x58 */
+} KindedObject;
+_Static_assert(offsetof(KindedObject, key) == 0x04, "KindedObject layout");
+_Static_assert(offsetof(KindedObject, kind) == 0x10, "KindedObject layout");
+_Static_assert(offsetof(KindedObject, inner) == 0x20, "KindedObject layout");
+_Static_assert(offsetof(KindedObject, backing) == 0x58, "KindedObject layout");
+
+/* the sink's slot table, with the dword before it (reached by an index of -1) */
+typedef struct {
+    uint8_t  unknown_0x00[0x3400];
+    uint32_t slot_with_minus_one[1 + 256];   /* [0] is the dword before slot 0 */
+} SinkSlots;
+_Static_assert(offsetof(SinkSlots, slot_with_minus_one) == 0x3400, "SinkSlots layout");
+
+static bool kind_is_plain(uint32_t kind) { return kind == KIND_PLAIN_A || kind == KIND_PLAIN_B; }
+
+static bool object_has_sink_slot(const KindedObject *o)
+{
+    const Table2C04 *sink = GUEST(const Table2C04, GUEST_U32(SINK_GLOBAL_VA));
+    bool wrapped = o->kind == KIND_WRAPPED;
+    int32_t index;
+
+    if (wrapped ? !kind_is_plain(GUEST(const KindedObject, o->inner)->kind) : !kind_is_plain(o->kind))
+        return false;
+    index = find_in_table_2c04(sink, o->key);
+    if (wrapped && index == -1)
+        return o->backing != 0;
+    return GUEST(const SinkSlots, GUEST_U32(SINK_GLOBAL_VA))->slot_with_minus_one[index + 1] != 0;
+}
+
+/* thiscall, no arguments; al = the answer (callers test al only; the rest of eax is the table
+ * index or the kind the original leaves behind) */
+void objects_glue_object_has_sink_slot(void)
+{
+    bool has = object_has_sink_slot(GUEST(const KindedObject, g_ecx));
+    g_eax = (g_eax & ~0xFFu) | (has ? 1u : 0u);
+    guest_return(0);
+}
+
+/* 0x000F2C30: collect the objects in a rectangle of a grid. The grid has a cell array (16-bit
+ * indices, row by row, 0xFFFF for an empty cell) and, per cell, a chain of links that hold
+ * an object each. The rectangle is [x0, x1) by [y0, y1) (cell coordinates at +0x24..+0x30).
+ * Every object met that does not yet carry flag 8 is appended to the output array, up to a
+ * capacity, and flagged, so each is collected once. The count is stored through the second
+ * argument; the walk stops where the output is full. The original keeps its column counter
+ * in that argument's stack slot (kept: the glue leaves the last one there). Returns whether
+ * the rectangle had any rows (and so used the counter). */
+#define OBJECT_COLLECTED_FLAG  0x08u
+#define GRID_CELL_EMPTY        0xFFFFu
+
+typedef struct {
+    uint16_t next;               /* +0x00  index of the next link in the cell, or 0xFFFF */
+    uint8_t  unknown_0x02[6];
+    uint32_t object;             /* +0x08  TreeNode * */
+} GridLink;
+_Static_assert(sizeof(GridLink) == 12, "GridLink size");
+_Static_assert(offsetof(GridLink, object) == 0x08, "GridLink layout");
+
+typedef struct {
+    uint32_t links;              /* +0x00  GridLink[] */
+    uint32_t cells;              /* +0x04  uint16_t[] */
+    int32_t  width;              /* +0x08  cells per row */
+    uint8_t  unknown_0x0C[0x18];
+    int32_t  x0;                 /* +0x24 */
+    int32_t  y0;                 /* +0x28 */
+    int32_t  x1;                 /* +0x2C */
+    int32_t  y1;                 /* +0x30 */
+} ObjectGrid;
+_Static_assert(offsetof(ObjectGrid, width) == 0x08, "ObjectGrid layout");
+_Static_assert(offsetof(ObjectGrid, x0) == 0x24, "ObjectGrid layout");
+_Static_assert(offsetof(ObjectGrid, y1) == 0x30, "ObjectGrid layout");
+
+/* false: the collection stopped because the output was full */
+static bool grid_cell_collect(const ObjectGrid *g, uint16_t first, uint32_t *objects, int32_t *count, int32_t capacity)
+{
+    uint16_t link_index = first;
+    do {
+        const GridLink *link = GUEST(const GridLink, g->links) + link_index;
+        TreeNode *object = GUEST(TreeNode, link->object);
+        link_index = link->next;
+        if (!(object->flags & OBJECT_COLLECTED_FLAG)) {
+            if (*count >= capacity)
+                return false;
+            objects[*count] = link->object;
+            object->flags |= OBJECT_COLLECTED_FLAG;
+            ++*count;
+        }
+    } while (link_index != GRID_CELL_EMPTY);
+    return true;
+}
+
+static bool grid_collect_objects(const ObjectGrid *g, uint32_t *objects, int32_t *count, int32_t capacity,
+                                 int32_t *column)
+{
+    *count = 0;
+    if (!(g->y0 < g->y1))
+        return false;
+    for (int32_t y = g->y0; y < g->y1; y++) {
+        int32_t x = g->x0;
+        *column = x;
+        while (x < g->x1) {
+            uint16_t cell = GUEST(const uint16_t, g->cells)[g->width * y + x];
+            if (cell != GRID_CELL_EMPTY && !grid_cell_collect(g, cell, objects, count, capacity))
+                return true;
+            x++;
+            *column = x;
+        }
+    }
+    return true;
+}
+
+/* thiscall, (output array, pointer to the count, capacity); ret 12. The result register is
+ * whatever the walk leaves in it and no caller reads it: not compared (the row is RET_VOID). */
+void objects_glue_grid_collect_objects(void)
+{
+    int32_t column = 0;
+    bool ran = grid_collect_objects(GUEST(const ObjectGrid, g_ecx), GUEST(uint32_t, guest_arg(0)),
+                                    GUEST(int32_t, guest_arg(1)), (int32_t)guest_arg(2), &column);
+    if (ran)
+        GUEST_U32(g_esp + 8u) = (uint32_t)column;
+    guest_return(12);
+}
+
+int objects_writes_grid_collect_objects(GuestRange *out, int max)
+{
+    const ObjectGrid *g = GUEST(const ObjectGrid, g_ecx);
+    uint32_t seen[READABLE_MAX_RANGES];
+    int found = 0, n = add_write_range(out, max, 0, guest_arg(1), sizeof(int32_t));
+    n = add_write_range(out, max, n, g_esp + 8u, sizeof(uint32_t));       /* the column counter's slot */
+    for (int32_t y = g->y0; y < g->y1 && n >= 0; y++)
+        for (int32_t x = g->x0; x < g->x1 && n >= 0; x++) {
+            uint16_t link_index = GUEST(const uint16_t, g->cells)[g->width * y + x];
+            while (link_index != GRID_CELL_EMPTY && found < (int32_t)guest_arg(2)) {
+                const GridLink *link = GUEST(const GridLink, g->links) + link_index;
+                bool known = (GUEST(const TreeNode, link->object)->flags & OBJECT_COLLECTED_FLAG) != 0;
+                for (int i = 0; i < found; i++)
+                    known = known || seen[i] == link->object;
+                if (!known) {
+                    if (found >= (int)(sizeof seen / sizeof seen[0]))
+                        return -1;
+                    seen[found++] = link->object;
+                }
+                link_index = link->next;
+            }
+        }
+    n = add_write_range(out, max, n, guest_arg(0), (uint32_t)found * (uint32_t)sizeof(uint32_t));
+    for (int i = 0; i < found && n >= 0; i++)
+        n = add_write_range(out, max, n, seen[i] + (uint32_t)offsetof(TreeNode, flags), sizeof(uint32_t));
+    return n;
+}

@@ -227,10 +227,22 @@ uint32_t highest_bit(uint32_t v);   /* small.c, 0x000DA190 */
 
 typedef struct { uint32_t va, len; } GuestRange;
 
-/* The most ranges a writes() function may declare for one call (shadow keeps a
- * snapshot of each, of at most 512 bytes: 32 KB a call). A call declaring more
- * returns -1 and is not compared (counted as skipped). */
-#define READABLE_MAX_RANGES 64
+/* The most ranges a writes() function may declare for one call, and the most bytes
+ * they may cover together (shadow snapshots them into one pool: many small ranges, a
+ * word in each of 300 list members, fit as well as 64 whole 512-byte blocks). A call
+ * declaring more ranges returns -1, more bytes is refused by the harness: either way
+ * it is not compared (counted as skipped). */
+#define READABLE_MAX_RANGES 512
+#define READABLE_SNAP_BYTES (64u * 512u)
+
+/* The bytes a set of ranges covers (what READABLE_SNAP_BYTES bounds). */
+static inline uint32_t guest_ranges_bytes(const GuestRange *r, int n)
+{
+    uint32_t total = 0;
+    for (int k = 0; k < n; k++)
+        total += r[k].len;
+    return total;
+}
 
 /* The title's shared float constants in .rdata (tools/read_va.py shows them):
  * read them from the image, as the original does, rather than writing the literal. */

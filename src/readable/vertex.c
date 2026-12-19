@@ -184,3 +184,31 @@ void vertex_glue_vertex_part2_end(void)
     g_eax = vertex_part2_end(GUEST(VertexFormat, g_ecx));
     guest_return(0);
 }
+
+/* 0x0010DCC0: store the dword at `value_va` into a format's data (the "one" field: it sits after the
+ * format's first two parts, which the flags say are there) when the format has the
+ * field. Returns whether it stored. */
+static bool format_set_one(const FormatBlock *b, uint32_t value_va)
+{
+    if (!(b->flags & FORMAT_HAS_ONE))
+        return false;
+    *GUEST(uint32_t, b->data + vertex_parts_size(b->flags, 2)) = *GUEST(const uint32_t, value_va);   /* part sizes: 4 and 16 */
+    return true;
+}
+
+/* thiscall, one argument (pointer to the dword to store); ret 4. eax is left as the
+ * original has it: the data pointer when it stored, the flags word when not. */
+void vertex_glue_format_set_one(void)
+{
+    const FormatBlock *b = GUEST(const FormatBlock, g_ecx);
+    bool stored = format_set_one(b, guest_arg(0));
+    g_eax = stored ? b->data : b->flags;
+    guest_return(4);
+}
+
+int vertex_writes_format_set_one(GuestRange *out, int max)
+{
+    const FormatBlock *b = GUEST(const FormatBlock, g_ecx);
+    /* the field is at most 4 + 16 bytes into the data, and a dword wide */
+    return add_write_range(out, max, 0, b->data, 0x20);
+}

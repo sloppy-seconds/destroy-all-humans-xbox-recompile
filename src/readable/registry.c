@@ -1842,6 +1842,26 @@ void sub_00111AF0(void); void objects_glue_optional_record_copy(void); int objec
 void sub_0003BF50(void); void objects_glue_value_commit_or_release(void); int objects_writes_value_commit_or_release(GuestRange *, int);
 void sub_000E31B0(void); void hash_glue_contains(void); int hash_writes_none(GuestRange *, int);
 void sub_0010DB30(void); void vertex_glue_vertex_part2_end(void); int objects_writes_none(GuestRange *, int);
+void sub_0010DCC0(void); void vertex_glue_format_set_one(void); int vertex_writes_format_set_one(GuestRange *, int);
+void sub_000E6340(void); void handles_glue_handle_object_span(void); int handles_writes_handle_object_span(GuestRange *, int);
+void sub_000C83B0(void); void matrix_glue_solid_properties_block_reset(void); int matrix_writes_solid_properties_block_reset(GuestRange *, int);
+void sub_001139E0(void); void hash_glue_counted_table_erase(void); int hash_writes_counted_table_erase(GuestRange *, int);
+void sub_000E2680(void); void lists_glue_link_tree_fix(void); int lists_writes_link_tree_fix(GuestRange *, int);
+void sub_00021E10(void); void objects_glue_node_group_set_flag20(void); int objects_writes_node_group_set_flag20(GuestRange *, int);
+void sub_00115D00(void); void hash_glue_value_full_probe(void); int hash_writes_none(GuestRange *, int);
+void sub_000810F0(void); void arrays_glue_sorted_map_find(void); int arrays_writes_sorted_map_find(GuestRange *, int);
+void sub_000F9300(void); void containers_glue_pair_set_add_subtree(void); int containers_writes_pair_set_add_subtree(GuestRange *, int);
+void sub_0012AD10(void); void containers_glue_node_first_attribute(void); int small_writes_none(GuestRange *, int);
+void sub_000EBCC0(void); void containers_glue_slot_group_reset(void); int containers_writes_slot_group_reset(GuestRange *, int);
+void sub_000CB2C0(void); void objects_glue_object_has_sink_slot(void); int objects_writes_none(GuestRange *, int);
+void sub_000E7A30(void); void lists_glue_entry_list_take_chain(void); int lists_writes_entry_list_take_chain(GuestRange *, int);
+void sub_00113970(void); void hash_glue_key_allocator_next(void); int hash_writes_key_allocator_next(GuestRange *, int);
+void sub_0008A540(void); void arrays_glue_sorted_pairs_find(void); int arrays_writes_sorted_map_find(GuestRange *, int);
+void sub_000C2A70(void); void matrix_glue_rotated_body_accumulate(void); int matrix_writes_rotated_body_accumulate(GuestRange *, int);
+void sub_00163D30(void); void small_glue_byte_swap_record_convert(void); int small_writes_byte_swap_record_convert(GuestRange *, int);
+void sub_000F2C30(void); void objects_glue_grid_collect_objects(void); int objects_writes_grid_collect_objects(GuestRange *, int);
+void sub_000D9120(void); void lists_glue_chain_radix_sort(void); int lists_writes_chain_radix_sort(GuestRange *, int);
+void sub_001720E0(void); void matrix_glue_point_plane_from_points(void); int matrix_writes_point_plane_from_points(GuestRange *, int);
 
 static const ReadableRoutine k_routines[] = {
     { 0x000D54A0u, "string_crc",         sub_000D54A0, strcrc_glue,             RET_INT,  strcrc_writes },
@@ -2726,12 +2746,35 @@ static const ReadableRoutine k_routines[] = {
     { 0x0003BF50u, "value_commit_or_release", sub_0003BF50, objects_glue_value_commit_or_release, RET_INT, objects_writes_value_commit_or_release },
     { 0x000E31B0u, "hash_contains", sub_000E31B0, hash_glue_contains, RET_AL, hash_writes_none },
     { 0x0010DB30u, "vertex_part2_end", sub_0010DB30, vertex_glue_vertex_part2_end, RET_INT, objects_writes_none },
+    { 0x0010DCC0u, "format_set_one", sub_0010DCC0, vertex_glue_format_set_one, RET_INT, vertex_writes_format_set_one },
+    { 0x000E6340u, "handle_object_span", sub_000E6340, handles_glue_handle_object_span, RET_INT, handles_writes_handle_object_span },
+    { 0x000C83B0u, "solid_properties_block_reset", sub_000C83B0, matrix_glue_solid_properties_block_reset, RET_INT, matrix_writes_solid_properties_block_reset },
+    { 0x001139E0u, "counted_table_erase", sub_001139E0, hash_glue_counted_table_erase, RET_INT, hash_writes_counted_table_erase },
+    { 0x000E2680u, "link_tree_fix", sub_000E2680, lists_glue_link_tree_fix, RET_INT, lists_writes_link_tree_fix },
+    { 0x00021E10u, "node_group_set_flag20", sub_00021E10, objects_glue_node_group_set_flag20, RET_INT, objects_writes_node_group_set_flag20 },
+    { 0x00115D00u, "hash_value_full_probe", sub_00115D00, hash_glue_value_full_probe, RET_INT, hash_writes_none },
+    { 0x000810F0u, "sorted_map_find", sub_000810F0, arrays_glue_sorted_map_find, RET_INT, arrays_writes_sorted_map_find },
+    { 0x000F9300u, "pair_set_add_subtree", sub_000F9300, containers_glue_pair_set_add_subtree, RET_VOID, containers_writes_pair_set_add_subtree },
+    { 0x0012AD10u, "node_first_attribute", sub_0012AD10, containers_glue_node_first_attribute, RET_INT, small_writes_none },
+    { 0x000EBCC0u, "slot_group_reset", sub_000EBCC0, containers_glue_slot_group_reset, RET_INT, containers_writes_slot_group_reset },
+    { 0x000CB2C0u, "object_has_sink_slot", sub_000CB2C0, objects_glue_object_has_sink_slot, RET_AL, objects_writes_none },
+    { 0x000E7A30u, "entry_list_take_chain", sub_000E7A30, lists_glue_entry_list_take_chain, RET_INT, lists_writes_entry_list_take_chain },
+    { 0x00113970u, "key_allocator_next", sub_00113970, hash_glue_key_allocator_next, RET_INT, hash_writes_key_allocator_next },
+    { 0x0008A540u, "sorted_pairs_find", sub_0008A540, arrays_glue_sorted_pairs_find, RET_INT, arrays_writes_sorted_map_find },
+    { 0x000C2A70u, "rotated_body_accumulate", sub_000C2A70, matrix_glue_rotated_body_accumulate, RET_INT, matrix_writes_rotated_body_accumulate },
+    { 0x00163D30u, "byte_swap_record_convert", sub_00163D30, small_glue_byte_swap_record_convert, RET_INT, small_writes_byte_swap_record_convert },
+    { 0x000F2C30u, "grid_collect_objects", sub_000F2C30, objects_glue_grid_collect_objects, RET_VOID, objects_writes_grid_collect_objects },
+    { 0x000D9120u, "chain_radix_sort", sub_000D9120, lists_glue_chain_radix_sort, RET_INT, lists_writes_chain_radix_sort },
+    { 0x001720E0u, "point_plane_from_points", sub_001720E0, matrix_glue_point_plane_from_points, RET_VOID, matrix_writes_point_plane_from_points },
 };
 #define N_ROUTINES ((int)(sizeof k_routines / sizeof k_routines[0]))
 
 typedef struct {
     unsigned long long calls, mismatches;
     unsigned long long skipped;  /* run as the original only: too deep or too large to snapshot */
+    unsigned long long nested;   /* too deep, but inside a compared call of the same routine,
+                                    whose readable run did this part by plain recursion and
+                                    whose compare covers it: not skipped */
     unsigned logged;
 } Stats;
 static Stats s_stats[N_ROUTINES];
@@ -2778,24 +2821,41 @@ static void regs_load(const Regs *r)
 #define STACK_ARGS 64          /* bytes above the return address compared */
 #define SHADOW_DEPTH 8         /* nested compared calls per thread */
 
+/* The declared ranges and their bytes, packed one after another in a pool. */
 typedef struct {
     GuestRange r[MAX_RANGES];
+    uint32_t off[MAX_RANGES];
     int n;
-    uint8_t bytes[MAX_RANGES][SNAP_BYTES];
+    uint8_t pool[READABLE_SNAP_BYTES + STACK_ARGS];
 } Snap;
+
+/* Lay the ranges out in the pool; 0 when they do not fit. */
+static int snap_layout(Snap *s)
+{
+    uint32_t used = 0;
+    for (int i = 0; i < s->n; i++) {
+        if (used + s->r[i].len > sizeof s->pool)
+            return 0;
+        s->off[i] = used;
+        used += s->r[i].len;
+    }
+    return 1;
+}
+
+static uint8_t *snap_bytes(Snap *s, int i) { return s->pool + s->off[i]; }
 
 static void snap_take(Snap *s)
 {
     int i;
     for (i = 0; i < s->n; i++)
-        memcpy(s->bytes[i], GUEST(uint8_t, s->r[i].va), s->r[i].len);
+        memcpy(snap_bytes(s, i), GUEST(uint8_t, s->r[i].va), s->r[i].len);
 }
 
-static void snap_put(const Snap *s)
+static void snap_put(Snap *s)
 {
     int i;
     for (i = 0; i < s->n; i++)
-        memcpy(GUEST(uint8_t, s->r[i].va), s->bytes[i], s->r[i].len);
+        memcpy(GUEST(uint8_t, s->r[i].va), snap_bytes(s, i), s->r[i].len);
 }
 
 static int routine_index(uint32_t va)
@@ -2833,12 +2893,12 @@ static void print_summary(const char *when)
     pthread_mutex_lock(&s_mu);
     for (i = 0; i < N_ROUTINES; i++) {
         if (!s_enabled[i]) continue;
-        fprintf(stderr, "[READABLE] %s %-20s 0x%08X calls=%llu mismatches=%llu mode=%s skipped=%llu\n",
+        fprintf(stderr, "[READABLE] %s %-20s 0x%08X calls=%llu mismatches=%llu mode=%s skipped=%llu nested=%llu\n",
                 when, k_routines[i].name, k_routines[i].va, s_stats[i].calls,
                 s_stats[i].mismatches,
                 s_mode == MODE_SHADOW ? "shadow" : s_mode == MODE_SHADOW_ALL ? "shadow-all"
                 : s_mode == MODE_TRACE ? "trace" : s_mode == MODE_ON ? "on" : "off",
-                s_stats[i].skipped);
+                s_stats[i].skipped, s_stats[i].nested);
     }
     pthread_mutex_unlock(&s_mu);
 }
@@ -3111,17 +3171,22 @@ static void shadow_call(int i)
      * Large, so per-thread storage rather than the host stack. */
     static __thread Snap s_pre[SHADOW_DEPTH], s_after[SHADOW_DEPTH];
     static __thread int s_depth;
-    int k, bad = 0, bad_reported = 0;
+    static __thread int s_open[SHADOW_DEPTH];   /* the routine compared at each level */
+    int k, bad = 0, bad_reported = 0, recursive = 0;
     char what[64] = "";
     uint32_t at = 0;
 
     if (s_depth >= SHADOW_DEPTH) {           /* too deep: run the reference only */
+        for (k = 0; k < s_depth; k++)
+            recursive |= s_open[k] == i;
         pthread_mutex_lock(&s_mu);
-        s_stats[i].skipped++;
+        if (recursive) s_stats[i].nested++;
+        else s_stats[i].skipped++;
         pthread_mutex_unlock(&s_mu);
         rt->lifted();
         return;
     }
+    s_open[s_depth] = i;
     s_depth++;
     Snap *const pre_p = &s_pre[s_depth - 1], *const after_p = &s_after[s_depth - 1];
 #define pre (*pre_p)
@@ -3130,6 +3195,8 @@ static void shadow_call(int i)
     regs_save(&in);
     pre.n = rt->writes ? rt->writes(pre.r, MAX_RANGES - 1) : 0;
     regs_load(&in);              /* a writes function may query guest code (guest_call) */
+    if (pre.n >= 0 && guest_ranges_bytes(pre.r, pre.n) > READABLE_SNAP_BYTES)
+        pre.n = -1;              /* more bytes than the pool holds */
     if (pre.n < 0) {
         /* The writes function says this call writes more than the snapshots
          * can hold. Running both versions would leave the unsnapshotted part
@@ -3147,6 +3214,7 @@ static void shadow_call(int i)
     pre.r[pre.n].va = in.esp + 4;          /* the arguments */
     pre.r[pre.n].len = STACK_ARGS;
     pre.n++;
+    snap_layout(&pre);           /* fits: the bytes were checked above */
     snap_take(&pre);
 
     /* Readable first, then the lifted version: the game keeps the latter. */
@@ -3187,11 +3255,11 @@ static void shadow_call(int i)
             const uint8_t *now = GUEST(const uint8_t, pre.r[k].va);
             uint32_t off;
             for (off = 0; off < pre.r[k].len; off++)
-                if (now[off] != after_b.bytes[k][off]) {
+                if (now[off] != snap_bytes(&after_b, k)[off]) {
                     bad = 1; at = pre.r[k].va + off;
                     strcpy(what, k == pre.n - 1 ? "stack arguments" : "memory");
                     memcpy(&va_a, now + off, 4);
-                    memcpy(&va_b, after_b.bytes[k] + off, 4);
+                    memcpy(&va_b, snap_bytes(&after_b, k) + off, 4);
                     break;
                 }
         }
@@ -3205,7 +3273,7 @@ static void shadow_call(int i)
                 fprintf(stderr, "[READABLE]   range0 %08X lifted:  ", pre.r[0].va);
                 for (q = 0; q + 4 <= pre.r[0].len; q += 4) fprintf(stderr, "%08X ", RD32(now + q));
                 fprintf(stderr, "\n[READABLE]   range0 readable:");
-                for (q = 0; q + 4 <= pre.r[0].len; q += 4) fprintf(stderr, " %08X", RD32(after_b.bytes[0] + q));
+                for (q = 0; q + 4 <= pre.r[0].len; q += 4) fprintf(stderr, " %08X", RD32(snap_bytes(&after_b, 0) + q));
                 fprintf(stderr, "\n");
             }
             bad_reported = 1;

@@ -2497,3 +2497,172 @@ int containers_writes_list_erase_by_key(GuestRange *out, int max)
         n = add_write_range(out, max, n, plan.dst, (uint32_t)plan.tail * DWORD3_SIZE);
     return n;
 }
+
+/* 0x000F9300: add the pair (this, b) to the global pair set (pair_set_add) for an object and,
+ * one level after another, for every object in its list of children (the list head is at
+ * +0x44; each link holds its object at +0x08). With `only_flagged` set an object whose flag
+ * byte (+0x04) is clear is skipped, children and all. `check` goes to pair_set_add. */
+typedef struct {
+    uint32_t next;               /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t object;             /* +0x08  PairTreeObject * */
+} ChildLink;
+_Static_assert(offsetof(ChildLink, object) == 0x08, "ChildLink layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint8_t  flag;               /* +0x04 */
+    uint8_t  unknown_0x05[0x44 - 0x05];
+    uint32_t children_next;      /* +0x44  the first link of the children list (a circular list) */
+} PairTreeObject;
+_Static_assert(offsetof(PairTreeObject, flag) == 0x04, "PairTreeObject layout");
+_Static_assert(offsetof(PairTreeObject, children_next) == 0x44, "PairTreeObject layout");
+
+static void pair_set_add_subtree(uint32_t self, uint32_t b, uint8_t check, uint8_t only_flagged)
+{
+    const PairTreeObject *o = GUEST(const PairTreeObject, self);
+    uint32_t head = self + (uint32_t)offsetof(PairTreeObject, children_next);
+
+    if (only_flagged && !o->flag)
+        return;
+    pair_set_add(self, b, check);
+    for (uint32_t link = o->children_next; link != head; link = GUEST(const ChildLink, link)->next)
+        pair_set_add_subtree(GUEST(const ChildLink, link)->object, b, check, only_flagged);
+}
+
+/* thiscall, (b, check byte, only_flagged byte); ret 12. The original leaves the result
+ * register as pair_set_add's last call (or the flag byte) left it: callers ignore it, so the
+ * row is not compared and the glue leaves it alone. */
+void containers_glue_pair_set_add_subtree(void)
+{
+    pair_set_add_subtree(g_ecx, guest_arg(0), (uint8_t)guest_arg(1), (uint8_t)guest_arg(2));
+    guest_return(12);
+}
+
+/* how many objects of the subtree get a pair added (at most `limit` + 1 counted) */
+static int pair_subtree_visits(uint32_t self, uint8_t only_flagged, int limit)
+{
+    const PairTreeObject *o = GUEST(const PairTreeObject, self);
+    uint32_t head = self + (uint32_t)offsetof(PairTreeObject, children_next);
+    int count = 1;
+
+    if (only_flagged && !o->flag)
+        return 0;
+    for (uint32_t link = o->children_next; link != head && count <= limit; link = GUEST(const ChildLink, link)->next)
+        count += pair_subtree_visits(GUEST(const ChildLink, link)->object, only_flagged, limit - count);
+    return count;
+}
+
+/* the set's own words and its peak, then the free nodes the additions take, one per object */
+int containers_writes_pair_set_add_subtree(GuestRange *out, int max)
+{
+    uint32_t head = GUEST_U32(PAIR_SET_HOLDER);
+    const PairSet *set = GUEST(const PairSet, head);
+    int visits = pair_subtree_visits(g_ecx, (uint8_t)guest_arg(2), max);
+    int n = add_write_range(out, max, 0, head, sizeof(PairSet));
+    n = add_write_range(out, max, n, PAIR_SET_PEAK, sizeof(uint32_t));
+    n = add_write_range(out, max, n, set->prev, sizeof(uint32_t));       /* the old tail's link */
+    for (uint32_t node = set->free_list; visits-- > 0 && node != 0 && n >= 0;
+         node = GUEST(const PairNode, node)->next)
+        n = add_write_range(out, max, n, node, sizeof(PairNode));
+    return n;
+}
+
+/* 0x0012AD10: attribute 1 of a node (of kind 1 or 2, with an attribute table at +0x20), or 0
+ * when it has none. As node_attribute_4, but on the node itself and for key 1. */
+enum { NODE_ATTRIBUTE_FIRST = 1 };
+
+static uint32_t node_first_attribute(const AttrNode *node)
+{
+    const AttributeTable *table;
+    if (node->kind != 1 && node->kind != 2)
+        return 0;
+    if (!node->attributes)
+        return 0;
+    table = GUEST(AttributeTable, node->attributes);
+    {
+        const Attribute *a = GUEST(Attribute, table->entries);
+        for (int32_t i = 0; i < table->count; i++)
+            if (a[i].key == NODE_ATTRIBUTE_FIRST)
+                return attribute_lookup(table, NODE_ATTRIBUTE_FIRST);
+    }
+    return 0;
+}
+
+void containers_glue_node_first_attribute(void)
+{
+    g_eax = node_first_attribute(GUEST(AttrNode, g_ecx));
+    guest_return(0);
+}
+
+/* 0x000EBCC0: reset a group of slot members to "nothing selected": every member's slot word
+ * (+0x88) becomes -1, the group's counters, selection and flags go back to their start values,
+ * and the group's array of 8-byte entries (+0x20) is emptied through qword_array_erase.
+ * Returns that erase's result: the new count, 0. */
+#define SLOT_NONE_16   0xFFFFu
+#define SLOT_NONE_8    0xFFu
+#define SLOT_DEFAULT_MODE 0x200u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x88];
+    uint16_t slot;               /* +0x88 */
+} SlotMember;
+_Static_assert(offsetof(SlotMember, slot) == 0x88, "SlotMember layout");
+
+typedef struct {
+    uint8_t    unknown_0x00[0x18];
+    uint32_t   members;          /* +0x18  SlotMember *[member_count] */
+    uint8_t    flag;             /* +0x1C */
+    uint8_t    unknown_0x1D[3];
+    QwordArray entries;          /* +0x20 */
+    uint16_t   counters[6];      /* +0x2C */
+    uint16_t   member_count;     /* +0x38 */
+    uint8_t    selected_byte;    /* +0x3A */
+    uint8_t    state_byte;       /* +0x3B */
+    uint8_t    unknown_0x3C[4];
+    uint16_t   selected_a;       /* +0x40 */
+    uint16_t   selected_b;       /* +0x42 */
+    uint16_t   mode;             /* +0x44 */
+    uint8_t    last_byte;        /* +0x46 */
+} SlotGroup;
+_Static_assert(offsetof(SlotGroup, members) == 0x18, "SlotGroup layout");
+_Static_assert(offsetof(SlotGroup, entries) == 0x20, "SlotGroup layout");
+_Static_assert(offsetof(SlotGroup, member_count) == 0x38, "SlotGroup layout");
+_Static_assert(offsetof(SlotGroup, selected_byte) == 0x3A, "SlotGroup layout");
+_Static_assert(offsetof(SlotGroup, selected_a) == 0x40, "SlotGroup layout");
+_Static_assert(offsetof(SlotGroup, last_byte) == 0x46, "SlotGroup layout");
+
+static uint32_t slot_group_reset(uint32_t self)
+{
+    SlotGroup *g = GUEST(SlotGroup, self);
+    for (uint32_t i = 0; i < g->member_count; i++)
+        GUEST(SlotMember, GUEST(const uint32_t, g->members)[i])->slot = SLOT_NONE_16;
+    g->selected_b = SLOT_NONE_16;
+    g->selected_a = SLOT_NONE_16;
+    memset(g->counters, 0, sizeof g->counters);
+    g->member_count = 0;
+    g->last_byte = 0;
+    g->state_byte = 0;
+    g->selected_byte = SLOT_NONE_8;
+    g->flag = 0;
+    g->mode = SLOT_DEFAULT_MODE;
+    return qword_array_erase(&g->entries, g->entries.data, g->entries.data + g->entries.count * QWORD_SIZE);
+}
+
+/* thiscall, no arguments; eax = the erase's result */
+void containers_glue_slot_group_reset(void)
+{
+    g_eax = slot_group_reset(g_ecx);
+    guest_return(0);
+}
+
+int containers_writes_slot_group_reset(GuestRange *out, int max)
+{
+    const SlotGroup *g = GUEST(const SlotGroup, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SlotGroup, flag),
+                            (uint32_t)(sizeof(SlotGroup) - offsetof(SlotGroup, flag)));
+    for (uint32_t i = 0; i < g->member_count && n >= 0; i++)
+        n = add_write_range(out, max, n, GUEST(const uint32_t, g->members)[i] + (uint32_t)offsetof(SlotMember, slot),
+                            sizeof(uint16_t));
+    return n;
+}

@@ -488,6 +488,8 @@ static int undeclared_writes(const ReadableRoutine *rt, const CaseHdr *hd, const
         cpu_load(&hd->in);
         n = rt->writes(r, READABLE_MAX_RANGES);
         cpu_load(&now);
+        if (n >= 0 && guest_ranges_bytes(r, n) > READABLE_SNAP_BYTES)
+            n = -1;                       /* live shadow would refuse it too */
         s_flip_va = n > 0 && r[0].len ? r[0].va : 0;
         if (n < 0) { n = 0; words = -1; }
         for (int k = 0; k < n; k++)       /* the routine's own locals: dead on return, never compared */

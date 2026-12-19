@@ -1697,3 +1697,137 @@ int matrix_writes_quat_to_rotation_rows(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(RotationRows));
 }
+
+/* 0x000C83B0: reset a mass-properties block to "empty": the solid's volume, mass, centre
+ * of mass and inertia all zero, and the second 3x3 matrix after it (rows 16 bytes apart,
+ * a fourth row of zeros) set to the identity. The two words at +0x08 are not touched. */
+typedef struct {
+    SolidProperties solid;       /* +0x00 */
+    float second_inertia[4][4];  /* +0x50  identity in the top-left 3x3 */
+} SolidPropertiesBlock;
+_Static_assert(offsetof(SolidPropertiesBlock, second_inertia) == 0x50, "SolidPropertiesBlock layout");
+_Static_assert(sizeof(SolidPropertiesBlock) == 0x90, "SolidPropertiesBlock layout");
+
+static void solid_properties_block_reset(SolidPropertiesBlock *b)
+{
+    b->solid.volume = 0.0f;
+    b->solid.mass = 0.0f;
+    memset(b->solid.centre_of_mass, 0, sizeof b->solid.centre_of_mass);
+    memset(b->solid.inertia, 0, sizeof b->solid.inertia);
+    memset(b->second_inertia, 0, sizeof b->second_inertia);
+    b->second_inertia[0][0] = b->second_inertia[1][1] = b->second_inertia[2][2] = 1.0f;
+}
+
+/* thiscall, no arguments; returns this */
+void matrix_glue_solid_properties_block_reset(void)
+{
+    solid_properties_block_reset(GUEST(SolidPropertiesBlock, g_ecx));
+    g_eax = g_ecx;
+    guest_return(0);
+}
+
+int matrix_writes_solid_properties_block_reset(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(SolidPropertiesBlock));
+}
+
+/* 0x000C2A70: add to the body's accumulator (a vector) the effect of a vector v through its
+ * three rows A, B, C (a 3x4 block of floats) and its per-axis scale D:
+ *   t = (A.v, B.v, C.v, C.v)        each dot is (r.x v.x + r.y v.y) + r.z v.z
+ *   w = D * t                        lane by lane
+ *   accumulator += (A w.x + B w.y) + C w.z       all four lanes
+ * All plain float (SSE) arithmetic, in the original's order. */
+typedef struct {
+    uint8_t unknown_0x00[0x50];
+    float   accumulator[4];      /* +0x50 */
+    uint8_t unknown_0x60[0x20];
+    float   rows[3][4];          /* +0x80  A, B, C */
+    uint8_t unknown_0xB0[0x30];
+    float   scale[4];            /* +0xE0  D */
+} RotatedBody;
+_Static_assert(offsetof(RotatedBody, accumulator) == 0x50, "RotatedBody layout");
+_Static_assert(offsetof(RotatedBody, rows) == 0x80, "RotatedBody layout");
+_Static_assert(offsetof(RotatedBody, scale) == 0xE0, "RotatedBody layout");
+
+static void rotated_body_accumulate(RotatedBody *b, const float v[4])
+{
+    float t[4], w[4], sum[4];
+    for (int lane = 0; lane < 3; lane++)
+        t[lane] = (b->rows[lane][0] * v[0] + b->rows[lane][1] * v[1]) + b->rows[lane][2] * v[2];
+    t[3] = t[2];
+    for (int lane = 0; lane < 4; lane++)
+        w[lane] = b->scale[lane] * t[lane];
+    for (int lane = 0; lane < 4; lane++) {
+        sum[lane] = b->rows[0][lane] * w[0];
+        sum[lane] = sum[lane] + b->rows[1][lane] * w[1];
+        sum[lane] = sum[lane] + b->rows[2][lane] * w[2];
+        b->accumulator[lane] = b->accumulator[lane] + sum[lane];
+    }
+}
+
+/* thiscall, (pointer to the vector); ret 4; eax = that pointer */
+void matrix_glue_rotated_body_accumulate(void)
+{
+    uint32_t v = guest_arg(0);
+    rotated_body_accumulate(GUEST(RotatedBody, g_ecx), GUEST(const float, v));
+    g_eax = v;
+    guest_return(4);
+}
+
+int matrix_writes_rotated_body_accumulate(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(RotatedBody, accumulator),
+                           sizeof(((RotatedBody *)0)->accumulator));
+}
+
+/* 0x001720E0: the plane through three points A, B, C (aligned 4-vectors the object points to):
+ *   a = A - B, b = B - C, n = a x b          (lane 3 is a3 b3 - a3 b3)
+ *   s = n.z^2 + (n.y^2 + n.x^2), r = rsqrt(s), k = (0.5 r)(3 - (s r) r)    (estimate + Newton step)
+ *   normal = k n (all four lanes),  d = (normal.z A.z) + ((normal.y A.y) + (normal.x A.x))
+ * SSE throughout; the rsqrtss estimate is the toolkit's model, as the generated code uses. */
+typedef struct {
+    float    normal[4];          /* +0x00 */
+    float    d;                  /* +0x10 */
+    uint32_t point_a;            /* +0x14  Quat * */
+    uint8_t  unknown_0x18[0x0C];
+    uint32_t point_b;            /* +0x24  Quat * */
+    uint8_t  unknown_0x28[0x0C];
+    uint32_t point_c;            /* +0x34  Quat * */
+} PointPlane;
+_Static_assert(offsetof(PointPlane, d) == 0x10, "PointPlane layout");
+_Static_assert(offsetof(PointPlane, point_a) == 0x14, "PointPlane layout");
+_Static_assert(offsetof(PointPlane, point_b) == 0x24, "PointPlane layout");
+_Static_assert(offsetof(PointPlane, point_c) == 0x34, "PointPlane layout");
+
+static void point_plane_from_points(PointPlane *p)
+{
+    const Quat *pb = GUEST(const Quat, p->point_b), *pa = GUEST(const Quat, p->point_a), *pc = GUEST(const Quat, p->point_c);
+    float a[4] = { pa->x - pb->x, pa->y - pb->y, pa->z - pb->z, pa->w - pb->w };
+    float b[4] = { pb->x - pc->x, pb->y - pc->y, pb->z - pc->z, pb->w - pc->w };
+    float n[4] = { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0], a[3] * b[3] - a[3] * b[3] };
+    float s = n[2] * n[2] + (n[1] * n[1] + n[0] * n[0]);
+    float r = sse_rsqrtss(s);
+    float k = (0.5f * r) * (3.0f - (s * r) * r);
+    float m[4];
+
+    for (int i = 0; i < 4; i++)
+        p->normal[i] = k * n[i];
+    pa = GUEST(const Quat, p->point_a);          /* read again after the store, as the original does */
+    m[0] = p->normal[0] * pa->x;
+    m[1] = p->normal[1] * pa->y;
+    m[2] = p->normal[2] * pa->z;
+    p->d = m[2] + (m[1] + m[0]);
+}
+
+/* thiscall, no arguments. The result register is the address of a local, which no caller reads:
+ * not compared (the row is RET_VOID) and left alone. */
+void matrix_glue_point_plane_from_points(void)
+{
+    point_plane_from_points(GUEST(PointPlane, g_ecx));
+    guest_return(0);
+}
+
+int matrix_writes_point_plane_from_points(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, offsetof(PointPlane, point_a));
+}
