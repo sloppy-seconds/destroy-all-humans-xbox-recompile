@@ -148,8 +148,27 @@ def env_for(extra):
     return e
 
 
+REAL_SAVES = os.path.expanduser("~/.local/share/SloppySeconds/DestroyAllHumans/saves")
+
+
+def fresh_saves(path):
+    """Every run starts from the same game: a fresh scratch copy of the player's saves
+    (as tools/farm_run.sh does). A directory reused across runs carries the saves and
+    caches earlier runs wrote, so each gate loaded a different game. The real folder is
+    only read; the binary writes to whatever DAH_SAVE_DIR names, on every boot."""
+    if os.path.realpath(path).startswith(os.path.realpath(REAL_SAVES)):
+        sys.exit(f"[FAIL] DAH_SAVE_DIR {path} is the player's own save folder")
+    if not os.path.isdir(REAL_SAVES):
+        sys.exit(f"[FAIL] no saves at {REAL_SAVES}: the routes load a game")
+    subprocess.run(["rm", "-rf", path], check=True)
+    subprocess.run(["cp", "-r", "--sparse=always", REAL_SAVES, path], check=True)
+
+
 def run_game(name, secs, extra, out):
     os.makedirs(out, exist_ok=True)
+    if "DAH_SAVE_DIR" not in extra:
+        sys.exit(f"[FAIL] run {name} has no DAH_SAVE_DIR (it would write the player's saves)")
+    fresh_saves(extra["DAH_SAVE_DIR"])
     log = os.path.join(out, name + ".log")
     say("RUN", f"{name}: {secs} s -> {log}")
     with open(log, "w") as f:
