@@ -1270,3 +1270,162 @@ int small_writes_set_position_in_world(GuestRange *out, int max)
 {
     return leaves_writes_child_10_set_2c(out, max);
 }
+
+/* 0x00181040: the base-class constructor step: put this class's vtable (0x00230C9C)
+ * in the object's first word. Called from 81 constructors of derived classes. */
+#define OBJECT_230C9C_VTABLE 0x00230C9Cu
+
+typedef struct { uint32_t vtable; } VtableOnly;
+
+static void object_230c9c_set_vtable(VtableOnly *o) { o->vtable = OBJECT_230C9C_VTABLE; }
+
+/* thiscall, no arguments; the caller's eax passes through untouched */
+void small_glue_set_vtable_230c9c(void)
+{
+    object_230c9c_set_vtable(GUEST(VtableOnly, g_ecx));
+    guest_return(0);
+}
+
+int small_writes_set_vtable_230c9c(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(VtableOnly));
+}
+
+/* 0x0001E3A0: store a pair of values into the object (two dwords) and return it. */
+typedef struct { uint32_t first, second; } DwordPair;
+
+static void dword_pair_set(DwordPair *p, uint32_t first, uint32_t second)
+{
+    p->first = first;
+    p->second = second;
+}
+
+/* thiscall, (first, second); eax = this */
+void small_glue_dword_pair_set(void)
+{
+    dword_pair_set(GUEST(DwordPair, g_ecx), guest_arg(0), guest_arg(1));
+    g_eax = g_ecx;
+    guest_return(8);
+}
+
+int small_writes_dword_pair(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(DwordPair));
+}
+
+/* 0x001046E0: is the top flag bit (0x80000000) set on the object a handle
+ * points at? A null handle counts as set. (The title tests it through the
+ * inherited flags, which refresh the object's flags from its parent first.) */
+#define FLAG_TOP_BIT 0x80000000u
+
+static bool handle_top_flag_set(const uint32_t *handle)
+{
+    return *handle == 0 || inherited_flags(GUEST(FlagChild, *handle), FLAG_TOP_BIT) == FLAG_TOP_BIT;
+}
+
+/* thiscall, no arguments; al = the answer. A null handle sets only al (the rest of eax
+ * is the caller's); otherwise eax is 0 or 1. */
+void small_glue_handle_top_flag_set(void)
+{
+    const uint32_t *handle = GUEST(uint32_t, g_ecx);
+    bool null_handle = *handle == 0;
+    bool set = handle_top_flag_set(handle);
+
+    if (null_handle)
+        g_eax = (g_eax & ~0xFFu) | 1u;
+    else
+        g_eax = set ? 1u : 0u;
+    guest_return(0);
+}
+
+/* 0x00089A10: the value of the global at 0x00265A48 (set at run time; what it
+ * holds is not known yet). */
+#define GLOBAL_265A48_VA 0x00265A48u
+
+static uint32_t global_265a48(void) { return GUEST_U32(GLOBAL_265A48_VA); }
+
+void small_glue_global_265a48(void) { g_eax = global_265a48(); guest_return(0); }
+
+/* 0x000B0DC0: clear the global dword at 0x0027090C. */
+#define GLOBAL_27090C_VA 0x0027090Cu
+
+static void global_27090c_clear(void) { GUEST_U32(GLOBAL_27090C_VA) = 0; }
+
+/* no arguments; the caller's eax passes through */
+void small_glue_global_27090c_clear(void) { global_27090c_clear(); guest_return(0); }
+
+int small_writes_global_27090c(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, GLOBAL_27090C_VA, sizeof(uint32_t));
+}
+
+/* 0x001248F0: the dword at +0x8C of the object at +0x18, plus one when the
+ * dword at +0x1C is set. What the object is: not known yet. */
+typedef struct { uint8_t unknown_0x00[0x8C]; uint32_t base_count; } CountedTarget;   /* +0x8C */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t target;             /* +0x18  CountedTarget * */
+    uint32_t extra;              /* +0x1C */
+} CountedOwner;
+_Static_assert(offsetof(CountedTarget, base_count) == 0x8C, "CountedTarget layout");
+_Static_assert(offsetof(CountedOwner, target) == 0x18, "CountedOwner layout");
+_Static_assert(offsetof(CountedOwner, extra) == 0x1C, "CountedOwner layout");
+
+static uint32_t counted_total(const CountedOwner *o)
+{
+    return GUEST(const CountedTarget, o->target)->base_count + (o->extra != 0 ? 1u : 0u);
+}
+
+void small_glue_counted_total(void)
+{
+    g_eax = counted_total(GUEST(const CountedOwner, g_ecx));
+    guest_return(0);
+}
+
+/* 0x000CFE50: set an object's value (+0x3C), reset its float at +0x50 to 0.0, and
+ * choose its mode: with `held` the flag 0x100 is set in the flag word at +0x46;
+ * without it the flags become (flags & 0xFCFF) | 3. What the
+ * object is: not known yet. */
+#define MODE_FLAG_HELD 0x0100u
+#define MODE_FLAGS_MASK 0xFCFFu
+
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t value;              /* +0x3C */
+    uint8_t  unknown_0x40[6];
+    uint16_t flags;              /* +0x46 */
+    uint8_t  unknown_0x48[8];
+    float    scale;              /* +0x50 */
+} ModeObject;
+_Static_assert(offsetof(ModeObject, value) == 0x3C, "ModeObject layout");
+_Static_assert(offsetof(ModeObject, flags) == 0x46, "ModeObject layout");
+_Static_assert(offsetof(ModeObject, scale) == 0x50, "ModeObject layout");
+
+static void mode_object_set(ModeObject *o, uint32_t value, bool held)
+{
+    o->value = value;
+    o->scale = 0.0f;
+    if (held)
+        o->flags |= MODE_FLAG_HELD;
+    else
+        o->flags = (uint16_t)((o->flags & MODE_FLAGS_MASK) | 3u);
+}
+
+/* thiscall, (value, held byte); the result register ends as value with its low
+ * byte replaced by the byte argument */
+void small_glue_mode_object_set(void)
+{
+    uint32_t value = guest_arg(0);
+    uint8_t held = (uint8_t)guest_arg(1);
+
+    mode_object_set(GUEST(ModeObject, g_ecx), value, held != 0);
+    g_eax = (value & ~0xFFu) | held;
+    guest_return(8);
+}
+
+int small_writes_mode_object(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ModeObject, value), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ModeObject, flags), sizeof(uint16_t));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ModeObject, scale), sizeof(float));
+}

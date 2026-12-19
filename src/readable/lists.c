@@ -539,6 +539,19 @@ void lists_glue_list_44_find_2c(void)
     guest_return(4);
 }
 
+/* 0x000FD630: the same lookup under another entry point (it jumps straight to
+ * 0x000FBD60): the entry of the list at +0x44 whose key matches, or 0. */
+static uint32_t list_44_find_2c_by_owner(uint32_t owner_va, uint32_t key)
+{
+    return list_44_find_2c(owner_va + (uint32_t)offsetof(HasList44, list), key);
+}
+
+void lists_glue_list_44_find_2c_alias(void)
+{
+    g_eax = list_44_find_2c_by_owner(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
 /* 0x001163B0: release an object: unlink it from the live list and push it
  * on the free list. */
 typedef enum { RELEASE_NULL, RELEASE_NOT_FOUND, RELEASE_DONE } ReleaseResult;
@@ -1308,10 +1321,19 @@ static void link_shadow_bucket(LinkShadow *s, int16_t bucket)
     s->buckets[s->nbuckets++] = (uint16_t)bucket;
 }
 
+static int link_pool_release_chain_ranges(GuestRange *out, int max, uint32_t pool_va,
+                                          uint32_t head_va);
+
 int lists_writes_link_pool_release_chain(GuestRange *out, int max)
 {
-    const LinkPool *pool = GUEST(const LinkPool, g_ecx);
-    uint32_t head_va = guest_arg(0);
+    return link_pool_release_chain_ranges(out, max, g_ecx, guest_arg(0));
+}
+
+/* what releasing the chain at head_va to the pool at pool_va writes */
+static int link_pool_release_chain_ranges(GuestRange *out, int max, uint32_t pool_va,
+                                          uint32_t head_va)
+{
+    const LinkPool *pool = GUEST(const LinkPool, pool_va);
     LinkShadow s;
     uint16_t cur = *GUEST(uint16_t, head_va);
     int n;
@@ -1336,7 +1358,7 @@ int lists_writes_link_pool_release_chain(GuestRange *out, int max)
         return -1;
 
     n = add_write_range(out, max, 0, head_va, 2);
-    n = add_write_range(out, max, n, g_ecx + offsetof(LinkPool, free_head), 2);
+    n = add_write_range(out, max, n, pool_va + offsetof(LinkPool, free_head), 2);
     {
         uint32_t links = pool->links, tails = pool->bucket_tails;
         for (int i = 0; i < s.n && n >= 0; i++)
@@ -1415,5 +1437,178 @@ int lists_writes_entry_list_sort_ascending(GuestRange *out, int max)
         n = add_write_range(out, max, n, node, sizeof(uint32_t) * 2);
         node = GUEST_U32(node);
     }
+    return n;
+}
+
+/* 0x000E2800: give the object's link chain (its head word at +0xD4) back to the
+ * renderer's pool for its kind. The object's descriptor (+0x18) says which: flag 8
+ * in its +0x18 uses the pool at +0x44 of the global's (0x250E60) +0xF0 object, kind 6
+ * (its +0x10) the pool at +0x48; anything else, or no descriptor or no +0xF0
+ * object, does nothing. The result is whatever is left in the result register:
+ * the release's, or the descriptor / global pointer on the paths that skip it. */
+#define SETTINGS_GLOBAL_VA 0x00250E60u
+#define DESCRIPTOR_HAS_POOL_FLAG 8u
+#define DESCRIPTOR_KIND_OTHER_POOL 6u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x44];
+    uint32_t pool_flagged;       /* +0x44  LinkPool * */
+    uint32_t pool_kind6;         /* +0x48  LinkPool * */
+} PoolSet;
+typedef struct { uint8_t unknown_0x00[0xF0]; uint32_t pools; } PoolSettings;   /* +0xF0 */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    int32_t  kind;               /* +0x10 */
+    uint8_t  unknown_0x14[4];
+    uint8_t  flags;              /* +0x18 */
+} PoolDescriptor;
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t descriptor;         /* +0x18 */
+    uint8_t  unknown_0x1C[0xD4 - 0x1C];
+    uint16_t link_head;          /* +0xD4  first link of the object's chain */
+} PoolOwner;
+_Static_assert(offsetof(PoolSet, pool_flagged) == 0x44, "PoolSet layout");
+_Static_assert(offsetof(PoolSet, pool_kind6) == 0x48, "PoolSet layout");
+_Static_assert(offsetof(PoolSettings, pools) == 0xF0, "PoolSettings layout");
+_Static_assert(offsetof(PoolDescriptor, kind) == 0x10, "PoolDescriptor layout");
+_Static_assert(offsetof(PoolDescriptor, flags) == 0x18, "PoolDescriptor layout");
+_Static_assert(offsetof(PoolOwner, descriptor) == 0x18, "PoolOwner layout");
+_Static_assert(offsetof(PoolOwner, link_head) == 0xD4, "PoolOwner layout");
+
+/* Which pool the owner's descriptor selects; false when it selects none. */
+static bool owner_pool_for(const PoolOwner *self, uint32_t pools_va, uint32_t *pool)
+{
+    const PoolSet *pools = GUEST(const PoolSet, pools_va);
+    const PoolDescriptor *d = GUEST(const PoolDescriptor, self->descriptor);
+
+    if (d->flags & DESCRIPTOR_HAS_POOL_FLAG) {
+        *pool = pools->pool_flagged;
+        return true;
+    }
+    if (d->kind == (int32_t)DESCRIPTOR_KIND_OTHER_POOL) {
+        *pool = pools->pool_kind6;
+        return true;
+    }
+    return false;
+}
+
+static uint32_t owner_release_links(uint32_t self_va)
+{
+    const PoolOwner *self = GUEST(const PoolOwner, self_va);
+    uint32_t settings = GUEST_U32(SETTINGS_GLOBAL_VA);
+    uint32_t pools_va = GUEST(const PoolSettings, settings)->pools;
+    uint32_t head_va = self_va + (uint32_t)offsetof(PoolOwner, link_head);
+    uint32_t pool;
+
+    if (pools_va == 0)
+        return settings;
+    if (self->descriptor == 0)
+        return 0;
+    if (!owner_pool_for(self, pools_va, &pool))
+        return self->descriptor;
+    return guest_thiscall(0x000F29B0u, pool, 1, &head_va);
+}
+
+/* thiscall, no arguments; eax as described above */
+void lists_glue_owner_release_links(void)
+{
+    g_eax = owner_release_links(g_ecx);
+    guest_return(0);
+}
+
+/* the release's own ranges, for this owner's pool and chain head */
+int lists_writes_owner_release_links(GuestRange *out, int max)
+{
+    const PoolOwner *self = GUEST(const PoolOwner, g_ecx);
+    uint32_t settings = GUEST_U32(SETTINGS_GLOBAL_VA);
+    uint32_t pools_va = GUEST(const PoolSettings, settings)->pools;
+    if (pools_va == 0 || self->descriptor == 0)
+        return 0;
+    uint32_t pool;
+
+    if (!owner_pool_for(self, pools_va, &pool))
+        return 0;
+    return link_pool_release_chain_ranges(out, max, pool,
+                                          g_ecx + (uint32_t)offsetof(PoolOwner, link_head));
+}
+
+/* 0x0011A390: give every node of the owner's chain back to its pool and forget the
+ * chain. The nodes are linked through +0x28 from the head; each is released (unlinked
+ * from the pool's live list, pushed on its free list, as release_to_free_list does
+ * for next pointers at +0x2C) and a node the pool does not hold is skipped. The
+ * owner's head, current node and pool end up 0. */
+#define CHAIN_POOL_NEXT_OFFSET 0x2Cu
+
+typedef struct {
+    uint32_t head;               /* +0x00  ChainNode * */
+    uint32_t current;            /* +0x04  the node being released */
+    uint32_t pool;               /* +0x08  ObjectPool * */
+} ChainOwner;
+
+typedef struct {
+    uint8_t  unknown_0x00[0x28];
+    uint32_t chain_next;         /* +0x28 */
+    uint32_t pool_next;          /* +0x2C  the pool's live/free list link */
+} ChainNode;
+_Static_assert(offsetof(ChainNode, chain_next) == 0x28, "ChainNode layout");
+_Static_assert(offsetof(ChainNode, pool_next) == CHAIN_POOL_NEXT_OFFSET, "ChainNode layout");
+
+static void chain_release_all(ChainOwner *o)
+{
+    o->current = o->head;
+    for (uint32_t node = o->head; node != 0; node = o->current) {
+        uint32_t next = GUEST(const ChainNode, node)->chain_next;
+        uint32_t prev;
+
+        release_to_free_list_at(GUEST(ObjectPool, o->pool), node, CHAIN_POOL_NEXT_OFFSET, &prev);
+        o->current = next;
+    }
+    o->head = 0;
+    o->pool = 0;
+}
+
+/* thiscall, no arguments; the result register ends 0 */
+void lists_glue_chain_release_all(void)
+{
+    chain_release_all(GUEST(ChainOwner, g_ecx));
+    g_eax = 0;
+    guest_return(0);
+}
+
+/* The owner's three words, the pool's list words, each chain node's link, and the
+ * link of the nearest earlier node of the pool's list that is not in the chain (the
+ * one a release re-points). */
+#define CHAIN_WRITES_MAX 24
+
+int lists_writes_chain_release_all(GuestRange *out, int max)
+{
+    const ChainOwner *o = GUEST(const ChainOwner, g_ecx);
+    uint32_t nodes[CHAIN_WRITES_MAX];
+    int count = 0, n;
+    uint32_t last_kept = 0, last_declared = 0;
+
+    n = add_write_range(out, max, 0, g_ecx, sizeof(ChainOwner));
+    if (o->head == 0)
+        return n;
+    for (uint32_t node = o->head; node != 0; node = GUEST(const ChainNode, node)->chain_next) {
+        if (count == CHAIN_WRITES_MAX)
+            return -1;
+        nodes[count++] = node;
+    }
+    n = add_write_range(out, max, n, o->pool + (uint32_t)offsetof(ObjectPool, live), 0x10);
+    for (uint32_t p = GUEST(const ObjectPool, o->pool)->live; p != 0 && n >= 0; p = GUEST(const ChainNode, p)->pool_next) {
+        bool in_chain = false;
+        for (int i = 0; i < count; i++)
+            in_chain = in_chain || nodes[i] == p;
+        if (!in_chain) {
+            last_kept = p;
+        } else if (last_kept != 0 && last_kept != last_declared) {
+            n = add_write_range(out, max, n, last_kept + CHAIN_POOL_NEXT_OFFSET, sizeof(uint32_t));
+            last_declared = last_kept;
+        }
+    }
+    for (int i = 0; i < count && n >= 0; i++)
+        n = add_write_range(out, max, n, nodes[i] + CHAIN_POOL_NEXT_OFFSET, sizeof(uint32_t));
     return n;
 }

@@ -832,6 +832,36 @@ void arrays_glue_keyed_entry12_find(void)
     guest_return(8);
 }
 
+/* 0x0008AD60: the entry with the key in the sorted 12-byte entries of the object at
+ * +0x3A5C (their count and data pointer are at +4 and +0xC of that), or 0. The
+ * original leaves the entry (or the end of the array) in its argument slot, which it
+ * used for the search's result; the entry is returned and that value is *found. */
+#define ENTRY12_ARRAY_OFFSET 0x3A5Cu
+
+static uint32_t keyed_entry12_lookup(uint32_t self_va, uint32_t key, uint32_t *found)
+{
+    const KeyedEntry12Array *a = GUEST(const KeyedEntry12Array, self_va + ENTRY12_ARRAY_OFFSET);
+    uint32_t end = a->data + (uint32_t)a->count * (uint32_t)sizeof(KeyedEntry12);
+
+    *found = keyed_entry12_find(a, key);
+    return *found == end ? 0 : *found;
+}
+
+/* thiscall, (key); eax = the entry or 0; the argument slot is left holding the entry
+ * or the end pointer (scratch) */
+void arrays_glue_keyed_entry12_lookup(void)
+{
+    uint32_t found;
+    g_eax = keyed_entry12_lookup(g_ecx, guest_arg(0), &found);
+    GUEST_U32(g_esp + 4u) = found;
+    guest_return(4);
+}
+
+int arrays_writes_keyed_entry12_lookup(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}
+
 
 /* 0x000B9660: the index of the first nonzero entry, or last + 1 when all
  * are zero (0 when the array is empty: last < 0). */

@@ -1258,3 +1258,49 @@ int geometry_writes_place_list_items(GuestRange *out, int max)
     }
     return node_va ? -1 : n;
 }
+
+/* 0x000B7950: construct a bounds object (vtable 0x00230EE0): two 16-byte vectors
+ * copied from the first two arguments, and the third argument stored at +0x0C and
+ * over the fourth lane of both vectors (the copy comes first, so it wins). Returns
+ * the object. */
+#define BOUNDS_VTABLE_VA 0x00230EE0u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint8_t  unknown_0x04[2];
+    uint16_t field_0x06;         /* set to 1 */
+    uint32_t field_0x08;         /* cleared */
+    uint32_t extra;              /* +0x0C  the third argument */
+    Vec4Bits first;              /* +0x10  lane 3 = the third argument */
+    Vec4Bits second;             /* +0x20  lane 3 = the third argument */
+} BoundsObject;
+_Static_assert(offsetof(BoundsObject, extra) == 0x0C, "BoundsObject layout");
+_Static_assert(offsetof(BoundsObject, first) == 0x10, "BoundsObject layout");
+_Static_assert(offsetof(BoundsObject, second) == 0x20, "BoundsObject layout");
+_Static_assert(sizeof(BoundsObject) == 0x30, "BoundsObject size");
+
+static void bounds_object_init(BoundsObject *o, const Vec4Bits *first, const Vec4Bits *second, uint32_t extra)
+{
+    o->extra = extra;
+    o->field_0x06 = 1;
+    o->field_0x08 = 0;
+    o->vtable = BOUNDS_VTABLE_VA;
+    o->first = *first;
+    o->second = *second;
+    o->first.v[3] = extra;
+    o->second.v[3] = extra;
+}
+
+/* thiscall, (&first, &second, extra); eax = this */
+void geometry_glue_bounds_object_init(void)
+{
+    bounds_object_init(GUEST(BoundsObject, g_ecx), GUEST(const Vec4Bits, guest_arg(0)),
+                       GUEST(const Vec4Bits, guest_arg(1)), guest_arg(2));
+    g_eax = g_ecx;
+    guest_return(12);
+}
+
+int geometry_writes_bounds_object_init(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(BoundsObject));
+}

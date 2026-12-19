@@ -1540,3 +1540,90 @@ void classes_glue_construct_2339f8(void)
     g_eax = self;
     guest_return(0);
 }
+
+/* 0x00132350: construct a 0x88-byte object of the class with the vtable at 0x00237B20
+ * (the base's 0x002370A8 is stored first and overwritten). The one argument goes to
+ * +0x08; everything else is a default: zeros, the three words at 0x00278BEC (run-time
+ * data) five times, four words from 0x002509CC (0, 0, 0, 1.0), 0.5, the float at
+ * 0x002279D4, 1.0 and -1.0. Floats are copied as bits. Returns the object. */
+#define VTABLE_2370A8 0x002370A8u
+#define VTABLE_237B20 0x00237B20u
+#define DEFAULT_VEC3_VA   0x00278BECu
+#define DEFAULT_QUAD_VA   0x002509CCu
+#define FLOAT_0_4_VA      0x002279D4u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t zero_0x04;
+    uint32_t argument;           /* +0x08 */
+    uint32_t zero_0x0C;
+    uint8_t  zero_0x10;
+    uint8_t  unknown_0x11[3];
+    uint32_t vec_a[3];           /* +0x14 */
+    uint32_t zero_0x20;
+    uint16_t zero_0x24;
+    uint8_t  unknown_0x26[2];
+    uint32_t vec_b[3];           /* +0x28 */
+    uint32_t quad[4];            /* +0x34 */
+    uint32_t half;               /* +0x44 */
+    uint32_t float_0x48;
+    uint32_t zero_0x4C;
+    uint32_t zero_0x50;
+    uint32_t zero_0x54;
+    uint8_t  unknown_0x58[4];
+    uint32_t one;                /* +0x5C */
+    uint32_t vec_c[3];           /* +0x60 */
+    uint32_t vec_d[3];           /* +0x6C */
+    uint32_t vec_e[3];           /* +0x78 */
+    uint32_t minus_one;          /* +0x84 */
+} Object237B20;
+_Static_assert(offsetof(Object237B20, vec_a) == 0x14, "Object237B20 layout");
+_Static_assert(offsetof(Object237B20, vec_b) == 0x28, "Object237B20 layout");
+_Static_assert(offsetof(Object237B20, quad) == 0x34, "Object237B20 layout");
+_Static_assert(offsetof(Object237B20, half) == 0x44, "Object237B20 layout");
+_Static_assert(offsetof(Object237B20, one) == 0x5C, "Object237B20 layout");
+_Static_assert(offsetof(Object237B20, vec_c) == 0x60, "Object237B20 layout");
+_Static_assert(offsetof(Object237B20, vec_e) == 0x78, "Object237B20 layout");
+_Static_assert(offsetof(Object237B20, minus_one) == 0x84, "Object237B20 layout");
+_Static_assert(sizeof(Object237B20) == 0x88, "Object237B20 size");
+
+static void construct_237b20(Object237B20 *o, uint32_t argument)
+{
+    const uint32_t *vec = GUEST(const uint32_t, DEFAULT_VEC3_VA);
+    const uint32_t *quad = GUEST(const uint32_t, DEFAULT_QUAD_VA);
+
+    o->vtable = VTABLE_2370A8;
+    o->argument = argument;
+    o->zero_0x04 = 0;
+    o->zero_0x0C = 0;
+    o->zero_0x10 = 0;
+    memcpy(o->vec_a, vec, sizeof o->vec_a);
+    o->vtable = VTABLE_237B20;
+    o->zero_0x20 = 0;
+    o->zero_0x24 = 0;
+    memcpy(o->vec_b, vec, sizeof o->vec_b);
+    memcpy(o->quad, quad, sizeof o->quad);
+    o->half = GUEST_U32(GAME_FLOAT_HALF_VA);
+    o->float_0x48 = GUEST_U32(FLOAT_0_4_VA);
+    o->zero_0x4C = 0;
+    o->zero_0x50 = 0;
+    o->one = GUEST_U32(GAME_FLOAT_1_VA);
+    o->zero_0x54 = 0;
+    memcpy(o->vec_c, vec, sizeof o->vec_c);
+    memcpy(o->vec_d, vec, sizeof o->vec_d);
+    memcpy(o->vec_e, vec, sizeof o->vec_e);
+    o->minus_one = GUEST_U32(GAME_FLOAT_MINUS_1_VA);
+}
+
+/* thiscall, (argument); eax = this */
+void classes_glue_construct_237b20(void)
+{
+    construct_237b20(GUEST(Object237B20, g_ecx), guest_arg(0));
+    g_eax = g_ecx;
+    guest_return(4);
+}
+
+int classes_writes_construct_237b20(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Object237B20));
+}

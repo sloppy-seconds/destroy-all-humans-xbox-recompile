@@ -2093,3 +2093,249 @@ int containers_writes_inline_array56_insert(GuestRange *out, int max)
                             (a->count - (uint32_t)index + 1u) * (uint32_t)sizeof(Element56));
     return n;
 }
+
+/* ---------------------------------------------------------------- character class mask */
+
+/* 0x00136220: a bit mask for a string. Each character, lowercased, is looked up
+ * in the owner's character table (a ProbeTable keyed by the signed character
+ * value); the table's value says which bit that character sets. A character
+ * the table does not hold sets bit 0. mask |= 1 << (value & 31). */
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t char_table;         /* +0x1C  ProbeTable of character -> bit number */
+} CharClassOwner;
+_Static_assert(offsetof(CharClassOwner, char_table) == 0x1C, "CharClassOwner.char_table");
+
+static uint32_t string_class_mask(const CharClassOwner *owner, uint32_t string_va)
+{
+    const char *s = GUEST(const char, string_va);
+    uint32_t mask = 0;
+    uint32_t length = guest_thiscall(0x000D5220u, string_va, 0, NULL);
+
+    for (uint32_t i = 0; i < length; i++) {
+        uint32_t lower = guest_thiscall(0x000D5480u, (uint8_t)s[i], 0, NULL);
+        uint32_t entry = probe_table_find(owner->char_table, lower);
+        uint32_t bit = 0;
+        if (entry != PROBE_NOT_FOUND)
+            bit = GUEST(const KeyValue, entry)->value;
+        mask |= 1u << (bit & 31);
+    }
+    return mask;
+}
+
+/* thiscall, one argument (the string); eax = the mask */
+void containers_glue_string_class_mask(void)
+{
+    g_eax = string_class_mask(GUEST(const CharClassOwner, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* ---------------------------------------------------------------- keyed value lookup */
+
+/* 0x000809D0: look `key` up for this object's current record. The record's
+ * +0x3C selects one entry of the 0x14-byte entries the world object (+0x1C)
+ * holds at +0x3B8 (counted by their first word); that entry's table maps
+ * keys to values. Returns the value, or, when the object has no record, the
+ * entry is not found or the key is absent, `key` itself if `flag` (a byte)
+ * is non-zero and 0 otherwise. What the records and the world object are is
+ * not known yet. */
+typedef struct {
+    uint32_t record_id;          /* +0x00  matched against the record's +0x3C */
+    uint8_t  unknown_0x04[0x08];
+    uint32_t table;              /* +0x0C  ProbeTable key -> value */
+    uint8_t  unknown_0x10[0x04];
+} RecordTableEntry;
+_Static_assert(sizeof(RecordTableEntry) == 0x14, "RecordTableEntry size");
+_Static_assert(offsetof(RecordTableEntry, table) == 0x0C, "RecordTableEntry.table");
+
+typedef struct {
+    int32_t count;
+    RecordTableEntry entry[];    /* +0x04 */
+} RecordTableList;
+
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t id; } LookupRecord;
+_Static_assert(offsetof(LookupRecord, id) == 0x3C, "LookupRecord.id");
+typedef struct { uint8_t unknown_0x00[0x58]; uint32_t record; } LookupHolder;
+_Static_assert(offsetof(LookupHolder, record) == 0x58, "LookupHolder.record");
+typedef struct { uint8_t unknown_0x00[0x3B8]; uint32_t table_list; } LookupWorld;
+_Static_assert(offsetof(LookupWorld, table_list) == 0x3B8, "LookupWorld.table_list");
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t world;              /* +0x1C */
+    uint8_t  unknown_0x20[0x118];
+    uint32_t holder;             /* +0x138 */
+} LookupOwner;
+_Static_assert(offsetof(LookupOwner, world) == 0x1C, "LookupOwner.world");
+_Static_assert(offsetof(LookupOwner, holder) == 0x138, "LookupOwner.holder");
+
+static uint32_t record_table_value(const LookupOwner *self, uint32_t key, uint8_t flag)
+{
+    uint32_t fallback = flag ? key : 0;
+    const LookupHolder *holder = GUEST(const LookupHolder, self->holder);
+    const RecordTableList *list;
+    const LookupRecord *record;
+
+    if (holder->record == 0)
+        return fallback;
+    list = GUEST(const RecordTableList, GUEST(const LookupWorld, self->world)->table_list);
+    record = GUEST(const LookupRecord, holder->record);
+    for (int32_t i = 0; i < list->count; i++) {
+        if (list->entry[i].record_id == record->id) {
+            uint32_t found = probe_table_find(list->entry[i].table, key);
+            return found == PROBE_NOT_FOUND ? fallback : GUEST(const KeyValue, found)->value;
+        }
+    }
+    return fallback;
+}
+
+/* thiscall, (key, flag byte); eax = the value; no writes */
+void containers_glue_record_table_value(void)
+{
+    g_eax = record_table_value(GUEST(const LookupOwner, g_ecx), guest_arg(0), (uint8_t)guest_arg(1));
+    guest_return(8);
+}
+
+/* ---------------------------------------------------------------- keyed take */
+
+/* 0x000C3430: take the entry with `key` out of the object's pair array (pairs at
+ * +0x30, signed count at +0x34): the later pairs move down one place, the count
+ * drops by one, and its value is stored at *out. A key that is not there stores 0. */
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    uint32_t pairs;              /* +0x30  KeyValue[count] */
+    int32_t  count;              /* +0x34 */
+} PairHolder;
+_Static_assert(offsetof(PairHolder, pairs) == 0x30, "PairHolder layout");
+_Static_assert(offsetof(PairHolder, count) == 0x34, "PairHolder layout");
+
+static int32_t pair_holder_find(const PairHolder *h, uint32_t key)
+{
+    const KeyValue *pairs = GUEST(const KeyValue, h->pairs);
+    for (int32_t i = 0; i < h->count; i++)
+        if (pairs[i].key == key)
+            return i;
+    return -1;
+}
+
+static void pair_holder_take(PairHolder *h, uint32_t key, uint32_t *out)
+{
+    int32_t index = pair_holder_find(h, key);
+    uint32_t value;
+
+    if (index < 0) {
+        *out = 0;
+        return;
+    }
+    value = GUEST(const KeyValue, h->pairs)[index].value;
+    h->count--;
+    for (int32_t i = index; i < h->count; i++)
+        GUEST(KeyValue, h->pairs)[i] = GUEST(const KeyValue, h->pairs)[i + 1];
+    *out = value;
+}
+
+/* thiscall, (out, key); eax = out */
+void containers_glue_pair_holder_take(void)
+{
+    uint32_t out = guest_arg(0);
+    pair_holder_take(GUEST(PairHolder, g_ecx), guest_arg(1), GUEST(uint32_t, out));
+    g_eax = out;
+    guest_return(8);
+}
+
+/* the out word, the count, and the pairs from the one taken to the last */
+int containers_writes_pair_holder_take(GuestRange *out, int max)
+{
+    const PairHolder *h = GUEST(const PairHolder, g_ecx);
+    int32_t index = pair_holder_find(h, guest_arg(1));
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+
+    if (index < 0)
+        return n;
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PairHolder, count), sizeof(int32_t));
+    return add_write_range(out, max, n, h->pairs + (uint32_t)index * (uint32_t)sizeof(KeyValue),
+                           (uint32_t)(h->count - index) * (uint32_t)sizeof(KeyValue));
+}
+
+/* ---------------------------------------------------------------- packed code */
+
+/* 0x00136330: pack three numbers into one code. The low 5 bits are the value the
+ * owner's table (+0x20, a ProbeTable) holds for `key` (0 when absent), above them
+ * come the low 6 bits of `third`, and above those `second` (shifted in unmasked):
+ *   code = ((second << 6 | third & 0x3F) << 5) | (value & 0x1F). */
+typedef struct {
+    uint8_t  unknown_0x00[0x20];
+    uint32_t table;              /* +0x20  ProbeTable key -> value */
+} CodeOwner;
+_Static_assert(offsetof(CodeOwner, table) == 0x20, "CodeOwner.table");
+
+static uint32_t packed_code(const CodeOwner *owner, uint32_t key, uint32_t second, uint32_t third)
+{
+    uint32_t entry = probe_table_find(owner->table, key);
+    uint32_t value = entry == PROBE_NOT_FOUND ? 0 : GUEST(const KeyValue, entry)->value;
+
+    return (((third & 0x3Fu) | (second << 6)) << 5) | (value & 0x1Fu);
+}
+
+/* thiscall, (key, second, third); eax = the code; the key's argument slot is stored
+ * back unchanged by the original */
+void containers_glue_packed_code(void)
+{
+    g_eax = packed_code(GUEST(const CodeOwner, g_ecx), guest_arg(0), guest_arg(1), guest_arg(2));
+    guest_return(12);
+}
+
+/* ---------------------------------------------------------------- erase by key */
+
+/* 0x00064DF0: erase the first element whose first dword is `key` from the object's
+ * 12-byte element list (the Dword3Array at +0x88). Returns the new count when one
+ * was erased; otherwise the end of the elements (their start when the list is empty,
+ * which is the same address). */
+typedef struct {
+    uint8_t     unknown_0x00[0x88];
+    Dword3Array list;            /* +0x88 */
+} ListHolder;
+_Static_assert(offsetof(ListHolder, list) == 0x88, "ListHolder layout");
+
+/* The element to erase, or 0 when `key` is not in the list. */
+static uint32_t dword3_find_first(const Dword3Array *list, uint32_t key)
+{
+    uint32_t end = list->data + list->count * DWORD3_SIZE;
+
+    for (uint32_t it = list->data; it != end; it += DWORD3_SIZE)
+        if (GUEST(const Dword3, it)->unknown_0x00 == key)
+            return it;
+    return 0;
+}
+
+static uint32_t list_erase_by_key(Dword3Array *list, uint32_t key)
+{
+    uint32_t found = dword3_find_first(list, key);
+    bool tail_moved;
+
+    if (found == 0)
+        return list->data + list->count * DWORD3_SIZE;
+    return dword3_array_erase(list, found, found + DWORD3_SIZE, &tail_moved);
+}
+
+/* thiscall, (key); eax as described above */
+void containers_glue_list_erase_by_key(void)
+{
+    g_eax = list_erase_by_key(&GUEST(ListHolder, g_ecx)->list, guest_arg(0));
+    guest_return(4);
+}
+
+int containers_writes_list_erase_by_key(GuestRange *out, int max)
+{
+    const Dword3Array *list = &GUEST(const ListHolder, g_ecx)->list;
+    uint32_t found = dword3_find_first(list, guest_arg(0));
+    Dword3ErasePlan plan;
+    int n;
+
+    if (found == 0)
+        return 0;
+    plan = dword3_erase_plan(list, found, found + DWORD3_SIZE);
+    n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ListHolder, list), sizeof(uint32_t));
+    if (n >= 0 && plan.tail > 0)
+        n = add_write_range(out, max, n, plan.dst, (uint32_t)plan.tail * DWORD3_SIZE);
+    return n;
+}

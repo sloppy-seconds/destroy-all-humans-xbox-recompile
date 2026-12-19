@@ -147,6 +147,26 @@ int globals_writes_context_range(GuestRange *out, int max)
     return add_write_range(out, max, 0, context_owner() + (uint32_t)offsetof(ContextStack, range_start), 8u);
 }
 
+/* 0x000D81D0: give a block of n bytes back to the context owner's span: it grows
+ * by the block when the block is adjacent to it (span_absorb, 0x000D99E0).
+ * Returns what that leaves in the result register. */
+#define SPAN_ABSORB_VA 0x000D99E0u
+
+static uint32_t context_release(uint32_t block, uint32_t n)
+{
+    uint32_t args[2] = { block, n };
+    uint32_t span = context_owner() + (uint32_t)offsetof(ContextStack, span_start);
+
+    return guest_thiscall(SPAN_ABSORB_VA, span, 2, args);
+}
+
+/* fastcall (block in ecx, n in edx) */
+void globals_glue_context_release(void)
+{
+    g_eax = context_release(g_ecx, g_edx);
+    guest_return(0);
+}
+
 /* 0x0004C060: follow *0x0025FCEC -> +0x38 -> +0x30 to a value at +0x134; 0
  * when either of the first two links is null. */
 #define CHAIN_25FCEC_HOLDER 0x0025FCECu
