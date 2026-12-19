@@ -15,48 +15,40 @@ them. Take the first one nobody has claimed in your class. The skill:
 
 | class | count |
 |---|---:|
-| easy | 158 |
-| medium | 36 |
-| hard | 2885 |
+| easy | 134 |
+| medium | 33 |
+| hard | 2837 |
 
 ## easy
 
 | VA | tier | insns | callers | route calls | flags | lifted C |
 |---|---|---:|---:|---:|---|---|
-| 0x000D0190 | T2 | 20 | 8 | 65 | callees: 0xCFD00 | [recomp_0019.c:26428](../../src/recomp/gen/recomp_0019.c#L26428) |
-| 0x000D0160 | T2 | 15 | 7 | 7 | callees: 0xCFB50 | [recomp_0019.c:26386](../../src/recomp/gen/recomp_0019.c#L26386) |
 | 0x0003A3F0 | T1 | 3 | 6 | 3 |  | [recomp_0004.c:21807](../../src/recomp/gen/recomp_0004.c#L21807) |
-| 0x000E52C0 | T2 | 76 | 6 | 6 | callees: 0xE5A40 | [recomp_0022.c:14521](../../src/recomp/gen/recomp_0022.c#L14521) |
 | 0x0008A690 | T2 | 64 | 5 | 4 |  | [recomp_0012.c:28168](../../src/recomp/gen/recomp_0012.c#L28168) |
 | 0x0009E0D0 | T2 | 73 | 5 | 1 |  | [recomp_0014.c:25542](../../src/recomp/gen/recomp_0014.c#L25542) |
 | 0x000D3D70 | T2 | 90 | 5 | 3 | callees: 0xCFE50, 0xD03C0 | [recomp_0020.c:5916](../../src/recomp/gen/recomp_0020.c#L5916) |
 | 0x00132030 | T1 | 3 | 4 | 2 |  | [recomp_0030.c:12796](../../src/recomp/gen/recomp_0030.c#L12796) |
-| 0x00067480 | T2 | 45 | 4 | 7 |  | [recomp_0009.c:2444](../../src/recomp/gen/recomp_0009.c#L2444) |
 | 0x0006DC70 | T1 | 2 | 3 | 4 |  | [recomp_0009.c:23886](../../src/recomp/gen/recomp_0009.c#L23886) |
 | 0x000D9BE0 | T1 | 2 | 3 | 3 |  | [recomp_0021.c:2786](../../src/recomp/gen/recomp_0021.c#L2786) |
-| 0x000DA390 | T1 | 2 | 3 | 8 |  | [recomp_0021.c:4591](../../src/recomp/gen/recomp_0021.c#L4591) |
 | 0x001226E0 | T1 | 2 | 3 | 1 |  | [recomp_0028.c:16953](../../src/recomp/gen/recomp_0028.c#L16953) |
 | 0x001226F0 | T1 | 2 | 3 | 1 |  | [recomp_0028.c:16975](../../src/recomp/gen/recomp_0028.c#L16975) |
-| 0x000D19D0 | T2 | 17 | 3 | 8 | callees: 0xCFE50, 0xD03C0 | [recomp_0019.c:31364](../../src/recomp/gen/recomp_0019.c#L31364) |
 | 0x0008A620 | T2 | 45 | 3 | 4 |  | [recomp_0012.c:28072](../../src/recomp/gen/recomp_0012.c#L28072) |
 | 0x00037230 | T1 | 2 | 2 | 1 |  | [recomp_0004.c:11640](../../src/recomp/gen/recomp_0004.c#L11640) |
 | 0x0006ACF0 | T1 | 3 | 2 | 2 |  | [recomp_0009.c:13961](../../src/recomp/gen/recomp_0009.c#L13961) |
 | 0x0006AD00 | T1 | 3 | 2 | 1 |  | [recomp_0009.c:13978](../../src/recomp/gen/recomp_0009.c#L13978) |
 | 0x001AA1C0 | T1 | 4 | 2 | 1 |  | [recomp_0040.c:26196](../../src/recomp/gen/recomp_0040.c#L26196) |
+| 0x0008C0B0 | T2 | 9 | 2 | 1 | callees: 0xD51D0 | [recomp_0013.c:1729](../../src/recomp/gen/recomp_0013.c#L1729) |
 | 0x0010DCA0 | T2 | 9 | 2 | 5 | callees: 0x10DAC0 | [recomp_0026.c:8251](../../src/recomp/gen/recomp_0026.c#L8251) |
 | 0x001A9880 | T1 | 13 | 2 | 6 |  | [recomp_0040.c:24111](../../src/recomp/gen/recomp_0040.c#L24111) |
 | 0x0007B9C0 | T2 | 14 | 2 | 5 | callees: 0xE27D0, 0x112E90 | [recomp_0011.c:8060](../../src/recomp/gen/recomp_0011.c#L8060) |
 | 0x000AA6C0 | T2 | 26 | 2 | 6 | callees: 0x10D940 | [recomp_0016.c:2360](../../src/recomp/gen/recomp_0016.c#L2360) |
-| 0x001344C0 | T2 | 29 | 2 | 1 | callees: 0x133F50 | [recomp_0030.c:19483](../../src/recomp/gen/recomp_0030.c#L19483) |
 | 0x000D1C80 | T2 | 41 | 2 | 5 |  | [recomp_0019.c:31900](../../src/recomp/gen/recomp_0019.c#L31900) |
 | 0x0005FE50 | T2 | 52 | 2 | 1 |  | [recomp_0008.c:6807](../../src/recomp/gen/recomp_0008.c#L6807) |
 | 0x0008A8E0 | T2 | 60 | 2 | 1 |  | [recomp_0012.c:28729](../../src/recomp/gen/recomp_0012.c#L28729) |
 | 0x0008A730 | T2 | 62 | 2 | 2 |  | [recomp_0012.c:28321](../../src/recomp/gen/recomp_0012.c#L28321) |
 | 0x00091600 | T2 | 71 | 2 | 2 |  | [recomp_0013.c:17366](../../src/recomp/gen/recomp_0013.c#L17366) |
 | 0x000363B0 | T2 | 80 | 2 | 3 | callees: 0x29B30 | [recomp_0004.c:9051](../../src/recomp/gen/recomp_0004.c#L9051) |
-| 0x000DBCE0 | T2 | 94 | 2 | 9 |  | [recomp_0021.c:10159](../../src/recomp/gen/recomp_0021.c#L10159) |
 | 0x0008A970 | T2 | 95 | 2 | 1 |  | [recomp_0012.c:28857](../../src/recomp/gen/recomp_0012.c#L28857) |
-| 0x0008C110 | T1 | 2 | 1 | 1 |  | [recomp_0013.c:1821](../../src/recomp/gen/recomp_0013.c#L1821) |
 | 0x000BB5E0 | T1 | 2 | 1 | 2 |  | [recomp_0018.c:95](../../src/recomp/gen/recomp_0018.c#L95) |
 | 0x000BB690 | T1 | 2 | 1 | 3 |  | [recomp_0018.c:281](../../src/recomp/gen/recomp_0018.c#L281) |
 | 0x000D3230 | T1 | 2 | 1 | 1 |  | [recomp_0020.c:3564](../../src/recomp/gen/recomp_0020.c#L3564) |
@@ -76,11 +68,8 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x00122C50 | T1 | 3 | 1 | 1 |  | [recomp_0028.c:18268](../../src/recomp/gen/recomp_0028.c#L18268) |
 | 0x0011DFD0 | T2 | 4 | 1 | 3 | callees: 0xD51D0 | [recomp_0028.c:5691](../../src/recomp/gen/recomp_0028.c#L5691) |
 | 0x000CFCD0 | T2 | 6 | 1 | 2 | callees: 0xCFE50 | [recomp_0019.c:25562](../../src/recomp/gen/recomp_0019.c#L25562) |
-| 0x000D83C0 | T2 | 6 | 1 | 12 | callees: 0xD5200 | [recomp_0020.c:16351](../../src/recomp/gen/recomp_0020.c#L16351) |
-| 0x000AAD90 | T2 | 8 | 1 | 9 | callees: 0x111540 | [recomp_0016.c:3776](../../src/recomp/gen/recomp_0016.c#L3776) |
 | 0x0010DC80 | T2 | 9 | 1 | 1 | callees: 0x10DA70 | [recomp_0026.c:8204](../../src/recomp/gen/recomp_0026.c#L8204) |
 | 0x001AA1D0 | T1 | 9 | 1 | 1 |  | [recomp_0040.c:26215](../../src/recomp/gen/recomp_0040.c#L26215) |
-| 0x000D39A0 | T2 | 10 | 1 | 8 | callees: 0xCFB50 | [recomp_0020.c:5168](../../src/recomp/gen/recomp_0020.c#L5168) |
 | 0x001A4210 | T1 | 11 | 1 | 5 |  | [recomp_0040.c:8348](../../src/recomp/gen/recomp_0040.c#L8348) |
 | 0x00075470 | T2 | 12 | 1 | 6 | callees: 0x507B0 | [recomp_0010.c:18194](../../src/recomp/gen/recomp_0010.c#L18194) |
 | 0x00093BF0 | T2 | 13 | 1 | 2 | callees: 0xFACE0 | [recomp_0013.c:24334](../../src/recomp/gen/recomp_0013.c#L24334) |
@@ -91,7 +80,6 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x0009BF40 | T2 | 17 | 1 | 2 | callees: 0x21E10 tail | [recomp_0014.c:18853](../../src/recomp/gen/recomp_0014.c#L18853) |
 | 0x0011D650 | T2 | 19 | 1 | 3 | callees: 0x10E490 | [recomp_0028.c:3971](../../src/recomp/gen/recomp_0028.c#L3971) |
 | 0x001320B0 | T2 | 20 | 1 | 2 | callees: 0xBB6E0 | [recomp_0030.c:12990](../../src/recomp/gen/recomp_0030.c#L12990) |
-| 0x0008C120 | T2 | 21 | 1 | 11 | callees: 0xD5200 | [recomp_0013.c:1837](../../src/recomp/gen/recomp_0013.c#L1837) |
 | 0x00089A20 | T2 | 24 | 1 | 1 | callees: 0x899E0 | [recomp_0012.c:25945](../../src/recomp/gen/recomp_0012.c#L25945) |
 | 0x000E9DD0 | T2 | 26 | 1 | 1 | callees: 0xD8380 | [recomp_0023.c:5292](../../src/recomp/gen/recomp_0023.c#L5292) |
 | 0x000AF5B0 | T2 | 27 | 1 | 1 | callees: 0xE2300 | [recomp_0016.c:14807](../../src/recomp/gen/recomp_0016.c#L14807) |
@@ -99,21 +87,16 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x000CE570 | T1 | 28 | 1 | 1 |  | [recomp_0019.c:21387](../../src/recomp/gen/recomp_0019.c#L21387) |
 | 0x00181490 | T2 | 28 | 1 | 3 | callees: 0xB8CE0 | [recomp_0036.c:23846](../../src/recomp/gen/recomp_0036.c#L23846) |
 | 0x00089440 | T2 | 29 | 1 | 2 | callees: 0x11C50 | [recomp_0012.c:24482](../../src/recomp/gen/recomp_0012.c#L24482) |
-| 0x000D1970 | T2 | 30 | 1 | 4 | callees: 0xCFE50, 0xCFE90, 0xD03C0 | [recomp_0019.c:31294](../../src/recomp/gen/recomp_0019.c#L31294) |
 | 0x000D36C0 | T2 | 30 | 1 | 1 | callees: 0xD3C80 | [recomp_0020.c:4591](../../src/recomp/gen/recomp_0020.c#L4591) |
 | 0x00134650 | T1 | 31 | 1 | 3 |  | [recomp_0030.c:19838](../../src/recomp/gen/recomp_0030.c#L19838) |
 | 0x000D2200 | T2 | 41 | 1 | 2 | callees: 0xCFCE0 | [recomp_0020.c:198](../../src/recomp/gen/recomp_0020.c#L198) |
-| 0x0002EAA0 | T2 | 44 | 1 | 8 |  | [recomp_0003.c:20708](../../src/recomp/gen/recomp_0003.c#L20708) |
 | 0x00048F10 | T2 | 44 | 1 | 3 | callees: 0xD51D0 | [recomp_0006.c:13828](../../src/recomp/gen/recomp_0006.c#L13828) |
-| 0x000660E0 | T2 | 44 | 1 | 9 |  | [recomp_0008.c:27533](../../src/recomp/gen/recomp_0008.c#L27533) |
 | 0x0007B900 | T2 | 44 | 1 | 1 |  | [recomp_0011.c:7941](../../src/recomp/gen/recomp_0011.c#L7941) |
-| 0x00095640 | T2 | 44 | 1 | 1 |  | [recomp_0013.c:29785](../../src/recomp/gen/recomp_0013.c#L29785) |
 | 0x000C6EB0 | T2 | 45 | 1 | 3 |  | [recomp_0019.c:3991](../../src/recomp/gen/recomp_0019.c#L3991) |
+| 0x000DB2D0 | T2 | 45 | 1 | 1 | callees: 0xDAB00, 0xDBCE0 | [recomp_0021.c:8124](../../src/recomp/gen/recomp_0021.c#L8124) |
 | 0x000FEF30 | T2 | 46 | 1 | 4 | callees: 0xFF1E0, 0xFF250 | [recomp_0024.c:24386](../../src/recomp/gen/recomp_0024.c#L24386) |
-| 0x00095700 | T2 | 48 | 1 | 1 |  | [recomp_0013.c:29983](../../src/recomp/gen/recomp_0013.c#L29983) |
 | 0x000FF280 | T2 | 48 | 1 | 4 | callees: 0xD51D0 | [recomp_0024.c:25162](../../src/recomp/gen/recomp_0024.c#L25162) |
 | 0x00113EE0 | T2 | 52 | 1 | 3 |  | [recomp_0027.c:1246](../../src/recomp/gen/recomp_0027.c#L1246) |
-| 0x000FEFD0 | T2 | 53 | 1 | 7 | callees: 0xFF1E0, 0xFF250 | [recomp_0024.c:24527](../../src/recomp/gen/recomp_0024.c#L24527) |
 | 0x0010E520 | T2 | 53 | 1 | 3 |  | [recomp_0026.c:10262](../../src/recomp/gen/recomp_0026.c#L10262) |
 | 0x0010E370 | T2 | 55 | 1 | 3 |  | [recomp_0026.c:9886](../../src/recomp/gen/recomp_0026.c#L9886) |
 | 0x00059C40 | T2 | 60 | 1 | 2 |  | [recomp_0007.c:26932](../../src/recomp/gen/recomp_0007.c#L26932) |
@@ -122,16 +105,11 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x00097950 | T2 | 71 | 1 | 3 | callees: 0xD51D0 | [recomp_0014.c:5556](../../src/recomp/gen/recomp_0014.c#L5556) |
 | 0x000D1E30 | T2 | 72 | 1 | 1 | callees: 0xCFB50, 0xD0430 | [recomp_0019.c:32274](../../src/recomp/gen/recomp_0019.c#L32274) |
 | 0x000DDF10 | T2 | 73 | 1 | 4 | callees: 0xFACE0 | [recomp_0021.c:16375](../../src/recomp/gen/recomp_0021.c#L16375) |
-| 0x00069170 | T2 | 80 | 1 | 7 | callees: 0xD54A0 | [recomp_0009.c:7847](../../src/recomp/gen/recomp_0009.c#L7847) |
 | 0x000677B0 | T2 | 85 | 1 | 6 |  | [recomp_0009.c:3120](../../src/recomp/gen/recomp_0009.c#L3120) |
 | 0x0005CA70 | T2 | 86 | 1 | 2 | callees: 0x29B30 | [recomp_0007.c:36931](../../src/recomp/gen/recomp_0007.c#L36931) |
 | 0x00059B40 | T2 | 93 | 1 | 5 |  | [recomp_0007.c:26697](../../src/recomp/gen/recomp_0007.c#L26697) |
-| 0x00069480 | T2 | 99 | 1 | 7 |  | [recomp_0009.c:8730](../../src/recomp/gen/recomp_0009.c#L8730) |
 | 0x000816A0 | T2 | 2 | 0 | 4 | callees: 0x29B30 tail | [recomp_0011.c:25114](../../src/recomp/gen/recomp_0011.c#L25114) |
 | 0x00089C70 | T1 | 2 | 0 | 2 |  | [recomp_0012.c:26472](../../src/recomp/gen/recomp_0012.c#L26472) |
-| 0x000B8410 | T1 | 2 | 0 | 6 |  | [recomp_0017.c:13349](../../src/recomp/gen/recomp_0017.c#L13349) |
-| 0x000C6EA0 | T1 | 2 | 0 | 6 |  | [recomp_0019.c:3975](../../src/recomp/gen/recomp_0019.c#L3975) |
-| 0x000C7330 | T1 | 2 | 0 | 6 |  | [recomp_0019.c:4877](../../src/recomp/gen/recomp_0019.c#L4877) |
 | 0x000E0A30 | T1 | 2 | 0 | 4 |  | [recomp_0022.c:591](../../src/recomp/gen/recomp_0022.c#L591) |
 | 0x0012B600 | T1 | 2 | 0 | 2 |  | [recomp_0029.c:19520](../../src/recomp/gen/recomp_0029.c#L19520) |
 | 0x00166490 | T1 | 2 | 0 | 2 |  | [recomp_0035.c:8998](../../src/recomp/gen/recomp_0035.c#L8998) |
@@ -148,8 +126,6 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x001AEF30 | T1 | 2 | 0 | 2 |  | [recomp_0045.c:1949](../../src/recomp/gen/recomp_0045.c#L1949) |
 | 0x001AEF40 | T1 | 2 | 0 | 2 |  | [recomp_0045.c:1966](../../src/recomp/gen/recomp_0045.c#L1966) |
 | 0x00042620 | T1 | 3 | 0 | 2 |  | [recomp_0005.c:18251](../../src/recomp/gen/recomp_0005.c#L18251) |
-| 0x000AE9B0 | T1 | 3 | 0 | 6 |  | [recomp_0016.c:13148](../../src/recomp/gen/recomp_0016.c#L13148) |
-| 0x000DA180 | T1 | 3 | 0 | 8 |  | [recomp_0021.c:4122](../../src/recomp/gen/recomp_0021.c#L4122) |
 | 0x0002DDE0 | T2 | 4 | 0 | 4 | callees: 0x417A0 | [recomp_0003.c:18129](../../src/recomp/gen/recomp_0003.c#L18129) |
 | 0x001AEB80 | T1 | 4 | 0 | 2 |  | [recomp_0045.c:1223](../../src/recomp/gen/recomp_0045.c#L1223) |
 | 0x001AF490 | T1 | 4 | 0 | 2 |  | [recomp_0045.c:2974](../../src/recomp/gen/recomp_0045.c#L2974) |
@@ -188,8 +164,7 @@ them. Take the first one nobody has claimed in your class. The skill:
 |---|---|---:|---:|---:|---|---|
 | 0x000B83C0 | T2 | 6 | 5 | 2 | callees: 0x3A3F0 (not readable) | [recomp_0017.c:13245](../../src/recomp/gen/recomp_0017.c#L13245) |
 | 0x00082330 | T1 | 3 | 2 | 1 | x87 | [recomp_0012.c:2352](../../src/recomp/gen/recomp_0012.c#L2352) |
-| 0x0017BD70 | T2 | 105 | 2 | 2 | x87 | [recomp_0036.c:11977](../../src/recomp/gen/recomp_0036.c#L11977) |
-| 0x00034FF0 | T2 | 2 | 1 | 1 | callees: 0x328F0 tail (not readable) | [recomp_0004.c:5520](../../src/recomp/gen/recomp_0004.c#L5520) |
+| 0x0017BD70 | T2 | 105 | 2 | 3 | x87 | [recomp_0036.c:11977](../../src/recomp/gen/recomp_0036.c#L11977) |
 | 0x00051000 | T1 | 3 | 1 | 1 | x87 | [recomp_0007.c:1863](../../src/recomp/gen/recomp_0007.c#L1863) |
 | 0x000CE670 | T2 | 4 | 1 | 1 | callees: 0xCE570 (not readable) | [recomp_0019.c:21609](../../src/recomp/gen/recomp_0019.c#L21609) |
 | 0x0005D8F0 | T2 | 9 | 1 | 3 | callees: 0x134650 (not readable) | [recomp_0008.c:17](../../src/recomp/gen/recomp_0008.c#L17) |
@@ -201,12 +176,11 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x0008AEF0 | T2 | 39 | 1 | 1 | callees: 0x8A970 (not readable) | [recomp_0012.c:29936](../../src/recomp/gen/recomp_0012.c#L29936) |
 | 0x0010E720 | T2 | 43 | 1 | 3 | callees: 0x40890, 0x10E370 (not readable) | [recomp_0026.c:10691](../../src/recomp/gen/recomp_0026.c#L10691) |
 | 0x0005FF10 | T2 | 45 | 1 | 1 | callees: 0x5FE50 (not readable), 0xE1B10 | [recomp_0008.c:7019](../../src/recomp/gen/recomp_0008.c#L7019) |
-| 0x000DB2D0 | T2 | 45 | 1 | 1 | callees: 0xDAB00, 0xDBCE0 (not readable) | [recomp_0021.c:8124](../../src/recomp/gen/recomp_0021.c#L8124) |
 | 0x0007B9F0 | T2 | 57 | 1 | 1 | x87 | [recomp_0011.c:8108](../../src/recomp/gen/recomp_0011.c#L8108) |
 | 0x000EC3E0 | T2 | 61 | 1 | 2 | sse | [recomp_0023.c:10670](../../src/recomp/gen/recomp_0023.c#L10670) |
 | 0x001A72F0 | T2 | 86 | 1 | 3 | x87 | [recomp_0040.c:19260](../../src/recomp/gen/recomp_0040.c#L19260) |
 | 0x000CEEE0 | T2 | 99 | 1 | 4 | x87 | [recomp_0019.c:23306](../../src/recomp/gen/recomp_0019.c#L23306) |
-| 0x000680E0 | T2 | 106 | 1 | 3 | x87; callees: 0x67480 (not readable), 0x675D0 (not readable), 0xD4300 | [recomp_0009.c:4724](../../src/recomp/gen/recomp_0009.c#L4724) |
+| 0x000680E0 | T2 | 106 | 1 | 3 | x87; callees: 0x67480, 0x675D0 (not readable), 0xD4300 | [recomp_0009.c:4724](../../src/recomp/gen/recomp_0009.c#L4724) |
 | 0x00135A50 | T2 | 2 | 0 | 2 | callees: 0x12C550 tail (not readable) | [recomp_0030.c:23355](../../src/recomp/gen/recomp_0030.c#L23355) |
 | 0x00135A60 | T2 | 2 | 0 | 2 | callees: 0x12C530 tail (not readable) | [recomp_0030.c:23375](../../src/recomp/gen/recomp_0030.c#L23375) |
 | 0x001AE6E0 | T2 | 2 | 0 | 2 | callees: 0x8C090 tail (not readable) | [recomp_0045.c:367](../../src/recomp/gen/recomp_0045.c#L367) |
@@ -215,9 +189,8 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x001AE8B0 | T1 | 4 | 0 | 2 | x87 | [recomp_0045.c:615](../../src/recomp/gen/recomp_0045.c#L615) |
 | 0x001AF470 | T1 | 4 | 0 | 2 | x87 | [recomp_0045.c:2912](../../src/recomp/gen/recomp_0045.c#L2912) |
 | 0x001AF480 | T1 | 4 | 0 | 2 | x87 | [recomp_0045.c:2943](../../src/recomp/gen/recomp_0045.c#L2943) |
-| 0x00043410 | T1 | 6 | 0 | 288 | x87 | [recomp_0005.c:21235](../../src/recomp/gen/recomp_0005.c#L21235) |
 | 0x000DDCE0 | T2 | 8 | 0 | 2 | callees: 0x19F2B0 (not readable) | [recomp_0021.c:16003](../../src/recomp/gen/recomp_0021.c#L16003) |
-| 0x000C79D0 | T2 | 15 | 0 | 842 | callees: 0x174850 (not readable) | [recomp_0019.c:6076](../../src/recomp/gen/recomp_0019.c#L6076) |
+| 0x000C79D0 | T2 | 15 | 0 | 848 | callees: 0x174850 (not readable) | [recomp_0019.c:6076](../../src/recomp/gen/recomp_0019.c#L6076) |
 | 0x00050F30 | T2 | 26 | 0 | 2 | x87; callees: 0x29B30 | [recomp_0007.c:1731](../../src/recomp/gen/recomp_0007.c#L1731) |
 | 0x001AE630 | T2 | 29 | 0 | 2 | callees: 0x7B900 (not readable) | [recomp_0045.c:306](../../src/recomp/gen/recomp_0045.c#L306) |
 | 0x0011D560 | T2 | 69 | 0 | 6 | callees: 0x10E520 (not readable) | [recomp_0028.c:3711](../../src/recomp/gen/recomp_0028.c#L3711) |
@@ -227,91 +200,87 @@ them. Take the first one nobody has claimed in your class. The skill:
 
 | VA | tier | insns | callers | route calls | flags | lifted C |
 |---|---|---:|---:|---:|---|---|
-| 0x0006B6F0 | T3 | 8 | 431 | 101494 | reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0xD8110, 0xD97F0 (not readable) | [recomp_0009.c:16040](../../src/recomp/gen/recomp_0009.c#L16040) |
+| 0x0006B6F0 | T3 | 8 | 431 | 99791 | reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0xD8110, 0xD97F0 (not readable) | [recomp_0009.c:16040](../../src/recomp/gen/recomp_0009.c#L16040) |
 | 0x000B9FA0 | T3 | 46 | 99 | 1538 | indirect calls; callees: 0xB9BC0 | [recomp_0017.c:19202](../../src/recomp/gen/recomp_0017.c#L19202) |
 | 0x000B9F30 | T3 | 42 | 88 | 163 | indirect calls; callees: 0xB9BC0 | [recomp_0017.c:19114](../../src/recomp/gen/recomp_0017.c#L19114) |
-| 0x00108EA0 | T3 | 44 | 76 | 602 | reaches indirect calls (via 0xCB330); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0xCC780, 0xCE640, 0xCE830 | [recomp_0025.c:24221](../../src/recomp/gen/recomp_0025.c#L24221) |
-| 0x00018A40 | T3 | 2 | 63 | 483 | reaches indirect calls (via 0x1ACF0); callees: 0x1ACF0 tail (not readable) | [recomp_0001.c:5235](../../src/recomp/gen/recomp_0001.c#L5235) |
-| 0x0001B300 | T3 | 165 | 60 | 426 | reaches indirect calls (via 0x1EB00); reaches Lua core (0x190ED0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; indirect calls; callees: 0x112F0 (not readable), 0x1AF90 (not readable), 0x1B050 (not readable), 0x1E310 (not readable), 0x1E6D0 (not readable), 0x1EB00 (not readable), 0x30450 (not readable), 0x417C0 (not readable), 0x95280 (not readable), 0xD42C0, 0x19E6E0 | [recomp_0001.c:13928](../../src/recomp/gen/recomp_0001.c#L13928) |
-| 0x00104710 | T3 | 5 | 53 | 119752 | reaches indirect calls (via 0x11AC20); callees: 0x11BAD0 tail (not readable) | [recomp_0025.c:9750](../../src/recomp/gen/recomp_0025.c#L9750) |
-| 0x00074A00 | T3 | 147 | 43 | 27 | reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); indirect calls; callees: 0x740B0, 0x740F0 (not readable), 0x748F0 (not readable), 0x111440 | [recomp_0010.c:16014](../../src/recomp/gen/recomp_0010.c#L16014) |
-| 0x0004C920 | T3 | 40 | 40 | 45180 | indirect calls | [recomp_0006.c:25403](../../src/recomp/gen/recomp_0006.c#L25403) |
-| 0x000BAF70 | T3 | 18 | 35 | 606 | reaches indirect calls (via 0xBB970); callees: 0xBB970 (not readable), 0xBC2F0 (not readable) | [recomp_0017.c:21964](../../src/recomp/gen/recomp_0017.c#L21964) |
-| 0x0001B580 | T3 | 80 | 34 | 459 | reaches indirect calls (via 0x1B0E0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; callees: 0x112F0 (not readable), 0x1B0E0 (not readable), 0x1B1C0 (not readable), 0x1B500 (not readable), 0x5AF60 (not readable), 0x5B3D0 (not readable), 0x94270 (not readable), 0x94BA0 (not readable), 0xD4300 | [recomp_0001.c:14426](../../src/recomp/gen/recomp_0001.c#L14426) |
-| 0x00104E90 | T3 | 25 | 33 | 77 | indirect calls; callees: 0x9E310 | [recomp_0025.c:11311](../../src/recomp/gen/recomp_0025.c#L11311) |
-| 0x00104690 | T3 | 8 | 32 | 109 | reaches indirect calls (via 0x118F40); callees: 0x118F40 (not readable) | [recomp_0025.c:9546](../../src/recomp/gen/recomp_0025.c#L9546) |
-| 0x0005C370 | T3 | 70 | 31 | 3820 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x97600 (not readable) | [recomp_0007.c:35269](../../src/recomp/gen/recomp_0007.c#L35269) |
+| 0x00108EA0 | T3 | 44 | 76 | 593 | reaches indirect calls (via 0xCB330); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0xCC780, 0xCE640, 0xCE830 | [recomp_0025.c:24221](../../src/recomp/gen/recomp_0025.c#L24221) |
+| 0x00018A40 | T3 | 2 | 63 | 499 | reaches indirect calls (via 0x1ACF0); callees: 0x1ACF0 tail (not readable) | [recomp_0001.c:5235](../../src/recomp/gen/recomp_0001.c#L5235) |
+| 0x0001B300 | T3 | 165 | 60 | 408 | reaches indirect calls (via 0x1EB00); reaches Lua core (0x190ED0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; indirect calls; callees: 0x112F0 (not readable), 0x1AF90 (not readable), 0x1B050 (not readable), 0x1E310 (not readable), 0x1E6D0 (not readable), 0x1EB00 (not readable), 0x30450 (not readable), 0x417C0 (not readable), 0x95280 (not readable), 0xD42C0, 0x19E6E0 | [recomp_0001.c:13928](../../src/recomp/gen/recomp_0001.c#L13928) |
+| 0x00104710 | T3 | 5 | 53 | 114735 | reaches indirect calls (via 0x11AC20); callees: 0x11BAD0 tail (not readable) | [recomp_0025.c:9750](../../src/recomp/gen/recomp_0025.c#L9750) |
+| 0x00074A00 | T3 | 147 | 43 | 15 | reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); indirect calls; callees: 0x740B0, 0x740F0 (not readable), 0x748F0 (not readable), 0x111440 | [recomp_0010.c:16014](../../src/recomp/gen/recomp_0010.c#L16014) |
+| 0x0004C920 | T3 | 40 | 40 | 43298 | indirect calls | [recomp_0006.c:25403](../../src/recomp/gen/recomp_0006.c#L25403) |
+| 0x000BAF70 | T3 | 18 | 35 | 582 | reaches indirect calls (via 0xBB970); callees: 0xBB970 (not readable), 0xBC2F0 (not readable) | [recomp_0017.c:21964](../../src/recomp/gen/recomp_0017.c#L21964) |
+| 0x0001B580 | T3 | 80 | 34 | 441 | reaches indirect calls (via 0x1B0E0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; callees: 0x112F0 (not readable), 0x1B0E0 (not readable), 0x1B1C0 (not readable), 0x1B500 (not readable), 0x5AF60 (not readable), 0x5B3D0 (not readable), 0x94270 (not readable), 0x94BA0 (not readable), 0xD4300 | [recomp_0001.c:14426](../../src/recomp/gen/recomp_0001.c#L14426) |
+| 0x00104E90 | T3 | 25 | 33 | 76 | indirect calls; callees: 0x9E310 | [recomp_0025.c:11311](../../src/recomp/gen/recomp_0025.c#L11311) |
+| 0x00104690 | T3 | 8 | 32 | 103 | reaches indirect calls (via 0x118F40); callees: 0x118F40 (not readable) | [recomp_0025.c:9546](../../src/recomp/gen/recomp_0025.c#L9546) |
+| 0x0005C370 | T3 | 70 | 31 | 5271 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x97600 (not readable) | [recomp_0007.c:35269](../../src/recomp/gen/recomp_0007.c#L35269) |
 | 0x001393B0 | T3 | 29 | 30 | 100 | reaches indirect calls (via 0x192CC0); reaches Lua core (0x191020); callees: 0x1392F0 (not readable) | [recomp_0031.c:8540](../../src/recomp/gen/recomp_0031.c#L8540) |
-| 0x0001B670 | T3 | 39 | 30 | 94885 | reaches indirect calls (via 0x1B300); reaches Lua core (0x190ED0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; callees: 0x1B300 (not readable), 0x3BF80 (not readable), 0x94A90 | [recomp_0001.c:14621](../../src/recomp/gen/recomp_0001.c#L14621) |
-| 0x001047E0 | T3 | 19 | 29 | 48 | reaches indirect calls (via 0x118F40); callees: 0x1184A0 (not readable), 0x118F40 (not readable) | [recomp_0025.c:10179](../../src/recomp/gen/recomp_0025.c#L10179) |
-| 0x000B8F60 | T3 | 18 | 25 | 32207 | reaches indirect calls (via 0xB8EA0); callees: 0xB8EA0 (not readable) | [recomp_0017.c:15348](../../src/recomp/gen/recomp_0017.c#L15348) |
-| 0x000112F0 | T3 | 4 | 24 | 878 | indirect calls | [recomp_0000.c:804](../../src/recomp/gen/recomp_0000.c#L804) |
-| 0x000E35F0 | T3 | 34 | 24 | 1269 | indirect calls; callees: 0x909C0, 0x10E290 | [recomp_0022.c:9020](../../src/recomp/gen/recomp_0022.c#L9020) |
-| 0x00107DA0 | T3 | 64 | 24 | 154423 | reaches indirect calls (via 0xE2BC0); callees: 0xE27D0, 0xE2800, 0xE2AB0 (not readable), 0xE2BC0 (not readable), 0xF2420 (not readable) | [recomp_0025.c:20699](../../src/recomp/gen/recomp_0025.c#L20699) |
+| 0x0001B670 | T3 | 39 | 30 | 93805 | reaches indirect calls (via 0x1B300); reaches Lua core (0x190ED0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; callees: 0x1B300 (not readable), 0x3BF80 (not readable), 0x94A90 | [recomp_0001.c:14621](../../src/recomp/gen/recomp_0001.c#L14621) |
+| 0x001047E0 | T3 | 19 | 29 | 44 | reaches indirect calls (via 0x118F40); callees: 0x1184A0 (not readable), 0x118F40 (not readable) | [recomp_0025.c:10179](../../src/recomp/gen/recomp_0025.c#L10179) |
+| 0x000B8F60 | T3 | 18 | 25 | 31256 | reaches indirect calls (via 0xB8EA0); callees: 0xB8EA0 (not readable) | [recomp_0017.c:15348](../../src/recomp/gen/recomp_0017.c#L15348) |
+| 0x000112F0 | T3 | 4 | 24 | 842 | indirect calls | [recomp_0000.c:804](../../src/recomp/gen/recomp_0000.c#L804) |
+| 0x000E35F0 | T3 | 34 | 24 | 1268 | indirect calls; callees: 0x909C0, 0x10E290 | [recomp_0022.c:9020](../../src/recomp/gen/recomp_0022.c#L9020) |
+| 0x00107DA0 | T3 | 64 | 24 | 153340 | reaches indirect calls (via 0xE2BC0); callees: 0xE27D0, 0xE2800, 0xE2AB0 (not readable), 0xE2BC0 (not readable), 0xF2420 (not readable) | [recomp_0025.c:20699](../../src/recomp/gen/recomp_0025.c#L20699) |
 | 0x000F9090 | T3 | 135 | 24 | 1523 | reaches indirect calls (via 0x192CC0); reaches Lua core (0x191410); indirect calls; callees: 0xD54A0, 0xFBCB0, 0xFBCF0 (not readable), 0xFBEA0 (not readable), 0x1390A0 (not readable), 0x1390F0 (not readable), 0x139280 (not readable), 0x1392C0, 0x139410, 0x139450, 0x139520 (not readable) | [recomp_0024.c:5936](../../src/recomp/gen/recomp_0024.c#L5936) |
-| 0x0006EA40 | T3 | 42 | 23 | 19482 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x5C370 (not readable) | [recomp_0009.c:26952](../../src/recomp/gen/recomp_0009.c#L26952) |
-| 0x00057C10 | T3 | 97 | 23 | 380 | reaches indirect calls (via 0xCB330); x87; callees: 0x7DDE0 (not readable), 0x7DED0, 0x7DF20 (not readable), 0xD41A0 | [recomp_0007.c:20847](../../src/recomp/gen/recomp_0007.c#L20847) |
+| 0x0006EA40 | T3 | 42 | 23 | 19682 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x5C370 (not readable) | [recomp_0009.c:26952](../../src/recomp/gen/recomp_0009.c#L26952) |
+| 0x00057C10 | T3 | 97 | 23 | 289 | reaches indirect calls (via 0xCB330); x87; callees: 0x7DDE0 (not readable), 0x7DED0, 0x7DF20 (not readable), 0xD41A0 | [recomp_0007.c:20847](../../src/recomp/gen/recomp_0007.c#L20847) |
 | 0x00139280 | T3 | 3 | 21 | 8940 | reaches indirect calls (via 0x192CC0); reaches Lua core (0x191410); callees: 0x191410 (not readable) | [recomp_0031.c:8236](../../src/recomp/gen/recomp_0031.c#L8236) |
-| 0x000E37E0 | T3 | 52 | 21 | 3388 | indirect calls; callees: 0x10E290, 0x110270 | [recomp_0022.c:9389](../../src/recomp/gen/recomp_0022.c#L9389) |
-| 0x000E5FF0 | T3 | 13 | 20 | 45779 | reaches indirect calls (via 0x6B710); callees: 0xE6410, 0xE6430 (not readable) | [recomp_0022.c:16746](../../src/recomp/gen/recomp_0022.c#L16746) |
-| 0x00074000 | T3 | 15 | 20 | 44850 | reaches indirect calls (via 0x63E60); callees: 0x63E60 (not readable), 0x109F70 | [recomp_0010.c:14454](../../src/recomp/gen/recomp_0010.c#L14454) |
-| 0x000817E0 | T3 | 7 | 19 | 7 | indirect calls | [recomp_0011.c:25346](../../src/recomp/gen/recomp_0011.c#L25346) |
-| 0x000F93F0 | T4 | 433 | 19 | 1034663 | reaches indirect calls (via 0x1925C0); reaches Lua core (0x190ED0); reaches unbounded 0xD83E0 (rdtsc: not replayable); x87; indirect calls (tail jump: vtable); callees: 0x5A280, 0x60C10 (not readable), 0xD4740, 0xF8870, 0xF88B0, 0xF8DE0, 0xF8E30, 0xF9270, 0xFBC30 (not readable), 0xFBC60, 0xFBCB0, 0xFBCC0 (not readable), 0x133F50, 0x1390A0 (not readable), 0x139100 (not readable), 0x1391E0 (not readable), 0x139210 (not readable), 0x1392A0 (not readable), 0x1392C0, 0x1393F0 | [recomp_0024.c:6602](../../src/recomp/gen/recomp_0024.c#L6602) |
-| 0x00108F70 | T3 | 67 | 17 | 697 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x6B710, 0xE2E90 (not readable), 0xE48B0 (not readable), 0xFBA40 (not readable), 0x111BD0 | [recomp_0025.c:24371](../../src/recomp/gen/recomp_0025.c#L24371) |
-| 0x00050A80 | T3 | 89 | 17 | 7441 | reaches indirect calls (via 0x74A00); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; indirect calls; callees: 0x74A00 (not readable), 0x7E570, 0x7E590 (not readable), 0x9D6B0 | [recomp_0007.c:682](../../src/recomp/gen/recomp_0007.c#L682) |
-| 0x000D1870 | T3 | 8 | 16 | 79 | indirect calls; callees: 0xDAAF0 | [recomp_0019.c:31051](../../src/recomp/gen/recomp_0019.c#L31051) |
+| 0x000E37E0 | T3 | 52 | 21 | 3385 | indirect calls; callees: 0x10E290, 0x110270 | [recomp_0022.c:9389](../../src/recomp/gen/recomp_0022.c#L9389) |
+| 0x000E5FF0 | T3 | 13 | 20 | 43967 | reaches indirect calls (via 0x6B710); callees: 0xE6410, 0xE6430 (not readable) | [recomp_0022.c:16746](../../src/recomp/gen/recomp_0022.c#L16746) |
+| 0x00074000 | T3 | 15 | 20 | 42972 | reaches indirect calls (via 0x63E60); callees: 0x63E60 (not readable), 0x109F70 | [recomp_0010.c:14454](../../src/recomp/gen/recomp_0010.c#L14454) |
+| 0x000817E0 | T3 | 7 | 19 | 5 | indirect calls | [recomp_0011.c:25346](../../src/recomp/gen/recomp_0011.c#L25346) |
+| 0x000F93F0 | T4 | 433 | 19 | 1004486 | reaches indirect calls (via 0x1925C0); reaches Lua core (0x190ED0); reaches unbounded 0xD83E0 (rdtsc: not replayable); x87; indirect calls (tail jump: vtable); callees: 0x5A280, 0x60C10 (not readable), 0xD4740, 0xF8870, 0xF88B0, 0xF8DE0, 0xF8E30, 0xF9270, 0xFBC30 (not readable), 0xFBC60, 0xFBCB0, 0xFBCC0 (not readable), 0x133F50, 0x1390A0 (not readable), 0x139100 (not readable), 0x1391E0 (not readable), 0x139210 (not readable), 0x1392A0 (not readable), 0x1392C0, 0x1393F0 | [recomp_0024.c:6602](../../src/recomp/gen/recomp_0024.c#L6602) |
+| 0x00108F70 | T3 | 67 | 17 | 696 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x6B710, 0xE2E90 (not readable), 0xE48B0 (not readable), 0xFBA40 (not readable), 0x111BD0 | [recomp_0025.c:24371](../../src/recomp/gen/recomp_0025.c#L24371) |
+| 0x00050A80 | T3 | 89 | 17 | 7233 | reaches indirect calls (via 0x74A00); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; indirect calls; callees: 0x74A00 (not readable), 0x7E570, 0x7E590 (not readable), 0x9D6B0 | [recomp_0007.c:682](../../src/recomp/gen/recomp_0007.c#L682) |
+| 0x000D1870 | T3 | 8 | 16 | 82 | indirect calls; callees: 0xDAAF0 | [recomp_0019.c:31051](../../src/recomp/gen/recomp_0019.c#L31051) |
 | 0x0010D950 | T3 | 17 | 16 | 15 | indirect calls; callees: 0xD8110 | [recomp_0026.c:6929](../../src/recomp/gen/recomp_0026.c#L6929) |
 | 0x000FC870 | T3 | 28 | 16 | 30 | reaches indirect calls (via 0x6B710); callees: 0x6B710, 0x909C0 | [recomp_0024.c:16123](../../src/recomp/gen/recomp_0024.c#L16123) |
 | 0x000954F0 | T3 | 43 | 16 | 70 | reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; callees: 0x6B6F0 (not readable) | [recomp_0013.c:29454](../../src/recomp/gen/recomp_0013.c#L29454) |
-| 0x00107C40 | T3 | 50 | 16 | 35 | reaches indirect calls (via 0xD1870); x87; callees: 0xCFC00, 0xCFD00, 0xCFE90, 0xD1790, 0xD17C0, 0xD17F0, 0xD1870 (not readable) | [recomp_0025.c:20328](../../src/recomp/gen/recomp_0025.c#L20328) |
+| 0x00107C40 | T3 | 50 | 16 | 44 | reaches indirect calls (via 0xD1870); x87; callees: 0xCFC00, 0xCFD00, 0xCFE90, 0xD1790, 0xD17C0, 0xD17F0, 0xD1870 (not readable) | [recomp_0025.c:20328](../../src/recomp/gen/recomp_0025.c#L20328) |
 | 0x00110570 | T3 | 24 | 15 | 110 | indirect calls; callees: 0xDAAF0, 0x19E6E0 | [recomp_0026.c:16159](../../src/recomp/gen/recomp_0026.c#L16159) |
 | 0x0002EB60 | T3 | 29 | 15 | 110 | reaches indirect calls (via 0x6B710); callees: 0x6B710 | [recomp_0003.c:20868](../../src/recomp/gen/recomp_0003.c#L20868) |
 | 0x0001B500 | T3 | 50 | 15 | 1 | reaches indirect calls (via 0x3C120); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x3BF80 (not readable), 0x3C120 (not readable) | [recomp_0001.c:14293](../../src/recomp/gen/recomp_0001.c#L14293) |
 | 0x0009E510 | T3 | 53 | 15 | 1 | indirect calls; callees: 0x9E0D0 (not readable) | [recomp_0014.c:26404](../../src/recomp/gen/recomp_0014.c#L26404) |
-| 0x000D83E0 | T2 | 12 | 14 | 50343 | reaches unbounded 0xD83E0 (rdtsc: not replayable); hw; callees: 0x139DA0 (not readable), 0x13A600 (not readable) | [recomp_0020.c:16379](../../src/recomp/gen/recomp_0020.c#L16379) |
-| 0x000E3500 | T3 | 24 | 14 | 3575 | reaches indirect calls (via 0xE3430); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); indirect calls; callees: 0xE3430 (not readable) | [recomp_0022.c:8807](../../src/recomp/gen/recomp_0022.c#L8807) |
+| 0x000D83E0 | T2 | 12 | 14 | 49631 | reaches unbounded 0xD83E0 (rdtsc: not replayable); hw; callees: 0x139DA0 (not readable), 0x13A600 (not readable) | [recomp_0020.c:16379](../../src/recomp/gen/recomp_0020.c#L16379) |
+| 0x000E3500 | T3 | 24 | 14 | 3571 | reaches indirect calls (via 0xE3430); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); indirect calls; callees: 0xE3430 (not readable) | [recomp_0022.c:8807](../../src/recomp/gen/recomp_0022.c#L8807) |
 | 0x001083B0 | T3 | 25 | 14 | 3 | reaches indirect calls (via 0xCC970); x87; callees: 0xCCD90 | [recomp_0025.c:22071](../../src/recomp/gen/recomp_0025.c#L22071) |
-| 0x000F8B50 | T3 | 29 | 14 | 15225 | reaches indirect calls (via 0x6B710); callees: 0x6B710 | [recomp_0024.c:4784](../../src/recomp/gen/recomp_0024.c#L4784) |
+| 0x000F8B50 | T3 | 29 | 14 | 14596 | reaches indirect calls (via 0x6B710); callees: 0x6B710 | [recomp_0024.c:4784](../../src/recomp/gen/recomp_0024.c#L4784) |
 | 0x000BC110 | T3 | 44 | 14 | 8 | reaches indirect calls (via 0xB9FA0); indirect calls; callees: 0xB9FA0 (not readable), 0xC5AC0 (not readable) | [recomp_0018.c:2317](../../src/recomp/gen/recomp_0018.c#L2317) |
-| 0x00109730 | T3 | 66 | 14 | 242984 | reaches indirect calls (via 0x10E0C0); callees: 0x107DA0 (not readable), 0x10C0F0 (not readable), 0x10C2F0 (not readable), 0x10C320 (not readable), 0x10E0C0 (not readable), 0x10F850 (not readable), 0x10F880 (not readable) | [recomp_0025.c:25941](../../src/recomp/gen/recomp_0025.c#L25941) |
-| 0x00104720 | T3 | 5 | 13 | 15101 | reaches indirect calls (via 0x11AA00); callees: 0x11BB80 tail (not readable) | [recomp_0025.c:9783](../../src/recomp/gen/recomp_0025.c#L9783) |
+| 0x00109730 | T3 | 66 | 14 | 253606 | reaches indirect calls (via 0x10E0C0); callees: 0x107DA0 (not readable), 0x10C0F0 (not readable), 0x10C2F0 (not readable), 0x10C320 (not readable), 0x10E0C0 (not readable), 0x10F850 (not readable), 0x10F880 (not readable) | [recomp_0025.c:25941](../../src/recomp/gen/recomp_0025.c#L25941) |
+| 0x00104720 | T3 | 5 | 13 | 14473 | reaches indirect calls (via 0x11AA00); callees: 0x11BB80 tail (not readable) | [recomp_0025.c:9783](../../src/recomp/gen/recomp_0025.c#L9783) |
 | 0x0006DC10 | T3 | 28 | 13 | 195 | reaches indirect calls (via 0x192CC0); reaches Lua core (0x190B90); callees: 0x1390B0 (not readable), 0x139200 (not readable) | [recomp_0009.c:23801](../../src/recomp/gen/recomp_0009.c#L23801) |
-| 0x000E7860 | T3 | 66 | 13 | 1124 | reaches indirect calls (via 0xE3500); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x6B6F0 (not readable), 0xD3910, 0xE3500 (not readable) | [recomp_0022.c:21007](../../src/recomp/gen/recomp_0022.c#L21007) |
+| 0x000E7860 | T3 | 66 | 13 | 1121 | reaches indirect calls (via 0xE3500); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x6B6F0 (not readable), 0xD3910, 0xE3500 (not readable) | [recomp_0022.c:21007](../../src/recomp/gen/recomp_0022.c#L21007) |
 | 0x000F86E0 | T3 | 2 | 12 | 526 | reaches indirect calls (via 0xFBE50); reaches Lua core (0x1913F0); callees: 0xFBF40 tail (not readable) | [recomp_0024.c:3990](../../src/recomp/gen/recomp_0024.c#L3990) |
 | 0x0003A3A0 | T2 | 4 | 12 | 1 | reaches indirect calls (via 0x3A340); callees: 0x3A340 tail (not readable) | [recomp_0004.c:21742](../../src/recomp/gen/recomp_0004.c#L21742) |
-| 0x000980E0 | T3 | 15 | 12 | 218577 | reaches indirect calls (via 0x97DE0); callees: 0x97DE0 (not readable), 0x111650 | [recomp_0014.c:7032](../../src/recomp/gen/recomp_0014.c#L7032) |
-| 0x00012360 | T3 | 27 | 12 | 4 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x6B6F0 (not readable), 0x6EA40 (not readable) | [recomp_0000.c:5135](../../src/recomp/gen/recomp_0000.c#L5135) |
+| 0x000980E0 | T3 | 15 | 12 | 209475 | reaches indirect calls (via 0x97DE0); callees: 0x97DE0 (not readable), 0x111650 | [recomp_0014.c:7032](../../src/recomp/gen/recomp_0014.c#L7032) |
 | 0x0012C4E0 | T3 | 29 | 12 | 8 | reaches indirect calls (via 0xBA420); x87; indirect calls; callees: 0xBA420 (not readable) | [recomp_0029.c:22027](../../src/recomp/gen/recomp_0029.c#L22027) |
-| 0x0006DEA0 | T3 | 42 | 12 | 15701 | reaches indirect calls (via 0x6DD60); reaches Lua core (0x190AD0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x6DD60 (not readable), 0x1390A0 (not readable), 0x1390F0 (not readable), 0x1392C0 | [recomp_0009.c:24424](../../src/recomp/gen/recomp_0009.c#L24424) |
-| 0x000F8FB0 | T3 | 42 | 12 | 7533 | reaches indirect calls (via 0xF8E50); reaches Lua core (0x190AD0); callees: 0xF8E50 (not readable), 0xFBCB0, 0x1390A0 (not readable), 0x1390F0 (not readable), 0x1392C0 | [recomp_0024.c:5723](../../src/recomp/gen/recomp_0024.c#L5723) |
+| 0x0006DEA0 | T3 | 42 | 12 | 15073 | reaches indirect calls (via 0x6DD60); reaches Lua core (0x190AD0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x6DD60 (not readable), 0x1390A0 (not readable), 0x1390F0 (not readable), 0x1392C0 | [recomp_0009.c:24424](../../src/recomp/gen/recomp_0009.c#L24424) |
+| 0x000F8FB0 | T3 | 42 | 12 | 7220 | reaches indirect calls (via 0xF8E50); reaches Lua core (0x190AD0); callees: 0xF8E50 (not readable), 0xFBCB0, 0x1390A0 (not readable), 0x1390F0 (not readable), 0x1392C0 | [recomp_0024.c:5723](../../src/recomp/gen/recomp_0024.c#L5723) |
 | 0x00109400 | T3 | 65 | 12 | 14 | reaches indirect calls (via 0x107F10); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); indirect calls; callees: 0x6B6F0 (not readable), 0xE2FE0, 0x107F10 (not readable), 0x109030 (not readable), 0x1105F0 (not readable) | [recomp_0025.c:25248](../../src/recomp/gen/recomp_0025.c#L25248) |
 | 0x0010AE50 | T3 | 160 | 12 | 117 | reaches indirect calls (via 0x1092A0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; callees: 0x6B6F0 (not readable), 0xD4290, 0xD42C0, 0x107DA0 (not readable), 0x108000, 0x1092A0 (not readable), 0x109390 (not readable), 0x109E20 (not readable), 0x10AC70 (not readable), 0x10C4D0, 0x10CD40 (not readable), 0x10DFE0 (not readable), 0x10E150, 0x111620, 0x11CC60 (not readable) | [recomp_0025.c:30498](../../src/recomp/gen/recomp_0025.c#L30498) |
-| 0x000F99F0 | T4 | 455 | 12 | 32020 | reaches indirect calls (via 0x192CC0); reaches Lua core (0x191A40); reaches unbounded 0xD83E0 (rdtsc: not replayable); x87; callees: 0xD54A0, 0xF86F0, 0xF9270, 0xF9350, 0xFBC00 (not readable), 0xFBC20 (not readable), 0xFBCB0, 0xFBD60, 0xFBF90, 0xFBFF0, 0xFC6D0 (not readable), 0x1390D0 (not readable), 0x139120 (not readable), 0x1391E0 (not readable), 0x139410, 0x139490, 0x139510 (not readable), 0x139520 (not readable), 0x139AF0 (not readable) | [recomp_0024.c:7545](../../src/recomp/gen/recomp_0024.c#L7545) |
-| 0x00132F60 | T3 | 68 | 11 | 7686 | reaches indirect calls (via 0x12BFC0); x87; indirect calls; callees: 0x755B0 (not readable), 0xD4770, 0xD5D30, 0x12BFC0 (not readable), 0x12C890 (not readable), 0x132140 | [recomp_0030.c:15668](../../src/recomp/gen/recomp_0030.c#L15668) |
+| 0x000F99F0 | T4 | 455 | 12 | 30839 | reaches indirect calls (via 0x192CC0); reaches Lua core (0x191A40); reaches unbounded 0xD83E0 (rdtsc: not replayable); x87; callees: 0xD54A0, 0xF86F0, 0xF9270, 0xF9350, 0xFBC00 (not readable), 0xFBC20 (not readable), 0xFBCB0, 0xFBD60, 0xFBF90, 0xFBFF0, 0xFC6D0 (not readable), 0x1390D0 (not readable), 0x139120 (not readable), 0x1391E0 (not readable), 0x139410, 0x139490, 0x139510 (not readable), 0x139520 (not readable), 0x139AF0 (not readable) | [recomp_0024.c:7545](../../src/recomp/gen/recomp_0024.c#L7545) |
+| 0x00132F60 | T3 | 68 | 11 | 7372 | reaches indirect calls (via 0x12BFC0); x87; indirect calls; callees: 0x755B0 (not readable), 0xD4770, 0xD5D30, 0x12BFC0 (not readable), 0x12C890 (not readable), 0x132140 | [recomp_0030.c:15668](../../src/recomp/gen/recomp_0030.c#L15668) |
 | 0x0010E1B0 | T3 | 93 | 11 | 11 | reaches indirect calls (via 0x10E0C0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); indirect calls; callees: 0x6B6F0 (not readable), 0x1078C0, 0x10DEC0 (not readable), 0x10E0C0 (not readable) | [recomp_0026.c:9488](../../src/recomp/gen/recomp_0026.c#L9488) |
-| 0x0010B4C0 | T3 | 101 | 11 | 1011668 | reaches indirect calls (via 0x109C40); indirect calls; callees: 0x115F0 (not readable), 0x2FB70, 0x9E310, 0x109730 (not readable), 0x109C40 (not readable), 0x111650 | [recomp_0025.c:31551](../../src/recomp/gen/recomp_0025.c#L31551) |
+| 0x0010B4C0 | T3 | 101 | 11 | 1032930 | reaches indirect calls (via 0x109C40); indirect calls; callees: 0x115F0 (not readable), 0x2FB70, 0x9E310, 0x109730 (not readable), 0x109C40 (not readable), 0x111650 | [recomp_0025.c:31551](../../src/recomp/gen/recomp_0025.c#L31551) |
 | 0x000BA420 | T3 | 13 | 10 | 15 | indirect calls; callees: 0xBB700 tail | [recomp_0017.c:20053](../../src/recomp/gen/recomp_0017.c#L20053) |
-| 0x0017BD40 | T3 | 15 | 10 | 14 | reaches indirect calls (via 0x140C99); indirect calls (tail jump: vtable); callees: 0x13F74D (not readable) | [recomp_0036.c:11917](../../src/recomp/gen/recomp_0036.c#L11917) |
+| 0x0017BD40 | T3 | 15 | 10 | 21 | reaches indirect calls (via 0x140C99); indirect calls (tail jump: vtable); callees: 0x13F74D (not readable) | [recomp_0036.c:11917](../../src/recomp/gen/recomp_0036.c#L11917) |
 | 0x000D9510 | T3 | 25 | 10 | 12 | callees: 0xD52A0 | [recomp_0021.c:907](../../src/recomp/gen/recomp_0021.c#L907) |
 | 0x00097F40 | T3 | 28 | 10 | 15 | callees: 0x114AD0 (not readable) | [recomp_0014.c:6648](../../src/recomp/gen/recomp_0014.c#L6648) |
 | 0x0010E020 | T3 | 36 | 10 | 2 | reaches indirect calls (via 0x6B710); indirect calls; callees: 0x6B710 | [recomp_0026.c:9082](../../src/recomp/gen/recomp_0026.c#L9082) |
 | 0x001392F0 | T3 | 61 | 10 | 2047 | reaches indirect calls (via 0x192CC0); reaches Lua core (0x191020); callees: 0x190AE0 (not readable), 0x190B90 (not readable), 0x190BD0 (not readable), 0x190F50 (not readable), 0x190FA0 (not readable), 0x190FB0 (not readable), 0x191020 (not readable), 0x191180 (not readable), 0x1911B0 (not readable), 0x1911D0 (not readable) | [recomp_0031.c:8374](../../src/recomp/gen/recomp_0031.c#L8374) |
-| 0x000943E0 | T3 | 92 | 10 | 4 | reaches indirect calls (via 0x954D0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); indirect calls; callees: 0x11C50, 0x6B710, 0x954D0 (not readable), 0x95EE0 (not readable) | [recomp_0013.c:26084](../../src/recomp/gen/recomp_0013.c#L26084) |
-| 0x0001AF40 | T3 | 3 | 9 | 21 | callees: 0x94D00 tail | [recomp_0001.c:13159](../../src/recomp/gen/recomp_0001.c#L13159) |
-| 0x001392A0 | T3 | 9 | 9 | 20454 | reaches indirect calls (via 0x192CC0); reaches Lua core (0x190F50); callees: 0x190F50 (not readable), 0x191060 (not readable) | [recomp_0031.c:8286](../../src/recomp/gen/recomp_0031.c#L8286) |
+| 0x001392A0 | T3 | 9 | 9 | 19822 | reaches indirect calls (via 0x192CC0); reaches Lua core (0x190F50); callees: 0x190F50 (not readable), 0x191060 (not readable) | [recomp_0031.c:8286](../../src/recomp/gen/recomp_0031.c#L8286) |
 | 0x0010DFE0 | T3 | 24 | 9 | 277 | indirect calls | [recomp_0026.c:9017](../../src/recomp/gen/recomp_0026.c#L9017) |
-| 0x000BB0A0 | T3 | 26 | 9 | 57275 | reaches indirect calls (via 0xB9FA0); callees: 0xBC370 tail (not readable) | [recomp_0017.c:22272](../../src/recomp/gen/recomp_0017.c#L22272) |
+| 0x000BB0A0 | T3 | 26 | 9 | 57833 | reaches indirect calls (via 0xB9FA0); callees: 0xBC370 tail (not readable) | [recomp_0017.c:22272](../../src/recomp/gen/recomp_0017.c#L22272) |
 | 0x0001E580 | T3 | 28 | 9 | 10 | reaches indirect calls (via 0x1E9F0); indirect calls; callees: 0x1E9F0 (not readable), 0x29B30, 0x41730, 0xDAAF0 | [recomp_0001.c:24039](../../src/recomp/gen/recomp_0001.c#L24039) |
 | 0x00043BD0 | T3 | 30 | 9 | 7 | reaches indirect calls (via 0x991A0); callees: 0x4F6B0, 0x991A0 | [recomp_0005.c:23051](../../src/recomp/gen/recomp_0005.c#L23051) |
-| 0x000E2630 | T3 | 33 | 9 | 2908 | indirect calls; callees: 0xD69B0, 0xF2850 | [recomp_0022.c:5607](../../src/recomp/gen/recomp_0022.c#L5607) |
+| 0x000E2630 | T3 | 33 | 9 | 2904 | indirect calls; callees: 0xD69B0, 0xF2850 | [recomp_0022.c:5607](../../src/recomp/gen/recomp_0022.c#L5607) |
 | 0x000AA740 | T3 | 35 | 9 | 9 | reaches indirect calls (via 0x1105F0); callees: 0xAA610, 0x10D940, 0x1105F0 (not readable) | [recomp_0016.c:2445](../../src/recomp/gen/recomp_0016.c#L2445) |
-| 0x00063E60 | T3 | 39 | 9 | 98182 | indirect calls; callees: 0x109F70, 0x10E290 | [recomp_0008.c:20262](../../src/recomp/gen/recomp_0008.c#L20262) |
+| 0x00063E60 | T3 | 39 | 9 | 94073 | indirect calls; callees: 0x109F70, 0x10E290 | [recomp_0008.c:20262](../../src/recomp/gen/recomp_0008.c#L20262) |
 | 0x00061F50 | T3 | 40 | 9 | 21 | reaches indirect calls (via 0x4C920); callees: 0x4C920 (not readable) | [recomp_0008.c:13424](../../src/recomp/gen/recomp_0008.c#L13424) |
 | 0x00048CA0 | T3 | 67 | 9 | 6 | reaches indirect calls (via 0xE2BC0); indirect calls; callees: 0x4B0B0 (not readable), 0x4B180 (not readable), 0x4B350 (not readable), 0x4B4F0 (not readable), 0x4B610 (not readable), 0x4B660 (not readable) | [recomp_0006.c:13338](../../src/recomp/gen/recomp_0006.c#L13338) |
-| 0x000FAF70 | T3 | 71 | 9 | 7509 | reaches indirect calls (via 0xCB330); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0xCC780, 0xCE640, 0xCE830, 0xFAED0 (not readable) | [recomp_0024.c:11573](../../src/recomp/gen/recomp_0024.c#L11573) |
-| 0x0001E9F0 | T3 | 108 | 9 | 446 | reaches indirect calls (via 0x1E580); reaches Lua core (0x190FB0); indirect calls; callees: 0x1E4E0 (not readable), 0x1E580 (not readable), 0x1E870 (not readable), 0x29B30, 0x41730, 0xDAAF0 | [recomp_0001.c:25041](../../src/recomp/gen/recomp_0001.c#L25041) |
-| 0x00074290 | T3 | 195 | 9 | 2 | reaches indirect calls (via 0x6B710); reaches Lua core (0x1913F0); indirect calls; callees: 0x6B710, 0x74130 (not readable), 0x111440, 0x139270 | [recomp_0010.c:15047](../../src/recomp/gen/recomp_0010.c#L15047) |
-| 0x000954D0 | T3 | 10 | 8 | 83 | indirect calls; callees: 0xDAAF0 | [recomp_0013.c:29418](../../src/recomp/gen/recomp_0013.c#L29418) |
+| 0x000FAF70 | T3 | 71 | 9 | 7196 | reaches indirect calls (via 0xCB330); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0xCC780, 0xCE640, 0xCE830, 0xFAED0 (not readable) | [recomp_0024.c:11573](../../src/recomp/gen/recomp_0024.c#L11573) |
+| 0x0001E9F0 | T3 | 108 | 9 | 428 | reaches indirect calls (via 0x1E580); reaches Lua core (0x190FB0); indirect calls; callees: 0x1E4E0 (not readable), 0x1E580 (not readable), 0x1E870 (not readable), 0x29B30, 0x41730, 0xDAAF0 | [recomp_0001.c:25041](../../src/recomp/gen/recomp_0001.c#L25041) |
+| 0x000954D0 | T3 | 10 | 8 | 79 | indirect calls; callees: 0xDAAF0 | [recomp_0013.c:29418](../../src/recomp/gen/recomp_0013.c#L29418) |
 | 0x000B9CB0 | T3 | 12 | 8 | 49 | indirect calls | [recomp_0017.c:18553](../../src/recomp/gen/recomp_0017.c#L18553) |
 | 0x00124530 | T3 | 14 | 8 | 17 | reaches indirect calls (via 0x124460); callees: 0x124460 (not readable), 0x132050, 0x136220 | [recomp_0028.c:21991](../../src/recomp/gen/recomp_0028.c#L21991) |
 | 0x0010D020 | T3 | 18 | 8 | 138 | reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x124E40 (not readable) | [recomp_0026.c:4965](../../src/recomp/gen/recomp_0026.c#L4965) |
@@ -319,114 +288,118 @@ them. Take the first one nobody has claimed in your class. The skill:
 | 0x0012A9A0 | T3 | 22 | 8 | 22 | reaches indirect calls (via 0x12A7E0); indirect calls; callees: 0x12A7E0 (not readable), 0x132050, 0x136220 | [recomp_0029.c:16978](../../src/recomp/gen/recomp_0029.c#L16978) |
 | 0x00097C10 | T3 | 23 | 8 | 6 | reaches indirect calls (via 0x4C920); callees: 0x9F550 (not readable), 0xA2B00 (not readable) | [recomp_0014.c:5939](../../src/recomp/gen/recomp_0014.c#L5939) |
 | 0x0010DFA0 | T3 | 24 | 8 | 109 | indirect calls | [recomp_0026.c:8952](../../src/recomp/gen/recomp_0026.c#L8952) |
-| 0x00107CC0 | T3 | 29 | 8 | 2 | reaches indirect calls (via 0xD1870); callees: 0xD0190 (not readable), 0xD01D0 (not readable), 0xD1870 (not readable) | [recomp_0025.c:20462](../../src/recomp/gen/recomp_0025.c#L20462) |
 | 0x00081140 | T3 | 30 | 8 | 137 | indirect calls; callees: 0x507B0, 0xD8110 | [recomp_0011.c:23865](../../src/recomp/gen/recomp_0011.c#L23865) |
-| 0x000BCA80 | T3 | 49 | 8 | 725771 | indirect calls | [recomp_0018.c:4214](../../src/recomp/gen/recomp_0018.c#L4214) |
-| 0x0010C270 | T3 | 50 | 8 | 465 | reaches indirect calls (via 0x113B90); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x113DC0 (not readable) | [recomp_0026.c:2407](../../src/recomp/gen/recomp_0026.c#L2407) |
-| 0x000BCB10 | T3 | 52 | 8 | 725771 | indirect calls | [recomp_0018.c:4309](../../src/recomp/gen/recomp_0018.c#L4309) |
-| 0x00108960 | T3 | 56 | 8 | 14 | reaches indirect calls (via 0xD1870); callees: 0xD1870 (not readable), 0xD1890 (not readable), 0x10E3F0, 0x19E730 (not readable) | [recomp_0025.c:23164](../../src/recomp/gen/recomp_0025.c#L23164) |
-| 0x001089F0 | T3 | 57 | 8 | 15062 | reaches indirect calls (via 0xD1870); callees: 0x107C40 (not readable), 0x10E3F0, 0x19E730 (not readable) | [recomp_0025.c:23300](../../src/recomp/gen/recomp_0025.c#L23300) |
+| 0x000BCA80 | T3 | 49 | 8 | 724331 | indirect calls | [recomp_0018.c:4214](../../src/recomp/gen/recomp_0018.c#L4214) |
+| 0x0010C270 | T3 | 50 | 8 | 463 | reaches indirect calls (via 0x113B90); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x113DC0 (not readable) | [recomp_0026.c:2407](../../src/recomp/gen/recomp_0026.c#L2407) |
+| 0x000BCB10 | T3 | 52 | 8 | 724331 | indirect calls | [recomp_0018.c:4309](../../src/recomp/gen/recomp_0018.c#L4309) |
+| 0x001089F0 | T3 | 57 | 8 | 14444 | reaches indirect calls (via 0xD1870); callees: 0x107C40 (not readable), 0x10E3F0, 0x19E730 (not readable) | [recomp_0025.c:23300](../../src/recomp/gen/recomp_0025.c#L23300) |
 | 0x00094F80 | T3 | 58 | 8 | 247 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x11C50, 0x6B6F0 (not readable), 0x6B710, 0x6EA40 (not readable), 0x94D40 (not readable) | [recomp_0013.c:28334](../../src/recomp/gen/recomp_0013.c#L28334) |
-| 0x00105170 | T3 | 75 | 8 | 9507 | reaches indirect calls (via 0x111520); indirect calls; callees: 0x6D510, 0x104C20 (not readable), 0x111440 | [recomp_0025.c:11849](../../src/recomp/gen/recomp_0025.c#L11849) |
-| 0x0007DDE0 | T3 | 101 | 8 | 760 | reaches indirect calls (via 0xCB330); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x108EA0 (not readable) | [recomp_0011.c:13573](../../src/recomp/gen/recomp_0011.c#L13573) |
-| 0x001242E0 | T3 | 107 | 8 | 95226 | reaches indirect calls (via 0x123F90); callees: 0xB8B00, 0xC0350 (not readable), 0x123EE0 (not readable), 0x123F90 (not readable), 0x12AC30 (not readable), 0x12D350 | [recomp_0028.c:21648](../../src/recomp/gen/recomp_0028.c#L21648) |
-| 0x0010B300 | T3 | 141 | 8 | 8 | reaches indirect calls (via 0x10A300); callees: 0x11C50, 0x6B710, 0x909C0, 0xF8B50 (not readable), 0x108F70 (not readable), 0x10A300 (not readable), 0x10C270 (not readable), 0x10C510 (not readable), 0x10E290, 0x110030 (not readable), 0x111590, 0x111BD0, 0x11CC90 (not readable) | [recomp_0025.c:31251](../../src/recomp/gen/recomp_0025.c#L31251) |
+| 0x00105170 | T3 | 75 | 8 | 9609 | reaches indirect calls (via 0x111520); indirect calls; callees: 0x6D510, 0x104C20 (not readable), 0x111440 | [recomp_0025.c:11849](../../src/recomp/gen/recomp_0025.c#L11849) |
+| 0x0007DDE0 | T3 | 101 | 8 | 578 | reaches indirect calls (via 0xCB330); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x108EA0 (not readable) | [recomp_0011.c:13573](../../src/recomp/gen/recomp_0011.c#L13573) |
+| 0x001242E0 | T3 | 107 | 8 | 94144 | reaches indirect calls (via 0x123F90); callees: 0xB8B00, 0xC0350 (not readable), 0x123EE0 (not readable), 0x123F90 (not readable), 0x12AC30 (not readable), 0x12D350 | [recomp_0028.c:21648](../../src/recomp/gen/recomp_0028.c#L21648) |
+| 0x0010B300 | T3 | 141 | 8 | 8 | reaches indirect calls (via 0x10A300); callees: 0x11C50, 0x6B710, 0x909C0, 0xF8B50 (not readable), 0x108F70 (not readable), 0x10A300 (not readable), 0x10C270 (not readable), 0x10C510 (not readable), 0x10E290, 0x110030 (not readable), 0x111590, 0x111BD0, 0x11CC90 | [recomp_0025.c:31251](../../src/recomp/gen/recomp_0025.c#L31251) |
 | 0x0010D4D0 | T3 | 169 | 8 | 138 | reaches indirect calls (via 0x12AFE0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; indirect calls; callees: 0xD5440 (not readable), 0xD54A0, 0x107F70 (not readable), 0x1083F0, 0x108A80 (not readable), 0x10D410 (not readable), 0x115D50, 0x115DB0, 0x12AFE0 (not readable), 0x1319A0 (not readable), 0x134C70 (not readable), 0x139D50 (not readable) | [recomp_0026.c:5894](../../src/recomp/gen/recomp_0026.c#L5894) |
-| 0x0003A3E0 | T3 | 3 | 7 | 35 | reaches indirect calls (via 0x3A340); callees: 0x3A340 (not readable) | [recomp_0004.c:21782](../../src/recomp/gen/recomp_0004.c#L21782) |
+| 0x0003A3E0 | T3 | 3 | 7 | 58 | reaches indirect calls (via 0x3A340); callees: 0x3A340 (not readable) | [recomp_0004.c:21782](../../src/recomp/gen/recomp_0004.c#L21782) |
 | 0x00105BA0 | T3 | 14 | 7 | 1 | indirect calls | [recomp_0025.c:13793](../../src/recomp/gen/recomp_0025.c#L13793) |
 | 0x0004B180 | T3 | 18 | 7 | 6 | reaches indirect calls (via 0xE2BC0); callees: 0xE2BC0 (not readable), 0x107DA0 (not readable) | [recomp_0006.c:20867](../../src/recomp/gen/recomp_0006.c#L20867) |
 | 0x0003A5B0 | T3 | 24 | 7 | 61 | reaches indirect calls (via 0x6B710); callees: 0x11C50, 0x6B710 | [recomp_0004.c:22230](../../src/recomp/gen/recomp_0004.c#L22230) |
-| 0x0004CBE0 | T3 | 36 | 7 | 7381 | reaches indirect calls (via 0x4C920); callees: 0x4C920 (not readable), 0x836E0 | [recomp_0006.c:25919](../../src/recomp/gen/recomp_0006.c#L25919) |
+| 0x0004CBE0 | T3 | 36 | 7 | 7067 | reaches indirect calls (via 0x4C920); callees: 0x4C920 (not readable), 0x836E0 | [recomp_0006.c:25919](../../src/recomp/gen/recomp_0006.c#L25919) |
 | 0x0001EB70 | T3 | 37 | 7 | 10 | reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x41730, 0x6B6F0 (not readable) | [recomp_0001.c:25397](../../src/recomp/gen/recomp_0001.c#L25397) |
 | 0x0001E630 | T3 | 54 | 7 | 10 | reaches indirect calls (via 0x1E5D0); indirect calls; callees: 0x1E5D0 (not readable), 0x29B30, 0x41730, 0xDAAF0 | [recomp_0001.c:24211](../../src/recomp/gen/recomp_0001.c#L24211) |
-| 0x00124460 | T3 | 68 | 7 | 34 | reaches indirect calls (via 0xBD700); indirect calls; callees: 0xBD700 (not readable), 0xC0660, 0xC0820 (not readable), 0x132020, 0x132050, 0x136330 | [recomp_0028.c:21847](../../src/recomp/gen/recomp_0028.c#L21847) |
+| 0x00124460 | T3 | 68 | 7 | 34 | reaches indirect calls (via 0xBD700); indirect calls; callees: 0xBD700 (not readable), 0xC0660, 0xC0820, 0x132020, 0x132050, 0x136330 | [recomp_0028.c:21847](../../src/recomp/gen/recomp_0028.c#L21847) |
 | 0x000327F0 | T3 | 70 | 7 | 10 | x87; indirect calls; callees: 0x32770 (not readable), 0xD4680, 0xD5D30 | [recomp_0003.c:32789](../../src/recomp/gen/recomp_0003.c#L32789) |
-| 0x000E2BC0 | T3 | 79 | 7 | 3428027 | indirect calls; callees: 0xF2850, 0xE2AB0 tail (not readable) | [recomp_0022.c:6755](../../src/recomp/gen/recomp_0022.c#L6755) |
-| 0x000C71B0 | T3 | 90 | 7 | 237056 | reaches indirect calls (via 0xBCA80); indirect calls; callees: 0xBCA80 (not readable), 0xBCB10 (not readable), 0xC6FE0, 0x1436C0 (not readable), 0x143950 (not readable) | [recomp_0019.c:4608](../../src/recomp/gen/recomp_0019.c#L4608) |
-| 0x00166D40 | T3 | 266 | 7 | 474438 | x87; indirect calls; callees: 0x15D300 (not readable) | [recomp_0035.c:10320](../../src/recomp/gen/recomp_0035.c#L10320) |
-| 0x000112D0 | T3 | 4 | 6 | 298061 | indirect calls | [recomp_0000.c:752](../../src/recomp/gen/recomp_0000.c#L752) |
-| 0x000DA910 | T3 | 4 | 6 | 1366 | callees: 0xB4143 (not readable) | [recomp_0021.c:5832](../../src/recomp/gen/recomp_0021.c#L5832) |
-| 0x001095A0 | T3 | 10 | 6 | 2043 | reaches indirect calls (via 0x10C790); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x10CD40 tail (not readable) | [recomp_0025.c:25590](../../src/recomp/gen/recomp_0025.c#L25590) |
-| 0x00111A80 | T3 | 10 | 6 | 30201 | indirect calls | [recomp_0026.c:20701](../../src/recomp/gen/recomp_0026.c#L20701) |
-| 0x000E23A0 | T3 | 12 | 6 | 109234 | indirect calls | [recomp_0022.c:5112](../../src/recomp/gen/recomp_0022.c#L5112) |
-| 0x0005C260 | T3 | 15 | 6 | 102 | indirect calls | [recomp_0007.c:34984](../../src/recomp/gen/recomp_0007.c#L34984) |
-| 0x000417D0 | T3 | 20 | 6 | 432 | reaches indirect calls (via 0x63ED0); callees: 0x63ED0 (not readable) | [recomp_0005.c:15047](../../src/recomp/gen/recomp_0005.c#L15047) |
+| 0x000E2BC0 | T3 | 79 | 7 | 3327727 | indirect calls; callees: 0xF2850, 0xE2AB0 tail (not readable) | [recomp_0022.c:6755](../../src/recomp/gen/recomp_0022.c#L6755) |
+| 0x000C71B0 | T3 | 90 | 7 | 238671 | reaches indirect calls (via 0xBCA80); indirect calls; callees: 0xBCA80 (not readable), 0xBCB10 (not readable), 0xC6FE0, 0x1436C0 (not readable), 0x143950 (not readable) | [recomp_0019.c:4608](../../src/recomp/gen/recomp_0019.c#L4608) |
+| 0x00166D40 | T3 | 266 | 7 | 465794 | x87; indirect calls; callees: 0x15D300 (not readable) | [recomp_0035.c:10320](../../src/recomp/gen/recomp_0035.c#L10320) |
+| 0x000112D0 | T3 | 4 | 6 | 302879 | indirect calls | [recomp_0000.c:752](../../src/recomp/gen/recomp_0000.c#L752) |
+| 0x000DA910 | T3 | 4 | 6 | 1339 | callees: 0xB4143 (not readable) | [recomp_0021.c:5832](../../src/recomp/gen/recomp_0021.c#L5832) |
+| 0x001095A0 | T3 | 10 | 6 | 1977 | reaches indirect calls (via 0x10C790); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x10CD40 tail (not readable) | [recomp_0025.c:25590](../../src/recomp/gen/recomp_0025.c#L25590) |
+| 0x00111A80 | T3 | 10 | 6 | 28945 | indirect calls | [recomp_0026.c:20701](../../src/recomp/gen/recomp_0026.c#L20701) |
+| 0x000E23A0 | T3 | 12 | 6 | 105670 | indirect calls | [recomp_0022.c:5112](../../src/recomp/gen/recomp_0022.c#L5112) |
+| 0x0005C260 | T3 | 15 | 6 | 96 | indirect calls | [recomp_0007.c:34984](../../src/recomp/gen/recomp_0007.c#L34984) |
+| 0x000417D0 | T3 | 20 | 6 | 414 | reaches indirect calls (via 0x63ED0); callees: 0x63ED0 (not readable) | [recomp_0005.c:15047](../../src/recomp/gen/recomp_0005.c#L15047) |
 | 0x00180E20 | T3 | 26 | 6 | 4 | indirect calls | [recomp_0036.c:22408](../../src/recomp/gen/recomp_0036.c#L22408) |
 | 0x0004B610 | T3 | 28 | 6 | 6 | callees: 0xE2800 tail | [recomp_0006.c:21728](../../src/recomp/gen/recomp_0006.c#L21728) |
 | 0x000B9C70 | T3 | 29 | 6 | 176 | indirect calls | [recomp_0017.c:18474](../../src/recomp/gen/recomp_0017.c#L18474) |
-| 0x0010A060 | T3 | 29 | 6 | 68087 | reaches indirect calls (via 0x10F040); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; callees: 0x109D50 (not readable) | [recomp_0025.c:27824](../../src/recomp/gen/recomp_0025.c#L27824) |
-| 0x00095DC0 | T3 | 31 | 6 | 1094 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x5C370 (not readable) | [recomp_0013.c:31576](../../src/recomp/gen/recomp_0013.c#L31576) |
+| 0x0010A060 | T3 | 29 | 6 | 65259 | reaches indirect calls (via 0x10F040); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; callees: 0x109D50 (not readable) | [recomp_0025.c:27824](../../src/recomp/gen/recomp_0025.c#L27824) |
+| 0x00095DC0 | T3 | 31 | 6 | 1045 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x5C370 (not readable) | [recomp_0013.c:31576](../../src/recomp/gen/recomp_0013.c#L31576) |
 | 0x0012C2F0 | T3 | 32 | 6 | 10 | reaches indirect calls (via 0xBAB10); indirect calls; callees: 0xBAB10 (not readable) | [recomp_0029.c:21670](../../src/recomp/gen/recomp_0029.c#L21670) |
 | 0x001105F0 | T3 | 36 | 6 | 256 | indirect calls; callees: 0xDAAF0 | [recomp_0026.c:16269](../../src/recomp/gen/recomp_0026.c#L16269) |
 | 0x000FD110 | T3 | 41 | 6 | 16 | reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x6B6F0 (not readable) | [recomp_0024.c:17966](../../src/recomp/gen/recomp_0024.c#L17966) |
-| 0x001119F0 | T3 | 42 | 6 | 30201 | reaches indirect calls (via 0x123F90); x87; callees: 0x47260, 0x1242E0 (not readable) | [recomp_0026.c:20593](../../src/recomp/gen/recomp_0026.c#L20593) |
+| 0x001119F0 | T3 | 42 | 6 | 28945 | reaches indirect calls (via 0x123F90); x87; callees: 0x47260, 0x1242E0 (not readable) | [recomp_0026.c:20593](../../src/recomp/gen/recomp_0026.c#L20593) |
 | 0x00109530 | T3 | 43 | 6 | 2 | reaches indirect calls (via 0x1105F0); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); indirect calls; callees: 0x109350 (not readable), 0x10C270 (not readable), 0x10E080 (not readable), 0x1108F0 (not readable) | [recomp_0025.c:25491](../../src/recomp/gen/recomp_0025.c#L25491) |
-| 0x001088D0 | T3 | 45 | 6 | 167365 | indirect calls; callees: 0xD51D0 | [recomp_0025.c:23067](../../src/recomp/gen/recomp_0025.c#L23067) |
+| 0x001088D0 | T3 | 45 | 6 | 166144 | indirect calls; callees: 0xD51D0 | [recomp_0025.c:23067](../../src/recomp/gen/recomp_0025.c#L23067) |
 | 0x000BC780 | T3 | 48 | 6 | 21 | reaches indirect calls (via 0xC46A0); callees: 0xBC2F0 (not readable), 0xBC730 (not readable), 0xC46A0 (not readable), 0xC5A50 (not readable) | [recomp_0018.c:3757](../../src/recomp/gen/recomp_0018.c#L3757) |
-| 0x00106AE0 | T3 | 51 | 6 | 292 | reaches indirect calls (via 0x104E90); callees: 0x104E90 (not readable) | [recomp_0025.c:17071](../../src/recomp/gen/recomp_0025.c#L17071) |
-| 0x0001B260 | T3 | 53 | 6 | 873 | reaches indirect calls (via 0x64840); indirect calls; callees: 0x3BF50, 0x5AF00 (not readable), 0x64840 (not readable) | [recomp_0001.c:13816](../../src/recomp/gen/recomp_0001.c#L13816) |
+| 0x00106AE0 | T3 | 51 | 6 | 291 | reaches indirect calls (via 0x104E90); callees: 0x104E90 (not readable) | [recomp_0025.c:17071](../../src/recomp/gen/recomp_0025.c#L17071) |
+| 0x0001B260 | T3 | 53 | 6 | 836 | reaches indirect calls (via 0x64840); indirect calls; callees: 0x3BF50, 0x5AF00 (not readable), 0x64840 (not readable) | [recomp_0001.c:13816](../../src/recomp/gen/recomp_0001.c#L13816) |
 | 0x000BEA50 | T3 | 56 | 6 | 61 | reaches indirect calls (via 0xB9FA0); indirect calls; callees: 0xB9FA0 (not readable), 0xBC040 (not readable), 0xBD480 (not readable), 0xBE910 (not readable), 0xC37B0 (not readable), 0xC5900 (not readable) | [recomp_0018.c:10026](../../src/recomp/gen/recomp_0018.c#L10026) |
-| 0x0009B7E0 | T3 | 58 | 6 | 7547 | reaches indirect calls (via 0xCC970); callees: 0x92C90, 0x933E0, 0xCCD90 | [recomp_0014.c:17512](../../src/recomp/gen/recomp_0014.c#L17512) |
+| 0x0009B7E0 | T3 | 58 | 6 | 7233 | reaches indirect calls (via 0xCC970); callees: 0x92C90, 0x933E0, 0xCCD90 | [recomp_0014.c:17512](../../src/recomp/gen/recomp_0014.c#L17512) |
 | 0x00039C00 | T3 | 60 | 6 | 92 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); indirect calls (tail jump: vtable); callees: 0x381C0, 0x39060 (not readable), 0x390C0 (not readable), 0x39120 (not readable), 0x39320 (not readable), 0x39BA0 (not readable) | [recomp_0004.c:20292](../../src/recomp/gen/recomp_0004.c#L20292) |
-| 0x000E6430 | T3 | 61 | 6 | 46709 | reaches indirect calls (via 0x6B710); callees: 0x6B710, 0x19FDF0 (not readable) | [recomp_0022.c:17506](../../src/recomp/gen/recomp_0022.c#L17506) |
-| 0x000D02F0 | T3 | 69 | 6 | 63 | x87; callees: 0xCFC00, 0xCFD00, 0xD8330 | [recomp_0019.c:26699](../../src/recomp/gen/recomp_0019.c#L26699) |
-| 0x000E2AB0 | T3 | 73 | 6 | 29038 | callees: 0x93310, 0xF2CE0 (not readable) | [recomp_0022.c:6530](../../src/recomp/gen/recomp_0022.c#L6530) |
-| 0x0016AF60 | T3 | 82 | 6 | 16428 | indirect calls; callees: 0xB8B30, 0xB8C00 | [recomp_0035.c:18916](../../src/recomp/gen/recomp_0035.c#L18916) |
+| 0x000E6430 | T3 | 61 | 6 | 44899 | reaches indirect calls (via 0x6B710); callees: 0x6B710, 0x19FDF0 (not readable) | [recomp_0022.c:17506](../../src/recomp/gen/recomp_0022.c#L17506) |
+| 0x000E2AB0 | T3 | 73 | 6 | 31107 | callees: 0x93310, 0xF2CE0 (not readable) | [recomp_0022.c:6530](../../src/recomp/gen/recomp_0022.c#L6530) |
+| 0x0016AF60 | T3 | 82 | 6 | 14514 | indirect calls; callees: 0xB8B30, 0xB8C00 | [recomp_0035.c:18916](../../src/recomp/gen/recomp_0035.c#L18916) |
 | 0x000BD600 | T3 | 89 | 6 | 1 | reaches indirect calls (via 0xC57B0); indirect calls; callees: 0xBC2F0 (not readable), 0xBC730 (not readable), 0xC4710 (not readable), 0xC57B0 (not readable) | [recomp_0018.c:6329](../../src/recomp/gen/recomp_0018.c#L6329) |
-| 0x0011AC20 | T3 | 99 | 6 | 92 | indirect calls | [recomp_0027.c:22244](../../src/recomp/gen/recomp_0027.c#L22244) |
+| 0x0011AC20 | T3 | 99 | 6 | 69 | indirect calls | [recomp_0027.c:22244](../../src/recomp/gen/recomp_0027.c#L22244) |
 | 0x0016B050 | T3 | 100 | 6 | 69 | indirect calls | [recomp_0035.c:19057](../../src/recomp/gen/recomp_0035.c#L19057) |
 | 0x000123B0 | T3 | 114 | 6 | 10 | reaches indirect calls (via 0x10B070); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); x87; callees: 0x1A270 (not readable), 0x3BF90, 0x6B6F0 (not readable), 0x6EA40 (not readable), 0x94F80 (not readable), 0x95220 (not readable), 0x961A0 (not readable), 0xD42C0, 0x1072E0 (not readable) | [recomp_0000.c:5195](../../src/recomp/gen/recomp_0000.c#L5195) |
-| 0x00160A70 | T3 | 165 | 6 | 14948 | hw; indirect calls; callees: 0xC7FF0 | [recomp_0034.c:27190](../../src/recomp/gen/recomp_0034.c#L27190) |
+| 0x00160A70 | T3 | 165 | 6 | 14322 | hw; indirect calls; callees: 0xC7FF0 | [recomp_0034.c:27190](../../src/recomp/gen/recomp_0034.c#L27190) |
 | 0x0009BAD0 | T3 | 180 | 6 | 9 | reaches indirect calls (via 0x109400); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); indirect calls; callees: 0x6B6F0 (not readable), 0x92EF0 (not readable), 0x93190 (not readable), 0x93380 (not readable), 0x93C10, 0xDAAF0, 0x1047E0 (not readable), 0x1078C0, 0x109400 (not readable), 0x110910 (not readable) | [recomp_0014.c:18045](../../src/recomp/gen/recomp_0014.c#L18045) |
-| 0x0015F7D0 | T4 | 575 | 6 | 24053 | reaches indirect calls (via 0xB9F30); x87; indirect calls; callees: 0xB9F30 (not readable), 0xC7FF0, 0x1444C0 (not readable), 0x15F530, 0x15F5B0 (not readable), 0x15F650 (not readable) | [recomp_0034.c:24185](../../src/recomp/gen/recomp_0034.c#L24185) |
-| 0x0016C930 | T4 | 1020 | 6 | 17592 | reaches indirect calls (via 0x16BE60); x87; indirect calls (tail jump: vtable); callees: 0x167810, 0x16B3F0 (not readable), 0x16B5D0 (not readable), 0x16B830 (not readable), 0x16BE60 (not readable) | [recomp_0035.c:22198](../../src/recomp/gen/recomp_0035.c#L22198) |
-| 0x0003A3C0 | T2 | 4 | 5 | 4475 | reaches indirect calls (via 0x3A340); callees: 0x3A340 tail (not readable) | [recomp_0004.c:21762](../../src/recomp/gen/recomp_0004.c#L21762) |
+| 0x0015F7D0 | T4 | 575 | 6 | 23128 | reaches indirect calls (via 0xB9F30); x87; indirect calls; callees: 0xB9F30 (not readable), 0xC7FF0, 0x1444C0 (not readable), 0x15F530, 0x15F5B0 (not readable), 0x15F650 (not readable) | [recomp_0034.c:24185](../../src/recomp/gen/recomp_0034.c#L24185) |
+| 0x0016C930 | T4 | 1020 | 6 | 15680 | reaches indirect calls (via 0x16BE60); x87; indirect calls (tail jump: vtable); callees: 0x167810, 0x16B3F0 (not readable), 0x16B5D0 (not readable), 0x16B830 (not readable), 0x16BE60 (not readable) | [recomp_0035.c:22198](../../src/recomp/gen/recomp_0035.c#L22198) |
+| 0x0003A3C0 | T2 | 4 | 5 | 7161 | reaches indirect calls (via 0x3A340); callees: 0x3A340 tail (not readable) | [recomp_0004.c:21762](../../src/recomp/gen/recomp_0004.c#L21762) |
 | 0x00133270 | T3 | 7 | 5 | 66 | reaches indirect calls (via 0x1329E0); callees: 0x1329E0 (not readable) | [recomp_0030.c:16216](../../src/recomp/gen/recomp_0030.c#L16216) |
-| 0x000E5850 | T3 | 10 | 5 | 20 | indirect calls; callees: 0xDAAF0 | [recomp_0022.c:15536](../../src/recomp/gen/recomp_0022.c#L15536) |
-| 0x00081A30 | T3 | 15 | 5 | 30279 | indirect calls | [recomp_0012.c:386](../../src/recomp/gen/recomp_0012.c#L386) |
+| 0x000E5850 | T3 | 10 | 5 | 17 | indirect calls; callees: 0xDAAF0 | [recomp_0022.c:15536](../../src/recomp/gen/recomp_0022.c#L15536) |
+| 0x00081A30 | T3 | 15 | 5 | 29024 | indirect calls | [recomp_0012.c:386](../../src/recomp/gen/recomp_0012.c#L386) |
 | 0x0011F3B0 | T3 | 19 | 5 | 16 | reaches indirect calls (via 0x11F350); indirect calls; callees: 0x11F350 (not readable), 0xE23A0 tail (not readable) | [recomp_0028.c:8980](../../src/recomp/gen/recomp_0028.c#L8980) |
 | 0x0004B350 | T3 | 20 | 5 | 14 | reaches indirect calls (via 0xCB330); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x107D50, 0x108EA0 (not readable) | [recomp_0006.c:21178](../../src/recomp/gen/recomp_0006.c#L21178) |
 | 0x000FC0B0 | T3 | 21 | 5 | 6 | reaches indirect calls (via 0xF9090); reaches Lua core (0x191410); callees: 0x100250 (not readable) | [recomp_0024.c:14863](../../src/recomp/gen/recomp_0024.c#L14863) |
-| 0x000DA9A0 | T3 | 22 | 5 | 20 | callees: 0xD5280, 0xD52A0, 0xD52F0, 0xD52C0 tail | [recomp_0021.c:6013](../../src/recomp/gen/recomp_0021.c#L6013) |
+| 0x000DA9A0 | T3 | 22 | 5 | 21 | callees: 0xD5280, 0xD52A0, 0xD52F0, 0xD52C0 tail | [recomp_0021.c:6013](../../src/recomp/gen/recomp_0021.c#L6013) |
 | 0x000B0FC0 | T3 | 25 | 5 | 15 | reaches indirect calls (via 0xE37E0); indirect calls; callees: 0xD54A0, 0xDAAF0, 0xE37E0 (not readable) | [recomp_0016.c:18779](../../src/recomp/gen/recomp_0016.c#L18779) |
 | 0x000BB050 | T3 | 26 | 5 | 16 | reaches indirect calls (via 0xB9FA0); callees: 0xBC370 tail (not readable) | [recomp_0017.c:22193](../../src/recomp/gen/recomp_0017.c#L22193) |
 | 0x0004B660 | T3 | 28 | 5 | 14 | callees: 0xE2AB0 tail (not readable) | [recomp_0006.c:21814](../../src/recomp/gen/recomp_0006.c#L21814) |
 | 0x000B0B50 | T3 | 28 | 5 | 3 | x87; callees: 0xD4E40 | [recomp_0016.c:18044](../../src/recomp/gen/recomp_0016.c#L18044) |
 | 0x000BE910 | T3 | 28 | 5 | 2 | reaches indirect calls (via 0xBE260); callees: 0xBE260 (not readable) | [recomp_0018.c:9746](../../src/recomp/gen/recomp_0018.c#L9746) |
 | 0x000F8800 | T3 | 33 | 5 | 18 | reaches Lua core (0x191A40); x87; callees: 0xFBCB0, 0x139510 (not readable) | [recomp_0024.c:4287](../../src/recomp/gen/recomp_0024.c#L4287) |
-| 0x00109CD0 | T3 | 35 | 5 | 120904 | reaches indirect calls (via 0x10DFA0); indirect calls; callees: 0x21E10, 0x10C270 (not readable), 0x10DFA0 (not readable) | [recomp_0025.c:27013](../../src/recomp/gen/recomp_0025.c#L27013) |
+| 0x00109CD0 | T3 | 35 | 5 | 115880 | reaches indirect calls (via 0x10DFA0); indirect calls; callees: 0x21E10, 0x10C270 (not readable), 0x10DFA0 (not readable) | [recomp_0025.c:27013](../../src/recomp/gen/recomp_0025.c#L27013) |
 | 0x0012CF70 | T3 | 35 | 5 | 9 | reaches indirect calls (via 0xBB970); indirect calls; callees: 0xBAF50, 0xBAF70 (not readable) | [recomp_0029.c:24028](../../src/recomp/gen/recomp_0029.c#L24028) |
 | 0x0012D0D0 | T3 | 35 | 5 | 9 | reaches indirect calls (via 0xBB970); indirect calls; callees: 0xBAF50, 0xBAF70 (not readable) | [recomp_0029.c:24247](../../src/recomp/gen/recomp_0029.c#L24247) |
 | 0x0004AFE0 | T3 | 36 | 5 | 12 | reaches indirect calls (via 0x132240); indirect calls; callees: 0x132240 (not readable) | [recomp_0006.c:20477](../../src/recomp/gen/recomp_0006.c#L20477) |
 | 0x0004B4F0 | T2 | 38 | 5 | 20 | reaches indirect calls (via 0xE2BC0); callees: 0x4B120, 0x107DA0 tail (not readable) | [recomp_0006.c:21470](../../src/recomp/gen/recomp_0006.c#L21470) |
-| 0x0008B260 | T3 | 41 | 5 | 15 | callees: 0x8AD60, 0x8B190 (not readable) | [recomp_0012.c:30642](../../src/recomp/gen/recomp_0012.c#L30642) |
+| 0x0008B260 | T3 | 41 | 5 | 12 | callees: 0x8AD60, 0x8B190 (not readable) | [recomp_0012.c:30642](../../src/recomp/gen/recomp_0012.c#L30642) |
 | 0x00109E20 | T3 | 42 | 5 | 566 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x109E90 (not readable) | [recomp_0025.c:27298](../../src/recomp/gen/recomp_0025.c#L27298) |
 | 0x0005B120 | T3 | 43 | 5 | 691 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x5B210 (not readable) | [recomp_0007.c:31551](../../src/recomp/gen/recomp_0007.c#L31551) |
-| 0x00095D50 | T3 | 43 | 5 | 9552 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x5C370 (not readable) | [recomp_0013.c:31481](../../src/recomp/gen/recomp_0013.c#L31481) |
+| 0x00095D50 | T3 | 43 | 5 | 9654 | reaches indirect calls (via 0x6B710); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x5C370 (not readable) | [recomp_0013.c:31481](../../src/recomp/gen/recomp_0013.c#L31481) |
 | 0x00110430 | T3 | 44 | 5 | 127 | indirect calls; callees: 0x110270, 0x110360 | [recomp_0026.c:15865](../../src/recomp/gen/recomp_0026.c#L15865) |
-| 0x0017BCD0 | T3 | 44 | 5 | 16 | indirect calls; callees: 0x13CBF3 (not readable) | [recomp_0036.c:11688](../../src/recomp/gen/recomp_0036.c#L11688) |
-| 0x000BC2F0 | T3 | 45 | 5 | 606 | reaches indirect calls (via 0xB9FA0); callees: 0xB9FA0 (not readable), 0xC5D50 (not readable) | [recomp_0018.c:2779](../../src/recomp/gen/recomp_0018.c#L2779) |
+| 0x0017BCD0 | T3 | 44 | 5 | 24 | indirect calls; callees: 0x13CBF3 (not readable) | [recomp_0036.c:11688](../../src/recomp/gen/recomp_0036.c#L11688) |
+| 0x000BC2F0 | T3 | 45 | 5 | 582 | reaches indirect calls (via 0xB9FA0); callees: 0xB9FA0 (not readable), 0xC5D50 (not readable) | [recomp_0018.c:2779](../../src/recomp/gen/recomp_0018.c#L2779) |
 | 0x0010E790 | T3 | 46 | 5 | 3 | callees: 0x10E290, 0x10E720 (not readable), 0x110270, 0x11D650 (not readable) | [recomp_0026.c:10792](../../src/recomp/gen/recomp_0026.c#L10792) |
 | 0x00129930 | T3 | 48 | 5 | 39 | reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); callees: 0x6B6F0 (not readable) | [recomp_0029.c:14510](../../src/recomp/gen/recomp_0029.c#L14510) |
 | 0x000B9720 | T3 | 49 | 5 | 251 | reaches indirect calls (via 0xB99B0); callees: 0xB99B0 (not readable) | [recomp_0017.c:17108](../../src/recomp/gen/recomp_0017.c#L17108) |
 | 0x000BCBB0 | T3 | 49 | 5 | 10 | indirect calls | [recomp_0018.c:4424](../../src/recomp/gen/recomp_0018.c#L4424) |
 | 0x000BCC40 | T3 | 52 | 5 | 10 | indirect calls | [recomp_0018.c:4519](../../src/recomp/gen/recomp_0018.c#L4519) |
-| 0x001102D0 | T3 | 54 | 5 | 54 | indirect calls; callees: 0x909C0, 0x10E290, 0x111BD0 | [recomp_0026.c:15547](../../src/recomp/gen/recomp_0026.c#L15547) |
-| 0x00074840 | T3 | 58 | 5 | 16253 | reaches indirect calls (via 0x74130); reaches Lua core (0x191120); callees: 0x74130 (not readable), 0x74530 (not readable), 0x111440 | [recomp_0010.c:15692](../../src/recomp/gen/recomp_0010.c#L15692) |
-| 0x0010A300 | T3 | 61 | 5 | 121 | reaches indirect calls (via 0x10E020); indirect calls; callees: 0x10E020 (not readable) | [recomp_0025.c:28335](../../src/recomp/gen/recomp_0025.c#L28335) |
+| 0x001102D0 | T3 | 54 | 5 | 53 | indirect calls; callees: 0x909C0, 0x10E290, 0x111BD0 | [recomp_0026.c:15547](../../src/recomp/gen/recomp_0026.c#L15547) |
+| 0x00074840 | T3 | 58 | 5 | 15568 | reaches indirect calls (via 0x74130); reaches Lua core (0x191120); callees: 0x74130 (not readable), 0x74530 (not readable), 0x111440 | [recomp_0010.c:15692](../../src/recomp/gen/recomp_0010.c#L15692) |
+| 0x0010A300 | T3 | 61 | 5 | 120 | reaches indirect calls (via 0x10E020); indirect calls; callees: 0x10E020 (not readable) | [recomp_0025.c:28335](../../src/recomp/gen/recomp_0025.c#L28335) |
 | 0x000FC7A0 | T3 | 65 | 5 | 31 | reaches Lua core (0x191A40); x87; callees: 0xD54A0, 0x10E290, 0x139430, 0x1394F0 (not readable), 0x139510 (not readable) | [recomp_0024.c:15963](../../src/recomp/gen/recomp_0024.c#L15963) |
 | 0x001A98F0 | T3 | 69 | 5 | 294 | reaches indirect calls (via 0x1A9BC0); callees: 0xB9AA0, 0x1A9BC0 (not readable) | [recomp_0040.c:24238](../../src/recomp/gen/recomp_0040.c#L24238) |
 | 0x000C7E90 | T3 | 74 | 5 | 3 | reaches indirect calls (via 0xB9FA0); indirect calls; callees: 0xBB050 (not readable), 0xBB1A0 (not readable) | [recomp_0019.c:7164](../../src/recomp/gen/recomp_0019.c#L7164) |
-| 0x000F2420 | T3 | 75 | 5 | 98748 | callees: 0xD64A0, 0xD69B0, 0xF2850 | [recomp_0023.c:24225](../../src/recomp/gen/recomp_0023.c#L24225) |
+| 0x000F2420 | T3 | 75 | 5 | 98243 | callees: 0xD64A0, 0xD69B0, 0xF2850 | [recomp_0023.c:24225](../../src/recomp/gen/recomp_0023.c#L24225) |
 | 0x000468A0 | T3 | 76 | 5 | 9 | reaches indirect calls (via 0x6B710); indirect calls; callees: 0x46610 (not readable), 0x6B710, 0x104690 (not readable), 0x108F70 (not readable), 0x111BD0 | [recomp_0006.c:6555](../../src/recomp/gen/recomp_0006.c#L6555) |
-| 0x00123DC0 | T3 | 102 | 5 | 10 | reaches indirect calls (via 0xBD830); indirect calls; callees: 0xBD830 (not readable), 0xC3430, 0x132020, 0x134400 | [recomp_0028.c:20929](../../src/recomp/gen/recomp_0028.c#L20929) |
-| 0x0006DD60 | T3 | 108 | 5 | 15805 | reaches indirect calls (via 0x6B710); reaches Lua core (0x190F50); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); indirect calls; callees: 0x6B6F0 (not readable), 0x6B710, 0xD54A0, 0x1390A0 (not readable), 0x1390B0 (not readable), 0x1390C0 (not readable), 0x1391E0 (not readable), 0x139210 (not readable), 0x1392A0 (not readable), 0x1392C0, 0x1393F0 | [recomp_0009.c:24167](../../src/recomp/gen/recomp_0009.c#L24167) |
-| 0x00092B20 | T3 | 116 | 5 | 15102 | x87; callees: 0x162A0, 0xD4820, 0xD4E40, 0xD5D30, 0xD5EF0 | [recomp_0013.c:21776](../../src/recomp/gen/recomp_0013.c#L21776) |
-| 0x000D6110 | T3 | 134 | 5 | 7479 |  | [recomp_0020.c:11955](../../src/recomp/gen/recomp_0020.c#L11955) |
-| 0x00034140 | T3 | 135 | 5 | 15020 | x87; callees: 0x13F60, 0x5BC90, 0xD41A0, 0xD4420, 0xD44D0, 0xD4680, 0xD5010 | [recomp_0004.c:2869](../../src/recomp/gen/recomp_0004.c#L2869) |
-| 0x000945D0 | T3 | 135 | 5 | 952 |  | [recomp_0013.c:26491](../../src/recomp/gen/recomp_0013.c#L26491) |
+| 0x00123DC0 | T3 | 102 | 5 | 9 | reaches indirect calls (via 0xBD830); indirect calls; callees: 0xBD830 (not readable), 0xC3430, 0x132020, 0x134400 | [recomp_0028.c:20929](../../src/recomp/gen/recomp_0028.c#L20929) |
+| 0x0006DD60 | T3 | 108 | 5 | 15177 | reaches indirect calls (via 0x6B710); reaches Lua core (0x190F50); reaches unbounded 0x6B6F0 (allocator through a vtable call (lifted as guarded arms)); indirect calls; callees: 0x6B6F0 (not readable), 0x6B710, 0xD54A0, 0x1390A0 (not readable), 0x1390B0 (not readable), 0x1390C0 (not readable), 0x1391E0 (not readable), 0x139210 (not readable), 0x1392A0 (not readable), 0x1392C0, 0x1393F0 | [recomp_0009.c:24167](../../src/recomp/gen/recomp_0009.c#L24167) |
+| 0x00092B20 | T3 | 116 | 5 | 14474 | x87; callees: 0x162A0, 0xD4820, 0xD4E40, 0xD5D30, 0xD5EF0 | [recomp_0013.c:21776](../../src/recomp/gen/recomp_0013.c#L21776) |
+| 0x000D6110 | T3 | 134 | 5 | 7166 |  | [recomp_0020.c:11955](../../src/recomp/gen/recomp_0020.c#L11955) |
+| 0x00034140 | T3 | 135 | 5 | 14393 | x87; callees: 0x13F60, 0x5BC90, 0xD41A0, 0xD4420, 0xD44D0, 0xD4680, 0xD5010 | [recomp_0004.c:2869](../../src/recomp/gen/recomp_0004.c#L2869) |
+| 0x000945D0 | T3 | 135 | 5 | 880 |  | [recomp_0013.c:26491](../../src/recomp/gen/recomp_0013.c#L26491) |
 | 0x000BD2C0 | T3 | 136 | 5 | 214 | reaches indirect calls (via 0xBCA80); x87; indirect calls; callees: 0xB9F30 (not readable), 0xBCA80 (not readable), 0xBCB10 (not readable), 0xBCFC0 (not readable), 0xC4D50 (not readable), 0x1436C0 (not readable) | [recomp_0018.c:5815](../../src/recomp/gen/recomp_0018.c#L5815) |
-| 0x0016B3F0 | T3 | 137 | 5 | 1407 | x87 | [recomp_0035.c:19534](../../src/recomp/gen/recomp_0035.c#L19534) |
-| ... | 2685 more not shown | | | | | |
+| 0x0016B3F0 | T3 | 137 | 5 | 896 | x87 | [recomp_0035.c:19534](../../src/recomp/gen/recomp_0035.c#L19534) |
+| 0x0004D140 | T3 | 142 | 5 | 7162 | reaches indirect calls (via 0x4CF60); x87; callees: 0x4C4B0 (not readable), 0x4C710 (not readable), 0x4CF60 (not readable), 0x5BE40, 0x5BEB0, 0x5BF00 (not readable), 0x7D520 (not readable), 0x7D570 (not readable), 0x111870 (not readable) | [recomp_0006.c:26643](../../src/recomp/gen/recomp_0006.c#L26643) |
+| 0x0017E540 | T4 | 435 | 5 | 48000 | x87 | [recomp_0036.c:16395](../../src/recomp/gen/recomp_0036.c#L16395) |
+| 0x00139290 | T3 | 3 | 4 | 77 | reaches Lua core (0x191480); callees: 0x191480 (not readable) | [recomp_0031.c:8261](../../src/recomp/gen/recomp_0031.c#L8261) |
+| 0x00182A70 | T1 | 3 | 4 | 184 | indirect calls (tail jump: vtable) | [recomp_0036.c:28740](../../src/recomp/gen/recomp_0036.c#L28740) |
+| 0x000E3320 | T3 | 4 | 4 | 630 | indirect calls | [recomp_0022.c:8359](../../src/recomp/gen/recomp_0022.c#L8359) |
+| 0x00182BD0 | T3 | 4 | 4 | 2 | callees: 0x13C516 (not readable) | [recomp_0036.c:29021](../../src/recomp/gen/recomp_0036.c#L29021) |
+| 0x000D9F50 | T3 | 10 | 4 | 19 | callees: 0xDA9E0 | [recomp_0021.c:3529](../../src/recomp/gen/recomp_0021.c#L3529) |
+| ... | 2637 more not shown | | | | | |
 
-**2685 hard cards are not in this table.** List them all: `readable_cards.py --coverage ... --route ... --vas hard --max 9999`.
+**2637 hard cards are not in this table.** List them all: `readable_cards.py --coverage ... --route ... --vas hard --max 9999`.
