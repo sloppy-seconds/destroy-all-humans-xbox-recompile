@@ -78,8 +78,13 @@ You write, and only write:
   with ecx as the original has it at the call (read in the glue, passed in as an
   argument: never a made-up 0), edx passing through as the original leaves it.
   `args` holds argument values, guest addresses for pointers, never host pointers.
-- Never name a type without `grep -n "} Name;" src/readable/*.c src/readable/types/*.h`
-  first: shared headers make some names clash at the first build.
+- Never name a type without `grep -nw "Name" src/readable/*.c src/readable/types/*.h`
+  first: a name used earlier in the same file clashes too (`CountedTarget` in small.c).
+- A routine whose only writes are its own frame (a callee's output into a local)
+  declares 0 ranges and compares eax (`RET_INT`/`RET_AL`). A `lea eax,[esp+N]; push eax`
+  that points into your own argument area is trap 3: the glue passes that slot's guest
+  address, and the slot's final value is compared. To see a small routine whole,
+  `tools/disasm_va.py 0x<VA>` is quicker than the lifted C.
 - A constant routine (`return 1`) still has a readable function; logic in the glue
   fails R1. Compiler idioms are plain C: `imul 0x2AAAAAAB` + shifts is a signed `/ 12`,
   `sar` on a signed value is a floor shift, not `/`.
@@ -227,11 +232,13 @@ What the tool cannot judge, you must: the opening comment says what the routine 
 **in game terms** in one to three lines; every float formula is written out in a comment;
 the function is under 40 lines; it lives in its subsystem's file, not `leaves.c`.
 
-## Recording (by hand)
+## Recording
 
-`src/readable/manifest.json` holds one entry per line. Add one line for your routine,
-in the format of its neighbours, and nothing else (never re-dump the whole file); added
-after the last entry, the line before it gains a comma. The `[RUN] replay: 900 s` line
+`src/readable/manifest.json` holds one entry per line. Add yours with
+`tools/readable_manifest.py add 0xF34D0 --name ... --file ... --convention ...
+--summary ... --cases 13 --owner <you>` (it appends one line, fixes the comma, refuses a
+duplicate and checks the file parses; `verify <live output>` marks routines verified).
+Never re-dump the whole file. The `[RUN] replay: 900 s` line
 is a timeout, not a time taken. After
 the fast check passes, the entry is `written`, with the case count the `[PASS]` line
 printed (`13 of 14 cases`: record the usable count, 13; an unfaithful call is one the
