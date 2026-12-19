@@ -1830,3 +1830,124 @@ void small_glue_global_24883c_flag(void)
     g_eax = (GUEST_U32(GLOBAL_24883C_VA) & ~0xFFu) | global_24883c_flag();
     guest_return(0);
 }
+
+/* 0x000FBC80: the address 0x002350F8 (a constant the original loads into the result). */
+enum { CONST_ADDRESS_2350F8 = 0x002350F8 };
+
+static uint32_t const_address_2350f8(void) { return CONST_ADDRESS_2350F8; }
+
+void small_glue_const_address_2350f8(void) { g_eax = const_address_2350f8(); guest_return(0); }
+
+/* 0x00121CB0: store the argument in the dword at +4 of the object. */
+typedef struct { uint32_t unknown_0x00; uint32_t value; } HoldsValue04;
+_Static_assert(offsetof(HoldsValue04, value) == 0x04, "HoldsValue04 layout");
+
+static void value_04_set(HoldsValue04 *o, uint32_t value) { o->value = value; }
+
+/* thiscall, (value); ret 4; the result register ends holding the value. */
+void small_glue_value_04_set(void)
+{
+    uint32_t value = guest_arg(0);
+    value_04_set(GUEST(HoldsValue04, g_ecx), value);
+    g_eax = value;
+    guest_return(4);
+}
+
+int small_writes_value_04_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(HoldsValue04));
+}
+
+/* 0x0012A9E0: field +0x0C of the object the dword at +4 of this points to. */
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t field_0x0c; } Target0C;
+typedef struct { uint32_t unknown_0x00; uint32_t target; } PointsToTarget0C;
+_Static_assert(offsetof(Target0C, field_0x0c) == 0x0C, "Target0C layout");
+_Static_assert(offsetof(PointsToTarget0C, target) == 0x04, "PointsToTarget0C layout");
+
+static uint32_t target_field_0c(const PointsToTarget0C *o)
+{
+    return GUEST(const Target0C, o->target)->field_0x0c;
+}
+
+void small_glue_target_field_0c(void)
+{
+    g_eax = target_field_0c(GUEST(const PointsToTarget0C, g_ecx));
+    guest_return(0);
+}
+
+/* 0x0011BA70: field +4 of the object the dword at +0x18 of this points to. */
+typedef struct { uint32_t unknown_0x00; uint32_t field_0x04; } Target04;
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t target; } PointsToTarget04;
+_Static_assert(offsetof(Target04, field_0x04) == 0x04, "Target04 layout");
+_Static_assert(offsetof(PointsToTarget04, target) == 0x18, "PointsToTarget04 layout");
+
+static uint32_t target_field_04(const PointsToTarget04 *o)
+{
+    return GUEST(const Target04, o->target)->field_0x04;
+}
+
+void small_glue_target_field_04(void)
+{
+    g_eax = target_field_04(GUEST(const PointsToTarget04, g_ecx));
+    guest_return(0);
+}
+
+/* 0x00132040: field +4 of the object the global at 0x00286884 points to. */
+#define GLOBAL_286884_VA 0x00286884u
+
+static uint32_t global_286884_field_04(void)
+{
+    return GUEST(const Target04, GUEST_U32(GLOBAL_286884_VA))->field_0x04;
+}
+
+void small_glue_global_286884_field_04(void) { g_eax = global_286884_field_04(); guest_return(0); }
+
+/* 0x00112EA0: the dword at +0x14 of the object. */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t field_0x14; } HoldsField14;
+_Static_assert(offsetof(HoldsField14, field_0x14) == 0x14, "HoldsField14 layout");
+
+static uint32_t field_14(const HoldsField14 *o) { return o->field_0x14; }
+
+void small_glue_field_14(void) { g_eax = field_14(GUEST(const HoldsField14, g_ecx)); guest_return(0); }
+
+/* 0x000BA010 / 0x000BA020: the 16-bit field at +0x0A of the object, zero-extended / sign-extended
+ * to the full result register. */
+typedef struct { uint8_t unknown_0x00[0x0A]; uint16_t field_0x0a; } HoldsWord0A;
+_Static_assert(offsetof(HoldsWord0A, field_0x0a) == 0x0A, "HoldsWord0A layout");
+
+static uint32_t word_0a_unsigned(const HoldsWord0A *o) { return o->field_0x0a; }
+static int32_t word_0a_signed(const HoldsWord0A *o) { return (int16_t)o->field_0x0a; }
+
+void small_glue_word_0a_unsigned(void)
+{
+    g_eax = word_0a_unsigned(GUEST(const HoldsWord0A, g_ecx));
+    guest_return(0);
+}
+
+void small_glue_word_0a_signed(void)
+{
+    g_eax = (uint32_t)word_0a_signed(GUEST(const HoldsWord0A, g_ecx));
+    guest_return(0);
+}
+
+/* 0x000D8210: ask the sub-object at +0x24 of the object the global at 0x00250A9C points to
+ * (0x000D9A10: its field at +8 when the flag is set, else the one at +0x0C) -- the flag is the
+ * caller's own register value, passed on as the argument. */
+#define GLOBAL_250A9C_VA 0x00250A9Cu
+#define SELECT_FIELD_VA  0x000D9A10u
+
+typedef struct { uint8_t unknown_0x00[0x24]; uint8_t selector[1]; } Global250A9C;
+_Static_assert(offsetof(Global250A9C, selector) == 0x24, "Global250A9C layout");
+
+static uint32_t global_250a9c_selected(uint32_t flag)
+{
+    uint32_t object = GUEST_U32(GLOBAL_250A9C_VA);
+    return guest_thiscall(SELECT_FIELD_VA, object + (uint32_t)offsetof(Global250A9C, selector), 1, &flag);
+}
+
+/* no own arguments: the caller's ecx is pushed as the argument; the result is the callee's. */
+void small_glue_global_250a9c_selected(void)
+{
+    g_eax = global_250a9c_selected(g_ecx);
+    guest_return(0);
+}

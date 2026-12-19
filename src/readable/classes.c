@@ -1716,3 +1716,345 @@ int classes_writes_init_c3700(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(InitC3700));
 }
+
+/* 0x000CFE10: initialise a small object: its vtable, the word at +0x44 and the dword at +0x3C
+ * cleared. Returns zero (not the object). */
+enum { VTABLE_CFE10 = 0x00232A6C };
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint8_t  unknown_0x04[0x38];
+    uint32_t field_0x3c;         /* +0x3C  0 */
+    uint32_t unknown_0x40;
+    uint16_t field_0x44;         /* +0x44  0 */
+} InitCfe10;
+_Static_assert(offsetof(InitCfe10, field_0x3c) == 0x3C, "InitCfe10 layout");
+_Static_assert(offsetof(InitCfe10, field_0x44) == 0x44, "InitCfe10 layout");
+
+static void init_cfe10(InitCfe10 *o)
+{
+    o->vtable = VTABLE_CFE10;
+    o->field_0x44 = 0;
+    o->field_0x3c = 0;
+}
+
+/* thiscall, no arguments; the result register ends zero. */
+void classes_glue_init_cfe10(void)
+{
+    init_cfe10(GUEST(InitCfe10, g_ecx));
+    g_eax = 0;
+    guest_return(0);
+}
+
+int classes_writes_init_cfe10(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(InitCfe10));
+}
+
+/* 0x0011D260 (not readable yet) sets up the base of two small classes; 0x00121C70 the base of
+ * another. 0x001210B0 and 0x00121810 each run one on the object and then give it their own
+ * vtable. Each returns the object. */
+#define BASE_INIT_121C70_VA 0x00121C70u
+#define BASE_INIT_11D260_VA 0x0011D260u
+enum { VTABLE_1210B0 = 0x00236ECC, VTABLE_121810 = 0x00236F48 };
+
+typedef struct { uint32_t vtable; uint32_t field_0x04; } SmallBase121C70;
+
+static void init_1210b0(SmallBase121C70 *o, uint32_t self)
+{
+    guest_thiscall(BASE_INIT_121C70_VA, self, 0, NULL);
+    o->vtable = VTABLE_1210B0;
+}
+
+void classes_glue_init_1210b0(void)
+{
+    uint32_t self = g_ecx;   /* the callees clobber ecx */
+    init_1210b0(GUEST(SmallBase121C70, self), self);
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_init_1210b0(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(SmallBase121C70));
+}
+
+/* the object 0x0011D260 sets up: its fields run to the flag byte at +0x40 */
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint8_t  unknown_0x04[0x3C];
+    uint8_t  flag;               /* +0x40  1 */
+} SmallBase11D260;
+_Static_assert(offsetof(SmallBase11D260, flag) == 0x40, "SmallBase11D260 layout");
+
+static void init_121810(SmallBase11D260 *o, uint32_t self)
+{
+    guest_thiscall(BASE_INIT_11D260_VA, self, 0, NULL);
+    o->vtable = VTABLE_121810;
+}
+
+void classes_glue_init_121810(void)
+{
+    uint32_t self = g_ecx;   /* the callees clobber ecx */
+    init_121810(GUEST(SmallBase11D260, self), self);
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_init_121810(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(SmallBase11D260));
+}
+
+/* 0x000E0110: initialise a record the way 0x000E4F90 starts its own: id -1 (none), the name hash
+ * of the default name (0x00234064), then a set of floats made of 0, 1 and 0.5 (the title's
+ * constants), four more ids of -1, two zero dwords, the count 11 and the word 0xFFFF. Returns the
+ * record. */
+enum { RECORD_E0110_COUNT = 11, RECORD_E0110_NONE16 = 0xFFFF };
+
+typedef struct {
+    int32_t  id;                 /* +0x00  -1 */
+    uint32_t name_hash;          /* +0x04 */
+    float    field_0x08, field_0x0c;     /* 0, 0 */
+    float    field_0x10, field_0x14;     /* 1, 1 */
+    float    field_0x18, field_0x1c;     /* 0, 1 */
+    uint8_t  unknown_0x20[0x30];
+    float    field_0x50, field_0x54, field_0x58;   /* 1, 0, 0 */
+    float    field_0x5c;                 /* 0.5 */
+    float    field_0x60, field_0x64, field_0x68;   /* 0, 0, 1 */
+    int32_t  ids[4];             /* +0x6C  all -1 */
+    uint32_t field_0x7c, field_0x80;     /* 0, 0 */
+    uint32_t count;              /* +0x84  11 */
+    uint16_t index;              /* +0x88  0xFFFF */
+} Record0110;
+_Static_assert(offsetof(Record0110, field_0x50) == 0x50, "Record0110 layout");
+_Static_assert(offsetof(Record0110, ids) == 0x6C, "Record0110 layout");
+_Static_assert(offsetof(Record0110, count) == 0x84, "Record0110 layout");
+_Static_assert(offsetof(Record0110, index) == 0x88, "Record0110 layout");
+
+static void record_0110_init(Record0110 *r)
+{
+    const float zero = *GUEST(const float, GAME_FLOAT_0_VA);
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA);
+
+    r->id = -1;
+    r->name_hash = guest_call(STRING_CRC_VA, DEFAULT_NAME_VA, 0, 0, NULL);
+    r->field_0x08 = zero;
+    r->field_0x0c = zero;
+    r->field_0x10 = one;
+    r->field_0x14 = one;
+    r->field_0x18 = zero;
+    r->field_0x1c = one;
+    r->field_0x50 = one;
+    r->field_0x54 = zero;
+    r->field_0x58 = zero;
+    r->field_0x5c = half;
+    r->field_0x60 = zero;
+    r->field_0x64 = zero;
+    r->field_0x68 = one;
+    r->field_0x7c = 0;
+    r->field_0x80 = 0;
+    for (int i = 0; i < 4; i++)
+        r->ids[i] = -1;
+    r->count = RECORD_E0110_COUNT;
+    r->index = RECORD_E0110_NONE16;
+}
+
+void classes_glue_record_0110_init(void)
+{
+    uint32_t self = g_ecx;   /* the callees clobber ecx */
+    record_0110_init(GUEST(Record0110, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_record_0110_init(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Record0110));
+}
+
+/* 0x000C4B20: initialise an object with one argument (stored at +0x20): its vtables, zeroed and
+ * flag fields, and two chains of sentinel entries (0x80000000 / 0x80000001 markers) one of which
+ * links to the entry at +0x48 and the other to the one at +0x64. Returns the object. */
+enum { VTABLE_C4B20 = 0x0023207C, VTABLE_C4B20_SECOND = 0x00232070,
+       MARKER_LOW = 0x80000000u, MARKER_HIGH = 0x80000001u };
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t field_0x08, field_0x0c, field_0x10, field_0x14, field_0x18;   /* 0 */
+    uint32_t second_vtable;      /* +0x1C */
+    uint32_t argument;           /* +0x20 */
+    uint32_t unknown_0x24;
+    uint8_t  flag_0x28, flag_0x29, unknown_0x2A[2];     /* 0, 1 */
+    uint8_t  flag_0x2c, unknown_0x2D[3];                /* 0 */
+    uint8_t  flag_0x30, unknown_0x31[3];                /* 1 */
+    uint32_t field_0x34, field_0x38;     /* 0, 0 */
+    uint32_t link_0x3c;          /* +0x3C  the address of the entry at +0x48 */
+    uint32_t field_0x40;         /* 0 */
+    uint32_t marker_0x44;        /* +0x44  0x80000001 */
+    uint32_t unknown_0x48;
+    uint32_t field_0x4c, field_0x50, marker_0x54;       /* 0, 0, 0x80000000 */
+    uint32_t link_0x58;          /* +0x58  the address of the entry at +0x64 */
+    uint32_t field_0x5c;         /* 0 */
+    uint32_t marker_0x60;        /* +0x60  0x80000001 */
+    uint32_t unknown_0x64;
+    uint32_t field_0x68, field_0x6c, marker_0x70;       /* 0, 0, 0x80000000 */
+    uint32_t field_0x74, field_0x78, marker_0x7c;
+    uint32_t field_0x80, field_0x84, marker_0x88;
+    uint32_t field_0x8c, field_0x90, marker_0x94;
+} InitC4b20;
+_Static_assert(offsetof(InitC4b20, argument) == 0x20, "InitC4b20 layout");
+_Static_assert(offsetof(InitC4b20, link_0x3c) == 0x3C, "InitC4b20 layout");
+_Static_assert(offsetof(InitC4b20, unknown_0x48) == 0x48, "InitC4b20 layout");
+_Static_assert(offsetof(InitC4b20, link_0x58) == 0x58, "InitC4b20 layout");
+_Static_assert(offsetof(InitC4b20, unknown_0x64) == 0x64, "InitC4b20 layout");
+_Static_assert(offsetof(InitC4b20, marker_0x94) == 0x94, "InitC4b20 layout");
+
+static void init_c4b20(InitC4b20 *o, uint32_t self, uint32_t argument)
+{
+    o->field_0x08 = 0;
+    o->field_0x0c = 0;
+    o->field_0x10 = 0;
+    o->field_0x14 = 0;
+    o->field_0x18 = 0;
+    o->second_vtable = 0x00231630;   /* replaced below (kept: the original stores both) */
+    o->argument = argument;
+    o->vtable = VTABLE_C4B20;
+    o->second_vtable = VTABLE_C4B20_SECOND;
+    o->flag_0x28 = 0;
+    o->flag_0x29 = 1;
+    o->flag_0x2c = 0;
+    o->flag_0x30 = 1;
+    o->field_0x34 = 0;
+    o->field_0x38 = 0;
+    o->field_0x40 = 0;
+    o->marker_0x44 = MARKER_HIGH;
+    o->link_0x3c = self + (uint32_t)offsetof(InitC4b20, unknown_0x48);
+    o->field_0x4c = 0;
+    o->field_0x50 = 0;
+    o->marker_0x54 = MARKER_LOW;
+    o->field_0x5c = 0;
+    o->marker_0x60 = MARKER_HIGH;
+    o->link_0x58 = self + (uint32_t)offsetof(InitC4b20, unknown_0x64);
+    o->field_0x68 = 0;
+    o->field_0x6c = 0;
+    o->marker_0x70 = MARKER_LOW;
+    o->field_0x74 = 0;
+    o->field_0x78 = 0;
+    o->marker_0x7c = MARKER_LOW;
+    o->field_0x80 = 0;
+    o->field_0x84 = 0;
+    o->marker_0x88 = MARKER_LOW;
+    o->field_0x8c = 0;
+    o->field_0x90 = 0;
+    o->marker_0x94 = MARKER_LOW;
+}
+
+void classes_glue_init_c4b20(void)
+{
+    init_c4b20(GUEST(InitC4b20, g_ecx), g_ecx, guest_arg(0));
+    g_eax = g_ecx;
+    guest_return(4);
+}
+
+int classes_writes_init_c4b20(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(InitC4b20));
+}
+
+/* 0x00123CC0: construct an object at a position: vtable chain, a flag and counter, three words
+ * copied from the defaults at 0x00278BEC, a position (x, y, z, 0) at +0x40, a scale at +0xBC;
+ * then 0x0009D4B0 (not readable yet) places the object (it writes the fields at +0x50 and
+ * +0xB0) using the second argument, and a flag at +0xC1 is set when the float at +0xC4 is not
+ * zero (it is zero here, kept). Returns the object. */
+enum { VTABLE_123CC0 = 0x00237140, VTABLE_123CC0_PART = 0x00237098, COUNT_123CC0 = 4 };
+#define PLACE_OBJECT_9D4B0_VA 0x0009D4B0u
+
+typedef struct { float x, y, z; } Position3;
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t field_0x04;         /* 0 */
+    uint32_t count;              /* +0x08  4 */
+    uint32_t field_0x0c;         /* 0 */
+    uint8_t  flag_0x10;          /* 0 */
+    uint8_t  unknown_0x11[3];
+    float    defaults[3];        /* +0x14  copied from 0x00278BEC */
+    uint32_t field_0x20;         /* 0 */
+    uint8_t  unknown_0x24[0x1C];
+    float    position[4];        /* +0x40  x, y, z, 0 */
+    uint8_t  unknown_0x50[0x10];
+    uint8_t  flag_0x60;          /* 1 */
+    uint8_t  unknown_0x61[0x0F];
+    uint32_t part_vtable;        /* +0x70 */
+    float    field_0x74;         /* 1.0 */
+    uint8_t  unknown_0x78[0x1C];
+    float    field_0x94;         /* 1.0 */
+    uint8_t  unknown_0x98[8];
+    uint32_t field_0xa0;         /* 0 */
+    uint8_t  unknown_0xa4[0x18];
+    float    scale;              /* +0xBC */
+    uint8_t  flag_0xc0;          /* 0 */
+    uint8_t  flag_0xc1;          /* 0, or 1 when field_0xc4 is not zero */
+    uint8_t  unknown_0xc2[2];
+    float    field_0xc4;         /* 0 */
+} Object123cc0;
+_Static_assert(offsetof(Object123cc0, defaults) == 0x14, "Object123cc0 layout");
+_Static_assert(offsetof(Object123cc0, position) == 0x40, "Object123cc0 layout");
+_Static_assert(offsetof(Object123cc0, flag_0x60) == 0x60, "Object123cc0 layout");
+_Static_assert(offsetof(Object123cc0, part_vtable) == 0x70, "Object123cc0 layout");
+_Static_assert(offsetof(Object123cc0, field_0x94) == 0x94, "Object123cc0 layout");
+_Static_assert(offsetof(Object123cc0, field_0xa0) == 0xA0, "Object123cc0 layout");
+_Static_assert(offsetof(Object123cc0, scale) == 0xBC, "Object123cc0 layout");
+_Static_assert(offsetof(Object123cc0, field_0xc4) == 0xC4, "Object123cc0 layout");
+
+static void object_123cc0_init(Object123cc0 *o, uint32_t self, const Position3 *position,
+                               uint32_t placement, float scale)
+{
+    const float *defaults = GUEST(const float, DEFAULTS_278BEC_VA);
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+
+    o->vtable = VTABLE_123CC0;
+    o->field_0x04 = 0;
+    o->field_0x0c = 0;
+    o->flag_0x10 = 0;
+    o->count = COUNT_123CC0;
+    for (int i = 0; i < 3; i++)
+        o->defaults[i] = defaults[i];
+    o->field_0x20 = 0;
+    o->flag_0x60 = 0;
+    o->part_vtable = VTABLE_123CC0_PART;
+    o->field_0x94 = one;
+    o->field_0xa0 = 0;
+    o->field_0x74 = one;
+    o->flag_0xc0 = 0;
+    o->flag_0xc1 = 0;
+    o->field_0xc4 = 0.0f;
+    o->position[0] = position->x;
+    o->position[1] = position->y;
+    o->position[2] = position->z;
+    o->position[3] = 0.0f;
+    o->flag_0x60 = 1;
+    o->scale = scale;
+    guest_thiscall(PLACE_OBJECT_9D4B0_VA, self, 1, &placement);
+    if (!(o->field_0xc4 == 0.0f))
+        o->flag_0xc1 = 1;
+}
+
+void classes_glue_object_123cc0_init(void)
+{
+    float scale;
+    uint32_t scale_bits = guest_arg(2);
+    memcpy(&scale, &scale_bits, sizeof scale);
+    object_123cc0_init(GUEST(Object123cc0, g_ecx), g_ecx, GUEST(const Position3, guest_arg(0)),
+                       guest_arg(1), scale);
+    g_eax = g_ecx;
+    guest_return(12);
+}
+
+int classes_writes_object_123cc0_init(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Object123cc0));
+}

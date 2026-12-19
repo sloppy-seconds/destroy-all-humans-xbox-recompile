@@ -13,6 +13,7 @@
 #include "readable.h"
 #include "types/slot_pool.h"
 #include "types/resources.h"
+#include <stdbool.h>
 #include <string.h>
 
 /* ---------------------------------------------------------------- ValueList */
@@ -2249,6 +2250,61 @@ int containers_writes_inline_array56_insert(GuestRange *out, int max)
     if (index >= 0 && (uint32_t)index <= a->count)
         n = add_write_range(out, max, n, inline_array56_at(g_ecx, (uint32_t)index),
                             (a->count - (uint32_t)index + 1u) * (uint32_t)sizeof(Element56));
+    return n;
+}
+
+/* 0x000678B0: erase the elements from `first` up to (not including) `last` of the 56-byte inline
+ * array: the elements after `last` move down to where `first` was, and the count drops by the
+ * number erased. The element indexes are the byte distances divided by 56, rounded toward zero
+ * (kept). `*moved` says whether any element was copied. Returns the new count. */
+typedef struct {
+    int32_t erased;              /* elements between first and last */
+    int32_t index;               /* element index of first */
+    int32_t tail;                /* elements from last to the end */
+} Erase56Plan;
+
+static Erase56Plan inline_array56_erase_plan(uint32_t self, uint32_t first, uint32_t last)
+{
+    Erase56Plan plan;
+    uint32_t end = inline_array56_at(self, GUEST(const InlineArray56, self)->count);
+    plan.erased = (int32_t)(last - first) / (int32_t)sizeof(Element56);
+    plan.tail = (int32_t)(end - last) / (int32_t)sizeof(Element56);
+    plan.index = (int32_t)(first - inline_array56_at(self, 0)) / (int32_t)sizeof(Element56);
+    return plan;
+}
+
+static uint32_t inline_array56_erase(uint32_t self, uint32_t first, uint32_t last, bool *moved)
+{
+    InlineArray56 *a = GUEST(InlineArray56, self);
+    Erase56Plan plan = inline_array56_erase_plan(self, first, last);
+
+    *moved = plan.tail > 0;
+    for (int32_t k = 0; k < plan.tail; k++)
+        a->elements[plan.index + k] = a->elements[plan.index + plan.erased + k];
+    a->count = a->count - (uint32_t)plan.erased;
+    return a->count;
+}
+
+/* thiscall, (first, last); ret 8; the result register ends the new count. The original counts
+ * the elements to move down in its own copy of the second argument slot, which ends zero when
+ * any moved (kept). */
+void containers_glue_inline_array56_erase(void)
+{
+    bool moved;
+    g_eax = inline_array56_erase(g_ecx, guest_arg(0), guest_arg(1), &moved);
+    if (moved)
+        GUEST_U32(g_esp + 8u) = 0;
+    guest_return(8);
+}
+
+int containers_writes_inline_array56_erase(GuestRange *out, int max)
+{
+    Erase56Plan plan = inline_array56_erase_plan(g_ecx, guest_arg(0), guest_arg(1));
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_esp + 8u, sizeof(uint32_t));
+    if (plan.tail > 0)
+        n = add_write_range(out, max, n, inline_array56_at(g_ecx, (uint32_t)plan.index),
+                            (uint32_t)plan.tail * (uint32_t)sizeof(Element56));
     return n;
 }
 

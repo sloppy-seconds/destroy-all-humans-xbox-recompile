@@ -1189,3 +1189,102 @@ void arrays_glue_sorted_pairs_find(void)
     g_eax = out_va;
     guest_return(8);
 }
+
+/* 0x0015F530: quicksort of a dword array between two indices (inclusive), unsigned, the middle
+ * element as the pivot; recurses on the left part and loops on the right. The fourth argument
+ * is only passed along (never used). Returns the last right-hand index reached (the result
+ * register's leftover), and leaves the left bound it last worked from in `*left_bound`
+ * (the original keeps it in its own argument slot, kept). */
+static int32_t dword_quicksort(uint32_t *a, int32_t left, int32_t right, int32_t *left_bound)
+{
+    int32_t result;
+
+    for (;;) {
+        int32_t i = left;
+        int32_t j = right;
+        uint32_t pivot = a[(left + right) >> 1];
+
+        do {
+            while (a[i] < pivot)
+                i++;
+            while (pivot < a[j])
+                j--;
+            if (i > j)
+                break;
+            if (i != j) {
+                uint32_t t = a[i];
+                a[i] = a[j];
+                a[j] = t;
+            }
+            j--;
+            i++;
+        } while (i <= j);
+        result = j;
+        if (left < j) {
+            int32_t unused;
+            result = dword_quicksort(a, left, j, &unused);
+        }
+        if (i >= right)
+            break;
+        left = i;
+        *left_bound = left;
+    }
+    return result;
+}
+
+/* cdecl, (array, left, right, unused); the caller pops; the result register ends the index
+ * returned above, and the left-bound argument slot ends holding the last left bound. */
+void arrays_glue_dword_quicksort(void)
+{
+    uint32_t array = guest_arg(0);
+    int32_t left_bound = (int32_t)guest_arg(1);
+    g_eax = (uint32_t)dword_quicksort(GUEST(uint32_t, array), (int32_t)guest_arg(1),
+                                      (int32_t)guest_arg(2), &left_bound);
+    GUEST_U32(g_esp + 8u) = (uint32_t)left_bound;
+    guest_return(0);
+}
+
+int arrays_writes_dword_quicksort(GuestRange *out, int max)
+{
+    int32_t left = (int32_t)guest_arg(1);
+    int32_t right = (int32_t)guest_arg(2);
+    int n = add_write_range(out, max, 0, g_esp + 8u, sizeof(uint32_t));
+    if (right < left)
+        return n;
+    return add_write_range(out, max, n, guest_arg(0) + (uint32_t)left * (uint32_t)sizeof(uint32_t),
+                           (uint32_t)(right - left + 1) * (uint32_t)sizeof(uint32_t));
+}
+
+/* 0x00038750: empty a growable dword array (a count, then a pointer to the dwords at +8): erase the
+ * whole range from the first element to the end with 0x00011C50 (not readable yet; it moves the
+ * elements after the range down, none here, and lowers the count by the number erased).
+ * Returns what that returns (the new count). */
+#define DWORD_ARRAY_ERASE_VA 0x00011C50u
+
+typedef struct {
+    uint32_t count;              /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t data;               /* +0x08  guest address of the dwords */
+} GrowableDwords;
+_Static_assert(offsetof(GrowableDwords, data) == 0x08, "GrowableDwords layout");
+
+static uint32_t dword_array_clear(uint32_t self)
+{
+    const GrowableDwords *a = GUEST(const GrowableDwords, self);
+    uint32_t range[2] = { a->data, a->data + a->count * (uint32_t)sizeof(uint32_t) };
+    return guest_thiscall(DWORD_ARRAY_ERASE_VA, self, 2, range);
+}
+
+/* thiscall, no arguments; the result register is the callee's. */
+void arrays_glue_dword_array_clear(void)
+{
+    g_eax = dword_array_clear(g_ecx);
+    guest_return(0);
+}
+
+/* the callee moves the elements after the erased range down: none here, so only the count
+ * changes. */
+int arrays_writes_dword_array_clear(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+}
