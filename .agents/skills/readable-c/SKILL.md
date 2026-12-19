@@ -174,12 +174,13 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    A glue that sets `g_eax` needs a row that compares it: `RET_INT`, never `RET_VOID`,
    even when the callers ignore it (`RET_VOID` leaves eax unchecked; the check fails it).
    A struct with fields you do not know: declare `sizeof` the whole struct. An array
-   whose length comes from the data declares its real length; past 64 ranges the call
+   whose length comes from the data declares its real length; past the harness limit the call
    is skipped, and more than 1 call in 10 skipped fails the live gate. A glue that
    leaves eax alone (callers ignore it, the original's is path-dependent residue): the
    row is `RET_VOID`, but then some range must be declared on every path, and better a
    data range than only an argument slot, or the control is blind.
-   The harness holds 64 ranges of 512 bytes (32 KB, `READABLE_MAX_RANGES`). A routine that can write more in one call
+   The harness holds 512 ranges (`READABLE_MAX_RANGES`) covering at most 32 KB together
+   (`READABLE_SNAP_BYTES`): a word in each of 300 list members fits. A routine that can write more in one call
    (a pass over a long array) cannot be verified yet: give it up and report it. Never
    declare part of what it writes: shadow mode restores only the declared ranges before
    running your version, so a partial declaration makes it run on data the original
