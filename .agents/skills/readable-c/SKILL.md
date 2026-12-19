@@ -67,7 +67,8 @@ You write, and only write:
   other function as readable code, so shared logic takes plain C arguments and never
   touches `g_eax`, `g_ecx` or `guest_arg`. Another routine's public writes function
   (`leaves_writes_...`) may be called from yours: declare it `extern` in your file, and two
-  rows may share one writes function when they write the same ranges. A writes
+  rows may share one writes function when they write the same ranges (declare it on the
+  first row's declaration line; the second row's line omits it). A writes
   function only reads: never store to guest memory or change `g_ecx`/`g_esp` in one.
   To reuse a callee's ranges with different inputs, split its writes into a helper
   taking plain arguments (`link_pool_release_chain_ranges` in lists.c) and call that.
@@ -115,7 +116,9 @@ grep -rn "0x<offset>\|<what it does>" src/readable/*.c | head
 ```
 
 Read every `[FAIL]` line: it names the step and what to do. Fix, re-run, repeat.
-Several routines go in one command: `readable_check.py 0xA 0xB 0xC`.
+Several routines go in one command: `readable_check.py 0xA 0xB 0xC`. A corpus captured
+into its own store is named with `--store /var/tmp/dah-replay/<route>`; that store's
+name is the route you record in the manifest.
 
 - `no replay result` / `NO-CASES`: the corpus has no calls of this routine. Add
   `--capture` (one game run of about 5 minutes), then plain runs are fast again.
@@ -195,7 +198,9 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    class) writes whatever the handler writes: never size the object from an UNDECLARED
    address you saw in replay (a 0x40-byte guess failed live, 14 calls in 4859). Declare
    it only from a fact: the size the constructor or the allocator gives. Without one,
-   give the routine up and report it. The same goes for a callee that pushes to the D3D
+   give the routine up and report it. Walking the guest's own links from the entry
+   state (a list, a face graph's twin edges) in the writes function is a fact, not a
+   guess: declare what the walk reaches and return -1 past a cap you state. The same goes for a callee that pushes to the D3D
    push-buffer (`D3DDevice_*`: its MakeSpace path moves the write pointer). The card
    says so: "reaches indirect calls" / "reaches D3D" puts a routine in hard.
 5. **Calls out.** `guest_call` and `guest_thiscall` leave `g_ecx`/`g_edx` as the callee
