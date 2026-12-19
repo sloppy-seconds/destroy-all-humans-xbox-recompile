@@ -1,0 +1,3 @@
+# farm_pk_cows' set-up: abilities unlocked, the player beside the cows (game-derived Lua,
+# kept out of the repo in /var/tmp/dah-eval, as tools/farm_run.sh uses it)
+3400:/var/tmp/dah-eval/unlock_all.lua;3600:/var/tmp/dah-eval/pk_place.lua

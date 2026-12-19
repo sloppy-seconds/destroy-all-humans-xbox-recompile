@@ -122,10 +122,29 @@ def grade(va):
     return (m.group(1) if m else None), text
 
 
+def route_eval(route_txt):
+    """A route's set-up: tools/routes/<route>.eval (the DAH_LUA_EVAL value: loop:file;...)
+    beside <route>.txt, applied to every run of that route (capture, shadow, reference),
+    so the corpus and the live gate see the same game. None when the route has none."""
+    p = route_txt[:-4] + ".eval" if route_txt.endswith(".txt") else None
+    if not p or not os.path.exists(p):
+        return None
+    spec = ";".join(l.strip() for l in open(p) if l.strip() and not l.startswith("#"))
+    for part in spec.split(";"):
+        path = part.split(":", 1)[1] if ":" in part else ""
+        if not os.path.exists(path if os.path.isabs(path) else os.path.join(ROOT, path)):
+            sys.exit(f"[FAIL] {p}: {path} does not exist (the route's set-up cannot run)")
+    return spec
+
+
 def env_for(extra):
     e = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY")}
     e.update(BASE_ENV)
     e.update(extra)
+    if "DAH_ROUTE" in extra and "DAH_LUA_EVAL" not in extra:
+        spec = route_eval(extra["DAH_ROUTE"])
+        if spec:
+            e["DAH_LUA_EVAL"] = spec
     return e
 
 
