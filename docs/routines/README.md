@@ -89,8 +89,12 @@ box is ticked.
 - [ ] **8. Build clean.** `cmake --build build -j16` with no new warnings.
 - [ ] **9. Shadow-verify.** A headless run of a route that calls it, with
       `DAH_READABLE=shadow` (optionally `DAH_READABLE_ONLY=0xVA`), at least **300 s**
-      (see "Running a verification"). Pass: `calls` > 0 and `mismatches=0` in the last
-      `[READABLE] summary` line, and no `Warning:` lines that were not there before.
+      (see "Running a verification"). Pass: `calls` > 0 and `mismatches=0` in the
+      `[READABLE] final` line, no `[READABLE] MISMATCH` line for it, and no `Warning:`
+      lines that were not there before. Not the last `summary` line: it prints at most
+      every 30 s and only when a compared routine runs, so it can stop short of a
+      routine's last calls (a burst during a load read as 0 calls, and a mismatch after
+      it was not counted, until 2026-12-20). `timeout`'s SIGTERM prints the `final` line.
       `skipped=N` counts calls run as the original only (nested too deep, or `writes`
       returned -1); they are not in `calls`. Report it when it is not 0.
 - [ ] **10. Negative control.** Same run with `DAH_READABLE_BREAK=0xVA` for ~60 s: every
