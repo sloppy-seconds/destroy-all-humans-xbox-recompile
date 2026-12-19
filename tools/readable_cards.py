@@ -45,6 +45,54 @@ SKIP = [(0x00137000, 0x00139270), (0x001394B0, 0x00150000), (0x00190000, 0x001A0
         (0x000B1000, 0x000B7000)]
 
 
+REACH_DEPTH = 3     # how many calls deep a callee's vtable dispatch still counts
+FUNC = re.compile(r"^void sub_([0-9A-F]{8})\(void\)$")
+# every call site carries its target in a comment, named routines (D3D...) included
+CALL = re.compile(r"/\* (?:call|tail jmp) 0x([0-9A-F]{8})")
+
+
+def call_graph():
+    """From the generated C: each routine's callees (calls and tail jumps) and the
+    set that dispatches indirectly (an indirect call or an indirect tail jump)."""
+    calls, indirect, cur = {}, set(), None
+    for name in sorted(os.listdir(RS.GEN)):
+        if not name.endswith(".c"):
+            continue
+        with open(os.path.join(RS.GEN, name), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = FUNC.match(line)
+                if m:
+                    cur = int(m.group(1), 16)
+                    calls[cur] = set()
+                    continue
+                if cur is None:
+                    continue
+                if "RECOMP_ITAIL(" in line or "/* indirect call */" in line:
+                    indirect.add(cur)
+                for c in CALL.findall(line):
+                    calls[cur].add(int(c, 16))
+                if line.startswith("}"):
+                    cur = None
+    return calls, indirect
+
+
+def reaches(va, calls, targets, depth=REACH_DEPTH):
+    """The first routine in `targets` reached from va's callees within `depth` calls."""
+    seen, frontier = {va}, [va]
+    for _ in range(depth):
+        nxt = []
+        for v in frontier:
+            for c in calls.get(v, ()):
+                if c in seen:
+                    continue
+                if c in targets:
+                    return c
+                seen.add(c)
+                nxt.append(c)
+        frontier = nxt
+    return None
+
+
 def body_of(r):
     path = os.path.join(RS.GEN, r["file"])
     out, on = [], False
@@ -64,6 +112,9 @@ def classify(rows, man, cov):
     ghidra = {int(k, 16) for k in
               json.load(open(os.path.join(ROOT, "analysis", "ghidra_names_xbe.json")))}
     verified = {va for va, e in man.items() if e.get("state") == "verified"}
+    names = json.load(open(os.path.join(ROOT, "analysis", "ghidra_names_xbe.json")))
+    d3d = {int(k, 16) for k, v in names.items() if v.startswith(("D3D", "D3DDevice"))}
+    graph, indirect = call_graph()
     cards = {"easy": [], "medium": [], "hard": []}
     for va, r in rows.items():
         if RS.section_of(va, secs) != ".text" or va in man or va in ghidra:
@@ -88,6 +139,15 @@ def classify(rows, man, cov):
             if r["tier"] == "T1":           # not a leaf after all
                 r["tier"] = "T2" if all(not rows.get(c, {"calls": [1]})["calls"] for c in tails) else "T3"
         flags = []
+        # a callee that dispatches through a vtable, or pushes to the D3D push-buffer
+        # (whose MakeSpace path moves the write pointer), writes what nothing bounds
+        via = reaches(va, graph, indirect)
+        if via:
+            flags.append("reaches indirect calls (via 0x%X)" % via)
+        lib = reaches(va, graph, d3d)
+        if lib:
+            flags.append("reaches D3D (%s)" % names.get("0x%08X" % lib, hex(lib)))
+        unbounded = bool(via or lib)
         if r["x87"]: flags.append("x87")
         if r["sse"]: flags.append("sse")
         if r["hw"]: flags.append("hw")
@@ -99,9 +159,9 @@ def classify(rows, man, cov):
                 for c in r["calls"]))
         r["flags"] = flags
         simple = not (r["x87"] or r["sse"] or r["hw"] or r["icalls"])
-        if r["tier"] in ("T1", "T2") and simple and not unported:
+        if r["tier"] in ("T1", "T2") and simple and not unported and not unbounded:
             cards["easy"].append(r)
-        elif r["tier"] in ("T1", "T2") and not r["hw"] and not r["icalls"]:
+        elif r["tier"] in ("T1", "T2") and not r["hw"] and not r["icalls"] and not unbounded:
             cards["medium"].append(r)
         else:
             cards["hard"].append(r)
