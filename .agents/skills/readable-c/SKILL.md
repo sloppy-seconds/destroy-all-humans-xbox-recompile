@@ -67,7 +67,14 @@ You write, and only write:
   other function as readable code, so shared logic takes plain C arguments and never
   touches `g_eax`, `g_ecx` or `guest_arg`. Another routine's public writes function
   (`leaves_writes_...`) may be called from yours: declare it `extern` in your file, and two
-  rows may share one writes function when they write the same ranges.
+  rows may share one writes function when they write the same ranges. A writes
+  function only reads: never store to guest memory or change `g_ecx`/`g_esp` in one.
+  To reuse a callee's ranges with different inputs, split its writes into a helper
+  taking plain arguments (`link_pool_release_chain_ranges` in lists.c) and call that.
+- Never pass `g_edx` to `guest_call` from the readable function (the grade fails it):
+  `guest_thiscall` carries edx through. Before writing a loop a callee already does,
+  look for its readable twin: `grep -n "0x00<VA>" src/readable/*.c`; a few are exported
+  through `types/*.h`.
 - Never use a file's private helper you have not read. Declare ranges with
   `add_write_range(out, max, n, va, len)` from readable.h (returns the new count);
   `containers.c`'s local `add_range` looks similar and returns 0/-1 instead.
