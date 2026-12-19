@@ -66,7 +66,8 @@ You write, and only write:
 - Never share a glue between registry rows: one glue per row. The grade counts every
   other function as readable code, so shared logic takes plain C arguments and never
   touches `g_eax`, `g_ecx` or `guest_arg`. Another routine's public writes function
-  (`leaves_writes_...`) may be called from yours: declare it `extern` in your file.
+  (`leaves_writes_...`) may be called from yours: declare it `extern` in your file, and two
+  rows may share one writes function when they write the same ranges.
 - Never use a file's private helper you have not read. Declare ranges with
   `add_write_range(out, max, n, va, len)` from readable.h (returns the new count);
   `containers.c`'s local `add_range` looks similar and returns 0/-1 instead.
@@ -131,7 +132,11 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    the status word in the low half, whatever was in ax's upper half above it. Worked
    example: `tween_advance` in geometry.c (eax = the float's high bits | the status of
    the compare with 1.0, from `x87_compare` + `x87_status_word`, or
-   `x87_compare_pushed` when the compare is against a pushed value).
+   `x87_compare_pushed` when the compare is against a pushed value). Branches on a
+   compare (`fcom; fnstsw ax; test ah, N; jcc`): N=0x01 is "below or unordered",
+   0x40 "equal or unordered", 0x41 "below, equal or unordered"; 0x05 with `jp` is
+   "unordered or below" via the parity flag. Write the C comparison so NaN takes the
+   same branch as the original (`!(a >= b)`, not `a < b`, for 0x01 + `jne`).
 3. **Arguments used as scratch.** The original may store a temporary over its own stack
    argument (`[esp+4]`), and the caller's argument area is compared. Leave the same value
    there (see `lod_index` in small.c: the quotient left in the distance's slot). At entry
@@ -159,6 +164,11 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    declare part of what it writes: shadow mode restores only the declared ranges before
    running your version, so a partial declaration makes it run on data the original
    already changed. That passes replay (which restores all memory) and fails live.
+   A callee that dispatches through a vtable (`call [eax+4]` on an object of unknown
+   class) writes whatever the handler writes: never size the object from an UNDECLARED
+   address you saw in replay (a 0x40-byte guess failed live, 14 calls in 4859). Declare
+   it only from a fact: the size the constructor or the allocator gives. Without one,
+   give the routine up and report it.
 5. **Calls out.** If the original still holds a value in a register across a call (eax
    unchanged by the callee, say), that register is an input to the callee: set it before
    `guest_call`, exactly as the original had it, all 32 bits: a `mov cx, ...` leaves
@@ -168,7 +178,9 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    then `guest_return(4 * nargs)` (the callee's `ret` popped them for both). A callee that
    takes the address of a local: the glue lowers `g_esp` below the local before the
    call and restores it before `guest_return` (`view_project_point` in view.c); the
-   readable function never touches `g_esp`.
+   readable function never touches `g_esp`. Pushed arguments: the last push before the
+   call is argument 0. A pushed value is the value, not a pointer to it, even when the
+   compiler builds it through `mov ecx, esp; mov [ecx], v`.
 
 Inputs in other registers (eax, esi, edx: the compiler's own conventions) are read in
 the glue (`g_esi`) and passed to the readable function as ordinary arguments. Plain C
