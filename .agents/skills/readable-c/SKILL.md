@@ -88,7 +88,9 @@ You write, and only write:
 - Never pick `RET_AL`/`RET_VOID` without reading what each caller does after the call:
   `.venv/bin/python tools/recomp_query.py callers 0x<VA>`, then for each
   `tools/disasm_va.py 0x<caller> | grep -A4 "call.*0x<va>"` (`test al,al` reads al
-  only; a `mov`/`push` of eax, or a `ret` that hands it up, reads all of it).
+  only; a `mov`/`push` of eax, or a `ret` that hands it up, reads all of it). No static
+  callers (reached only through a vtable): nothing says which part is read, so use
+  `RET_INT` and reproduce all of eax (`g_eax = (g_eax & ~0xFFu) | v` for `mov al`).
 - A constant routine (`return 1`) still has a readable function; logic in the glue
   fails R1. Compiler idioms are plain C: `imul 0x2AAAAAAB` + shifts is a signed `/ 12`,
   `sar` on a signed value is a floor shift, not `/`.
