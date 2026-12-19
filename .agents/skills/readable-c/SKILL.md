@@ -78,13 +78,17 @@ You write, and only write:
   with ecx as the original has it at the call (read in the glue, passed in as an
   argument: never a made-up 0), edx passing through as the original leaves it.
   `args` holds argument values, guest addresses for pointers, never host pointers.
-- Never name a type without `grep -nw "Name" src/readable/*.c src/readable/types/*.h`
-  first: a name used earlier in the same file clashes too (`CountedTarget` in small.c).
+- Never name a type or a writes function without `grep -nw "Name" src/readable/*.c
+  src/readable/types/*.h` first (`vecmath_writes_arg0_vec2` already existed: reuse it): a name used earlier in the same file clashes too (`CountedTarget` in small.c).
 - A routine whose only writes are its own frame (a callee's output into a local)
   declares 0 ranges and compares eax (`RET_INT`/`RET_AL`). A `lea eax,[esp+N]; push eax`
   that points into your own argument area is trap 3: the glue passes that slot's guest
   address, and the slot's final value is compared. To see a small routine whole,
   `tools/disasm_va.py 0x<VA>` is quicker than the lifted C.
+- Never pick `RET_AL`/`RET_VOID` without reading what each caller does after the call:
+  `.venv/bin/python tools/recomp_query.py callers 0x<VA>`, then for each
+  `tools/disasm_va.py 0x<caller> | grep -A4 "call.*0x<va>"` (`test al,al` reads al
+  only; a `mov`/`push` of eax, or a `ret` that hands it up, reads all of it).
 - A constant routine (`return 1`) still has a readable function; logic in the glue
   fails R1. Compiler idioms are plain C: `imul 0x2AAAAAAB` + shifts is a signed `/ 12`,
   `sar` on a signed value is a floor shift, not `/`.
@@ -237,7 +241,7 @@ the function is under 40 lines; it lives in its subsystem's file, not `leaves.c`
 
 `src/readable/manifest.json` holds one entry per line. Add yours with
 `tools/readable_manifest.py add 0xF34D0 --name ... --file ... --convention ...
---summary ... --cases 13 --owner <you>` (it appends one line, fixes the comma, refuses a
+--summary ... --cases 13 --owner <you> --route <the store's route>` (it appends one line, fixes the comma, refuses a
 duplicate and checks the file parses; `verify <live output>` marks routines verified).
 Never re-dump the whole file. The `[RUN] replay: 900 s` line
 is a timeout, not a time taken. After
