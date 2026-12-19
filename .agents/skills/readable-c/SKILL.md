@@ -58,6 +58,10 @@ You write, and only write:
   is the host address truncated, plausible in its low bits and wrong. A guest address
   is guest arithmetic: `self + offsetof(Struct, field)`. A float passed by value on the
   stack is its bits at `guest_arg(i)` (`memcpy` into a float), not a pointer to one.
+- Never guess a constant or a table: `tools/read_va.py 0x225C28` (`--as dword` for a jump
+  table) reads the image; past a section's file data it says "written at run time".
+  The common floats have names in readable.h (`GAME_FLOAT_1_VA` ...). Do not assume a
+  file includes `<string.h>` or `<stdbool.h>`: add what you use.
 - Never use a file's private helper you have not read. Declare ranges with
   `add_write_range(out, max, n, va, len)` from readable.h (returns the new count);
   `containers.c`'s local `add_range` looks similar and returns 0/-1 instead.
@@ -139,7 +143,9 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    the control can flip eax (the caller's eax passes through: say so in a comment).
    A glue that sets `g_eax` needs a row that compares it: `RET_INT`, never `RET_VOID`,
    even when the callers ignore it (`RET_VOID` leaves eax unchecked; the check fails it).
-   A struct with fields you do not know: declare `sizeof` the whole struct. A glue that
+   A struct with fields you do not know: declare `sizeof` the whole struct. An array
+   whose length comes from the data declares its real length; past 64 ranges the call
+   is skipped, and more than 1 call in 10 skipped fails the live gate. A glue that
    leaves eax alone (callers ignore it, the original's is path-dependent residue): the
    row is `RET_VOID`, but then some range must be declared on every path, and better a
    data range than only an argument slot, or the control is blind.

@@ -216,6 +216,13 @@ typedef struct { uint32_t va, len; } GuestRange;
  * returns -1 and is not compared (counted as skipped). */
 #define READABLE_MAX_RANGES 64
 
+/* The title's shared float constants in .rdata (tools/read_va.py shows them):
+ * read them from the image, as the original does, rather than writing the literal. */
+#define GAME_FLOAT_0_VA        0x00225C20u   /* 0.0f */
+#define GAME_FLOAT_1_VA        0x00225C28u   /* 1.0f */
+#define GAME_FLOAT_HALF_VA     0x00225C3Cu   /* 0.5f */
+#define GAME_FLOAT_MINUS_1_VA  0x002262E8u   /* -1.0f */
+
 /* Declare [va, va + len) in ranges of at most 512 bytes, from out[n] on.
  * Returns the new count, or -1 when that would take more than `max`
  * ranges (or n is already -1), so calls chain. */
