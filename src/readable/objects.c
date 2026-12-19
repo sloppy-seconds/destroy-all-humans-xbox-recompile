@@ -3222,3 +3222,162 @@ int objects_writes_arg0_vec3_position(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, guest_arg(0), sizeof(PositionOut));
 }
+
+/* ------------------------------------------------- easy batch (issue: easy 13) */
+
+#define MEM_COPY_VA          0x000D5200u   /* thiscall(dst), src in edx, n on stack */
+#define VARIANT_SET_PICK_VA  0x00111540u   /* thiscall: the set's current pick */
+#define CONSTRUCT_232A14_VA  0x000CFB50u   /* thiscall: base sub-object init */
+
+/* 0x000AAD90: a value reached through the object's variant set. When +0x44 is
+ * already set it is the answer; otherwise the variant set at +0x3C is asked to
+ * pick (0x00111540) and the pick's +0x18 object's +0x04 is returned. */
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t variant_set;        /* +0x3C  VariantSet * */
+    uint32_t unknown_0x40;
+    uint32_t field_0x44;         /* +0x44 */
+} VariantHolder;
+_Static_assert(offsetof(VariantHolder, variant_set) == 0x3C, "VariantHolder layout");
+_Static_assert(offsetof(VariantHolder, field_0x44) == 0x44, "VariantHolder layout");
+
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t field_0x18; } Has18;
+typedef struct { uint32_t unknown_0x00; uint32_t field_0x04; } Has04;
+_Static_assert(offsetof(Has18, field_0x18) == 0x18, "Has18 layout");
+_Static_assert(offsetof(Has04, field_0x04) == 0x04, "Has04 layout");
+
+static uint32_t variant_pick_field(const VariantHolder *o)
+{
+    uint32_t picked, inner;
+    if (o->field_0x44)
+        return o->field_0x44;
+    picked = guest_thiscall(VARIANT_SET_PICK_VA, o->variant_set, 0, NULL);
+    inner = GUEST(const Has18, picked)->field_0x18;
+    return GUEST(const Has04, inner)->field_0x04;
+}
+
+void objects_glue_variant_pick_field(void)
+{
+    uint32_t self = g_ecx;        /* the pick call clobbers ecx */
+    g_eax = variant_pick_field(GUEST(VariantHolder, self));
+    guest_return(0);
+}
+
+int objects_writes_variant_pick_field(GuestRange *out, int max)
+{
+    uint32_t inner = GUEST(const VariantHolder, g_ecx)->variant_set;
+    int n = add_write_range(out, max, 0, inner + offsetof(VariantSet, picked), sizeof(uint32_t));
+    return add_write_range(out, max, n, SHARED_RNG_STATE_VA, sizeof(uint32_t));
+}
+
+/* 0x000D39A0: construct an object of class 0x233594: base init (0x000CFB50),
+ * then its own vtable and three words. Returns the object. */
+typedef struct {
+    uint32_t vtable;             /* +0x00 := 0x233594 */
+    uint32_t field_0x04;         /* +0x04 := 0 (base init) */
+    uint32_t field_0x08;         /* +0x08 := -1 */
+    uint32_t field_0x0C;         /* +0x0C := -2 */
+    uint32_t field_0x10;         /* +0x10 := 0 */
+} Init233594;
+_Static_assert(offsetof(Init233594, field_0x10) == 0x10, "Init233594 layout");
+
+static void init_233594(Init233594 *o)
+{
+    o->vtable     = 0x00233594u;
+    o->field_0x04 = 0;
+    o->field_0x08 = 0xFFFFFFFFu;
+    o->field_0x0C = 0xFFFFFFFEu;
+    o->field_0x10 = 0;
+}
+
+void objects_glue_init_233594(void)
+{
+    uint32_t self = g_ecx;
+    init_233594(GUEST(Init233594, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+int objects_writes_init_233594(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Init233594));
+}
+
+/* 0x000D0160: construct an object whose sub-object (0x000CFB50) sits at +0x0C,
+ * with the first three words and a few fields cleared. Returns the object. */
+typedef struct {
+    uint32_t       zero_0x00, zero_0x04, zero_0x08;   /* +0x00, +0x04, +0x08 := 0 */
+    Object232A14   sub;              /* +0x0C  base sub-object */
+    uint32_t       field_0x14;       /* +0x14 := -1 */
+    float          field_0x18;       /* +0x18 := 0.0f */
+    uint8_t        byte_0x1C;        /* +0x1C := 0 */
+} InitD0160;
+_Static_assert(offsetof(InitD0160, sub) == 0x0C, "InitD0160 layout");
+_Static_assert(offsetof(InitD0160, field_0x14) == 0x14, "InitD0160 layout");
+_Static_assert(offsetof(InitD0160, field_0x18) == 0x18, "InitD0160 layout");
+_Static_assert(offsetof(InitD0160, byte_0x1C) == 0x1C, "InitD0160 layout");
+
+static void init_d0160(InitD0160 *o)
+{
+    o->zero_0x00 = 0;
+    o->zero_0x04 = 0;
+    o->zero_0x08 = 0;
+    construct_232a14(&o->sub);
+    o->field_0x14 = 0xFFFFFFFFu;
+    o->field_0x18 = 0.0f;
+    o->byte_0x1C = 0;
+}
+
+void objects_glue_init_d0160(void)
+{
+    uint32_t self = g_ecx;
+    init_d0160(GUEST(InitD0160, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+int objects_writes_init_d0160(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(InitD0160));
+}
+
+/* 0x0008C0D0: append n bytes (read from the pointer arg0) to the object's
+ * fixed buffer at +0x10, growing the used count at +0x2240. Refuses (and
+ * leaves the count alone) when the buffer would pass its 0x2230 capacity. The
+ * result is the usual al flag; the rest of eax is the path's residue (the old
+ * count on the refused path, the copy destination on the accepted one). */
+#define BUFFER_CAPACITY 0x2230u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint8_t  buffer[BUFFER_CAPACITY];   /* +0x10 */
+    uint32_t used;                      /* +0x2240 */
+} Buffer2240;
+_Static_assert(offsetof(Buffer2240, buffer) == 0x10, "Buffer2240 layout");
+_Static_assert(offsetof(Buffer2240, used) == 0x2240, "Buffer2240 layout");
+
+static uint32_t buffer_grow(uint32_t self, Buffer2240 *o, uint32_t src, uint32_t n)
+{
+    uint32_t old = o->used, next = old + n, dst;
+    uint32_t args[1];
+    if (next > BUFFER_CAPACITY)
+        return old & ~0xFFu;            /* refused: al cleared, upper bits are the old count */
+    dst = self + (uint32_t)offsetof(Buffer2240, buffer) + old;
+    args[0] = n;
+    guest_call(MEM_COPY_VA, dst, src, 1, args);
+    o->used = next;
+    return (dst & ~0xFFu) | 1u;         /* accepted: al set, upper bits are the destination */
+}
+
+void objects_glue_buffer_grow(void)
+{
+    uint32_t self = g_ecx;
+    g_eax = buffer_grow(self, GUEST(Buffer2240, self), guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int objects_writes_buffer_grow(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Buffer2240, buffer), BUFFER_CAPACITY);
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(Buffer2240, used), sizeof(uint32_t));
+}

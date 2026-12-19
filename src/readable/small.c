@@ -3367,3 +3367,53 @@ int small_writes_sphere_set_bounds(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, guest_arg(2), sizeof(SphereBox));
 }
+
+/* ------------------------------------------------- easy batch (issue: easy 13) */
+
+/* 0x000C7330, 0x000C6EA0, 0x000B8410: return the address of a fixed global
+ * object (a shared descriptor or singleton). What each object is: not known
+ * yet, so the address names it. */
+void small_glue_addr_270cd4(void) { g_eax = 0x00270CD4u; guest_return(0); }   /* 0x000C7330 */
+void small_glue_addr_270be4(void) { g_eax = 0x00270BE4u; guest_return(0); }   /* 0x000C6EA0 */
+void small_glue_addr_2709ec(void) { g_eax = 0x002709ECu; guest_return(0); }   /* 0x000B8410 */
+
+/* 0x000AE9B0: mark an object ready and reset its scale to 1.0: the byte at
+ * +0x2C to 1 and the float at +0x28 to 1.0. */
+typedef struct {
+    uint8_t unknown_0x00[0x28];
+    float   scale;               /* +0x28 := 1.0f */
+    uint8_t ready;               /* +0x2C := 1 */
+} ReadyScale28;
+_Static_assert(offsetof(ReadyScale28, scale) == 0x28, "ReadyScale28 layout");
+_Static_assert(offsetof(ReadyScale28, ready) == 0x2C, "ReadyScale28 layout");
+
+static void ready_scale_reset(ReadyScale28 *o)
+{
+    o->ready = 1;
+    o->scale = 1.0f;
+}
+
+void small_glue_ready_scale_reset(void) { ready_scale_reset(GUEST(ReadyScale28, g_ecx)); guest_return(0); }
+
+int small_writes_ready_scale(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 0x28, 5);
+}
+
+/* 0x000DA390, 0x000DA180: point an object at vtable 0x23399C (a constructor
+ * step). 0x000DA180 also returns the object. */
+#define VTABLE_23399C 0x0023399Cu
+
+typedef struct { uint32_t vtable; } VtableHead;
+
+static void vtable_23399c_set(VtableHead *o) { o->vtable = VTABLE_23399C; }
+
+void small_glue_vtable_23399c_set(void) { vtable_23399c_set(GUEST(VtableHead, g_ecx)); guest_return(0); }   /* 0x000DA390 */
+
+void small_glue_vtable_23399c_set_self(void)
+{
+    uint32_t self = g_ecx;
+    vtable_23399c_set(GUEST(VtableHead, self));
+    g_eax = self;
+    guest_return(4);
+}

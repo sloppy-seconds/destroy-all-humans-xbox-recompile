@@ -2101,7 +2101,38 @@ void sub_000BA030(void); void small_glue_element_size(void);
 void sub_000E25B0(void); void objects_glue_tree_preorder_next(void); int objects_writes_tree_preorder_next(GuestRange *, int);
 void sub_0006E240(void); void small_glue_name_classify(void); int small_writes_name_classify(GuestRange *, int);
 
+/* easy batch (issue: easy 13) */
+void sub_000C7330(void); void small_glue_addr_270cd4(void);
+void sub_000C6EA0(void); void small_glue_addr_270be4(void);
+void sub_000B8410(void); void small_glue_addr_2709ec(void);
+void sub_000AE9B0(void); void small_glue_ready_scale_reset(void); int small_writes_ready_scale(GuestRange *, int);
+void sub_000DA390(void); void small_glue_vtable_23399c_set(void);
+void sub_000DA180(void); void small_glue_vtable_23399c_set_self(void);
+void sub_000D83C0(void); void memstr_glue_copy_forward(void); int memstr_writes_copy_forward(GuestRange *, int);
+void sub_000AAD90(void); void objects_glue_variant_pick_field(void); int objects_writes_variant_pick_field(GuestRange *, int);
+void sub_000D39A0(void); void objects_glue_init_233594(void); int objects_writes_init_233594(GuestRange *, int);
+void sub_000D0160(void); void objects_glue_init_d0160(void); int objects_writes_init_d0160(GuestRange *, int);
+void sub_0008C0D0(void); void objects_glue_buffer_grow(void); int objects_writes_buffer_grow(GuestRange *, int);
+void sub_000660E0(void); void containers_glue_bucket_find(void); int containers_writes_bucket_find(GuestRange *, int);
+void sub_0002EAA0(void); void containers_glue_bucket_find24(void);
+void sub_00069170(void); void containers_glue_name_flags_apply(void); int containers_writes_name_flags(GuestRange *, int);
+
 static const ReadableRoutine k_routines[] = {
+    /* easy batch (issue: easy 13) */
+    { 0x000C7330u, "addr_270cd4", sub_000C7330, small_glue_addr_270cd4, RET_INT, small_writes_none },
+    { 0x000C6EA0u, "addr_270be4", sub_000C6EA0, small_glue_addr_270be4, RET_INT, small_writes_none },
+    { 0x000B8410u, "addr_2709ec", sub_000B8410, small_glue_addr_2709ec, RET_INT, small_writes_none },
+    { 0x000AE9B0u, "ready_scale_reset", sub_000AE9B0, small_glue_ready_scale_reset, RET_VOID, small_writes_ready_scale },
+    { 0x000DA390u, "vtable_23399c_set", sub_000DA390, small_glue_vtable_23399c_set, RET_VOID, small_writes_ecx_4 },
+    { 0x000DA180u, "vtable_23399c_set_self", sub_000DA180, small_glue_vtable_23399c_set_self, RET_INT, small_writes_ecx_4 },
+    { 0x000D83C0u, "copy_forward", sub_000D83C0, memstr_glue_copy_forward, RET_INT, memstr_writes_copy_forward },
+    { 0x000AAD90u, "variant_pick_field", sub_000AAD90, objects_glue_variant_pick_field, RET_INT, objects_writes_variant_pick_field },
+    { 0x000D39A0u, "init_233594", sub_000D39A0, objects_glue_init_233594, RET_INT, objects_writes_init_233594 },
+    { 0x000D0160u, "init_d0160", sub_000D0160, objects_glue_init_d0160, RET_INT, objects_writes_init_d0160 },
+    { 0x0008C0D0u, "buffer_grow", sub_0008C0D0, objects_glue_buffer_grow, RET_INT, objects_writes_buffer_grow },
+    { 0x000660E0u, "bucket_find", sub_000660E0, containers_glue_bucket_find, RET_VOID, containers_writes_bucket_find },
+    { 0x0002EAA0u, "bucket_find24", sub_0002EAA0, containers_glue_bucket_find24, RET_VOID, containers_writes_bucket_find },
+    { 0x00069170u, "name_flags_apply", sub_00069170, containers_glue_name_flags_apply, RET_VOID, containers_writes_name_flags },
     { 0x000D5270u, "str_compare_no_case", sub_000D5270, memstr_glue_str_compare_no_case, RET_INT, small_writes_none },
     { 0x000DF0B0u, "named_pool_add", sub_000DF0B0, lists_glue_named_pool_add, RET_INT, lists_writes_named_pool_add },
     { 0x00035010u, "angle_owner_set_wrapped", sub_00035010, geometry_glue_angle_owner_set_wrapped, RET_INT, geometry_writes_angle_owner_set_wrapped },

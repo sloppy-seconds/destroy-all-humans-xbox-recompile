@@ -227,3 +227,16 @@ void memstr_glue_str_compare_no_case(void)
     g_eax = str_compare_no_case(a, b);
     guest_return(0);
 }
+
+/* 0x000D83C0: a cdecl wrapper around the byte copy (0x000D5200): it takes
+ * dst, src, n on the stack and forwards them, returning dst. */
+void memstr_glue_copy_forward(void)
+{
+    g_eax = mem_copy(guest_arg(0), guest_arg(1), guest_arg(2));
+    guest_return(16);
+}
+
+int memstr_writes_copy_forward(GuestRange *out, int max)
+{
+    return one_range(out, max, guest_arg(0), guest_arg(2));
+}

@@ -3611,3 +3611,124 @@ int containers_writes_sorted_pair_table_erase(GuestRange *out, int max)
     n = add_write_range(out, max, n, table_va + (uint32_t)offsetof(SortedPairTable, count), sizeof(uint32_t));
     return add_write_range(out, max, n, table->entries, table->count * (uint32_t)sizeof(KeyValue));
 }
+
+/* ------------------------------------------------- easy batch (issue: easy 13) */
+
+/* 0x000660E0, 0x0002EAA0: look a key up in an open-addressed table. The table
+ * holds a mask (+0x00, also the probe bound), a record array (+0x04) and a
+ * parallel state array (+0x08). Starting at key & mask it probes forward
+ * (wrapping on the mask) while the state is 0 and the record's key differs;
+ * a state of 2 or an exhausted probe means absent. *out is set to the record's
+ * address, or the sentinel 0xA00FA00F when absent. The two routines differ only
+ * in the record size (12 vs 24 bytes). */
+#define BUCKET_NONE 0xA00FA00Fu
+
+typedef struct {
+    uint32_t mask;               /* +0x00  also the probe bound (signed) */
+    uint32_t records;            /* +0x04  BucketRec12 / BucketRec24[count] */
+    uint32_t states;             /* +0x08  uint32_t[count] */
+} BucketTable;
+
+typedef struct { uint32_t key; uint32_t unknown_0x04, unknown_0x08; } BucketRec12;
+typedef struct {
+    uint32_t key;
+    uint32_t unknown_0x04[5];
+} BucketRec24;
+_Static_assert(sizeof(BucketRec12) == 12, "BucketRec12 size");
+_Static_assert(sizeof(BucketRec24) == 24, "BucketRec24 size");
+
+static void bucket_find(const BucketTable *t, uint32_t keyptr, uint32_t *out)
+{
+    int32_t mask = (int32_t)t->mask;
+    const uint32_t *states;
+    const BucketRec12 *recs;
+    uint32_t i, probes;
+    if (mask < 0) { *out = BUCKET_NONE; return; }
+    states = GUEST(const uint32_t, t->states);
+    recs = GUEST(const BucketRec12, t->records);
+    i = t->mask & *GUEST(const uint32_t, keyptr);
+    for (probes = 0; probes <= (uint32_t)mask; probes++) {
+        if (states[i] == 2) { *out = BUCKET_NONE; return; }
+        if (states[i] == 0 && recs[i].key == *GUEST(const uint32_t, keyptr)) {
+            *out = t->records + i * (uint32_t)sizeof(BucketRec12);
+            return;
+        }
+        i = (i + 1) & t->mask;
+    }
+    *out = BUCKET_NONE;
+}
+
+static void bucket_find24(const BucketTable *t, uint32_t keyptr, uint32_t *out)
+{
+    int32_t mask = (int32_t)t->mask;
+    const uint32_t *states;
+    const BucketRec24 *recs;
+    uint32_t i, probes;
+    if (mask < 0) { *out = BUCKET_NONE; return; }
+    states = GUEST(const uint32_t, t->states);
+    recs = GUEST(const BucketRec24, t->records);
+    i = t->mask & *GUEST(const uint32_t, keyptr);
+    for (probes = 0; probes <= (uint32_t)mask; probes++) {
+        if (states[i] == 2) { *out = BUCKET_NONE; return; }
+        if (states[i] == 0 && recs[i].key == *GUEST(const uint32_t, keyptr)) {
+            *out = t->records + i * (uint32_t)sizeof(BucketRec24);
+            return;
+        }
+        i = (i + 1) & t->mask;
+    }
+    *out = BUCKET_NONE;
+}
+
+void containers_glue_bucket_find(void)   /* 0x000660E0 */
+{
+    bucket_find(GUEST(const BucketTable, g_ecx), guest_arg(1), GUEST(uint32_t, guest_arg(0)));
+    guest_return(8);
+}
+
+void containers_glue_bucket_find24(void) /* 0x0002EAA0 */
+{
+    bucket_find24(GUEST(const BucketTable, g_ecx), guest_arg(1), GUEST(uint32_t, guest_arg(0)));
+    guest_return(8);
+}
+
+int containers_writes_bucket_find(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+}
+
+/* 0x00069170: set or clear flag bits on a record from the name crc (0x000D54A0)
+ * of a string: each known name turns one option on or off in the flags word at
+ * arg1; an unknown name leaves it alone. */
+#define STRING_CRC_VA 0x000D54A0u   /* fastcall: ecx = the string, edx = the seed */
+
+static void name_flags_apply(uint32_t name, uint32_t *flags)
+{
+    uint32_t crc = guest_call(STRING_CRC_VA, name, 0, 0, NULL);
+    switch (crc) {
+    case 0x6C4DCDEAu: *flags |= 0x1u;    break;
+    case 0xB8586215u: *flags |= 0x2u;    break;
+    case 0x02A2482Au: *flags |= 0x4u;    break;
+    case 0xF6AF716Cu: *flags |= 0x8u;    break;
+    case 0x0A744BC3u: *flags &= ~0x40u;  break;
+    case 0x48A807EFu: *flags &= ~0x20u;  break;
+    case 0x607805E6u: *flags &= ~0x10u;  break;
+    case 0x09E49F3Au: *flags &= ~0x1000u; break;
+    case 0x76E67B07u: *flags = (*flags & ~0x600u) | 0x100u; break;
+    case 0xB0C6B911u: *flags = (*flags & ~0x500u) | 0x200u; break;
+    case 0x4F640035u: *flags = (*flags & ~0x300u) | 0x400u; break;
+    case 0x74789EF6u: *flags |= 0x800u;  break;
+    case 0xED18AA75u: *flags &= ~0x80u;  break;
+    default: break;
+    }
+}
+
+void containers_glue_name_flags_apply(void)
+{
+    name_flags_apply(guest_arg(0), GUEST(uint32_t, guest_arg(1)));
+    guest_return(8);
+}
+
+int containers_writes_name_flags(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(1), sizeof(uint32_t));
+}
