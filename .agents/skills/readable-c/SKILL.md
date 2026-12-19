@@ -193,7 +193,9 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    class) writes whatever the handler writes: never size the object from an UNDECLARED
    address you saw in replay (a 0x40-byte guess failed live, 14 calls in 4859). Declare
    it only from a fact: the size the constructor or the allocator gives. Without one,
-   give the routine up and report it.
+   give the routine up and report it. The same goes for a callee that pushes to the D3D
+   push-buffer (`D3DDevice_*`: its MakeSpace path moves the write pointer). The card
+   says so: "reaches indirect calls" / "reaches D3D" puts a routine in hard.
 5. **Calls out.** `guest_call` and `guest_thiscall` leave `g_ecx`/`g_edx` as the callee
    left them: read every register input (`self = g_ecx`) at the top of the glue, before
    the readable function runs, never after (a constructor returning `g_ecx` returned the
@@ -208,7 +210,11 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    `guest_tail_jump(va, ecx)` and no `guest_return` (readable.h says why). A callee that
    takes the address of a local: the glue lowers `g_esp` below the local before the
    call and restores it before `guest_return` (`view_project_point` in view.c); the
-   readable function never touches `g_esp`. Read every `guest_arg()` first: it is
+   readable function never touches `g_esp`. A callee that stores one of its own
+   uninitialised locals (only a byte of it set) copies stack residue into memory: the
+   replay shows one odd word on the heap. Put the callee's frame where the original's
+   was: the glue lowers `g_esp` by the original's pushes before the call (`follow_focus`
+   in lists.c). Read every `guest_arg()` first: it is
    relative to `g_esp`. Replay and shadow run callees for real (only
    `DAH_READABLE=trace` answers them from a recording), so a callee that writes a
    local through a pointer works as long as the local sits in your frame. Pushed arguments: the last push before the
