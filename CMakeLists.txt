@@ -182,6 +182,8 @@ set(GAME_SOURCES
     src/readable/globals.c
     src/readable/classes.c
     src/readable/leaves.c
+    src/readable/hull.c
+    src/readable/contact.c
     src/dah_gpu_sdl3.c
     src/dah_gpu_draw.c
     src/dah_rc_glsl.c

@@ -14,6 +14,7 @@
 #include "readable.h"
 #include "types/objects.h"
 #include "types/arrays.h"
+#include <string.h>
 
 typedef struct { float x, y, z; } Vec3;
 typedef struct { float x, y, z, w; } Quat;
@@ -977,4 +978,428 @@ void matrix_glue_quat_scale_to_unit_xyz(void)
 int matrix_writes_arg0_vec4(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, guest_arg(0), sizeof(Quat));
+}
+
+/* 0x000C85E0: add the inertia tensor of a point mass at v (mass t) into the 3x3
+ * part of m, which is accumulated across the body's points:
+ *   m[0][0] += (y*y + z*z) * t     m[0][1] -= t*x*y   (also written to m[1][0])
+ *   m[1][1] += (x*x + z*z) * t     m[1][2] -= t*z*y   (also written to m[2][1])
+ *   m[2][2] += (x*x + y*y) * t     m[2][0] -= t*x*z   (also written to m[0][2])
+ * Every product and sum is rounded to float by the x87 as it goes. */
+static void inertia_add_point_mass(const Vec3 *v, float mass, Mat4 *m)
+{
+    double x = v->x, y = v->y, z = v->z, t = mass;
+    m->m[0][0] = (float)x87_add(x87_mul(x87_add(x87_mul(y, y), x87_mul(z, z)), t), m->m[0][0]);
+    m->m[1][1] = (float)x87_add(x87_mul(x87_add(x87_mul(x, x), x87_mul(z, z)), t), m->m[1][1]);
+    m->m[2][2] = (float)x87_add(x87_mul(x87_add(x87_mul(x, x), x87_mul(y, y)), t), m->m[2][2]);
+    m->m[0][1] = m->m[1][0] = (float)x87_sub(m->m[0][1], x87_mul(x87_mul(t, x), y));
+    m->m[1][2] = m->m[2][1] = (float)x87_sub(m->m[1][2], x87_mul(x87_mul(t, z), y));
+    m->m[2][0] = m->m[0][2] = (float)x87_sub(m->m[2][0], x87_mul(x87_mul(t, x), z));
+}
+
+/* cdecl (v, mass, m); the caller pops. eax ends as m. */
+void matrix_glue_inertia_add_point_mass(void)
+{
+    uint32_t m = guest_arg(2);
+    uint32_t mass_bits = guest_arg(1);
+    float mass;
+    memcpy(&mass, &mass_bits, sizeof mass);
+    inertia_add_point_mass(GUEST(const Vec3, guest_arg(0)), mass, GUEST(Mat4, m));
+    g_eax = m;
+    guest_return(0);
+}
+
+int matrix_writes_inertia_add_point_mass(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(2), sizeof(Mat4));
+}
+
+/* 0x000D7AA0: the unit quaternion of a rotation matrix, the SSE sibling of
+ * quat_from_rotation_matrix: the matrix arithmetic is single precision, only the
+ * square root and the half of it go through the x87.
+ * Positive trace: s = sqrt(trace + 1), k = 0.5 / s, w = s * 0.5, and the vector
+ * part is the antisymmetric differences times k. Otherwise the largest diagonal
+ * element i is picked, with j and k the next two axes from the game's table:
+ *   s = sqrt(m[i][i] - m[j][j] - m[k][k] + 1), k = 0.5 / s (0 when s is 0)
+ *   q[i] = s * 0.5, w = (m[j][k] - m[k][j]) * k,
+ *   q[j] = (m[j][i] + m[i][j]) * k, q[k] = (m[k][i] + m[i][k]) * k */
+#define QUAT_NEXT_AXIS_VA 0x00250A60u   /* uint32_t[3]: 1, 2, 0 */
+
+static void quat_from_rotation_matrix_sse(float q[4], const Mat4 *M)
+{
+    const float (*m)[4] = M->m;
+    const float zero = *GUEST(const float, QUAT_ZERO_VA), one = *GUEST(const float, QUAT_ONE_VA);
+    const float half = *GUEST(const float, QUAT_HALF_VA);
+    const uint32_t *next_axis = GUEST(const uint32_t, QUAT_NEXT_AXIS_VA);
+    float trace = (m[1][1] + m[0][0]) + m[2][2];
+    double root;
+    float root_f, k;
+
+    if (trace > zero) {
+        root = x87_round(sqrt((double)(trace + one)));
+        root_f = (float)root;
+        k = half / root_f;
+        q[0] = (m[1][2] - m[2][1]) * k;
+        q[1] = (m[2][0] - m[0][2]) * k;
+        q[2] = (m[0][1] - m[1][0]) * k;
+        q[3] = (float)x87_mul(root, half);
+        return;
+    }
+    uint32_t i = 0;
+    if (m[1][1] > m[0][0]) i = 1;
+    if (m[2][2] > m[i][i]) i = 2;
+    uint32_t j = next_axis[i], a = next_axis[j];
+    root = x87_round(sqrt((double)(((m[i][i] - m[j][j]) - m[a][a]) + one)));
+    root_f = (float)root;
+    q[i] = (float)x87_mul(root, half);
+    k = (root_f == zero) ? root_f : half / root_f;
+    q[j] = (m[j][i] + m[i][j]) * k;
+    q[a] = (m[a][i] + m[i][a]) * k;
+    q[3] = (m[j][a] - m[a][j]) * k;
+}
+
+/* the quaternion goes to ecx, the matrix is in edx; eax is whatever the
+ * original's index arithmetic left (callers ignore it: RET_VOID) */
+void matrix_glue_quat_from_rotation_matrix_sse(void)
+{
+    quat_from_rotation_matrix_sse(GUEST(float, g_ecx), GUEST(const Mat4, g_edx));
+    guest_return(0);
+}
+
+/* 0x000B80F0: the box around a sphere (this: radius at +0xC; the centre is the
+ * vec4 at +0x30 of an object): r = margin + radius (x87, rounded to single),
+ * bounds.min = centre - r and bounds.max = centre + r in all four lanes. The
+ * centre is read again for the max, after min is written (kept: bounds may
+ * alias the object). */
+typedef struct { uint8_t unknown_0x00[0x0C]; float radius; } SphereRadius;       /* +0x0C */
+typedef struct { uint8_t unknown_0x00[0x30]; Quat position; } PositionedObject;  /* +0x30 */
+_Static_assert(offsetof(SphereRadius, radius) == 0x0C, "SphereRadius layout");
+_Static_assert(offsetof(PositionedObject, position) == 0x30, "PositionedObject layout");
+
+static void sphere_bounds(const SphereRadius *sphere, const PositionedObject *object, float margin,
+                          Bounds4 *bounds)
+{
+    float r = (float)x87_add(margin, sphere->radius);
+    const Quat *p = &object->position;
+    bounds->min = (Quat){ p->x - r, p->y - r, p->z - r, p->w - r };
+    bounds->max = (Quat){ p->x + r, p->y + r, p->z + r, p->w + r };
+}
+
+/* thiscall, three arguments (object, margin, bounds); eax ends as the object */
+void matrix_glue_sphere_bounds(void)
+{
+    uint32_t object = guest_arg(0);
+    uint32_t margin_bits = guest_arg(1);
+    float margin;
+    memcpy(&margin, &margin_bits, sizeof margin);
+    sphere_bounds(GUEST(const SphereRadius, g_ecx), GUEST(const PositionedObject, object), margin,
+                  GUEST(Bounds4, guest_arg(2)));
+    g_eax = object;
+    guest_return(12);
+}
+
+int matrix_writes_sphere_bounds(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(2), sizeof(Bounds4));
+}
+
+/* A body's placement block: its position (+0x20), orientation quaternion (+0x30),
+ * a measure of how far it moved (+0x6C), the position carried through the orientation
+ * matrix (+0x70) and that matrix, a 3x4 rotation with a translation row (+0x80).
+ * The rest of the object is not understood yet. */
+typedef struct {
+    uint8_t unknown_0x00[0x0C];
+    float   radius;             /* +0x0C */
+    uint8_t unknown_0x10[0x10];
+    Quat    position;           /* +0x20 */
+    Quat    orientation;        /* +0x30 */
+    Quat    velocity;           /* +0x40 */
+    Quat    angular_velocity;   /* +0x50 */
+    float   previous_carried[3]; /* +0x60  the carried position before the last step */
+    float   motion;             /* +0x6C  how far the body moved last step; a placement change adds 1,000,000 */
+    Quat    carried_position;   /* +0x70 */
+    Mat4    matrix;             /* +0x80 */
+} PlacedBody;
+_Static_assert(offsetof(PlacedBody, position) == 0x20, "PlacedBody layout");
+_Static_assert(offsetof(PlacedBody, orientation) == 0x30, "PlacedBody layout");
+_Static_assert(offsetof(PlacedBody, motion) == 0x6C, "PlacedBody layout");
+_Static_assert(offsetof(PlacedBody, carried_position) == 0x70, "PlacedBody layout");
+_Static_assert(offsetof(PlacedBody, matrix) == 0x80, "PlacedBody layout");
+
+#define BODY_MOTION_JUMP_VA 0x00231B90u   /* 1000000.0f */
+
+static void body_bump_motion(PlacedBody *body)
+{
+    body->motion = (float)x87_add(body->motion, *GUEST(const float, BODY_MOTION_JUMP_VA));
+}
+
+/* 0x000C0900: move the body to a new position: motion jumped, position set (x, y, z; the
+ * fourth lane keeps its old value) and the carried position (+0x70) recomputed through
+ * the matrix. The carried position's fourth lane keeps its old value too (the transform
+ * writes it, the original puts it back; kept), and the original holds that old value in
+ * its own argument slot. */
+static void body_set_position(PlacedBody *body, const Quat *position, uint32_t *slot)
+{
+    Quat position_in = *position;
+    float old_lane = body->carried_position.w, old_position_w = body->position.w;
+    body_bump_motion(body);
+    body->position = position_in;
+    body->position.w = old_position_w;      /* the fourth lane is not taken (kept) */
+    memcpy(slot, &old_lane, sizeof old_lane);
+    vec4_transform_point_sse(&body->carried_position, &body->matrix, &body->position);
+    body->carried_position.w = old_lane;
+}
+
+/* thiscall, one argument (the position); eax ends as the matrix's address */
+void matrix_glue_body_set_position(void)
+{
+    uint32_t body = g_ecx;
+    body_set_position(GUEST(PlacedBody, body), GUEST(const Quat, guest_arg(0)), GUEST(uint32_t, g_esp + 4u));
+    g_eax = body + (uint32_t)offsetof(PlacedBody, matrix);
+    guest_return(4);
+}
+
+int matrix_writes_body_set_position(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacedBody, position), sizeof(Quat));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, motion), sizeof(float));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, carried_position), sizeof(Quat));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+}
+
+/* 0x000C09A0: turn the body to a new orientation: motion jumped, quaternion set, the
+ * matrix rebuilt from it (the fourth column zeroed, the translation row left),
+ * and the carried position recomputed through the new matrix with its fourth lane
+ * set to zero. */
+static void body_set_orientation(PlacedBody *body, const Quat *orientation)
+{
+    Quat orientation_in = *orientation;
+    float scratch;
+    body_bump_motion(body);
+    body->orientation = orientation_in;
+    quat_to_mat3x4(&body->matrix.m[0][0], &body->orientation, &scratch);
+    vec4_transform_point_sse(&body->carried_position, &body->matrix, &body->position);
+    body->carried_position.w = 0.0f;
+}
+
+/* thiscall, one argument (the orientation); eax ends as the matrix's address */
+void matrix_glue_body_set_orientation(void)
+{
+    uint32_t body = g_ecx;
+    body_set_orientation(GUEST(PlacedBody, body), GUEST(const Quat, guest_arg(0)));
+    g_eax = body + (uint32_t)offsetof(PlacedBody, matrix);
+    guest_return(4);
+}
+
+int matrix_writes_body_set_orientation(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacedBody, orientation), sizeof(Quat));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, motion), sizeof(float));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, carried_position), sizeof(Quat));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, matrix), sizeof(Mat4));
+}
+
+/* 0x00165B50: the corner of a triangle furthest along a direction (a support
+ * point). The triangle's three corners are the vec4s at +0x10, +0x20 and +0x30;
+ * each corner's projection is (x*dx + y*dy) + z*dz in single precision. The corner
+ * with the largest projection wins; a later corner has to beat the best so far
+ * strictly (the third beats the second, the first beats both), and a NaN never wins.
+ * The corner is copied to out, with its fourth lane replaced by the float whose bits
+ * are 0x3F000000 | (16 * index), which tells the caller which corner it was. */
+#define SUPPORT_TAG_BITS 0x3F000000u
+typedef struct { uint8_t unknown_0x00[0x10]; Quat corner[3]; } SupportTriangle;   /* +0x10 */
+_Static_assert(offsetof(SupportTriangle, corner) == 0x10, "SupportTriangle layout");
+
+static void triangle_support_point(const SupportTriangle *tri, const Quat *direction, Quat *out)
+{
+    float along[3];
+    unsigned best = 1;
+    uint32_t tag;
+    Quat corner;
+    for (int i = 0; i < 3; i++)
+        along[i] = (tri->corner[i].x * direction->x + tri->corner[i].y * direction->y) +
+                   tri->corner[i].z * direction->z;
+    if (along[2] > along[1])
+        best = 2;
+    if (along[0] > along[best])
+        best = 0;
+    corner = tri->corner[best];
+    tag = SUPPORT_TAG_BITS | (uint32_t)(best * sizeof(Quat));
+    memcpy(&corner.w, &tag, sizeof tag);
+    *out = corner;
+}
+
+/* thiscall, arguments (direction, out); eax ends as out */
+void matrix_glue_triangle_support_point(void)
+{
+    uint32_t out = guest_arg(1);
+    triangle_support_point(GUEST(const SupportTriangle, g_ecx), GUEST(const Quat, guest_arg(0)), GUEST(Quat, out));
+    g_eax = out;
+    guest_return(8);
+}
+
+int matrix_writes_triangle_support_point(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(1), sizeof(Quat));
+}
+
+/* Two cached placements of a body (position, orientation), each with a radius for the
+ * position and a radius for the orientation, kept to tell when the body has moved
+ * enough to need work. The cache for a body is compared against the body's current
+ * translation (the matrix's fourth row, +0xB0) and orientation (+0x30). */
+typedef struct {
+    uint8_t unknown_0x00[0x08];
+    float   tolerance;          /* +0x08 */
+    uint8_t unknown_0x0C[0x04];
+    Quat    cached[4];          /* +0x10: position, orientation, position, orientation */
+    float   radius[4];          /* +0x50: the radius of each cached value */
+} PlacementCache;
+_Static_assert(offsetof(PlacementCache, tolerance) == 0x08, "PlacementCache layout");
+_Static_assert(offsetof(PlacementCache, cached) == 0x10, "PlacementCache layout");
+_Static_assert(offsetof(PlacementCache, radius) == 0x50, "PlacementCache layout");
+
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t body; } HasPlacedBody;     /* +0x3C */
+_Static_assert(offsetof(HasPlacedBody, body) == 0x3C, "HasPlacedBody layout");
+
+/* 0x000C1190 and 0x000C1260: is the cached placement (first = 0: the pair at +0x10 and
+ * +0x20; first = 2: the pair at +0x30 and +0x40) still good for the body?
+ *   position:    d2 = (z-diff)^2 + ((y-diff)^2 + (x-diff)^2) in single precision,
+ *                good while d2 < position radius^2
+ *   orientation: q2 = ((x^2 + z^2) + (y^2 + w^2)) of the four-lane difference,
+ *                good while orientation radius^2 > q2 * tolerance
+ * The radii are squared on the x87 (rounded to single). When either test fails the
+ * cache takes the body's current orientation and translation. Returns whether the
+ * cache was kept. */
+static bool placement_cache_check(PlacementCache *cache, unsigned first, const PlacedBody *body)
+{
+    Quat *cached_position = &cache->cached[first], *cached_orientation = &cache->cached[first + 1];
+    const Quat *translation = (const Quat *)body->matrix.m[3];
+    float dx = cached_position->x - translation->x, dy = cached_position->y - translation->y;
+    float dz = cached_position->z - translation->z;
+    float d2 = (dz * dz) + ((dy * dy) + (dx * dx));
+    double position_limit = x87_mul(cache->radius[first], cache->radius[first]);
+    float ox = cached_orientation->x - body->orientation.x, oy = cached_orientation->y - body->orientation.y;
+    float oz = cached_orientation->z - body->orientation.z, ow = cached_orientation->w - body->orientation.w;
+    float q2 = ((ox * ox + oz * oz) + (oy * oy + ow * ow));
+    double orientation_limit = x87_mul(cache->radius[first + 1], cache->radius[first + 1]);
+
+    if ((double)d2 < position_limit && orientation_limit > x87_mul(q2, cache->tolerance))
+        return true;
+    *cached_orientation = body->orientation;
+    *cached_position = *translation;
+    return false;
+}
+
+/* thiscall, arguments (result byte, the object holding the body); eax ends as the
+ * result byte's address. The result byte is 1 when the cache was kept. */
+void matrix_glue_placement_cache_first(void)
+{
+    uint32_t result = guest_arg(0);
+    uint32_t body = GUEST(const HasPlacedBody, guest_arg(1))->body;
+    *GUEST(uint8_t, result) = placement_cache_check(GUEST(PlacementCache, g_ecx), 0, GUEST(const PlacedBody, body));
+    g_eax = result;
+    guest_return(8);
+}
+
+void matrix_glue_placement_cache_second(void)
+{
+    uint32_t result = guest_arg(0);
+    uint32_t body = GUEST(const HasPlacedBody, guest_arg(1))->body;
+    *GUEST(uint8_t, result) = placement_cache_check(GUEST(PlacementCache, g_ecx), 2, GUEST(const PlacedBody, body));
+    g_eax = result;
+    guest_return(8);
+}
+
+static int placement_cache_writes(GuestRange *out, int max, unsigned first)
+{
+    int n = add_write_range(out, max, 0, guest_arg(0), 1);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacementCache, cached) + first * (uint32_t)sizeof(Quat),
+                        2 * (uint32_t)sizeof(Quat));
+    return n;
+}
+
+int matrix_writes_placement_cache_first(GuestRange *out, int max) { return placement_cache_writes(out, max, 0); }
+int matrix_writes_placement_cache_second(GuestRange *out, int max) { return placement_cache_writes(out, max, 2); }
+
+/* 0x000C1000: advance a body by one step of dt seconds.
+ *   the carried position (+0x70) is kept as the previous one, then moves by
+ *   velocity * dt (all four lanes);
+ *   motion = (radius * dt) * |angular velocity| (a length summed z + (y + x));
+ *   the orientation turns: q += dt * ((0.5 * angular velocity, w zeroed) (x) q),
+ *   and is renormalised (the fast estimate);
+ *   the matrix is rebuilt from it, and its translation row is the carried position
+ *   minus the body's position rotated by the new orientation;
+ *   the carried position's fourth lane is set to 1. */
+#define BODY_AXIS_MASK_VA 0x00231BC0u   /* four dwords: all ones for x, y, z; zero for w */
+
+/* the carried position moves by velocity * dt, all four lanes, the old one kept */
+static void body_move(PlacedBody *body, float dt)
+{
+    const Quat *c = &body->carried_position, *v = &body->velocity;
+    float moved[4] = { c->x + dt * v->x, c->y + dt * v->y, c->z + dt * v->z, c->w + dt * v->w };
+    body->previous_carried[0] = c->x;
+    body->previous_carried[1] = c->y;
+    body->previous_carried[2] = c->z;
+    store4(&body->carried_position, moved);
+}
+
+/* the orientation turns by half the angular velocity (w lane masked off) times it */
+static void body_turn(PlacedBody *body, float dt)
+{
+    const uint32_t *mask = GUEST(const uint32_t, BODY_AXIS_MASK_VA);
+    const Quat *rate = &body->angular_velocity;
+    float half_rate[4] = { 0.5f * rate->x, 0.5f * rate->y, 0.5f * rate->z, 0.5f * rate->w };
+    Quat extent, spin;
+    float turned[4];
+    for (int i = 0; i < 4; i++) {
+        uint32_t bits;
+        memcpy(&bits, &half_rate[i], sizeof bits);
+        bits &= mask[i];
+        memcpy(&half_rate[i], &bits, sizeof bits);
+    }
+    store4(&extent, half_rate);
+    quat_multiply_sse(&spin, &extent, &body->orientation);
+    turned[0] = body->orientation.x + dt * spin.x;
+    turned[1] = body->orientation.y + dt * spin.y;
+    turned[2] = body->orientation.z + dt * spin.z;
+    turned[3] = body->orientation.w + dt * spin.w;
+    store4(&body->orientation, turned);
+    vec4_normalize_fast(&body->orientation);
+}
+
+static void body_step(PlacedBody *body, float dt)
+{
+    const Quat *rate = &body->angular_velocity;
+    float rate_squares[3] = { rate->x * rate->x, rate->y * rate->y, rate->z * rate->z };
+    Quat rotated, *translation = (Quat *)body->matrix.m[3];
+    float scratch, lanes[4];
+
+    body_move(body, dt);
+    body->motion = (float)x87_mul(x87_mul(body->radius, dt),
+                                  sqrtf(rate_squares[2] + (rate_squares[1] + rate_squares[0])));
+    body_turn(body, dt);
+    quat_to_mat3x4(&body->matrix.m[0][0], &body->orientation, &scratch);
+    vec3_rotate_by_quat_sse(&rotated, &body->orientation, &body->position);
+    lanes[0] = body->carried_position.x - rotated.x;
+    lanes[1] = body->carried_position.y - rotated.y;
+    lanes[2] = body->carried_position.z - rotated.z;
+    lanes[3] = body->carried_position.w - rotated.w;
+    store4(translation, lanes);
+    body->carried_position.w = 1.0f;
+}
+
+/* thiscall, one argument (dt, by pointer); eax ends as the orientation's address */
+void matrix_glue_body_step(void)
+{
+    uint32_t body = g_ecx;
+    body_step(GUEST(PlacedBody, body), *GUEST(const float, guest_arg(0)));
+    g_eax = body + (uint32_t)offsetof(PlacedBody, orientation);
+    guest_return(4);
+}
+
+int matrix_writes_body_step(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacedBody, orientation), sizeof(Quat));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, previous_carried),
+                           (uint32_t)(sizeof(PlacedBody) - offsetof(PlacedBody, previous_carried)));
 }

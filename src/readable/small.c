@@ -1202,3 +1202,71 @@ void small_glue_scaled_by_285d5c(void)
     guest_return(4);
     guest_return_st0(r);
 }
+
+/* 0x00012080: the float at +0x20. */
+typedef struct { uint8_t unknown_0x00[0x20]; float field_0x20; } Float20;
+_Static_assert(offsetof(Float20, field_0x20) == 0x20, "Float20 layout");
+
+static float float_20(const Float20 *o) { return o->field_0x20; }
+
+void small_glue_float_20(void) { double r = float_20(GUEST(Float20, g_ecx)); guest_return(0); guest_return_st0(r); }
+
+/* 0x00012000: the float at +0x6C scaled by 0.8 (the x87 product, rounded to
+ * single precision). */
+#define FLOAT_6C_SCALE_VA 0x00225DCCu   /* 0.8f */
+
+static double float_6c_scaled(const Float6C *o)
+{
+    return x87_mul(o->field_0x6C, *GUEST(const float, FLOAT_6C_SCALE_VA));
+}
+
+void small_glue_float_6c_scaled(void) { double r = float_6c_scaled(GUEST(Float6C, g_ecx)); guest_return(0); guest_return_st0(r); }
+
+/* 0x00043430: the constant 1.0 (the title's shared float), no arguments. */
+static float game_one(void) { return *GUEST(const float, GAME_FLOAT_1_VA); }
+
+void small_glue_game_one(void) { double r = game_one(); guest_return(0); guest_return_st0(r); }
+
+/* 0x00011B10: set the position (a vec3) through the setter at 0x00011630, but only
+ * when it lies inside the world's limits: x and y within +-5000, z within +-200
+ * (bounds included; a NaN is not outside any of them). A position outside is
+ * dropped. The second argument is passed on unused. */
+#define WORLD_LIMIT_XY_VA 0x00225C84u   /* 5000.0f */
+#define WORLD_LOWER_XY_VA 0x00225C88u   /* -5000.0f */
+#define WORLD_LIMIT_Z_VA  0x00225C7Cu   /* 200.0f */
+#define WORLD_LOWER_Z_VA  0x00225C80u   /* -200.0f */
+#define POSITION_SETTER_VA 0x00011630u
+
+typedef struct { float x, y, z; } Position3;
+
+static bool position_inside_world(const Position3 *p)
+{
+    const float xy_max = *GUEST(const float, WORLD_LIMIT_XY_VA), xy_min = *GUEST(const float, WORLD_LOWER_XY_VA);
+    const float z_max = *GUEST(const float, WORLD_LIMIT_Z_VA), z_min = *GUEST(const float, WORLD_LOWER_Z_VA);
+    if (p->x < xy_min || p->x > xy_max)
+        return false;
+    if (p->y < xy_min || p->y > xy_max)
+        return false;
+    return !(p->z < z_min || p->z > z_max);
+}
+
+/* thiscall, two arguments (position, unused); a tail jump into the setter, so its
+ * result (and its popping of both arguments) is ours when the position is accepted.
+ * When it is not, eax is left as it was (callers ignore it: RET_VOID). */
+void small_glue_set_position_in_world(void)
+{
+    uint32_t position = guest_arg(0);
+    if (position_inside_world(GUEST(const Position3, position))) {
+        uint32_t args[2] = { position, guest_arg(1) };
+        guest_thiscall(POSITION_SETTER_VA, g_ecx, 2, args);
+    }
+    guest_return(8);
+}
+
+int leaves_writes_child_10_set_2c(GuestRange *, int);
+
+/* what the setter writes, on every path (it is the same object when nothing is set) */
+int small_writes_set_position_in_world(GuestRange *out, int max)
+{
+    return leaves_writes_child_10_set_2c(out, max);
+}

@@ -1462,6 +1462,61 @@ int vecmath_writes_sphere_grow(GuestRange *out, int max)
     return add_write_range(out, max, n, g_esp + 4u, 4);
 }
 
+/* 0x000D71B0: out = the smallest sphere that holds both `self` and `other`, as
+ * sphere_grow works it out (same tests, same arithmetic) but written to a third
+ * sphere. Where sphere_grow leaves self alone, out is a copy of self; where
+ * self becomes other, out is a copy of other. The argument slot the original
+ * uses as scratch (other's) ends holding d2 or d. */
+static void sphere_merge(Sphere4 *out, const Sphere4 *self, const Sphere4 *other, float *slot)
+{
+    const double coincident = *GUEST(const float, SPHERE_COINCIDENT_VA);
+    const double half = *GUEST(const float, SPHERE_HALF_VA);
+    Vec3 diff, center;
+    float d2, d, sum_sse, grown;
+
+    vec3_sub(&diff, &other->center, &self->center);
+    d2 = (float)vec3_length_sq(&diff);
+    *slot = d2;
+    if (!((double)d2 > coincident)) {
+        out->center = self->center;
+        out->radius = (self->radius > other->radius) ? self->radius : other->radius;
+        return;
+    }
+    d = (float)scalar_sqrt(d2);
+    *slot = d;
+    if (self->radius > x87_add(d, other->radius)) {
+        *out = *self;
+        return;
+    }
+    sum_sse = self->radius + d;
+    if (other->radius > sum_sse) {
+        *out = *other;
+        return;
+    }
+    grown = (float)((other->radius + self->radius + d) * (float)half);
+    center = self->center;
+    vec3_add_scaled(&center, &diff, (grown - self->radius) / d);
+    out->center = center;
+    out->radius = grown;
+}
+
+/* Thiscall, ret 8: ecx = self; arguments: out, other. eax on return is out. */
+void vecmath_glue_sphere_merge(void)
+{
+    uint32_t out = guest_arg(0);
+    float slot;
+    sphere_merge(GUEST(Sphere4, out), GUEST(const Sphere4, g_ecx), GUEST(const Sphere4, guest_arg(1)), &slot);
+    *GUEST(float, g_esp + 8u) = slot;
+    g_eax = out;
+    guest_return(8);
+}
+
+int vecmath_writes_sphere_merge(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(Sphere4));
+    return add_write_range(out, max, n, g_esp + 8u, 4);
+}
+
 /* ---------------------------------------------------------- follow a node */
 
 #define FOLLOW_ENGINE_VA   0x00286768u  /* the engine singleton: +0x303C freezes */
@@ -1665,4 +1720,108 @@ void vecmath_glue_points_within_tolerance(void)
 {
     g_eax = points_within_tolerance(GUEST(const Vec3, g_ecx), GUEST(const Vec3, g_edx), STACK_FLOAT(0));
     guest_return(4);
+}
+
+/* 0x000CCF10: pack four floats into three 16-bit words as 12-bit fixed point
+ * (each float * 2000, truncated, low 12 bits kept). Words 1, 2 and 3 take the
+ * first, third and fourth value in their low 12 bits; the second value is
+ * split in three nibbles that fill the top 4 bits of words 1, 2 and 3. Word 0
+ * is not touched.
+ * The original builds the second value in its own argument slot (the low 12
+ * bits of the slot are replaced, the rest keep the pointer; kept). */
+#define PACK12_SCALE_VA 0x00232998u   /* 2000.0f */
+
+typedef struct { uint16_t word[4]; } Packed12;
+
+static void pack_four_12bit(Packed12 *out, const float v[4], uint32_t *second_slot)
+{
+    const float scale = *GUEST(const float, PACK12_SCALE_VA);
+    uint32_t q[4];
+    for (int i = 0; i < 4; i++)
+        q[i] = (uint32_t)truncate_to_int(v[i] * scale) & 0xFFFu;
+    *second_slot = (*second_slot & ~0xFFFu) | q[1];
+    out->word[1] = (uint16_t)(q[0] | ((q[1] & 0xFu) << 12));
+    out->word[2] = (uint16_t)(q[2] | (((q[1] >> 4) & 0xFu) << 12));
+    out->word[3] = (uint16_t)(q[3] | (((q[1] >> 8) & 0xFu) << 12));
+}
+
+void vecmath_glue_pack_four_12bit(void)
+{
+    Packed12 *out = GUEST(Packed12, g_ecx);
+    uint32_t *slot = GUEST(uint32_t, g_esp + 4u);
+    pack_four_12bit(out, GUEST(const float, guest_arg(0)), slot);
+    /* residue: eax is left holding the slot's nibbles around the first value */
+    g_eax = (out->word[1] & 0xF00u) | (*slot << 12) | (*slot & 0xFFu);
+    guest_return(4);
+}
+
+int vecmath_writes_pack_four_12bit(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(Packed12));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+}
+
+/* 0x000B0C40: a 0..200 closeness score of the object's position (+4) to a probe:
+ * the object's offset from `origin` is tested against two directions.
+ *   along   = dot(offset, axis_a); behind the probe (negative) it is multiplied by -3
+ *   along   = along - margin; below zero it counts as 0 (kept in the scratch slot)
+ *   beyond 200 along the first direction: returns -1.
+ *   across  = max(|dot(offset, axis_b)| - margin, 0) * 1.5
+ *   score   = across + along; above 200: -1, else 200 - score.
+ * Every step is rounded as the x87 does. The original keeps `along` in its own first
+ * argument slot (`scratch`, which held origin's address; kept). */
+#define SCORE_BEHIND_FACTOR_VA 0x00230674u   /* -3.0f */
+#define SCORE_LIMIT_VA         0x00230650u   /* 200.0f */
+#define SCORE_ACROSS_WEIGHT_VA 0x00226304u   /* 1.5f */
+
+typedef struct {
+    uint32_t unknown_0x00;
+    Vec3 position;              /* +0x04 */
+    uint8_t unknown_0x10[0x0C];
+    float margin;               /* +0x1C */
+} ScoredObject;
+_Static_assert(offsetof(ScoredObject, position) == 4, "ScoredObject layout");
+_Static_assert(offsetof(ScoredObject, margin) == 0x1C, "ScoredObject layout");
+
+static double probe_closeness_score(const ScoredObject *obj, const Vec3 *origin, const Vec3 *axis_a,
+                                    const Vec3 *axis_b, float *scratch)
+{
+    const double behind = *GUEST(const float, SCORE_BEHIND_FACTOR_VA);
+    const double limit = *GUEST(const float, SCORE_LIMIT_VA);
+    const double weight = *GUEST(const float, SCORE_ACROSS_WEIGHT_VA);
+    Vec3 offset;
+    double along, across;
+    vec3_sub(&offset, &obj->position, origin);
+    along = vec3_dot(&offset, axis_a);
+    if (along < 0.0)
+        along = x87_mul(along, behind);
+    along = x87_sub(along, obj->margin);
+    if (along < 0.0) {
+        *scratch = 0.0f;
+    } else {
+        *scratch = (float)along;
+        if (along > limit)
+            return -1.0;
+    }
+    across = x87_sub(scalar_abs((float)vec3_dot(&offset, axis_b)), obj->margin);
+    if (across < 0.0)
+        across = 0.0;
+    across = x87_add(x87_mul(across, weight), *scratch);
+    if (across > limit)
+        return -1.0;
+    return x87_sub(limit, across);
+}
+
+void vecmath_glue_probe_closeness_score(void)
+{
+    double score = probe_closeness_score(GUEST(const ScoredObject, g_ecx), GUEST(const Vec3, guest_arg(0)),
+                                         GUEST(const Vec3, guest_arg(1)), GUEST(const Vec3, guest_arg(2)),
+                                         GUEST(float, g_esp + 4u));
+    guest_return(12);
+    guest_return_st0(score);
+}
+
+int vecmath_writes_probe_closeness_score(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
 }

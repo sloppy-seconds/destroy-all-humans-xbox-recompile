@@ -1356,3 +1356,64 @@ void lists_glue_link_pool_release_chain(void)
     g_eax = head;
     guest_return(4);
 }
+
+/* 0x00121CF0: sort a circular list of entries by the float at +0xB0 of each
+ * entry's object, ascending (an insertion sort: the smallest of the rest is
+ * moved in front of the first unsorted node). Strictly smaller wins, so ties
+ * and NaNs keep their order. The list runs through a sentinel at its start and
+ * has the node count at +0x10. */
+typedef struct { uint8_t unknown_0x00[0xB0]; float sort_key; } SortKeyed;      /* +0xB0 */
+typedef struct { uint32_t next, prev; uint8_t unknown_0x08[8]; uint32_t count; } SortList;   /* +0x10 */
+_Static_assert(offsetof(SortKeyed, sort_key) == 0xB0, "SortKeyed layout");
+_Static_assert(offsetof(SortList, count) == 0x10, "SortList layout");
+
+static float entry_sort_key(uint32_t node)
+{
+    return GUEST(const SortKeyed, GUEST(const EntryNode, node)->entry)->sort_key;
+}
+
+static void entry_list_sort_ascending(uint32_t list_va)
+{
+    SortList *list = GUEST(SortList, list_va);
+    uint32_t first_unsorted = list->next;
+    for (uint32_t done = 1; (int32_t)(list->count - done) > 1; done++) {
+        uint32_t smallest = first_unsorted;
+        for (uint32_t n = GUEST(const EntryNode, first_unsorted)->next; n != list_va;
+             n = GUEST(const EntryNode, n)->next)
+            if (entry_sort_key(n) < entry_sort_key(smallest))
+                smallest = n;
+        if (smallest != first_unsorted) {
+            EntryNode *s = GUEST(EntryNode, smallest);
+            EntryNode *f = GUEST(EntryNode, first_unsorted);
+            GUEST(EntryNode, s->next)->prev = s->prev;          /* unlink */
+            GUEST(EntryNode, s->prev)->next = s->next;
+            s->prev = f->prev;                                   /* link before first_unsorted */
+            s->next = first_unsorted;
+            GUEST(EntryNode, f->prev)->next = smallest;
+            f->prev = smallest;
+        }
+        first_unsorted = GUEST(const EntryNode, smallest)->next;
+    }
+}
+
+/* Takes one stack argument it never reads. eax is left as residue of the
+ * last compare or link (callers ignore it): the row is RET_VOID. */
+void lists_glue_entry_list_sort_ascending(void)
+{
+    entry_list_sort_ascending(g_ecx);
+    guest_return(4);
+}
+
+/* The sentinel and every node's links: the sort only rewrites next/prev. */
+int lists_writes_entry_list_sort_ascending(GuestRange *out, int max)
+{
+    uint32_t list = g_ecx;
+    int n = add_write_range(out, max, 0, list, sizeof(uint32_t) * 2);
+    uint32_t limit = GUEST_U32(list + (uint32_t)offsetof(SortList, count));
+    uint32_t node = GUEST_U32(list);
+    for (uint32_t i = 0; i < limit + 2 && node != list && n >= 0; i++) {
+        n = add_write_range(out, max, n, node, sizeof(uint32_t) * 2);
+        node = GUEST_U32(node);
+    }
+    return n;
+}
