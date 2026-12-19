@@ -460,6 +460,57 @@ static int run_case(const ReadableRoutine *rt, const CaseHdr *hd, const uint64_t
     return 1;
 }
 
+/* What the live shadow cannot see. It restores and compares only the declared
+ * ranges and the caller's argument area, so a word the original changes anywhere
+ * else (a callee's global, the middle of a partly declared array) is neither
+ * checked nor restored, and the readable run then starts from memory the original
+ * already changed: replay passes, live fails. Called in the parent, whose guest
+ * memory is the case's entry state; `after` is the lifted run's. Returns the number
+ * of changed words outside, the first in *at; -1 when writes() overflowed. */
+static int undeclared_writes(const ReadableRoutine *rt, const CaseHdr *hd, const uint64_t *before,
+                             const uint8_t *after, size_t np, uint32_t *at)
+{
+    GuestRange r[8];
+    CpuState now;
+    int n = 0, words = 0;
+    uint32_t args_lo = hd->in.esp, args_hi = hd->in.esp + 4u + 0x40u;
+    static uint8_t entry[PAGE];
+
+    /* Guest memory is a shared mapping (the RAM mirrors alias it), so a child's
+     * writes show in the parent: restore the entry state before asking writes(). */
+    for (size_t p = 0; p < np; p++)
+        if (page_hash(page_ptr(p)) != before[p] && !load_page(before[p], page_ptr(p)))
+            return 0;
+    if (rt->writes) {
+        cpu_save(&now);
+        cpu_load(&hd->in);
+        n = rt->writes(r, 7);
+        cpu_load(&now);
+        if (n < 0) return -1;
+        for (int k = 0; k < n; k++)       /* the routine's own locals: dead on return, never compared */
+            if (r[k].len && r[k].va < hd->in.esp && r[k].va + FRAME_WINDOW >= hd->in.esp) {
+                *at = r[k].va;
+                return -2;
+            }
+    }
+    for (size_t p = 0; p < np; p++) {
+        if (page_ignored(p) || page_hash(after + p * PAGE) == before[p]) continue;
+        memcpy(entry, page_ptr(p), PAGE);
+        for (uint32_t o = 0; o < PAGE; o += 4) {
+            uint32_t va = page_va(p) + o, u, v;
+            memcpy(&u, entry + o, 4);
+            memcpy(&v, after + p * PAGE + o, 4);
+            if (u == v) continue;
+            if (va < args_hi && va + FRAME_WINDOW >= args_lo) continue;   /* frame and argument area */
+            int in = 0;
+            for (int k = 0; k < n && !in; k++)
+                in = va + 4u > r[k].va && va < r[k].va + r[k].len;
+            if (!in && !words++) *at = va;
+        }
+    }
+    return words;
+}
+
 /* Lifted vs other: "" when equal, else what differs (and where, for memory). */
 static const char *compare(const ReadableRoutine *rt, const RunResult *a, const uint8_t *ma,
                            const RunResult *b, const uint8_t *mb, size_t size,
@@ -514,7 +565,7 @@ int dah_readable_replay_main(void)
         const ReadableRoutine *rt = dah_readable_routine_at(i);
         char dir[640], path[900];
         int cases = 0, usable = 0, pass = 0, mism = 0, unf = 0, nondet = 0, crash = 0;
-        int brk = 0, brk_blind = 0, shown = 0;
+        int brk = 0, brk_blind = 0, shown = 0, undecl = 0, overflow = 0;
         time_t t0 = time(NULL);
         if (!dah_readable_enabled(i)) continue;
         snprintf(dir, sizeof dir, "%s/cases/%08X", s_dir, rt->va);
@@ -583,6 +634,19 @@ int dah_readable_replay_main(void)
                 continue;
             }
             usable++;
+            {
+                uint32_t where = 0;
+                int w = undeclared_writes(rt, &hd, hashes, s_ram_a, np, &where);
+                if (w == -2 && undecl++ < 3)
+                    fprintf(stderr, "[REPLAY]   call #%llu: a declared range at %08X is below the "
+                            "stack pointer, in the routine's own frame: declare only memory that "
+                            "outlives the call\n", (unsigned long long)seq, where);
+                if (w == -1) overflow++;
+                else if (w > 0 && undecl++ < 3)
+                    fprintf(stderr, "[REPLAY]   call #%llu: the original changes %d words outside the "
+                            "declared ranges, first at %08X: the live check cannot see them\n",
+                            (unsigned long long)seq, w, where);
+            }
             if (!run_case(rt, &hd, hashes, RUN_GLUE, s_ram_b, &r)) {
                 mism++;
                 if (shown++ < 3)
@@ -617,15 +681,20 @@ int dah_readable_replay_main(void)
         {
             const char *v = !cases ? "NO-CASES"
                           : mism ? "FAIL"
+                          : undecl ? "UNDECLARED"
                           : !usable ? "NOT-REPLAYABLE"
                           : brk_blind ? "BLIND"
                           : brk != pass ? "BLIND"
                           : usable * 2 < cases ? "PASS-THIN" : "PASS";
             fprintf(stderr, "[REPLAY] 0x%08X %s cases=%d usable=%d pass=%d mismatch=%d unfaithful=%d "
-                    "nondet=%d crash=%d break=%d/%d%s %lds VERDICT=%s\n",
+                    "nondet=%d crash=%d break=%d/%d undeclared=%d too-big=%d%s %lds VERDICT=%s\n",
                     rt->va, rt->name, cases, usable, pass, mism, unf, nondet, crash, brk, pass,
+                    undecl, overflow,
                     brk_blind ? " (void routine with no write range: the control cannot fire)" : "",
                     (long)(time(NULL) - t0), v);
+            if (overflow * 10 > usable)
+                fprintf(stderr, "Warning: [REPLAY] 0x%08X %s: writes() overflowed on %d of %d recorded calls; "
+                        "the live check skips such calls and fails past 1 in 10\n", rt->va, rt->name, overflow, usable);
             if (strcmp(v, "PASS")) all_pass = 0;
         }
     }

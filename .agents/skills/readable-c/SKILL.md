@@ -127,7 +127,9 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    `[esp+0x10]` after 2 pushes is argument (0x10 - 4 - 8) / 4 = 1.
 4. **Declared writes.** Declare generously: the whole struct, not the one field you think
    changes, and any argument slot the routine stores into (trap 3), even on paths where
-   it does not. An undeclared write is invisible to the live check, and a void routine
+   it does not. Declare what the callees write too (a random draw advances the
+   generator's state: declare it). Never declare the routine's own locals below the
+   stack pointer. The fast check fails both (`UNDECLARED`, with the address). An undeclared write is invisible to the live check, and a void routine
    with nothing declared makes the negative control blind. A routine that does nothing
    at all (a bare `ret 8`): register it `RET_INT` and leave eax alone in the glue, so
    the control can flip eax (the caller's eax passes through: say so in a comment).

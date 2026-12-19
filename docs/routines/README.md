@@ -326,6 +326,13 @@ calls of the game are recorded once and replayed without it (`src/readable/repla
   control, always on). A call whose replay does not do what the live call did (it reads
   host-side state: kernel objects, devices) is counted unfaithful and not used. The
   runtime's kernel-data page (region base + 0x40000, `KeTickCount`) is never compared.
+  Replay also finds what the live shadow cannot: every word the original changes outside
+  the declared ranges, the argument area and its own frame (a callee's global, the middle
+  of a partly declared array), and a declared range inside the frame. Shadow restores
+  only declared ranges, so either one passes replay's comparison and fails live; replay
+  reports it as `VERDICT=UNDECLARED` with the address. Guest memory is a shared mapping
+  (the RAM mirrors alias it), so a child's writes show in the parent: the parent reloads
+  the entry pages before asking `writes()`.
 - `tools/readable_check.py 0xA 0xB ...` wraps both and the rest of the procedure: scope
   (only routine files changed), build, registry row, grade (R1 fails, R2 warns), replay.
   `--capture` records first; `--live` is the gate instead: shadow, break and on runs of

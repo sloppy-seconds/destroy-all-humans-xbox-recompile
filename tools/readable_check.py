@@ -254,6 +254,9 @@ def main():
                 hint = {
                     "NO-CASES": "the corpus has no calls of it: --capture (with a route that calls it)",
                     "FAIL": "the readable version differs from the lifted code (details above)",
+                    "UNDECLARED": "the original changes memory outside the declared ranges (or a range declares "
+                                  "the routine's own locals): the live check cannot see or restore it. Declare "
+                                  "every write, a callee's included (replay.log has the address)",
                     "BLIND": "the negative control cannot fire: a void routine must declare a write range on every path",
                     "NOT-REPLAYABLE": "it reads state outside guest memory: verify it with --live instead",
                     "PASS-THIN": "under half the calls are replayable: verify it with --live instead",
