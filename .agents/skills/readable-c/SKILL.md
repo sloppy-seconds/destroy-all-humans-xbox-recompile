@@ -231,7 +231,10 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
 5. **Calls out.** `guest_call` and `guest_thiscall` leave `g_ecx`/`g_edx` as the callee
    left them: read every register input (`self = g_ecx`) at the top of the glue, before
    the readable function runs, never after (a constructor returning `g_ecx` returned the
-   callee's value that way, three times in one batch). If the original still holds a value in a register across a call (eax
+   callee's value that way, three times in one batch; quat_interp's glue copied its
+   result out through `g_ecx` after the trig calls, wrote 16 bytes to guest address 0 on
+   every call, and passed nothing for five days because nobody re-gated it after the
+   edit). Editing a verified routine, even its glue, means gating it again. If the original still holds a value in a register across a call (eax
    unchanged by the callee, say), that register is an input to the callee: set it before
    `guest_call`, exactly as the original had it, all 32 bits: a `mov cx, ...` leaves
    ecx's top half whatever it was, and replay matches ecx exactly. When the callee has a
