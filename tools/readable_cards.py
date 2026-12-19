@@ -77,6 +77,11 @@ def classify(rows, man, cov):
         r["route_calls"] = cov[va]
         body = body_of(r)
         r["sse"] = bool(SSE.search(body))
+        # routine_plan.py counts "indirect call" sites; an indirect tail jump (a vtable
+        # forwarder, `jmp [eax+N]`) writes whatever the handler writes, just the same
+        itails = body.count("RECOMP_ITAIL(")
+        if itails:
+            r["icalls"] = r["icalls"] + itails
         tails = sorted({int(x, 16) for x in TAIL.findall(body)} - set(r["calls"]) - {va})
         if tails:
             r["calls"] = r["calls"] + tails
@@ -86,7 +91,7 @@ def classify(rows, man, cov):
         if r["x87"]: flags.append("x87")
         if r["sse"]: flags.append("sse")
         if r["hw"]: flags.append("hw")
-        if r["icalls"]: flags.append("indirect calls")
+        if r["icalls"]: flags.append("indirect calls" + (" (tail jump: vtable)" if itails else ""))
         unported = [c for c in r["calls"] if c not in verified]
         if r["calls"]:
             flags.append("callees: " + ", ".join(
