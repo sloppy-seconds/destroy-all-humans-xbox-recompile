@@ -2058,3 +2058,83 @@ int classes_writes_object_123cc0_init(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(Object123cc0));
 }
+
+/* 0x000C22F0: set the object's vtable to the base class's (0x00181040 stores the vtable
+ * 0x00230C9C into the first dword; a tail jump on to it). */
+#define BASE_VTABLE_SETTER_VA 0x00181040u
+
+typedef struct { uint32_t vtable; } VtableHolder;
+
+static void base_vtable_set(uint32_t self)
+{
+    guest_thiscall(BASE_VTABLE_SETTER_VA, self, 0, NULL);
+}
+
+/* thiscall, no arguments; the result register is left as it was (the callee does not set it). */
+void classes_glue_base_vtable_set(void)
+{
+    base_vtable_set(g_ecx);
+    guest_return(0);
+}
+
+int classes_writes_base_vtable_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(VtableHolder));
+}
+
+/* 0x00164070: construct a child object (vtable 0x0023A2A0; 0x0023A26C is stored first and
+ * overwritten, kept) of a parent: the child starts with a count of 1 in the word at +6 and
+ * nothing at +8, remembers the parent (+0x0C) and a second object (+0x10), and the parent's
+ * word at +6 (its reference count) goes up by one; the second object's counter at +0x24 is
+ * incremented too (0x00163D00). Returns the new object. */
+#define VTABLE_23A26C 0x0023A26Cu
+#define VTABLE_23A2A0 0x0023A2A0u
+#define COUNTER_INCREMENT_VA 0x00163D00u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint16_t unknown_0x04;
+    uint16_t count;              /* +0x06 */
+    uint32_t unknown_0x08;       /* +0x08 */
+    uint32_t parent;             /* +0x0C */
+    uint32_t other;              /* +0x10 */
+} ChildOfParent;
+_Static_assert(offsetof(ChildOfParent, count) == 0x06, "ChildOfParent layout");
+_Static_assert(offsetof(ChildOfParent, parent) == 0x0C, "ChildOfParent layout");
+_Static_assert(offsetof(ChildOfParent, other) == 0x10, "ChildOfParent layout");
+
+typedef struct { uint8_t unknown_0x00[6]; uint16_t references; } ParentWithReferences;   /* +6 */
+_Static_assert(offsetof(ParentWithReferences, references) == 0x06, "ParentWithReferences layout");
+
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t counter; } HoldsCounter24;      /* +0x24 */
+_Static_assert(offsetof(HoldsCounter24, counter) == 0x24, "HoldsCounter24 layout");
+
+static void construct_child_of_parent(ChildOfParent *d, uint32_t parent, uint32_t other)
+{
+    d->count = 1;
+    d->unknown_0x08 = 0;
+    d->vtable = VTABLE_23A26C;
+    d->parent = parent;
+    GUEST(ParentWithReferences, parent)->references++;
+    d->vtable = VTABLE_23A2A0;
+    d->other = other;
+    guest_thiscall(COUNTER_INCREMENT_VA, other, 0, NULL);
+}
+
+/* thiscall, (parent, other); ret 8; the result is the new object. */
+void classes_glue_construct_child_of_parent(void)
+{
+    uint32_t self = g_ecx;
+    construct_child_of_parent(GUEST(ChildOfParent, self), guest_arg(0), guest_arg(1));
+    g_eax = self;
+    guest_return(8);
+}
+
+int classes_writes_construct_child_of_parent(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(ChildOfParent));
+    n = add_write_range(out, max, n, guest_arg(0) + (uint32_t)offsetof(ParentWithReferences, references),
+                        sizeof(uint16_t));
+    return add_write_range(out, max, n, guest_arg(1) + (uint32_t)offsetof(HoldsCounter24, counter),
+                           sizeof(uint32_t));
+}

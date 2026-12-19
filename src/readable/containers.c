@@ -2155,6 +2155,50 @@ int containers_writes_sorted_value_key_insert(GuestRange *out, int max)
     return add_write_range(out, max, n, table->entries, (table->count + 1u) * (uint32_t)sizeof(ValueKey));
 }
 
+#define SORTED_KEY_LOWER_BOUND_VA 0x0008A7D0u
+
+/* 0x0008B120: add the pair (key, value), keys unsigned, unless the table already has that
+ * key. The twin of sorted_value_key_insert with the key first: the lower-bound search
+ * (0x0008A7D0, not readable yet) finds where the key belongs; when it is past the end or
+ * below the entry found, room for one entry is made there (0x000A7130) and the pair stored.
+ * Returns the address of the entry holding the key. */
+static uint32_t sorted_key_value_insert(uint32_t table_va, uint32_t pair_va, uint32_t found_slot)
+{
+    const SortedPairTable *table = GUEST(const SortedPairTable, table_va);
+    const KeyValue *pair = GUEST(const KeyValue, pair_va);
+    uint32_t search[2] = { found_slot, pair_va };
+    uint32_t found, end, room[2], slot;
+    uint32_t key = pair->key, value = pair->value;
+    int32_t index;
+
+    guest_thiscall(SORTED_KEY_LOWER_BOUND_VA, table_va, 2, search);
+    found = *GUEST(uint32_t, found_slot);
+    end = table->entries + table->count * (uint32_t)sizeof(KeyValue);
+    if (found != end && !(key < GUEST(const KeyValue, found)->key))
+        return found;
+    index = (int32_t)(found - table->entries) >> 3;     /* entries are 8 bytes: shift is the stride */
+    room[0] = found + (uint32_t)sizeof(KeyValue);
+    room[1] = found;
+    guest_thiscall(SORTED_MAKE_ROOM_VA, table_va, 2, room);
+    slot = table->entries + (uint32_t)index * (uint32_t)sizeof(KeyValue);
+    if (slot) {
+        GUEST(KeyValue, slot)->key = key;
+        GUEST(KeyValue, slot)->value = value;
+    }
+    return slot;
+}
+
+/* thiscall, one pair passed by value (two dwords: key, value); eax = the entry's address.
+ * The search result lives in a local below the pushes. */
+void containers_glue_sorted_key_value_insert(void)
+{
+    uint32_t entry = g_esp, table = g_ecx;
+    g_esp = entry - 0x10u;
+    g_eax = sorted_key_value_insert(table, entry + 4u, entry - 4u);
+    g_esp = entry;
+    guest_return(8);
+}
+
 #define INLINE_ARRAY24_MAKE_ROOM_VA 0x00094750u
 
 /* 0x00094B20: insert a copy of an element at a position (an address inside the array):
@@ -2306,6 +2350,41 @@ int containers_writes_inline_array56_erase(GuestRange *out, int max)
         n = add_write_range(out, max, n, inline_array56_at(g_ecx, (uint32_t)plan.index),
                             (uint32_t)plan.tail * (uint32_t)sizeof(Element56));
     return n;
+}
+
+#define ELEMENT56_RANGE_ERASE_VA 0x00133FB0u
+
+/* An object whose 56-byte inline array (count, then the elements) starts at +0x14. */
+typedef struct {
+    uint8_t      unknown_0x00[0x14];
+    InlineArray56 elements;      /* +0x14 */
+} HoldsInlineArray56;
+_Static_assert(offsetof(HoldsInlineArray56, elements) == 0x14, "HoldsInlineArray56 layout");
+
+/* 0x001345F0: empty the object's 56-byte inline array: erase from the first element up to
+ * the end (0x00133FB0, a copy of the 0x000678B0 erase; not readable yet). Returns the new
+ * count, 0. */
+static uint32_t inline_array56_clear(uint32_t self)
+{
+    uint32_t array = self + (uint32_t)offsetof(HoldsInlineArray56, elements);
+    uint32_t range[2];
+
+    range[0] = inline_array56_at(array, 0);
+    range[1] = inline_array56_at(array, GUEST(const InlineArray56, array)->count);
+    return guest_thiscall(ELEMENT56_RANGE_ERASE_VA, array, 2, range);
+}
+
+/* thiscall, no arguments; the result register ends the new count (the callee's). */
+void containers_glue_inline_array56_clear(void)
+{
+    g_eax = inline_array56_clear(g_ecx);
+    guest_return(0);
+}
+
+int containers_writes_inline_array56_clear(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(HoldsInlineArray56, elements),
+                           sizeof(uint32_t));
 }
 
 /* ---------------------------------------------------------------- character class mask */

@@ -1355,3 +1355,86 @@ int geometry_writes_oriented_box_corners(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, guest_arg(0), BOX_CORNERS * sizeof(BoxCorner));
 }
+
+/* 0x000F8040: pick the spheres of a source list that touch a region and keep the first three
+ * in `found`. Each source record is a sphere (centre, radius) and 8 more bytes; a record is
+ * kept when it is within reach of the query sphere --
+ *   reach = query.radius + record.radius (as a float, written to the caller's second
+ *           argument slot every time (kept))
+ *   |record.centre - query.centre|^2 < reach * reach      (x87, single precision)
+ * and its centre passes the region test (0x000D7040, on the region the caller passes).
+ * A kept record goes to the next free slot of `found`; once three are held each new one
+ * replaces the third. */
+#define SPHERE_REGION_TEST_VA 0x000D7040u    /* ecx = sphere, edx = region: al */
+#define VEC3_SUB_OP_VA        0x000D4820u    /* ecx = out, edx = a, (b): out = a - b */
+#define VEC3_LENGTH_SQ_OP_VA  0x000D4EA0u    /* ecx = vector: |v|^2 in ST0 */
+#define SPHERE_SOURCE_MAX 64
+
+typedef struct {
+    float    centre[3];          /* +0x00 */
+    float    radius;             /* +0x0C */
+    uint32_t unknown_0x10, unknown_0x14;
+} SphereRecord;
+typedef struct {
+    SphereRecord records[SPHERE_SOURCE_MAX];
+    int32_t      count;          /* +0x600 */
+} SphereSource;
+typedef struct {
+    SphereRecord records[3];
+    int32_t      count;          /* +0x48 */
+} SphereFound;
+_Static_assert(sizeof(SphereRecord) == 0x18, "SphereRecord layout");
+_Static_assert(offsetof(SphereSource, count) == 0x600, "SphereSource layout");
+_Static_assert(offsetof(SphereFound, count) == 0x48, "SphereFound layout");
+
+static void spheres_touching_region(uint32_t query_va, uint32_t region_va, uint32_t source_va,
+                                    SphereFound *found, uint32_t reach_slot_va, uint32_t offset_va)
+{
+    const SphereSource *source = GUEST(const SphereSource, source_va);
+    const float query_radius = GUEST(const SphereRecord, query_va)->radius;
+    uint32_t *reach_slot = GUEST(uint32_t, reach_slot_va);
+
+    for (int32_t i = 0; i < source->count; i++) {
+        uint32_t record_va = source_va + (uint32_t)i * (uint32_t)sizeof(SphereRecord);
+        const SphereRecord *record = &source->records[i];
+        float reach = (float)x87_add(query_radius, record->radius);
+        double distance_sq, reach_sq;
+        uint32_t arg = query_va;
+
+        memcpy(reach_slot, &reach, sizeof reach);
+        guest_call(VEC3_SUB_OP_VA, offset_va, record_va, 1, &arg);           /* record.centre - query.centre */
+        guest_call(VEC3_LENGTH_SQ_OP_VA, offset_va, record_va, 0, NULL);
+        distance_sq = guest_pop_st0();
+        memcpy(&reach, reach_slot, sizeof reach);
+        reach_sq = x87_mul(reach, reach);
+        if (!(reach_sq > distance_sq))
+            continue;
+        if ((guest_call(SPHERE_REGION_TEST_VA, record_va, region_va, 0, NULL) & 0xFFu) == 0)
+            continue;
+        if (found->count < 3)                    /* signed compare: the slot after the last held... */
+            found->records[found->count++] = *record;
+        else
+            found->records[found->count - 1] = *record;     /* ...else the last one (the third, at 3) */
+    }
+}
+
+/* custom convention: ecx = the query sphere, edx = the region, stack (source list, found);
+ * ret 8. The original's result register is residue (callers ignore it): left alone.
+ * The offset vector is a local of the original's frame, and its frame sits 0x24 below the
+ * entry stack pointer when it calls out. */
+void geometry_glue_spheres_touching_region(void)
+{
+    uint32_t entry = g_esp, query = g_ecx, region = g_edx;
+    uint32_t source = guest_arg(0), found = guest_arg(1);
+
+    g_esp = entry - 0x24u;
+    spheres_touching_region(query, region, source, GUEST(SphereFound, found), entry + 8u, entry - 0xCu);
+    g_esp = entry;
+    guest_return(8);
+}
+
+int geometry_writes_spheres_touching_region(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_esp + 8u, sizeof(uint32_t));
+    return add_write_range(out, max, n, guest_arg(1), sizeof(SphereFound));
+}

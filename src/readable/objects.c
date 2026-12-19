@@ -1410,6 +1410,101 @@ void objects_glue_part_of_kind(void)
     guest_return(4);
 }
 
+/* 0x00086540: colour the parts of a source's objects from one of its elements. The object's
+ * holder (+0x168) has a source (+0x28), a list of elements; the first element tagged
+ * ELEMENT_TAG_TINT supplies a position (+0x5C). The position, times 7 and limited to 0..1 per
+ * component (SSE, single precision), is written to the colour (+0x1C) of the tint part
+ * (kind 6, see part_of_kind) of every object in the source's chain -- except in a part tagged
+ * PART_TAG_RAW, which gets the position's own bits. Nothing when no element is tagged. */
+#define ELEMENT_COUNT_VA   0x00108070u   /* thiscall: how many elements the source has */
+#define ELEMENT_AT_VA      0x001080D0u   /* thiscall (index): the element */
+#define ELEMENT_TAG_TINT   0x838035C8u
+#define PART_TAG_RAW       0x68B8FF48u
+#define PART_KIND_TINT     6u
+#define TINT_SCALE         7.0f
+#define TINT_MIN           0.0f
+#define TINT_MAX           1.0f
+#define VEC3_COMPONENTS    3
+
+typedef struct { uint8_t unknown_0x00[0x168]; uint32_t holder; } HasHolder;               /* +0x168 */
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t source; } HasSource;                /* +0x28 */
+typedef struct { uint32_t owner; } TintSource;                                             /* +0x00 */
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t first; } ChainOwner;                /* +0x0C */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t next; } ChainLink;                  /* +0x10 */
+typedef struct { uint8_t unknown_0x00[4]; uint32_t tag; uint8_t unknown_0x08[0x5C - 8]; float position[VEC3_COMPONENTS]; } TintElement;
+typedef struct { uint8_t unknown_0x00[4]; uint32_t tag; uint8_t unknown_0x08[0x1C - 8]; uint32_t colour[VEC3_COMPONENTS]; } TintPart;
+_Static_assert(offsetof(HasHolder, holder) == 0x168, "HasHolder layout");
+_Static_assert(offsetof(HasSource, source) == 0x28, "HasSource layout");
+_Static_assert(offsetof(ChainOwner, first) == 0x0C, "ChainOwner layout");
+_Static_assert(offsetof(ChainLink, next) == 0x10, "ChainLink layout");
+_Static_assert(offsetof(TintElement, position) == 0x5C, "TintElement layout");
+_Static_assert(offsetof(TintPart, colour) == 0x1C, "TintPart layout");
+
+static uint32_t tint_chain_first(uint32_t source_va)
+{
+    return GUEST(const ChainOwner, GUEST(const TintSource, source_va)->owner)->first;
+}
+
+static uint32_t tint_source(uint32_t self)
+{
+    return GUEST(const HasSource, GUEST(const HasHolder, self)->holder)->source;
+}
+
+static void tint_parts_from_element(uint32_t self)
+{
+    uint32_t source = tint_source(self);
+    const TintElement *element;
+    float tint[VEC3_COMPONENTS];
+    int32_t i = 0, count = (int32_t)guest_thiscall(ELEMENT_COUNT_VA, source, 0, NULL);
+
+    if (count <= 0)
+        return;
+    for (;;) {
+        uint32_t index = (uint32_t)i;
+        element = GUEST(const TintElement, guest_thiscall(ELEMENT_AT_VA, source, 1, &index));
+        if (element->tag == ELEMENT_TAG_TINT)
+            break;
+        i++;
+        count = (int32_t)guest_thiscall(ELEMENT_COUNT_VA, source, 0, NULL);
+        if (!(i < count))
+            return;
+    }
+    for (int c = 0; c < VEC3_COMPONENTS; c++) {
+        float v = element->position[c] * TINT_SCALE;
+        v = v > TINT_MIN ? v : TINT_MIN;
+        tint[c] = v > TINT_MAX ? TINT_MAX : v;
+    }
+    for (uint32_t node = tint_chain_first(source); node; node = GUEST(const ChainLink, node)->next) {
+        uint32_t part_va = part_of_kind(GUEST(const ObjectWithPart, node), PART_KIND_TINT);
+        TintPart *part = GUEST(TintPart, part_va);
+        if (!part_va)
+            continue;
+        for (int c = 0; c < VEC3_COMPONENTS; c++)
+            memcpy(&part->colour[c], part->tag == PART_TAG_RAW ? &element->position[c] : &tint[c],
+                   sizeof part->colour[c]);
+    }
+}
+
+/* thiscall, no arguments; ret. The result register is residue (the caller ignores it): left. */
+void objects_glue_tint_parts_from_element(void)
+{
+    tint_parts_from_element(g_ecx);
+    guest_return(0);
+}
+
+/* the colour of the tint part of every object in the source's chain (read-only walk) */
+int objects_writes_tint_parts_from_element(GuestRange *out, int max)
+{
+    int n = 0;
+    for (uint32_t node = tint_chain_first(tint_source(g_ecx)); node && n >= 0;
+         node = GUEST(const ChainLink, node)->next) {
+        uint32_t part_va = part_of_kind(GUEST(const ObjectWithPart, node), PART_KIND_TINT);
+        if (part_va)
+            n = add_write_range(out, max, n, part_va + (uint32_t)offsetof(TintPart, colour), sizeof(((TintPart *)0)->colour));
+    }
+    return n;
+}
+
 /* 0x000D0A90: the object manager (the global at 0x002789A8). */
 static uint32_t object_manager(void) { return GUEST_U32(OBJECT_MANAGER_GLOBAL_VA); }
 

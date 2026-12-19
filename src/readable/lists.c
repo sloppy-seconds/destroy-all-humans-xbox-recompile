@@ -552,6 +552,84 @@ void lists_glue_list_44_find_2c_alias(void)
     guest_return(4);
 }
 
+/* 0x00062E30: keep the object's "current" (+0x98) in step with the one the global
+ * session (0x0025FCEC, its focus at +0x38) names at +0x30, and post an event for it
+ * (0x000FDF40) when it changes. Disabled: post none and clear the current. Enabled, with
+ * a focus whose current differs from the object's: remember it, and post the entry of the
+ * object's list (+0x44) keyed by 0x0E4C7BD2 when it is the focus's first (+0x34), by
+ * 0x6E7886A9 when its second (+0x38), none otherwise. No focus, or no change: nothing. */
+#define SESSION_VA          0x0025FCECu     /* holds the guest address of the session */
+#define EVENT_POST_VA       0x000FDF40u     /* thiscall (entry): queue an event for the object */
+#define FOCUS_KEY_FIRST     0x0E4C7BD2u
+#define FOCUS_KEY_SECOND    0x6E7886A9u
+
+typedef struct { uint8_t unknown_0x00[0x38]; uint32_t focus; } Session;           /* +0x38 */
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    uint32_t current;                 /* +0x30 */
+    uint32_t first;                   /* +0x34 */
+    uint32_t second;                  /* +0x38 */
+} Focus;
+typedef struct { uint8_t unknown_0x00[0x98]; uint32_t current; } HasCurrent98;      /* +0x98 */
+_Static_assert(offsetof(Session, focus) == 0x38, "Session layout");
+_Static_assert(offsetof(Focus, current) == 0x30, "Focus layout");
+_Static_assert(offsetof(Focus, second) == 0x38, "Focus layout");
+_Static_assert(offsetof(HasCurrent98, current) == 0x98, "HasCurrent98 layout");
+
+static void post_event(uint32_t self, uint32_t entry)
+{
+    guest_thiscall(EVENT_POST_VA, self, 1, &entry);
+}
+
+static void follow_focus(uint32_t self, bool enabled)
+{
+    HasCurrent98 *o = GUEST(HasCurrent98, self);
+    const Focus *focus;
+    uint32_t focus_va = GUEST(const Session, GUEST_U32(SESSION_VA))->focus;
+
+    if (!enabled) {
+        post_event(self, 0);
+        o->current = 0;
+        return;
+    }
+    if (focus_va == 0)
+        return;
+    focus = GUEST(const Focus, focus_va);
+    if (focus->current == o->current)
+        return;
+    o->current = focus->current;
+    if (focus->current == 0)
+        post_event(self, 0);
+    else if (focus->current == focus->first)
+        post_event(self, list_44_find_2c_by_owner(self, FOCUS_KEY_FIRST));
+    else if (focus->current == focus->second)
+        post_event(self, list_44_find_2c_by_owner(self, FOCUS_KEY_SECOND));
+    else
+        post_event(self, 0);
+}
+
+/* thiscall, (enabled: the low byte); ret 4; the result register is left as the callees
+ * leave it (callers ignore it), so the row is RET_VOID. */
+void lists_glue_follow_focus(void)
+{
+    uint32_t entry = g_esp;
+    bool enabled = (guest_arg(0) & 0xFFu) != 0;
+    /* the original keeps esi on the stack; the event post reads a local it never set, so
+     * its frame has to sit where the original's did */
+    g_esp = entry - 4u;
+    follow_focus(g_ecx, enabled);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the current (+0x98), and what posting an event writes (the queue, as queue_push_tracked) */
+int lists_writes_follow_focus(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(HasCurrent98, current), sizeof(uint32_t));
+    int m = lists_writes_queue_push_tracked(out + n, max - n);
+    return m < 0 ? -1 : n + m;
+}
+
 /* 0x001163B0: release an object: unlink it from the live list and push it
  * on the free list. */
 typedef enum { RELEASE_NULL, RELEASE_NOT_FOUND, RELEASE_DONE } ReleaseResult;

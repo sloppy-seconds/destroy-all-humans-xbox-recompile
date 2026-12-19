@@ -1951,3 +1951,24 @@ void small_glue_global_250a9c_selected(void)
     g_eax = global_250a9c_selected(g_ecx);
     guest_return(0);
 }
+
+/* 0x0007E490: the same question put to the sub-object at +0x308: a tail jump to 0x00058690,
+ * which goes on (0x0012B5E0) to the float "the +0x5C of the part at +0x18, plus the +0x6C
+ * of the owner at +4" (single precision, on the x87). */
+#define SUB_OBJECT_VALUE_VA 0x00058690u
+
+typedef struct { uint8_t unknown_0x00[0x308]; uint8_t sub_object[1]; } HasEmbedded;
+_Static_assert(offsetof(HasEmbedded, sub_object) == 0x308, "HasEmbedded layout");
+
+static double part_plus_owner_sum(uint32_t self)
+{
+    guest_thiscall(SUB_OBJECT_VALUE_VA, self + (uint32_t)offsetof(HasEmbedded, sub_object), 0, NULL);
+    return guest_pop_st0();
+}
+
+/* thiscall, no arguments; the result is on the x87 stack. */
+void small_glue_part_plus_owner_sum(void)
+{
+    guest_return_st0(part_plus_owner_sum(g_ecx));
+    guest_return(0);
+}

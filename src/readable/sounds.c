@@ -317,3 +317,61 @@ int sounds_writes_cue_sample(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, RNG_VA, 4);
 }
+
+/* ---- volume as hundredths of a decibel ---- */
+
+#define VOLUME_FLOOR_VA    0x0024B960u   /* 1e-6f, the quietest volume taken */
+#define VOLUME_CEILING_VA  0x0024B964u   /* 1.0f, the loudest */
+#define TEN_DOUBLE_VA      0x002333E0u   /* 10.0 (a double) */
+#define HUNDRED_DB_VA      0x00232998u   /* 2000.0f: hundredths of a decibel per power of ten */
+#define CRT_FTOL_VA        0x00139AF0u   /* the runtime's float-to-int, argument and result on the x87 */
+#define LN_2               0.69314718055994530942
+#define QUIETEST_MILLIBELS (-10000)
+
+/* 0x000D2350: a volume (0..1) as the hundredths of a decibel DirectSound takes, as a float:
+ *   volume = min(max(volume, 1e-6), 1.0)        (a NaN becomes 1e-6)
+ *   mb = ftol(volume's log10 * 2000)   as (1 / ln 10) * ln volume * 2000, single precision
+ * limited to -10000 .. 0. The argument slot ends holding the limited value as an integer
+ * (kept). `*raw` is the conversion limited below only. */
+static double volume_millibels(uint32_t *slot, int32_t *raw)
+{
+    float floor_volume = *GUEST(const float, VOLUME_FLOOR_VA);
+    float ceiling_volume = *GUEST(const float, VOLUME_CEILING_VA);
+    float volume;
+    double reciprocal_ln10, log_volume;
+    int32_t millibels, limited;
+
+    memcpy(&volume, slot, sizeof volume);
+    if (!(volume > floor_volume))
+        volume = floor_volume;
+    if (volume > ceiling_volume)
+        volume = ceiling_volume;
+
+    reciprocal_ln10 = x87_div(*GUEST(const float, GAME_FLOAT_1_VA),
+                              LN_2 * log2(*GUEST(const double, TEN_DOUBLE_VA)));
+    log_volume = LN_2 * log2((double)volume);
+    guest_push_st0(x87_mul(x87_mul(reciprocal_ln10, log_volume), *GUEST(const float, HUNDRED_DB_VA)));
+    millibels = (int32_t)guest_call(CRT_FTOL_VA, 0, 0, 0, NULL);
+    if (millibels < QUIETEST_MILLIBELS)
+        millibels = QUIETEST_MILLIBELS;
+    *raw = millibels;
+    limited = millibels > 0 ? 0 : millibels;
+    *slot = (uint32_t)limited;
+    return (double)limited;
+}
+
+/* stdcall, (volume); ret 4; the result is on the x87 stack. The result register ends as the
+ * conversion limited below only (-10000), not above (the original's residue). */
+void sounds_glue_volume_millibels(void)
+{
+    int32_t raw;
+    double result = volume_millibels(GUEST(uint32_t, g_esp + 4u), &raw);
+    g_eax = (uint32_t)raw;
+    guest_return_st0(result);
+    guest_return(4);
+}
+
+int sounds_writes_volume_millibels(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}

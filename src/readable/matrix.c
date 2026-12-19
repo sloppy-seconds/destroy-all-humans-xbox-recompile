@@ -1831,3 +1831,121 @@ int matrix_writes_point_plane_from_points(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, offsetof(PointPlane, point_a));
 }
+
+/* 0x00172430: (re)build the four planes of an object from its points. The object keeps an
+ * array of four 0x50-byte plane records (+0x1B0) and a points array (+0x2100); its count
+ * (+0x1B4) is set to four. Each record is made a ring of three corners (point, next corner,
+ * a second reference, the record), the points and references coming from the 12-dword table
+ * per corner at 0x0023A9A8 (point = table[0] + points; reference = table[1] + table[2] +
+ * records + the corners' offset). The fourth plane is then computed (0x001720E0) and
+ *   side = (P0 - P2).normal      (lane products, then z + (y + x), single precision)
+ * and when side > 0 (not for 0, negative or NaN) the corner points are re-pointed: P2 for
+ * the first corner of planes 0, 1, 2; P0 for the first of plane 3, the second of plane 1
+ * and the third of plane 0. Finally all four planes are computed. */
+#define PLANE_COUNT       4
+#define PLANE_CORNERS     3
+#define CORNER_TABLE_VA   0x0023A9A8u
+
+typedef struct { uint32_t point, next, reference, record; } PlaneCorner;
+typedef struct {
+    float       normal[4];                   /* +0x00 */
+    float       d;                           /* +0x10 */
+    PlaneCorner corners[PLANE_CORNERS];      /* +0x14 */
+    uint8_t     flag;                        /* +0x44 */
+    uint8_t     unknown_0x45[0x50 - 0x45];
+} PlaneRecord;
+typedef struct { uint32_t point_offset, reference_base, reference_extra; } CornerInit;
+typedef struct {
+    uint8_t  unknown_0x00[0x1B0];
+    uint32_t planes;                         /* +0x1B0  PlaneRecord[] */
+    uint32_t plane_count;                    /* +0x1B4 */
+    uint8_t  unknown_0x1B8[0x2100 - 0x1B8];
+    uint32_t points;                         /* +0x2100  Quat[] */
+} PlaneSet;
+_Static_assert(sizeof(PlaneRecord) == 0x50, "PlaneRecord layout");
+_Static_assert(offsetof(PlaneRecord, corners) == 0x14, "PlaneRecord layout");
+_Static_assert(offsetof(PlaneRecord, flag) == 0x44, "PlaneRecord layout");
+_Static_assert(offsetof(PointPlane, point_a) == offsetof(PlaneRecord, corners[0].point), "corner 0 is point_a");
+_Static_assert(offsetof(PointPlane, point_b) == offsetof(PlaneRecord, corners[1].point), "corner 1 is point_b");
+_Static_assert(offsetof(PointPlane, point_c) == offsetof(PlaneRecord, corners[2].point), "corner 2 is point_c");
+_Static_assert(offsetof(PlaneSet, planes) == 0x1B0 && offsetof(PlaneSet, points) == 0x2100, "PlaneSet layout");
+
+static uint32_t plane_va(uint32_t planes, int i)
+{
+    return planes + (uint32_t)i * (uint32_t)sizeof(PlaneRecord);
+}
+
+enum { LAST_PLANE = PLANE_COUNT - 1 };
+
+/* one record: its corners linked in a ring, each pointing back at it and at its points */
+static const CornerInit *plane_init(uint32_t planes, uint32_t points, int k, const CornerInit *init)
+{
+    uint32_t va = plane_va(planes, k);
+    PlaneRecord *r = GUEST(PlaneRecord, va);
+
+    r->corners[0].next = va + (uint32_t)offsetof(PlaneRecord, corners[1]);
+    r->corners[1].next = va + (uint32_t)offsetof(PlaneRecord, corners[2]);
+    r->flag = 0;
+    r->corners[2].next = va + (uint32_t)offsetof(PlaneRecord, corners[0]);
+    for (int c = 0; c < PLANE_CORNERS; c++, init++) {
+        r->corners[c].record = va;
+        r->corners[c].point = init->point_offset + points;
+        r->corners[c].reference = init->reference_extra + init->reference_base + planes
+                                  + (uint32_t)offsetof(PlaneRecord, corners);
+    }
+    return init;
+}
+
+/* which side of the last plane the first point is on, relative to the third */
+static float plane_side(uint32_t planes, const Quat *p)
+{
+    const PlaneRecord *last = GUEST(const PlaneRecord, plane_va(planes, LAST_PLANE));
+    float m[4];
+
+    m[0] = (p[0].x - p[2].x) * last->normal[0];
+    m[1] = (p[0].y - p[2].y) * last->normal[1];
+    m[2] = (p[0].z - p[2].z) * last->normal[2];
+    return m[2] + (m[1] + m[0]);
+}
+
+static void plane_reroute(uint32_t planes, uint32_t points)
+{
+    uint32_t p2 = points + 2u * (uint32_t)sizeof(Quat);
+
+    GUEST(PlaneRecord, plane_va(planes, 0))->corners[0].point = p2;
+    GUEST(PlaneRecord, plane_va(planes, 1))->corners[0].point = p2;
+    GUEST(PlaneRecord, plane_va(planes, 2))->corners[0].point = p2;
+    GUEST(PlaneRecord, plane_va(planes, 3))->corners[0].point = points;
+    GUEST(PlaneRecord, plane_va(planes, 1))->corners[1].point = points;
+    GUEST(PlaneRecord, plane_va(planes, 0))->corners[2].point = points;
+}
+
+static void plane_set_rebuild(PlaneSet *o)
+{
+    const CornerInit *init = GUEST(const CornerInit, CORNER_TABLE_VA);
+    uint32_t planes = o->planes, points = o->points;
+
+    o->plane_count = PLANE_COUNT;
+    for (int k = 0; k < PLANE_COUNT; k++)
+        init = plane_init(planes, points, k, init);
+    point_plane_from_points(GUEST(PointPlane, plane_va(planes, LAST_PLANE)));
+    if (plane_side(planes, GUEST(const Quat, points)) > 0.0f)
+        plane_reroute(planes, points);
+    for (int k = 0; k < PLANE_COUNT; k++)
+        point_plane_from_points(GUEST(PointPlane, plane_va(planes, k)));
+}
+
+/* thiscall, no arguments; ret. The result register is residue of the last plane (a stack
+ * address in the callee's frame) and the caller ignores it: left alone, the row is RET_VOID. */
+void matrix_glue_plane_set_rebuild(void)
+{
+    plane_set_rebuild(GUEST(PlaneSet, g_ecx));
+    guest_return(0);
+}
+
+int matrix_writes_plane_set_rebuild(GuestRange *out, int max)
+{
+    const PlaneSet *o = GUEST(const PlaneSet, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlaneSet, plane_count), sizeof(uint32_t));
+    return add_write_range(out, max, n, o->planes, PLANE_COUNT * (uint32_t)sizeof(PlaneRecord));
+}
