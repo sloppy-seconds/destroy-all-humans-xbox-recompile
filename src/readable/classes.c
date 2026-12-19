@@ -2138,3 +2138,162 @@ int classes_writes_construct_child_of_parent(GuestRange *out, int max)
     return add_write_range(out, max, n, guest_arg(1) + (uint32_t)offsetof(HoldsCounter24, counter),
                            sizeof(uint32_t));
 }
+
+/* 0x0011B980: reset an object to its starting state. Arguments: a value for +0x18 and
+ * the flag word, which gets bit 0x40 added. Fills in a vector of four from 0x002509CC and
+ * the three-float default at 0x00278BEC (runtime data, copied as bits) in three places,
+ * four 1.0 scales, zeros, a 100.0 and a few marker words. Returns the flag word as stored. */
+enum { RESET_FLAG_0x40 = 0x40 };
+
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t field_0x18;         /* +0x18  the first argument */
+    uint8_t  unknown_0x1C[0x58 - 0x1C];
+    uint32_t values[4];          /* +0x58  from 0x002509CC */
+    uint32_t vector_a[3];        /* +0x68  the default vector */
+    uint32_t vector_b[3];        /* +0x74  the default vector */
+    float    scale[4];           /* +0x80  1.0 */
+    uint32_t vector_c[3];        /* +0x90  the default vector */
+    uint32_t field_0x9C;         /* +0x9C  0 */
+    uint32_t field_0xA0;         /* +0xA0  0 */
+    float    scale_a4;           /* +0xA4  1.0 */
+    uint32_t flags;              /* +0xA8  the second argument | 0x40 */
+    uint32_t field_0xAC;         /* +0xAC  0x80000001 */
+    float    field_0xB0;         /* +0xB0  100.0 */
+    int32_t  field_0xB4;         /* +0xB4  -2 */
+    uint32_t field_0xB8;         /* +0xB8  0 */
+    uint32_t field_0xBC;         /* +0xBC  1 */
+} Resettable11B980;
+_Static_assert(offsetof(Resettable11B980, values) == 0x58, "Resettable11B980 layout");
+_Static_assert(offsetof(Resettable11B980, vector_a) == 0x68, "Resettable11B980 layout");
+_Static_assert(offsetof(Resettable11B980, vector_b) == 0x74, "Resettable11B980 layout");
+_Static_assert(offsetof(Resettable11B980, scale) == 0x80, "Resettable11B980 layout");
+_Static_assert(offsetof(Resettable11B980, vector_c) == 0x90, "Resettable11B980 layout");
+_Static_assert(offsetof(Resettable11B980, scale_a4) == 0xA4, "Resettable11B980 layout");
+_Static_assert(offsetof(Resettable11B980, flags) == 0xA8, "Resettable11B980 layout");
+_Static_assert(offsetof(Resettable11B980, field_0xB0) == 0xB0, "Resettable11B980 layout");
+_Static_assert(offsetof(Resettable11B980, field_0xBC) == 0xBC, "Resettable11B980 layout");
+
+static uint32_t reset_11b980(Resettable11B980 *o, uint32_t value, uint32_t flags)
+{
+    const uint32_t *defaults = GUEST(const uint32_t, DEFAULTS_278BEC_VA);
+    int i;
+
+    o->field_0x18 = value;
+    memcpy(o->values, GUEST(const uint32_t, DEFAULTS_2509CC_VA), sizeof o->values);
+    memcpy(o->vector_a, defaults, sizeof o->vector_a);
+    memcpy(o->vector_b, defaults, sizeof o->vector_b);
+    for (i = 0; i < 4; i++)
+        o->scale[i] = 1.0f;
+    memcpy(o->vector_c, defaults, sizeof o->vector_c);
+    o->scale_a4 = 1.0f;
+    o->field_0x9C = 0;
+    o->field_0xA0 = 0;
+    o->field_0xB0 = 100.0f;
+    o->flags = flags | RESET_FLAG_0x40;
+    o->field_0xAC = 0x80000001u;
+    o->field_0xB4 = -2;
+    o->field_0xB8 = 0;
+    o->field_0xBC = 1;
+    return o->flags;
+}
+
+/* thiscall, (value, flags); ret 8; eax = the stored flag word */
+void classes_glue_reset_11b980(void)
+{
+    g_eax = reset_11b980(GUEST(Resettable11B980, g_ecx), guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int classes_writes_reset_11b980(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Resettable11B980, field_0x18), sizeof(uint32_t));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(Resettable11B980, values),
+                           (uint32_t)(sizeof(Resettable11B980) - offsetof(Resettable11B980, values)));
+}
+
+/* 0x000C7BE0: construct the class with the vtable at 0x0023291C: a 1 at +6, two inline
+ * arrays (a pointer to their storage and a capacity word) and a unit direction
+ * (1, 2, 3) / sqrt(14) in four floats. The word at +8 is stored twice (kept). Returns this. */
+#define VTABLE_23291C 0x0023291Cu
+
+typedef struct { uint32_t first; uint32_t second; uint8_t unknown_0x08[0x14]; } Pair1C;
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint16_t unknown_0x04;
+    uint16_t field_0x06;         /* +0x06  1 */
+    uint32_t field_0x08;         /* +0x08 */
+    uint32_t field_0x0C;         /* +0x0C */
+    uint32_t field_0x10;         /* +0x10 */
+    uint32_t field_0x14;         /* +0x14 */
+    uint32_t field_0x18;         /* +0x18 */
+    uint32_t unknown_0x1C;
+    uint32_t storage_a;          /* +0x20  the address of the storage at +0x2C */
+    uint32_t field_0x24;         /* +0x24 */
+    uint32_t capacity_a;         /* +0x28  8, with the top bit set */
+    uint8_t  unknown_0x2C[8];
+    uint32_t field_0x34;         /* +0x34 */
+    uint32_t field_0x38;         /* +0x38 */
+    uint32_t field_0x3C;         /* +0x3C  0x80000000 */
+    uint8_t  unknown_0x40[0x10];
+    uint32_t zero[8];            /* +0x50 */
+    float    direction[4];       /* +0x70 */
+    uint8_t  unknown_0x80[0x10];
+    uint32_t storage_b;          /* +0x90  the address of the pairs at +0x9C */
+    uint32_t field_0x94;         /* +0x94 */
+    uint32_t capacity_b;         /* +0x98  4, with the top bit set */
+    Pair1C   pair[4];            /* +0x9C */
+} Object23291C;
+_Static_assert(offsetof(Object23291C, field_0x06) == 0x06, "Object23291C layout");
+_Static_assert(offsetof(Object23291C, storage_a) == 0x20, "Object23291C layout");
+_Static_assert(offsetof(Object23291C, field_0x3C) == 0x3C, "Object23291C layout");
+_Static_assert(offsetof(Object23291C, zero) == 0x50, "Object23291C layout");
+_Static_assert(offsetof(Object23291C, direction) == 0x70, "Object23291C layout");
+_Static_assert(offsetof(Object23291C, storage_b) == 0x90, "Object23291C layout");
+_Static_assert(offsetof(Object23291C, pair) == 0x9C, "Object23291C layout");
+_Static_assert(offsetof(Object23291C, unknown_0x2C) == 0x2C, "Object23291C layout");
+
+static void construct_23291c(Object23291C *o, uint32_t self)
+{
+    int i;
+    o->field_0x06 = 1;
+    o->field_0x08 = 0x00230588u;          /* overwritten just below (kept) */
+    o->vtable = VTABLE_23291C;
+    o->field_0x08 = 0x0023290Cu;
+    o->field_0x14 = 0;
+    o->field_0x10 = 0;
+    o->field_0x0C = 0;
+    o->field_0x18 = 0;
+    o->field_0x24 = 0;
+    o->capacity_a = 0x80000008u;
+    o->storage_a = self + (uint32_t)offsetof(Object23291C, unknown_0x2C);
+    o->field_0x34 = 0;
+    o->field_0x38 = 0;
+    o->field_0x3C = 0x80000000u;
+    for (i = 0; i < 8; i++)
+        o->zero[i] = 0;
+    o->direction[0] = 0.267261237f;       /* (1, 2, 3) / sqrt(14), as stored */
+    o->direction[1] = 0.534522474f;
+    o->direction[2] = 0.801783741f;
+    o->direction[3] = 0.801783741f;
+    o->field_0x94 = 0;
+    o->capacity_b = 0x80000004u;
+    o->storage_b = self + (uint32_t)offsetof(Object23291C, pair);
+    for (i = 0; i < 4; i++) {
+        o->pair[i].first = 0;
+        o->pair[i].second = 0;
+    }
+}
+
+void classes_glue_construct_23291c(void)
+{
+    uint32_t self = g_ecx;
+    construct_23291c(GUEST(Object23291C, self), self);
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_construct_23291c(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Object23291C));
+}

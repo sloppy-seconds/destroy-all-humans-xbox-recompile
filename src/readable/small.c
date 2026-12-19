@@ -830,6 +830,7 @@ typedef struct {
     uint8_t  unknown_0x4B8[0xB9C - 0x4B8];
     uint32_t owner[2];           /* +0xB9C */
     uint32_t top;                /* +0xBA4 */
+    uint32_t slot[8];            /* +0xBA8  indexed by a message's first word & 7 */
 } RecordSet;
 enum { RECORD_LOCAL_SET = 0x261C };
 typedef struct {
@@ -843,6 +844,7 @@ _Static_assert(offsetof(Record40Owner, sub) == 0x240, "Record40Owner layout");
 _Static_assert(offsetof(RecordSet, field_0x4B4) == 0x4B4, "RecordSet layout");
 _Static_assert(offsetof(RecordSet, owner) == 0xB9C, "RecordSet layout");
 _Static_assert(offsetof(RecordSet, top) == 0xBA4, "RecordSet layout");
+_Static_assert(offsetof(RecordSet, slot) == 0xBA8, "RecordSet layout");
 _Static_assert(offsetof(RecordSystem, active_set) == 0x4A28, "RecordSystem layout");
 _Static_assert(offsetof(RecordSystem, flags) == 0x4A30, "RecordSystem layout");
 enum { RECORD_SYSTEM_USE_LOCAL = 0x20 };
@@ -2110,4 +2112,149 @@ void small_glue_field_0x08_word(void)
 {
     g_eax = field_0x08_word_of(GUEST(const HasField08Word, g_ecx));
     guest_return(0);
+}
+
+
+/* ================================================== easy batch 9 (issue 057) */
+
+/* 0x0007F370: a byte flag at +0x140 of a virtual method's object. Returned in
+ * the low byte of eax; the glue leaves the rest as the caller had it. */
+typedef struct { uint8_t unknown_0x00[0x140]; uint8_t flag; } FlagByte140;
+_Static_assert(offsetof(FlagByte140, flag) == 0x140, "FlagByte140 layout");
+
+static uint8_t flag_byte_140(const FlagByte140 *o) { return o->flag; }
+
+void small_glue_flag_byte_140(void)
+{
+    g_eax = (g_eax & ~0xFFu) | flag_byte_140(GUEST(FlagByte140, g_ecx));
+    guest_return(0);
+}
+
+/* 0x00117310: set flag bit 0x10 in the word at +0xA8 of the object. */
+typedef struct { uint8_t unknown_0x00[0xA8]; uint32_t flags; } FlagsA8;
+_Static_assert(offsetof(FlagsA8, flags) == 0xA8, "FlagsA8 layout");
+enum { FLAGS_A8_BIT_10 = 0x10 };
+
+static void flags_a8_set_10(FlagsA8 *o) { o->flags |= FLAGS_A8_BIT_10; }
+
+void small_glue_flags_a8_set_10(void) { flags_a8_set_10(GUEST(FlagsA8, g_ecx)); guest_return(0); }
+
+int small_writes_flags_a8(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(FlagsA8, flags), sizeof(uint32_t));
+}
+
+/* Constant getters (virtual methods). */
+static uint32_t const_minus_1(void) { return 0xFFFFFFFFu; }   /* 0x000B7360 */
+static uint32_t const_2(void)       { return 2; }              /* 0x000C1730 */
+static uint32_t const_0x80(void)    { return 0x80; }           /* 0x000C2850 */
+void small_glue_const_minus_1(void) { g_eax = const_minus_1(); guest_return(0); }
+void small_glue_const_2(void)       { g_eax = const_2(); guest_return(0); }
+void small_glue_const_0x80(void)    { g_eax = const_0x80(); guest_return(0); }
+
+/* 0x000990D0: a byte field at +0x34, returned in the low byte of eax. */
+typedef struct { uint8_t unknown_0x00[0x34]; uint8_t value; } ByteField34;
+_Static_assert(offsetof(ByteField34, value) == 0x34, "ByteField34 layout");
+
+static uint8_t byte_field_34(const ByteField34 *o) { return o->value; }
+
+void small_glue_byte_field_34(void)
+{
+    g_eax = (g_eax & ~0xFFu) | byte_field_34(GUEST(ByteField34, g_ecx));
+    guest_return(0);
+}
+
+/* 0x0012B880: the dword at +0x18 of the object. */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t value; } DwordField18;
+_Static_assert(offsetof(DwordField18, value) == 0x18, "DwordField18 layout");
+
+static uint32_t dword_field_18(const DwordField18 *o) { return o->value; }
+
+void small_glue_dword_field_18(void) { g_eax = dword_field_18(GUEST(DwordField18, g_ecx)); guest_return(4); }
+
+/* 0x000CFD30: clear the dword at +4 of the object. */
+typedef struct { uint32_t unknown_0x00; uint32_t value; } ClearField4;
+
+static void clear_field_4(ClearField4 *o) { o->value = 0; }
+
+void small_glue_clear_field_4(void) { clear_field_4(GUEST(ClearField4, g_ecx)); guest_return(4); }
+
+int small_writes_clear_field_4(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ClearField4, value), sizeof(uint32_t));
+}
+
+/* 0x000CFD90: construct the 0x00232A6C object over a pair of signed 16-bit
+ * values (the argument points at them): the vtable, zeroed state, two unit
+ * scales, the source pointer, and the pair as floats. Returns the object. */
+#define OBJECT_232A6C_VTABLE 0x00232A6Cu
+
+typedef struct { int16_t first; int16_t second; } ShortPair;
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    float    zero_0x04[7];       /* +0x04 .. +0x1C */
+    float    scale_0x20;         /* +0x20  1.0 */
+    float    scale_0x24;         /* +0x24  1.0 */
+    float    zero_0x28;          /* +0x28 */
+    uint8_t  unknown_0x2C[0x0C];
+    float    scale_0x38;         /* +0x38  1.0 */
+    uint32_t field_0x3C;         /* +0x3C  0 */
+    uint32_t source;             /* +0x40  the ShortPair the object was built over */
+    uint16_t field_0x44;         /* +0x44  0 */
+    uint16_t field_0x46;         /* +0x46  0 */
+    float    first;              /* +0x48 */
+    float    second;             /* +0x4C */
+} Object232A6C;
+_Static_assert(offsetof(Object232A6C, scale_0x20) == 0x20, "Object232A6C layout");
+_Static_assert(offsetof(Object232A6C, zero_0x28) == 0x28, "Object232A6C layout");
+_Static_assert(offsetof(Object232A6C, scale_0x38) == 0x38, "Object232A6C layout");
+_Static_assert(offsetof(Object232A6C, source) == 0x40, "Object232A6C layout");
+_Static_assert(offsetof(Object232A6C, first) == 0x48, "Object232A6C layout");
+_Static_assert(sizeof(Object232A6C) == 0x50, "Object232A6C size");
+
+static void object_232a6c_init(Object232A6C *o, uint32_t source)
+{
+    const ShortPair *pair = GUEST(const ShortPair, source);
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    int i;
+    o->vtable = OBJECT_232A6C_VTABLE;
+    for (i = 0; i < 7; i++)
+        o->zero_0x04[i] = 0.0f;
+    o->zero_0x28 = 0.0f;
+    o->scale_0x20 = one;
+    o->scale_0x24 = one;
+    o->scale_0x38 = one;
+    o->field_0x3C = 0;
+    o->source = source;
+    o->field_0x44 = 0;
+    o->field_0x46 = 0;
+    o->first = (float)pair->first;
+    o->second = (float)pair->second;
+}
+
+void small_glue_construct_232a6c(void)
+{
+    uint32_t self = g_ecx;
+    object_232a6c_init(GUEST(Object232A6C, self), guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int small_writes_construct_232a6c(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Object232A6C));
+}
+
+/* 0x000DB290: the slot a message selects in the record set that owns the
+ * message's record: the set's slot[message word & 7]. */
+static uint32_t record_set_message_slot(uint32_t system, uint32_t message)
+{
+    const RecordSet *set = GUEST(const RecordSet, record40_owner(system, message));
+    return set->slot[GUEST_U32(message) & 7];
+}
+
+void small_glue_record_set_message_slot(void)
+{
+    g_eax = record_set_message_slot(g_ecx, guest_arg(0));
+    guest_return(4);
 }

@@ -1946,6 +1946,26 @@ void sub_000C81D0(void); void matrix_glue_inertia_rows_add(void); int matrix_wri
 void sub_00107D10(void); void containers_glue_kind_has_table_entries(void);
 void sub_00037CC0(void); void arrays_glue_signed_key_table_find_28(void); int arrays_writes_signed_key_table_find(GuestRange *, int);
 void sub_00037D40(void); void arrays_glue_signed_key_table_find_16(void);
+void sub_0007F370(void); void small_glue_flag_byte_140(void);
+void sub_00117310(void); void small_glue_flags_a8_set_10(void); int small_writes_flags_a8(GuestRange *, int);
+void sub_000B7360(void); void small_glue_const_minus_1(void);
+void sub_000C1730(void); void small_glue_const_2(void);
+void sub_000990D0(void); void small_glue_byte_field_34(void);
+void sub_0012B880(void); void small_glue_dword_field_18(void);
+void sub_000C2850(void); void small_glue_const_0x80(void);
+void sub_000CFD30(void); void small_glue_clear_field_4(void); int small_writes_clear_field_4(GuestRange *, int);
+void sub_000CFD90(void); void small_glue_construct_232a6c(void); int small_writes_construct_232a6c(GuestRange *, int);
+void sub_000DB290(void); void small_glue_record_set_message_slot(void);
+void sub_00037DC0(void); void arrays_glue_signed_key_table_find_12(void);
+void sub_00037FC0(void); void arrays_glue_signed_key_table_lower_bound_12(void);
+void sub_00037F30(void); void arrays_glue_signed_key_table_lower_bound_16(void);
+void sub_000CE680(void); void arrays_glue_keyed_slot_set(void); int arrays_writes_keyed_slot_set(GuestRange *, int);
+void sub_000AB690(void); void arrays_glue_ring_slot_equal_to(void);
+void sub_00134390(void); void containers_glue_inline_ids_add(void); int containers_writes_inline_ids_add(GuestRange *, int);
+void sub_0008DA50(void); void containers_glue_dword_lists_remove(void); int containers_writes_dword_lists_remove(GuestRange *, int);
+void sub_0011B980(void); void classes_glue_reset_11b980(void); int classes_writes_reset_11b980(GuestRange *, int);
+void sub_000C7BE0(void); void classes_glue_construct_23291c(void); int classes_writes_construct_23291c(GuestRange *, int);
+void sub_00102FE0(void); void objects_glue_interval_squeeze(void); int objects_writes_interval_squeeze(GuestRange *, int);
 
 static const ReadableRoutine k_routines[] = {
     { 0x000D54A0u, "string_crc",         sub_000D54A0, strcrc_glue,             RET_INT,  strcrc_writes },
@@ -2933,6 +2953,26 @@ static const ReadableRoutine k_routines[] = {
     { 0x00107D10u, "kind_has_table_entries", sub_00107D10, containers_glue_kind_has_table_entries, RET_AL, small_writes_none },
     { 0x00037CC0u, "signed_key_table_find_28", sub_00037CC0, arrays_glue_signed_key_table_find_28, RET_INT, arrays_writes_signed_key_table_find },
     { 0x00037D40u, "signed_key_table_find_16", sub_00037D40, arrays_glue_signed_key_table_find_16, RET_INT, arrays_writes_signed_key_table_find },
+    { 0x0007F370u, "flag_byte_140", sub_0007F370, small_glue_flag_byte_140, RET_INT, small_writes_none },
+    { 0x00117310u, "flags_a8_set_10", sub_00117310, small_glue_flags_a8_set_10, RET_VOID, small_writes_flags_a8 },
+    { 0x000B7360u, "const_minus_1", sub_000B7360, small_glue_const_minus_1, RET_INT, small_writes_none },
+    { 0x000C1730u, "const_2", sub_000C1730, small_glue_const_2, RET_INT, small_writes_none },
+    { 0x000990D0u, "byte_field_34", sub_000990D0, small_glue_byte_field_34, RET_INT, small_writes_none },
+    { 0x0012B880u, "dword_field_18", sub_0012B880, small_glue_dword_field_18, RET_INT, small_writes_none },
+    { 0x000C2850u, "const_0x80", sub_000C2850, small_glue_const_0x80, RET_INT, small_writes_none },
+    { 0x000CFD30u, "clear_field_4", sub_000CFD30, small_glue_clear_field_4, RET_VOID, small_writes_clear_field_4 },
+    { 0x000CFD90u, "construct_232a6c", sub_000CFD90, small_glue_construct_232a6c, RET_INT, small_writes_construct_232a6c },
+    { 0x000DB290u, "record_set_message_slot", sub_000DB290, small_glue_record_set_message_slot, RET_INT, small_writes_none },
+    { 0x00037DC0u, "signed_key_table_find_12", sub_00037DC0, arrays_glue_signed_key_table_find_12, RET_INT, arrays_writes_signed_key_table_find },
+    { 0x00037FC0u, "signed_key_table_lower_bound_12", sub_00037FC0, arrays_glue_signed_key_table_lower_bound_12, RET_INT, arrays_writes_signed_key_table_find },
+    { 0x00037F30u, "signed_key_table_lower_bound_16", sub_00037F30, arrays_glue_signed_key_table_lower_bound_16, RET_INT, arrays_writes_signed_key_table_find },
+    { 0x000CE680u, "keyed_slot_set", sub_000CE680, arrays_glue_keyed_slot_set, RET_INT, arrays_writes_keyed_slot_set },
+    { 0x000AB690u, "ring_slot_equal_to", sub_000AB690, arrays_glue_ring_slot_equal_to, RET_INT, arrays_writes_random_pick_for_key },
+    { 0x00134390u, "inline_ids_add", sub_00134390, containers_glue_inline_ids_add, RET_INT, containers_writes_inline_ids_add },
+    { 0x0008DA50u, "dword_lists_remove", sub_0008DA50, containers_glue_dword_lists_remove, RET_INT, containers_writes_dword_lists_remove },
+    { 0x0011B980u, "reset_11b980", sub_0011B980, classes_glue_reset_11b980, RET_INT, classes_writes_reset_11b980 },
+    { 0x000C7BE0u, "construct_23291c", sub_000C7BE0, classes_glue_construct_23291c, RET_INT, classes_writes_construct_23291c },
+    { 0x00102FE0u, "interval_squeeze", sub_00102FE0, objects_glue_interval_squeeze, RET_INT, objects_writes_interval_squeeze },
 };
 #define N_ROUTINES ((int)(sizeof k_routines / sizeof k_routines[0]))
 

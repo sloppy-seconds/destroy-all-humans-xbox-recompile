@@ -1431,3 +1431,145 @@ int arrays_writes_signed_key_table_find(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
 }
+
+/* 0x00037DC0: the same search over 12-byte entries. */
+typedef struct { int32_t key; uint8_t unknown_0x04[0x08]; } SignedKeyEntry0C;
+_Static_assert(sizeof(SignedKeyEntry0C) == 0x0C, "SignedKeyEntry0C size");
+
+/* thiscall, (result slot, probe); ret 8; eax = the slot */
+void arrays_glue_signed_key_table_find_12(void)
+{
+    const SignedKeyTable *table = GUEST(const SignedKeyTable, g_ecx);
+    uint32_t slot = guest_arg(0);
+    GUEST_U32(slot) = signed_key_table_find(table, *GUEST(const int32_t, guest_arg(1)), sizeof(SignedKeyEntry0C));
+    g_eax = slot;
+    guest_return(8);
+}
+
+/* 0x00037FC0 (12-byte entries) and 0x00037F30 (16-byte entries): where a key is or would
+ * go in a table sorted by a signed first word. An empty table gives the entries' start.
+ * Otherwise the same binary search; when the key is absent, the entry the search ended on
+ * (one step on if its key is smaller). The address is stored through the result slot. */
+static uint32_t signed_key_table_lower_bound(const SignedKeyTable *table, int32_t key, uint32_t entry_size)
+{
+    int32_t low = 0, high = table->count - 1, middle = 0;
+
+    if (table->count == 0)
+        return table->entries;
+    while (low <= high) {
+        int32_t entry_key;
+        middle = (low + high) / 2;
+        entry_key = *GUEST(const int32_t, table->entries + (uint32_t)middle * entry_size);
+        if (entry_key > key)
+            high = middle - 1;
+        else if (entry_key < key)
+            low = middle + 1;
+        else
+            return table->entries + (uint32_t)middle * entry_size;
+    }
+    if (*GUEST(const int32_t, table->entries + (uint32_t)middle * entry_size) < key)
+        middle++;
+    return table->entries + (uint32_t)middle * entry_size;
+}
+
+void arrays_glue_signed_key_table_lower_bound_12(void)
+{
+    const SignedKeyTable *table = GUEST(const SignedKeyTable, g_ecx);
+    uint32_t slot = guest_arg(0);
+    GUEST_U32(slot) = signed_key_table_lower_bound(table, *GUEST(const int32_t, guest_arg(1)), sizeof(SignedKeyEntry0C));
+    g_eax = slot;
+    guest_return(8);
+}
+
+void arrays_glue_signed_key_table_lower_bound_16(void)
+{
+    const SignedKeyTable *table = GUEST(const SignedKeyTable, g_ecx);
+    uint32_t slot = guest_arg(0);
+    GUEST_U32(slot) = signed_key_table_lower_bound(table, *GUEST(const int32_t, guest_arg(1)), sizeof(SignedKeyEntry10));
+    g_eax = slot;
+    guest_return(8);
+}
+
+/* 0x000CE680: map a key to a value in a pair of 256-entry tables: the key goes in the
+ * first table at the slot already holding it, else in a free slot (store_in_free_slot);
+ * the value goes in the second table at the same index. Returns the index. The second
+ * table follows the first, so a key stored past the end (kept) lands on value[0]. */
+enum { KEYED_SLOT_COUNT = 256 };
+
+typedef struct {
+    uint8_t  unknown_0x0000[0x2C04];
+    uint32_t key[KEYED_SLOT_COUNT];        /* +0x2C04 */
+    uint32_t value[KEYED_SLOT_COUNT + 1];  /* +0x3004 */
+} KeyedSlots;
+_Static_assert(offsetof(KeyedSlots, key) == 0x2C04, "KeyedSlots layout");
+_Static_assert(offsetof(KeyedSlots, value) == 0x3004, "KeyedSlots layout");
+
+static uint32_t keyed_slot_index(const KeyedSlots *o, uint32_t key)
+{
+    uint32_t i = 0;
+    while (i < KEYED_SLOT_COUNT && o->key[i] != key)
+        i++;
+    return i;
+}
+
+static uint32_t keyed_slot_set(uint32_t self, uint32_t key, uint32_t value)
+{
+    KeyedSlots *o = GUEST(KeyedSlots, self);
+    uint32_t i = keyed_slot_index(o, key);
+
+    if (i == KEYED_SLOT_COUNT)
+        i = store_in_free_slot(GUEST(FreeSlots, self), key);
+    o->value[i] = value;
+    return i;
+}
+
+/* thiscall, (key, value); ret 8; eax = the index */
+void arrays_glue_keyed_slot_set(void)
+{
+    g_eax = keyed_slot_set(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int arrays_writes_keyed_slot_set(GuestRange *out, int max)
+{
+    const KeyedSlots *o = GUEST(const KeyedSlots, g_ecx);
+    uint32_t i = keyed_slot_index(o, guest_arg(0));
+    int n = 0;
+
+    if (i == KEYED_SLOT_COUNT) {           /* the key is stored in the first free slot */
+        i = free_slot_2c04(GUEST(const FreeSlots, g_ecx));
+        n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(KeyedSlots, key) + i * (uint32_t)sizeof(uint32_t), sizeof(uint32_t));
+    }
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(KeyedSlots, value) + i * (uint32_t)sizeof(uint32_t), sizeof(uint32_t));
+}
+
+/* 0x000AB690: pick, from a random start, the first slot (cyclically) of a ring of
+ * dwords that equals the key, and return it. 0 when the ring holds fewer than 2.
+ * The start is drawn with the shared generator below the ring's count. A ring with
+ * no slot equal to the key never ends (kept). */
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t slot[]; } RingSlots;           /* +0x30 */
+typedef struct { uint8_t unknown_0x00[0x3C]; int32_t count; } RingCount;             /* +0x3C */
+_Static_assert(offsetof(RingSlots, slot) == 0x30, "RingSlots layout");
+_Static_assert(offsetof(RingCount, count) == 0x3C, "RingCount layout");
+
+static uint32_t ring_slot_equal_to(uint32_t self, uint32_t key)
+{
+    const RingSlots *ring = GUEST(const RingSlots, self);
+    int32_t count = GUEST(const RingCount, self)->count;
+    uint32_t bound = (uint32_t)count;
+    int32_t i;
+
+    if (count < 2)
+        return 0;
+    i = (int32_t)guest_thiscall(RNG_BELOW_VA, SHARED_RNG_VA, 1, &bound);
+    while (ring->slot[i] != key)
+        i = (i + 1) % count;
+    return ring->slot[i];
+}
+
+/* thiscall, (key); ret 4; eax = the slot's value or 0 */
+void arrays_glue_ring_slot_equal_to(void)
+{
+    g_eax = ring_slot_equal_to(g_ecx, guest_arg(0));
+    guest_return(4);
+}

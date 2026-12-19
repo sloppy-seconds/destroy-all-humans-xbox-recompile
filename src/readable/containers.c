@@ -2974,3 +2974,140 @@ void containers_glue_search_table_find(void)
     g_eax = out;
     guest_return(12);
 }
+
+/* ---------------------------------------------------------------- unique id lists */
+
+/* 0x00134390: add a value to the inline array of ids at +0x38E4 of the object, unless it
+ * is already there. Returns the address of the element holding the value. */
+typedef struct {
+    uint8_t          unknown_0x0000[0x38E4];
+    InlineDwordArray ids;        /* +0x38E4 */
+} HasInlineIds;
+_Static_assert(offsetof(HasInlineIds, ids) == 0x38E4, "HasInlineIds layout");
+
+/* The index of the first element equal to the value; the count when there is none. */
+static uint32_t inline_dword_array_index_of(const InlineDwordArray *a, uint32_t value)
+{
+    uint32_t i = 0;
+    while (i != (uint32_t)a->count && a->items[i] != value)
+        i++;
+    return i;
+}
+
+static uint32_t inline_dword_array_add_unique(uint32_t self, uint32_t value)
+{
+    uint32_t i = inline_dword_array_index_of(GUEST(const InlineDwordArray, self), value);
+
+    if (i != (uint32_t)GUEST(const InlineDwordArray, self)->count)
+        return self + (uint32_t)offsetof(InlineDwordArray, items) + i * (uint32_t)sizeof(uint32_t);
+    return inline_dword_array_append(self, value);
+}
+
+/* thiscall, (value); ret 4; eax = the element's address */
+void containers_glue_inline_ids_add(void)
+{
+    g_eax = inline_dword_array_add_unique(g_ecx + (uint32_t)offsetof(HasInlineIds, ids), guest_arg(0));
+    guest_return(4);
+}
+
+/* the count and the element after the last, which an append would fill */
+int containers_writes_inline_ids_add(GuestRange *out, int max)
+{
+    uint32_t array = g_ecx + (uint32_t)offsetof(HasInlineIds, ids);
+    uint32_t count = (uint32_t)GUEST(const InlineDwordArray, array)->count;
+    int n = add_write_range(out, max, 0, array, sizeof(uint32_t));
+    return add_write_range(out, max, n, array + (uint32_t)offsetof(InlineDwordArray, items) + count * (uint32_t)sizeof(uint32_t),
+                           sizeof(uint32_t));
+}
+
+/* 0x0008DA50: take a value out of an object's three dword lists: out of the first of the
+ * second and third lists that holds it, and then out of the first list, which is always
+ * erased at the position found -- the end when absent, which still lowers its count by one
+ * (kept). Returns the first list's count. */
+typedef struct { uint32_t count; uint32_t unknown_0x04; uint32_t data; } DwordList;   /* data: uint32_t[count] */
+typedef struct {
+    uint32_t unknown_0x00;
+    DwordList list[3];           /* +0x04 */
+} HasDwordLists;
+_Static_assert(offsetof(DwordList, data) == 8 && sizeof(DwordList) == 12, "DwordList layout");
+_Static_assert(offsetof(HasDwordLists, list) == 4, "HasDwordLists layout");
+
+static uint32_t dword_list_end(uint32_t list)
+{
+    const DwordList *l = GUEST(const DwordList, list);
+    return l->data + l->count * (uint32_t)sizeof(uint32_t);
+}
+
+/* The address of the first element equal to the value; the end when there is none. */
+static uint32_t dword_list_find(uint32_t list, uint32_t value)
+{
+    uint32_t item = GUEST(const DwordList, list)->data, end = dword_list_end(list);
+    while (item != end && GUEST_U32(item) != value)
+        item += (uint32_t)sizeof(uint32_t);
+    return item;
+}
+
+static uint32_t dword_list_erase_at(uint32_t list, uint32_t item)
+{
+    return dword_array_erase(list, offsetof(DwordList, count), offsetof(DwordList, data),
+                             item, item + (uint32_t)sizeof(uint32_t));
+}
+
+static uint32_t dword_lists_remove(uint32_t self, uint32_t value)
+{
+    uint32_t first = self + (uint32_t)offsetof(HasDwordLists, list);
+    uint32_t second = first + (uint32_t)sizeof(DwordList), third = second + (uint32_t)sizeof(DwordList);
+    uint32_t item = dword_list_find(second, value);
+
+    if (item != dword_list_end(second))
+        dword_list_erase_at(second, item);
+    else {
+        item = dword_list_find(third, value);
+        if (item != dword_list_end(third))
+            dword_list_erase_at(third, item);
+    }
+    return dword_list_erase_at(first, dword_list_find(first, value));
+}
+
+/* thiscall, (value); ret 4; eax = the first list's new count */
+void containers_glue_dword_lists_remove(void)
+{
+    g_eax = dword_lists_remove(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* what erasing the element at `item` of the list writes: its count, and the tail moved down */
+static int dword_list_erase_ranges(GuestRange *out, int max, int n, uint32_t list, uint32_t item)
+{
+    const DwordList *l = GUEST(const DwordList, list);
+    int32_t tail = (int32_t)((l->count << 2) - (item + (uint32_t)sizeof(uint32_t)) + l->data) >> 2;
+
+    n = add_write_range(out, max, n, list + (uint32_t)offsetof(DwordList, count), sizeof(uint32_t));
+    if (tail > 0) {
+        uint32_t bytes = (uint32_t)tail * (uint32_t)sizeof(uint32_t);
+        if (bytes > 16u * 1024u)
+            return -1;
+        n = add_write_range(out, max, n, item, bytes);
+    }
+    return n;
+}
+
+int containers_writes_dword_lists_remove(GuestRange *out, int max)
+{
+    uint32_t first = g_ecx + (uint32_t)offsetof(HasDwordLists, list);
+    uint32_t second = first + (uint32_t)sizeof(DwordList), third = second + (uint32_t)sizeof(DwordList);
+    uint32_t value = guest_arg(0);
+    uint32_t item = dword_list_find(second, value);
+    int n = 0;
+
+    if (item != dword_list_end(second))
+        n = dword_list_erase_ranges(out, max, n, second, item);
+    else {
+        item = dword_list_find(third, value);
+        if (item != dword_list_end(third))
+            n = dword_list_erase_ranges(out, max, n, third, item);
+    }
+    if (n < 0)
+        return -1;
+    return dword_list_erase_ranges(out, max, n, first, dword_list_find(first, value));
+}

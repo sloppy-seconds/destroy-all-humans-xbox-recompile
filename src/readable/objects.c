@@ -2251,3 +2251,100 @@ int objects_writes_object_group_place(GuestRange *out, int max)
     }
     return n;
 }
+
+/* 0x00102FE0: squeeze an interval against the active objects in a list. The interval
+ * starts as [start, start + length) of this object; each active object whose span overlaps
+ * the query range (arguments 0 and 1, floats) pulls the end in that faces it: below its
+ * midpoint the top edge comes down to the object's start less a margin; otherwise the
+ * bottom edge goes up past the object's far end plus a margin. The two edges are written
+ * through arguments 2 (bottom) and 3 (top). */
+typedef struct {
+    uint8_t  unknown_0x00[0x44];
+    uint32_t links;              /* +0x44  list head: the first link's address */
+    uint8_t  unknown_0x48[0x20];
+    float    length;             /* +0x68 */
+    uint8_t  unknown_0x6C[0x0C];
+    float    start;              /* +0x78 */
+    uint8_t  unknown_0x7C[0x68];
+    float    margin_low;         /* +0xE4 */
+    float    margin_high;        /* +0xE8 */
+} IntervalSubject;
+typedef struct { uint32_t next; uint32_t unknown_0x04; uint32_t object; } IntervalLink;
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint8_t  active;             /* +0x04 */
+    uint8_t  unknown_0x05[0x63];
+    float    length;             /* +0x68 */
+    float    reach;              /* +0x6C */
+    uint8_t  unknown_0x70[8];
+    float    start;              /* +0x78 */
+    float    bound;              /* +0x7C */
+} IntervalTarget;
+_Static_assert(offsetof(IntervalSubject, links) == 0x44, "IntervalSubject layout");
+_Static_assert(offsetof(IntervalSubject, length) == 0x68, "IntervalSubject layout");
+_Static_assert(offsetof(IntervalSubject, start) == 0x78, "IntervalSubject layout");
+_Static_assert(offsetof(IntervalSubject, margin_low) == 0xE4, "IntervalSubject layout");
+_Static_assert(offsetof(IntervalSubject, margin_high) == 0xE8, "IntervalSubject layout");
+_Static_assert(offsetof(IntervalTarget, active) == 0x04, "IntervalTarget layout");
+_Static_assert(offsetof(IntervalTarget, length) == 0x68, "IntervalTarget layout");
+_Static_assert(offsetof(IntervalTarget, start) == 0x78, "IntervalTarget layout");
+_Static_assert(offsetof(IntervalTarget, bound) == 0x7C, "IntervalTarget layout");
+
+/* Returns whether the list had any link, and the last link's object in *last_object. */
+static bool interval_squeeze(uint32_t self, float range_low, float range_high,
+                             float *bottom, float *top, uint32_t *last_object)
+{
+    const IntervalSubject *s = GUEST(const IntervalSubject, self);
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    uint32_t head = self + (uint32_t)offsetof(IntervalSubject, links);
+    uint32_t link = GUEST(const IntervalLink, head)->next;
+    bool any = false;
+
+    *bottom = s->start;
+    *top = s->start + s->length;
+    for (; link != head; link = GUEST(const IntervalLink, link)->next) {
+        const IntervalTarget *t = GUEST(const IntervalTarget, GUEST(const IntervalLink, link)->object);
+        float target_mid, subject_mid;
+
+        *last_object = GUEST(const IntervalLink, link)->object;
+        any = true;
+        if (!t->active)
+            continue;
+        if (!(t->reach + s->margin_high + t->bound > range_low))      /* NaN skips */
+            continue;
+        if (!(range_high > t->bound - s->margin_high))
+            continue;
+        target_mid = t->length * half + t->start;
+        subject_mid = s->length * half + s->start;
+        if (target_mid >= subject_mid) {
+            if (*top > t->start)
+                *top = t->start - s->margin_low;
+        } else {
+            if (t->length + t->start > *bottom)
+                *bottom = s->margin_low + t->length + t->start;
+        }
+    }
+    return any;
+}
+
+/* thiscall, (float, float, float *bottom, float *top); ret 16. eax is the last link's
+ * object when the list had one, else what the caller had. */
+void objects_glue_interval_squeeze(void)
+{
+    uint32_t last_object = 0;
+    float range_low, range_high;
+    uint32_t bits_low = guest_arg(0), bits_high = guest_arg(1);
+
+    memcpy(&range_low, &bits_low, sizeof range_low);
+    memcpy(&range_high, &bits_high, sizeof range_high);
+    if (interval_squeeze(g_ecx, range_low, range_high, GUEST(float, guest_arg(2)),
+                         GUEST(float, guest_arg(3)), &last_object))
+        g_eax = last_object;
+    guest_return(16);
+}
+
+int objects_writes_interval_squeeze(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(2), sizeof(float));
+    return add_write_range(out, max, n, guest_arg(3), sizeof(float));
+}
