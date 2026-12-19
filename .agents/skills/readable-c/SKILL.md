@@ -107,7 +107,11 @@ You write, and only write:
 ## The loop
 
 ```bash
-# 1. read the specification: the lifted C, and who calls it
+# 1. read the specification: the lifted C, and who calls it. `def` prints where the
+#    body is (file:line); read it there (sed -n), or disassemble.
+#    Count stack offsets from entry: argument i is [esp+4+4i] at entry; each push or
+#    `sub esp, N` before the read adds 4 (or N). Check the mapping against a [REPLAY]
+#    line: a hash-like value where you expect a pointer means the count is wrong.
 .venv/bin/python tools/recomp_query.py def sub_000F34D0
 .venv/bin/python tools/recomp_query.py callers sub_000F34D0
 .venv/bin/python tools/disasm_va.py 0xF34D0        # when the lifted C is unclear
@@ -115,6 +119,8 @@ You write, and only write:
 # 2. look for a twin before writing: the same shape may already be readable
 grep -rn "0x<offset>\|<what it does>" src/readable/*.c | head
 .venv/bin/python tools/recomp_query.py callees sub_000F34D0   # readable callees to reuse
+grep -n "0x000D7AA0u" src/readable/registry.c   # per callee: the card's "not readable"
+                                                # tag may be stale; the registry is not
 
 # 3. write it (contract above), then check. Fast: replays stored calls, ~10 s a routine
 .venv/bin/python tools/readable_check.py 0xF34D0
