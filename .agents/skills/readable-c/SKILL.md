@@ -201,6 +201,12 @@ the lifted code setting `g_eflags` or clobbering edx is not something to copy.
    leaves eax alone (callers ignore it, the original's is path-dependent residue): the
    row is `RET_VOID`, but then some range must be declared on every path, and better a
    data range than only an argument slot, or the control is blind.
+   A `RET_INT`/`RET_AL` routine whose eax above al is residue: every call the original
+   makes before returning shapes it, getters included. Reading a global on the host
+   instead of calling the guest's one-line getter (`mov eax, [g]; ret`) drops the eax
+   that getter leaves when a later callee returns without changing it. Replay can miss
+   this (active_slot_claim 0xCFC00 passed 8/8 and failed 2 of 99 live): when residue
+   matters, make each of the original's calls through `guest_thiscall`.
    The harness holds 512 ranges (`READABLE_MAX_RANGES`) covering at most 32 KB together
    (`READABLE_SNAP_BYTES`): a word in each of 300 list members fits. A routine that can write more in one call
    (a pass over a long array) cannot be verified yet: give it up and report it. Never
