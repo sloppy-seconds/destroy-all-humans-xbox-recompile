@@ -1933,3 +1933,52 @@ void vecmath_glue_vec4_lerp_to(void)
     g_eax = guest_arg(0);
     guest_return(16);
 }
+
+/* ---------------------------------------------------------------- appending a timed key */
+
+/* A key of a time-ordered track of 4-vectors: its time, the reciprocal of the step from the key
+ * before it (0 for the first), and the value. */
+typedef struct { float time; float inverse_step; uint32_t value[4]; } TimedKey;
+_Static_assert(sizeof(TimedKey) == 0x18, "TimedKey layout");
+
+typedef struct { uint32_t keys; uint32_t capacity; uint32_t count; } TimedTrack;     /* keys: TimedKey[capacity] */
+_Static_assert(offsetof(TimedTrack, count) == 8, "TimedTrack layout");
+
+/* 0x000FC640: append a key with the given time and value to the track. Refused (false) when the
+ * track is full or the time is not after the last key's; the key's inverse step is
+ * 1 / (time - the last key's time), or 0 for the first key. */
+static bool timed_track_append(TimedTrack *track, float time, uint32_t value_va)
+{
+    TimedKey *keys = GUEST(TimedKey, track->keys);
+    TimedKey *key;
+
+    if (track->count >= track->capacity)
+        return false;
+    if (track->count != 0 && !(time > keys[track->count - 1].time))
+        return false;
+    key = &keys[track->count];
+    key->time = time;
+    key->inverse_step = track->count != 0 ? *GUEST(const float, GAME_FLOAT_1_VA) / (time - keys[track->count - 1].time) : 0.0f;
+    memcpy(key->value, GUEST(const uint32_t, value_va), sizeof key->value);
+    track->count++;
+    return true;
+}
+
+/* thiscall, (time as a float, the 4-vector's address); ret 8; the callers read al only */
+void vecmath_glue_timed_track_append(void)
+{
+    bool appended = timed_track_append(GUEST(TimedTrack, g_ecx), STACK_FLOAT(0), guest_arg(1));
+    g_eax = (g_eax & ~0xFFu) | (appended ? 1u : 0u);
+    guest_return(8);
+}
+
+/* the count, and the new key when it can be appended */
+int vecmath_writes_timed_track_append(GuestRange *out, int max)
+{
+    const TimedTrack *track = GUEST(const TimedTrack, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(TimedTrack, count), sizeof(uint32_t));
+
+    if (track->count >= track->capacity)
+        return n;
+    return add_write_range(out, max, n, track->keys + track->count * (uint32_t)sizeof(TimedKey), sizeof(TimedKey));
+}

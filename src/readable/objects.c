@@ -342,6 +342,61 @@ static void construct_232a14(Object232A14 *o)
 
 void objects_glue_construct_232a14(void) { construct_232a14(GUEST(Object232A14, g_ecx)); g_eax = g_ecx; guest_return(0); }
 
+/* 0x001025E0: set an object to its starting state: a counter of 1, three zeroed words and two
+ * zeroed halves, the tuning floats at their defaults (the one at +0x10 is also kept at +0x0C
+ * and the one at +0x24 at +0x20), and the sub-object at +0x3C constructed (0x000CFB50).
+ * Returns the object. */
+#define TUNING_A_VA 0x00226E38u   /* 0.01f */
+#define TUNING_B_VA 0x002279D4u   /* 0.4f */
+#define TUNING_C_VA 0x00228B00u   /* 0.2f */
+#define TUNING_D_VA 0x00225C40u   /* 0.3f */
+
+typedef struct {
+    uint32_t started;            /* +0x00  1 */
+    uint16_t half_0x04, half_0x06;
+    uint32_t field_0x08;
+    float    tuning_a_copy;      /* +0x0C */
+    float    tuning_a;           /* +0x10 */
+    float    tuning_b;           /* +0x14 */
+    float    tuning_c, tuning_c2;/* +0x18, +0x1C */
+    float    tuning_d_copy;      /* +0x20 */
+    float    tuning_d;           /* +0x24 */
+    float    zero_0x28, zero_0x2C;
+    uint32_t zero_0x30, zero_0x34, zero_0x38;
+    Object232A14 sub;            /* +0x3C */
+} TunedObject;
+_Static_assert(offsetof(TunedObject, tuning_a) == 0x10, "TunedObject layout");
+_Static_assert(offsetof(TunedObject, tuning_d) == 0x24, "TunedObject layout");
+_Static_assert(offsetof(TunedObject, sub) == 0x3C, "TunedObject layout");
+
+static void construct_tuned_object(TunedObject *o)
+{
+    o->tuning_a = *GUEST(const float, TUNING_A_VA);
+    o->tuning_b = *GUEST(const float, TUNING_B_VA);
+    o->tuning_c = o->tuning_c2 = *GUEST(const float, TUNING_C_VA);
+    o->tuning_d = *GUEST(const float, TUNING_D_VA);
+    o->zero_0x28 = o->zero_0x2C = 0.0f;
+    o->zero_0x30 = o->zero_0x34 = o->zero_0x38 = 0;
+    construct_232a14(&o->sub);
+    o->field_0x08 = 0;
+    o->half_0x04 = o->half_0x06 = 0;
+    o->tuning_a_copy = o->tuning_a;
+    o->started = 1;
+    o->tuning_d_copy = o->tuning_d;
+}
+
+void objects_glue_construct_tuned_object(void)
+{
+    construct_tuned_object(GUEST(TunedObject, g_ecx));
+    g_eax = g_ecx;
+    guest_return(0);
+}
+
+int objects_writes_construct_tuned_object(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(TunedObject));
+}
+
 /* 0x0003A510: set the vtable to 0x00228A60 (the base-class step of a
  * destructor, or a trivial constructor). */
 #define OBJECT_228A60_VTABLE 0x00228A60u

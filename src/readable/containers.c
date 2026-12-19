@@ -392,6 +392,73 @@ void containers_glue_probe_table_value(void)
     guest_return(8);
 }
 
+/* 0x001361F0: the value stored under `key` in the owner's probe table (+0x20); 0 when the key
+ * is absent. */
+typedef struct {
+    uint8_t  unknown_0x00[0x20];
+    uint32_t table;              /* +0x20  ProbeTable */
+} ProbeTableOwner;
+_Static_assert(offsetof(ProbeTableOwner, table) == 0x20, "ProbeTableOwner layout");
+
+static uint32_t owner_probe_value(const ProbeTableOwner *owner, uint32_t key)
+{
+    uint32_t entry = probe_table_find(owner->table, key);
+    return entry == PROBE_NOT_FOUND ? 0 : GUEST(const KeyValue, entry)->value;
+}
+
+/* thiscall, (key); ret 4. The original's lookup answers into a local, so no guest memory changes. */
+void containers_glue_owner_probe_value(void)
+{
+    g_eax = owner_probe_value(GUEST(const ProbeTableOwner, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+
+/* 0x00107D10: does the probe table the manager keeps for this object's kind hold any entries?
+ * False when the object has no +0x28 target, or the manager (the object the global holds) has
+ * no table for the kind: its slot is found by the kind's key (0x000CE640, -1 when absent) and the
+ * entries counted by 0x000CE870 (a count above zero is a yes). The key is 0 when the
+ * object's class has no kind record. */
+#define TABLE_MANAGER_GLOBAL_VA 0x002745B4u     /* holds the guest address of the TableHolder */
+#define MANAGER_FIND_SLOT_VA    0x000CE640u     /* thiscall (key): the slot, or -1 */
+#define MANAGER_COUNT_ENTRIES_VA 0x000CE870u    /* thiscall (slot): the entries of its table */
+
+typedef struct { uint32_t unknown_0x00; uint32_t key; } KindRecord;
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t kind_record; } ClassInfo;      /* +0x18 KindRecord * */
+typedef struct {
+    uint32_t class_info;         /* +0x00 */
+    uint8_t  unknown_0x04[0x24];
+    uint32_t target;             /* +0x28 */
+} TargetedObject;
+_Static_assert(offsetof(ClassInfo, kind_record) == 0x18, "ClassInfo layout");
+_Static_assert(offsetof(TargetedObject, target) == 0x28, "TargetedObject layout");
+
+static bool kind_has_table_entries(const TargetedObject *object)
+{
+    const ClassInfo *class_info;
+    uint32_t manager = GUEST_U32(TABLE_MANAGER_GLOBAL_VA), key = 0, slot, entries;
+
+    if (object->target == 0)
+        return false;
+    class_info = GUEST(const ClassInfo, object->class_info);
+    if (class_info->kind_record != 0)
+        key = GUEST(const KindRecord, class_info->kind_record)->key;
+    slot = guest_thiscall(MANAGER_FIND_SLOT_VA, manager, 1, &key);
+    if (slot == 0xFFFFFFFFu)
+        return false;
+    manager = GUEST_U32(TABLE_MANAGER_GLOBAL_VA);
+    entries = guest_thiscall(MANAGER_COUNT_ENTRIES_VA, manager, 1, &slot);
+    return (int32_t)entries > 0;
+}
+
+/* thiscall, no arguments; the caller reads al only */
+void containers_glue_kind_has_table_entries(void)
+{
+    bool yes = kind_has_table_entries(GUEST(const TargetedObject, g_ecx));
+    g_eax = (g_eax & ~0xFFu) | (yes ? 1u : 0u);
+    guest_return(0);
+}
+
 
 /* ---------------------------------------------------------------- RecordTable */
 
@@ -2153,6 +2220,48 @@ int containers_writes_sorted_value_key_insert(GuestRange *out, int max)
     const SortedPairTable *table = GUEST(const SortedPairTable, g_ecx);
     int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SortedPairTable, count), sizeof(uint32_t));
     return add_write_range(out, max, n, table->entries, (table->count + 1u) * (uint32_t)sizeof(ValueKey));
+}
+
+/* 0x0008A7D0: where a key belongs in a sorted {key, value} table (unsigned keys), found by
+ * binary search (middle = (low + high) / 2, rounding toward zero): the entry with that key,
+ * else the first entry with a larger key, or the end of the entries. The probe holds the key
+ * in its first word. Where the search fails, the entry it last looked at is stepped over
+ * when its key is below the probe's (a negative count looks at entry 0: kept). An empty
+ * table gives the start of its entries. The address is stored through the result slot; returns the slot. */
+static uint32_t sorted_key_lower_bound(const SortedPairTable *table, const KeyValue *probe)
+{
+    int32_t low = 0, high = (int32_t)table->count - 1, middle = 0;
+
+    if (table->count == 0)
+        return table->entries;
+    while (low <= high) {
+        middle = (low + high) / 2;
+        uint32_t entry_key = GUEST(const KeyValue, table->entries)[middle].key;
+
+        if (entry_key > probe->key)
+            high = middle - 1;
+        else if (entry_key < probe->key)
+            low = middle + 1;
+        else
+            return table->entries + (uint32_t)middle * (uint32_t)sizeof(KeyValue);
+    }
+    if (GUEST(const KeyValue, table->entries)[middle].key < probe->key)
+        middle++;
+    return table->entries + (uint32_t)middle * (uint32_t)sizeof(KeyValue);
+}
+
+/* thiscall, (result slot, probe); ret 8; the slot gets the entry's address, eax = the slot */
+void containers_glue_sorted_key_lower_bound(void)
+{
+    uint32_t slot = guest_arg(0);
+    GUEST_U32(slot) = sorted_key_lower_bound(GUEST(const SortedPairTable, g_ecx), GUEST(const KeyValue, guest_arg(1)));
+    g_eax = slot;
+    guest_return(8);
+}
+
+int containers_writes_sorted_key_lower_bound(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
 }
 
 #define SORTED_KEY_LOWER_BOUND_VA 0x0008A7D0u

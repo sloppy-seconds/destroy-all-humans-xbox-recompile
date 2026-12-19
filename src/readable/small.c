@@ -2100,3 +2100,14 @@ void small_glue_owner_of_sub_bc(void)
     g_eax = owner_of_sub_bc(g_ecx);
     guest_return(0);
 }
+
+/* 0x0003FE00: the word at +8 of the object. */
+typedef struct { uint32_t unknown_0x00[2]; uint32_t field_0x08; } HasField08Word;
+
+static uint32_t field_0x08_word_of(const HasField08Word *o) { return o->field_0x08; }
+
+void small_glue_field_0x08_word(void)
+{
+    g_eax = field_0x08_word_of(GUEST(const HasField08Word, g_ecx));
+    guest_return(0);
+}

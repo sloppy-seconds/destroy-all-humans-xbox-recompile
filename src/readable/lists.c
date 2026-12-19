@@ -1972,3 +1972,130 @@ int lists_writes_chain_radix_sort(GuestRange *out, int max)
         return -1;
     return add_write_range(out, max, 0, g_ecx, (highest + 1u) * (uint32_t)sizeof(ChainRecord));
 }
+
+/* ---------------------------------------------------------------- a pool of nodes on a live list */
+
+/* A node of the owner's pool: seven values the caller gives, a cleared word and an empty
+ * list of its own (a sentinel pointing at itself). Only the layout the routine writes is known. */
+typedef struct {
+    uint32_t free_next;          /* +0x00  the next free node while free; 0 once taken */
+    uint32_t value[5];           /* +0x04 */
+    uint32_t cleared_0x18;       /* +0x18 */
+    uint32_t value_5, value_6;   /* +0x1C, +0x20 */
+    uint32_t own_list_next, own_list_prev, own_list_unknown;   /* +0x24 */
+} PoolNode;
+_Static_assert(offsetof(PoolNode, own_list_next) == 0x24, "PoolNode layout");
+_Static_assert(sizeof(PoolNode) == 0x30, "PoolNode layout");
+
+typedef struct {
+    uint8_t  unknown_0x0000[0x13C0];
+    int32_t  taken;              /* +0x13C0  nodes taken */
+    int32_t  capacity;           /* +0x13C4 */
+    uint8_t  unknown_0x13C8[0x0C];
+    uint32_t free_nodes;         /* +0x13D4  PoolNode *, chained through free_next */
+    uint8_t  unknown_0x13D8[0x19D8 - 0x13D8];
+    IntrusiveList live;          /* +0x19D8  the taken nodes, linked at the list's link offset */
+} NodePoolOwner;
+_Static_assert(offsetof(NodePoolOwner, taken) == 0x13C0, "NodePoolOwner layout");
+_Static_assert(offsetof(NodePoolOwner, free_nodes) == 0x13D4, "NodePoolOwner layout");
+_Static_assert(offsetof(NodePoolOwner, live) == 0x19D8, "NodePoolOwner layout");
+
+/* 0x000DF010: take a node from the pool's free chain, fill it with the seven values, and link
+ * it at the tail of the live list. Returns the node, or 0 when the pool is used up. */
+static uint32_t pool_take_node(uint32_t owner_va, const uint32_t *value)
+{
+    NodePoolOwner *owner = GUEST(NodePoolOwner, owner_va);
+    uint32_t node_va;
+    PoolNode *node;
+
+    if (owner->taken == owner->capacity)
+        return 0;
+    owner->taken++;
+    node_va = owner->free_nodes;
+    node = GUEST(PoolNode, node_va);
+    owner->free_nodes = node->free_next;
+    for (int i = 0; i < 5; i++)
+        node->value[i] = value[i];
+    node->value_5 = value[5];
+    node->value_6 = value[6];
+    node->free_next = 0;
+    node->cleared_0x18 = 0;
+    node->own_list_next = node_va + (uint32_t)offsetof(PoolNode, own_list_next);
+    node->own_list_prev = node->own_list_next;
+    node->own_list_unknown = 0;
+    intrusive_append(owner_va + (uint32_t)offsetof(NodePoolOwner, live), node_va);
+    return node_va;
+}
+
+/* thiscall, seven values; ret 28 */
+void lists_glue_pool_take_node(void)
+{
+    uint32_t value[7];
+    uint32_t owner = g_ecx;
+    for (unsigned i = 0; i < 7; i++)
+        value[i] = guest_arg(i);
+    g_eax = pool_take_node(owner, value);
+    guest_return(28);
+}
+
+/* The node (whole), the owner's two fields, the live list's tail link and the node's link
+ * (wherever the list's link offset puts it). Nothing when the pool is used up. */
+int lists_writes_pool_take_node(GuestRange *out, int max)
+{
+    const NodePoolOwner *owner = GUEST(const NodePoolOwner, g_ecx);
+    int n;
+
+    if (owner->taken == owner->capacity)
+        return 0;
+    n = add_write_range(out, max, 0, owner->free_nodes, sizeof(PoolNode));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(NodePoolOwner, taken), sizeof(int32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(NodePoolOwner, free_nodes), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(NodePoolOwner, live), sizeof(IntrusiveList));
+    n = add_write_range(out, max, n, owner->live.prev, sizeof(IntrusiveLink));
+    return add_write_range(out, max, n, owner->free_nodes + owner->live.link_offset, sizeof(IntrusiveLink));
+}
+
+/* ---------------------------------------------------------------- the flag of a listed kind */
+
+/* The record an object's kind reference leads to; only its key is known. */
+typedef struct { uint32_t unknown_0x00; uint32_t key; } ObjectKind;
+typedef struct { uint32_t kind; } ObjectKindRef;      /* the pointer the object's +0x28 holds leads here */
+typedef struct {
+    uint8_t  unknown_0x00[0x28];
+    uint32_t kind_ref;           /* +0x28  ObjectKindRef * */
+    uint8_t  unknown_0x2C[0xD0 - 0x2C];
+    uint32_t flags;              /* +0xD0 */
+} ListedObject;
+_Static_assert(offsetof(ListedObject, kind_ref) == 0x28, "ListedObject layout");
+_Static_assert(offsetof(ListedObject, flags) == 0xD0, "ListedObject layout");
+
+typedef struct {
+    uint32_t unknown_0x00;
+    int32_t  count;              /* +0x04 */
+    uint32_t unknown_0x08;
+    uint32_t objects;            /* +0x0C  ListedObject *[count] */
+} ListedObjects;
+_Static_assert(offsetof(ListedObjects, objects) == 0x0C, "ListedObjects layout");
+
+#define LISTED_OBJECT_FLAG_BIT 2
+
+/* 0x00110A70: the flag bit (bit 2 of +0xD0) of the first listed object whose kind has the key;
+ * true as well when no listed object has that kind. */
+static bool listed_kind_flag_or_absent(const ListedObjects *list, uint32_t key)
+{
+    for (int32_t i = 0; i < list->count; i++) {
+        const ListedObject *object = GUEST(const ListedObject, GUEST(const uint32_t, list->objects)[i]);
+        const ObjectKindRef *ref = GUEST(const ObjectKindRef, object->kind_ref);
+        if (GUEST(const ObjectKind, ref->kind)->key == key)
+            return (object->flags >> LISTED_OBJECT_FLAG_BIT) & 1;
+    }
+    return true;
+}
+
+/* thiscall, (key); ret 4; the callers read al only */
+void lists_glue_listed_kind_flag_or_absent(void)
+{
+    bool v = listed_kind_flag_or_absent(GUEST(const ListedObjects, g_ecx), guest_arg(0));
+    g_eax = (g_eax & ~0xFFu) | (v ? 1u : 0u);
+    guest_return(4);
+}

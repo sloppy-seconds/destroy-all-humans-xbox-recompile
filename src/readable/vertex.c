@@ -64,6 +64,19 @@ void vertex_glue_vertex_part_end2(void)
     guest_return(0);
 }
 
+/* 0x0010DB60: the end of the first four parts of a vertex (base + their sizes), or 0 unless
+ * the format has part 4. */
+static uint32_t vertex_first_parts_end(const VertexFormat *f)
+{
+    return (f->flags & 0x10u) ? f->base + vertex_parts_size(f->flags, 4) : 0u;
+}
+
+void vertex_glue_vertex_first_parts_end(void)
+{
+    g_eax = vertex_first_parts_end(GUEST(VertexFormat, g_ecx));
+    guest_return(0);
+}
+
 /* 0x0010DAC0: the size of a vertex: all ten parts its format has. */
 static uint32_t vertex_size(const VertexFormat *f) { return vertex_parts_size(f->flags, 10); }
 

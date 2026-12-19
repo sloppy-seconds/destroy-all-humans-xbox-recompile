@@ -1105,6 +1105,30 @@ void matrix_glue_inertia_remove_point_mass(void)
     guest_return(0);
 }
 
+/* 0x000C81D0: add another 3x4 block of floats (an inertia tensor: three rows 16 bytes apart)
+ * into this one, component by component, all four lanes of each row. */
+typedef struct { float row[3][4]; } InertiaRows;
+
+static void inertia_rows_add(InertiaRows *sum, const InertiaRows *other)
+{
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 4; c++)
+            sum->row[r][c] += other->row[r][c];
+}
+
+/* thiscall, (the block to add); ret 4; eax ends as that block's address */
+void matrix_glue_inertia_rows_add(void)
+{
+    inertia_rows_add(GUEST(InertiaRows, g_ecx), GUEST(const InertiaRows, guest_arg(0)));
+    g_eax = guest_arg(0);
+    guest_return(4);
+}
+
+int matrix_writes_inertia_rows_add(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(InertiaRows));
+}
+
 /* 0x000C8400: mass properties of a solid sphere of radius r and mass m:
  *   volume = r r r (4 pi / 3)       inertia = m r r 0.4 on the diagonal
  * written to `out` (zero centre of mass and off-diagonal terms). Returns

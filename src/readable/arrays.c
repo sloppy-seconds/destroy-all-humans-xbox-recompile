@@ -974,6 +974,82 @@ int arrays_writes_value_key_table_lookup(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
 }
 
+/* 0x0001E700: binary search of the sorted {value, key} table for the probe's key (signed
+ * compare). The entry's address is stored through the result slot; when the key is absent
+ * the address stored is the end of the entries (entries + count entries). The middle is
+ * (low + high) / 2, rounding toward zero. Returns the result slot. */
+static uint32_t value_key_table_find(const ValueKeyTable *table, const KeyProbe *probe)
+{
+    int32_t low = 0, high = table->count - 1;
+
+    while (low <= high) {
+        int32_t middle = (low + high) / 2;
+        uint32_t entry = table->entries_va + (uint32_t)middle * (uint32_t)sizeof(ValueKeyEntry);
+        int32_t entry_key = GUEST(const ValueKeyEntry, entry)->key;
+
+        if (entry_key > probe->key)
+            high = middle - 1;
+        else if (entry_key < probe->key)
+            low = middle + 1;
+        else
+            return entry;
+    }
+    return table->entries_va + (uint32_t)table->count * (uint32_t)sizeof(ValueKeyEntry);
+}
+
+/* thiscall, (result slot, probe); ret 8; the slot gets the entry's address, eax = the slot */
+void arrays_glue_value_key_table_find(void)
+{
+    const ValueKeyTable *table = GUEST(const ValueKeyTable, g_ecx);
+    uint32_t slot = guest_arg(0);
+    GUEST_U32(slot) = value_key_table_find(table, GUEST(const KeyProbe, guest_arg(1)));
+    g_eax = slot;
+    guest_return(8);
+}
+
+int arrays_writes_value_key_table_find(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+}
+
+/* 0x0001ED30: where a probe's key belongs in the sorted {value, key} table (signed compare):
+ * the entry with that key, else the first entry with a larger key (the end of the entries
+ * when none is larger), stored through the result slot. An empty table gives the start of its
+ * entries. The search is the one above, and where it fails the entry it last looked at is
+ * stepped over when its key is below the probe's (a negative count looks at entry 0: kept).
+ * Returns the result slot. */
+static uint32_t value_key_table_lower_bound(const ValueKeyTable *table, const KeyProbe *probe)
+{
+    int32_t low = 0, high = table->count - 1, middle = 0;
+
+    if (table->count == 0)
+        return table->entries_va;
+    while (low <= high) {
+        middle = (low + high) / 2;
+        int32_t entry_key = GUEST(const ValueKeyEntry, table->entries_va + (uint32_t)middle * (uint32_t)sizeof(ValueKeyEntry))->key;
+
+        if (entry_key > probe->key)
+            high = middle - 1;
+        else if (entry_key < probe->key)
+            low = middle + 1;
+        else
+            return table->entries_va + (uint32_t)middle * (uint32_t)sizeof(ValueKeyEntry);
+    }
+    if (GUEST(const ValueKeyEntry, table->entries_va + (uint32_t)middle * (uint32_t)sizeof(ValueKeyEntry))->key < probe->key)
+        middle++;
+    return table->entries_va + (uint32_t)middle * (uint32_t)sizeof(ValueKeyEntry);
+}
+
+/* thiscall, (result slot, probe); ret 8; the slot gets the entry's address, eax = the slot */
+void arrays_glue_value_key_table_lower_bound(void)
+{
+    const ValueKeyTable *table = GUEST(const ValueKeyTable, g_ecx);
+    uint32_t slot = guest_arg(0);
+    GUEST_U32(slot) = value_key_table_lower_bound(table, GUEST(const KeyProbe, guest_arg(1)));
+    g_eax = slot;
+    guest_return(8);
+}
+
 /* 0x00042BF0: the total of a float (+0x4C) over the objects a table of 0xA8-byte
  * entries points to (each entry's pointer at +0x0C): the table is the owner's
  * (+0x2C) and the entry count is the int a pointer in its helper (+0x24, +0x7C)
@@ -1287,4 +1363,71 @@ void arrays_glue_dword_array_clear(void)
 int arrays_writes_dword_array_clear(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+}
+
+int arrays_writes_value_key_table_lower_bound(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+}
+
+/* ---------------------------------------------------------------- tables sorted by a signed first word */
+
+/* A table of fixed-size entries sorted by a signed key in each entry's first word: a count, then
+ * the address of the entries at +8. */
+typedef struct {
+    int32_t  count;              /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t entries;            /* +0x08 */
+} SignedKeyTable;
+_Static_assert(offsetof(SignedKeyTable, entries) == 0x08, "SignedKeyTable layout");
+
+/* Binary search of the table for a key: the middle is (low + high) / 2, rounding toward zero.
+ * Returns the address of the entry holding the key, else the end of the entries. */
+static uint32_t signed_key_table_find(const SignedKeyTable *table, int32_t key, uint32_t entry_size)
+{
+    int32_t low = 0, high = table->count - 1;
+
+    while (low <= high) {
+        int32_t middle = (low + high) / 2;
+        uint32_t entry = table->entries + (uint32_t)middle * entry_size;
+        int32_t entry_key = *GUEST(const int32_t, entry);
+
+        if (entry_key > key)
+            high = middle - 1;
+        else if (entry_key < key)
+            low = middle + 1;
+        else
+            return entry;
+    }
+    return table->entries + (uint32_t)table->count * entry_size;
+}
+
+/* 0x00037CC0: the search over a table of 0x1C-byte entries; 0x00037D40: over 16-byte entries
+ * (the key's holder is the probe's first word). The address is stored through the result slot. */
+typedef struct { int32_t key; uint8_t unknown_0x04[0x18]; } SignedKeyEntry1C;
+typedef struct { int32_t key; uint8_t unknown_0x04[0x0C]; } SignedKeyEntry10;
+_Static_assert(sizeof(SignedKeyEntry1C) == 0x1C && sizeof(SignedKeyEntry10) == 0x10, "SignedKeyEntry sizes");
+
+/* thiscall, (result slot, probe); ret 8; eax = the slot */
+void arrays_glue_signed_key_table_find_28(void)
+{
+    const SignedKeyTable *table = GUEST(const SignedKeyTable, g_ecx);
+    uint32_t slot = guest_arg(0);
+    GUEST_U32(slot) = signed_key_table_find(table, *GUEST(const int32_t, guest_arg(1)), sizeof(SignedKeyEntry1C));
+    g_eax = slot;
+    guest_return(8);
+}
+
+void arrays_glue_signed_key_table_find_16(void)
+{
+    const SignedKeyTable *table = GUEST(const SignedKeyTable, g_ecx);
+    uint32_t slot = guest_arg(0);
+    GUEST_U32(slot) = signed_key_table_find(table, *GUEST(const int32_t, guest_arg(1)), sizeof(SignedKeyEntry10));
+    g_eax = slot;
+    guest_return(8);
+}
+
+int arrays_writes_signed_key_table_find(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
 }

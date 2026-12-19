@@ -277,3 +277,59 @@ int records_writes_owner_reset_record_slots(GuestRange *out, int max)
     }
     return n;
 }
+
+/* ---------------------------------------------------------------- slots a list does not name */
+
+/* The view of a Record248 this routine uses: sixteen 0x14-byte slots from +0x14, then four
+ * 12-byte entries (their first word is the one it clears). */
+typedef struct { uint32_t first; uint32_t unknown_0x04; uint8_t pending; uint8_t unknown_0x09[0x0B]; } Record248Slot;
+typedef struct { uint32_t cleared; uint32_t unknown_0x04[2]; } Record248Cleared;
+typedef struct {
+    uint8_t          unknown_0x00[0x14];
+    Record248Slot    slot[16];       /* +0x14 */
+    Record248Cleared cleared[4];     /* +0x154 */
+} Record248Slots;
+_Static_assert(offsetof(Record248Slots, slot) == 0x14, "Record248Slots layout");
+_Static_assert(offsetof(Record248Slots, cleared) == 0x154, "Record248Slots layout");
+_Static_assert(sizeof(Record248Slot) == 0x14 && sizeof(Record248Cleared) == 0x0C, "Record248Slots layout");
+
+typedef struct { uint32_t record_index; } RecordHandle;                       /* its first word */
+typedef struct { int32_t count; uint32_t unknown_0x04; uint32_t items; } SlotNumberList;   /* items: uint32_t[count] */
+_Static_assert(offsetof(SlotNumberList, items) == 0x08, "SlotNumberList layout");
+
+/* 0x000FFA70: in the record the handle names, every slot whose number the list does not hold
+ * is marked pending and its first word cleared; the four cleared entries are cleared whatever
+ * the list says. Returns 0. */
+static uint32_t record_mark_unlisted_slots(const RecordHandle *handle, const SlotNumberList *list)
+{
+    Record248Slots *record = GUEST(Record248Slots, record_248_address(handle->record_index));
+
+    for (uint32_t number = 0; number < 16; number++) {
+        bool listed = false;
+        for (int32_t i = 0; i < list->count && !listed; i++)
+            listed = GUEST(const uint32_t, list->items)[i] == number;
+        if (!listed) {
+            record->slot[number].pending = 1;
+            record->slot[number].first = 0;
+        }
+    }
+    for (int i = 0; i < 4; i++)
+        record->cleared[i].cleared = 0;
+    return 0;
+}
+
+/* thiscall, (number list); ret 4 */
+void records_glue_record_mark_unlisted_slots(void)
+{
+    g_eax = record_mark_unlisted_slots(GUEST(const RecordHandle, g_ecx), GUEST(const SlotNumberList, guest_arg(0)));
+    guest_return(4);
+}
+
+/* the slots and the cleared entries of the record, whole */
+int records_writes_record_mark_unlisted_slots(GuestRange *out, int max)
+{
+    uint32_t record = record_248_address(GUEST(const RecordHandle, g_ecx)->record_index);
+    return add_write_range(out, max, 0, record + (uint32_t)offsetof(Record248Slots, slot),
+                           (uint32_t)(offsetof(Record248Slots, cleared) + sizeof(((Record248Slots *)0)->cleared)
+                                      - offsetof(Record248Slots, slot)));
+}

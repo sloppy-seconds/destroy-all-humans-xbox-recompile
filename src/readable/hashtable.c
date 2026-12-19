@@ -383,3 +383,60 @@ void hash_glue_table_owner_b0_get_value(void)
     g_eax = table_owner_b0_get_value(g_ecx, guest_arg(0));
     guest_return(4);
 }
+
+/* ---------------------------------------------------------------- counted records by key */
+
+/* A record a hash table holds under its key; only its use count is known. */
+typedef struct { uint8_t unknown_0x00[6]; uint16_t use_count; } CountedRecord;
+_Static_assert(offsetof(CountedRecord, use_count) == 6, "CountedRecord layout");
+
+#define RECORD_TABLE_A_VA 0x002867B0u   /* each holds the guest address of a HashTable */
+#define RECORD_TABLE_B_VA 0x002867B4u
+
+/* 0x00115D50 and 0x00115DB0: look the key up in the hash table a global holds (hash_find says
+ * whether it is there); when it is, count one more use of the record stored under it
+ * (looked up again, by the full probe) and return that record, looked up a last time with
+ * the global read afresh. 0 when the key is absent. The two routines differ in the global. */
+static uint32_t record_acquire(uint32_t table_global_va, uint32_t key)
+{
+    const HashTable *table = GUEST(const HashTable, GUEST_U32(table_global_va));
+
+    if (hash_find(table, key) == HASH_NOT_FOUND)
+        return 0;
+    GUEST(CountedRecord, hash_value_full_probe(table, key))->use_count++;
+    return hash_value_full_probe(GUEST(const HashTable, GUEST_U32(table_global_va)), key);
+}
+
+/* the use count of the record, when the key is there */
+static int record_acquire_writes(GuestRange *out, int max, uint32_t table_global_va, uint32_t key)
+{
+    const HashTable *table = GUEST(const HashTable, GUEST_U32(table_global_va));
+
+    if (hash_find(table, key) == HASH_NOT_FOUND)
+        return 0;
+    return add_write_range(out, max, 0, hash_value_full_probe(table, key) + (uint32_t)offsetof(CountedRecord, use_count),
+                           sizeof(uint16_t));
+}
+
+/* thiscall with the key in ecx; no stack arguments; eax = the record or 0 */
+void hash_glue_record_acquire_a(void)
+{
+    g_eax = record_acquire(RECORD_TABLE_A_VA, g_ecx);
+    guest_return(0);
+}
+
+int hash_writes_record_acquire_a(GuestRange *out, int max)
+{
+    return record_acquire_writes(out, max, RECORD_TABLE_A_VA, g_ecx);
+}
+
+void hash_glue_record_acquire_b(void)
+{
+    g_eax = record_acquire(RECORD_TABLE_B_VA, g_ecx);
+    guest_return(0);
+}
+
+int hash_writes_record_acquire_b(GuestRange *out, int max)
+{
+    return record_acquire_writes(out, max, RECORD_TABLE_B_VA, g_ecx);
+}
