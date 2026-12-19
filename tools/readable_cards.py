@@ -45,7 +45,17 @@ SKIP = [(0x00137000, 0x00139270), (0x001394B0, 0x00150000), (0x00190000, 0x001A0
         (0x000B1000, 0x000B7000)]
 
 
-REACH_DEPTH = 3     # how many calls deep a callee's vtable dispatch still counts
+REACH_DEPTH = 4   # 3 missed three of hard batch 3's seven give-ups; 5+ finds almost none more
+
+# Routines whose writes nothing bounds, found by agents giving up on their callers.
+# The call graph cannot see why (a guarded indirect call lifted as direct arms, a heap,
+# rdtsc, a CRT error path), so they are named here, with the reason.
+KNOWN_UNBOUNDED = {
+    0x0006B6F0: "allocator through a vtable call (lifted as guarded arms)",
+    0x000DA4D0: "first-fit heap allocator: splits and merges anywhere in the heap",
+    0x000D83E0: "rdtsc: not replayable",
+    0x0013B5B4: "CRT pow: FPU control word, matherr and error-handler globals",
+}
 FUNC = re.compile(r"^void sub_([0-9A-F]{8})\(void\)$")
 # every call site carries its target in a comment, named routines (D3D...) included
 CALL = re.compile(r"/\* (?:call|tail jmp) 0x([0-9A-F]{8})")
@@ -156,7 +166,10 @@ def classify(rows, man, cov):
         lua = va if LUA_LO <= va <= LUA_HI else reaches(va, graph, lua_core)
         if lua:
             flags.append("reaches Lua core (0x%X)" % lua)
-        unbounded = bool(via or lib or lua)
+        known = va if va in KNOWN_UNBOUNDED else reaches(va, graph, set(KNOWN_UNBOUNDED))
+        if known:
+            flags.append("reaches unbounded 0x%X (%s)" % (known, KNOWN_UNBOUNDED[known]))
+        unbounded = bool(via or lib or lua or known)
         if r["x87"]: flags.append("x87")
         if r["sse"]: flags.append("sse")
         if r["hw"]: flags.append("hw")
