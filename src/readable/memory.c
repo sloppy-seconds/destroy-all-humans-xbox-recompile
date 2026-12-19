@@ -30,6 +30,40 @@ static uint32_t arena_offset(uint32_t p) { return p - arena_a_va(); }
 
 void memory_glue_arena_offset(void) { g_eax = arena_offset(g_ecx); guest_return(0); }
 
+/* A record that keeps a pointer together with its offset in the first arena: the
+ * class's vtable, the pointer as given, and arena_offset() of the second pointer. */
+typedef struct {
+    uint32_t vtable_va;          /* 0x00235F90 */
+    uint32_t ptr;                /* the first argument, as given */
+    uint32_t arena_offset;       /* arena_offset() of the second argument */
+} ArenaRef;
+_Static_assert(sizeof(ArenaRef) == 12, "ArenaRef layout");
+
+#define ARENA_REF_VTABLE_VA 0x00235F90u
+
+/* 0x001114A0: initialise an ArenaRef in place. */
+static void arena_ref_init(uint32_t self, uint32_t ptr, uint32_t pos)
+{
+    ArenaRef *r = GUEST(ArenaRef, self);
+    r->vtable_va = ARENA_REF_VTABLE_VA;
+    r->ptr = ptr;
+    r->arena_offset = arena_offset(pos);
+}
+
+/* Thiscall, ret 8: ecx = the record; stack args: ptr, pos. eax on return is the
+ * record itself (the original's `mov eax, esi`). */
+void memory_glue_arena_ref_init(void)
+{
+    arena_ref_init(g_ecx, guest_arg(0), guest_arg(1));
+    g_eax = g_ecx;
+    guest_return(8);
+}
+
+int memory_writes_arena_ref_init(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(ArenaRef));
+}
+
 /* Allocate size bytes: the size goes in a dword at the fill level, the
  * level moves past it and the space, and the space is returned. */
 static uint32_t arena_alloc(uint32_t data_va, uint32_t *level, uint32_t size)

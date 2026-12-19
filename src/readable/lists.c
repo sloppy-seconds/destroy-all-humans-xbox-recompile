@@ -1118,3 +1118,94 @@ int lists_writes_teardown_23389c(GuestRange *out, int max)
     n = add_write_range(out, max, n, GUEST_U32(e) + 4u, 4);
     return add_write_range(out, max, n, GLOBAL_LIST_250AE8 + 0x0Cu, 4);
 }
+
+/* ---------------------------------------------- an index list of 0x38 slots */
+
+/* A slot of 0x38 bytes in a list's array, chained by index: `older` is the slot
+ * linked before it and `newer` the one after; -1 ends the chain. */
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    uint32_t unknown_0x30;       /* cleared when the slot is linked */
+    int16_t  older;              /* +0x34 */
+    int16_t  newer;              /* +0x36 */
+} IndexSlot;
+_Static_assert(sizeof(IndexSlot) == 0x38, "IndexSlot size");
+_Static_assert(offsetof(IndexSlot, older) == 0x34, "IndexSlot layout");
+_Static_assert(offsetof(IndexSlot, newer) == 0x36, "IndexSlot layout");
+
+/* The list: the slot array at +0x04, the number of links at +0x0C, and the newest
+ * linked slot at +0x0E (-1 when there is none). */
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t slots;              /* +0x04  IndexSlot[] */
+    uint8_t  unknown_0x08[4];
+    uint16_t count;              /* +0x0C */
+    int16_t  newest;             /* +0x0E */
+} IndexSlotList;
+_Static_assert(offsetof(IndexSlotList, slots) == 0x04, "IndexSlotList layout");
+_Static_assert(offsetof(IndexSlotList, count) == 0x0C, "IndexSlotList layout");
+_Static_assert(offsetof(IndexSlotList, newest) == 0x0E, "IndexSlotList layout");
+
+static uint32_t index_slot_va(uint32_t slots_va, int16_t index)
+{
+    return slots_va + (uint32_t)((int32_t)index * (int32_t)sizeof(IndexSlot));
+}
+
+/* 0x0011E4D0: link slot `index` as the newest. Its neighbours close the gap it
+ * leaves, and the two cursors (caller's words) that held it step to its older
+ * and newer neighbours. The count grows by one even when the slot was already
+ * linked (the original does not check -- kept). */
+static void index_slot_list_link_newest(IndexSlotList *list, int16_t index,
+                                        int16_t *older_cursor, int16_t *newer_cursor)
+{
+    IndexSlot *slots = GUEST(IndexSlot, list->slots);
+    IndexSlot *s = &slots[index];
+
+    if (s->newer >= 0)
+        slots[s->newer].older = s->older;
+    if (s->older >= 0)
+        slots[s->older].newer = s->newer;
+    if (*older_cursor == index)
+        *older_cursor = s->older;
+    if (*newer_cursor == index)
+        *newer_cursor = s->newer;
+
+    if (list->newest >= 0)
+        slots[list->newest].newer = index;
+    s->older = list->newest;
+    s->newer = -1;
+    s->unknown_0x30 = 0;
+    list->count++;
+    list->newest = index;
+}
+
+/* Thiscall, ret 12: ecx = the list; stack args: the index (its low word), the
+ * older cursor, the newer cursor. eax on return is index * 0x38, the slot's byte
+ * offset, which the original leaves there as scratch -- kept. */
+void lists_glue_index_slot_link_newest(void)
+{
+    int16_t index = (int16_t)guest_arg(0);
+    index_slot_list_link_newest(GUEST(IndexSlotList, g_ecx), index,
+                                GUEST(int16_t, guest_arg(1)), GUEST(int16_t, guest_arg(2)));
+    g_eax = (uint32_t)((int32_t)index * (int32_t)sizeof(IndexSlot));
+    guest_return(12);
+}
+
+int lists_writes_index_slot_link_newest(GuestRange *out, int max)
+{
+    IndexSlotList *list = GUEST(IndexSlotList, g_ecx);
+    uint32_t slots = list->slots;
+    int16_t index = (int16_t)guest_arg(0);
+    const IndexSlot *s = GUEST(const IndexSlot, index_slot_va(slots, index));
+    int n = add_write_range(out, max, 0, g_ecx + offsetof(IndexSlotList, count), 4);
+    n = add_write_range(out, max, n, guest_arg(1), 2);
+    n = add_write_range(out, max, n, guest_arg(2), 2);
+    n = add_write_range(out, max, n, index_slot_va(slots, index), sizeof(IndexSlot));
+    if (s->newer >= 0)
+        n = add_write_range(out, max, n, index_slot_va(slots, s->newer), sizeof(IndexSlot));
+    if (s->older >= 0)
+        n = add_write_range(out, max, n, index_slot_va(slots, s->older), sizeof(IndexSlot));
+    if (list->newest >= 0)
+        n = add_write_range(out, max, n, index_slot_va(slots, list->newest), sizeof(IndexSlot));
+    return n;
+}

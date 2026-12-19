@@ -323,3 +323,136 @@ int view_writes_pair_record_build(GuestRange *out, int max)
     n = add_write_range(out, max, n, GUEST_U32(list), sizeof(PairRecord));
     return add_write_range(out, max, n, GUEST_U32(list + (uint32_t)offsetof(DrawList, write_position)), sizeof(uint32_t));
 }
+
+/* ------------------------------------------------- a vector mixed by mode */
+
+/* The source of the mix (ecx): two mode words (1 selects a case), a vector for
+ * case A, a base vector for case B, and the fallback vector for the rest. */
+typedef struct {
+    uint32_t mode_a;             /* +0x00 */
+    uint32_t mode_b;             /* +0x04 */
+    uint8_t  unknown_0x08[0x18];
+    VecLanes case_a;             /* +0x20 */
+    uint8_t  unknown_0x30[0xA0 - 0x30];
+    VecLanes base;               /* +0xA0 */
+    uint8_t  unknown_0xB0[0x130 - 0xB0];
+    VecLanes fallback;           /* +0x130 */
+} MixSource;
+_Static_assert(offsetof(MixSource, case_a) == 0x20, "MixSource layout");
+_Static_assert(offsetof(MixSource, base) == 0xA0, "MixSource layout");
+_Static_assert(offsetof(MixSource, fallback) == 0x130, "MixSource layout");
+
+/* What the mix writes: the negated input, the mixed vector, the input's lane 3
+ * (the weight), and a float that says which case was taken. */
+typedef struct {
+    VecLanes negated;            /* +0x00 */
+    VecLanes result;             /* +0x10 */
+    float    weight;             /* +0x20 */
+    float    unknown_0x24;       /* +0x24: 1.0 (case A), 0.0 (case B), 0.5 (other) */
+} MixResult;
+_Static_assert(sizeof(MixResult) == 0x28, "MixResult layout");
+
+/* 0x0016B350: the mix: out.negated = -v and
+ * out.weight = v's lane 3; then case A (mode_a == 1) gives the source's case_a;
+ * case B (mode_b == 1) gives base + w * (-v), lane by lane, w = v's lane 3; the
+ * other case gives the fallback. Reads and writes in the original's order. */
+static void mode_mix_vector(MixResult *out, const MixSource *s, const VecLanes *v)
+{
+    VecLanes neg;
+    out->weight = v->v[3];
+    neg = lanes_negate(*v);
+    out->negated = neg;
+    if (s->mode_a == 1) {
+        out->result = s->case_a;
+        out->unknown_0x24 = 1.0f;
+    } else if (s->mode_b == 1) {
+        float w = v->v[3];
+        for (int i = 0; i < 4; i++)
+            out->result.v[i] = s->base.v[i] + w * neg.v[i];
+        out->unknown_0x24 = 0.0f;
+    } else {
+        out->result = s->fallback;
+        out->unknown_0x24 = 0.5f;
+    }
+}
+
+/* Thiscall-like (ecx = the source), ret 12: stack arg 0 unused; arg 1 = the input
+ * vector; arg 2 = the result. eax on return is the result pointer. */
+void view_glue_mode_mix_vector(void)
+{
+    uint32_t out = guest_arg(2);
+    mode_mix_vector(GUEST(MixResult, out), GUEST(const MixSource, g_ecx),
+                    GUEST(const VecLanes, guest_arg(1)));
+    g_eax = out;
+    guest_return(12);
+}
+
+int view_writes_mode_mix_vector(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(2), sizeof(MixResult));
+}
+
+/* ---------------------------------------- a pair record that pushes 3 floats */
+
+#define HALF_CONST_225C3C_VA 0x00225C3Cu   /* a float in the image, the k of the lane-3 scale */
+#define DRAW_RECORD_4100A    0x0004100Au
+
+typedef struct {
+    uint32_t kind;               /* +0x00 */
+    float    x;                  /* +0x04 */
+    float    y;                  /* +0x08 */
+    float    half;               /* +0x0C: 0.5 */
+} DrawRecord4100A;
+_Static_assert(sizeof(DrawRecord4100A) == 0x10, "DrawRecord4100A layout");
+
+/* 0x001A8050: the pair's direction records for frame f, a variant of
+ * pair_record_build. out.row[0] = f.row[0] kept or turned by body 0; out.row[1] =
+ * -f.row[0] kept or turned by body 1 (as there); lane 3 of row 0 is (1 / (sum +
+ * epsilon)) * k, with the same sum; then the draw list gets the record
+ * {0x4100A, -w f.row1.x, -w f.row1.y, 0.5} and its head moves to the end of out;
+ * lane 3 of row 1 is -w f.row1.z. w = -weight (the x87 chs). Products and
+ * quotients are x87 single precision, rounded to float as stored (kept). */
+static uint32_t pair_record_weighted(const FrameRows *f, const PairBodies *pb, DrawList *list, uint32_t out_va)
+{
+    const PairBody *b0 = GUEST(const PairBody, pb->body[0]), *b1 = GUEST(const PairBody, pb->body[1]);
+    PairRecord *out = GUEST(PairRecord, out_va);
+    VecLanes dir = f->row[0], sum;
+    float s, w, rec_x, rec_y;
+
+    out->row[0] = b0->keep_direction ? dir : lanes_turn(b0, dir);
+    out->row[1] = b1->keep_direction ? lanes_negate(dir) : lanes_turn(b1, lanes_negate(dir));
+    for (int i = 0; i < 4; i++)
+        sum.v[i] = out->row[0].v[i] * out->row[0].v[i] * b0->inverse_mass.v[i]
+                 + out->row[1].v[i] * out->row[1].v[i] * b1->inverse_mass.v[i];
+    s = sum.v[2] + (sum.v[1] + sum.v[0]);
+    out->row[0].v[3] = (float)x87_div(*GUEST(const float, ONE_VA), x87_add(s, *GUEST(const float, PAIR_EPSILON_VA)));
+
+    w = -pb->weight;
+    rec_x = (float)x87_mul(w, f->row[1].v[0]);
+    rec_y = (float)x87_mul(w, f->row[1].v[1]);
+    *GUEST(DrawRecord4100A, list->write_position) = (DrawRecord4100A){ DRAW_RECORD_4100A, rec_x, rec_y, 0.5f };
+    list->write_position += (uint32_t)sizeof(DrawRecord4100A);
+    list->head = out_va + (uint32_t)sizeof(PairRecord);
+    out->row[1].v[3] = (float)x87_mul(w, f->row[1].v[2]);
+    out->row[0].v[3] = (float)x87_mul(out->row[0].v[3], *GUEST(const float, HALF_CONST_225C3C_VA));
+    return out_va;
+}
+
+/* Cdecl, 3 stack arguments, no pops (the original's plain ret); eax = out. */
+void view_glue_pair_record_weighted(void)
+{
+    uint32_t list = guest_arg(2);
+    uint32_t out_va = GUEST_U32(list);      /* the list's head: where the record goes */
+    g_eax = pair_record_weighted(GUEST(const FrameRows, guest_arg(0)), GUEST(const PairBodies, guest_arg(1)),
+                                 GUEST(DrawList, list), out_va);
+    guest_return(0);
+}
+
+int view_writes_pair_record_weighted(GuestRange *out, int max)
+{
+    uint32_t list = guest_arg(2);
+    const DrawList *l = GUEST(const DrawList, list);
+    int n = add_write_range(out, max, 0, list, sizeof(DrawList));
+    n = add_write_range(out, max, n, l->head, sizeof(PairRecord));
+    return add_write_range(out, max, n, l->write_position, sizeof(DrawRecord4100A));
+}

@@ -250,6 +250,27 @@ void arrays_glue_in_list4_be8(void)
     guest_return(4);
 }
 
+/* 0x000DB160: is the key one of the current level's loaded blocks (the four in
+ * its list). With no current level the answer is false and the list is not read. */
+static bool resource_level_has_block(uint32_t manager, uint32_t key, uint32_t *last)
+{
+    uint32_t level = GUEST(const ResourceManager, manager)->level_va;
+    if (!level)
+        return false;
+    return in_list4_be8(GUEST(List4BE8, level), key, last);
+}
+
+/* Stdcall, ret 4: ecx = the manager; one stack argument, the key. The answer is
+ * al; the rest of eax is what the list read left, or the caller's when there is
+ * no level (the original tail-jumps to in_list4_be8) -- kept. */
+void arrays_glue_resource_level_has_block(void)
+{
+    uint32_t last = g_eax;
+    bool hit = resource_level_has_block(g_ecx, guest_arg(0), &last);
+    g_eax = (last & ~0xFFu) | hit;
+    guest_return(4);
+}
+
 /* A counted stack of dwords whose count is its own slot 0: the top is
  * slot[count], or 0 when empty. */
 static uint32_t counted_stack_top(const uint32_t *slot) { return slot[0] ? slot[slot[0]] : 0u; }
@@ -299,6 +320,53 @@ int arrays_writes_u16_array_erase(GuestRange *out, int max)
             return -1;
         k = add_write_range(out, max, k, data + (uint32_t)idx * 2u, (uint32_t)n * 2u);
     }
+    return k;
+}
+
+/* 0x000CB7D0: the same erase for a vector of 18-byte records (count at +0x00,
+ * data at +0x08). The records after `last` move down one at a time, the copy
+ * forward and the data reloaded at each step, as the original does (kept:
+ * with a negative count of removed records the copy runs the other way and
+ * repeats values). Returns the new count. */
+typedef struct { uint8_t bytes[18]; } Record18;
+typedef struct {
+    uint32_t count;              /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t data;               /* +0x08  Record18[count] */
+} Record18Vector;
+_Static_assert(sizeof(Record18) == 18, "Record18 size");
+_Static_assert(offsetof(Record18Vector, data) == 0x08, "Record18Vector layout");
+
+static uint32_t record18_erase(Record18Vector *v, uint32_t first, uint32_t last)
+{
+    const int32_t size = (int32_t)sizeof(Record18);
+    int32_t n = (int32_t)(v->count * (uint32_t)size - last + v->data) / size;
+    int32_t removed = (int32_t)(last - first) / size;
+    int32_t at = (int32_t)(first - v->data) / size;
+    for (int32_t i = 0; i < n; i++) {
+        Record18 *recs = GUEST(Record18, v->data);
+        recs[at + i] = recs[at + removed + i];
+    }
+    v->count -= (uint32_t)removed;
+    return v->count;
+}
+
+void arrays_glue_record18_erase(void)
+{
+    g_eax = record18_erase(GUEST(Record18Vector, g_ecx), guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int arrays_writes_record18_erase(GuestRange *out, int max)
+{
+    const Record18Vector *v = GUEST(const Record18Vector, g_ecx);
+    const int32_t size = (int32_t)sizeof(Record18);
+    int32_t n = (int32_t)(v->count * (uint32_t)size - guest_arg(1) + v->data) / size;
+    int32_t idx = (int32_t)(guest_arg(0) - v->data) / size;
+    int k = add_write_range(out, max, 0, g_ecx, 4);
+    if (n > 0)
+        k = add_write_range(out, max, k, v->data + (uint32_t)idx * (uint32_t)size,
+                            (uint32_t)n * (uint32_t)size);
     return k;
 }
 

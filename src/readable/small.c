@@ -159,6 +159,44 @@ void small_glue_construct_229c38(void)
     guest_return(4);
 }
 
+/* 0x00050940: an input message -- the 0x00229C38 object with the input crc as its
+ * second word, then three payload words. The original builds the base object by
+ * calling the constructor above, so this is that call, then the payload. */
+#define MESSAGE_INPUT_CRC 0x1E8B523Cu   /* the crc the game's input messages carry */
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t crc;                /* +0x04 */
+    uint32_t payload[3];         /* +0x08 */
+} InputMessage;
+_Static_assert(offsetof(InputMessage, payload) == 0x08, "InputMessage layout");
+_Static_assert(sizeof(InputMessage) == 0x14, "InputMessage size");
+
+static void input_message_init(uint32_t self, uint32_t a, uint32_t b, uint32_t c)
+{
+    InputMessage *m;
+    object_229c38_init(GUEST(Object229C38, self), MESSAGE_INPUT_CRC);
+    m = GUEST(InputMessage, self);
+    m->payload[0] = a;
+    m->payload[1] = b;
+    m->payload[2] = c;
+}
+
+/* Thiscall, ret 12: ecx = the message; stack args: three payload words. eax on
+ * return is the message. */
+void small_glue_input_message_init(void)
+{
+    uint32_t self = g_ecx;
+    input_message_init(self, guest_arg(0), guest_arg(1), guest_arg(2));
+    g_eax = self;
+    guest_return(12);
+}
+
+int small_writes_input_message(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(InputMessage));
+}
+
 /* 0x00163F20: clear +0x44; returns this. */
 typedef struct {
     uint8_t  unknown_0x00[0x44];

@@ -101,4 +101,34 @@ void global_table_get_value_glue(void)
     guest_return(0);
 }
 
+/* 0x00110230: the value stored under the key, in the hash table that sits at +0x10
+ * of an object (its class is not known yet), or 0 when the key is absent. */
+typedef struct {
+    uint8_t   unknown_0x00[0x10];
+    HashTable table;             /* +0x10 */
+} TableOwner;
+_Static_assert(offsetof(TableOwner, table) == 0x10, "TableOwner layout");
+
+static uint32_t table_owner_get_value(uint32_t self, uint32_t key)
+{
+    return hash_get_value(&GUEST(const TableOwner, self)->table, key);
+}
+
+/* Thiscall, ret 4: ecx = the object; the one stack argument is a pointer to the key.
+ * The original reads the key through that pointer and then stores the key over the
+ * argument slot itself (its scratch for the key-by-reference call into hash_find):
+ * the store is kept here, so the caller's argument area matches. */
+void table_owner_glue_get_value(void)
+{
+    uint32_t key = GUEST_U32(guest_arg(0));
+    GUEST_U32(g_esp + 4u) = key;
+    g_eax = table_owner_get_value(g_ecx, key);
+    guest_return(4);
+}
+
+int table_owner_writes_get_value(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, 4);
+}
+
 int hash_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }

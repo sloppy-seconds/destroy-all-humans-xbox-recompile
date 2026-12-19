@@ -121,3 +121,71 @@ void rng_glue_next(void)
     g_eax = rng_step(GUEST(Rng, g_ecx));
     guest_return(0);
 }
+
+/* ------------------------------------------------- a random offset point */
+
+#define RNG_HALF_VA 0x00225C3Cu      /* 0.5f */
+
+/* The input: a base and a spread per axis (x, y, z). */
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    float    base[3];            /* +0x04, +0x08, +0x0C */
+    float    spread[3];          /* +0x10, +0x14, +0x18 */
+} OffsetSpec;
+_Static_assert(offsetof(OffsetSpec, base) == 0x04 && offsetof(OffsetSpec, spread) == 0x10,
+               "OffsetSpec layout");
+
+/* The output: a point at +0x18 and a dword at +0x28 that the routine zeroes. */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    float    point[3];           /* +0x18 */
+    uint8_t  unknown_0x24[4];
+    uint32_t cleared;            /* +0x28 */
+} OffsetPoint;
+_Static_assert(offsetof(OffsetPoint, point) == 0x18 && offsetof(OffsetPoint, cleared) == 0x28,
+               "OffsetPoint layout");
+
+/* 0x000AB910: each axis is base + 2 * (unit - 0.5) * spread, with the unit drawn
+ * from the generator in the order x, y, z. Every operation rounds as the x87
+ * does. The stores into `out` and the reads of `spec` happen in the original's
+ * order, so the two may overlap. Returns the state the last draw left, which
+ * the glue turns into the register residue. */
+static uint32_t random_offset_point(Rng *rng, OffsetPoint *out, const OffsetSpec *spec)
+{
+    const double half = *GUEST(const float, RNG_HALF_VA);
+    uint32_t last = 0;
+    for (int i = 0; i < 3; i++) {
+        double unit = rng_unit(rng);
+        last = rng->state;
+        double v = x87_mul(x87_sub(unit, half), (double)spec->spread[i]);
+        v = x87_add(v, v);
+        v = x87_add(v, (double)spec->base[i]);
+        out->point[i] = (float)v;
+        if (i == 2)
+            out->cleared = 0;
+    }
+    return last;
+}
+
+/* Thiscall, ret 4: ecx = the point, the stack arg = the spec. The generator at
+ * 0x00278A58 is the shared one, and the residue is the original's: ecx is
+ * kept, the next register holds the new state, the first holds the pre-rotation
+ * state shifted up 16. */
+void rng_glue_random_offset_point(void)
+{
+    Rng *rng = GUEST(Rng, 0x00278A58u);
+    OffsetPoint *out = GUEST(OffsetPoint, g_ecx);
+    const OffsetSpec *spec = GUEST(const OffsetSpec, guest_arg(0));
+    const uint32_t s = random_offset_point(rng, out, spec);
+    const uint32_t pre = (s >> 16) | (s << 16);
+    g_eax = pre << 16;
+    g_edx = s;
+    guest_return(4);
+}
+
+int rng_writes_offset_point(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + 0x18u, 12);
+    n = add_write_range(out, max, n, g_ecx + 0x28u, 4);
+    return add_write_range(out, max, n, 0x00278A58u, sizeof(Rng));   /* the generator the draws advance */   /* the generator the draws advance */
+}

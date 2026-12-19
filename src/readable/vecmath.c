@@ -1337,3 +1337,312 @@ void vecmath_glue_vec4_conjugate_over_length_sq(void)
 }
 
 int vecmath_writes_vec4_parts(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(Vec4Parts)); }
+
+/* ------------------------------------------------------------ fast atan2 */
+
+#define ATAN_EPS_VA      0x0023ABCCu   /* a float in the image, about 1.19e-7 */
+#define ATAN_C2_VA       0x0023ABD8u   /* the polynomial's first coefficient */
+#define ATAN_C4_VA       0x0023ABD4u   /* the polynomial's second coefficient */
+#define ATAN_PI_VA       0x0023ABD0u   /* pi */
+#define ATAN_HALF_PI_VA  0x00229E30u   /* pi / 2 */
+#define ATAN_ZERO_VA     0x00225C20u   /* 0.0 */
+
+/* 0x0017BAA0: atan2(y, x) in radians, the x87 way. With the smaller of |y|, |x|
+ * over the larger plus eps, t = min / (max + eps); q = t*t, c = C2*q, and the
+ * angle of t is w = (t - c) - C4*(q*t). w is taken from pi/2 when |y| > |x| (the
+ * ratio was |x|/|y|), then from pi when x < 0, then negated when y < 0. Every
+ * operation rounds to 24 bits (x87_*). The branches compare |y| with |x|, and x
+ * and y with 0. */
+static double fast_atan2(float y, float x)
+{
+    const double eps = *GUEST(const float, ATAN_EPS_VA);
+    const double c2 = *GUEST(const float, ATAN_C2_VA);
+    const double c4 = *GUEST(const float, ATAN_C4_VA);
+    const double zero = *GUEST(const float, ATAN_ZERO_VA);
+    const double ay = fabs(y), ax = fabs(x);
+    uint16_t cc = x87_compare(ay, ax);
+    const int y_not_greater = ((cc & X87_C0) != 0) != ((cc & X87_C3) != 0);
+    double t, q, c, w;
+
+    t = x87_div(y_not_greater ? ay : ax, x87_add(y_not_greater ? ax : ay, eps));
+    q = x87_mul(t, t);
+    c = x87_mul(c2, q);
+    w = x87_sub(x87_sub(t, c), x87_mul(x87_mul(q, t), c4));
+    if (!y_not_greater)
+        w = x87_sub(*GUEST(const float, ATAN_HALF_PI_VA), w);
+    cc = x87_compare(x, zero);
+    if (((cc & X87_C0) != 0) != ((cc & X87_C2) != 0))      /* x < 0 */
+        w = x87_sub(*GUEST(const float, ATAN_PI_VA), w);
+    cc = x87_compare(y, zero);
+    if (((cc & X87_C0) != 0) != ((cc & X87_C2) != 0))      /* y < 0 */
+        w = -w;
+    return w;
+}
+
+void vecmath_glue_fast_atan2(void)
+{
+    float y = STACK_FLOAT(0), x = STACK_FLOAT(1);
+    double r = fast_atan2(y, x);
+    uint16_t status;
+    /* eax: the original's last fnstsw leaves the status word of the y-against-0
+     * compare in ax (the result already on the stack); the upper half is kept. */
+    x87_compare_pushed(r, y, *GUEST(const float, ATAN_ZERO_VA), &status);
+    g_eax = (g_eax & 0xFFFF0000u) | status;
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+/* ---------------------------------------------------------------- spheres */
+
+#define SPHERE_COINCIDENT_VA 0x002276E8u   /* a float in the image: the squared distance taken as zero */
+#define SPHERE_HALF_VA       0x00225C3Cu   /* 0.5 */
+
+typedef struct {
+    Vec3  center;                /* +0x00 */
+    float radius;                /* +0x0C */
+} Sphere4;
+_Static_assert(sizeof(Sphere4) == 0x10, "Sphere4 layout");
+
+/* 0x000D7330: grow sphere `self` to hold `other`. d is the distance between the
+ * centres, d2 its square (x87). If d2 is not above the coincidence constant the
+ * radius becomes the larger of the two and the centre stays. Else, when self
+ * already holds other (r_self >= d + r_other, in x87) it is unchanged; when other
+ * holds self (r_other > r_self + d, in SSE) self becomes other; otherwise the
+ * radius is R = ((r_other + r_self) + d) * 0.5 and the centre moves
+ * (R - r_self) / d of the way towards other. The argument slot the original
+ * uses as scratch ends holding d2, d or R, whichever was stored last. Each
+ * comparison branches as the original's (NaN takes the same branch). */
+static void sphere_grow(Sphere4 *self, const Sphere4 *other, float *slot)
+{
+    const double coincident = *GUEST(const float, SPHERE_COINCIDENT_VA);
+    const double half = *GUEST(const float, SPHERE_HALF_VA);
+    Vec3 diff;
+    float d2, d, big, sum_sse, grown;
+
+    vec3_sub(&diff, &other->center, &self->center);
+    d2 = (float)vec3_length_sq(&diff);
+    *slot = d2;
+    if (!((double)d2 > coincident)) {
+        big = (self->radius > other->radius) ? self->radius : other->radius;
+        self->radius = big;
+        return;
+    }
+    d = (float)scalar_sqrt(d2);
+    *slot = d;
+    if (self->radius > x87_add(d, other->radius))
+        return;
+    sum_sse = self->radius + d;
+    if (other->radius > sum_sse) {
+        *self = *other;
+        return;
+    }
+    grown = (float)((other->radius + self->radius + d) * (float)half);
+    *slot = grown;
+    vec3_add_scaled(&self->center, &diff, (grown - self->radius) / d);
+    self->radius = grown;
+}
+
+/* Thiscall, ret 4: ecx = self; stack arg = the other sphere. eax on return is
+ * self (the original's `mov eax, esi`). The argument slot is written last, as the
+ * original's scratch store is. */
+void vecmath_glue_sphere_grow(void)
+{
+    uint32_t other = guest_arg(0);
+    float slot;
+    sphere_grow(GUEST(Sphere4, g_ecx), GUEST(const Sphere4, other), &slot);
+    *GUEST(float, g_esp + 4u) = slot;
+    g_eax = g_ecx;
+    guest_return(4);
+}
+
+int vecmath_writes_sphere_grow(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(Sphere4));
+    return add_write_range(out, max, n, g_esp + 4u, 4);
+}
+
+/* ---------------------------------------------------------- follow a node */
+
+#define FOLLOW_ENGINE_VA   0x00286768u  /* the engine singleton: +0x303C freezes */
+#define FOLLOW_FROZEN_OFF  0x303Cu
+#define FOLLOW_MSG_ID      0xFAEBB4DCu  /* the message this step acts on */
+#define FOLLOW_ONE_VA      0x00225C28u  /* 1.0f */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x20];
+    Vec3     position;           /* +0x20 */
+} FollowNode;
+_Static_assert(offsetof(FollowNode, position) == 0x20, "FollowNode layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t node;               /* +0x10  FollowNode *: the followed node */
+    uint8_t  unknown_0x14[0x40 - 0x14];
+    Vec3     velocity;           /* +0x40  (position - prev) / dt */
+    Vec3     prev;               /* +0x4C  the position at the last step */
+} FollowStep;
+_Static_assert(offsetof(FollowStep, velocity) == 0x40, "FollowStep layout");
+_Static_assert(offsetof(FollowStep, prev) == 0x4C, "FollowStep layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t id;                 /* +4 */
+    float    dt;                 /* +8 */
+} FollowMsg;
+_Static_assert(offsetof(FollowMsg, id) == 4 && offsetof(FollowMsg, dt) == 8, "FollowMsg layout");
+
+/* 0x0007B880: on the message FOLLOW_MSG_ID, while the engine is not frozen, the
+ * step's velocity becomes (node.position - prev) * (1 / dt) and prev takes the
+ * node's position. The original then calls 0x000C7E80, a bare return that
+ * takes one argument and does nothing, so there is nothing to call here. Returns the node's position, or NULL when the step
+ * did not run. */
+static const Vec3 *follow_step(FollowStep *s, const FollowMsg *m)
+{
+    const uint8_t frozen = *GUEST(const uint8_t, GUEST_U32(FOLLOW_ENGINE_VA) + FOLLOW_FROZEN_OFF);
+    if (frozen || m->id != FOLLOW_MSG_ID)
+        return NULL;
+    const Vec3 *pos = &GUEST(const FollowNode, s->node)->position;
+    const float inv = (float)x87_div(*GUEST(const float, FOLLOW_ONE_VA), (double)m->dt);
+    vec3_sub(&s->velocity, pos, &s->prev);
+    vec3_scale(&s->velocity, &s->velocity, inv);
+    s->prev = *pos;
+    return pos;
+}
+
+/* Thiscall, ret 4: ecx = the step, stack arg = the message. When the step runs,
+ * eax, ecx and edx end as the node's z, x and y bits (the original's residue);
+ * otherwise eax is the engine pointer and ecx the step, edx is kept. The
+ * argument is popped by the return (the 4). */
+void vecmath_glue_follow_step(void)
+{
+    const uint32_t self = g_ecx;
+    const Vec3 *pos = follow_step(GUEST(FollowStep, self), GUEST(const FollowMsg, guest_arg(0)));
+    if (pos) {
+        g_eax = float_bits(pos->z);
+        g_ecx = float_bits(pos->x);
+        g_edx = float_bits(pos->y);
+    } else {
+        g_eax = GUEST_U32(FOLLOW_ENGINE_VA);
+        g_ecx = self;
+    }
+    guest_return(4);
+}
+
+int vecmath_writes_follow_step(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 0x40u, 0x18);
+}
+
+/* ------------------------------------------------------------- ease toward */
+
+#define EASE_EPS_VA 0x00229E24u      /* 1e-4f: the "close enough" band */
+
+/* The branch tests read the condition codes through ah, as the original does:
+ * C0 is bit 0, C2 bit 2 and C3 bit 6 of ah. */
+#define AH_C0 0x01u
+#define AH_C2 0x04u
+#define AH_C3 0x40u
+
+/* 0x00053FF0 (stdcall, four float args: v, target, rate, dt). If v is within
+ * the band of target, the answer is target. Otherwise the step s = rate * dt is
+ * taken towards target: when target <= v, the answer is v - s unless that is
+ * still at or above target, then target; when target > v, the answer is v + s
+ * unless target is above it, then target. Every compare follows the x87's
+ * condition codes, unordered included. The x87 stack is left as it was. */
+static double ease_toward(float v, float target, float rate, float dt)
+{
+    const double eps = *GUEST(const float, EASE_EPS_VA);
+    const double d = scalar_abs((float)x87_sub((double)v, (double)target));
+    const uint16_t band = x87_compare(d, eps) >> 8;
+    /* jp: the compare was greater or unordered */
+    const uint32_t f = band & (AH_C0 | AH_C3);
+    const int jp = (f == 0 || f == (AH_C0 | AH_C3));
+    if (!jp)
+        return target;
+
+    const double s = x87_mul((double)rate, (double)dt);
+    const uint16_t c1 = x87_compare((double)target, (double)v) >> 8;
+    if (c1 & (AH_C0 | AH_C3)) {
+        /* target <= v, or unordered: the answer is v - s, unless target is below it */
+        const double t = x87_sub((double)v, s);
+        const uint16_t c2 = x87_compare((double)target, t) >> 8;
+        const uint32_t g = c2 & (AH_C0 | AH_C2);
+        const int jnp = (g == AH_C0 || g == AH_C2);   /* exactly one of C0, C2 */
+        return jnp ? t : target;
+    }
+    /* target > v: the answer is v + s, unless target is above it */
+    const double t = x87_add(s, (double)v);
+    const uint16_t c2 = x87_compare((double)target, t) >> 8;
+    return ((c2 & (AH_C0 | AH_C3)) == 0) ? t : target;
+}
+
+/* Stdcall, ret 0x10: the answer in ST0. The original's eax residue (the status
+ * word of its last compare) is not reproduced here. */
+void vecmath_glue_ease_toward(void)
+{
+    const float v = *GUEST(const float, g_esp + 4u);
+    const float target = *GUEST(const float, g_esp + 8u);
+    const float rate = *GUEST(const float, g_esp + 0xCu);
+    const float dt = *GUEST(const float, g_esp + 0x10u);
+    guest_return(0x10);
+    guest_return_st0(ease_toward(v, target, rate, dt));
+}
+
+/* ------------------------------------------------- a cross-and-dot pair */
+
+/* 0x0018CFB0 (stdcall, two Vec4 args a, b; the callee pops both). The original reads and
+ * writes through the pointers in a fixed order, so out may alias either input:
+ *   out.xyz = cross(b, a)                          (stored first)
+ *   out.xyz += (-a.w) * b.xyz                       (a.w, b read again)
+ *   out.xyz += b.w * a.xyz                          (b.w, a read again)
+ *   out.w   = ((p0 + p2) + (p1 + p3)), p = a * b    (a, b read again)
+ * Every operation is single precision. */
+static float quat_pair_dot(const Vec4 *a, const Vec4 *b)
+{
+    const Vec4 a2 = *a, b2 = *b;
+    const float p0 = a2.x * b2.x, p1 = a2.y * b2.y, p2 = a2.z * b2.z, p3 = a2.w * b2.w;
+    const float s0 = p0 + p2, s1 = p1 + p3;
+    return s0 + s1;
+}
+
+static void quat_cross_dot(Vec4 *out, const Vec4 *a, const Vec4 *b)
+{
+    const Vec4 a0 = *a, b0 = *b;
+    out->x = (b0.y * a0.z) - (b0.z * a0.y);
+    out->y = (b0.z * a0.x) - (b0.x * a0.z);
+    out->z = (b0.x * a0.y) - (b0.y * a0.x);
+    out->w = (b0.w * a0.w) - (b0.w * a0.w);
+
+    const float s = -a->w;
+    const Vec4 bb = *b;
+    out->x = out->x + (s * bb.x);
+    out->y = out->y + (s * bb.y);
+    out->z = out->z + (s * bb.z);
+
+    const Vec4 aa = *a;
+    const float bw = b->w;
+    out->x = out->x + (bw * aa.x);
+    out->y = out->y + (bw * aa.y);
+    out->z = out->z + (bw * aa.z);
+
+    out->w = quat_pair_dot(a, b);
+}
+
+/* Stdcall, ret 8. The residue is the original's: the first register holds out, the
+ * next the bits of out.w, the one after that the address of the local slot. */
+void vecmath_glue_quat_cross_dot(void)
+{
+    const uint32_t out = g_ecx;
+    const uint32_t a = guest_arg(0), b = guest_arg(1);
+    quat_cross_dot(GUEST(Vec4, out), GUEST(const Vec4, a), GUEST(const Vec4, b));
+    /* the local slot: ((entry esp - 4) & ~15) - 4 */
+    const uint32_t slot = ((g_esp - 4u) & ~0xFu) - 4u;
+    g_edx = GUEST_U32(out + 0xCu);
+    g_eax = slot;
+    guest_return(8);
+}
+
+int vecmath_writes_quat_cross_dot(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Vec4));   /* not the local below esp: dead once it returns */
+}

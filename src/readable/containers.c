@@ -740,6 +740,52 @@ int containers_writes_make_room(GuestRange *out, int max)
     return k;
 }
 
+/* 0x00110360: append one dword to a DwordArray. The array grows by one element
+ * at its end (dword_array_make_room, a gap of one element at the old end), and
+ * the new last slot takes `value`. A slot whose address is 0 is skipped -- the
+ * placement-construct check, kept. Returns the address of the new slot.
+ * The make_room "rest" count goes to a host local: it is scratch in the original,
+ * a stack slot nothing reads after the call. */
+static uint32_t dword_array_append(uint32_t self, uint32_t value)
+{
+    DwordArrayC *a = GUEST(DwordArrayC, self);
+    uint32_t old_count = (uint32_t)a->count;
+    uint32_t end = a->data + old_count * (uint32_t)sizeof(uint32_t);
+    uint32_t slot, rest;
+
+    /* the gap is end + 4 - end = one element */
+    dword_array_make_room(self, end + (uint32_t)sizeof(uint32_t), end, &rest);
+    slot = a->data + old_count * (uint32_t)sizeof(uint32_t);
+    if (slot != 0)
+        *GUEST(uint32_t, slot) = value;
+    return slot;
+}
+
+/* Thiscall, ret 8: ecx = the array; stack arg 0 = the address to store the new
+ * slot's address into, arg 1 = the value. eax on return is arg 0 (the original's
+ * last load before its pops), kept. */
+void containers_glue_dword_array_append(void)
+{
+    uint32_t out = guest_arg(0);
+    uint32_t slot = dword_array_append(g_ecx, guest_arg(1));
+    GUEST_U32(out) = slot;
+    g_eax = out;
+    guest_return(8);
+}
+
+/* The make_room gap is always empty (its tail move is zero: the position is the
+ * old end), so the writes are the count, the new slot, and the out address. */
+int containers_writes_dword_array_append(GuestRange *out, int max)
+{
+    DwordArrayC *a = GUEST(DwordArrayC, g_ecx);
+    uint32_t slot = a->data + (uint32_t)a->count * (uint32_t)sizeof(uint32_t);
+    int n = add_write_range(out, max, 0, g_ecx + 4, 4);
+    n = add_write_range(out, max, n, guest_arg(0), 4);
+    if (slot != 0)
+        n = add_write_range(out, max, n, slot, 4);
+    return n;
+}
+
 /* ------------------------------------------------- batch 14: lookups */
 
 /* An attribute table: {key, value} entries at +0x30, count at +0x34. */

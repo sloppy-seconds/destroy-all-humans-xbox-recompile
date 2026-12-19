@@ -622,3 +622,56 @@ void timing_glue_counter_28_next(void)
 }
 
 int timing_writes_ecx_28_1(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x28u, 1); }
+
+/* ------------------------------------------------------- an activity stamp */
+
+#define FN_ANY_ACTIVE 0x0009D6B0u    /* leaves.c: is anything active, for this */
+
+/* The object an activity stamp points at: its flag byte at +0x34. */
+typedef struct {
+    uint8_t  unknown_0x00[0x34];
+    uint8_t  flag;               /* +0x34 */
+} StampSource;
+_Static_assert(offsetof(StampSource, flag) == 0x34, "StampSource layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x58];
+    uint32_t attached;           /* +0x58  StampSource *, may be 0 */
+    uint8_t  unknown_0x5C[0x1C4 - 0x5C];
+    float    stamp;              /* +0x1C4 the world's now at the last stamp */
+} ActivityStamp;
+_Static_assert(offsetof(ActivityStamp, attached) == 0x58, "ActivityStamp layout");
+_Static_assert(offsetof(ActivityStamp, stamp) == 0x1C4, "ActivityStamp layout");
+
+/* 0x0009E0A0: the time of the last activity. The stamp is taken from the world's
+ * clock when anything is active (FN_ANY_ACTIVE) or the attached object's flag
+ * is set; otherwise the old stamp stands. Returns the stamp. *stamped says whether
+ * this call took it. */
+static float activity_stamp_get(uint32_t self, bool *stamped)
+{
+    ActivityStamp *s = GUEST(ActivityStamp, self);
+    bool take = (uint8_t)guest_thiscall(FN_ANY_ACTIVE, self, 0, NULL) != 0;
+    if (!take && s->attached)
+        take = GUEST(const StampSource, s->attached)->flag != 0;
+    if (take)
+        s->stamp = world()->now;
+    *stamped = take;
+    return s->stamp;
+}
+
+/* Thiscall, no arguments, ret 0. eax on return is the world pointer when the stamp
+ * was taken, else the attached pointer (the original's residue, kept). */
+void timing_glue_activity_stamp_get(void)
+{
+    uint32_t self = g_ecx;
+    bool stamped;
+    float t = activity_stamp_get(self, &stamped);
+    g_eax = stamped ? world_va() : GUEST_U32(self + 0x58u);
+    guest_return(0);
+    guest_return_st0((double)t);
+}
+
+int timing_writes_activity_stamp(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 0x1C4u, 4);
+}

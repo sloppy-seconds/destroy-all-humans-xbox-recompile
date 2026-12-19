@@ -99,6 +99,49 @@ int objects_writes_arg0_byte(GuestRange *out, int max)
     return 1;
 }
 
+/* 0x0012CFE0: the vector of the source at this+0x20, copied to *out: the source's
+ * holder vector (holder +0x3C, vector at its +0x40) when the source's attachment
+ * flag is set, else the default vector at 0x00278BEC (three floats in the image). */
+#define DEFAULT_VEC3_VA 0x00278BECu
+
+typedef struct { float x, y, z; } Vec3;
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t source; } VectorUser;      /* +0x20 */
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t holder; uint8_t unknown_0x40[4]; uint32_t attached; } VectorSource;
+typedef struct { uint8_t unknown_0x00[0x40]; Vec3 vec; } VectorHolder;          /* +0x40 */
+_Static_assert(offsetof(VectorUser, source) == 0x20, "VectorUser layout");
+_Static_assert(offsetof(VectorSource, holder) == 0x3C, "VectorSource layout");
+_Static_assert(offsetof(VectorSource, attached) == 0x44, "VectorSource layout");
+_Static_assert(offsetof(VectorHolder, vec) == 0x40, "VectorHolder layout");
+
+static void source_vector_or_default(uint32_t self, Vec3 *out)
+{
+    uint32_t source = GUEST(const VectorUser, self)->source;
+    if (attached_byte_29(GUEST(const HasAttachment, source))) {
+        const Vec3 *v = &GUEST(const VectorHolder, GUEST(const VectorSource, source)->holder)->vec;
+        *out = *v;
+    } else {
+        const float *d = GUEST(const float, DEFAULT_VEC3_VA);
+        out->x = d[0];
+        out->y = d[1];
+        out->z = d[2];
+    }
+}
+
+/* Thiscall, ret 4: ecx = the user; one stack argument, the output vector. eax on
+ * return is that output pointer. */
+void objects_glue_source_vector_or_default(void)
+{
+    uint32_t out = guest_arg(0);
+    source_vector_or_default(g_ecx, GUEST(Vec3, out));
+    g_eax = out;
+    guest_return(4);
+}
+
+int objects_writes_vec3_arg0(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(Vec3));
+}
+
 /* 0x000817C0: field +0x48 of the object at +0x130. */
 typedef struct { uint8_t unknown_0x00[0x48]; uint32_t field_0x48; } Linked130;
 typedef struct { uint8_t unknown_0x00[0x130]; uint32_t linked; } HasLinked130;      /* +0x130 */
@@ -972,6 +1015,27 @@ void objects_glue_quad_buffer_add_1colour(void)
     uint32_t c[4] = { guest_arg(2), guest_arg(2), guest_arg(2), guest_arg(2) };
     g_eax = quad_buffer_add(g_ecx, g_edx, guest_arg(0), guest_arg(1), c, guest_arg(3));
     guest_return(0x10);
+}
+
+/* 0x000B0DB0: set the global alpha scale that quad_buffer_add multiplies each
+ * vertex alpha by (the float at QUAD_ALPHA_SCALE). */
+static void quad_alpha_scale_set(float scale) { *GUEST(float, QUAD_ALPHA_SCALE) = scale; }
+
+/* Stdcall, ret 4: one stack argument, the float's bits. eax on return is that
+ * argument (the original's `mov eax, [esp + 4]`), kept. */
+void objects_glue_quad_alpha_scale_set(void)
+{
+    uint32_t bits = guest_arg(0);
+    float scale;
+    memcpy(&scale, &bits, 4);
+    quad_alpha_scale_set(scale);
+    g_eax = bits;
+    guest_return(4);
+}
+
+int objects_writes_quad_alpha_scale(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, QUAD_ALPHA_SCALE, 4);
 }
 
 /* ------------------------------------------- batch 20: keyframe curves */

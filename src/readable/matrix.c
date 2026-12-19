@@ -153,6 +153,42 @@ void matrix_glue_multiply_transposed(void)
     guest_return(4);
 }
 
+/* 0x000D5FD0: M = the rotation of q with each row i scaled by scale[i], and the
+ * translation row set to pos. quat_to_mat4 first, then the stores one float at a
+ * time in the original's order (column 0, then 1, then 2): scale and pos are read
+ * through their pointers as it goes, so an overlap with M gives the same result. */
+static void mat4_from_quat_scale_pos(Mat4 *M, const Quat *q, const Vec3 *scale, const Vec3 *pos)
+{
+    quat_to_mat4(M, q);
+    M->m[0][0] *= scale->x;
+    M->m[1][0] *= scale->y;
+    M->m[2][0] *= scale->z;
+    M->m[3][0] = pos->x;
+    M->m[0][1] *= scale->x;
+    M->m[1][1] *= scale->y;
+    M->m[2][1] *= scale->z;
+    M->m[3][1] = pos->y;
+    M->m[0][2] *= scale->x;
+    M->m[1][2] *= scale->y;
+    M->m[2][2] *= scale->z;
+    M->m[3][2] = pos->z;
+    M->m[0][3] = 0.0f;
+    M->m[1][3] = 0.0f;
+    M->m[2][3] = 0.0f;
+    M->m[3][3] = 1.0f;
+}
+
+/* Thiscall, ret 12: ecx = M; stack args: pos, q, scale. eax on return is the z word
+ * of pos, which the original loads on its way to m[3][2] -- kept as residue. */
+void matrix_glue_from_quat_scale_pos(void)
+{
+    uint32_t pos = guest_arg(0);
+    mat4_from_quat_scale_pos(GUEST(Mat4, g_ecx), GUEST(Quat, guest_arg(1)),
+                             GUEST(Vec3, guest_arg(2)), GUEST(Vec3, pos));
+    g_eax = GUEST_U32(pos + offsetof(Vec3, z));
+    guest_return(12);
+}
+
 int matrix_writes_vec3(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 12; return 1; }
 int matrix_writes_mat4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 64; return 1; }
 
