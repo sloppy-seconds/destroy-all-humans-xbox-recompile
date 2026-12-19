@@ -3161,3 +3161,64 @@ void objects_glue_object_check_gate(void)
     }
     guest_return(0);
 }
+
+/* ---------------------------------------------------------------- tracked position */
+
+/* 0x00135A10 (loads this's +0x18 and jumps to 0x0012D050): the world position of the body
+ * an object tracks. When that body has its attached byte set the position is the
+ * translation row of its transform; otherwise the zero vector (0x00278BEC, filled in at
+ * run time). Written to *out. Returns out. */
+#define ZERO_VECTOR_VA 0x00278BECu
+
+typedef struct { float x, y, z; } PositionOut;
+typedef struct {
+    uint8_t unknown_0x00[0x40];
+    PositionOut translation;     /* +0x40 */
+} PlacedTransform;
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t transform;          /* +0x3C  PlacedTransform * */
+    uint32_t unknown_0x40;
+    uint32_t attached;           /* +0x44 */
+} TrackedBody;
+typedef struct {
+    uint8_t  unknown_0x00[0x20];
+    uint32_t body;               /* +0x20  TrackedBody * */
+} BodyTracker;
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t tracker;            /* +0x18  BodyTracker * */
+} HasBodyTracker;
+_Static_assert(offsetof(TrackedBody, transform) == 0x3C, "TrackedBody layout");
+_Static_assert(offsetof(TrackedBody, attached) == 0x44, "TrackedBody layout");
+_Static_assert(offsetof(PlacedTransform, translation) == 0x40, "PlacedTransform layout");
+_Static_assert(offsetof(BodyTracker, body) == 0x20, "BodyTracker layout");
+_Static_assert(offsetof(HasBodyTracker, tracker) == 0x18, "HasBodyTracker layout");
+
+static void tracker_position(const BodyTracker *tracker, PositionOut *out)
+{
+    const TrackedBody *body = GUEST(const TrackedBody, tracker->body);
+    if (attached_byte_29((const HasAttachment *)body))
+        *out = GUEST(const PlacedTransform, body->transform)->translation;
+    else
+        *out = *GUEST(const PositionOut, ZERO_VECTOR_VA);
+}
+
+static uint32_t has_tracker_position(const HasBodyTracker *self, uint32_t out)
+{
+    tracker_position(GUEST(const BodyTracker, self->tracker), GUEST(PositionOut, out));
+    return out;
+}
+
+/* thiscall, the output vector as the argument; ret 4; eax = out */
+void objects_glue_has_tracker_position(void)
+{
+    uint32_t self = g_ecx;
+    g_eax = has_tracker_position(GUEST(const HasBodyTracker, self), guest_arg(0));
+    guest_return(4);
+}
+
+int objects_writes_arg0_vec3_position(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(PositionOut));
+}

@@ -209,3 +209,21 @@ int memstr_writes_format_into(GuestRange *out, int max)
     uint32_t dst = guest_arg(0), size = guest_arg(1);
     return size ? add_write_range(out, max, 0, dst, size) : add_write_range(out, max, 0, dst - 1u, 1);
 }
+
+/* 0x000D5270: compare two strings ignoring case (the C runtime's stricmp): zero when
+ * equal, otherwise the difference of the first differing lowercased characters. */
+#define CRT_STRICMP_VA 0x0013A829u
+
+static uint32_t str_compare_no_case(uint32_t a, uint32_t b)
+{
+    uint32_t args[2] = { a, b };
+    return guest_thiscall(CRT_STRICMP_VA, a, 2, args);
+}
+
+/* fastcall-like: ecx = first string, edx = second; plain ret; eax = the difference */
+void memstr_glue_str_compare_no_case(void)
+{
+    uint32_t a = g_ecx, b = g_edx;
+    g_eax = str_compare_no_case(a, b);
+    guest_return(0);
+}

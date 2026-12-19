@@ -777,3 +777,40 @@ int hash_writes_probe_table_remove_masked(GuestRange *out, int max)
 {
     return probe_table_ranges(out, max, g_ecx, 3);
 }
+
+/* ---------------------------------------------------------------- erase through a (table, key) pair */
+
+/* 0x0011CC90: a small record holds a counted table's owner and a key; erase that key from
+ * that table (counted_table_erase). Returns what the erase returns. */
+typedef struct {
+    uint32_t table_owner;       /* +0x00  CountedTableOwner * */
+    uint32_t key;               /* +0x04 */
+} TableKeyPair;
+_Static_assert(offsetof(TableKeyPair, key) == 0x04, "TableKeyPair layout");
+
+static uint32_t table_key_pair_erase(const TableKeyPair *pair)
+{
+    return counted_table_erase(pair->table_owner, pair->key);
+}
+
+/* thiscall, no arguments; plain ret; eax = the erase's result. The pair is read before
+ * anything is called out. */
+void hash_glue_table_key_pair_erase(void)
+{
+    g_eax = table_key_pair_erase(GUEST(const TableKeyPair, g_ecx));
+    guest_return(0);
+}
+
+/* what counted_table_erase writes (see hash_writes_counted_table_erase), for this pair */
+int hash_writes_table_key_pair_erase(GuestRange *out, int max)
+{
+    const TableKeyPair *pair = GUEST(const TableKeyPair, g_ecx);
+    const CountedHashTable *t = &GUEST(const CountedTableOwner, pair->table_owner)->table;
+    uint32_t used_va = pair->table_owner
+                       + (uint32_t)(offsetof(CountedTableOwner, table) + offsetof(CountedHashTable, used));
+    int32_t slot = counted_table_slot_of(t, pair->key);
+    int n = add_write_range(out, max, 0, used_va, sizeof t->used);
+    if (slot < 0 || slot > t->mask)
+        return -1;                       /* an absent key: the release goes off the table */
+    return add_write_range(out, max, n, t->states, sizeof(uint32_t) * ((uint32_t)t->mask + 1u));
+}

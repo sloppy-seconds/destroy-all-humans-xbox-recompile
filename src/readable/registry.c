@@ -128,6 +128,8 @@ void sub_000C8490(void); void vecmath_glue_box_mass_properties(void); int vecmat
 void sub_000F8950(void); void small_glue_scaled_by_285d58(void);
 void sub_000F8960(void); void small_glue_scaled_by_285d5c(void);
 void sub_00136220(void); void containers_glue_string_class_mask(void);
+void sub_00132060(void); void containers_glue_holder_string_class_mask(void);
+void sub_00133E80(void); void containers_glue_wrapped_node_attribute_4(void);
 void sub_00181040(void); void small_glue_set_vtable_230c9c(void); int small_writes_set_vtable_230c9c(GuestRange *, int);
 void sub_000809D0(void); void containers_glue_record_table_value(void);
 void sub_0001E3A0(void); void small_glue_dword_pair_set(void); int small_writes_dword_pair(GuestRange *, int);
@@ -825,7 +827,16 @@ void vecmath_glue_vec3_max(void);
 void vecmath_glue_vec3_clamp(void);
 void vecmath_glue_mat4_set_identity(void);
 void sub_000D52F0(void); void memstr_glue_str_find_char(void);
+void sub_00035010(void); void geometry_glue_angle_owner_set_wrapped(void); int geometry_writes_angle_owner_set_wrapped(GuestRange *, int);
+void sub_00135A10(void); void objects_glue_has_tracker_position(void); int objects_writes_arg0_vec3_position(GuestRange *, int);
+void sub_000C0820(void); void classes_glue_init_with_two_zero_rows(void); int classes_writes_init_with_two_zero_rows(GuestRange *, int);
+void sub_00184260(void); void classes_glue_init_with_identity_rows(void); int classes_writes_init_with_identity_rows(GuestRange *, int);
+void sub_0004C280(void); void geometry_glue_angle_minus_base(void);
+void sub_00020950(void); void classes_glue_construct_2275fc(void);
+void sub_00029990(void); void classes_glue_construct_22803c(void);
 void memstr_glue_fill(void);
+void sub_000DF0B0(void); void lists_glue_named_pool_add(void); int lists_writes_named_pool_add(GuestRange *, int);
+void sub_000D5270(void); void memstr_glue_str_compare_no_case(void);
 void memstr_glue_copy(void);
 void memstr_glue_length(void);
 void memstr_glue_str_copy(void);
@@ -1987,6 +1998,7 @@ void sub_0010DCC0(void); void vertex_glue_format_set_one(void); int vertex_write
 void sub_000E6340(void); void handles_glue_handle_object_span(void); int handles_writes_handle_object_span(GuestRange *, int);
 void sub_000C83B0(void); void matrix_glue_solid_properties_block_reset(void); int matrix_writes_solid_properties_block_reset(GuestRange *, int);
 void sub_001139E0(void); void hash_glue_counted_table_erase(void); int hash_writes_counted_table_erase(GuestRange *, int);
+void sub_0011CC90(void); void hash_glue_table_key_pair_erase(void); int hash_writes_table_key_pair_erase(GuestRange *, int);
 void sub_000E2680(void); void lists_glue_link_tree_fix(void); int lists_writes_link_tree_fix(GuestRange *, int);
 void sub_00021E10(void); void objects_glue_node_group_set_flag20(void); int objects_writes_node_group_set_flag20(GuestRange *, int);
 void sub_00115D00(void); void hash_glue_value_full_probe(void); int hash_writes_none(GuestRange *, int);
@@ -2090,8 +2102,19 @@ void sub_000E25B0(void); void objects_glue_tree_preorder_next(void); int objects
 void sub_0006E240(void); void small_glue_name_classify(void); int small_writes_name_classify(GuestRange *, int);
 
 static const ReadableRoutine k_routines[] = {
+    { 0x000D5270u, "str_compare_no_case", sub_000D5270, memstr_glue_str_compare_no_case, RET_INT, small_writes_none },
+    { 0x000DF0B0u, "named_pool_add", sub_000DF0B0, lists_glue_named_pool_add, RET_INT, lists_writes_named_pool_add },
+    { 0x00035010u, "angle_owner_set_wrapped", sub_00035010, geometry_glue_angle_owner_set_wrapped, RET_INT, geometry_writes_angle_owner_set_wrapped },
+    { 0x00135A10u, "has_tracker_position", sub_00135A10, objects_glue_has_tracker_position, RET_INT, objects_writes_arg0_vec3_position },
+    { 0x000C0820u, "init_with_two_zero_rows", sub_000C0820, classes_glue_init_with_two_zero_rows, RET_INT, classes_writes_init_with_two_zero_rows },
+    { 0x00184260u, "init_with_identity_rows", sub_00184260, classes_glue_init_with_identity_rows, RET_INT, classes_writes_init_with_identity_rows },
+    { 0x0004C280u, "angle_minus_base", sub_0004C280, geometry_glue_angle_minus_base, RET_ST0, small_writes_none },
+    { 0x00020950u, "construct_2275fc", sub_00020950, classes_glue_construct_2275fc, RET_INT, classes_writes_construct_226e60 },
+    { 0x00029990u, "construct_22803c", sub_00029990, classes_glue_construct_22803c, RET_INT, classes_writes_construct_226e60 },
     { 0x000D54A0u, "string_crc",         sub_000D54A0, strcrc_glue,             RET_INT,  strcrc_writes },
     { 0x00136220u, "string_class_mask", sub_00136220, containers_glue_string_class_mask, RET_INT, small_writes_none },
+    { 0x00132060u, "holder_string_class_mask", sub_00132060, containers_glue_holder_string_class_mask, RET_INT, small_writes_none },
+    { 0x00133E80u, "wrapped_node_attribute_4", sub_00133E80, containers_glue_wrapped_node_attribute_4, RET_INT, small_writes_none },
     { 0x00181040u, "set_vtable_230c9c", sub_00181040, small_glue_set_vtable_230c9c, RET_VOID, small_writes_set_vtable_230c9c },
     { 0x000809D0u, "record_table_value", sub_000809D0, containers_glue_record_table_value, RET_INT, small_writes_none },
     { 0x0001E3A0u, "dword_pair_set", sub_0001E3A0, small_glue_dword_pair_set, RET_INT, small_writes_dword_pair },
@@ -2998,6 +3021,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000E6340u, "handle_object_span", sub_000E6340, handles_glue_handle_object_span, RET_INT, handles_writes_handle_object_span },
     { 0x000C83B0u, "solid_properties_block_reset", sub_000C83B0, matrix_glue_solid_properties_block_reset, RET_INT, matrix_writes_solid_properties_block_reset },
     { 0x001139E0u, "counted_table_erase", sub_001139E0, hash_glue_counted_table_erase, RET_INT, hash_writes_counted_table_erase },
+    { 0x0011CC90u, "table_key_pair_erase", sub_0011CC90, hash_glue_table_key_pair_erase, RET_INT, hash_writes_table_key_pair_erase },
     { 0x000E2680u, "link_tree_fix", sub_000E2680, lists_glue_link_tree_fix, RET_INT, lists_writes_link_tree_fix },
     { 0x00021E10u, "node_group_set_flag20", sub_00021E10, objects_glue_node_group_set_flag20, RET_INT, objects_writes_node_group_set_flag20 },
     { 0x00115D00u, "hash_value_full_probe", sub_00115D00, hash_glue_value_full_probe, RET_INT, hash_writes_none },

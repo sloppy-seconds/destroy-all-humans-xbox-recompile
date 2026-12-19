@@ -1793,3 +1793,63 @@ int geometry_writes_angle_tween_step(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx, 2u * sizeof(float));
     return add_write_range(out, max, n, g_esp + 4u, sizeof(AngleTweenArgs));
 }
+
+/* 0x00035010 (a jump to 0x00032990): wrap an angle with wrap_21380 and keep the result
+ * as this object's angle. */
+#define WRAP_ANGLE_VA 0x00021380u
+
+typedef struct {
+    uint8_t unknown_0x00[0x28];
+    float   angle;              /* +0x28 */
+} AngleOwner;
+_Static_assert(offsetof(AngleOwner, angle) == 0x28, "AngleOwner layout");
+
+static void angle_owner_set_wrapped(uint32_t self, uint32_t angle_bits)
+{
+    guest_thiscall(WRAP_ANGLE_VA, self, 1, &angle_bits);
+    GUEST(AngleOwner, self)->angle = (float)guest_pop_st0();
+}
+
+/* thiscall, the angle's bits as the argument; ret 4. eax is what the wrap leaves (the
+ * argument's high half, the compare's status word below), so it is set to the argument
+ * as the original did before the wrap runs. */
+void geometry_glue_angle_owner_set_wrapped(void)
+{
+    uint32_t self = g_ecx, angle_bits = guest_arg(0);
+    g_eax = angle_bits;
+    angle_owner_set_wrapped(self, angle_bits);
+    guest_return(4);
+}
+
+int geometry_writes_angle_owner_set_wrapped(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(AngleOwner, angle), sizeof(float));
+}
+
+/* 0x0004C280: an angle offset: the value 0x0007B770 gives for this object (zero, or an
+ * arcsine-based angle of a value held by the object's +0x10 sub-object) minus the float
+ * kept at +0x1D4. x87, rounded. Returns it in ST0. */
+#define ANGLE_OF_OBJECT_VA 0x0007B770u
+
+typedef struct {
+    uint8_t unknown_0x00[0x1D4];
+    float   angle_base;         /* +0x1D4 */
+} HasAngleBase;
+_Static_assert(offsetof(HasAngleBase, angle_base) == 0x1D4, "HasAngleBase layout");
+
+static double angle_minus_base(uint32_t self)
+{
+    float base = GUEST(const HasAngleBase, self)->angle_base;
+    double angle;
+    guest_thiscall(ANGLE_OF_OBJECT_VA, self, 0, NULL);
+    angle = guest_pop_st0();
+    return x87_sub(angle, base);
+}
+
+void geometry_glue_angle_minus_base(void)
+{
+    uint32_t self = g_ecx;
+    double r = angle_minus_base(self);
+    guest_return(0);
+    guest_return_st0(r);
+}

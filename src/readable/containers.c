@@ -13,6 +13,7 @@
 #include "readable.h"
 #include "types/slot_pool.h"
 #include "types/resources.h"
+#include "types/globals.h"
 #include <stdbool.h>
 #include <string.h>
 
@@ -2670,6 +2671,36 @@ void containers_glue_string_class_mask(void)
 {
     g_eax = string_class_mask(GUEST(const CharClassOwner, g_ecx), guest_arg(0));
     guest_return(4);
+}
+
+/* 0x00132060: string_class_mask with the character table owner taken from the object
+ * the global at 0x00286884 points to (its +0x0C); the string is this routine's own
+ * `this`. Returns the mask. */
+static uint32_t holder_string_class_mask(uint32_t string_va)
+{
+    const LayerOwner *holder = GUEST(const LayerOwner, GUEST_U32(LAYER_OWNER_VA));
+    return string_class_mask(GUEST(const CharClassOwner, holder->field_0x0C), string_va);
+}
+
+/* thiscall-like: ecx = the string, no stack arguments; plain ret; eax = the mask */
+void containers_glue_holder_string_class_mask(void)
+{
+    uint32_t string_va = g_ecx;
+    g_eax = holder_string_class_mask(string_va);
+    guest_return(0);
+}
+
+/* 0x00133E80: node_attribute_4 on this node (a forward). */
+static uint32_t wrapped_node_attribute_4(const AttrNode *self)
+{
+    return node_attribute_4(self);
+}
+
+void containers_glue_wrapped_node_attribute_4(void)
+{
+    uint32_t self = g_ecx;
+    g_eax = wrapped_node_attribute_4(GUEST(AttrNode, self));
+    guest_return(0);
 }
 
 /* ---------------------------------------------------------------- keyed value lookup */

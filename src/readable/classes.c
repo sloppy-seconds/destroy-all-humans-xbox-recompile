@@ -2389,3 +2389,100 @@ int classes_writes_construct_23291c(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(Object23291C));
 }
+
+/* ---------------------------------------------------------------- init plus matrix rows */
+
+/* 0x000C0820: the 0x000C36D0 initialisation (through 0x000C6FD0), then two rows of four
+ * floats at +0x20 cleared to zero. Returns the object. */
+typedef struct {
+    InitC36D0 base;              /* +0x00 */
+    uint8_t   unknown_0x18[8];
+    float     rows[2][4];        /* +0x20 */
+} InitWithTwoZeroRows;
+_Static_assert(offsetof(InitWithTwoZeroRows, rows) == 0x20, "InitWithTwoZeroRows layout");
+
+static void init_with_two_zero_rows(InitWithTwoZeroRows *o)
+{
+    init_c36d0(&o->base);
+    memset(o->rows, 0, sizeof o->rows);
+}
+
+void classes_glue_init_with_two_zero_rows(void)
+{
+    uint32_t self = g_ecx;
+    init_with_two_zero_rows(GUEST(InitWithTwoZeroRows, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_init_with_two_zero_rows(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(InitWithTwoZeroRows));
+}
+
+/* 0x00184260 (through 0x00185290): the same initialisation, then four rows at +0x20: the
+ * first three the rows of a 3x3 identity (a 1.0 on the diagonal), the fourth zero.
+ * Returns the object. */
+typedef struct {
+    InitC36D0 base;              /* +0x00 */
+    uint8_t   unknown_0x18[8];
+    float     rows[4][4];        /* +0x20 */
+} InitWithIdentityRows;
+_Static_assert(offsetof(InitWithIdentityRows, rows) == 0x20, "InitWithIdentityRows layout");
+
+static void init_with_identity_rows(InitWithIdentityRows *o)
+{
+    init_c36d0(&o->base);
+    memset(o->rows, 0, sizeof o->rows);
+    for (int i = 0; i < 3; i++)
+        o->rows[i][i] = *GUEST(const float, GAME_FLOAT_1_VA);
+}
+
+void classes_glue_init_with_identity_rows(void)
+{
+    uint32_t self = g_ecx;
+    init_with_identity_rows(GUEST(InitWithIdentityRows, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_init_with_identity_rows(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(InitWithIdentityRows));
+}
+
+/* ---------------------------------------------------------------- constructors on the 0x00226E60 base */
+
+/* 0x00020950 and 0x00029990: two classes that build the 0x00226E60 base (construct_226e60)
+ * and then replace its vtable: 0x002275FC and 0x0022803C. Both return this. */
+#define VTABLE_2275FC 0x002275FCu
+#define VTABLE_22803C 0x0022803Cu
+
+static void construct_2275fc(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_226e60(d, self, owner);
+    d->vtable = VTABLE_2275FC;
+}
+
+static void construct_22803c(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_226e60(d, self, owner);
+    d->vtable = VTABLE_22803C;
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_2275fc(void)
+{
+    uint32_t self = g_ecx;
+    construct_2275fc(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+void classes_glue_construct_22803c(void)
+{
+    uint32_t self = g_ecx;
+    construct_22803c(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}

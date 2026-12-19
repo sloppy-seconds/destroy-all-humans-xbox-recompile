@@ -2464,3 +2464,106 @@ int lists_writes_release_object_by_name(GuestRange *out, int max)
         return 0;
     return release_ranges(out, max, pool, g_edx, next_offset);
 }
+
+/* ---------------------------------------------------------------- named pool: add an entry */
+
+/* 0x000DF0B0 (forwarding to 0x000DEF90): a pool of named entries, with a free list of
+ * slots and a ring of links in use. Adding takes the next free slot, builds the entry in
+ * it from (name, two values) and links it at the end of the ring. Returns the entry, or 0
+ * when the pool is full. */
+#define NAMED_ENTRY_CONSTRUCT_VA 0x000DEC80u
+#define CRT_STRICMP_FOR_POOL_VA  0x0013A829u
+
+typedef struct {
+    uint32_t next;               /* +0x00 */
+    uint32_t prev;               /* +0x04 */
+    uint32_t entry;              /* +0x08  the NamedEntry this link belongs to */
+} PoolLink;
+
+typedef struct {
+    uint32_t first;              /* +0x00  PoolLink *, or the ring itself when empty */
+    uint32_t last;               /* +0x04 */
+    uint32_t unknown_0x08;
+    uint32_t link_offset;        /* +0x0C  where a link sits inside an entry */
+    uint32_t count;              /* +0x10 */
+} PoolRing;
+
+typedef struct {
+    uint32_t vtable;             /* +0x000 */
+    uint32_t unknown_0x04;
+    char     name[0x104];        /* +0x008 */
+    uint32_t value_a;            /* +0x10C */
+    uint32_t value_b;            /* +0x110 */
+    uint8_t  unknown_0x114[0x24];/* +0x114  a sub-object, a -1, a zero, the entry's own ring head */
+} NamedEntry;
+_Static_assert(sizeof(NamedEntry) == 0x138, "NamedEntry layout (the constructor's extent)");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t used;               /* +0x14 */
+    uint32_t capacity;           /* +0x18 */
+    uint8_t  unknown_0x1C[0x0C];
+    uint32_t free_slot;          /* +0x28  first free slot; a free slot's first word links to the next */
+    uint8_t  unknown_0x2C[0x1380];
+    PoolRing ring;               /* +0x13AC */
+} NamedPool;
+_Static_assert(offsetof(NamedPool, free_slot) == 0x28, "NamedPool layout");
+_Static_assert(offsetof(NamedPool, ring) == 0x13AC, "NamedPool layout");
+
+static uint32_t named_pool_add(uint32_t self, uint32_t name, uint32_t value_a, uint32_t value_b)
+{
+    NamedPool *pool = GUEST(NamedPool, self);
+    uint32_t ring_va = self + (uint32_t)offsetof(NamedPool, ring);
+    uint32_t slot, entry, link_va, last;
+
+    /* a lookup of the name against every entry whose result is not used (kept) */
+    for (uint32_t link = pool->ring.first; link != ring_va; link = GUEST(PoolLink, link)->next) {
+        uint32_t args[2] = { name, GUEST(PoolLink, link)->entry + (uint32_t)offsetof(NamedEntry, name) };
+        guest_thiscall(CRT_STRICMP_FOR_POOL_VA, name, 2, args);
+    }
+    if (pool->used == pool->capacity)
+        return 0;
+    slot = pool->free_slot;
+    pool->used++;
+    pool->free_slot = GUEST(const uint32_t, slot)[0];
+    {
+        uint32_t args[3] = { name, value_a, value_b };
+        entry = guest_thiscall(NAMED_ENTRY_CONSTRUCT_VA, slot, 3, args);
+    }
+    link_va = pool->ring.link_offset + entry;      /* may be 0: then the link is not filled in (kept) */
+    last = pool->ring.last;
+    if (link_va) {
+        PoolLink *link = GUEST(PoolLink, link_va);
+        link->next = ring_va;
+        link->prev = last;
+        link->entry = entry;
+    }
+    pool->ring.last = link_va;
+    GUEST(PoolLink, last)->next = link_va;
+    pool->ring.count++;
+    return entry;
+}
+
+/* thiscall, three arguments (name, two values); ret 12; eax = the entry or 0 */
+void lists_glue_named_pool_add(void)
+{
+    uint32_t self = g_ecx;
+    g_eax = named_pool_add(self, guest_arg(0), guest_arg(1), guest_arg(2));
+    guest_return(12);
+}
+
+int lists_writes_named_pool_add(GuestRange *out, int max)
+{
+    const NamedPool *pool = GUEST(const NamedPool, g_ecx);
+    uint32_t slot = pool->free_slot;
+    uint32_t link_va = pool->ring.link_offset + slot;
+    int n;
+    if (pool->used == pool->capacity)
+        return 0;
+    n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(NamedPool, used), sizeof pool->used);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(NamedPool, free_slot), sizeof pool->free_slot);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(NamedPool, ring), sizeof pool->ring);
+    n = add_write_range(out, max, n, slot, sizeof(NamedEntry));
+    n = add_write_range(out, max, n, link_va, sizeof(PoolLink));
+    return add_write_range(out, max, n, pool->ring.last, sizeof(uint32_t));
+}
