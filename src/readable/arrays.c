@@ -863,6 +863,31 @@ int arrays_writes_keyed_entry12_lookup(GuestRange *out, int max)
 }
 
 
+/* 0x0008ADC0: the same lookup as keyed_entry12_lookup in the object's second array of
+ * sorted 12-byte entries (+0x3A6C); the argument slot ends holding the entry or the end
+ * pointer, as there. */
+#define ENTRY12_SECOND_ARRAY_OFFSET 0x3A6Cu
+
+static uint32_t keyed_entry12_lookup_second(uint32_t self_va, uint32_t key, uint32_t *found)
+{
+    const KeyedEntry12Array *a = GUEST(const KeyedEntry12Array, self_va + ENTRY12_SECOND_ARRAY_OFFSET);
+    uint32_t end = a->data + (uint32_t)a->count * (uint32_t)sizeof(KeyedEntry12);
+
+    *found = keyed_entry12_find(a, key);
+    return *found == end ? 0 : *found;
+}
+
+/* thiscall, (key); eax = the entry or 0; the argument slot is left holding the entry
+ * or the end pointer (scratch) */
+void arrays_glue_keyed_entry12_lookup_second(void)
+{
+    uint32_t found;
+    g_eax = keyed_entry12_lookup_second(g_ecx, guest_arg(0), &found);
+    GUEST_U32(g_esp + 4u) = found;
+    guest_return(4);
+}
+
+
 /* 0x000B9660: the index of the first nonzero entry, or last + 1 when all
  * are zero (0 when the array is empty: last < 0). */
 typedef struct { uint32_t data; uint32_t unknown_0x04; int32_t last; } LastIndexed;   /* data: uint32_t[] */
@@ -975,4 +1000,49 @@ void arrays_glue_entries_amount_total(void)
     double total = entries_amount_total(GUEST(const EntryOwner, g_ecx));
     guest_return(0);
     guest_return_st0(total);
+}
+
+/* 0x0001AAD0: a random pick for a key. The object's table (+0x08: a count and that many
+ * {key, list} pairs, inline) is searched for the first pair with the key; its list (a
+ * count and that many dwords, inline) gives one element, chosen with the shared
+ * generator (0x000D4290 on 0x00278A58, below the list's count). 0 when there is no
+ * table or no pair for the key. */
+#define SHARED_RNG_VA   0x00278A58u
+#define RNG_BELOW_VA    0x000D4290u     /* thiscall (n): an integer in [0, n) */
+
+typedef struct { uint32_t key; uint32_t list; } KeyedList;                    /* list: PickList * */
+typedef struct { uint32_t count; KeyedList pairs[]; } KeyedListTable;
+typedef struct { uint32_t count; uint32_t items[]; } PickList;
+typedef struct { uint8_t unknown_0x00[8]; uint32_t table; } ObjectWithPickTable;   /* +0x08 */
+_Static_assert(offsetof(ObjectWithPickTable, table) == 8, "ObjectWithPickTable layout");
+
+static uint32_t random_pick_for_key(const ObjectWithPickTable *o, uint32_t key)
+{
+    const KeyedListTable *table;
+    const PickList *list;
+    uint32_t i, draw;
+
+    if (!o->table)
+        return 0;
+    table = GUEST(const KeyedListTable, o->table);
+    for (i = 0; i < table->count && table->pairs[i].key != key; i++)
+        ;
+    if (i == table->count)
+        return 0;
+    list = GUEST(const PickList, table->pairs[i].list);
+    draw = guest_thiscall(RNG_BELOW_VA, SHARED_RNG_VA, 1, &list->count);
+    return list->items[draw];
+}
+
+/* thiscall, (key); eax = the element or 0 */
+void arrays_glue_random_pick_for_key(void)
+{
+    g_eax = random_pick_for_key(GUEST(const ObjectWithPickTable, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* the shared generator's state, drawn from on the path that finds a list */
+int arrays_writes_random_pick_for_key(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, SHARED_RNG_VA, sizeof(uint32_t));
 }

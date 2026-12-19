@@ -1803,6 +1803,26 @@ void sub_000D6490(void); void matrix_glue_multiply_in_place(void); int matrix_wr
 void sub_00107E80(void); void objects_glue_helper_value(void); int objects_writes_helper_value(GuestRange *, int);
 void sub_0007D600(void); void containers_glue_inline_array56_insert(void); int containers_writes_inline_array56_insert(GuestRange *, int);
 void sub_000AA590(void); void vertex_glue_format_take_over(void); int vertex_writes_format_take_over(GuestRange *, int);
+void sub_000E2850(void); void objects_glue_part_of_kind(void); int objects_writes_none(GuestRange *, int);
+void sub_0011D100(void); void lists_glue_chain_release_to_pool(void); int lists_writes_chain_release_to_pool(GuestRange *, int);
+void sub_000D6BC0(void); void geometry_glue_oriented_box_corners(void); int geometry_writes_oriented_box_corners(GuestRange *, int);
+void sub_000BB700(void); void small_glue_field_0xc0(void); int small_writes_none(GuestRange *, int);
+void sub_000D0A90(void); void objects_glue_object_manager(void); int objects_writes_none(GuestRange *, int);
+void sub_000E19B0(void); void small_glue_zero_1arg(void); int small_writes_none(GuestRange *, int);
+void sub_000C6FD0(void); void classes_glue_init_c36d0_returning_self(void); int leaves_writes_ecx_18(GuestRange *, int);
+void sub_000E4F90(void); void classes_glue_named_record_construct(void); int classes_writes_named_record_construct(GuestRange *, int);
+void sub_0008ADC0(void); void arrays_glue_keyed_entry12_lookup_second(void); int arrays_writes_keyed_entry12_lookup(GuestRange *, int);
+void sub_000F8DE0(void); void containers_glue_inline_dword_array_append(void); int containers_writes_inline_dword_array_append(GuestRange *, int);
+void sub_0001AAD0(void); void arrays_glue_random_pick_for_key(void); int arrays_writes_random_pick_for_key(GuestRange *, int);
+void sub_000CB260(void); void objects_glue_take_value_from_source(void); int objects_writes_take_value_from_source(GuestRange *, int);
+void sub_000BA090(void); void matrix_glue_oriented_object_construct(void); int matrix_writes_oriented_object_construct(GuestRange *, int);
+void sub_001A99A0(void); void string_table_glue_find(void); int hash_writes_none(GuestRange *, int);
+void sub_000D7990(void); void matrix_glue_quat_to_rotation_rows(void); int matrix_writes_quat_to_rotation_rows(GuestRange *, int);
+void sub_00080E50(void); void objects_glue_clip_for_state(void); int objects_writes_none(GuestRange *, int);
+void sub_000A7130(void); void containers_glue_element8_make_room(void); int containers_writes_element8_make_room(GuestRange *, int);
+void sub_000923C0(void); void containers_glue_element12_make_room(void); int containers_writes_element12_make_room(GuestRange *, int);
+void sub_000E01D0(void); void small_glue_true_2args(void); int small_writes_none(GuestRange *, int);
+void sub_000FF100(void); void small_glue_first_dword(void); int small_writes_none(GuestRange *, int);
 
 static const ReadableRoutine k_routines[] = {
     { 0x000D54A0u, "string_crc",         sub_000D54A0, strcrc_glue,             RET_INT,  strcrc_writes },
@@ -2648,6 +2668,26 @@ static const ReadableRoutine k_routines[] = {
     { 0x00107E80u, "helper_value", sub_00107E80, objects_glue_helper_value, RET_INT, objects_writes_helper_value },
     { 0x0007D600u, "inline_array56_insert", sub_0007D600, containers_glue_inline_array56_insert, RET_INT, containers_writes_inline_array56_insert },
     { 0x000AA590u, "format_take_over", sub_000AA590, vertex_glue_format_take_over, RET_INT, vertex_writes_format_take_over },
+    { 0x000E2850u, "part_of_kind", sub_000E2850, objects_glue_part_of_kind, RET_INT, objects_writes_none },
+    { 0x0011D100u, "chain_release_to_pool", sub_0011D100, lists_glue_chain_release_to_pool, RET_INT, lists_writes_chain_release_to_pool },
+    { 0x000D6BC0u, "oriented_box_corners", sub_000D6BC0, geometry_glue_oriented_box_corners, RET_INT, geometry_writes_oriented_box_corners },
+    { 0x000BB700u, "field_0xc0", sub_000BB700, small_glue_field_0xc0, RET_INT, small_writes_none },
+    { 0x000D0A90u, "object_manager", sub_000D0A90, objects_glue_object_manager, RET_INT, objects_writes_none },
+    { 0x000E19B0u, "zero_1arg", sub_000E19B0, small_glue_zero_1arg, RET_INT, small_writes_none },
+    { 0x000C6FD0u, "init_c36d0_returning_self", sub_000C6FD0, classes_glue_init_c36d0_returning_self, RET_INT, leaves_writes_ecx_18 },
+    { 0x000E4F90u, "named_record_construct", sub_000E4F90, classes_glue_named_record_construct, RET_INT, classes_writes_named_record_construct },
+    { 0x0008ADC0u, "keyed_entry12_lookup_second", sub_0008ADC0, arrays_glue_keyed_entry12_lookup_second, RET_INT, arrays_writes_keyed_entry12_lookup },
+    { 0x000F8DE0u, "inline_dword_array_append", sub_000F8DE0, containers_glue_inline_dword_array_append, RET_INT, containers_writes_inline_dword_array_append },
+    { 0x0001AAD0u, "random_pick_for_key", sub_0001AAD0, arrays_glue_random_pick_for_key, RET_INT, arrays_writes_random_pick_for_key },
+    { 0x000CB260u, "take_value_from_source", sub_000CB260, objects_glue_take_value_from_source, RET_AL, objects_writes_take_value_from_source },
+    { 0x000BA090u, "oriented_object_construct", sub_000BA090, matrix_glue_oriented_object_construct, RET_INT, matrix_writes_oriented_object_construct },
+    { 0x001A99A0u, "string_table_find", sub_001A99A0, string_table_glue_find, RET_INT, hash_writes_none },
+    { 0x000D7990u, "quat_to_rotation_rows", sub_000D7990, matrix_glue_quat_to_rotation_rows, RET_VOID, matrix_writes_quat_to_rotation_rows },
+    { 0x00080E50u, "clip_for_state", sub_00080E50, objects_glue_clip_for_state, RET_INT, objects_writes_none },
+    { 0x000A7130u, "element8_make_room", sub_000A7130, containers_glue_element8_make_room, RET_INT, containers_writes_element8_make_room },
+    { 0x000923C0u, "element12_make_room", sub_000923C0, containers_glue_element12_make_room, RET_INT, containers_writes_element12_make_room },
+    { 0x000E01D0u, "true_2args", sub_000E01D0, small_glue_true_2args, RET_AL, small_writes_none },
+    { 0x000FF100u, "first_dword", sub_000FF100, small_glue_first_dword, RET_INT, small_writes_none },
 };
 #define N_ROUTINES ((int)(sizeof k_routines / sizeof k_routines[0]))
 

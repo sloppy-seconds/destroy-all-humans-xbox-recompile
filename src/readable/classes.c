@@ -1627,3 +1627,62 @@ int classes_writes_construct_237b20(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(Object237B20));
 }
+
+/* 0x000C6FD0: the same initialisation as 0x000C36D0, returning the object. */
+void classes_glue_init_c36d0_returning_self(void)
+{
+    uint32_t self = g_ecx;
+    init_c36d0(GUEST(InitC36D0, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+/* 0x000E4F90: constructor of a record with a name hash and two limits: the id is -1 (none), the name
+ * hash is the title's hash of the default name "DefaultConstructorName" (0x00234064), two
+ * limits come from the image (+0x90 from 0x002302C4, +0x94 from 0x00226DE8), the scale
+ * (+0x98) is 1.0, the mode (+0x9C) is 2 and the rest is zero. Returns the record. */
+#define STRING_CRC_VA            0x000D54A0u   /* fastcall: ecx = string, edx = seed */
+#define DEFAULT_NAME_VA 0x00234064u
+#define LIMIT_A_VA      0x002302C4u
+#define LIMIT_B_VA      0x00226DE8u
+#define MODE_DEFAULT    2u
+
+typedef struct {
+    int32_t  id;                 /* +0x00  -1 */
+    uint32_t name_hash;          /* +0x04 */
+    uint8_t  unknown_0x08[0x88];
+    float    limit_a;            /* +0x90 */
+    float    limit_b;            /* +0x94 */
+    float    scale;              /* +0x98 */
+    uint16_t mode;               /* +0x9C */
+    uint16_t unknown_0x9E;
+    uint32_t zero[5];            /* +0xA0 .. +0xB0 */
+} NamedRecord;
+_Static_assert(offsetof(NamedRecord, limit_a) == 0x90, "NamedRecord layout");
+_Static_assert(offsetof(NamedRecord, mode) == 0x9C, "NamedRecord layout");
+_Static_assert(sizeof(NamedRecord) == 0xB4, "NamedRecord layout");
+
+static void named_record_construct(NamedRecord *r)
+{
+    r->id = -1;
+    r->name_hash = guest_call(STRING_CRC_VA, DEFAULT_NAME_VA, 0, 0, NULL);
+    r->limit_a = *GUEST(const float, LIMIT_A_VA);
+    r->limit_b = *GUEST(const float, LIMIT_B_VA);
+    r->scale = *GUEST(const float, GAME_FLOAT_1_VA);
+    r->mode = MODE_DEFAULT;
+    memset(r->zero, 0, sizeof r->zero);
+}
+
+/* thiscall, no arguments; the result register is the record */
+void classes_glue_named_record_construct(void)
+{
+    uint32_t self = g_ecx;
+    named_record_construct(GUEST(NamedRecord, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_named_record_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(NamedRecord));
+}

@@ -1587,3 +1587,113 @@ void matrix_glue_multiply_in_place(void)
     g_eax = mat4_multiply_sse(g_ecx, g_ecx, g_edx);
     guest_return(0);
 }
+
+/* 0x000BA090: constructor of an object that carries an orientation. The first argument is
+ * a 4-float vector copied into three places (+0x60, +0x70, +0xB0; the +0x60 copy has its
+ * fourth lane zeroed, the +0x70 copy too, after the matrix is built); the second is the
+ * orientation quaternion, kept at +0x30, whose rotation matrix (quat_to_mat3x4) goes to
+ * +0x80. A 1.0 sits at +0x0C, the rest is zero. Returns the object. */
+#define VTABLE_231460 0x00231460u
+
+typedef struct { float lane[4]; } Float4;
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t field_0x08;         /* +0x08  0 */
+    float    one;                /* +0x0C */
+    uint32_t unknown_0x10;
+    uint32_t field_0x14;         /* +0x14  0 */
+    uint32_t field_0x18;         /* +0x18  0 */
+    uint32_t unknown_0x1C;
+    Float4   zero_0x20;
+    Quat     orientation;        /* +0x30 */
+    Float4   zero_0x40;
+    Float4   zero_0x50;
+    Float4   vector_0x60;
+    Float4   vector_0x70;
+    float    rotation[12];       /* +0x80  3x4, quat_to_mat3x4 */
+    Float4   vector_0xB0;
+} OrientedObject;
+_Static_assert(offsetof(OrientedObject, one) == 0x0C, "OrientedObject layout");
+_Static_assert(offsetof(OrientedObject, orientation) == 0x30, "OrientedObject layout");
+_Static_assert(offsetof(OrientedObject, vector_0x60) == 0x60, "OrientedObject layout");
+_Static_assert(offsetof(OrientedObject, rotation) == 0x80, "OrientedObject layout");
+_Static_assert(offsetof(OrientedObject, vector_0xB0) == 0xB0, "OrientedObject layout");
+_Static_assert(sizeof(OrientedObject) == 0xC0, "OrientedObject layout");
+
+static void oriented_object_construct(OrientedObject *o, const Float4 *vector, const Quat *orientation)
+{
+    static const Float4 zero;
+    float scratch;                       /* quat_to_mat3x4's scratch slot */
+
+    o->field_0x08 = 0;
+    o->vtable = VTABLE_231460;
+    o->zero_0x40 = zero;
+    o->zero_0x50 = zero;
+    o->one = 1.0f;
+    o->field_0x14 = 0;
+    o->field_0x18 = 0;
+    o->zero_0x20 = zero;
+    o->vector_0x60 = *vector;
+    o->vector_0x60.lane[3] = 0.0f;
+    o->vector_0x70 = *vector;
+    o->vector_0xB0 = *vector;
+    o->orientation = *orientation;
+    quat_to_mat3x4(o->rotation, orientation, &scratch);
+    o->vector_0x70.lane[3] = 0.0f;
+}
+
+/* thiscall, (vector, orientation) both by pointer; eax = the object */
+void matrix_glue_oriented_object_construct(void)
+{
+    uint32_t self = g_ecx;
+    oriented_object_construct(GUEST(OrientedObject, self), GUEST(const Float4, guest_arg(0)),
+                              GUEST(const Quat, guest_arg(1)));
+    g_eax = self;
+    guest_return(8);
+}
+
+int matrix_writes_oriented_object_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(OrientedObject));
+}
+
+/* 0x000D7990: the rotation matrix of unit quaternion q (SSE, as quat_to_mat4 but into the
+ * first three rows of a 3x4 matrix; the fourth column is left alone). Doubled products
+ * first, every input read before the first output is written:
+ *     x2 = 2x, y2 = 2y, z2 = 2z; xx = x2 x, yy = y2 y, zz = z2 z, xy = y2 x, xz = z2 x,
+ *     yz = z2 y, wx = x2 w, wy = y2 w, wz = z2 w
+ *     row 0 = (1 - (zz + yy),  xy + wz,  xz - wy)
+ *     row 1 = (xy - wz,  1 - (zz + xx),  yz + wx)
+ *     row 2 = (xz + wy,  yz - wx,  1 - (yy + xx)) */
+typedef struct { float m[3][4]; } RotationRows;
+
+static void quat_to_rotation_rows(RotationRows *out, const Quat *q)
+{
+    float x2 = q->x * 2.0f, y2 = q->y * 2.0f, z2 = q->z * 2.0f;
+    float xx = x2 * q->x, yy = y2 * q->y, zz = z2 * q->z;
+    float xy = y2 * q->x, xz = z2 * q->x, yz = z2 * q->y;
+    float wx = x2 * q->w, wy = y2 * q->w, wz = z2 * q->w;
+
+    out->m[0][0] = 1.0f - (zz + yy);
+    out->m[0][1] = xy + wz;
+    out->m[0][2] = xz - wy;
+    out->m[1][0] = xy - wz;
+    out->m[1][1] = 1.0f - (zz + xx);
+    out->m[1][2] = yz + wx;
+    out->m[2][0] = xz + wy;
+    out->m[2][1] = yz - wx;
+    out->m[2][2] = 1.0f - (yy + xx);
+}
+
+/* thiscall-like: ecx = the matrix, edx = the quaternion; the result register is untouched */
+void matrix_glue_quat_to_rotation_rows(void)
+{
+    quat_to_rotation_rows(GUEST(RotationRows, g_ecx), GUEST(const Quat, g_edx));
+    guest_return(0);
+}
+
+int matrix_writes_quat_to_rotation_rows(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(RotationRows));
+}

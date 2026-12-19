@@ -132,3 +132,55 @@ int table_owner_writes_get_value(GuestRange *out, int max)
 }
 
 int hash_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
+
+/* 0x001A99A0: the slot of a string in an open-addressing table keyed by strings. The
+ * string's hash is h = h * 31 + c over its signed bytes, kept to 31 bits; the table (the
+ * object's first dword) holds, for mask + 1 slots (mask is the third dword), the stored
+ * hash of each slot (-1 = empty) followed by a pointer to its string. Probing starts at
+ * hash & mask and steps by one, wrapping; a slot matches when its stored hash and its
+ * string (strcmp 0x000B9AA0, not readable here) both equal. Returns the slot's index, or
+ * mask + 1 when an empty slot is reached first. A full table without a match never ends
+ * (kept). */
+#define STRCMP_VA        0x000B9AA0u
+#define EMPTY_SLOT_HASH  0xFFFFFFFFu
+#define HASH_MULTIPLIER  31u
+#define HASH_MASK_31     0x7FFFFFFFu
+
+typedef struct {
+    uint32_t slots;              /* +0x00  uint32_t hashes[mask + 1], then char *names[mask + 1] */
+    uint32_t unknown_0x04;
+    uint32_t mask;               /* +0x08 */
+} StringKeyedTable;
+_Static_assert(offsetof(StringKeyedTable, mask) == 8, "StringKeyedTable layout");
+
+static uint32_t string_hash31(const char *s)
+{
+    uint32_t h = 0;
+    for (; *s; s++)
+        h = h * HASH_MULTIPLIER + (uint32_t)(int32_t)*s;
+    return h & HASH_MASK_31;
+}
+
+static uint32_t string_table_find(const StringKeyedTable *t, uint32_t name_va)
+{
+    uint32_t hash = string_hash31(GUEST(const char, name_va));
+    uint32_t slot = hash & t->mask;
+
+    while (GUEST(const uint32_t, t->slots)[slot] != EMPTY_SLOT_HASH) {
+        const uint32_t *hashes = GUEST(const uint32_t, t->slots);
+        if (hashes[slot] == hash) {
+            uint32_t args[2] = { name_va, hashes[t->mask + slot + 1u] };
+            if (guest_call(STRCMP_VA, 0, 0, 2, args) == 0)
+                return slot;
+        }
+        slot = (slot + 1u) & t->mask;
+    }
+    return t->mask + 1u;
+}
+
+/* thiscall, (string pointer); eax = the slot or mask + 1 */
+void string_table_glue_find(void)
+{
+    g_eax = string_table_find(GUEST(const StringKeyedTable, g_ecx), guest_arg(0));
+    guest_return(4);
+}

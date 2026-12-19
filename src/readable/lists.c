@@ -1612,3 +1612,73 @@ int lists_writes_chain_release_all(GuestRange *out, int max)
         n = add_write_range(out, max, n, nodes[i] + CHAIN_POOL_NEXT_OFFSET, sizeof(uint32_t));
     return n;
 }
+
+/* 0x0011D100: the same as chain_release_all for owners whose nodes chain through +0x04 and
+ * sit in the pool's lists through +0x08: give every node of the chain back to the pool
+ * (a node the pool does not hold is skipped) and forget the chain. The owner's head,
+ * current node and pool end up 0. */
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t chain_next;         /* +0x04 */
+    uint32_t pool_next;          /* +0x08  the pool's live/free list link */
+} ChainNode04;
+_Static_assert(offsetof(ChainNode04, chain_next) == 0x04, "ChainNode04 layout");
+_Static_assert(offsetof(ChainNode04, pool_next) == 0x08, "ChainNode04 layout");
+
+static void chain_release_to_pool(ChainOwner *o)
+{
+    o->current = o->head;
+    for (uint32_t node = o->head; node != 0; node = o->current) {
+        uint32_t next = GUEST(const ChainNode04, node)->chain_next;
+        uint32_t prev;
+
+        release_to_free_list_at(GUEST(ObjectPool, o->pool), node, offsetof(ChainNode04, pool_next), &prev);
+        o->current = next;
+    }
+    o->head = 0;
+    o->pool = 0;
+}
+
+/* thiscall, no arguments; the result register ends 0 */
+void lists_glue_chain_release_to_pool(void)
+{
+    chain_release_to_pool(GUEST(ChainOwner, g_ecx));
+    g_eax = 0;
+    guest_return(0);
+}
+
+/* As chain_release_all: the owner's three words, the pool's list words, each chain node's
+ * link, and the link of the nearest earlier live node that is not in the chain. */
+int lists_writes_chain_release_to_pool(GuestRange *out, int max)
+{
+    const ChainOwner *o = GUEST(const ChainOwner, g_ecx);
+    uint32_t nodes[CHAIN_WRITES_MAX];
+    int count = 0, n;
+    uint32_t last_kept = 0, last_declared = 0;
+
+    n = add_write_range(out, max, 0, g_ecx, sizeof(ChainOwner));
+    if (o->head == 0)
+        return n;
+    for (uint32_t node = o->head; node != 0; node = GUEST(const ChainNode04, node)->chain_next) {
+        if (count == CHAIN_WRITES_MAX)
+            return -1;
+        nodes[count++] = node;
+    }
+    n = add_write_range(out, max, n, o->pool + (uint32_t)offsetof(ObjectPool, live),
+                        (uint32_t)(sizeof(ObjectPool) - offsetof(ObjectPool, live)));
+    for (uint32_t p = GUEST(const ObjectPool, o->pool)->live; p != 0 && n >= 0;
+         p = GUEST(const ChainNode04, p)->pool_next) {
+        bool in_chain = false;
+        for (int i = 0; i < count; i++)
+            in_chain = in_chain || nodes[i] == p;
+        if (!in_chain) {
+            last_kept = p;
+        } else if (last_kept != 0 && last_kept != last_declared) {
+            n = add_write_range(out, max, n, last_kept + (uint32_t)offsetof(ChainNode04, pool_next), sizeof(uint32_t));
+            last_declared = last_kept;
+        }
+    }
+    for (int i = 0; i < count && n >= 0; i++)
+        n = add_write_range(out, max, n, nodes[i] + (uint32_t)offsetof(ChainNode04, pool_next), sizeof(uint32_t));
+    return n;
+}

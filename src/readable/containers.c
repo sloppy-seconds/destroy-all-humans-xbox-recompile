@@ -1842,6 +1842,164 @@ int containers_writes_inline_make_room(GuestRange *out, int max)
     return k;
 }
 
+/* 0x000F8DE0: append a value to an inline dword array (count +0, items from +4): room
+ * for one more is made at the end (inline_dword_array_make_room, which then only adds 1
+ * to the count) and the value stored in it, unless that address is 0 (kept). The new
+ * element's address goes to the output pointer. */
+static uint32_t inline_dword_array_append(uint32_t self, uint32_t value)
+{
+    uint32_t end = self + (uint32_t)offsetof(InlineDwordArray, items) +
+                   GUEST(const InlineDwordArray, self)->count * (uint32_t)sizeof(uint32_t);
+    uint32_t scratch;                   /* make_room's scratch slot */
+
+    inline_dword_array_make_room(self, end + (uint32_t)sizeof(uint32_t), end, &scratch);
+    if (end != 0)
+        *GUEST(uint32_t, end) = value;
+    return end;
+}
+
+/* thiscall, (output pointer, value); eax = the output pointer, which receives the new
+ * element's address */
+void containers_glue_inline_dword_array_append(void)
+{
+    uint32_t out = guest_arg(0);
+    *GUEST(uint32_t, out) = inline_dword_array_append(g_ecx, guest_arg(1));
+    g_eax = out;
+    guest_return(8);
+}
+
+int containers_writes_inline_dword_array_append(GuestRange *out, int max)
+{
+    uint32_t end = g_ecx + (uint32_t)offsetof(InlineDwordArray, items) +
+                   GUEST(const InlineDwordArray, g_ecx)->count * (uint32_t)sizeof(uint32_t);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(int32_t));
+    n = add_write_range(out, max, n, end, sizeof(uint32_t));
+    return add_write_range(out, max, n, guest_arg(0), sizeof(uint32_t));
+}
+
+/* ---- make room in arrays of 8- and 12-byte elements ---- */
+
+/* 0x000A7130 / 0x000923C0: dword_array_make_room (0x00040890) for arrays of 8-byte and of
+ * 12-byte elements (count +0x04, data +0x0C). A gap of n = (end - pos) / size elements is
+ * opened at pos by moving the tail up by n; count += n; the new count is returned. The
+ * first loop moves the last n elements to fresh slots (skipping a destination at address
+ * 0), the second the rest. The original keeps its loop state in its own argument slots:
+ *   - the end slot ends holding "tail - n" (0 when there is no tail); the 12-byte
+ *     routine also counts its second loop down in it, so it ends 0 when that loop ran;
+ *   - the 8-byte routine counts its first loop down in the position's slot (ends 0);
+ *     the 12-byte one keeps its source offset there, ending (index after the loop) * 12.
+ * With n > tail the first loop still runs n times and reads below pos (kept). */
+#define PAIR8_SHIFT 3
+
+typedef struct { uint32_t first, second; } Element8;
+typedef struct { uint32_t first, second, third; } Element12;
+typedef struct {
+    uint32_t unknown_0x00;
+    int32_t  count;              /* +0x04 */
+    uint32_t unknown_0x08;
+    uint32_t data;               /* +0x0C  Element8[] or Element12[] */
+} SizedArray;
+_Static_assert(offsetof(SizedArray, count) == 4 && offsetof(SizedArray, data) == 0x0C, "SizedArray layout");
+
+static uint32_t element8_array_make_room(uint32_t self, uint32_t end, uint32_t pos,
+                                         uint32_t *end_slot, uint32_t *pos_slot)
+{
+    SizedArray *a = GUEST(SizedArray, self);
+    int32_t idx = a->count;
+    int32_t tail = (int32_t)((uint32_t)idx * (uint32_t)sizeof(Element8) - pos + a->data) >> PAIR8_SHIFT;
+    int32_t n = (int32_t)(end - pos) >> PAIR8_SHIFT;
+    int32_t rest = tail > 0 ? tail - n : 0;
+    int32_t fresh = tail > 0 ? tail - rest : 0;
+
+    *end_slot = (uint32_t)rest;
+    idx--;
+    if (fresh > 0)
+        *pos_slot = 0;
+    for (; fresh > 0; fresh--, idx--) {
+        uint32_t dst = a->data + (uint32_t)(idx + n) * (uint32_t)sizeof(Element8);
+        if (dst != 0)                   /* placement construct: skips address 0 */
+            *GUEST(Element8, dst) = GUEST(Element8, a->data)[idx];
+    }
+    for (; rest > 0; rest--, idx--)
+        GUEST(Element8, a->data)[idx + n] = GUEST(Element8, a->data)[idx];
+    a->count += n;
+    return (uint32_t)a->count;
+}
+
+static uint32_t element12_array_make_room(uint32_t self, uint32_t end, uint32_t pos,
+                                          uint32_t *end_slot, uint32_t *pos_slot)
+{
+    SizedArray *a = GUEST(SizedArray, self);
+    int32_t idx = a->count;
+    int32_t tail = (int32_t)((uint32_t)idx * (uint32_t)sizeof(Element12) - pos + a->data) / (int32_t)sizeof(Element12);
+    int32_t n = (int32_t)(end - pos) / (int32_t)sizeof(Element12);
+    int32_t rest = tail > 0 ? tail - n : 0;
+    int32_t fresh = tail > 0 ? tail - rest : 0;
+
+    *end_slot = (uint32_t)rest;
+    idx--;
+    for (; fresh > 0; fresh--, idx--) {
+        uint32_t dst = a->data + (uint32_t)(idx + n) * (uint32_t)sizeof(Element12);
+        if (dst != 0)                   /* placement construct: skips address 0 */
+            *GUEST(Element12, dst) = GUEST(Element12, a->data)[idx];
+        *pos_slot = (uint32_t)(idx - 1) * (uint32_t)sizeof(Element12);
+    }
+    if (rest > 0)
+        *end_slot = 0;
+    for (; rest > 0; rest--, idx--)
+        GUEST(Element12, a->data)[idx + n] = GUEST(Element12, a->data)[idx];
+    a->count += n;
+    return (uint32_t)a->count;
+}
+
+/* thiscall, (end, pos); eax = the new count; both argument slots are scratch (above) */
+void containers_glue_element8_make_room(void)
+{
+    g_eax = element8_array_make_room(g_ecx, guest_arg(0), guest_arg(1),
+                                     GUEST(uint32_t, g_esp + 4u), GUEST(uint32_t, g_esp + 8u));
+    guest_return(8);
+}
+
+void containers_glue_element12_make_room(void)
+{
+    g_eax = element12_array_make_room(g_ecx, guest_arg(0), guest_arg(1),
+                                      GUEST(uint32_t, g_esp + 4u), GUEST(uint32_t, g_esp + 8u));
+    guest_return(8);
+}
+
+/* the count, both argument slots, and the elements moved: a block of `tail` elements
+ * ending n elements above the old end (fresh + rest of them) */
+static int make_room_ranges(GuestRange *out, int max, uint32_t self, int32_t tail, int32_t n,
+                            uint32_t element_size)
+{
+    const SizedArray *a = GUEST(const SizedArray, self);
+    int32_t rest = tail > 0 ? tail - n : 0, fresh = tail > 0 ? tail - rest : 0;
+    int32_t moves = (fresh > 0 ? fresh : 0) + (rest > 0 ? rest : 0);
+    int k = add_write_range(out, max, 0, self + (uint32_t)offsetof(SizedArray, count), sizeof(int32_t));
+
+    k = add_write_range(out, max, k, g_esp + 4u, 2 * sizeof(uint32_t));
+    if (moves > 0)
+        k = add_write_range(out, max, k, a->data + (uint32_t)(a->count + n - moves) * element_size,
+                            (uint32_t)moves * element_size);
+    return k;
+}
+
+int containers_writes_element8_make_room(GuestRange *out, int max)
+{
+    const SizedArray *a = GUEST(const SizedArray, g_ecx);
+    uint32_t end = guest_arg(0), pos = guest_arg(1);
+    int32_t tail = (int32_t)((uint32_t)a->count * (uint32_t)sizeof(Element8) - pos + a->data) >> PAIR8_SHIFT;
+    return make_room_ranges(out, max, g_ecx, tail, (int32_t)(end - pos) >> PAIR8_SHIFT, sizeof(Element8));
+}
+
+int containers_writes_element12_make_room(GuestRange *out, int max)
+{
+    const SizedArray *a = GUEST(const SizedArray, g_ecx);
+    uint32_t end = guest_arg(0), pos = guest_arg(1);
+    int32_t tail = (int32_t)((uint32_t)a->count * (uint32_t)sizeof(Element12) - pos + a->data) / (int32_t)sizeof(Element12);
+    return make_room_ranges(out, max, g_ecx, tail, (int32_t)(end - pos) / (int32_t)sizeof(Element12), sizeof(Element12));
+}
+
 /* ---------------------------------------------------------------- sorted pair table */
 
 /* A table of {key, value} pairs sorted by key, with a count (+4) and the entries (+0xC);

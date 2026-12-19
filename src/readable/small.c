@@ -1429,3 +1429,31 @@ int small_writes_mode_object(GuestRange *out, int max)
     n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ModeObject, flags), sizeof(uint16_t));
     return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ModeObject, scale), sizeof(float));
 }
+
+/* 0x000BB700: field +0xC0 of the object (the link of a pooled object, PooledObject). */
+typedef struct { uint8_t unknown_0x00[0xC0]; uint32_t field_0xC0; } ObjectWithField0xC0;
+_Static_assert(offsetof(ObjectWithField0xC0, field_0xC0) == 0xC0, "ObjectWithField0xC0 layout");
+
+static uint32_t field_0xc0(const ObjectWithField0xC0 *o) { return o->field_0xC0; }
+
+void small_glue_field_0xc0(void) { g_eax = field_0xc0(GUEST(const ObjectWithField0xC0, g_ecx)); guest_return(0); }
+
+/* 0x000E19B0: a virtual method that takes one argument and says no (0). */
+void small_glue_zero_1arg(void) { g_eax = 0; guest_return(4); }
+
+/* 0x000E01D0: a virtual method of two arguments that says yes (true). */
+static bool always_true(void) { return true; }
+
+void small_glue_true_2args(void)
+{
+    /* the answer is in al; the rest of eax is the caller's */
+    g_eax = (g_eax & ~0xFFu) | always_true();
+    guest_return(8);
+}
+
+/* 0x000FF100: the object's first dword (a pointer or handle it holds; not yet understood). */
+typedef struct { uint32_t first; } FirstDword;
+
+static uint32_t first_dword(const FirstDword *o) { return o->first; }
+
+void small_glue_first_dword(void) { g_eax = first_dword(GUEST(const FirstDword, g_ecx)); guest_return(0); }

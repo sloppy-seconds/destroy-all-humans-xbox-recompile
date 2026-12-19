@@ -1304,3 +1304,54 @@ int geometry_writes_bounds_object_init(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(BoundsObject));
 }
+
+/* 0x000D6BC0: the eight corners of an oriented box (the box oriented_box_set builds, seen
+ * here with its matrix as floats). The object is a 3x4 matrix (rotation
+ * and the centre in the fourth column) followed by the half extents (+0x30): corner i is
+ *     out[i] = M^T (sx hx, sy hy, sz hz) + centre
+ * with the signs in the order below (a negated extent is 0 - h, so a zero stays +0). The
+ * centre is read once at the start, the extents again for every corner (kept). */
+#define BOX_CORNERS 8
+
+typedef struct {
+    Mat34F matrix;               /* +0x00  rotation; column 3 is the centre */
+    float  half_extent[3];       /* +0x30 */
+} BoxWithMatrix;
+_Static_assert(offsetof(BoxWithMatrix, half_extent) == 0x30, "BoxWithMatrix layout");
+
+typedef struct { float v[3]; } BoxCorner;
+
+static void oriented_box_corners(const BoxWithMatrix *box, BoxCorner *out)
+{
+    static const int8_t signs[BOX_CORNERS][3] = {
+        {  1,  1,  1 }, {  1,  1, -1 }, { -1,  1, -1 }, { -1,  1,  1 },
+        {  1, -1,  1 }, {  1, -1, -1 }, { -1, -1, -1 }, { -1, -1,  1 },
+    };
+    const float centre[3] = { box->matrix.m[0][3], box->matrix.m[1][3], box->matrix.m[2][3] };
+
+    for (int i = 0; i < BOX_CORNERS; i++) {
+        float extent[3];
+        for (int k = 0; k < 3; k++)
+            extent[k] = signs[i][k] > 0 ? box->half_extent[k] : 0.0f - box->half_extent[k];
+        mat3_transpose_mul(out[i].v, &box->matrix, extent);
+    }
+    for (int i = 0; i < BOX_CORNERS; i++) {          /* vec3_add_to(corner, centre) */
+        out[i].v[0] = out[i].v[0] + centre[0];
+        out[i].v[1] = centre[1] + out[i].v[1];
+        out[i].v[2] = centre[2] + out[i].v[2];
+    }
+}
+
+/* thiscall, one argument (the 8 corners, 3 floats each); the result register is the box */
+void geometry_glue_oriented_box_corners(void)
+{
+    uint32_t self = g_ecx;
+    oriented_box_corners(GUEST(const BoxWithMatrix, self), GUEST(BoxCorner, guest_arg(0)));
+    g_eax = self;
+    guest_return(4);
+}
+
+int geometry_writes_oriented_box_corners(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), BOX_CORNERS * sizeof(BoxCorner));
+}

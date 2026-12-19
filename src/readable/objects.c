@@ -1378,3 +1378,162 @@ int objects_writes_forward_to_held_object(GuestRange *out, int max)
         n = add_write_range(out, max, n, GUEST_U32(part->items_va + 4u * (uint32_t)i) + PART_ITEM_FLAG_OFFSET, 1);
     return n;
 }
+
+/* 0x000E2850: an object's part (+0x18) of a given kind: the part itself when its kind
+ * is `kind`; when it is a wrapper (kind 7), the part it wraps (+0x20) if that one is of
+ * `kind`; otherwise none (0). Called as the "ask the owner for its sub-object" of
+ * helper_value and its neighbours. */
+#define PART_KIND_WRAPPER 7u
+
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t kind; uint8_t unknown_0x14[0x0C]; uint32_t wrapped; } KindedPart;   /* +0x10, +0x20 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t part; } ObjectWithPart;                                          /* +0x18 */
+_Static_assert(offsetof(KindedPart, wrapped) == 0x20, "KindedPart layout");
+_Static_assert(offsetof(ObjectWithPart, part) == 0x18, "ObjectWithPart layout");
+
+static uint32_t part_of_kind(const ObjectWithPart *o, uint32_t kind)
+{
+    const KindedPart *part;
+    if (!o->part)
+        return 0;
+    part = GUEST(const KindedPart, o->part);
+    if (part->kind == kind)
+        return o->part;
+    if (part->kind != PART_KIND_WRAPPER)
+        return 0;
+    return GUEST(const KindedPart, part->wrapped)->kind == kind ? part->wrapped : 0;
+}
+
+/* thiscall, one argument (the kind); eax = the matching part or 0 */
+void objects_glue_part_of_kind(void)
+{
+    g_eax = part_of_kind(GUEST(const ObjectWithPart, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x000D0A90: the object manager (the global at 0x002789A8). */
+static uint32_t object_manager(void) { return GUEST_U32(OBJECT_MANAGER_GLOBAL_VA); }
+
+void objects_glue_object_manager(void) { g_eax = object_manager(); guest_return(0); }
+
+/* 0x000CB260: copy a value from the object at +0x1C4 into +0x1C0. That object's part
+ * (+0x18, see part_of_kind) decides: for a part of kind 1 or 10 the value is the object's
+ * own +0x1C field; for a wrapper (kind 7) whose wrapped part is of kind 1 or 10 it is the
+ * +0x40 field of the object that +0x1C field points to; otherwise 0. Always true. */
+#define PART_KIND_FIRST   1u
+#define PART_KIND_SECOND  10u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t part;               /* +0x18  KindedPart * */
+    uint32_t link;               /* +0x1C */
+} ObjectWithPartAndLink;
+typedef struct { uint8_t unknown_0x00[0x40]; uint32_t value; } LinkedValue;   /* +0x40 */
+typedef struct {
+    uint8_t  unknown_0x00[0x1C0];
+    uint32_t value;              /* +0x1C0 */
+    uint32_t source;             /* +0x1C4  ObjectWithPartAndLink * */
+} ObjectWithSource;
+_Static_assert(offsetof(ObjectWithPartAndLink, link) == 0x1C, "ObjectWithPartAndLink layout");
+_Static_assert(offsetof(LinkedValue, value) == 0x40, "LinkedValue layout");
+_Static_assert(offsetof(ObjectWithSource, source) == 0x1C4, "ObjectWithSource layout");
+
+static bool part_kind_is_handled(uint32_t kind) { return kind == PART_KIND_FIRST || kind == PART_KIND_SECOND; }
+
+static void take_value_from_source(ObjectWithSource *o)
+{
+    const ObjectWithPartAndLink *src = GUEST(const ObjectWithPartAndLink, o->source);
+    const KindedPart *part = GUEST(const KindedPart, src->part);
+
+    if (part->kind == PART_KIND_WRAPPER)
+        o->value = part_kind_is_handled(GUEST(const KindedPart, part->wrapped)->kind)
+                       ? GUEST(const LinkedValue, src->link)->value : 0;
+    else
+        o->value = part_kind_is_handled(part->kind) ? src->link : 0;
+}
+
+/* thiscall, no arguments; al = 1 (the rest of eax is whatever the original left, unread) */
+void objects_glue_take_value_from_source(void)
+{
+    take_value_from_source(GUEST(ObjectWithSource, g_ecx));
+    g_eax = (g_eax & ~0xFFu) | 1u;
+    guest_return(0);
+}
+
+int objects_writes_take_value_from_source(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ObjectWithSource, value), sizeof(uint32_t));
+}
+
+/* 0x00080E50: which of an object's clip names to use (the values are the type record's
+ * +0x2D8 and +0x2DC, a plain one and one for when the linked object has its +0x2C set).
+ *   - when the object has its +0x2FC set: the plain one;
+ *   - otherwise, if its state's entry (+0x58) names a key (+0x3C) that the record's table
+ *     (+0x3B8: a count, then 20-byte entries keyed by their first dword) has: that entry's
+ *     +0x08 when the linked object is active (linked_flag_2c's two conditions) and +0x08
+ *     is set; else, when linked_flag_2c is false, the entry's +0x04 if set;
+ *   - otherwise the +0x2DC one when the state's linked object (+0x4C) has +0x2C set, else
+ *     the plain one. */
+typedef struct { uint32_t key; uint32_t field_0x04; uint32_t field_0x08; uint8_t unknown_0x0C[8]; } ClipEntry;
+typedef struct { int32_t count; ClipEntry entry[]; } ClipEntryTable;
+typedef struct {
+    uint8_t  unknown_0x00[0x2D8];
+    uint32_t clip_plain;         /* +0x2D8 */
+    uint32_t clip_linked;        /* +0x2DC */
+    uint8_t  unknown_0x2E0[0x3B8 - 0x2E0];
+    uint32_t entries;            /* +0x3B8  ClipEntryTable * */
+} ClipRecord;
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t key; } ClipKeyRef;                       /* +0x3C */
+typedef struct {
+    uint8_t  unknown_0x00[0x4C];
+    uint32_t linked;             /* +0x4C  Linked4C * */
+    uint8_t  unknown_0x50[8];
+    uint32_t key_ref;            /* +0x58  ClipKeyRef * */
+} ClipState;
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t record;             /* +0x1C  ClipRecord * */
+    uint8_t  unknown_0x20[0x138 - 0x20];
+    uint32_t state;              /* +0x138  ClipState * */
+    uint8_t  unknown_0x13C[0x2FC - 0x13C];
+    uint32_t field_0x2FC;        /* +0x2FC */
+} ClipOwner;
+_Static_assert(offsetof(ClipEntry, field_0x08) == 0x08 && sizeof(ClipEntry) == 0x14, "ClipEntry layout");
+_Static_assert(offsetof(ClipRecord, entries) == 0x3B8, "ClipRecord layout");
+_Static_assert(offsetof(ClipKeyRef, key) == 0x3C, "ClipKeyRef layout");
+_Static_assert(offsetof(ClipState, key_ref) == 0x58, "ClipState layout");
+_Static_assert(offsetof(ClipOwner, field_0x2FC) == 0x2FC, "ClipOwner layout");
+
+static bool linked_is_active(const ClipState *s)
+{
+    return s->linked && GUEST(const Linked4C, s->linked)->field_0x2C != 0;
+}
+
+static uint32_t clip_for_state(const ClipOwner *o, uint32_t self_va)
+{
+    const ClipRecord *record = GUEST(const ClipRecord, o->record);
+    const ClipState *state = GUEST(const ClipState, o->state);
+
+    if (o->field_0x2FC)
+        return record->clip_plain;
+    if (state->key_ref) {
+        const ClipEntryTable *table = GUEST(const ClipEntryTable, record->entries);
+        uint32_t key = GUEST(const ClipKeyRef, state->key_ref)->key;
+        for (int32_t i = 0; i < table->count; i++) {
+            if (table->entry[i].key != key)
+                continue;
+            if (linked_is_active(state) && table->entry[i].field_0x08)
+                return table->entry[i].field_0x08;
+            if (!linked_flag_2c(GUEST(const HasLink138, self_va)) && table->entry[i].field_0x04)
+                return table->entry[i].field_0x04;
+            break;
+        }
+    }
+    return linked_is_active(state) ? record->clip_linked : record->clip_plain;
+}
+
+/* thiscall, no arguments; eax = the clip name */
+void objects_glue_clip_for_state(void)
+{
+    g_eax = clip_for_state(GUEST(const ClipOwner, g_ecx), g_ecx);
+    guest_return(0);
+}
