@@ -125,3 +125,20 @@ void memstr_glue_str_copy_bounded(void)
  * returns dst. */
 void memstr_glue_copy48(void) { g_eax = mem_copy(g_ecx, g_edx, 0x30); guest_return(0); }
 int memstr_writes_copy48(GuestRange *out, int max) { return one_range(out, max, g_ecx, 0x30); }
+
+/* 0x000D52F0: the first occurrence of the character `c` (the low byte of the
+ * register, sign-extended before it is passed) in the NUL-terminated string,
+ * as the C runtime's strchr (0x0013AFB0) finds it: the address of the match
+ * (the terminator when c is 0), or 0. The runtime routine is cdecl and
+ * reads only. */
+#define CRT_STRCHR_VA 0x0013AFB0u
+
+static uint32_t str_find_char(uint32_t s, int8_t c)
+{
+    uint32_t args[2];
+    args[0] = s;
+    args[1] = (uint32_t)(int32_t)c;
+    return guest_call(CRT_STRCHR_VA, s, 0, 2, args);
+}
+
+void memstr_glue_str_find_char(void) { g_eax = str_find_char(g_ecx, (int8_t)g_edx); guest_return(0); }

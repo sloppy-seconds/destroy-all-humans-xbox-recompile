@@ -26,6 +26,27 @@ static float health_change(HealthPool *pool, float amount)
     return (float)h;
 }
 
+/* 0x000122F0. Set the pool to `value`, kept within [0, max]: a NaN or negative
+ * value gives 0, anything left smaller than the small-float constant (0.0001,
+ * the same number HEALTH_EPSILON holds, read from its other home in the
+ * image) becomes exactly 0. Returns the stored value (also written over its
+ * argument slot, kept). */
+#define SMALL_FLOAT_VA 0x00225C10u
+
+static float health_set_clamped(HealthPool *pool, float value)
+{
+    double h = value;
+    if ((x87_compare(0.0, h) & (X87_C0 | X87_C2)) != X87_C0)    /* not 0 < value */
+        h = 0.0;
+    if (!(x87_compare(h, pool->max) & (X87_C0 | X87_C3)))        /* h > max */
+        h = pool->max;
+    pool->value = (float)h;
+
+    if ((x87_compare(fabsf((float)h), *GUEST(const float, SMALL_FLOAT_VA)) & (X87_C0 | X87_C2)) == X87_C0)
+        pool->value = 0.0f;
+    return (float)h;
+}
+
 /* 0x00106A00. Change a character's health by `amount`. A gain goes straight
  * onto the pool; a loss is sent as a damage record of -amount through the
  * damage component, the same way a hit or a fall arrives (so it counts as
@@ -107,11 +128,28 @@ void health_glue_character_set_fraction(void)
     guest_return(4);
 }
 
+void health_glue_set_clamped(void)
+{
+    HealthPool *pool = GUEST(HealthPool, g_ecx);
+    uint32_t max_bits = *GUEST(uint32_t, g_ecx + 4u);
+    float stored = health_set_clamped(pool, *GUEST(float, g_esp + 4u));
+    *GUEST(float, g_esp + 4u) = stored;                        /* over the argument slot */
+    g_eax = (max_bits & 0xFFFF0000u) | x87_status_word();      /* residue, as health_glue_change */
+    guest_return(4);
+}
+
 /* ---- writes ---- */
 
 int health_writes_pool(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(HealthPool));
+}
+
+/* the pool, and the argument slot the stored value goes over */
+int health_writes_pool_and_arg(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(HealthPool));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
 }
 
 /* A gain writes the pool only; a loss runs the take-damage chain, whose writes

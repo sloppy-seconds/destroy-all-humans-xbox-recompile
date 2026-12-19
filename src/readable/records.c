@@ -222,3 +222,58 @@ void records_glue_record_248_has_8(void)
     g_eax = ((h->index * (uint32_t)sizeof(Record248)) & ~0xFFu) | has;
     guest_return(0);
 }
+
+/* 0x000FD600: when bit 0 of the flags byte (+0x88) is set, for each of the
+ * first four records ask the slot reset 0x000FFA70 (not readable yet: it marks
+ * as pending, and clears, every one of the record's sixteen slots whose number
+ * is not in the list) to run on the record that record's first dword names,
+ * with this object's list (+0x8C: a count, then the slot numbers at +8).
+ * Returns whether the loop ran, and the last callee's result (0). */
+#define RECORD_SLOT_RESET_VA 0x000FFA70u
+#define RECORD_COUNT_RESET   4
+
+typedef struct {
+    uint8_t  unknown_0x00[0x88];
+    uint8_t  flags;              /* +0x88 */
+    uint8_t  unknown_0x89[3];
+    uint8_t  slot_list[0x0C];    /* +0x8C  { count, unknown, slot numbers pointer } */
+} RecordOwner;
+_Static_assert(offsetof(RecordOwner, flags) == 0x88, "RecordOwner layout");
+_Static_assert(offsetof(RecordOwner, slot_list) == 0x8C, "RecordOwner layout");
+
+static bool owner_reset_record_slots(uint32_t owner_va, uint32_t *callee_result)
+{
+    uint32_t list_va = owner_va + offsetof(RecordOwner, slot_list);
+    if (!(GUEST(const RecordOwner, owner_va)->flags & 1u))
+        return false;
+    for (uint32_t i = 0; i < RECORD_COUNT_RESET; i++) {
+        uint32_t record_va = record_248_address(i);
+        *callee_result = guest_thiscall(RECORD_SLOT_RESET_VA, record_va, 1, &list_va);
+    }
+    return true;
+}
+
+void records_glue_owner_reset_record_slots(void)
+{
+    uint32_t result;
+    if (owner_reset_record_slots(g_ecx, &result))
+        g_eax = result;
+    guest_return(0);
+}
+
+/* the record each of the four names (the callee's target), whole */
+int records_writes_owner_reset_record_slots(GuestRange *out, int max)
+{
+    int n = 0;
+    if (!(GUEST(const RecordOwner, g_ecx)->flags & 1u))
+        return 0;
+    for (uint32_t i = 0; i < RECORD_COUNT_RESET; i++) {
+        uint32_t target = record_248_address(GUEST_U32(record_248_address(i)));
+        bool seen = false;
+        for (uint32_t j = 0; j < i; j++)
+            seen |= record_248_address(GUEST_U32(record_248_address(j))) == target;
+        if (!seen)
+            n = add_write_range(out, max, n, target, sizeof(Record248));
+    }
+    return n;
+}

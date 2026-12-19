@@ -1195,3 +1195,66 @@ int geometry_writes_oriented_box_set(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(OrientedBox));
 }
+
+/* 0x0011CDD0: place every item of a list at a point: the holder keeps the point
+ * (a float4: position and scale) at +0x0C, and walks its list (head +0x1C, the
+ * walk's cursor kept at +0x20 as the original does, re-read after each item, so an
+ * item's call may move it). Each node is {item, next}; an item's target (+0x14) is
+ * given the point at +0x44 and then has its placed matrix at +0x54 set from it
+ * (0x0011EFB0, not readable yet, which goes on to placed_matrix_set). Items that
+ * are 0 are skipped. Ends with the cursor 0. */
+#define ITEM_PLACE_VA 0x0011EFB0u
+
+typedef struct { uint32_t item_va; uint32_t next_va; } ListNode;
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t point[4];           /* +0x0C  float4 as bits */
+    uint32_t list_head_va;       /* +0x1C */
+    uint32_t cursor_va;          /* +0x20 */
+} PlacementHolder;
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t target_va; } PlaceableItem;
+typedef struct { uint8_t unknown_0x00[0x44]; uint32_t point[4]; PlacedMatrix matrix; } PlaceableTarget;
+_Static_assert(offsetof(PlacementHolder, list_head_va) == 0x1C, "PlacementHolder layout");
+_Static_assert(offsetof(PlaceableItem, target_va) == 0x14, "PlaceableItem layout");
+_Static_assert(offsetof(PlaceableTarget, matrix) == 0x54, "PlaceableTarget layout");
+
+static void place_list_items(PlacementHolder *h, const uint32_t point[4], uint32_t point_va)
+{
+    uint32_t node_va;
+    memcpy(h->point, point, sizeof h->point);
+    node_va = h->list_head_va;
+    h->cursor_va = node_va;
+    while (node_va) {
+        uint32_t item_va = GUEST(const ListNode, node_va)->item_va;
+        if (item_va)
+            guest_thiscall(ITEM_PLACE_VA, item_va, 1, &point_va);
+        node_va = GUEST(const ListNode, h->cursor_va)->next_va;
+        h->cursor_va = node_va;
+    }
+}
+
+void geometry_glue_place_list_items(void)
+{
+    uint32_t point_va = guest_arg(0);
+    place_list_items(GUEST(PlacementHolder, g_ecx), GUEST(const uint32_t, point_va), point_va);
+    g_eax = 0;                           /* the last node's next pointer */
+    guest_return(4);
+}
+
+/* the holder's point and cursor, and each item's target from its point on */
+int geometry_writes_place_list_items(GuestRange *out, int max)
+{
+    const PlacementHolder *h = GUEST(const PlacementHolder, g_ecx);
+    uint32_t node_va = h->list_head_va;
+    int n = add_write_range(out, max, 0, g_ecx + offsetof(PlacementHolder, point),
+                            sizeof(PlacementHolder) - offsetof(PlacementHolder, point));
+    for (int steps = 0; node_va && n >= 0 && steps < READABLE_MAX_RANGES; steps++) {
+        uint32_t item_va = GUEST(const ListNode, node_va)->item_va;
+        if (item_va)
+            n = add_write_range(out, max, n,
+                                GUEST(const PlaceableItem, item_va)->target_va + offsetof(PlaceableTarget, point),
+                                sizeof(PlaceableTarget) - offsetof(PlaceableTarget, point));
+        node_va = GUEST(const ListNode, node_va)->next_va;
+    }
+    return node_va ? -1 : n;
+}

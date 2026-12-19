@@ -854,3 +854,95 @@ void arrays_glue_first_nonzero_index(void)
     g_eax = (uint32_t)i;
     guest_return(0);
 }
+
+/* 0x0001E820: the value stored under a key in a sorted table of {value, key}
+ * pairs (the table sits 8 bytes into the object): the search routine at
+ * 0x0001E700 (not readable yet) finds the entry, handing its address back
+ * through a pointer; the answer is that entry's value, or 0 when the key is
+ * absent (the search then returns the end of the array). The search is
+ * given the address of the key's slot in the caller's argument area for its
+ * answer, and a two-dword probe holding the key, both of the original's
+ * stack; the glue lays them out. The entry's address is left in the key's
+ * argument slot (kept). */
+#define SORTED_TABLE_FIND_VA 0x0001E700u
+
+typedef struct { uint32_t value; int32_t key; } ValueKeyEntry;
+typedef struct { uint32_t unknown_0x00; int32_t key; } KeyProbe;
+typedef struct {
+    uint32_t unknown_0x00;
+    int32_t  count;              /* +0x04 */
+    uint32_t unknown_0x08;
+    uint32_t entries_va;         /* +0x0C  ValueKeyEntry[count] */
+} ValueKeyTable;
+typedef struct {
+    uint8_t       unknown_0x00[8];
+    ValueKeyTable table;         /* +0x08 */
+} ValueKeyTableOwner;
+_Static_assert(offsetof(ValueKeyTableOwner, table) == 8, "ValueKeyTableOwner layout");
+_Static_assert(offsetof(ValueKeyTable, entries_va) == 0x0C, "ValueKeyTable layout");
+
+static uint32_t value_key_table_lookup(uint32_t owner_va, uint32_t key_slot_va, uint32_t probe_va, int32_t key)
+{
+    uint32_t table_va = owner_va + offsetof(ValueKeyTableOwner, table);
+    const ValueKeyTable *table = GUEST(const ValueKeyTable, table_va);
+    uint32_t args[2], found_va, end_va;
+    GUEST(KeyProbe, probe_va)->key = key;
+    args[0] = key_slot_va;
+    args[1] = probe_va;
+    guest_call(SORTED_TABLE_FIND_VA, table_va, key_slot_va, 2, args);
+    found_va = GUEST_U32(key_slot_va);
+    end_va = table->entries_va + (uint32_t)table->count * (uint32_t)sizeof(ValueKeyEntry);
+    return found_va == end_va ? 0 : GUEST(const ValueKeyEntry, found_va)->value;
+}
+
+void arrays_glue_value_key_table_lookup(void)
+{
+    uint32_t entry = g_esp, key_slot = entry + 4u;
+    int32_t key = (int32_t)guest_arg(0);
+    g_esp = entry - sizeof(KeyProbe);     /* the probe is a local of the original */
+    g_eax = value_key_table_lookup(g_ecx, key_slot, g_esp, key);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int arrays_writes_value_key_table_lookup(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}
+
+/* 0x00042BF0: the total of a float (+0x4C) over the objects a table of 0xA8-byte
+ * entries points to (each entry's pointer at +0x0C): the table is the owner's
+ * (+0x2C) and the entry count is the int a pointer in its helper (+0x24, +0x7C)
+ * names. The sum starts at 0 and adds in entry order, each add rounded by the
+ * x87; no entries (or a negative count) gives 0. Returned in ST0. What the
+ * entries and the float are is not known. */
+typedef struct { uint8_t unknown_0x00[0x4C]; float amount; } EntryTarget;
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t target_va; uint8_t unknown_0x10[0xA8 - 0x10]; } TotalEntry;
+typedef struct { uint8_t unknown_0x00[0x7C]; uint32_t count_va; } TotalHelper;      /* +0x7C -> int32_t */
+typedef struct {
+    uint8_t  unknown_0x00[0x24];
+    uint32_t helper_va;          /* +0x24 */
+    uint8_t  unknown_0x28[4];
+    uint32_t entries_va;         /* +0x2C  TotalEntry[count] */
+} EntryOwner;
+_Static_assert(sizeof(TotalEntry) == 0xA8, "TotalEntry size");
+_Static_assert(offsetof(EntryTarget, amount) == 0x4C, "EntryTarget layout");
+_Static_assert(offsetof(TotalHelper, count_va) == 0x7C, "TotalHelper layout");
+_Static_assert(offsetof(EntryOwner, entries_va) == 0x2C, "EntryOwner layout");
+
+static double entries_amount_total(const EntryOwner *owner)
+{
+    int32_t count = *GUEST(const int32_t, GUEST(const TotalHelper, owner->helper_va)->count_va);
+    const TotalEntry *entries = GUEST(const TotalEntry, owner->entries_va);
+    double total = 0.0;
+    for (int32_t i = 0; i < count; i++)
+        total = x87_add(total, GUEST(const EntryTarget, entries[i].target_va)->amount);
+    return total;
+}
+
+void arrays_glue_entries_amount_total(void)
+{
+    double total = entries_amount_total(GUEST(const EntryOwner, g_ecx));
+    guest_return(0);
+    guest_return_st0(total);
+}

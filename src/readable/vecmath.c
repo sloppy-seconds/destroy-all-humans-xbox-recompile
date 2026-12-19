@@ -1825,3 +1825,82 @@ int vecmath_writes_probe_closeness_score(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
 }
+
+/* ---------------------------------------------------------------- colour ramp */
+
+/* 0x001A3400: fill entries [first, last] of a colour ramp (a header dword,
+ * then packed 32-bit colours) with a straight blend from colour `from` to
+ * colour `to`, both float vectors {x, y, z, w} in 0..1:
+ *   step = (to - from) * (1 / (last - first));  colour_i = from + i step
+ * Each entry packs the four channels as bytes, w in the top byte down to x in
+ * the low byte, each byte the low byte of (channel * 255) converted by the C
+ * runtime's float-to-int (0x00139AF0, on the x87). An empty range (first >
+ * last, signed) writes nothing. The two working colours are the routine's own
+ * locals, at the guest address the glue passes (the helpers take them by
+ * address). Arguments first, last, from, to; callers ignore the result. */
+#define CRT_FTOL_VA          0x00139AF0u
+#define COLOUR_CHANNEL_MAX_VA 0x002342B8u   /* 255.0f */
+#define VEC4_SUB_VA          0x000D4860u
+#define VEC4_SCALE_BY_VA     0x000D4AD0u
+#define VEC4_ADD_TO_VA       0x000D47E0u
+
+typedef struct { uint32_t unknown_0x00; uint32_t colours[1]; } ColourRamp;   /* entries from +0x04 */
+_Static_assert(offsetof(ColourRamp, colours) == 4, "ColourRamp layout");
+
+typedef struct { Vec4 colour, step; } RampWorking;
+
+/* the low byte of the runtime's float-to-int of (channel * 255) */
+static uint32_t colour_channel_byte(float channel)
+{
+    guest_push_st0(x87_mul((double)channel, (double)*GUEST(float, COLOUR_CHANNEL_MAX_VA)));
+    return guest_call(CRT_FTOL_VA, 0, 0, 0, NULL) & 0xFFu;
+}
+
+static void colour_ramp_fill(ColourRamp *ramp, int32_t first, int32_t last, uint32_t from_va,
+                             uint32_t to_va, uint32_t working_va)
+{
+    RampWorking *w = GUEST(RampWorking, working_va);
+    uint32_t colour_va = working_va + offsetof(RampWorking, colour);
+    uint32_t step_va = working_va + offsetof(RampWorking, step);
+    float inv_span = *GUEST(float, GAME_FLOAT_1_VA) / ((float)last - (float)first);
+    uint32_t inv_span_bits;
+    uint32_t arg;
+    memcpy(&inv_span_bits, &inv_span, sizeof inv_span_bits);
+    arg = from_va;
+    guest_call(VEC4_SUB_VA, step_va, to_va, 1, &arg);               /* step = to - from */
+    guest_call(VEC4_SCALE_BY_VA, step_va, to_va, 1, &inv_span_bits);
+    w->colour = *GUEST(const Vec4, from_va);
+    if (first > last)
+        return;
+    for (uint32_t i = 0, n = (uint32_t)(last - first) + 1u; i < n; i++) {
+        uint32_t packed = colour_channel_byte(w->colour.w) << 24;
+        packed |= colour_channel_byte(w->colour.z) << 16;
+        packed |= colour_channel_byte(w->colour.y) << 8;
+        packed |= colour_channel_byte(w->colour.x);
+        ramp->colours[first + i] = packed;
+        guest_call(VEC4_ADD_TO_VA, colour_va, step_va, 0, NULL);
+    }
+}
+
+void vecmath_glue_colour_ramp_fill(void)
+{
+    uint32_t entry = g_esp;
+    int32_t first = (int32_t)guest_arg(0), last = (int32_t)guest_arg(1);
+    uint32_t from_va = guest_arg(2), to_va = guest_arg(3);
+    /* the two working colours are 0x20 bytes of locals below the return address */
+    g_esp = entry - sizeof(RampWorking);
+    colour_ramp_fill(GUEST(ColourRamp, g_ecx), first, last, from_va, to_va, g_esp);
+    g_esp = entry;
+    guest_return(16);   /* eax left as it is: the original's is residue of the last callee, callers ignore it */
+}
+
+int vecmath_writes_colour_ramp_fill(GuestRange *out, int max)
+{
+    int32_t first = (int32_t)guest_arg(0), last = (int32_t)guest_arg(1);
+    if (first > last)
+        return 0;
+    if ((uint32_t)(last - first) >= 8192u)
+        return -1;   /* more entries than the harness can hold */
+    return add_write_range(out, max, 0, g_ecx + offsetof(ColourRamp, colours) + 4u * (uint32_t)first,
+                           4u * ((uint32_t)(last - first) + 1u));
+}

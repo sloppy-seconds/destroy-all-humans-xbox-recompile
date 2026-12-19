@@ -14,6 +14,7 @@
 #include "readable.h"
 #include "types/objects.h"
 #include "types/arrays.h"
+#include <stdbool.h>
 #include <string.h>
 
 typedef struct { float x, y, z; } Vec3;
@@ -607,6 +608,36 @@ void matrix_glue_capsule_world_bounds(void)
     guest_return(12);
 }
 
+/* 0x001A65D0: the same capsule's world bounds, by the variant helper
+ * 0x001A6380 (not readable yet): it gets the matrix, the two end points and
+ * the margin and fills the 32-byte result. Arguments M, extra, out; returns
+ * what the helper returns.
+ *   margin = extra + cap->radius   (x87 add, stored as a float) */
+static uint32_t capsule_world_bounds_variant(uint32_t cap_va, uint32_t matrix_va, float extra,
+                                             uint32_t out_va)
+{
+    const Capsule *cap = GUEST(const Capsule, cap_va);
+    float margin = (float)x87_add(extra, cap->radius);
+    uint32_t margin_bits;
+    uint32_t args[5];
+    memcpy(&margin_bits, &margin, sizeof margin_bits);
+    args[0] = matrix_va;
+    args[1] = cap_va + offsetof(Capsule, end[0]);
+    args[2] = cap_va + offsetof(Capsule, end[1]);
+    args[3] = margin_bits;
+    args[4] = out_va;
+    return guest_call(0x001A6380u, args[1], args[2], 5, args);
+}
+
+void matrix_glue_capsule_world_bounds_variant(void)
+{
+    uint32_t extra_bits = guest_arg(1);
+    float extra;
+    memcpy(&extra, &extra_bits, sizeof extra);
+    g_eax = capsule_world_bounds_variant(g_ecx, guest_arg(0), extra, guest_arg(2));
+    guest_return(12);
+}
+
 int matrix_writes_arg2_box(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(2); out[0].len = 32; return 1; }
 
 /* 0x000B70E0: a box's support vertex in direction v: the half extents
@@ -615,9 +646,11 @@ int matrix_writes_arg2_box(GuestRange *out, int max) { if (max < 1) return 0; ou
  * x, y, z -- or-ed with 0x3F000000. out first receives the plain half
  * extents. Arguments v, out; returns out. */
 typedef struct {
-    uint8_t  unknown_0x00[0x10];
+    uint8_t  unknown_0x00[0x0C];
+    float    margin;             /* +0x0C  added to the bounds' radius */
     uint32_t half_extents[4];    /* +0x10  floats, handled as bits here */
 } Box;
+_Static_assert(offsetof(Box, margin) == 0x0C, "Box layout");
 _Static_assert(offsetof(Box, half_extents) == 0x10, "Box layout");
 
 static void box_support_vertex(const Box *box, const uint32_t *v, uint32_t *out)
@@ -639,6 +672,34 @@ void matrix_glue_box_support_vertex(void)
     box_support_vertex(GUEST(Box, g_ecx), GUEST(uint32_t, guest_arg(0)), GUEST(uint32_t, out));
     g_eax = out;
     guest_return(8);
+}
+
+/* 0x000B70B0: a box's bounds in world space for the transform `matrix`: the
+ * box's half extents and a margin (the caller's extra + the box's own margin)
+ * go to the oriented-box bounds routine 0x000B6FF0, which fills the 32-byte
+ * result `out`. Arguments matrix, extra, out; returns out (from the callee).
+ *   margin = extra + box->margin   (x87 add, stored as a float) */
+static uint32_t box_world_bounds(uint32_t box_va, uint32_t matrix_va, float extra, uint32_t out_va)
+{
+    const Box *box = GUEST(const Box, box_va);
+    float margin = (float)x87_add(extra, box->margin);
+    uint32_t margin_bits;
+    uint32_t args[4];
+    memcpy(&margin_bits, &margin, sizeof margin_bits);
+    args[0] = matrix_va;
+    args[1] = box_va + offsetof(Box, half_extents);
+    args[2] = margin_bits;
+    args[3] = out_va;
+    return guest_thiscall(0x000B6FF0u, matrix_va, 4, args);
+}
+
+void matrix_glue_box_world_bounds(void)
+{
+    uint32_t extra_bits = guest_arg(1);
+    float extra;
+    memcpy(&extra, &extra_bits, sizeof extra);
+    g_eax = box_world_bounds(g_ecx, guest_arg(0), extra, guest_arg(2));
+    guest_return(12);
 }
 
 /* 0x00093310: a bounding sphere {centre, radius} through matrix M: the
@@ -1012,6 +1073,86 @@ void matrix_glue_inertia_add_point_mass(void)
 int matrix_writes_inertia_add_point_mass(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, guest_arg(2), sizeof(Mat4));
+}
+
+/* 0x000C85E0's inverse, 0x000C8540: take a point mass t at v back out of the
+ * inertia tensor in the 3x3 part of m (the parallel-axis shift undone):
+ *   m[0][0] -= (y*y + z*z) * t     m[0][1] += t*x*y   (also written to m[1][0])
+ *   m[1][1] -= (x*x + z*z) * t     m[1][2] += t*z*y   (also written to m[2][1])
+ *   m[2][2] -= (x*x + y*y) * t     m[2][0] += t*x*z   (also written to m[0][2])
+ * Every product and sum is rounded by the x87 as it goes; v is read at each
+ * use, in the original's order (kept: it matters when v lies inside m). */
+static void inertia_remove_point_mass(const Vec3 *v, float mass, Mat4 *m)
+{
+    double t = mass;
+    m->m[0][0] = (float)x87_sub(m->m[0][0], x87_mul(x87_add(x87_mul(v->y, v->y), x87_mul(v->z, v->z)), t));
+    m->m[1][1] = (float)x87_sub(m->m[1][1], x87_mul(x87_add(x87_mul(v->x, v->x), x87_mul(v->z, v->z)), t));
+    m->m[2][2] = (float)x87_sub(m->m[2][2], x87_mul(x87_add(x87_mul(v->x, v->x), x87_mul(v->y, v->y)), t));
+    m->m[0][1] = m->m[1][0] = (float)x87_add(x87_mul(x87_mul(t, v->x), v->y), m->m[0][1]);
+    m->m[1][2] = m->m[2][1] = (float)x87_add(x87_mul(x87_mul(t, v->z), v->y), m->m[1][2]);
+    m->m[2][0] = m->m[0][2] = (float)x87_add(x87_mul(x87_mul(t, v->x), v->z), m->m[2][0]);
+}
+
+/* cdecl (v, mass, m); the caller pops. eax ends as m. */
+void matrix_glue_inertia_remove_point_mass(void)
+{
+    uint32_t m = guest_arg(2);
+    uint32_t mass_bits = guest_arg(1);
+    float mass;
+    memcpy(&mass, &mass_bits, sizeof mass);
+    inertia_remove_point_mass(GUEST(const Vec3, guest_arg(0)), mass, GUEST(Mat4, m));
+    g_eax = m;
+    guest_return(0);
+}
+
+/* 0x000C8400: mass properties of a solid sphere of radius r and mass m:
+ *   volume = r r r (4 pi / 3)       inertia = m r r 0.4 on the diagonal
+ * written to `out` (zero centre of mass and off-diagonal terms). Returns
+ * true, writing nothing, when the radius or the mass is not above zero (a NaN
+ * is accepted and goes through). */
+#define SPHERE_INERTIA_FACTOR_VA 0x002279D4u   /* 0.4f */
+#define SPHERE_VOLUME_FACTOR_VA  0x00232954u   /* 4 pi / 3 */
+
+typedef struct {
+    float volume;                /* +0x00 */
+    float mass;                  /* +0x04 */
+    uint32_t unknown_0x08[2];    /* not written */
+    float centre_of_mass[4];     /* +0x10  zero */
+    float inertia[3][4];         /* +0x20  rows 16 bytes apart */
+} SolidProperties;
+_Static_assert(offsetof(SolidProperties, centre_of_mass) == 0x10, "SolidProperties layout");
+_Static_assert(offsetof(SolidProperties, inertia) == 0x20, "SolidProperties layout");
+_Static_assert(sizeof(SolidProperties) == 0x50, "SolidProperties layout");
+
+static bool sphere_mass_properties(float radius, float mass, SolidProperties *out)
+{
+    double r2, inertia;
+    if (mass <= 0.0f || radius <= 0.0f)      /* false for a NaN: it goes through (kept) */
+        return true;
+    r2 = x87_mul(radius, radius);
+    inertia = x87_mul(x87_mul(mass, r2), *GUEST(const float, SPHERE_INERTIA_FACTOR_VA));
+    memset(out->centre_of_mass, 0, sizeof out->centre_of_mass);
+    memset(out->inertia, 0, sizeof out->inertia);
+    out->inertia[0][0] = out->inertia[1][1] = out->inertia[2][2] = (float)inertia;
+    out->mass = mass;
+    out->volume = (float)x87_mul(x87_mul(r2, radius), *GUEST(const float, SPHERE_VOLUME_FACTOR_VA));
+    return false;
+}
+
+/* cdecl (radius, mass, out); the caller pops. eax = 1 when refused, else 0. */
+void matrix_glue_sphere_mass_properties(void)
+{
+    uint32_t radius_bits = guest_arg(0), mass_bits = guest_arg(1);
+    float radius, mass;
+    memcpy(&radius, &radius_bits, sizeof radius);
+    memcpy(&mass, &mass_bits, sizeof mass);
+    g_eax = sphere_mass_properties(radius, mass, GUEST(SolidProperties, guest_arg(2))) ? 1u : 0u;
+    guest_return(0);
+}
+
+int matrix_writes_sphere_mass_properties(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(2), sizeof(SolidProperties));
 }
 
 /* 0x000D7AA0: the unit quaternion of a rotation matrix, the SSE sibling of

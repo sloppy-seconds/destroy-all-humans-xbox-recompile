@@ -1493,3 +1493,50 @@ int classes_writes_construct_2380c0(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(Class2380C0));
 }
+
+/* 0x00121100: start of the class with the vtable at 0x00236ECC (a destructor or
+ * reset: the class's vtable is stored, then control goes on to its base's
+ * routine 0x00121CC0, not readable yet, which stores the base's vtable
+ * 0x00236FA8 and returns). The original tail-jumps there; the base's store is the
+ * one that stays. */
+#define VTABLE_236ECC 0x00236ECCu
+#define BASE_RESET_236FA8_VA 0x00121CC0u
+
+typedef struct { uint32_t vtable; } Class236ECC;
+
+static void class_236ecc_reset(uint32_t self_va)
+{
+    GUEST(Class236ECC, self_va)->vtable = VTABLE_236ECC;
+    guest_thiscall(BASE_RESET_236FA8_VA, self_va, 0, NULL);
+}
+
+/* thiscall, no arguments; eax is left as the caller had it (the original never touches it) */
+void classes_glue_class_236ecc_reset(void)
+{
+    class_236ecc_reset(g_ecx);
+    guest_return(0);
+}
+
+int classes_writes_ecx_vtable(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(uint32_t)); }
+
+/* 0x000DA9E0: constructor of the class with the vtable at 0x002339F8: the base's
+ * constructor 0x000DAA10 (not readable yet) stores the base vtable 0x00233A08,
+ * then the class's own replaces it. Returns this. */
+#define VTABLE_2339F8 0x002339F8u
+#define BASE_CONSTRUCT_233A08_VA 0x000DAA10u
+
+typedef struct { uint32_t vtable; } Class2339F8;
+
+static void construct_2339f8(uint32_t self_va)
+{
+    guest_thiscall(BASE_CONSTRUCT_233A08_VA, self_va, 0, NULL);
+    GUEST(Class2339F8, self_va)->vtable = VTABLE_2339F8;
+}
+
+void classes_glue_construct_2339f8(void)
+{
+    uint32_t self = g_ecx;
+    construct_2339f8(self);
+    g_eax = self;
+    guest_return(0);
+}

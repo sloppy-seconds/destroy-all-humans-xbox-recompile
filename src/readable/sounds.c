@@ -15,15 +15,20 @@
 
 #define RNG_VA        0x00278A58u     /* the shared generator's state word */
 #define RNG_BELOW_VA  0x000D4290u     /* rng_below (rng.c): [0, n) */
+#define RNG_UNIT_VA   0x000D42C0u     /* rng_unit (rng.c): a float in [0, 1] */
+#define PERCENT_SCALE_VA 0x00226E38u  /* 0.01f */
 
 /* A cue as the pick reads it (the audio group's cue record). */
 typedef struct {
     uint32_t played;      /* +0x00 the no-repeat mode's mask of played entries */
     uint32_t sounds;      /* +0x04 -> the sounds, one pointer each */
-    uint8_t  pad[3];      /* +0x08 */
+    int8_t   spread_low;  /* +0x08 */
+    int8_t   spread_high; /* +0x09 */
+    uint8_t  floor_percent; /* +0x0A */
     uint8_t  count_mode;  /* +0x0B count << 2 | mode */
     uint8_t  next;        /* +0x0C the next (in order) or the last played (no repeat) */
 } CuePick;
+_Static_assert(offsetof(CuePick, count_mode) == 0x0B, "CuePick layout");
 
 enum { MODE_RANDOM = 0, MODE_IN_ORDER = 1, MODE_NO_REPEAT = 2 };
 
@@ -262,4 +267,53 @@ int sounds_writes_thought_lookup(GuestRange *out, int max)
     n = add_write_range(out, max, n, GUEST_U32(E + 0x14u), 4);
     n = add_write_range(out, max, n, it, 6);
     return add_write_range(out, max, n, RNG_VA, 4);
+}
+
+/* ---- a cue's random variation (the two bytes' spread, the floor) ----
+ * What the cue record's bytes at +8 .. +0xA mean in game terms is not known;
+ * these draw from the shared generator's unit float u. */
+
+static double draw_unit(void)
+{
+    guest_thiscall(RNG_UNIT_VA, RNG_VA, 0, NULL);
+    return guest_pop_st0();
+}
+
+/* 0x000D1790 -- a random offset centred on zero, as wide as the cue's signed
+ * byte range:  w = high - low;  offset = u w - w / 2 */
+static double cue_spread_sample(const CuePick *cue)
+{
+    float width = (float)(cue->spread_high - cue->spread_low);
+    double u = draw_unit();
+    return x87_sub(x87_mul(u, width), x87_mul(width, *GUEST(float, GAME_FLOAT_HALF_VA)));
+}
+
+void sounds_glue_cue_spread_sample(void)
+{
+    double v = cue_spread_sample(GUEST(const CuePick, g_ecx));
+    guest_return(0);
+    guest_return_st0(v);
+}
+
+/* 0x000D17C0 -- a random fraction between the cue's floor and 1:
+ *   f = floor_percent 0.01 (rounded to float);  fraction = u (1 - f) + f */
+static double cue_floor_blend_sample(const CuePick *cue)
+{
+    float floor_fraction = (float)x87_mul((double)cue->floor_percent,
+                                          (double)*GUEST(float, PERCENT_SCALE_VA));
+    double u = draw_unit();
+    return x87_add(x87_mul(u, x87_sub(*GUEST(float, GAME_FLOAT_1_VA), floor_fraction)), floor_fraction);
+}
+
+void sounds_glue_cue_floor_blend_sample(void)
+{
+    double v = cue_floor_blend_sample(GUEST(const CuePick, g_ecx));
+    guest_return(0);
+    guest_return_st0(v);
+}
+
+/* both advance the shared generator */
+int sounds_writes_cue_sample(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, RNG_VA, 4);
 }

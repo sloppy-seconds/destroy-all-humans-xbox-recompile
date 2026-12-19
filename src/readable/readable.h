@@ -138,6 +138,22 @@ static inline uint32_t guest_call_raw(uint32_t va, uint32_t ecx, uint32_t edx,
     return g_eax;
 }
 
+/* A true tail jump (`jmp va` with the caller's stack as it stands): the callee sees the
+ * original's own return address and argument slots, so stores it makes into those slots
+ * (scratch) land where the original's do, and its `ret N` pops for the glue, which
+ * therefore does not call guest_return. Use it only when guest_thiscall + guest_return
+ * would differ, i.e. the callee writes its argument slots. Not seen by
+ * DAH_READABLE=trace or the leaf log: a routine using it is checked by shadow and
+ * replay only. */
+static inline void guest_tail_jump(uint32_t va, uint32_t ecx)
+{
+    void (*fn)(void) = recomp_lookup_manual(va);
+    if (!fn)
+        fn = recomp_lookup(va);
+    g_ecx = ecx;
+    fn();
+}
+
 static inline uint32_t guest_call(uint32_t va, uint32_t ecx, uint32_t edx,
                                   unsigned nargs, const uint32_t *args)
 {

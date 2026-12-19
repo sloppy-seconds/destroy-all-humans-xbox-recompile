@@ -152,6 +152,43 @@ static uint32_t field_130_48(const HasLinked130 *o) { return GUEST(const Linked1
 
 void objects_glue_field_130_48(void) { g_eax = field_130_48(GUEST(HasLinked130, g_ecx)); guest_return(0); }
 
+/* 0x000804A0: when bit 1 of the flags word of the info block hanging off the
+ * object's body (+0x130, then +0x4C) is clear, ask the class check at
+ * 0x00081C80 (not readable yet) and answer what it says; when the bit is set
+ * the answer is false and the check is not asked. A missing info block counts
+ * as flags 0. `flags` returns the word read, for the glue's residue. */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t flags; } InfoBlock;
+typedef struct { uint8_t unknown_0x00[0x4C]; uint32_t info_va; } ObjectBody;   /* +0x30 + 0x1C */
+typedef struct {
+    uint8_t  unknown_0x00[0x130];
+    uint32_t body_va;            /* +0x130  ObjectBody * */
+} ObjectWithBody;
+_Static_assert(offsetof(InfoBlock, flags) == 8, "InfoBlock layout");
+_Static_assert(offsetof(ObjectBody, info_va) == 0x4C, "ObjectBody layout");
+_Static_assert(offsetof(ObjectWithBody, body_va) == 0x130, "ObjectWithBody layout");
+#define OBJECT_FLAG_SKIP_CLASS_CHECK 2u    /* bit 1 of InfoBlock.flags */
+#define OBJECT_CLASS_CHECK_VA 0x00081C80u
+
+static bool object_class_check_unless_flagged(uint32_t self, uint32_t *flags, uint32_t *check_result)
+{
+    uint32_t info_va = GUEST(const ObjectBody, GUEST(const ObjectWithBody, self)->body_va)->info_va;
+    *flags = info_va ? GUEST(const InfoBlock, info_va)->flags : 0;
+    if (*flags & OBJECT_FLAG_SKIP_CLASS_CHECK)
+        return false;
+    *check_result = guest_thiscall(OBJECT_CLASS_CHECK_VA, self, 0, NULL);
+    return true;
+}
+
+void objects_glue_object_class_check_unless_flagged(void)
+{
+    uint32_t flags, check_result = 0;
+    if (object_class_check_unless_flagged(g_ecx, &flags, &check_result))
+        g_eax = check_result;
+    else
+        g_eax = (flags >> 1) & ~0xFFu;   /* xor al, al over flags >> 1: al = false (kept) */
+    guest_return(0);
+}
+
 /* 0x00082550: true when the dwords at +0x30 and +0x34 are equal. */
 typedef struct { uint8_t unknown_0x00[0x30]; uint32_t field_0x30, field_0x34; } Pair30;
 _Static_assert(offsetof(Pair30, field_0x34) == 0x34, "Pair30 layout");
@@ -1226,4 +1263,118 @@ void objects_glue_helper_value(void)
 int objects_writes_helper_value(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+}
+
+/* 0x001083F0: a total over three dword fields of the object's helper (+0x28):
+ * +0x7C + +0x74 + +0x6C; without a helper, the same kind of total over the
+ * sub-object the owner (+0x00) gives (asked for 0, as in helper_value):
+ * +0x34 + +0x2C + +0x24; 0 when there is none. Wrapping 32-bit sums, added in
+ * that order. What the fields count is not known. */
+typedef struct {
+    uint8_t  unknown_0x00[0x6C];
+    uint32_t term_0x6C;
+    uint8_t  unknown_0x70[4];
+    uint32_t term_0x74;
+    uint8_t  unknown_0x78[4];
+    uint32_t term_0x7C;
+} HelperTerms;
+typedef struct {
+    uint8_t  unknown_0x00[0x24];
+    uint32_t term_0x24;
+    uint8_t  unknown_0x28[4];
+    uint32_t term_0x2C;
+    uint8_t  unknown_0x30[4];
+    uint32_t term_0x34;
+} SubObjectTerms;
+_Static_assert(offsetof(HelperTerms, term_0x7C) == 0x7C, "HelperTerms layout");
+_Static_assert(offsetof(SubObjectTerms, term_0x34) == 0x34, "SubObjectTerms layout");
+
+static uint32_t helper_terms_total(const ObjectWithHelper *o)
+{
+    if (o->helper) {
+        const HelperTerms *h = GUEST(const HelperTerms, o->helper);
+        return (h->term_0x7C + h->term_0x74) + h->term_0x6C;
+    } else {
+        const uint32_t zero = 0;
+        uint32_t sub_object = guest_thiscall(OWNER_SUB_OBJECT_VA, o->owner, 1, &zero);
+        const SubObjectTerms *s = GUEST(const SubObjectTerms, sub_object);
+        return sub_object ? (s->term_0x34 + s->term_0x2C) + s->term_0x24 : 0u;
+    }
+}
+
+void objects_glue_helper_terms_total(void)
+{
+    g_eax = helper_terms_total(GUEST(const ObjectWithHelper, g_ecx));
+    guest_return(0);
+}
+
+/* 0x00104760: pass a two-argument call on to the object this one holds (+0x00),
+ * if it holds one (0x0011BC60, not readable yet: it sets that object's +0x9C and
+ * +0xB4 from the arguments and passes them on to its part at +0xA0, which
+ * records them, and on some paths uses the argument slots themselves as
+ * scratch). The original tail-jumps, so the glue does too: the callee must work
+ * on the caller's own argument slots and pop them. Without a held object it
+ * only pops them. */
+#define HELD_OBJECT_CALL_VA 0x0011BC60u
+
+typedef struct { uint32_t held_va; } HoldsObject;
+
+static uint32_t held_object(const HoldsObject *o) { return o->held_va; }
+
+void objects_glue_forward_to_held_object(void)
+{
+    uint32_t held = held_object(GUEST(const HoldsObject, g_ecx));
+    if (!held) {
+        guest_return(8);
+        return;
+    }
+    /* the callee uses its argument slots as scratch: a real tail jump, its `ret 8` pops */
+    guest_tail_jump(HELD_OBJECT_CALL_VA, held);
+}
+
+/* What the held object's call (0x0011BC60 and the part routine 0x0011AEC0 it
+ * goes on to) may write: the held object's two fields, its part's source
+ * pointer and 0x44-byte current entry, one byte in each of the part's items
+ * (as many as it counts), and both argument slots. */
+typedef struct {
+    uint8_t  unknown_0x00[0x9C];
+    uint32_t value_0x9C;
+    uint32_t part_va;            /* +0xA0 */
+    uint8_t  unknown_0xA4[0x10];
+    uint32_t value_0xB4;
+} HeldObject;
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t source_va;          /* +0x14 */
+    uint8_t  unknown_0x18[0x58];
+    uint8_t  entry[0x44];        /* +0x70 */
+    uint8_t  unknown_0xB4[0x14];
+    int32_t  item_count;         /* +0xC8 */
+    uint32_t unknown_0xCC;
+    uint32_t items_va;           /* +0xD0  uint32_t[item_count], each an object with a flag byte at +0x40 */
+} HeldPart;
+_Static_assert(offsetof(HeldObject, value_0xB4) == 0xB4, "HeldObject layout");
+_Static_assert(offsetof(HeldPart, entry) == 0x70, "HeldPart layout");
+_Static_assert(offsetof(HeldPart, items_va) == 0xD0, "HeldPart layout");
+#define PART_ITEM_FLAG_OFFSET 0x40u
+
+int objects_writes_forward_to_held_object(GuestRange *out, int max)
+{
+    uint32_t held = GUEST(const HoldsObject, g_ecx)->held_va, part_va;
+    const HeldPart *part;
+    int n;
+    if (!held)
+        return 0;
+    n = add_write_range(out, max, 0, held + offsetof(HeldObject, value_0x9C), sizeof(uint32_t));
+    n = add_write_range(out, max, n, held + offsetof(HeldObject, value_0xB4), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_esp + 4u, 8);
+    part_va = GUEST(const HeldObject, held)->part_va;
+    if (!part_va)
+        return n;
+    part = GUEST(const HeldPart, part_va);
+    n = add_write_range(out, max, n, part_va + offsetof(HeldPart, source_va), sizeof(uint32_t));
+    n = add_write_range(out, max, n, part_va + offsetof(HeldPart, entry), sizeof(part->entry));
+    for (int32_t i = 0; i < part->item_count && n >= 0; i++)
+        n = add_write_range(out, max, n, GUEST_U32(part->items_va + 4u * (uint32_t)i) + PART_ITEM_FLAG_OFFSET, 1);
+    return n;
 }
