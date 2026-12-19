@@ -245,11 +245,13 @@ static void quat_interp(const float *A, const float *B, float u,
 
 void animation_glue_quat_interp(void)
 {
+    /* ecx first: quat_interp calls acosf/sinf through guest_call, which sets ecx */
+    const uint32_t out = g_ecx;
     float A[4], B[4], O[4];
     memcpy(A, GUEST(const float, g_edx), 16);
     memcpy(B, GUEST(const float, guest_arg(0)), 16);
     quat_interp(A, B, fbits(guest_arg(1)), O, g_esp + 4u, g_esp + 8u);
-    memcpy(GUEST(float, g_ecx), O, 16);
+    memcpy(GUEST(float, out), O, 16);
     guest_return(8);
 }
 
