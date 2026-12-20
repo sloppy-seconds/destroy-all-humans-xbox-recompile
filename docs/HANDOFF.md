@@ -86,6 +86,20 @@ nothing from `/var/tmp` committed.
   the slot below its quat — keep the garbage); (5) a callee's writes must be
   declared by the outer writes() from entry state — for pool_take_clear that
   means predicting the node as `[pool+0xCCC]` before the callee runs.
+- **Batch 24 (2026-12-21): four more mediums, all live first try.** 49BD0 +
+  89440 (erase-by-value over the 11C50 array eraser), 48F10
+  (construct_tuned), 1AF060 (stamp_globals). Lessons: (1) float constants in
+  lifted code must be decoded from the hex, not guessed — 0x3CA3D70A is 0.02f
+  and 0x3DA3D70A is 0.08f, and three fields differed by a factor of ten until
+  the replay diffs said so; (2) when a lifted body writes a run of absolute
+  global addresses, build the struct from the base and keep the padding
+  arithmetic honest (`unknown_0x1C[0x30]`, not `[0x4C]` — the _Static_assert
+  catches it); (3) the xmm constants a body stores may be loaded after a
+  call — read them where the original reads them; (4) 1AF060 is boot-time:
+  farm_from_title reaches it exactly once, so its live evidence is 1 call at
+  300 s. Deferred with notes: 181490 (SEH chain registration through
+  `g_fs_base`, callee args in eax/edx not on the stack despite the pushes),
+  D2200 (SET_LO8 leaves old eax bits in the return value on two paths).
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),

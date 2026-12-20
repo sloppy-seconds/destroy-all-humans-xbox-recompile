@@ -297,6 +297,8 @@ void sub_0009BF40(void); void objects_glue_forward_flag_zero(void); int objects_
 void sub_0011D650(void); void lists_glue_pool_take_clear(void); int lists_writes_pool_take_clear(GuestRange *, int);
 void sub_001320B0(void); void leaves_glue_vec4_send_zero(void); int leaves_writes_vec4_send_zero(GuestRange *, int);
 void sub_0006F620(void); void small_glue_noop_clear60(void); int small_writes_noop_clear60(GuestRange *, int);
+void sub_00048F10(void); void small_glue_construct_tuned(void); int small_writes_construct_tuned(GuestRange *, int);
+void sub_001AF060(void); void small_glue_stamp_globals(void); int small_writes_stamp_globals(GuestRange *, int);
 void sub_000AA6C0(void); void classes_glue_construct_sentinel(void); int classes_writes_construct_sentinel(GuestRange *, int);
 void sub_00128C80(void); void matrix_glue_quat_self_from_matrix(void); int matrix_writes_quat_self_from_matrix(GuestRange *, int);
 void sub_00125040(void); void objects_glue_attachment_vec3(void); int objects_writes_attachment_vec3(GuestRange *, int);
@@ -323,6 +325,8 @@ void sub_000D9BE0(void); void small_glue_global_250b0c_get(void);
 void sub_00132030(void); void small_glue_global_286884_child(void);
 void sub_0010DCA0(void); void vertex_glue_vertex_sized_total(void);
 void sub_0008A620(void); void arrays_glue_record72_find(void); int arrays_writes_record72_find(GuestRange *, int);
+void sub_00049BD0(void); void arrays_glue_array_erase_value(void); int arrays_writes_array_erase_value(GuestRange *, int);
+void sub_00089440(void); void arrays_glue_array4_erase_value(void); int arrays_writes_array4_erase_value(GuestRange *, int);
 void sub_0008A690(void); void arrays_glue_record12_erase(void); int arrays_writes_record12_erase(GuestRange *, int);
 void sub_000D3D70(void); void objects_glue_slot_object_setup(void); int objects_writes_slot_object_setup(GuestRange *, int);
 void sub_00037230(void); void small_glue_dword_clear_indirect(void);
@@ -3279,6 +3283,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x00132030u, "global_286884_child", sub_00132030, small_glue_global_286884_child, RET_INT, leaves_writes_none },
     { 0x0010DCA0u, "vertex_sized_total", sub_0010DCA0, vertex_glue_vertex_sized_total, RET_INT, leaves_writes_none },
     { 0x0008A620u, "record72_find", sub_0008A620, arrays_glue_record72_find, RET_INT, arrays_writes_record72_find },
+    { 0x00049BD0u, "array_erase_value", sub_00049BD0, arrays_glue_array_erase_value, RET_VOID, arrays_writes_array_erase_value },
+    { 0x00089440u, "array4_erase_value", sub_00089440, arrays_glue_array4_erase_value, RET_VOID, arrays_writes_array4_erase_value },
     { 0x0008A690u, "record12_erase", sub_0008A690, arrays_glue_record12_erase, RET_INT, arrays_writes_record12_erase },
     { 0x000D3D70u, "slot_object_setup", sub_000D3D70, objects_glue_slot_object_setup, RET_AL, objects_writes_slot_object_setup },
     { 0x00037230u, "dword_clear_indirect", sub_00037230, small_glue_dword_clear_indirect, RET_VOID, small_writes_ecx_4 },
@@ -3328,6 +3334,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x0011D650u, "pool_take_clear", sub_0011D650, lists_glue_pool_take_clear, RET_INT, lists_writes_pool_take_clear },
     { 0x001320B0u, "vec4_send_zero", sub_001320B0, leaves_glue_vec4_send_zero, RET_INT, leaves_writes_vec4_send_zero },
     { 0x0006F620u, "noop_clear60", sub_0006F620, small_glue_noop_clear60, RET_INT, small_writes_noop_clear60 },
+    { 0x00048F10u, "construct_tuned", sub_00048F10, small_glue_construct_tuned, RET_INT, small_writes_construct_tuned },
+    { 0x001AF060u, "stamp_globals", sub_001AF060, small_glue_stamp_globals, RET_INT, small_writes_stamp_globals },
     { 0x000AA6C0u, "construct_sentinel", sub_000AA6C0, classes_glue_construct_sentinel, RET_INT, classes_writes_construct_sentinel },
     { 0x00128C80u, "quat_self_from_matrix", sub_00128C80, matrix_glue_quat_self_from_matrix, RET_INT, matrix_writes_quat_self_from_matrix },
     { 0x00125040u, "attachment_vec3", sub_00125040, objects_glue_attachment_vec3, RET_INT, objects_writes_attachment_vec3 },

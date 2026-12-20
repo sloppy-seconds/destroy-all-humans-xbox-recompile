@@ -3750,3 +3750,171 @@ int small_writes_noop_clear60(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx + 0x60u, 4u);
 }
+
+/* 0x00048F10: construct self: zero the 0x70 bytes at self + 0x10 (mem_fill),
+ * then stamp a fixed block of tuning floats and counts through +0x7C.
+ * thiscall; ret 0; eax = 2.0f bits (left in eax by the constant loads). */
+#define MEM_FILL_48F10_VA 0x000D51D0u
+
+typedef struct {
+    uint8_t unknown_0x00[0x10];
+    uint8_t zero_0x10;           /* +0x10: cleared again after the fill */
+    uint8_t unknown_0x11[3];
+    uint32_t count_0x14;         /* +0x14: 0x40 */
+    uint32_t zero_0x18;
+    uint32_t zero_0x1C;
+    float    f_0x20;             /* -3.5 */
+    float    f_0x24;             /* 0.4 */
+    float    f_0x28;             /* 0.4 */
+    float    f_0x2C;             /* 0.5 */
+    float    f_0x30;             /* 0.2 */
+    float    f_0x34;             /* 0.3 */
+    float    f_0x38;             /* 0.05 */
+    float    f_0x3C;             /* 0.2 */
+    uint32_t count_0x40;         /* 20 */
+    float    f_0x44;             /* 0.01 */
+    float    f_0x48;             /* 150.0 */
+    float    f_0x4C;             /* 20.0 */
+    uint32_t count_0x50;         /* 5 */
+    uint32_t count_0x54;         /* 10 */
+    float    f_0x58;             /* 1.0 */
+    float    f_0x5C;             /* 0.02 */
+    float    f_0x60;             /* 0.08 */
+    float    f_0x64;             /* 0.4 */
+    float    f_0x68;             /* 2.0 */
+    float    f_0x6C;             /* 2.0 */
+    float    f_0x70;             /* 0.02 */
+    float    f_0x74;             /* 10.0 */
+    uint32_t zero_0x78;
+    float    f_0x7C;             /* 0.75 */
+} TunedBlock48F10;
+_Static_assert(offsetof(TunedBlock48F10, f_0x7C) == 0x7C, "TunedBlock48F10");
+
+static uint32_t construct_tuned_block(uint32_t self)
+{
+    TunedBlock48F10 *t = GUEST(TunedBlock48F10, self);
+    const uint32_t fill_args[1] = { 0x70u };
+    guest_call(MEM_FILL_48F10_VA, self + 0x10u, 0, 1, fill_args);
+    t->zero_0x10 = 0u;
+    t->count_0x14 = 0x40u;
+    t->zero_0x18 = 0u;
+    t->zero_0x1C = 0u;
+    t->f_0x20 = -3.5f;
+    t->f_0x24 = 0.4f;
+    t->f_0x28 = 0.4f;
+    t->f_0x2C = 0.5f;
+    t->f_0x30 = 0.2f;
+    t->f_0x34 = 0.3f;
+    t->f_0x38 = 0.05f;
+    t->f_0x3C = 0.2f;
+    t->count_0x40 = 20u;
+    t->f_0x44 = 0.01f;
+    t->f_0x48 = 150.0f;
+    t->f_0x4C = 20.0f;
+    t->count_0x50 = 5u;
+    t->count_0x54 = 10u;
+    t->f_0x58 = 1.0f;
+    t->f_0x5C = 0.02f;
+    t->f_0x60 = 0.08f;
+    t->f_0x64 = 0.4f;
+    t->f_0x68 = 2.0f;
+    t->f_0x6C = 2.0f;
+    t->f_0x70 = 0.02f;
+    t->f_0x74 = 10.0f;
+    t->zero_0x78 = 0u;
+    t->f_0x7C = 0.75f;
+    return 0x40000000u;
+}
+
+void small_glue_construct_tuned(void)
+{
+    g_eax = construct_tuned_block(g_ecx);
+    guest_return(0);
+}
+
+int small_writes_construct_tuned(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x80u);
+}
+
+/* 0x001AF060: boot-time stamp of a global block: hash the string at 0x234064
+ * (string_crc, seed 0) into 0x2591CC, then lay down a fixed field of zero /
+ * -1 words and three constant floats (0.0, [0x225C28], [0x225C3C]).
+ * cdecl-style leaf; ret 0; eax = -1. */
+#define STRING_CRC_1AF060_VA 0x000D54A0u
+
+#define STAMP_TEXT_VA   0x00234064u
+#define STAMP_HASH_VA   0x002591CCu
+#define STAMP_C28_VA    0x00225C28u
+#define STAMP_C3C_VA    0x00225C3Cu
+
+typedef struct {
+    uint32_t hash_0x00;          /* +0x00: string_crc(text, 0) */
+    float    f_0x04;             /* +0x04: 0.0 */
+    float    f_0x08;             /* +0x08: 0.0 */
+    float    f_0x0C;             /* +0x0C: [0x225C28] */
+    float    f_0x10;             /* +0x10: [0x225C28] */
+    float    f_0x14;             /* +0x14: 0.0 */
+    float    f_0x18;             /* +0x18: [0x225C28] */
+    uint8_t unknown_0x1C[0x30];
+    float    f_0x4C;             /* +0x4C: [0x225C28] */
+    float    f_0x50;             /* +0x50: 0.0 */
+    float    f_0x54;             /* +0x54: 0.0 */
+    float    f_0x58;             /* +0x58: [0x225C3C] */
+    float    f_0x5C;             /* +0x5C: 0.0 */
+    float    f_0x60;             /* +0x60: 0.0 */
+    float    f_0x64;             /* +0x64: [0x225C28] */
+    uint32_t ones_0x68;          /* +0x68: -1 */
+    uint32_t ones_0x6C;
+    uint32_t ones_0x70;
+    uint32_t ones_0x74;
+    uint32_t zero_0x78;
+    uint32_t zero_0x7C;
+    uint32_t count_0x80;         /* +0x80: 11 */
+    uint16_t ones_0x84;          /* +0x84: 0xFFFF */
+} StampBlock;
+_Static_assert(offsetof(StampBlock, ones_0x84) == 0x84, "StampBlock");
+
+static uint32_t stamp_globals(void)
+{
+    StampBlock *s = GUEST(StampBlock, STAMP_HASH_VA);
+    const float c28 = GUEST(const float, STAMP_C28_VA)[0];
+    const float c3c = GUEST(const float, STAMP_C3C_VA)[0];
+    s->hash_0x00 = guest_call(STRING_CRC_1AF060_VA, STAMP_TEXT_VA, 0, 0, NULL);
+    s->f_0x04 = 0.0f;
+    s->f_0x08 = 0.0f;
+    s->f_0x0C = c28;
+    s->f_0x10 = c28;
+    s->f_0x14 = 0.0f;
+    s->f_0x18 = c28;
+    s->f_0x4C = c28;
+    s->f_0x50 = 0.0f;
+    s->f_0x54 = 0.0f;
+    s->f_0x58 = c3c;
+    s->f_0x5C = 0.0f;
+    s->f_0x60 = 0.0f;
+    s->f_0x64 = c28;
+    s->ones_0x68 = 0xFFFFFFFFu;
+    s->ones_0x6C = 0xFFFFFFFFu;
+    s->ones_0x70 = 0xFFFFFFFFu;
+    s->ones_0x74 = 0xFFFFFFFFu;
+    s->zero_0x78 = 0u;
+    s->zero_0x7C = 0u;
+    s->count_0x80 = 0xBu;
+    s->ones_0x84 = 0xFFFFu;
+    return 0xFFFFFFFFu;
+}
+
+void small_glue_stamp_globals(void)
+{
+    g_eax = stamp_globals();
+    guest_return(0);
+}
+
+int small_writes_stamp_globals(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, STAMP_HASH_VA, 0x20u);
+    n = add_write_range(out, max, n, STAMP_HASH_VA + 0x4Cu, 0x1Cu);
+    n = add_write_range(out, max, n, STAMP_HASH_VA + 0x68u, 0x1Cu);
+    return add_write_range(out, max, n, STAMP_HASH_VA + 0x84u, 2u);
+}

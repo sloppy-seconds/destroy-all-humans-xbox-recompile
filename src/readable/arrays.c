@@ -2270,3 +2270,89 @@ int arrays_writes_records_grow_by_12(GuestRange *out, int max)
     n = add_write_range(out, max, n, GUEST_U32(g_ecx + 0xCu), 0x4000u);  /* the mover */
     return add_write_range(out, max, n, 0x0020A000u, 0x1000u);           /* callee page */
 }
+
+/* 0x00049BD0: erase the first element equal to the caller's value from the
+ * dword array at self + 0x9C (count *4 words at [self+0xA4]); when the value
+ * is absent (or the array empty) the slot just past the end is erased
+ * instead — the original's own fallthrough. thiscall, 1 stack arg; ret 4. */
+#define ARRAY_ERASE_49BD0_VA 0x00011C50u
+
+typedef struct { uint8_t unknown_0x00[0x9C]; uint32_t count_0x9C; uint8_t unknown_0xA0[4]; uint32_t base_0xA4; } Array9C;
+_Static_assert(offsetof(Array9C, count_0x9C) == 0x9C, "Array9C");
+_Static_assert(offsetof(Array9C, base_0xA4) == 0xA4, "Array9C");
+
+static void array_erase_value(uint32_t self, uint32_t value)
+{
+    const Array9C *a = GUEST(const Array9C, self);
+    const uint32_t span = a->count_0x9C << 2;
+    uint32_t p = a->base_0xA4;
+    const uint32_t end = p + span;
+    if (p != end) {
+        for (;;) {
+            if (GUEST_U32(p) == value)
+                break;
+            p += 4u;
+            if (p == end) { p = end; break; }
+        }
+    } else {
+        p = end;
+    }
+    const uint32_t args[2] = { p, p + 4u };
+    guest_call(ARRAY_ERASE_49BD0_VA, self + (uint32_t)offsetof(Array9C, count_0x9C), 0, 2, args);
+}
+
+void arrays_glue_array_erase_value(void)
+{
+    array_erase_value(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int arrays_writes_array_erase_value(GuestRange *out, int max)
+{
+    const Array9C *a = GUEST(const Array9C, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + 0x9Cu, 8u);
+    n = add_write_range(out, max, n, g_ecx + 0xA4u, 4u);
+    return add_write_range(out, max, n, a->base_0xA4, (a->count_0x9C << 2) + 8u);
+}
+
+/* 0x00089440: the same erase-by-value search as 0x00049BD0 for the dword
+ * array at self + 4 (count at +4, data at [self+0xC]).
+ * thiscall, 1 stack arg; ret 4. */
+#define ARRAY_ERASE_89440_VA 0x00011C50u
+
+typedef struct { uint8_t unknown_0x00[4]; uint32_t count_0x04; uint8_t unknown_0x08[4]; uint32_t base_0x0C; } Array4;
+_Static_assert(offsetof(Array4, count_0x04) == 4, "Array4");
+_Static_assert(offsetof(Array4, base_0x0C) == 0xC, "Array4");
+
+static void array4_erase_value(uint32_t self, uint32_t value)
+{
+    const Array4 *a = GUEST(const Array4, self);
+    const uint32_t span = a->count_0x04 << 2;
+    uint32_t p = a->base_0x0C;
+    const uint32_t end = p + span;
+    if (p != end) {
+        for (;;) {
+            if (GUEST_U32(p) == value)
+                break;
+            p += 4u;
+            if (p == end) { p = end; break; }
+        }
+    } else {
+        p = end;
+    }
+    const uint32_t args[2] = { p, p + 4u };
+    guest_call(ARRAY_ERASE_89440_VA, self + (uint32_t)offsetof(Array4, count_0x04), 0, 2, args);
+}
+
+void arrays_glue_array4_erase_value(void)
+{
+    array4_erase_value(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int arrays_writes_array4_erase_value(GuestRange *out, int max)
+{
+    const Array4 *a = GUEST(const Array4, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + 4u, 4u);
+    return add_write_range(out, max, n, a->base_0x0C, (a->count_0x04 << 2) + 8u);
+}
