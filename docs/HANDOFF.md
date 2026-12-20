@@ -14,10 +14,19 @@ nothing from `/var/tmp` committed.
   verified live, 4 written. Batch 17 took the vector-append pair 69660/59E50 (7+5 calls):
   both open one slot at the end via their gap routine and write the new slot address
   through arg 0 — the callee's `ret 8` pops the two gap-call locals, so the tail's
-  `[esp+…]` reads are relative to `E-0xC`, not the entry frame. Next mediums by route
-  calls: 10E720 (3, multi-block), 11D560 (6, multi-block), CEEE0 (4, x87), 17BD70 (3,
-  x87), 1A72F0 (3, x87). 9E0D0 (easy, 73 insns of /6 arithmetic) was deferred from
-  batch 15. C79D0 (848 calls) stays gated on porting its callee 0x174850.
+  `[esp+…]` reads are relative to `E-0xC`, not the entry frame.
+- **Batch 18 (2026-12-21) found a blocking class, not routines.** The three medium
+  insert-family routines with the most route calls — C79D0 (848), 10E720 (3), 11D560 (6) —
+  all have a callee that **allocates from the heap** (gap/reserve calls 0x174850, 0x40890,
+  0x10E520). Their writes land in freshly allocated blocks: no statically declarable span,
+  and replay is nondeterministic (the allocator state differs between the lifted and
+  readable runs — 11D560's callee wrote `elements[0]` in one run and not the other).
+  10E720 additionally marshals through the routine's own frame below the entry SP, which
+  the harness refuses to declare. None are verifiable by the declared-range shadow until
+  the allocator's writes are modeled or the callee is ported with a declarable span.
+  Next mediums: the x87 trio CEEE0 (4 calls, two-loop search), 1A72F0, 17BD70; small
+  1-call cards 89980 / 8AEF0 / 5FF10. 9E0D0 (easy, 73 insns of /6 arithmetic) was deferred
+  from batch 15.
 - **Capture and replay** (`src/readable/replay.c`): `DAH_READABLE=capture` records real
   calls (RAM + the contiguous window, pages stored once); `DAH_READABLE=replay` checks a
   readable routine against them in seconds, no game. `DAH_CAPTURE_VAS` records routines
