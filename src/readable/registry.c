@@ -1160,6 +1160,7 @@ void geometry_glue_inverse_scale_matrix(void);
 int geometry_writes_arg0_30(GuestRange *, int);
 void sub_000FF1E0(void);
 void records_glue_record_248_set_float(void);
+void sub_000FEF30(void); void records_glue_retire_record_node(void); int records_writes_retire_record_node(GuestRange *, int);
 int records_writes_record_248_set_float(GuestRange *, int);
 
 void sub_000144C0(void);
@@ -3339,6 +3340,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00113EE0u, "reset_init_block", sub_00113EE0, small_glue_reset_init_block, RET_VOID, small_writes_reset_init_block },
     { 0x000C6EB0u, "construct_params", sub_000C6EB0, small_glue_construct_params, RET_VOID, small_writes_construct_params },
     { 0x000FF280u, "construct_record_248", sub_000FF280, records_glue_construct_record_248, RET_INT, records_writes_construct_record_248 },
+    { 0x000FEF30u, "retire_record_node", sub_000FEF30, records_glue_retire_record_node, RET_VOID, records_writes_retire_record_node },
     { 0x0011D650u, "pool_take_clear", sub_0011D650, lists_glue_pool_take_clear, RET_INT, lists_writes_pool_take_clear },
     { 0x001320B0u, "vec4_send_zero", sub_001320B0, leaves_glue_vec4_send_zero, RET_INT, leaves_writes_vec4_send_zero },
     { 0x0006F620u, "noop_clear60", sub_0006F620, small_glue_noop_clear60, RET_INT, small_writes_noop_clear60 },

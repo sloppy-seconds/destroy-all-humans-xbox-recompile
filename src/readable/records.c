@@ -485,3 +485,92 @@ int records_writes_construct_record_248(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, 0x248u);
 }
+
+/* 0x000FEF30: find the node in the list at *0x258474 whose key at +8 is
+ * `self`, zero its record's first two floats through the record routines,
+ * unlink it, and push it onto the list's free stack. thiscall; ret 0. */
+#define LIST_258474_VA     0x00258474u
+#define RECORD_AT_FEF30_VA  0x000FF250u
+#define RECORD_SET_FEF30_VA 0x000FF1E0u
+
+typedef struct {
+    uint32_t prev_0x00;
+    uint32_t next_0x04;
+    uint32_t key_0x08;
+    uint32_t rec_0x0C;
+} Node258474;
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t count_0x08;
+    uint8_t  unknown_0x0C[0x1C - 0x0C];
+    uint32_t top_0x1C;
+    uint32_t free_0x20;
+} List258474;
+_Static_assert(offsetof(List258474, count_0x08) == 8, "List258474");
+_Static_assert(offsetof(List258474, top_0x1C) == 0x1C, "List258474");
+_Static_assert(offsetof(List258474, free_0x20) == 0x20, "List258474");
+
+static void list_retire_node(uint32_t key)
+{
+    const uint32_t head_va = GUEST_U32(LIST_258474_VA);
+    const Node258474 *head = GUEST(const Node258474, head_va);
+    uint32_t n_va = head->prev_0x00;
+    while (n_va != head_va) {
+        const Node258474 *n = GUEST(const Node258474, n_va);
+        if (n->key_0x08 == key)
+            break;
+        n_va = n->prev_0x00;
+    }
+    if (n_va == head_va)
+        return;
+    {
+        Node258474 *n = GUEST(Node258474, n_va);
+        const uint32_t rec = record_248_address(n->rec_0x0C);
+        const uint32_t args0[2] = { 0u, 0u }, args1[2] = { 1u, 0u };
+        guest_call(RECORD_SET_FEF30_VA, rec, 0, 2, args0);
+        guest_call(RECORD_SET_FEF30_VA, rec, 0, 2, args1);
+        GUEST(Node258474, n->next_0x04)->prev_0x00 = n->prev_0x00;
+        GUEST(Node258474, n->prev_0x00)->next_0x04 = n->next_0x04;
+        {
+            List258474 *l = GUEST(List258474, GUEST_U32(LIST_258474_VA));
+            n->prev_0x00 = l->top_0x1C;
+            n->next_0x04 = 0u;
+            l->count_0x08 -= 1u;
+            l->top_0x1C = n_va;
+            l->free_0x20 -= 1u;
+        }
+    }
+}
+
+void records_glue_retire_record_node(void)
+{
+    list_retire_node(g_ecx);
+    guest_return(0);
+}
+
+int records_writes_retire_record_node(GuestRange *out, int max)
+{
+    const uint32_t head_va = GUEST_U32(LIST_258474_VA);
+    const Node258474 *head = GUEST(const Node258474, head_va);
+    uint32_t n_va = head->prev_0x00;
+    while (n_va != head_va) {
+        const Node258474 *n = GUEST(const Node258474, n_va);
+        if (n->key_0x08 == g_ecx)
+            break;
+        n_va = n->prev_0x00;
+    }
+    if (n_va == head_va)
+        return add_write_range(out, max, 0, head_va, 4u);  /* read-only path: flip byte */
+    {
+        const Node258474 *n = GUEST(const Node258474, n_va);
+        const uint32_t rec = record_248_address(n->rec_0x0C);
+        const uint32_t l_va = GUEST_U32(LIST_258474_VA);
+        int n2 = add_write_range(out, max, 0, n_va, 8u);
+        n2 = add_write_range(out, max, n2, n->next_0x04, 4u);
+        n2 = add_write_range(out, max, n2, n->prev_0x00 + 4u, 4u);
+        n2 = add_write_range(out, max, n2, l_va + 8u, 4u);
+        n2 = add_write_range(out, max, n2, l_va + 0x1Cu, 8u);
+        n2 = add_write_range(out, max, n2, rec + 0x1F8u, 8u);
+        return add_write_range(out, max, n2, rec + 0x246u, 1u);
+    }
+}

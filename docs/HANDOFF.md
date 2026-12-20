@@ -111,6 +111,15 @@ nothing from `/var/tmp` committed.
   non-null obj flags), not only the ones this case touched, so the control
   byte exists; (3) more float decodings: 0xC11CCCCD = -9.8f, 0x3F7FBE77 =
   0.999f, 0xBCF5C28F = -0.03f.
+- **Batch 26 (2026-12-21): FEF30 retire_record_node**, live 4 calls 0
+  mismatches. A doubly-linked list retire over the Record248 machinery; the
+  record pointer doubles as its own handle (record +0 = index, +4 = live),
+  which is exactly what construct_record_248 stamps. The read-only not-found
+  path declares the list head as the control flip byte so the negative
+  control still fires. The remaining medium head (91600, 8A730, 5AE00,
+  37EA0, 5FE50, DDF10) is magic-number division (0x2AAAAAAB = /3,
+  0x38E38E39 = /25) and frame-marshalled callees — a slower class, each
+  needing the raw `_fa/_fb` trace.
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
