@@ -148,6 +148,12 @@ nothing from `/var/tmp` committed.
   guest_pop_st0 over verified fast_cos).** `guest_tail_jump` glues must
   NOT call guest_return (the callee's `ret N` pops for the glue) and set
   g_eax after the jump.
+- **Batch 31 (2026-12-21): 50F30 reset_state (field-init with a padded
+  struct — the 0x1EC→0x1FC gap tripped a _Static_assert), 1AE630
+  init_table (constant table; the callee's arg order is REVERSED from the
+  push order — first push is the LAST arg block read), DDCE0
+  bitmap_clear_fwd (callee ecx = entry ecx+4, NOT arg0+4 — DDCE0 ignores
+  its ecx for the object but advances it for the callee).**
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),

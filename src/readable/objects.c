@@ -4117,3 +4117,76 @@ int objects_writes_flag_objects(GuestRange *out, int max)
     }
     return n;
 }
+
+/* 0x00050F30: after a no-op call, copy self's float at +0x18 into five
+ * slots (+0x1E0..+0x200), zero a run of dwords, and stamp two float bit
+ * patterns at +0x78/+0x7C. thiscall, no stack args; ret; eax = 0. */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    float    src_0x18;
+    uint8_t  unknown_0x1C[0x5C];
+    uint32_t magic_0x78;
+    uint32_t magic_0x7C;
+    uint8_t  unknown_0x80[0x160];
+    float    a_1E0;
+    float    b_1E4;
+    float    c_1E8;
+    uint32_t zero_1EC;
+    uint8_t  unknown_1F0[0xC];
+    float    d_1FC;
+    float    e_200;
+    uint32_t zero_204;
+    uint8_t  unknown_208[0xC];
+    uint32_t zero_214;
+    uint32_t zero_218;
+    uint32_t zero_21C;
+    uint8_t  unknown_220[0xC];
+    uint32_t zero_22C;
+    uint32_t zero_230;
+    uint32_t zero_234;
+    uint8_t  unknown_238[0xC];
+    uint32_t zero_244;
+    uint32_t zero_248;
+    uint32_t zero_24C;
+} Obj50F30;
+_Static_assert(offsetof(Obj50F30, src_0x18) == 0x18, "Obj50F30");
+_Static_assert(offsetof(Obj50F30, magic_0x78) == 0x78, "Obj50F30");
+_Static_assert(offsetof(Obj50F30, a_1E0) == 0x1E0, "Obj50F30");
+_Static_assert(offsetof(Obj50F30, zero_204) == 0x204, "Obj50F30");
+_Static_assert(offsetof(Obj50F30, zero_24C) == 0x24C, "Obj50F30");
+
+static void reset_state_50f30(uint32_t self)
+{
+    Obj50F30 *o = GUEST(Obj50F30, self);
+    guest_call_raw(0x00029B30u, self, 0u, 0u, NULL);
+    const float v = o->src_0x18;
+    o->a_1E0 = v;
+    o->c_1E8 = v;
+    o->zero_1EC = 0u;
+    o->b_1E4 = v;
+    o->zero_204 = 0u;
+    o->e_200 = v;
+    o->d_1FC = v;
+    o->zero_214 = o->zero_218 = o->zero_21C = 0u;
+    o->zero_22C = o->zero_230 = o->zero_234 = 0u;
+    o->zero_244 = o->zero_248 = o->zero_24C = 0u;
+    o->magic_0x78 = 0x7F7FFFFFu;
+    o->magic_0x7C = 0x9A3F1252u;
+}
+
+void objects_glue_reset_state(void)
+{
+    reset_state_50f30(g_ecx);
+    g_eax = 0u;
+    guest_return(0);
+}
+
+int objects_writes_reset_state(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + 0x78u, 8u);
+    n = add_write_range(out, max, n, g_ecx + 0x1E0u, 0x10u);
+    n = add_write_range(out, max, n, g_ecx + 0x1FCu, 0xCu);
+    n = add_write_range(out, max, n, g_ecx + 0x214u, 0xCu);
+    n = add_write_range(out, max, n, g_ecx + 0x22Cu, 0xCu);
+    return add_write_range(out, max, n, g_ecx + 0x244u, 0xCu);
+}

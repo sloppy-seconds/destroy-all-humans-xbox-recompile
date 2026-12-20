@@ -4185,3 +4185,57 @@ int small_writes_init_cos_84(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, 0x0025AC38u, 4u);
 }
+
+/* 0x001AE630: boot-time stamp of a 16-float table at 0x25FC98: the
+ * original builds four 4-float groups on the stack and hands them to
+ * 0x7B900, which copies them to the block; the net effect is the constant
+ * table. ret; eax = the block. */
+static const float k_table_1ae630[16] = {
+    8.0f, 5.0f, 3.0f, 2.0f,   3.0f, 2.0f, 1.5f, 2.0f,
+    1.0f, 1.5f, 0.5f, 1.0f,   9.0f, 5.0f, 6.0f, 4.0f,
+};
+#define TABLE_VA_1AE630 0x0025FC98u
+static void init_table_1ae630(void)
+{
+    float *dst = GUEST(float, TABLE_VA_1AE630);
+    for (int i = 0; i < 16; i++)
+        dst[i] = k_table_1ae630[i];
+}
+
+void small_glue_init_table(void)
+{
+    init_table_1ae630();
+    g_eax = TABLE_VA_1AE630;
+    guest_return(0);
+}
+
+int small_writes_init_table(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, TABLE_VA_1AE630, 0x40u);
+}
+
+/* 0x000DDCE0: forward to the bitmap-clearing routine 0x19F2B0 with the
+ * slot pointer advanced by four and the object's two range fields as
+ * arguments. cdecl, 1 stack arg (object); ret 4; eax = callee result. */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t lo_0x08; uint32_t hi_0x0C; } ObjDDCE0;
+_Static_assert(offsetof(ObjDDCE0, lo_0x08) == 8, "ObjDDCE0");
+_Static_assert(offsetof(ObjDDCE0, hi_0x0C) == 0xC, "ObjDDCE0");
+
+static uint32_t fwd_bitmap_clear(uint32_t obj, uint32_t ecx)
+{
+    const ObjDDCE0 *o = GUEST(const ObjDDCE0, obj);
+    const uint32_t args[2] = { o->lo_0x08, o->hi_0x0C };
+    return guest_call_raw(0x0019F2B0u, ecx + 4u, o->hi_0x0C, 2u, args);
+}
+
+void small_glue_bitmap_clear_fwd(void)
+{
+    g_eax = fwd_bitmap_clear(guest_arg(0), g_ecx);
+    guest_return(4);
+}
+
+int small_writes_bitmap_clear_fwd(GuestRange *out, int max)
+{
+    /* the callee's bitmap word array is the block behind [ecx+0x18] */
+    return add_write_range(out, max, 0, GUEST_U32(g_ecx + 0x18u), 0x400u);
+}
