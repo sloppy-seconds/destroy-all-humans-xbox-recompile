@@ -45,6 +45,23 @@ nothing from `/var/tmp` committed.
   multi-loop trig table — needs `x87_fcos`/`x87_fsin`, precedent in vecmath.c);
   small 1-call cards 89980 / 8AEF0 / 5FF10; 9E0D0 (easy, 73
   insns of /6 arithmetic) was deferred from batch 15.
+- **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
+  tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
+  5FF10 (refresh_selection, two callee calls + kind-pick), 9E0D0
+  (records_drop_between, magic-number signed /20 reproduced literally — passed
+  replay first try), 8AEF0 (records_grow_by_12). All four verified live
+  (1 call each, 0 mismatches, 300 s window — thin, but the corpus calls each
+  exactly once). Two lessons: (1) **hex esp arithmetic again** — the callee's
+  `ret 8` pops the local pair, so the caller's tail `[esp+0x18]` is `[E+C]`
+  (the third arg), not `[E+8]`; a static trace that keeps making the same
+  subtraction slip is the failure mode, and the decisive tool was a
+  **passthrough diagnostic**: a temporary `getenv` branch in the glue that
+  calls the lifted routine verbatim (mark at `[E]`, `g_esp = E`) — if the
+  passthrough passes replay but the port fails, the port is wrong, and
+  instrumenting the passthrough shows the true writes without trusting any
+  trace. (2) `guest_call_raw` restores `g_esp` itself, so a callee that pops
+  its own args needs the frame rebuilt (register-push slots included) but no
+  manual esp fixup after the call.
 - **Capture and replay** (`src/readable/replay.c`): `DAH_READABLE=capture` records real
   calls (RAM + the contiguous window, pages stored once); `DAH_READABLE=replay` checks a
   readable routine against them in seconds, no game. `DAH_CAPTURE_VAS` records routines

@@ -3876,3 +3876,87 @@ int objects_writes_update_used_slots(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, SLOT_ARRAY_COUNT * SLOT_ARRAY_STRIDE);
 }
+
+/* 0x0005FF10: refresh the selection cache of a big object. cfg = [self+0xB0],
+ * mode = [cfg+0x28]; the flag [mode+0x18] is copied to self+0x56C and, when
+ * set, is a kind object: 0x5FE50 (this=0xEA3461B, edx=mode, out pointers
+ * self+0x500/+0x504) returns a byte stored at self+0x534. The kind
+ * [[mode+0x18]+0x10] picks the list: [mode+0x1C] when it is 10 or 1, null
+ * otherwise. 0xE1B10 (this=list, edx=[self+0x568], one stack arg) returns an
+ * index; negative leaves self+0x570 zero, otherwise it gets [list+0x84][index]. */
+#define SELECTOR_5FE50_VA 0x0005FE50u
+#define SELECTOR_E1B10_VA 0x000E1B10u
+#define SELECTOR_THIS_EA3461B 0x0EA3461Bu
+
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t mode_0x28; } SelConfig;      /* +0x28 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t flag_0x18;
+                 uint32_t list_0x1C; } SelMode;                                    /* +0x18, +0x1C */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t kind_0x10; } SelKind;        /* +0x10 */
+typedef struct { uint8_t unknown_0x00[0x84]; uint32_t items_0x84; } SelList;       /* +0x84 */
+typedef struct { uint32_t item_0x00[]; } SelItems;                                 /* the array at +0x84 */
+
+typedef struct { uint8_t unknown_0x00[0xB0];
+                 uint32_t config_0x0B0;
+                 uint8_t unknown_0x0B4[0x500 - 0xB4];
+                 uint32_t out_0x500;
+                 uint32_t out_0x504;
+                 uint8_t unknown_0x508[0x534 - 0x508];
+                 uint8_t byte_0x534;
+                 uint8_t unknown_0x535[0x568 - 0x535];
+                 uint32_t arg_0x568;
+                 uint32_t flag_0x56C;
+                 uint32_t sel_0x570; } SelObject;
+_Static_assert(offsetof(SelConfig, mode_0x28) == 0x28, "SelConfig mode");
+_Static_assert(offsetof(SelMode, flag_0x18) == 0x18, "SelMode flag");
+_Static_assert(offsetof(SelMode, list_0x1C) == 0x1C, "SelMode list");
+_Static_assert(offsetof(SelKind, kind_0x10) == 0x10, "SelKind kind");
+_Static_assert(offsetof(SelList, items_0x84) == 0x84, "SelList items");
+_Static_assert(offsetof(SelObject, config_0x0B0) == 0xB0, "SelObject config");
+_Static_assert(offsetof(SelObject, out_0x500) == 0x500, "SelObject out_0x500");
+_Static_assert(offsetof(SelObject, byte_0x534) == 0x534, "SelObject byte_0x534");
+_Static_assert(offsetof(SelObject, arg_0x568) == 0x568, "SelObject arg_0x568");
+_Static_assert(offsetof(SelObject, flag_0x56C) == 0x56C, "SelObject flag_0x56C");
+_Static_assert(offsetof(SelObject, sel_0x570) == 0x570, "SelObject sel_0x570");
+
+static uint32_t refresh_selection(uint32_t self_va)
+{
+    SelObject *o = GUEST(SelObject, self_va);
+    const uint32_t mode = GUEST(const SelConfig, o->config_0x0B0)->mode_0x28;
+    const uint32_t flag = GUEST(const SelMode, mode)->flag_0x18;
+    uint32_t list, probe;
+    int32_t index;
+    o->flag_0x56C = flag;
+    if (flag == 0)
+        return flag;
+    {
+        uint32_t outs[2] = { self_va + offsetof(SelObject, out_0x500),
+                             self_va + offsetof(SelObject, out_0x504) };
+        o->byte_0x534 = (uint8_t)guest_call_raw(SELECTOR_5FE50_VA, SELECTOR_THIS_EA3461B,
+                                                mode, 2, outs);
+    }
+    {
+        const uint32_t kind = GUEST(const SelKind, flag)->kind_0x10;
+        list = (kind == 10u || kind == 1u) ? GUEST(const SelMode, mode)->list_0x1C : 0u;
+    }
+    probe = o->arg_0x568;
+    index = (int32_t)guest_call_raw(SELECTOR_E1B10_VA, list, probe, 1, &probe);
+    if (index < 0) {
+        o->sel_0x570 = 0u;
+        return (uint32_t)index;
+    }
+    o->sel_0x570 = GUEST(const SelItems, GUEST(const SelList, list)->items_0x84)
+                   ->item_0x00[(uint32_t)index];
+    return o->sel_0x570;
+}
+
+void objects_glue_refresh_selection(void)
+{
+    g_eax = refresh_selection(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_refresh_selection(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(SelObject));
+    return add_write_range(out, max, n, 0x0020A000u, 0x1000u);  /* callee working page */
+}

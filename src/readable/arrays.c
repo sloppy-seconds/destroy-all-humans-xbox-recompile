@@ -2141,3 +2141,132 @@ int arrays_writes_scale_lookup(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_esp + 8u, 4u);  /* the frame scratch slot */
 }
+
+/* 0x0009E0D0: drop the records between two interior pointers of a record
+ * array. count = [self], data = [self+8], records 0x14 bytes. n1 = (dst-src)/20
+ * records are removed: the records from dst+src-delta onward shift down over
+ * src, the count drops by n1, and the vacated n1 records get the free marker
+ * 0x229C38 in their first dword. eax = new count when nothing was removed,
+ * count*20 after the marker loop. The /20 is the compiler's magic-number
+ * signed division, reproduced exactly. */
+#define REC_FREE_MARK_VA 0x00229C38u
+#define REC_STRIDE       20u
+
+typedef struct { uint32_t count_0x00; uint8_t unknown_0x04[4];
+                 uint32_t data_0x08; } RecArr;   /* +0x00, +0x08 */
+typedef struct { uint32_t mark_0x00; uint32_t w_0x04; uint32_t w_0x08;
+                 uint32_t w_0x0C; uint32_t w_0x10; } Record20;
+_Static_assert(offsetof(RecArr, count_0x00) == 0, "RecArr count");
+_Static_assert(offsetof(RecArr, data_0x08) == 8, "RecArr data");
+_Static_assert(sizeof(Record20) == 0x14, "Record20 size");
+
+/* the compiler's signed /20: imul.hi by 0x66666667, sar 3, sign correction */
+static int32_t rec_div20(int32_t n)
+{
+    const int32_t hi = (int32_t)(((int64_t)0x66666667 * (int64_t)n) >> 32);
+    return (hi >> 3) + (int32_t)((uint32_t)(hi >> 3) >> 31);
+}
+
+static uint32_t records_drop_between(uint32_t self_va, uint32_t src, uint32_t dst)
+{
+    RecArr *a = GUEST(RecArr, self_va);
+    const uint32_t data = a->data_0x08;
+    const int32_t n1 = rec_div20((int32_t)(dst - src));
+    const int32_t ncopy = rec_div20((int32_t)(a->count_0x00 * REC_STRIDE + data - dst));
+    const int32_t sidx = rec_div20((int32_t)(src - data));
+    int32_t count;
+    if (ncopy > 0) {
+        Record20 *d = GUEST(Record20, data + (uint32_t)sidx * REC_STRIDE);
+        Record20 *s = GUEST(Record20, data + (uint32_t)(sidx + n1) * REC_STRIDE);
+        for (int32_t i = 0; i < ncopy; i++, d++, s++) {
+            d->w_0x04 = s->w_0x04;
+            d->w_0x08 = s->w_0x08;
+            d->w_0x0C = s->w_0x0C;
+            d->w_0x10 = s->w_0x10;
+        }
+    }
+    count = (int32_t)a->count_0x00 - n1;
+    a->count_0x00 = (uint32_t)count;
+    if (n1 <= 0)
+        return (uint32_t)count;
+    {
+        Record20 *p = GUEST(Record20, data + (uint32_t)count * REC_STRIDE);
+        for (int32_t i = 0; i < n1; i++, p++)
+            p->mark_0x00 = REC_FREE_MARK_VA;
+    }
+    return (uint32_t)count * REC_STRIDE + (uint32_t)n1 * REC_STRIDE;
+}
+
+void arrays_glue_records_drop_between(void)
+{
+    const uint32_t src = guest_arg(0);
+    const uint32_t dst = guest_arg(1);
+    g_eax = records_drop_between(g_ecx, src, dst);
+    guest_return(8);
+}
+
+int arrays_writes_records_drop_between(GuestRange *out, int max)
+{
+    const RecArr *a = GUEST(const RecArr, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(RecArr));
+    n = add_write_range(out, max, n, a->data_0x08, 0x4000u);
+    return add_write_range(out, max, n, REC_FREE_MARK_VA, 4u);  /* the marker page */
+}
+
+/* 0x0008AEF0: extend a record array by 12 records. n = ([arg1] - [self+0xC])
+ * divided by the record size via the compiler's 0x38E38E39 magic; 0x8A970
+ * (thiscall this=self, edx = the raw quotient) does the growth, receiving the
+ * pair {[arg1]+0x48, [arg1]} in the caller's frame slots it pops as its own
+ * arguments. Then 12 dwords move from arg1 to [self+0xC] + n*72, and arg0
+ * receives that same end pointer. eax on exit is arg0; ret 12. */
+#define GROW_8A970_VA 0x0008A970u
+
+/* the compiler's signed division: imul.hi by 0x38E38E39, sar 4, sign fixup */
+static int32_t grow_div(int32_t n, int32_t *raw)
+{
+    const int32_t hi = (int32_t)(((int64_t)0x38E38E39 * (int64_t)n) >> 32);
+    *raw = hi >> 4;
+    return *raw + (int32_t)((uint32_t)*raw >> 31);
+}
+
+void arrays_glue_records_grow_by_12(void)
+{
+    const uint32_t e = g_esp;
+    const uint32_t self = g_ecx;
+    const uint32_t arg0 = GUEST_U32(e + 4u);
+    const uint32_t arg1 = GUEST_U32(e + 8u);
+    int32_t raw;
+    const int32_t n = grow_div((int32_t)(arg1 - GUEST_U32(self + 0xCu)), &raw);
+    uint32_t end, off;
+    {
+        const uint32_t args[2] = { arg1 + 0x48u, arg1 };
+        /* 0x8A970 reads the caller's saved-register slots: rebuild the frame
+         * word-for-word before the call, exactly as the pushes leave it. */
+        GUEST_U32(e - 4u) = self;                       /* pushed ebx */
+        GUEST_U32(e - 8u) = g_esi;                      /* pushed esi */
+        GUEST_U32(e - 0xCu) = arg1;                     /* pushed edi */
+        g_esp = e - 0xCu;                 /* below the three register pushes */
+        guest_call_raw(GROW_8A970_VA, self, (uint32_t)raw, 2, args);
+        g_esp = e;
+    }
+    off = (uint32_t)n * 72u;
+    end = GUEST_U32(self + 0xCu) + off;
+    if (end != 0) {
+        /* the rep movsd: source is the caller's third arg slot [E+C] */
+        const uint32_t src = GUEST_U32(e + 0xCu);
+        for (uint32_t k = 0; k < 12u; k++)
+            GUEST_U32(end + k * 4u) = GUEST_U32(src + k * 4u);
+    }
+    GUEST_U32(arg0) = end;
+    g_eax = arg0;
+    guest_return(12);
+}
+
+int arrays_writes_records_grow_by_12(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 0x40u);
+    n = add_write_range(out, max, n, guest_arg(0), 4u);
+    n = add_write_range(out, max, n, guest_arg(1), 0x100u);  /* callee header writes */
+    n = add_write_range(out, max, n, GUEST_U32(g_ecx + 0xCu), 0x4000u);  /* the mover */
+    return add_write_range(out, max, n, 0x0020A000u, 0x1000u);           /* callee page */
+}

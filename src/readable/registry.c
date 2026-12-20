@@ -2149,6 +2149,10 @@ void sub_000AAD90(void); void objects_glue_variant_pick_field(void); int objects
 void sub_000D39A0(void); void objects_glue_init_233594(void); int objects_writes_init_233594(GuestRange *, int);
 void sub_000D0160(void); void objects_glue_init_d0160(void); int objects_writes_init_d0160(GuestRange *, int);
 void sub_0008C0D0(void); void objects_glue_buffer_grow(void); int objects_writes_buffer_grow(GuestRange *, int);
+void sub_00089980(void); void small_glue_retire_global_block(void); int small_writes_retire_global_block(GuestRange *, int);
+void sub_0005FF10(void); void objects_glue_refresh_selection(void); int objects_writes_refresh_selection(GuestRange *, int);
+void sub_0009E0D0(void); void arrays_glue_records_drop_between(void); int arrays_writes_records_drop_between(GuestRange *, int);
+void sub_0008AEF0(void); void arrays_glue_records_grow_by_12(void); int arrays_writes_records_grow_by_12(GuestRange *, int);
 void sub_000660E0(void); void containers_glue_bucket_find(void); int containers_writes_bucket_find(GuestRange *, int);
 void sub_0002EAA0(void); void containers_glue_bucket_find24(void);
 void sub_00069170(void); void containers_glue_name_flags_apply(void); int containers_writes_name_flags(GuestRange *, int);
@@ -3285,6 +3289,10 @@ static const ReadableRoutine k_routines[] = {
     { 0x0011D560u, "sorted_dword_insert", sub_0011D560, arrays_glue_sorted_dword_insert, RET_INT, arrays_writes_sorted_dword_insert },
     { 0x0010E720u, "dword_vector_insert", sub_0010E720, arrays_glue_dword_vector_insert, RET_INT, arrays_writes_dword_vector_insert },
     { 0x000CEEE0u, "scale_lookup", sub_000CEEE0, arrays_glue_scale_lookup, RET_ST0, arrays_writes_scale_lookup },
+    { 0x00089980u, "retire_global_block", sub_00089980, small_glue_retire_global_block, RET_INT, small_writes_retire_global_block },
+    { 0x0005FF10u, "refresh_selection", sub_0005FF10, objects_glue_refresh_selection, RET_INT, objects_writes_refresh_selection },
+    { 0x0009E0D0u, "records_drop_between", sub_0009E0D0, arrays_glue_records_drop_between, RET_INT, arrays_writes_records_drop_between },
+    { 0x0008AEF0u, "records_grow_by_12", sub_0008AEF0, arrays_glue_records_grow_by_12, RET_INT, arrays_writes_records_grow_by_12 },
     { 0x001A72F0u, "vec3_minmax_accum", sub_001A72F0, geometry_glue_vec3_minmax_accum, RET_INT, geometry_writes_vec3_minmax },
     { 0x0010EF50u, "spherical_to_vec3", sub_0010EF50, vecmath_glue_spherical_to_vec3, RET_VOID, vecmath_writes_spherical_to_vec3 },
     { 0x001078C0u, "object_record_for_key", sub_001078C0, animation_glue_object_record_for_key, RET_INT, small_writes_none },

@@ -3607,3 +3607,48 @@ int small_writes_2745b4(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, GLOBAL_270DB0_VA, 0x4000);   /* the callee's */
     return add_write_range(out, max, n, GLOBAL_2745B4_VA, 4);
 }
+
+/* 0x00089980: retire the current global block. Clear the 0x30-byte block at
+ * [0x249AE0], notify the object at [0x249AE4] through 0x8B3A0 (its thiscall),
+ * mark 0x2637C4 invalid, then tail-jump to 0x8A510 with whatever ecx the
+ * notification left (0 when there was nothing to notify). */
+#define GLOBAL_249AE0_VA 0x00249AE0u
+#define GLOBAL_249AE4_VA 0x00249AE4u
+#define GLOBAL_2637C4_VA 0x002637C4u
+#define NOTIFY_8B3A0_VA  0x0008B3A0u
+#define TAIL_8A510_VA    0x0008A510u
+
+typedef struct { uint8_t unknown_0x00[0x30]; } Block30;   /* cleared wholesale */
+_Static_assert(sizeof(Block30) == 0x30, "Block30 size");
+
+static void block30_clear(uint32_t va)
+{
+    if (va)
+        memset(GUEST(Block30, va), 0, sizeof(Block30));
+}
+
+void small_glue_retire_global_block(void)
+{
+    const uint32_t block = GUEST_U32(GLOBAL_249AE0_VA);
+    const uint32_t notify = GUEST_U32(GLOBAL_249AE4_VA);
+    block30_clear(block);
+    g_ecx = notify;                       /* the lifted code loads ecx unconditionally */
+    if (notify)
+        guest_thiscall(NOTIFY_8B3A0_VA, notify, 0, NULL);
+    GUEST_U32(GLOBAL_2637C4_VA) = 0xFFFFFFFFu;
+    guest_tail_jump(TAIL_8A510_VA, g_ecx);
+}
+
+int small_writes_retire_global_block(GuestRange *out, int max)
+{
+    const uint32_t block = GUEST_U32(GLOBAL_249AE0_VA);
+    int n = 0;
+    if (block)
+        n = add_write_range(out, max, n, block, sizeof(Block30));
+    n = add_write_range(out, max, n, GLOBAL_2637C4_VA, 4u);
+    n = add_write_range(out, max, n, GLOBAL_249AE4_VA, 4u);
+    n = add_write_range(out, max, n, 0x00263700u, 0x100u);   /* callee block at 0x263784+ */
+    n = add_write_range(out, max, n, 0x00265A00u, 0x100u);   /* callee block at 0x265A0C+ */
+    n = add_write_range(out, max, n, 0x0020A000u, 0x1000u);   /* callee working page */
+    return n;
+}
