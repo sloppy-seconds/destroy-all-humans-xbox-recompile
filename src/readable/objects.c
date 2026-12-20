@@ -3960,3 +3960,41 @@ int objects_writes_refresh_selection(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx, sizeof(SelObject));
     return add_write_range(out, max, n, 0x0020A000u, 0x1000u);  /* callee working page */
 }
+
+
+/* 0x0009BF40: record the caller's byte at self + 0x117, zero the argument byte
+ * slot, then tail-jump node_group_set_flag20 on the group at [self + 0x10]
+ * with a cleared byte (so it SETS the node flag). The callee's ret 4 pops the
+ * byte slot, so the glue does not call guest_return. */
+#define NODE_GROUP_SET_9BF40_VA 0x00021E10u
+
+typedef struct { uint8_t unknown_0x00[0x117]; uint8_t flag_byte_0x117; } ObjectFlag117;
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t group_0x10; } ObjectGroup10;
+_Static_assert(offsetof(ObjectFlag117, flag_byte_0x117) == 0x117, "ObjectFlag117");
+_Static_assert(offsetof(ObjectGroup10, group_0x10) == 0x10, "ObjectGroup10");
+
+static void forward_flag_zero(uint32_t self, uint8_t byte)
+{
+    GUEST(ObjectFlag117, self)->flag_byte_0x117 = byte;
+    guest_tail_jump(NODE_GROUP_SET_9BF40_VA, GUEST(const ObjectGroup10, self)->group_0x10);
+}
+
+void objects_glue_forward_flag_zero(void)
+{
+    const uint8_t byte = (uint8_t)guest_arg(0);
+    *GUEST(uint8_t, g_esp + 4u) = 0u;
+    forward_flag_zero(g_ecx, byte);
+}
+
+int objects_writes_forward_flag_zero(GuestRange *out, int max)
+{
+    const uint32_t grp = GUEST(const ObjectGroup10, g_ecx)->group_0x10;
+    const NodeGroup *g = GUEST(const NodeGroup, grp);
+    int n = add_write_range(out, max, 0, g_ecx + 0x117u, 1u);
+    n = add_write_range(out, max, n, grp + (uint32_t)offsetof(NodeGroup, flags), sizeof g->flags);
+    n = add_write_range(out, max, n, g->node + (uint32_t)offsetof(TreeNode, flags), sizeof(uint32_t));
+    for (int32_t i = 0; i < g->member_count && n >= 0; i++)
+        n = add_write_range(out, max, n, GUEST(const uint32_t, g->members)[i] + (uint32_t)offsetof(TreeNode, flags),
+                            sizeof(uint32_t));
+    return n;
+}

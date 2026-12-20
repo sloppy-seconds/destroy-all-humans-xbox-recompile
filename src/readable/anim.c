@@ -286,3 +286,27 @@ int anim_writes_texture_anim_player_update(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx + 0x28u, 0x18u);
     return add_write_range(out, max, n, p->target_va + 0x08u, 0x64u);
 }
+
+
+/* 0x000CF0B0: advance a curve sample: bump the out-pointer argument slot by 4,
+ * set the start slot to 1, then tail-jump curve_track_sample with the track at
+ * self + 4. The callee's ret 0xC pops the three argument slots, so the glue
+ * does not call guest_return. */
+#define CURVE_TRACK_SAMPLE_CF0B0_VA 0x000CDF40u
+
+static void curve_sample_next(uint32_t track, uint32_t *out_slot, uint32_t *start_slot)
+{
+    *out_slot += 4u;
+    *start_slot = 1u;
+    guest_tail_jump(CURVE_TRACK_SAMPLE_CF0B0_VA, track + 4u);
+}
+
+void anim_glue_curve_sample_next(void)
+{
+    curve_sample_next(g_ecx, GUEST(uint32_t, g_esp + 8u), GUEST(uint32_t, g_esp + 0xCu));
+}
+
+int anim_writes_curve_sample_next(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, GUEST_U32(g_esp + 8u) + 4u, 4u);
+}

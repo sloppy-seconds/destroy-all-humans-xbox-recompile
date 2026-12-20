@@ -56,6 +56,21 @@ nothing from `/var/tmp` committed.
   the data "looks like". The x87 ring needed no modelling: every block is
   net-zero depth and no stale reads, so plain locals + the x87 helpers
   reproduce it. That empties the medium head: remaining cards are ~137 easy
+- **Batch 22 (2026-12-21): six forwarders, all live first try.** 11DFD0
+  (zero_fill_30), B83C0 (clear_return_self), CFCD0 (claim_object), 93BF0
+  (node_list_erase_self), CF0B0 (curve_sample_next), 9BF40 (forward_flag_zero)
+  — each a thin shell over a verified callee; the write functions mirror the
+  callee's declared spans (undeclared_writes compares ALL RAM, so nested
+  readable writes must be covered by the outer mask too). Lessons: (1) a
+  struct field named `child_0x04` sits at offset 0 unless you pad it —
+  `_Static_assert(offsetof(...))` catches this, and CFCD0's first replay did;
+  (2) `POP32 esp,ecx; esp += 4; return` is plain `ret` again (93BF0: the
+  esp += 4 is the return-address pop, guest_return(0)); (3) frame-slot writes
+  (below entry esp) must NOT be declared — undeclared_writes returns -2 for a
+  declared range inside the frame window; (4) 75470 stays out: its callee
+  chain writes 63 KB, over the 32 KB snapshot cap, so no write function can
+  cover it. Medium head after this batch: ~64 T2 cards, mostly 1–2 route
+  calls, x87/SSE bodies, or callees that are not readable yet.
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),

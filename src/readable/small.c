@@ -3652,3 +3652,74 @@ int small_writes_retire_global_block(GuestRange *out, int max)
     n = add_write_range(out, max, n, 0x0020A000u, 0x1000u);   /* callee working page */
     return n;
 }
+
+
+/* 0x0011DFD0: zero the object body: mem_fill(self, 0, 0x30); eax = self. */
+#define MEM_FILL_11DFD0_VA 0x000D51D0u
+
+static uint32_t zero_fill_30(uint32_t self)
+{
+    const uint32_t size_args[1] = { 0x30u };
+    return guest_call(MEM_FILL_11DFD0_VA, self, 0, 1, size_args);
+}
+
+void small_glue_zero_fill_30(void)
+{
+    g_eax = zero_fill_30(g_ecx);
+    guest_return(0);
+}
+
+int small_writes_zero_fill_30(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x30u);
+}
+
+/* 0x000B83C0: clear self's vtable (vtable_clear) and return self in eax. */
+#define VTABLE_CLEAR_B83C0_VA 0x0003A3F0u
+
+static uint32_t clear_return_self(uint32_t self)
+{
+    guest_thiscall(VTABLE_CLEAR_B83C0_VA, self, 0, NULL);
+    return self;
+}
+
+void small_glue_clear_return_self(void)
+{
+    g_eax = clear_return_self(g_ecx);
+    guest_return(0);
+}
+
+int small_writes_clear_return_self(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 4u);
+}
+
+/* 0x000CFCD0: hand self to its child object: mode_object_set([self+4], self,
+ * not held); eax = self with the low byte set (the callee's value|held, then
+ * the original's own SET_LO8); ret 8. */
+#define MODE_OBJECT_SET_CFCD0_VA 0x000CFE50u
+
+typedef struct { uint8_t unknown_0x00[4]; uint32_t child_0x04; } ObjectChild04;   /* +0x04 child object */
+_Static_assert(offsetof(ObjectChild04, child_0x04) == 4, "ObjectChild04");
+
+static uint32_t claim_object(uint32_t self)
+{
+    const uint32_t obj = GUEST(const ObjectChild04, self)->child_0x04;
+    const uint32_t give[2] = { self, 0u };
+    const uint32_t set = guest_thiscall(MODE_OBJECT_SET_CFCD0_VA, obj, 2, give);
+    return (set & ~0xFFu) | 1u;
+}
+
+void small_glue_claim_object(void)
+{
+    g_eax = claim_object(g_ecx);
+    guest_return(8);
+}
+
+int small_writes_claim_object(GuestRange *out, int max)
+{
+    const uint32_t obj = GUEST(const ObjectChild04, g_ecx)->child_0x04;
+    int n = add_write_range(out, max, 0, obj + (uint32_t)offsetof(ModeObject, value), 4u);
+    n = add_write_range(out, max, n, obj + (uint32_t)offsetof(ModeObject, flags), 2u);
+    return add_write_range(out, max, n, obj + (uint32_t)offsetof(ModeObject, scale), 4u);
+}

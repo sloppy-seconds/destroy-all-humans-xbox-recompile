@@ -3732,3 +3732,42 @@ int containers_writes_name_flags(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, guest_arg(1), sizeof(uint32_t));
 }
+
+
+/* 0x00093BF0: erase the node range [self->first, self) from the list at self:
+ * node_list_erase(self, [self], self) with the result parked in a frame slot
+ * nobody reads. The original builds that frame word for word and passes its
+ * address as `out`; the slot is below esp, invisible to the caller.
+ * ecx = list; ret 4; eax = the frame slot address. */
+#define NODE_LIST_ERASE_93BF0_VA 0x000FACE0u
+
+static uint32_t node_list_erase_self(uint32_t list, uint32_t out_slot)
+{
+    const uint32_t first = GUEST_U32(list);
+    const uint32_t args[3] = { out_slot, first, list };
+    GUEST_U32(out_slot) = list;
+    guest_call(NODE_LIST_ERASE_93BF0_VA, list, first, 3, args);
+    return out_slot;
+}
+
+void containers_glue_node_list_erase_self(void)
+{
+    g_eax = node_list_erase_self(g_ecx, g_esp - 4u);
+    guest_return(0);
+}
+
+int containers_writes_node_list_erase_self(GuestRange *out, int max)
+{
+    uint32_t first = GUEST_U32(g_ecx), last = g_ecx, node = first;
+    int n = 0, steps = 0;
+    if (first == last)
+        return 0;                       /* callee writes only the frame slot */
+    if (add_range(out, &n, max, g_ecx + 0x10u, 4u)) return -1;
+    if (add_range(out, &n, max, GUEST(ListNode, first)->prev, 4u)) return -1;
+    if (add_range(out, &n, max, last + 4u, 4u)) return -1;
+    while (node != last) {
+        if (++steps > 64 || add_range(out, &n, max, node, sizeof(ListNode))) return -1;
+        node = GUEST(ListNode, node)->next;
+    }
+    return n;
+}
