@@ -120,6 +120,17 @@ nothing from `/var/tmp` committed.
   37EA0, 5FE50, DDF10) is magic-number division (0x2AAAAAAB = /3,
   0x38E38E39 = /25) and frame-marshalled callees — a slower class, each
   needing the raw `_fa/_fb` trace.
+- **Batch 27 (2026-12-21): the division class, four routines, all live first
+  try.** 91600 shift_records (/3 magic, 24-byte records), 5AE00
+  gap_shift_records (>>3, 8-byte records, backward), 37EA0 search_record
+  (binary search, 0x1C records), 8A730 shift_records_72 (/72 magic).
+  Lessons: (1) **magic-number division must be verified against the record
+  size, not guessed** — 0x38E38E39 with sar 4 is signed /72 (M·72 = 2^36+8),
+  not /25; the eax diff after fixing everything else was the tell; (2) the
+  imul-high + sar + sign-correct pattern equals C truncating division, so
+  plain `/` is faithful; (3) several of these park loop counters or scratch
+  in slots **above** entry esp (arg slots, [E+4]/[E+C]) — visible writes
+  that must be reproduced and declared, unlike frame slots below esp.
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),

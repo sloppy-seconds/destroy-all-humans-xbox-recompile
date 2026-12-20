@@ -330,6 +330,10 @@ void sub_0010DCA0(void); void vertex_glue_vertex_sized_total(void);
 void sub_0008A620(void); void arrays_glue_record72_find(void); int arrays_writes_record72_find(GuestRange *, int);
 void sub_00049BD0(void); void arrays_glue_array_erase_value(void); int arrays_writes_array_erase_value(GuestRange *, int);
 void sub_00089440(void); void arrays_glue_array4_erase_value(void); int arrays_writes_array4_erase_value(GuestRange *, int);
+void sub_00091600(void); void arrays_glue_shift_records(void); int arrays_writes_shift_records(GuestRange *, int);
+void sub_0005AE00(void); void arrays_glue_gap_shift_records(void); int arrays_writes_gap_shift_records(GuestRange *, int);
+void sub_00037EA0(void); void arrays_glue_search_record(void); int arrays_writes_search_record(GuestRange *, int);
+void sub_0008A730(void); void arrays_glue_shift_records_72(void); int arrays_writes_shift_records_72(GuestRange *, int);
 void sub_0008A690(void); void arrays_glue_record12_erase(void); int arrays_writes_record12_erase(GuestRange *, int);
 void sub_000D3D70(void); void objects_glue_slot_object_setup(void); int objects_writes_slot_object_setup(GuestRange *, int);
 void sub_00037230(void); void small_glue_dword_clear_indirect(void);
@@ -3290,6 +3294,10 @@ static const ReadableRoutine k_routines[] = {
     { 0x0008A620u, "record72_find", sub_0008A620, arrays_glue_record72_find, RET_INT, arrays_writes_record72_find },
     { 0x00049BD0u, "array_erase_value", sub_00049BD0, arrays_glue_array_erase_value, RET_VOID, arrays_writes_array_erase_value },
     { 0x00089440u, "array4_erase_value", sub_00089440, arrays_glue_array4_erase_value, RET_VOID, arrays_writes_array4_erase_value },
+    { 0x00091600u, "shift_records", sub_00091600, arrays_glue_shift_records, RET_INT, arrays_writes_shift_records },
+    { 0x0005AE00u, "gap_shift_records", sub_0005AE00, arrays_glue_gap_shift_records, RET_INT, arrays_writes_gap_shift_records },
+    { 0x00037EA0u, "search_record", sub_00037EA0, arrays_glue_search_record, RET_INT, arrays_writes_search_record },
+    { 0x0008A730u, "shift_records_72", sub_0008A730, arrays_glue_shift_records_72, RET_INT, arrays_writes_shift_records_72 },
     { 0x0008A690u, "record12_erase", sub_0008A690, arrays_glue_record12_erase, RET_INT, arrays_writes_record12_erase },
     { 0x000D3D70u, "slot_object_setup", sub_000D3D70, objects_glue_slot_object_setup, RET_AL, objects_writes_slot_object_setup },
     { 0x00037230u, "dword_clear_indirect", sub_00037230, small_glue_dword_clear_indirect, RET_VOID, small_writes_ecx_4 },

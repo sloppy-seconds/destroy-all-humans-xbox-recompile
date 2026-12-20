@@ -2356,3 +2356,231 @@ int arrays_writes_array4_erase_value(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx + 4u, 4u);
     return add_write_range(out, max, n, a->base_0x0C, (a->count_0x04 << 2) + 8u);
 }
+
+/* 0x00091600: shift a run of 24-byte records inside self's array (count at
+ * +0, data at +8): the byte arguments are turned into record counts by the
+ * signed /3 magic, the run of t2 records is copied from offset (t3+t1)*24
+ * down to t3*24, and the count always loses t1 records.
+ * thiscall, 2 stack args; ret 8; eax = new count. */
+typedef struct { int32_t count_0x00; uint8_t unknown_0x04[4]; uint32_t data_0x08; } Array24_91600;
+_Static_assert(offsetof(Array24_91600, data_0x08) == 8, "Array24_91600");
+
+static uint32_t shift_records_91600(uint32_t self, int32_t from, int32_t to)
+{
+    Array24_91600 *a = GUEST(Array24_91600, self);
+    const int32_t count = a->count_0x00;
+    const uint32_t base = a->data_0x08;
+    const int32_t t1 = (to - from) / 3;
+    const int32_t t2 = (count * 24 - to + (int32_t)base) / 3;
+    const int32_t t3 = (from - (int32_t)base) / 3;
+    if (t2 > 0) {
+        uint32_t dst = (uint32_t)(t3 * 24) + base;
+        uint32_t src = (uint32_t)((t3 + t1) * 24) + base;
+        for (int32_t i = 0; i < t2; i++) {
+            const uint32_t *s = GUEST(const uint32_t, src);
+            uint32_t *d = GUEST(uint32_t, dst);
+            for (uint32_t w = 0; w < 6u; w++)
+                d[w] = s[w];
+            dst += 24u;
+            src += 24u;
+        }
+    }
+    a->count_0x00 = (int32_t)(count - t1);
+    return (uint32_t)(count - t1);
+}
+
+void arrays_glue_shift_records(void)
+{
+    g_eax = shift_records_91600(g_ecx, (int32_t)guest_arg(0), (int32_t)guest_arg(1));
+    guest_return(8);
+}
+
+int arrays_writes_shift_records(GuestRange *out, int max)
+{
+    const Array24_91600 *a = GUEST(const Array24_91600, g_ecx);
+    const int32_t count = a->count_0x00;
+    const uint32_t base = a->data_0x08;
+    const int32_t t1 = ((int32_t)guest_arg(1) - (int32_t)guest_arg(0)) / 3;
+    const int32_t t2 = (count * 24 - (int32_t)guest_arg(1) + (int32_t)base) / 3;
+    const int32_t t3 = ((int32_t)guest_arg(0) - (int32_t)base) / 3;
+    int n = add_write_range(out, max, 0, g_ecx, 4u);
+    if (t2 <= 0)
+        return n;
+    return add_write_range(out, max, n, (uint32_t)(t3 * 24) + base, (uint32_t)t2 * 24u);
+}
+
+/* 0x0005AE00: gap-shift the 8-byte records of self (count at +0, records at
+ * +4): the byte arguments turn into record counts by >>3, m records slide
+ * down one gap backward, then s records slide up, and the count gains g.
+ * thiscall, 2 stack args; ret 8; eax = new count. */
+static uint32_t gap_shift_records(uint32_t self, int32_t a0, int32_t a1, int32_t *saved)
+{
+    int32_t count = (int32_t)GUEST_U32(self);
+    const int32_t g = (a0 - a1) >> 3;
+    const int32_t n1 = (count * 8 - a1 + (int32_t)self + 4) >> 3;
+    const int32_t s = n1 > 0 ? n1 - g : 0;
+    const int32_t m = n1 > 0 ? g : 0;
+    int32_t idx = count - 1;
+    *saved = s;
+    if (m > 0) {
+        uint32_t src = self + (uint32_t)((idx + g) * 8) + 4u;
+        uint32_t dst = self + (uint32_t)(idx * 8) + 4u;
+        idx -= m;
+        for (int32_t i = 0; i < m; i++) {
+            if (src != 0u) {
+                const uint32_t *srec = GUEST(const uint32_t, src);
+                uint32_t *drec = GUEST(uint32_t, dst);
+                drec[0] = srec[0];
+                drec[1] = srec[1];
+            }
+            src -= 8u;
+            dst -= 8u;
+        }
+    }
+    if (s > 0) {
+        uint32_t src = self + (uint32_t)(idx * 8) + 4u;
+        uint32_t dst = self + (uint32_t)((idx + g) * 8) + 4u;
+        for (int32_t i = 0; i < s; i++) {
+            const uint32_t *srec = GUEST(const uint32_t, src);
+            uint32_t *drec = GUEST(uint32_t, dst);
+            drec[0] = srec[0];
+            drec[1] = srec[1];
+            src -= 8u;
+            dst -= 8u;
+        }
+    }
+    *GUEST(int32_t, self) = count + g;
+    return (uint32_t)(count + g);
+}
+
+void arrays_glue_gap_shift_records(void)
+{
+    int32_t saved = 0;
+    g_eax = gap_shift_records(g_ecx, (int32_t)guest_arg(0), (int32_t)guest_arg(1), &saved);
+    *GUEST(int32_t, g_esp + 4u) = saved;   /* the original parks s in the arg0 slot */
+    guest_return(8);
+}
+
+int arrays_writes_gap_shift_records(GuestRange *out, int max)
+{
+    const int32_t count = (int32_t)GUEST_U32(g_ecx);
+    const int32_t g = ((int32_t)guest_arg(0) - (int32_t)guest_arg(1)) >> 3;
+    int n = add_write_range(out, max, 0, g_ecx, 4u);
+    n = add_write_range(out, max, n, g_esp + 4u, 4u);
+    const int32_t total = count + g;
+    return add_write_range(out, max, n, g_ecx + 4u,
+                           (total > 0 ? (uint32_t)total : 0u) * 8u + 8u);
+}
+
+/* 0x00037EA0: binary-search self's sorted array of 0x28-byte records (count
+ * at +0, data at +8, key dword at +0 of each record) for the value behind
+ * the caller's key pointer; store into the caller's out pointer the exact
+ * record, or the insertion slot when absent, or the bare base when the
+ * array is empty. thiscall, 2 stack args (out, key*); ret 8; eax = out. */
+typedef struct { int32_t key_0x00; uint8_t unknown_0x04[0x18]; } Rec28_37EA0;
+_Static_assert(sizeof(Rec28_37EA0) == 0x1C, "Rec28_37EA0");
+typedef struct { int32_t count_0x00; uint8_t unknown_0x04[4]; uint32_t data_0x08; } ArrayHdr37EA0;
+_Static_assert(offsetof(ArrayHdr37EA0, data_0x08) == 8, "ArrayHdr37EA0");
+
+static uint32_t search_record_37ea0(uint32_t self, uint32_t out, uint32_t key_va)
+{
+    const ArrayHdr37EA0 *hdr = GUEST(const ArrayHdr37EA0, self);
+    const int32_t count = hdr->count_0x00;
+    const uint32_t base = hdr->data_0x08;
+    if (count == 0) {
+        *GUEST(uint32_t, out) = base;
+        return out;
+    }
+    {
+        const Rec28_37EA0 *recs = GUEST(const Rec28_37EA0, base);
+        const int32_t key = GUEST(const int32_t, key_va)[0];
+        int32_t lo = 0, hi = count - 1, idx = 0;
+        if (hi >= 0) {
+            for (;;) {
+                const int32_t v = recs[idx = (lo + hi) / 2].key_0x00;
+                if (v <= key) {
+                    if (v >= key) {
+                        *GUEST(uint32_t, out) = base + (uint32_t)(idx * 0x1C);
+                        return out;
+                    }
+                    lo = idx + 1;
+                } else {
+                    hi = idx - 1;
+                }
+                if (lo > hi)
+                    break;
+            }
+            if (recs[idx].key_0x00 < key)
+                idx++;
+        }
+        *GUEST(uint32_t, out) = base + (uint32_t)(idx * 0x1C);
+        return out;
+    }
+}
+
+void arrays_glue_search_record(void)
+{
+    g_eax = search_record_37ea0(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int arrays_writes_search_record(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), 4u);
+}
+
+/* 0x0008A730: shift a run of 72-byte records down inside self's array
+ * (count at +4, data at +0xC): the byte arguments become record counts by
+ * the signed /72 magic, n records copy from (a+b)*72 down to a*72, the
+ * count loses b, and the loop counter is parked in the caller's frame slot
+ * at entry esp + 0xC. thiscall, 2 stack args; ret 8; eax = new count. */
+typedef struct { uint8_t unknown_0x00[4]; int32_t count_0x04; uint8_t unknown_0x08[4]; uint32_t data_0x0C; } Array72_8A730;
+_Static_assert(offsetof(Array72_8A730, count_0x04) == 4, "Array72_8A730");
+_Static_assert(offsetof(Array72_8A730, data_0x0C) == 0xC, "Array72_8A730");
+
+static uint32_t shift_records_72(uint32_t self, int32_t a0, int32_t a1, uint32_t ctr_slot)
+{
+    Array72_8A730 *a = GUEST(Array72_8A730, self);
+    const int32_t count = a->count_0x04;
+    const uint32_t base = a->data_0x0C;
+    const int32_t b = (a1 - a0) / 72;
+    const int32_t n = (count * 72 - a1 + (int32_t)base) / 72;
+    const int32_t idx = (a0 - (int32_t)base) / 72;
+    if (n > 0) {
+        uint32_t dst = (uint32_t)(idx * 72) + base;
+        uint32_t src = (uint32_t)((idx + b) * 72) + base;
+        *GUEST(int32_t, ctr_slot) = n;
+        for (int32_t i = 0; i < n; i++) {
+            const uint32_t *s = GUEST(const uint32_t, src);
+            uint32_t *d = GUEST(uint32_t, dst);
+            for (uint32_t w = 0; w < 18u; w++)
+                d[w] = s[w];
+            dst += 72u;
+            src += 72u;
+        }
+    }
+    a->count_0x04 = count - b;
+    return (uint32_t)(count - b);
+}
+
+void arrays_glue_shift_records_72(void)
+{
+    g_eax = shift_records_72(g_ecx, (int32_t)guest_arg(0), (int32_t)guest_arg(1), g_esp + 0xCu);
+    guest_return(8);
+}
+
+int arrays_writes_shift_records_72(GuestRange *out, int max)
+{
+    const Array72_8A730 *a = GUEST(const Array72_8A730, g_ecx);
+    const int32_t count = a->count_0x04;
+    const uint32_t base = a->data_0x0C;
+    const int32_t b = ((int32_t)guest_arg(1) - (int32_t)guest_arg(0)) / 72;
+    const int32_t n = (count * 72 - (int32_t)guest_arg(1) + (int32_t)base) / 72;
+    const int32_t idx = ((int32_t)guest_arg(0) - (int32_t)base) / 72;
+    int k = add_write_range(out, max, 0, g_ecx + 4u, 4u);
+    if (n > 0) {
+        k = add_write_range(out, max, k, g_esp + 0xCu, 4u);
+        k = add_write_range(out, max, k, (uint32_t)(idx * 72) + base, (uint32_t)n * 72u);
+    }
+    return k;
+}
