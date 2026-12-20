@@ -45,6 +45,18 @@ nothing from `/var/tmp` committed.
   multi-loop trig table — needs `x87_fcos`/`x87_fsin`, precedent in vecmath.c);
   small 1-call cards 89980 / 8AEF0 / 5FF10; 9E0D0 (easy, 73
   insns of /6 arithmetic) was deferred from batch 15.
+- **Batch 21 (2026-12-21): 17BD70, the last medium.** sincos_table_fill — the
+  hierarchical trig-table builder (x87 sweep + halving loop) — passed replay
+  2/2 and live (2 calls, 0 mismatches, 300 s) after two corrections: (1) the
+  grader's R1 rejects raw `ptr + const` arithmetic — the table had to be
+  modelled as a `float[]` view, not offset math; (2) the outer loop indexes
+  **floats** (`edi + ebx*4`), not 16-byte entries — the first entry-struct
+  reading passed nothing and the float-index reading matched eax exactly.
+  Lesson: derive the stride from the lifted address expression, not from what
+  the data "looks like". The x87 ring needed no modelling: every block is
+  net-zero depth and no stale reads, so plain locals + the x87 helpers
+  reproduce it. That empties the medium head: remaining cards are ~137 easy
+  (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
   5FF10 (refresh_selection, two callee calls + kind-pick), 9E0D0

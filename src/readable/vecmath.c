@@ -2264,3 +2264,120 @@ int vecmath_writes_point_track_sample(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, guest_arg(1), sizeof(Vec3));
     return add_write_range(out, max, n, g_esp + 12u, sizeof(float));
 }
+
+
+/* 0x0017BD70: fill a hierarchical sin/cos table. ecx = entry count n0, eax = a
+ * header that receives {n0, 1}, edi = the table as a float array of at least
+ * n0 slots. With n = n0 >> 1 the original writes, in order:
+ *   n0 <= 2: nothing beyond the header.
+ *   scale = C(0x225C8C) / n on the x87; f[0] = 1.0, f[1] = cos0 where
+ *     cos0 = cos_PC(n * scale); if n >= 4, f[2] = D(0x238F40) /
+ *     cos_PC(2*scale) and f[3] = D / cos_PC(scale * C(0x2289F8)).
+ *   if n > 4: a sweep, for k = 4, 8, ... < n, writes {cos a, sin a,
+ *     cos(a*C(0x226190)), sin(a*C(0x226190))} with a = k*scale at f[k..k+3].
+ *   then a halving loop: while n > 2, with b = counter + n (counter starts 0),
+ *   n >>= 1: f[b] = 1.0, f[b+1] = cos0; if n >= 4, f[b+2] = C(0x225C3C) /
+ *   f[counter+4] and f[b+3] = C(0x225C3C) / f[counter+6]; if n > 4,
+ *   ((n-5)/4 + 1) groups of four floats copy f[ctr+8+8i..+11] to
+ *   f[b+4+4i..+7].
+ * eax at return is the last cursor the original left there: the header
+ * pointer for n0 <= 2, else the bits of cos0, replaced by the sweep or the
+ * gather destination once those run. All arithmetic is x87 (precision
+ * control + the 66-bit-pi trig); the frame slots the original parks scale and
+ * the sweep counter in are plain locals here, and the frame is not observable. */
+#define TRIG_C8C_VA   0x00225C8Cu   /* float */
+#define TRIG_C3C_VA   0x00225C3Cu   /* float */
+#define TRIG_F98_VA   0x002289F8u   /* float */
+#define TRIG_K90_VA   0x00226190u   /* float */
+#define TRIG_D40_VA   0x00238F40u   /* double */
+
+typedef struct { uint32_t count_0x00; uint32_t flag_0x04; } TrigHeader;   /* +0x00, +0x04 */
+_Static_assert(sizeof(TrigHeader) == 8, "TrigHeader size");
+
+static uint32_t sincos_table_fill(uint32_t hdr_va, uint32_t tbl_va, uint32_t n0)
+{
+    TrigHeader *hdr = GUEST(TrigHeader, hdr_va);
+    float *f = GUEST(float, tbl_va);
+    const double c8c = (double)*GUEST(const float, TRIG_C8C_VA);
+    const double c3c = (double)*GUEST(const float, TRIG_C3C_VA);
+    const double f98 = (double)*GUEST(const float, TRIG_F98_VA);
+    const double k90 = (double)*GUEST(const float, TRIG_K90_VA);
+    const double d40 = *GUEST(const double, TRIG_D40_VA);
+    uint32_t ret_val = hdr_va;
+
+    hdr->count_0x00 = n0;
+    hdr->flag_0x04 = 1u;
+    if ((int32_t)n0 <= 2)
+        return ret_val;
+
+    int32_t n = (int32_t)n0 >> 1;
+    const double nd = (double)n;
+    const float scale = (float)x87_div(c8c, nd);
+    const float cos0 = (float)x87_fcos(x87_mul(nd, (double)scale));
+
+    f[0] = 1.0f;
+    ret_val = float_bits(cos0);
+    f[1] = cos0;
+
+    if (n >= 4) {
+        f[2] = (float)x87_div(d40, x87_fcos(x87_add((double)scale, (double)scale)));
+        f[3] = (float)x87_div(d40, x87_fcos(x87_mul((double)scale, f98)));
+    }
+
+    if (n > 4) {
+        uint32_t iters = 0;
+        for (uint32_t k = 4;; k += 4u) {
+            const double a = x87_mul((double)(int32_t)k, (double)scale);
+            const double a2 = x87_mul(a, k90);
+            f[k] = (float)x87_fcos(a);
+            f[k + 1u] = (float)x87_fsin(a);
+            f[k + 2u] = (float)x87_fcos(a2);
+            f[k + 3u] = (float)x87_fsin(a2);
+            iters++;
+            if (!((int32_t)(k + 4u) < n))
+                break;
+        }
+        ret_val = tbl_va + (6u + 4u * iters) * (uint32_t)sizeof(float);
+    }
+
+    if (n > 2) {
+        uint32_t ctr = 0;
+        for (;;) {
+            const uint32_t b = ctr + (uint32_t)n;
+            n >>= 1;
+            f[b] = 1.0f;
+            f[b + 1u] = cos0;
+            if (n >= 4) {
+                f[b + 2u] = (float)x87_div(c3c, (double)f[ctr + 4u]);
+                f[b + 3u] = (float)x87_div(c3c, (double)f[ctr + 6u]);
+                if (n > 4) {
+                    const uint32_t cnt = (uint32_t)(n - 5) / 4u + 1u;
+                    for (uint32_t i = 0; i < cnt; i++) {
+                        f[b + 4u + 4u * i] = f[ctr + 8u + 8u * i];
+                        f[b + 5u + 4u * i] = f[ctr + 9u + 8u * i];
+                        f[b + 6u + 4u * i] = f[ctr + 10u + 8u * i];
+                        f[b + 7u + 4u * i] = f[ctr + 11u + 8u * i];
+                    }
+                    ret_val = tbl_va + (b + 4u + 4u * cnt) * (uint32_t)sizeof(float);
+                }
+            }
+            ctr = b;
+            if ((int32_t)n <= 2)
+                break;
+        }
+    }
+    return ret_val;
+}
+
+/* thiscall ecx=count, eax=header, edi=table; ret 0; eax */
+void vecmath_glue_sincos_table_fill(void)
+{
+    g_eax = sincos_table_fill(g_eax, g_edi, g_ecx);
+    guest_return(0);
+}
+
+int vecmath_writes_sincos_table_fill(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_eax, (uint32_t)sizeof(TrigHeader));
+    return add_write_range(out, max, n, g_edi, 4u * g_ecx + 0x40u);
+}

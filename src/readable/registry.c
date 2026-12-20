@@ -287,6 +287,7 @@ void sub_000D2DB0(void); void small_glue_stepped_meter_advance(void); int small_
 void sub_00163A20(void); void small_glue_sphere_set_bounds(void); int small_writes_sphere_set_bounds(GuestRange *, int);
 void sub_0007E2A0(void); void small_glue_set_field_338(void); int small_writes_set_field_338(GuestRange *, int);
 void sub_000CDB80(void); void vecmath_glue_point_track_sample(void); int vecmath_writes_point_track_sample(GuestRange *, int);
+void sub_0017BD70(void); void vecmath_glue_sincos_table_fill(void); int vecmath_writes_sincos_table_fill(GuestRange *, int);
 void sub_0005BC90(void); void geometry_glue_angle_tween_step(void); int geometry_writes_angle_tween_step(GuestRange *, int);
 void sub_000E2970(void); void objects_glue_linked_node_attach(void); int objects_writes_linked_node_attach(GuestRange *, int);
 void sub_000F55E0(void); void matrix_glue_holder_facing_plane(void); int matrix_writes_holder_facing_plane(GuestRange *, int);
@@ -3305,6 +3306,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000E2970u, "linked_node_attach", sub_000E2970, objects_glue_linked_node_attach, RET_VOID, objects_writes_linked_node_attach },
     { 0x0005BC90u, "angle_tween_step", sub_0005BC90, geometry_glue_angle_tween_step, RET_INT, geometry_writes_angle_tween_step },
     { 0x000CDB80u, "point_track_sample", sub_000CDB80, vecmath_glue_point_track_sample, RET_INT, vecmath_writes_point_track_sample },
+    { 0x0017BD70u, "sincos_table_fill", sub_0017BD70, vecmath_glue_sincos_table_fill, RET_INT, vecmath_writes_sincos_table_fill },
     { 0x00167810u, "line_pair_closest", sub_00167810, matrix_glue_line_pair_closest, RET_INT, matrix_writes_line_pair_closest },
     { 0x001A5E50u, "const_8", sub_001A5E50, small_glue_const_8, RET_INT, small_writes_none },
     { 0x00184940u, "const_9", sub_00184940, small_glue_const_9, RET_INT, small_writes_none },
