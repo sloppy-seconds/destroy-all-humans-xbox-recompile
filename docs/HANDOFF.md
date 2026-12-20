@@ -10,6 +10,12 @@ nothing from `/var/tmp` committed.
 
 ## Readable C by cheaper agents (issue 057, 2026-12-19)
 
+- **Batches 13b–15 landed 2026-12-21** (in-session, no subagents per user): 20 routines
+  verified live, 3 written. The easy list's farm-route head is now thin — most remaining
+  easy cards are 1–2 route calls or unreachable in a 300 s window (8C0B0: one call ever,
+  12-19). Next batch should take mediums by route calls: 69660 (7), 59E50 (5), D3250 (5),
+  10E720 (3), 5D8F0 (3), 17BD70 (3, x87). 9E0D0 (easy, 73 insns of /6 arithmetic) was
+  deferred from batch 15.
 - **Capture and replay** (`src/readable/replay.c`): `DAH_READABLE=capture` records real
   calls (RAM + the contiguous window, pages stored once); `DAH_READABLE=replay` checks a
   readable routine against them in seconds, no game. `DAH_CAPTURE_VAS` records routines
