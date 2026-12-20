@@ -328,6 +328,8 @@ void sub_000C79D0(void); void objects_glue_forward_range_request(void); int obje
 void sub_0005D8F0(void); void objects_glue_construct_vtables_22a7d4(void); int objects_writes_construct_vtables_22a7d4(GuestRange *, int);
 void sub_000D9400(void); void objects_glue_register_object_d91f0(void); int objects_writes_register_object_d91f0(GuestRange *, int);
 void sub_000D3250(void); void objects_glue_update_used_slots(void); int objects_writes_update_used_slots(GuestRange *, int);
+void sub_00069660(void); void arrays_glue_vector56_append(void); int arrays_writes_vector56_append(GuestRange *, int);
+void sub_00059E50(void); void arrays_glue_vector76_append(void); int arrays_writes_vector76_append(GuestRange *, int);
 void sub_000D8850(void);
 void sub_00111590(void);
 void sub_00111620(void);
@@ -3274,6 +3276,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x0005D8F0u, "construct_vtables_22a7d4", sub_0005D8F0, objects_glue_construct_vtables_22a7d4, RET_INT, objects_writes_construct_vtables_22a7d4 },
     { 0x000D9400u, "register_object_d91f0", sub_000D9400, objects_glue_register_object_d91f0, RET_INT, objects_writes_register_object_d91f0 },
     { 0x000D3250u, "update_used_slots", sub_000D3250, objects_glue_update_used_slots, RET_VOID, objects_writes_update_used_slots },
+    { 0x00069660u, "vector56_append", sub_00069660, arrays_glue_vector56_append, RET_INT, arrays_writes_vector56_append },
+    { 0x00059E50u, "vector76_append", sub_00059E50, arrays_glue_vector76_append, RET_INT, arrays_writes_vector76_append },
     { 0x0010EF50u, "spherical_to_vec3", sub_0010EF50, vecmath_glue_spherical_to_vec3, RET_VOID, vecmath_writes_spherical_to_vec3 },
     { 0x001078C0u, "object_record_for_key", sub_001078C0, animation_glue_object_record_for_key, RET_INT, small_writes_none },
     { 0x00107A90u, "object_composed_matrix", sub_00107A90, matrix_glue_object_composed_matrix, RET_INT, matrix_writes_object_composed_matrix },

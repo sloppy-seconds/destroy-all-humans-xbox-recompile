@@ -1804,3 +1804,80 @@ int arrays_writes_record12_erase(GuestRange *out, int max)
         n = add_write_range(out, max, n, v->data + (uint32_t)at * 12u, (uint32_t)tail * 12u);
     return n;
 }
+
+/* 0x00069660: append one 56-byte record to the vector whose data starts at
+ * self+4: the element argument is a pointer to the last element, so the gap
+ * call (0x00069480) opens one slot at the end; the source record is copied
+ * into the new slot, its address is written to the out pointer (arg 0), and
+ * that pointer is the result. */
+#define VECTOR56_OPEN_GAP_VA 0x00069480u
+
+typedef struct { uint32_t count; uint8_t data[]; } Vector56;   /* +0x04 inline */
+_Static_assert(offsetof(Vector56, data) == 4, "Vector56 layout");
+
+static uint32_t vector56_append(uint32_t self_va, uint32_t src_va, uint32_t elem_va,
+                                uint32_t out_va)
+{
+    const int32_t at = ((int32_t)elem_va - (int32_t)self_va
+                        - (int32_t)offsetof(Vector56, data)) / (int32_t)REC56;
+    const uint32_t gap_args[2] = { elem_va + REC56, elem_va };
+    guest_thiscall(VECTOR56_OPEN_GAP_VA, self_va, 2, gap_args);
+    const uint32_t slot = self_va + (uint32_t)offsetof(Vector56, data) + (uint32_t)at * REC56;
+    if (slot)
+        memcpy(GUEST(void, slot), GUEST(const void, src_va), REC56);
+    *GUEST(uint32_t, out_va) = slot;
+    return out_va;
+}
+
+/* thiscall, (out *, element *, source record *); ret 12; eax = the out pointer */
+void arrays_glue_vector56_append(void)
+{
+    g_eax = vector56_append(g_ecx, guest_arg(2), guest_arg(1), guest_arg(0));
+    guest_return(12);
+}
+
+int arrays_writes_vector56_append(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 4);              /* the gap call's count */
+    n = add_write_range(out, max, n, guest_arg(1), REC56);       /* the new slot */
+    return add_write_range(out, max, n, guest_arg(0), 4);        /* the write-back */
+}
+
+/* 0x00059E50: append one 76-byte record to the vector whose data is at
+ * [self+0x0C]: the element argument points at the last element, the gap call
+ * (0x00059B40) opens one slot at the end, the source record is copied into
+ * the new slot and its address is written to the out pointer (arg 0), which
+ * is also the result. */
+#define VECTOR76_OPEN_GAP_VA 0x00059B40u
+#define REC76 76u
+
+typedef struct { uint8_t unknown_0x00[0xC]; uint32_t data_0x0C; } Vector76;   /* +0x0C */
+_Static_assert(offsetof(Vector76, data_0x0C) == 0xC, "Vector76 layout");
+
+static uint32_t vector76_append(uint32_t self_va, uint32_t src_va, uint32_t elem_va,
+                                uint32_t out_va)
+{
+    const Vector76 *v = GUEST(const Vector76, self_va);
+    const int32_t at = ((int32_t)elem_va - (int32_t)v->data_0x0C) / (int32_t)REC76;
+    const uint32_t gap_args[2] = { elem_va + REC76, elem_va };
+    guest_thiscall(VECTOR76_OPEN_GAP_VA, self_va, 2, gap_args);
+    const uint32_t slot = v->data_0x0C + (uint32_t)at * REC76;
+    if (slot)
+        memcpy(GUEST(void, slot), GUEST(const void, src_va), REC76);
+    *GUEST(uint32_t, out_va) = slot;
+    return out_va;
+}
+
+/* thiscall, (out *, element *, source record *); ret 12; eax = the out pointer */
+void arrays_glue_vector76_append(void)
+{
+    g_eax = vector76_append(g_ecx, guest_arg(2), guest_arg(1), guest_arg(0));
+    guest_return(12);
+}
+
+int arrays_writes_vector76_append(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 8);              /* [self] and the gap call's count */
+    n = add_write_range(out, max, n, guest_arg(1), REC76);       /* the new slot */
+    return add_write_range(out, max, n, guest_arg(0), 4);        /* the write-back */
+}
