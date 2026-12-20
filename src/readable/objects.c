@@ -3654,3 +3654,79 @@ int objects_writes_slot_object_setup(GuestRange *out, int max)
     }
     return n;
 }
+
+/* 0x0007B9C0: when the global byte at 0x258B48 is set, mark the tree node at
+ * +0x10 with the child-changed mask (0x000E27D0) and hand the object to the
+ * holder stored at +0x304C of the object the global at 0x286768 points at
+ * (0x00112E90 keeps it in the holder's +0x14). */
+#define GLOBAL_258B48_VA 0x00258B48u
+#define GLOBAL_286768_VA 0x00286768u
+#define MARK_UP_TREE_VA 0x000E27D0u
+#define SET_14_IF_CHANGED_VA 0x00112E90u
+#define TREE_CHILD_CHANGED_MASK 2u
+
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t tree_node; } NotifySubject;   /* +0x10 */
+typedef struct { uint8_t unknown_0x00[0x304C]; uint32_t holder_0x304C; } Global286768; /* +0x304C */
+_Static_assert(offsetof(NotifySubject, tree_node) == 0x10, "NotifySubject layout");
+_Static_assert(offsetof(Global286768, holder_0x304C) == 0x304C, "Global286768 layout");
+
+static void flagged_tree_notify(uint32_t self_va)
+{
+    if (*GUEST(const uint8_t, GLOBAL_258B48_VA) == 0)
+        return;
+    const uint32_t mask[1] = { TREE_CHILD_CHANGED_MASK };
+    guest_thiscall(MARK_UP_TREE_VA, GUEST(const NotifySubject, self_va)->tree_node, 1, mask);
+    const uint32_t holder =
+        GUEST(const Global286768, GUEST_U32(GLOBAL_286768_VA))->holder_0x304C;
+    const uint32_t arg[1] = { self_va };
+    guest_thiscall(SET_14_IF_CHANGED_VA, holder, 1, arg);
+}
+
+void objects_glue_flagged_tree_notify(void)
+{
+    flagged_tree_notify(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_flagged_tree_notify(GuestRange *out, int max)
+{
+    if (*GUEST(const uint8_t, GLOBAL_258B48_VA) == 0)
+        return 0;
+    int n = 0;
+    uint32_t node = GUEST_U32(g_ecx + 0x10u);
+    while (node && n < max) {                /* mark_up_tree, over-declared: the whole chain */
+        out[n].va = node + 0x2Cu; out[n].len = 4; n++;
+        node = GUEST(TreeNode, node)->parent;
+    }
+    const uint32_t holder = GUEST_U32(GUEST_U32(GLOBAL_286768_VA) + 0x304Cu);
+    return add_write_range(out, max, n, holder + 0x14u, 4);
+}
+
+/* 0x0008C0B0: zero the 0x2230-byte block starting at +0x10 with the byte fill
+ * (0x000D51D0), then clear the dword just past it at +0x2240. */
+#define MEM_FILL_VA 0x000D51D0u
+#define BLOCK_ZERO_SIZE 0x2230u
+
+typedef struct { uint8_t unknown_0x00[0x10]; uint8_t block[]; } ZeroBlock;      /* +0x10 */
+typedef struct { uint8_t unknown_0x00[0x2240]; uint32_t at_0x2240; } ZeroTail;  /* +0x2240 */
+_Static_assert(offsetof(ZeroBlock, block) == 0x10, "ZeroBlock layout");
+_Static_assert(offsetof(ZeroTail, at_0x2240) == 0x2240, "ZeroTail layout");
+
+static void block_zero_init(uint32_t self_va)
+{
+    const uint32_t size[1] = { BLOCK_ZERO_SIZE };
+    guest_call(MEM_FILL_VA, self_va + (uint32_t)offsetof(ZeroBlock, block), 0, 1, size);
+    *GUEST(uint32_t, self_va + (uint32_t)offsetof(ZeroTail, at_0x2240)) = 0;
+}
+
+void objects_glue_block_zero_init(void)
+{
+    block_zero_init(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_block_zero_init(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + 0x10u, BLOCK_ZERO_SIZE);
+    return add_write_range(out, max, n, g_ecx + 0x2240u, 4);
+}

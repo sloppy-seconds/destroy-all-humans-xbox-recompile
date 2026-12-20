@@ -312,6 +312,15 @@ void sub_0010DCA0(void); void vertex_glue_vertex_sized_total(void);
 void sub_0008A620(void); void arrays_glue_record72_find(void); int arrays_writes_record72_find(GuestRange *, int);
 void sub_0008A690(void); void arrays_glue_record12_erase(void); int arrays_writes_record12_erase(GuestRange *, int);
 void sub_000D3D70(void); void objects_glue_slot_object_setup(void); int objects_writes_slot_object_setup(GuestRange *, int);
+void sub_00037230(void); void small_glue_dword_clear_indirect(void);
+void sub_0006ACF0(void); void small_glue_global_2487a8_flag_set(void); int small_writes_global_2487a8_flag(GuestRange *, int);
+void sub_0006AD00(void); void small_glue_global_2487a8_flag_clear(void);
+void sub_001226E0(void); void small_glue_global_2867f4_bit1_set(void); int small_writes_global_2867f4(GuestRange *, int);
+void sub_001226F0(void); void small_glue_global_2867f4_bit1_clear(void);
+void sub_001AA1C0(void); void small_glue_dword_copy_to_14(void); int leaves_writes_ecx_14_4(GuestRange *, int);
+void sub_001A9880(void); void small_glue_count_leading_sentinels(void);
+void sub_0007B9C0(void); void objects_glue_flagged_tree_notify(void); int objects_writes_flagged_tree_notify(GuestRange *, int);
+void sub_0008C0B0(void); void objects_glue_block_zero_init(void); int objects_writes_block_zero_init(GuestRange *, int);
 void sub_000D8850(void);
 void sub_00111590(void);
 void sub_00111620(void);
@@ -3242,6 +3251,15 @@ static const ReadableRoutine k_routines[] = {
     { 0x0008A620u, "record72_find", sub_0008A620, arrays_glue_record72_find, RET_INT, arrays_writes_record72_find },
     { 0x0008A690u, "record12_erase", sub_0008A690, arrays_glue_record12_erase, RET_INT, arrays_writes_record12_erase },
     { 0x000D3D70u, "slot_object_setup", sub_000D3D70, objects_glue_slot_object_setup, RET_AL, objects_writes_slot_object_setup },
+    { 0x00037230u, "dword_clear_indirect", sub_00037230, small_glue_dword_clear_indirect, RET_VOID, small_writes_ecx_4 },
+    { 0x0006ACF0u, "global_2487a8_flag_set", sub_0006ACF0, small_glue_global_2487a8_flag_set, RET_VOID, small_writes_global_2487a8_flag },
+    { 0x0006AD00u, "global_2487a8_flag_clear", sub_0006AD00, small_glue_global_2487a8_flag_clear, RET_VOID, small_writes_global_2487a8_flag },
+    { 0x001226E0u, "global_2867f4_bit1_set", sub_001226E0, small_glue_global_2867f4_bit1_set, RET_VOID, small_writes_global_2867f4 },
+    { 0x001226F0u, "global_2867f4_bit1_clear", sub_001226F0, small_glue_global_2867f4_bit1_clear, RET_VOID, small_writes_global_2867f4 },
+    { 0x001AA1C0u, "dword_copy_to_14", sub_001AA1C0, small_glue_dword_copy_to_14, RET_VOID, leaves_writes_ecx_14_4 },
+    { 0x001A9880u, "count_leading_sentinels", sub_001A9880, small_glue_count_leading_sentinels, RET_INT, leaves_writes_none },
+    { 0x0007B9C0u, "flagged_tree_notify", sub_0007B9C0, objects_glue_flagged_tree_notify, RET_VOID, objects_writes_flagged_tree_notify },
+    { 0x0008C0B0u, "block_zero_init", sub_0008C0B0, objects_glue_block_zero_init, RET_VOID, objects_writes_block_zero_init },
     { 0x0010EF50u, "spherical_to_vec3", sub_0010EF50, vecmath_glue_spherical_to_vec3, RET_VOID, vecmath_writes_spherical_to_vec3 },
     { 0x001078C0u, "object_record_for_key", sub_001078C0, animation_glue_object_record_for_key, RET_INT, small_writes_none },
     { 0x00107A90u, "object_composed_matrix", sub_00107A90, matrix_glue_object_composed_matrix, RET_INT, matrix_writes_object_composed_matrix },

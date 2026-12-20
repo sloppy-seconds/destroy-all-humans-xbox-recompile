@@ -3467,3 +3467,83 @@ void small_glue_global_286884_child(void)
     g_eax = global_286884_child();
     guest_return(0);
 }
+
+/* 0x00037230: zero the dword ecx points at. */
+static void dword_clear_indirect(uint32_t target_va) { *GUEST(uint32_t, target_va) = 0; }
+
+void small_glue_dword_clear_indirect(void)
+{
+    dword_clear_indirect(g_ecx);
+    guest_return(0);
+}
+
+/* 0x0006ACF0 / 0x0006AD00: set and clear the byte flag at +0x40 of the object
+ * the global at 0x2487A8 points at. */
+#define GLOBAL_2487A8_VA 0x002487A8u
+
+typedef struct { uint8_t unknown_0x00[0x40]; uint8_t flag_0x40; } Global2487A8;
+_Static_assert(offsetof(Global2487A8, flag_0x40) == 0x40, "Global2487A8 layout");
+
+static void global_2487a8_flag_set(void)   { GUEST(Global2487A8, GUEST_U32(GLOBAL_2487A8_VA))->flag_0x40 = 1; }
+static void global_2487a8_flag_clear(void) { GUEST(Global2487A8, GUEST_U32(GLOBAL_2487A8_VA))->flag_0x40 = 0; }
+
+void small_glue_global_2487a8_flag_set(void)   { global_2487a8_flag_set(); guest_return(0); }
+void small_glue_global_2487a8_flag_clear(void) { global_2487a8_flag_clear(); guest_return(0); }
+
+int small_writes_global_2487a8_flag(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, GUEST_U32(GLOBAL_2487A8_VA) + 0x40u, 1);
+}
+
+/* 0x001226E0 / 0x001226F0: set and clear bit 1 of the global byte at 0x2867F4. */
+#define GLOBAL_2867F4_VA 0x002867F4u
+
+static void global_2867f4_bit1_set(void)   { *GUEST(uint8_t, GLOBAL_2867F4_VA) |= 2u; }
+static void global_2867f4_bit1_clear(void) { *GUEST(uint8_t, GLOBAL_2867F4_VA) &= 0xFDu; }
+
+void small_glue_global_2867f4_bit1_set(void)   { global_2867f4_bit1_set(); guest_return(0); }
+void small_glue_global_2867f4_bit1_clear(void) { global_2867f4_bit1_clear(); guest_return(0); }
+
+int small_writes_global_2867f4(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, GLOBAL_2867F4_VA, 1);
+}
+
+/* 0x001AA1C0: copy the dword the argument points at into the object's dword at +0x14. */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t at_0x14; } DwordHolder14;
+_Static_assert(offsetof(DwordHolder14, at_0x14) == 0x14, "DwordHolder14 layout");
+
+static void dword_copy_to_14(uint32_t self_va, uint32_t src_va)
+{
+    GUEST(DwordHolder14, self_va)->at_0x14 = *GUEST(const uint32_t, src_va);
+}
+
+void small_glue_dword_copy_to_14(void)
+{
+    dword_copy_to_14(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x001A9880: how many entries at the front of the array in [self] are the
+ * 0xFFFFFFFF sentinel, counting at most [self+8] + 1 of them; a negative
+ * limit counts none. */
+typedef struct { uint32_t array; uint8_t unknown_0x04[4]; int32_t limit; } SentinelArray;
+_Static_assert(offsetof(SentinelArray, limit) == 8, "SentinelArray layout");
+
+static uint32_t count_leading_sentinels(uint32_t self_va)
+{
+    const SentinelArray *a = GUEST(const SentinelArray, self_va);
+    if (a->limit < 0)
+        return 0;
+    const uint32_t *p = GUEST(const uint32_t, a->array);
+    uint32_t n = 0;
+    while (n <= (uint32_t)a->limit && p[n] == 0xFFFFFFFFu)
+        n++;
+    return n;
+}
+
+void small_glue_count_leading_sentinels(void)
+{
+    g_eax = count_leading_sentinels(g_ecx);
+    guest_return(0);
+}
