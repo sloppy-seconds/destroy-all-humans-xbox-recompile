@@ -1881,3 +1881,157 @@ int arrays_writes_vector76_append(GuestRange *out, int max)
     n = add_write_range(out, max, n, guest_arg(1), REC76);       /* the new slot */
     return add_write_range(out, max, n, guest_arg(0), 4);        /* the write-back */
 }
+
+/* 0x0011D560: insert a dword into the sorted array at [self+0x0C], where
+ * [data] is the count and [self+0x08] the capacity. The value arrives as
+ * [[esp+0x04]]. The reserve call (0x0010E520) reads the caller's saved
+ * registers off the frame the original built, so the readable version
+ * rebuilds that frame word for word and tail-jumps into the callee. */
+#define GROW_10E520_VA 0x0010E520u
+
+typedef struct { uint8_t unknown_0x00[4]; uint32_t arena_0x04; uint32_t capacity_0x08;
+                 uint32_t data_0x0C; } SortedArr;   /* +0x04, +0x08, +0x0C */
+_Static_assert(offsetof(SortedArr, arena_0x04) == 4, "SortedArr arena");
+_Static_assert(offsetof(SortedArr, capacity_0x08) == 8, "SortedArr capacity");
+_Static_assert(offsetof(SortedArr, data_0x0C) == 0xC, "SortedArr data");
+
+typedef struct { uint32_t count; uint32_t elements[]; } SortedData;   /* +0x00 count */
+_Static_assert(offsetof(SortedData, elements) == 4, "SortedData elements");
+
+static uint32_t sorted_dword_insert(uint32_t self_va, uint32_t value_pp)
+{
+    SortedArr *a = GUEST(SortedArr, self_va);
+    SortedData *d = GUEST(SortedData, a->data_0x0C);
+    const uint32_t count = d->count;
+    if ((int32_t)count >= (int32_t)a->capacity_0x08)
+        return 0;                                /* full */
+    const uint32_t value = GUEST_U32(value_pp);
+    uint32_t at = 0;
+    if ((int32_t)count > 0) {
+        while ((int32_t)d->elements[at] < (int32_t)value) {
+            at++;
+            if ((int32_t)at >= (int32_t)count)
+                break;
+        }
+    }
+    if ((int32_t)count > (int32_t)at) {
+        if (d->elements[at] == value)
+            return 0;                            /* already present */
+        for (uint32_t i = count; (int32_t)i > (int32_t)at; i--)
+            d->elements[i] = d->elements[i - 1u];
+    }
+    d->elements[at] = value;
+    d->count = count + 1u;
+    return 1;
+}
+
+/* thiscall, value * at [[esp+0x04]]; ret 4; eax = 1 when inserted.
+ * The glue rebuilds the frame the original built at the reserve call — three
+ * register pushes and three argument pushes, return-address slot at E-0x1C —
+ * and tail-jumps into the callee, which reads those saved-register slots. */
+void arrays_glue_sorted_dword_insert(void)
+{
+    const uint32_t e = g_esp, self = g_ecx, value_pp = guest_arg(0);
+    SortedArr *a = GUEST(SortedArr, g_ecx);
+    uint32_t *f = GUEST(uint32_t, e - 0x1Cu);
+    f[0] = GUEST_CALL_RETURN_MARK;                       /* E-0x1C */
+    f[1] = g_ecx + offsetof(SortedArr, capacity_0x08);   /* E-0x18 arg0 */
+    f[2] = g_ecx + offsetof(SortedArr, data_0x0C);       /* E-0x14 arg1 */
+    f[3] = GUEST(const SortedData, a->data_0x0C)->count + 1u;  /* E-0x10 arg2 */
+    f[4] = g_edi;                                        /* E-0x0C saved edi */
+    f[5] = g_esi;                                        /* E-0x08 saved esi */
+    f[6] = g_ebx;                                        /* E-0x04 saved ebx */
+    g_esp = e - 0x1Cu;
+    g_edx = f[3];          /* the callee sees edx = count+1, as the original left it */
+    guest_tail_jump(GROW_10E520_VA, GUEST_U32(g_ecx + offsetof(SortedArr, arena_0x04)));
+    g_esp = e + 8u;        /* the original's ret 4 leaves esp here */
+    g_eax = sorted_dword_insert(self, value_pp);   /* the callee clobbers ecx */
+}
+
+int arrays_writes_sorted_dword_insert(GuestRange *out, int max)
+{
+    const SortedArr *a = GUEST(const SortedArr, g_ecx);
+    const uint32_t count = GUEST(const SortedData, a->data_0x0C)->count;
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(SortedArr));
+    return add_write_range(out, max, n, a->data_0x0C, (count + 2u) * 4u);
+}
+
+/* 0x0010E720: insert `value` (edx) into the vector at [self+0x0C] before the
+ * position `hint` ([esp+8]), where [self+0x04] is a dword offset and the
+ * compared end is [self+0x0C] + [self+0x04]*4. A finder call (0x0010E370)
+ * prepares the vector, a gap call (0x00040890) opens the slot at the index
+ * (hint - base) >> 2, and the value lands at the possibly reallocated base +
+ * index*4. Both callees read the frame the original builds, so the glue
+ * rebuilds it word for word and tail-jumps into each. The epilogue pops also
+ * read those scratch slots, faithfully. */
+#define FIND_10E370_VA 0x0010E370u
+#define GAP_40890_VA   0x00040890u
+
+typedef struct { uint8_t unknown_0x00[4]; uint32_t offset_0x04; uint32_t capacity_0x08;
+                 uint32_t base_0x0C; } DwordVec;   /* +0x04, +0x08, +0x0C */
+_Static_assert(offsetof(DwordVec, offset_0x04) == 4, "DwordVec offset");
+_Static_assert(offsetof(DwordVec, capacity_0x08) == 8, "DwordVec capacity");
+_Static_assert(offsetof(DwordVec, base_0x0C) == 0xC, "DwordVec base");
+
+/* 1 when a gap must be opened, 0 when the found pointer is returned untouched */
+static int vector_insert_decide(uint32_t self_va, uint32_t value, uint32_t found,
+                                uint32_t *index)
+{
+    const DwordVec *v = GUEST(const DwordVec, self_va);
+    const uint32_t base = v->base_0x0C;
+    if (found != base + v->offset_0x04 * 4u && value >= GUEST_U32(found))
+        return 0;
+    *index = (uint32_t)((int32_t)(found - base) >> 2);
+    return 1;
+}
+
+static uint32_t vector_insert_slot(uint32_t self_va, uint32_t value, uint32_t index)
+{
+    const uint32_t slot = GUEST(const DwordVec, self_va)->base_0x0C + index * 4u;
+    if (slot)
+        GUEST_U32(slot) = value;
+    return slot;
+}
+
+/* thiscall ecx=vector, edx=value; ret; eax = slot written */
+void arrays_glue_dword_vector_insert(void)
+{
+    const uint32_t e = g_esp, self = g_ecx, value = g_edx;
+    uint32_t *f = GUEST(uint32_t, e - 0x20u);
+    f[0] = GUEST_CALL_RETURN_MARK;   /* E-0x20 return-address slot */
+    f[1] = e - 4u;                   /* E-0x1C finder arg0: &[E-4] */
+    f[2] = e - 8u;                   /* E-0x18 finder arg1: &[E-8] */
+    f[3] = g_edi;                    /* E-0x14 saved edi */
+    f[4] = g_esi;                    /* E-0x10 saved esi */
+    f[5] = g_ebx;                    /* E-0x0C saved ebx */
+    f[6] = value;                    /* E-0x08 scratch: the finder's input */
+    g_esp = e - 0x20u;
+    g_edx = value;
+    guest_tail_jump(FIND_10E370_VA, self);          /* ret 8 -> esp = E-14 */
+    const uint32_t found = GUEST_U32(e - 4u);       /* the finder's answer */
+    uint32_t index = 0;
+    uint32_t result = found;
+    if (vector_insert_decide(self, value, found, &index)) {
+        const DwordVec *v = GUEST(const DwordVec, self);
+        f[1] = found + 4u;           /* E-0x1C gap arg0 slot: found+4 scratch */
+        f[2] = found;                /* E-0x18 gap arg1 slot: found scratch */
+        g_esp = e - 0x20u;
+        g_edx = v->base_0x0C + v->offset_0x04 * 4u;
+        g_esi = index;
+        guest_tail_jump(GAP_40890_VA, self);        /* ret 8 -> esp = E-14 */
+        result = vector_insert_slot(self, value, index);
+    }
+    g_edi = GUEST_U32(e - 0x14u);    /* the epilogue pops restore from the frame */
+    g_esi = GUEST_U32(e - 0x10u);
+    g_ebx = GUEST_U32(e - 0x0Cu);
+    g_eax = result;
+    g_esp = e + 4u;
+}
+
+int arrays_writes_dword_vector_insert(GuestRange *out, int max)
+{
+    const DwordVec *v = GUEST(const DwordVec, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(DwordVec));
+    n = add_write_range(out, max, n, v->base_0x0C, 0x4000u);   /* finder + gap work */
+    return add_write_range(out, max, n, 0x0020A000u, 0x1000u); /* the counter page */
+}

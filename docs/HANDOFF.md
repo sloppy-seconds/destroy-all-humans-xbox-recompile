@@ -15,18 +15,21 @@ nothing from `/var/tmp` committed.
   both open one slot at the end via their gap routine and write the new slot address
   through arg 0 — the callee's `ret 8` pops the two gap-call locals, so the tail's
   `[esp+…]` reads are relative to `E-0xC`, not the entry frame.
-- **Batch 18 (2026-12-21) found a blocking class, not routines.** The three medium
-  insert-family routines with the most route calls — C79D0 (848), 10E720 (3), 11D560 (6) —
-  all have a callee that **allocates from the heap** (gap/reserve calls 0x174850, 0x40890,
-  0x10E520). Their writes land in freshly allocated blocks: no statically declarable span,
-  and replay is nondeterministic (the allocator state differs between the lifted and
-  readable runs — 11D560's callee wrote `elements[0]` in one run and not the other).
-  10E720 additionally marshals through the routine's own frame below the entry SP, which
-  the harness refuses to declare. None are verifiable by the declared-range shadow until
-  the allocator's writes are modeled or the callee is ported with a declarable span.
-  Next mediums: the x87 trio CEEE0 (4 calls, two-loop search), 1A72F0, 17BD70; small
-  1-call cards 89980 / 8AEF0 / 5FF10. 9E0D0 (easy, 73 insns of /6 arithmetic) was deferred
-  from batch 15.
+- **Batch 18 (2026-12-21): the "allocator wall" was a frame-marshalling wall.**
+  11D560 (sorted_dword_insert) and 10E720 (dword_vector_insert) failed replay because
+  their callees (0x10E520, 0x10E370, 0x40890) **read the caller's saved-register and
+  scratch slots off the frame the original built** — `guest_call_raw` pushes args at
+  different offsets, so the callee saw different memory and behaved differently. The
+  fix: the glue rebuilds the original frame word for word (register pushes, arg pushes,
+  return-address slot) and `guest_tail_jump`s into the callee at the exact entry esp.
+  Both verified live (3 calls each, 0 mismatches, 300 s). Lessons: trace the callee's
+  frame reads, not just its args; do esp arithmetic in hex carefully (E-0x20+12 is
+  E-0x14, not E-8); `compare()` reports the FIRST difference only — an eax mismatch can
+  mask a memory mismatch; `guest_arg(i)` reads from the CURRENT g_esp, capture args at
+  entry before moving it. C79D0 (848 calls) likely unlocks the same way — its callee
+  0x174850 reads caller slots too. Next mediums: the x87 trio CEEE0 (4 calls, two-loop
+  search), 1A72F0, 17BD70; small 1-call cards 89980 / 8AEF0 / 5FF10. 9E0D0 (easy, 73
+  insns of /6 arithmetic) was deferred from batch 15.
 - **Capture and replay** (`src/readable/replay.c`): `DAH_READABLE=capture` records real
   calls (RAM + the contiguous window, pages stored once); `DAH_READABLE=replay` checks a
   readable routine against them in seconds, no game. `DAH_CAPTURE_VAS` records routines
