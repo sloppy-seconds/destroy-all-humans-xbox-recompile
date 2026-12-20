@@ -60,6 +60,11 @@ void sub_001AE890(void); void small_glue_init_scaled_a(void); int small_writes_i
 void sub_001AE8B0(void); void small_glue_init_scaled_b(void); int small_writes_init_scaled_b(GuestRange *, int);
 void sub_001AF470(void); void small_glue_init_cos_a(void); int small_writes_init_cos_a(GuestRange *, int);
 void sub_001AF480(void); void small_glue_init_cos_b(void); int small_writes_init_cos_b(GuestRange *, int);
+void sub_00135A50(void); void small_glue_set_target_f50(void);
+void sub_00135A60(void); void small_glue_set_target_f4c(void);
+int small_writes_target_f50(GuestRange *, int); int small_writes_target_f4c(GuestRange *, int);
+void sub_001AE6E0(void); void small_glue_clear_boot_block(void); int small_writes_clear_boot_block(GuestRange *, int);
+void sub_001AE5B0(void); void small_glue_init_cos_84(void); int small_writes_init_cos_84(GuestRange *, int);
 void sub_000FACE0(void);
 void sub_000DDF10(void); void containers_glue_erase_six_lists(void); int containers_writes_erase_six_lists(GuestRange *, int);
 void sub_0005BEB0(void);
@@ -2521,6 +2526,10 @@ static const ReadableRoutine k_routines[] = {
     { 0x001AE8B0u, "init_scaled_b", sub_001AE8B0, small_glue_init_scaled_b, RET_VOID, small_writes_init_scaled_b },
     { 0x001AF470u, "init_cos_a", sub_001AF470, small_glue_init_cos_a, RET_VOID, small_writes_init_cos_a },
     { 0x001AF480u, "init_cos_b", sub_001AF480, small_glue_init_cos_b, RET_VOID, small_writes_init_cos_b },
+    { 0x00135A50u, "set_target_f50", sub_00135A50, small_glue_set_target_f50, RET_INT, small_writes_target_f50 },
+    { 0x00135A60u, "set_target_f4c", sub_00135A60, small_glue_set_target_f4c, RET_INT, small_writes_target_f4c },
+    { 0x001AE6E0u, "clear_boot_block", sub_001AE6E0, small_glue_clear_boot_block, RET_INT, small_writes_clear_boot_block },
+    { 0x001AE5B0u, "init_cos_84", sub_001AE5B0, small_glue_init_cos_84, RET_VOID, small_writes_init_cos_84 },
     { 0x0005BEB0u, "spring_step", sub_0005BEB0, objects_glue_spring_step, RET_VOID, objects_writes_spring },
     { 0x000B8B30u, "vec4_transform_point_sse", sub_000B8B30, matrix_glue_vec4_transform_point_sse, RET_INT, matrix_writes_vec4 },
     { 0x000C7F70u, "mat4_multiply_affine_sse", sub_000C7F70, matrix_glue_multiply_affine_sse, RET_INT, matrix_writes_mat4 },

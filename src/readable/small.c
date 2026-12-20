@@ -4110,3 +4110,78 @@ int small_writes_init_cos_b(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, 0x00286FC0u, 4u);
 }
+
+/* 0x00135A50 / 0x00135A60: tail-forward to the setter at 0x12C550 /
+ * 0x12C530 with ecx = the inner object behind self+0x18; the callee stores
+ * the caller's float argument at [inner+0x20]+0x50 (resp. +0x4C) and pops
+ * it (ret 4); eax = the target object. */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t inner_0x18; } Outer135A50;
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t target_0x20; } Inner135A50;
+_Static_assert(offsetof(Outer135A50, inner_0x18) == 0x18, "Outer135A50");
+_Static_assert(offsetof(Inner135A50, target_0x20) == 0x20, "Inner135A50");
+
+static void fwd_target_f50(uint32_t inner) { guest_tail_jump(0x0012C550u, inner); }
+static void fwd_target_f4c(uint32_t inner) { guest_tail_jump(0x0012C530u, inner); }
+
+void small_glue_set_target_f50(void)
+{
+    const uint32_t inner = GUEST(const Outer135A50, g_ecx)->inner_0x18;
+    fwd_target_f50(inner);
+    g_eax = GUEST(const Inner135A50, inner)->target_0x20;
+}
+
+void small_glue_set_target_f4c(void)
+{
+    const uint32_t inner = GUEST(const Outer135A50, g_ecx)->inner_0x18;
+    fwd_target_f4c(inner);
+    g_eax = GUEST(const Inner135A50, inner)->target_0x20;
+}
+
+int small_writes_target_f50(GuestRange *out, int max)
+{
+    const uint32_t inner = GUEST(const Outer135A50, g_ecx)->inner_0x18;
+    return add_write_range(out, max, 0, GUEST(const Inner135A50, inner)->target_0x20 + 0x50u, 4u);
+}
+
+int small_writes_target_f4c(GuestRange *out, int max)
+{
+    const uint32_t inner = GUEST(const Outer135A50, g_ecx)->inner_0x18;
+    return add_write_range(out, max, 0, GUEST(const Inner135A50, inner)->target_0x20 + 0x4Cu, 4u);
+}
+
+/* 0x001AE6E0: tail-forward to 0x8C090 with ecx = the boot block at
+ * 0x2637C8: it zeroes the block's first four dwords and the dword at
+ * +0x2240; eax = the block. ret. */
+#define BOOT_BLOCK_1AE6E0 0x002637C8u
+static void fwd_clear_boot_block(void) { guest_tail_jump(0x0008C090u, BOOT_BLOCK_1AE6E0); }
+
+void small_glue_clear_boot_block(void)
+{
+    fwd_clear_boot_block();
+    g_eax = BOOT_BLOCK_1AE6E0;
+}
+
+int small_writes_clear_boot_block(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, BOOT_BLOCK_1AE6E0, 0x10u);
+    return add_write_range(out, max, n, BOOT_BLOCK_1AE6E0 + 0x2240u, 4u);
+}
+
+/* 0x001AE5B0: seed a global float with fast_cos(84.0f) (boot-time). */
+static float call_fast_cos_84(uint32_t ecx, uint32_t edx)
+{
+    const uint32_t angle = 0x42AA0000u;   /* 84.0f */
+    guest_call(0x000D4420u, ecx, edx, 1u, &angle);
+    return (float)guest_pop_st0();
+}
+
+void small_glue_init_cos_84(void)
+{
+    *GUEST(float, 0x0025AC38u) = call_fast_cos_84(g_ecx, g_edx);
+    guest_return(0);
+}
+
+int small_writes_init_cos_84(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, 0x0025AC38u, 4u);
+}

@@ -142,6 +142,12 @@ nothing from `/var/tmp` committed.
   init_scaled_a/b, 1AF470/1AF480 init_cos_a/b).** Lesson: `MEMF` in lifted
   C is a **float** load (`fld float`), `MEMD` is a double — reading a
   float global as double gave 1024.0 where the lifted wrote 35.0.
+- **Batch 30 (2026-12-21): 135A50/135A60 tail-forwarders (guest_tail_jump
+  with ecx = inner object, callee pops the caller's float arg), 1AE6E0
+  clear_boot_block (tail to 0x8C090), 1AE5B0 init_cos_84 (guest_call +
+  guest_pop_st0 over verified fast_cos).** `guest_tail_jump` glues must
+  NOT call guest_return (the callee's `ret N` pops for the glue) and set
+  g_eax after the jump.
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
