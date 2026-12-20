@@ -2584,3 +2584,69 @@ int arrays_writes_shift_records_72(GuestRange *out, int max)
     }
     return k;
 }
+
+/* 0x0005FE50: look up key (ecx) in the slot table of the context edx: the
+ * table is the one behind +0x1C when [[edx+0x18]+0x10] is 0xA or 1, else a
+ * null context; slots are 0x44 bytes with the key at +0 and an i16 record
+ * index at +6. Stores the slot into *arg1 and, for a nonnegative index,
+ * [edx+0x4C] + index*0xF0 into *arg0. thiscall, 2 stack args (out0, out1);
+ * ret 8; al = found. */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t mode_ref_0x18;
+    uint32_t tbl_0x1C;
+    uint8_t  unknown_0x20[0x2C];
+    uint32_t base_0x4C;
+    uint8_t  unknown_0x50[0x20];
+    uint32_t slots_0x70;
+    int32_t  count_0x74;
+} Ctx5FE50;
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t mode_0x10; } ModeObj5FE50;
+typedef struct { uint32_t key_0x00; uint8_t unknown_0x04[2]; int16_t idx_0x06; } Slot5FE50;
+_Static_assert(offsetof(Ctx5FE50, mode_ref_0x18) == 0x18, "Ctx5FE50");
+_Static_assert(offsetof(Ctx5FE50, tbl_0x1C) == 0x1C, "Ctx5FE50");
+_Static_assert(offsetof(Ctx5FE50, base_0x4C) == 0x4C, "Ctx5FE50");
+_Static_assert(offsetof(Ctx5FE50, slots_0x70) == 0x70, "Ctx5FE50");
+_Static_assert(offsetof(Ctx5FE50, count_0x74) == 0x74, "Ctx5FE50");
+_Static_assert(offsetof(ModeObj5FE50, mode_0x10) == 0x10, "ModeObj5FE50");
+_Static_assert(offsetof(Slot5FE50, idx_0x06) == 6, "Slot5FE50");
+
+static bool find_slot_5fe50(uint32_t key, uint32_t ctx, uint32_t out0, uint32_t out1)
+{
+    const Ctx5FE50 *c = GUEST(const Ctx5FE50, ctx);
+    const uint32_t mode = GUEST(const ModeObj5FE50, c->mode_ref_0x18)->mode_0x10;
+    const uint32_t tbl = (mode == 0xAu || mode == 1u) ? c->tbl_0x1C : 0u;
+    const int32_t count = GUEST(const Ctx5FE50, tbl)->count_0x74;
+    int32_t i = 0;
+    *GUEST(uint32_t, out0) = 0u;
+    *GUEST(uint32_t, out1) = 0u;
+    if (count <= 0)
+        return false;
+    for (;;) {
+        const uint32_t slot = GUEST(const Ctx5FE50, tbl)->slots_0x70 + (uint32_t)(i * 0x44);
+        if (GUEST(const Slot5FE50, slot)->key_0x00 == key) {
+            const int32_t idx = GUEST(const Slot5FE50, slot)->idx_0x06;
+            *GUEST(uint32_t, out1) = slot;
+            if (idx >= 0 && tbl != 0u)
+                *GUEST(uint32_t, out0) = GUEST(const Ctx5FE50, tbl)->base_0x4C
+                                       + (uint32_t)(idx * 0xF0);
+            return true;
+        }
+        i++;
+        if (i >= count)
+            return false;
+    }
+}
+
+void arrays_glue_find_slot(void)
+{
+    const bool found = find_slot_5fe50(g_ecx, g_edx, guest_arg(0), guest_arg(1));
+    g_eax = (g_eax & ~0xFFu) | (found ? 1u : 0u);
+    guest_return(8);
+}
+
+int arrays_writes_find_slot(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(0), 4u);
+    return add_write_range(out, max, n, guest_arg(1), 4u);
+}

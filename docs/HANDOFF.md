@@ -131,6 +131,13 @@ nothing from `/var/tmp` committed.
   plain `/` is faithful; (3) several of these park loop counters or scratch
   in slots **above** entry esp (arg slots, [E+4]/[E+C]) — visible writes
   that must be reproduced and declared, unlike frame slots below esp.
+- **Batch 28 (2026-12-21): 5FE50 find_slot (RET_AL, slot-table lookup) and
+  DDF10 erase_six_lists (six `node_list_erase` calls over list heads at
+  self+0x44..0xA8).** DDF10's FACE0 arg0 is a frame slot below entry esp —
+  invisible, so the glue passes a scratch pointer there and the writes fn
+  must NOT declare it (frame-window rule). The grade's `R1 registers:
+  g_esp` fires when a readable fn touches g_esp — pass the scratch in from
+  the glue instead.
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
