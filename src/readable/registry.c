@@ -69,6 +69,7 @@ void sub_001AE630(void); void small_glue_init_table(void); int small_writes_init
 void sub_000DDCE0(void); void small_glue_bitmap_clear_fwd(void); int small_writes_bitmap_clear_fwd(GuestRange *, int);
 void sub_000EC3E0(void); void small_glue_quantize_pair(void); int small_writes_quantize_pair(GuestRange *, int);
 void sub_00050F30(void); void objects_glue_reset_state(void); int objects_writes_reset_state(GuestRange *, int);
+void sub_001AA960(void); void geometry_glue_unit_orthogonal_check(void); int geometry_writes_unit_orthogonal_check(GuestRange *, int);
 void sub_0007B9F0(void); void objects_glue_scatter_copy(void); int objects_writes_scatter_copy(GuestRange *, int);
 void sub_000FACE0(void);
 void sub_000DDF10(void); void containers_glue_erase_six_lists(void); int containers_writes_erase_six_lists(GuestRange *, int);
@@ -2529,6 +2530,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000DDF10u, "erase_six_lists", sub_000DDF10, containers_glue_erase_six_lists, RET_VOID, containers_writes_erase_six_lists },
     { 0x00050F30u, "reset_state", sub_00050F30, objects_glue_reset_state, RET_INT, objects_writes_reset_state },
     { 0x0007B9F0u, "scatter_copy", sub_0007B9F0, objects_glue_scatter_copy, RET_INT, objects_writes_scatter_copy },
+    { 0x001AA960u, "unit_orthogonal_check", sub_001AA960, geometry_glue_unit_orthogonal_check, RET_INT, geometry_writes_unit_orthogonal_check },
     { 0x001AE890u, "init_scaled_a", sub_001AE890, small_glue_init_scaled_a, RET_VOID, small_writes_init_scaled_a },
     { 0x001AE8B0u, "init_scaled_b", sub_001AE8B0, small_glue_init_scaled_b, RET_VOID, small_writes_init_scaled_b },
     { 0x001AF470u, "init_cos_a", sub_001AF470, small_glue_init_cos_a, RET_VOID, small_writes_init_cos_a },

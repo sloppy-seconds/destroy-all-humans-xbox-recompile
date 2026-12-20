@@ -10,6 +10,7 @@
 #include "types/globals.h"
 #include "types/nodes.h"
 #include "types/objects.h"
+#include <math.h>
 #include <float.h>
 #include <stdbool.h>
 #include <string.h>
@@ -2045,4 +2046,51 @@ int geometry_writes_vec3_minmax(GuestRange *out, int max)
 {
     int n = add_write_range(out, max, 0, guest_arg(3), 0x20u);
     return add_write_range(out, max, n, g_esp + 4u, 4u);  /* the fst scratch slot */
+}
+
+/* 0x001AA960: test that self's two 3-vectors (floats at +0x30 and +0x40)
+ * are unit-length and mutually orthogonal within an epsilon: store 1 into
+ * the caller's byte when |a.b| <= eps and |a.a - 1| <= eps and
+ * |b.b - 1| <= eps, else 0. The fourth component of each vector is not
+ * summed. thiscall, 1 stack arg (byte out); ret 4; eax = the out pointer. */
+#define UO_EPS_VA   0x002287D4u
+#define UO_ONE_VA   0x00225C28u
+
+typedef struct {
+    uint8_t unknown_0x00[0x30];
+    float   a_0x30[4];
+    float   b_0x40[4];
+} VecPair1AA960;
+_Static_assert(offsetof(VecPair1AA960, a_0x30) == 0x30, "VecPair1AA960");
+_Static_assert(offsetof(VecPair1AA960, b_0x40) == 0x40, "VecPair1AA960");
+
+static uint32_t unit_orthogonal_check(uint32_t self, uint32_t out)
+{
+    const VecPair1AA960 *p = GUEST(const VecPair1AA960, self);
+    const float eps = *GUEST(const float, UO_EPS_VA);
+    const double one = (double)*GUEST(const float, UO_ONE_VA);
+    float dot = 0.0f, aa = 0.0f, bb = 0.0f;
+    int i;
+    for (i = 0; i < 3; i++) {
+        const float pa = p->a_0x30[i], pb = p->b_0x40[i];
+        dot = (pa * pb) + dot;
+        aa  = (pa * pa) + aa;
+        bb  = (pb * pb) + bb;
+    }
+    *GUEST(uint8_t, out) =
+        (!(fabs((double)dot) > (double)eps) &&
+         !(fabs(x87_sub((double)aa, one)) > (double)eps) &&
+         !(fabs(x87_sub((double)bb, one)) > (double)eps)) ? 1u : 0u;
+    return out;
+}
+
+void geometry_glue_unit_orthogonal_check(void)
+{
+    g_eax = unit_orthogonal_check(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int geometry_writes_unit_orthogonal_check(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), 1u);
 }
