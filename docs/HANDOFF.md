@@ -138,6 +138,10 @@ nothing from `/var/tmp` committed.
   must NOT declare it (frame-window rule). The grade's `R1 registers:
   g_esp` fires when a readable fn touches g_esp — pass the scratch in from
   the glue instead.
+- **Batch 29 (2026-12-21): four boot-time x87 global inits (1AE890/1AE8B0
+  init_scaled_a/b, 1AF470/1AF480 init_cos_a/b).** Lesson: `MEMF` in lifted
+  C is a **float** load (`fld float`), `MEMD` is a double — reading a
+  float global as double gave 1024.0 where the lifted wrote 35.0.
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),

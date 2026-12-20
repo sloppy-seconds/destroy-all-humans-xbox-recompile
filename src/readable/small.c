@@ -4052,3 +4052,61 @@ int small_writes_construct_params(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, 0x90u);
 }
+
+/* 0x001AE890 / 0x001AE8B0: seed a global float with a global float times
+ * a global scale (boot-time unit scales). ret; no args, no result. */
+static void init_scaled(float *dst, float src, float scale)
+{
+    *dst = (float)x87_mul((double)src, (double)scale);
+}
+
+void small_glue_init_scaled_a(void)
+{
+    init_scaled(GUEST(float, 0x00265CC0u), *GUEST(float, 0x0024AE5Cu), *GUEST(float, 0x00225C3Cu));
+    guest_return(0);
+}
+
+void small_glue_init_scaled_b(void)
+{
+    init_scaled(GUEST(float, 0x00265CC4u), *GUEST(float, 0x0024AE68u), *GUEST(float, 0x00225C3Cu));
+    guest_return(0);
+}
+
+int small_writes_init_scaled_a(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, 0x00265CC0u, 4u);
+}
+
+int small_writes_init_scaled_b(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, 0x00265CC4u, 4u);
+}
+
+/* 0x001AF470 / 0x001AF480: seed a global float with cos of a global double
+ * (boot-time trig seeds). ret; no args, no result. */
+static void init_cos(float *dst, double src)
+{
+    *dst = (float)x87_fcos(src);
+}
+
+void small_glue_init_cos_a(void)
+{
+    init_cos(GUEST(float, 0x00286FBCu), *GUEST(double, 0x0023A990u));
+    guest_return(0);
+}
+
+void small_glue_init_cos_b(void)
+{
+    init_cos(GUEST(float, 0x00286FC0u), *GUEST(double, 0x0023A990u));
+    guest_return(0);
+}
+
+int small_writes_init_cos_a(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, 0x00286FBCu, 4u);
+}
+
+int small_writes_init_cos_b(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, 0x00286FC0u, 4u);
+}
