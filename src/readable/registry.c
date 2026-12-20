@@ -294,6 +294,12 @@ void sub_000CFCD0(void); void small_glue_claim_object(void); int small_writes_cl
 void sub_00093BF0(void); void containers_glue_node_list_erase_self(void); int containers_writes_node_list_erase_self(GuestRange *, int);
 void sub_000CF0B0(void); void anim_glue_curve_sample_next(void); int anim_writes_curve_sample_next(GuestRange *, int);
 void sub_0009BF40(void); void objects_glue_forward_flag_zero(void); int objects_writes_forward_flag_zero(GuestRange *, int);
+void sub_0011D650(void); void lists_glue_pool_take_clear(void); int lists_writes_pool_take_clear(GuestRange *, int);
+void sub_001320B0(void); void leaves_glue_vec4_send_zero(void); int leaves_writes_vec4_send_zero(GuestRange *, int);
+void sub_0006F620(void); void small_glue_noop_clear60(void); int small_writes_noop_clear60(GuestRange *, int);
+void sub_000AA6C0(void); void classes_glue_construct_sentinel(void); int classes_writes_construct_sentinel(GuestRange *, int);
+void sub_00128C80(void); void matrix_glue_quat_self_from_matrix(void); int matrix_writes_quat_self_from_matrix(GuestRange *, int);
+void sub_00125040(void); void objects_glue_attachment_vec3(void); int objects_writes_attachment_vec3(GuestRange *, int);
 void sub_0005BC90(void); void geometry_glue_angle_tween_step(void); int geometry_writes_angle_tween_step(GuestRange *, int);
 void sub_000E2970(void); void objects_glue_linked_node_attach(void); int objects_writes_linked_node_attach(GuestRange *, int);
 void sub_000F55E0(void); void matrix_glue_holder_facing_plane(void); int matrix_writes_holder_facing_plane(GuestRange *, int);
@@ -3319,6 +3325,12 @@ static const ReadableRoutine k_routines[] = {
     { 0x00093BF0u, "node_list_erase_self", sub_00093BF0, containers_glue_node_list_erase_self, RET_INT, containers_writes_node_list_erase_self },
     { 0x000CF0B0u, "curve_sample_next", sub_000CF0B0, anim_glue_curve_sample_next, RET_INT, anim_writes_curve_sample_next },
     { 0x0009BF40u, "forward_flag_zero", sub_0009BF40, objects_glue_forward_flag_zero, RET_INT, objects_writes_forward_flag_zero },
+    { 0x0011D650u, "pool_take_clear", sub_0011D650, lists_glue_pool_take_clear, RET_INT, lists_writes_pool_take_clear },
+    { 0x001320B0u, "vec4_send_zero", sub_001320B0, leaves_glue_vec4_send_zero, RET_INT, leaves_writes_vec4_send_zero },
+    { 0x0006F620u, "noop_clear60", sub_0006F620, small_glue_noop_clear60, RET_INT, small_writes_noop_clear60 },
+    { 0x000AA6C0u, "construct_sentinel", sub_000AA6C0, classes_glue_construct_sentinel, RET_INT, classes_writes_construct_sentinel },
+    { 0x00128C80u, "quat_self_from_matrix", sub_00128C80, matrix_glue_quat_self_from_matrix, RET_INT, matrix_writes_quat_self_from_matrix },
+    { 0x00125040u, "attachment_vec3", sub_00125040, objects_glue_attachment_vec3, RET_INT, objects_writes_attachment_vec3 },
     { 0x00167810u, "line_pair_closest", sub_00167810, matrix_glue_line_pair_closest, RET_INT, matrix_writes_line_pair_closest },
     { 0x001A5E50u, "const_8", sub_001A5E50, small_glue_const_8, RET_INT, small_writes_none },
     { 0x00184940u, "const_9", sub_00184940, small_glue_const_9, RET_INT, small_writes_none },

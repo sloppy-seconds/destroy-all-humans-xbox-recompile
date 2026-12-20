@@ -2486,3 +2486,63 @@ void classes_glue_construct_22803c(void)
     g_eax = self;
     guest_return(4);
 }
+
+/* 0x000AA6C0: construct self: stamp the vtable, the counts 0x1FE/0x1FE, the
+ * 1.0 floats and the two 1 words, the -1 slot at +4, then init_sentinel_pair
+ * on the pair at self + 0x4C. thiscall; ret 0; eax = self. */
+#define INIT_SENTINEL_AA6C0_VA 0x0010D940u
+
+typedef struct {
+    uint32_t vtable_0x00;        /* +0x00: stamped 0x0022AEC0 */
+    uint32_t sentinel_0x04;      /* +0x04: -1 */
+    uint32_t count_0x08;         /* +0x08: 0x1FE */
+    uint32_t count_0x0C;         /* +0x0C: 0x1FE */
+    uint8_t  unknown_0x10[0x14];
+    float    scale_0x24;         /* +0x24: 1.0 */
+    uint16_t one_0x28;           /* +0x28: 1 */
+    uint16_t one_0x2A;           /* +0x2A: 1 */
+    float    scale_0x2C;         /* +0x2C: 1.0 */
+    float    scale_0x30;         /* +0x30: 1.0 */
+    float    scale_0x34;         /* +0x34: 1.0 */
+    uint32_t zero_0x38;
+    uint32_t zero_0x3C;
+    uint32_t zero_0x40;
+    uint32_t zero_0x44;
+    uint32_t zero_0x48;
+    uint8_t  pair_0x4C[8];       /* +0x4C: the sentinel pair the callee fills */
+} ConstructedAA6C0;
+_Static_assert(offsetof(ConstructedAA6C0, pair_0x4C) == 0x4C, "ConstructedAA6C0");
+
+static uint32_t construct_with_sentinel(uint32_t self)
+{
+    ConstructedAA6C0 *o = GUEST(ConstructedAA6C0, self);
+    o->vtable_0x00 = 0x0022AEC0u;
+    o->sentinel_0x04 = 0xFFFFFFFFu;
+    o->count_0x08 = 0x1FEu;
+    o->count_0x0C = 0x1FEu;
+    o->scale_0x24 = 1.0f;
+    o->scale_0x2C = 1.0f;
+    o->scale_0x30 = 1.0f;
+    o->scale_0x34 = 1.0f;
+    o->one_0x28 = 1u;
+    o->one_0x2A = 1u;
+    o->zero_0x38 = 0u;
+    o->zero_0x3C = 0u;
+    o->zero_0x40 = 0u;
+    o->zero_0x44 = 0u;
+    o->zero_0x48 = 0u;
+    guest_thiscall(INIT_SENTINEL_AA6C0_VA,
+                   self + (uint32_t)offsetof(ConstructedAA6C0, pair_0x4C), 0, NULL);
+    return self;
+}
+
+void classes_glue_construct_sentinel(void)
+{
+    g_eax = construct_with_sentinel(g_ecx);
+    guest_return(0);
+}
+
+int classes_writes_construct_sentinel(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x54u);
+}

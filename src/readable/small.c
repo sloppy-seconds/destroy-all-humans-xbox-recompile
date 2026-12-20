@@ -3723,3 +3723,30 @@ int small_writes_claim_object(GuestRange *out, int max)
     n = add_write_range(out, max, n, obj + (uint32_t)offsetof(ModeObject, flags), 2u);
     return add_write_range(out, max, n, obj + (uint32_t)offsetof(ModeObject, scale), 4u);
 }
+
+/* 0x0006F620: call the no-op (nothing_1arg) with the caller's first argument,
+ * then mark self's slot at +0x60 empty (-1). thiscall, 1 stack arg; ret 4;
+ * eax = the no-op's residue (the argument). */
+#define NOTHING_1ARG_6F620_VA 0x000C7E80u
+
+typedef struct { uint8_t unknown_0x00[0x60]; uint32_t slot_0x60; } Slot60Object;
+_Static_assert(offsetof(Slot60Object, slot_0x60) == 0x60, "Slot60Object");
+
+static uint32_t nothing_then_clear60(uint32_t self, uint32_t arg)
+{
+    const uint32_t args[1] = { arg };
+    const uint32_t r = guest_call(NOTHING_1ARG_6F620_VA, self, 0, 1, args);
+    GUEST(Slot60Object, self)->slot_0x60 = 0xFFFFFFFFu;
+    return r;
+}
+
+void small_glue_noop_clear60(void)
+{
+    g_eax = nothing_then_clear60(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int small_writes_noop_clear60(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 0x60u, 4u);
+}

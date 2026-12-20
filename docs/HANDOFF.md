@@ -71,6 +71,21 @@ nothing from `/var/tmp` committed.
   chain writes 63 KB, over the 32 KB snapshot cap, so no write function can
   cover it. Medium head after this batch: ~64 T2 cards, mostly 1–2 route
   calls, x87/SSE bodies, or callees that are not readable yet.
+- **Batch 23 (2026-12-21): six wrapper mediums, all live first try.** 11D650
+  (pool_take_clear), 1320B0 (vec4_send_zero), 6F620 (noop_clear60), AA6C0
+  (construct_sentinel), 128C80 (quat_self_from_matrix), 125040
+  (attachment_vec3). Lessons: (1) the R1 offset check fires on a single raw
+  `addr + const` in a readable function — every field touch needs a named
+  struct field, even one; (2) read the lifted branches, not just the straight
+  line — 128C80 skips its whole call when `[self+0x24] == 0` and the filtered
+  view hid it; the symptom was a callee-saved-register mismatch, not a memory
+  one; (3) stack-arg `ecx` reassignment: 11D650's pool is the stack arg
+  (`ecx = [esp+8]` before the call), not self; (4) local-frame addresses are
+  observable through eax (1320B0 returns the aligned scratch pointer —
+  reproduce `(esp-4) & ~0xF` exactly) and through stale reads (128C80 reads
+  the slot below its quat — keep the garbage); (5) a callee's writes must be
+  declared by the outer writes() from entry state — for pool_take_clear that
+  means predicting the node as `[pool+0xCCC]` before the callee runs.
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),

@@ -2567,3 +2567,42 @@ int lists_writes_named_pool_add(GuestRange *out, int max)
     n = add_write_range(out, max, n, link_va, sizeof(PoolLink));
     return add_write_range(out, max, n, pool->ring.last, sizeof(uint32_t));
 }
+
+/* 0x0011D650: take a node from the pool given as the stack argument:
+ * stamp self with the vtable and the pool pointer, zero the kind and out
+ * slots, pool_ccc_take (called with ecx = the pool) fills kind=10 and the
+ * node, then the node's first word is cleared.
+ * thiscall, 1 stack arg (pool); ret 4; eax = self. */
+#define POOL_CCC_TAKE_D650_VA 0x0010E490u
+
+typedef struct { uint32_t vtable_0x00; uint32_t pool_0x04; uint32_t kind_0x08; uint32_t node_0x0C; } PoolTake;
+_Static_assert(offsetof(PoolTake, node_0x0C) == 0xC, "PoolTake");
+
+static uint32_t pool_take_clear(uint32_t self, uint32_t pool)
+{
+    PoolTake *t = GUEST(PoolTake, self);
+    const uint32_t args[2] = { self + 8u, self + 0xCu };
+    t->vtable_0x00 = 0x00236BE0u;
+    t->pool_0x04 = pool;
+    t->kind_0x08 = 0u;
+    t->node_0x0C = 0u;
+    guest_call(POOL_CCC_TAKE_D650_VA, pool, 0, 2, args);
+    *GUEST(uint32_t, t->node_0x0C) = 0u;
+    return self;
+}
+
+void lists_glue_pool_take_clear(void)
+{
+    g_eax = pool_take_clear(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int lists_writes_pool_take_clear(GuestRange *out, int max)
+{
+    const uint32_t pool = guest_arg(0);
+    const uint32_t node = GUEST_U32(pool + 0xCCCu);    /* the pool's free head */
+    int n = add_write_range(out, max, 0, g_ecx, 0x10u);
+    n = add_write_range(out, max, n, pool + 0xCB8u, 4u);
+    n = add_write_range(out, max, n, pool + 0xCCCu, 4u);
+    return add_write_range(out, max, n, node, 4u);
+}

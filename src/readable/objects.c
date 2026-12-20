@@ -3998,3 +3998,59 @@ int objects_writes_forward_flag_zero(GuestRange *out, int max)
                             sizeof(uint32_t));
     return n;
 }
+
+/* 0x00125040: read a float triple out of the object attached at self + 0x18.
+ * With the attachment's word at +4 zero, write nothing and return 0. Else ask
+ * attached_byte_29 (result parked in a frame byte nobody reads): with that
+ * byte zero the triple comes from the globals 0x278BEC..0x278BF4; else from
+ * the object at [[self+0x18]+0x20]'s +0x3C entry, floats +0x50..0x58.
+ * thiscall, 1 stack arg (out triple); ret 4; eax = out, or 0. */
+#define ATTACHED_BYTE_125040_VA 0x000BAF50u
+
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t attachment_0x18; } SelfAttach18;
+typedef struct { uint32_t unknown_0x00; uint32_t ready_0x04; uint8_t unknown_0x08[0x18]; uint32_t object_0x20; } AttachHolder;
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t entry_0x3C; } ObjectEntry3C;
+typedef struct { uint8_t unknown_0x00[0x50]; float vec_0x50[3]; } EntryVec3;
+_Static_assert(offsetof(SelfAttach18, attachment_0x18) == 0x18, "SelfAttach18");
+_Static_assert(offsetof(AttachHolder, ready_0x04) == 4, "AttachHolder");
+_Static_assert(offsetof(AttachHolder, object_0x20) == 0x20, "AttachHolder");
+_Static_assert(offsetof(ObjectEntry3C, entry_0x3C) == 0x3C, "ObjectEntry3C");
+_Static_assert(offsetof(EntryVec3, vec_0x50) == 0x50, "EntryVec3");
+
+static void copy_float_triple(uint32_t dst, const float *src)
+{
+    float *d = GUEST(float, dst);
+    d[0] = src[0];
+    d[1] = src[1];
+    d[2] = src[2];
+}
+
+static uint32_t attachment_vec3(uint32_t self, uint32_t out, uint32_t byte_slot)
+{
+    const uint32_t att = GUEST(const SelfAttach18, self)->attachment_0x18;
+    if (GUEST(const AttachHolder, att)->ready_0x04 == 0u)
+        return 0u;
+    const uint32_t obj = GUEST(const AttachHolder, att)->object_0x20;
+    const uint32_t args[1] = { byte_slot };
+    guest_call(ATTACHED_BYTE_125040_VA, obj, 0, 1, args);
+    if (*GUEST(const uint8_t, byte_slot) == 0u)
+        copy_float_triple(out, GUEST(const float, 0x00278BECu));
+    else
+        copy_float_triple(out, GUEST(const EntryVec3,
+            GUEST(const ObjectEntry3C, obj)->entry_0x3C)->vec_0x50);
+    return out;
+}
+
+void objects_glue_attachment_vec3(void)
+{
+    g_eax = attachment_vec3(g_ecx, guest_arg(0), g_esp - 4u);
+    guest_return(4);
+}
+
+int objects_writes_attachment_vec3(GuestRange *out, int max)
+{
+    const uint32_t att = GUEST(const SelfAttach18, g_ecx)->attachment_0x18;
+    if (GUEST(const AttachHolder, att)->ready_0x04 == 0u)
+        return 0;
+    return add_write_range(out, max, 0, guest_arg(0), 12u);
+}
