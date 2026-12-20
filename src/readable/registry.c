@@ -294,9 +294,12 @@ void sub_000CFCD0(void); void small_glue_claim_object(void); int small_writes_cl
 void sub_00093BF0(void); void containers_glue_node_list_erase_self(void); int containers_writes_node_list_erase_self(GuestRange *, int);
 void sub_000CF0B0(void); void anim_glue_curve_sample_next(void); int anim_writes_curve_sample_next(GuestRange *, int);
 void sub_0009BF40(void); void objects_glue_forward_flag_zero(void); int objects_writes_forward_flag_zero(GuestRange *, int);
+void sub_000D1C80(void); void objects_glue_flag_objects(void); int objects_writes_flag_objects(GuestRange *, int);
 void sub_0011D650(void); void lists_glue_pool_take_clear(void); int lists_writes_pool_take_clear(GuestRange *, int);
 void sub_001320B0(void); void leaves_glue_vec4_send_zero(void); int leaves_writes_vec4_send_zero(GuestRange *, int);
 void sub_0006F620(void); void small_glue_noop_clear60(void); int small_writes_noop_clear60(GuestRange *, int);
+void sub_00113EE0(void); void small_glue_reset_init_block(void); int small_writes_reset_init_block(GuestRange *, int);
+void sub_000C6EB0(void); void small_glue_construct_params(void); int small_writes_construct_params(GuestRange *, int);
 void sub_00048F10(void); void small_glue_construct_tuned(void); int small_writes_construct_tuned(GuestRange *, int);
 void sub_001AF060(void); void small_glue_stamp_globals(void); int small_writes_stamp_globals(GuestRange *, int);
 void sub_000AA6C0(void); void classes_glue_construct_sentinel(void); int classes_writes_construct_sentinel(GuestRange *, int);
@@ -975,6 +978,7 @@ void leaves_glue_flag_12d_or_flags_11c(void);
 void sub_000FD600(void); void records_glue_owner_reset_record_slots(void); int records_writes_owner_reset_record_slots(GuestRange *, int);
 void sub_000FF250(void);
 void records_glue_record_248_at(void);
+void sub_000FF280(void); void records_glue_construct_record_248(void); int records_writes_construct_record_248(GuestRange *, int);
 void sub_001347D0(void);
 void geometry_glue_frame_mirror(void);
 int geometry_writes_ecx_c_24(GuestRange *, int);
@@ -3331,6 +3335,10 @@ static const ReadableRoutine k_routines[] = {
     { 0x00093BF0u, "node_list_erase_self", sub_00093BF0, containers_glue_node_list_erase_self, RET_INT, containers_writes_node_list_erase_self },
     { 0x000CF0B0u, "curve_sample_next", sub_000CF0B0, anim_glue_curve_sample_next, RET_INT, anim_writes_curve_sample_next },
     { 0x0009BF40u, "forward_flag_zero", sub_0009BF40, objects_glue_forward_flag_zero, RET_INT, objects_writes_forward_flag_zero },
+    { 0x000D1C80u, "flag_objects", sub_000D1C80, objects_glue_flag_objects, RET_VOID, objects_writes_flag_objects },
+    { 0x00113EE0u, "reset_init_block", sub_00113EE0, small_glue_reset_init_block, RET_VOID, small_writes_reset_init_block },
+    { 0x000C6EB0u, "construct_params", sub_000C6EB0, small_glue_construct_params, RET_VOID, small_writes_construct_params },
+    { 0x000FF280u, "construct_record_248", sub_000FF280, records_glue_construct_record_248, RET_INT, records_writes_construct_record_248 },
     { 0x0011D650u, "pool_take_clear", sub_0011D650, lists_glue_pool_take_clear, RET_INT, lists_writes_pool_take_clear },
     { 0x001320B0u, "vec4_send_zero", sub_001320B0, leaves_glue_vec4_send_zero, RET_INT, leaves_writes_vec4_send_zero },
     { 0x0006F620u, "noop_clear60", sub_0006F620, small_glue_noop_clear60, RET_INT, small_writes_noop_clear60 },

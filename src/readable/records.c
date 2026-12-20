@@ -432,3 +432,56 @@ int records_writes_record_use_register(GuestRange *out, int max)
     }
     return n;
 }
+
+/* 0x000FF280: construct a Record248 in place: stamp the caller's index and
+ * live byte, then zero the head entry array (16 x 0x14 at +0x0C), the tail
+ * entry block through +0x17C, the dirty byte, and the two float runs behind
+ * mem_fill. thiscall, 1 stack arg; ret 4; eax = self. */
+#define MEM_FILL_FF280_VA 0x000D51D0u
+
+typedef struct {
+    uint8_t  flag_0x00;
+    uint8_t  pad_0x01[3];
+    float    f_0x04;
+    uint32_t d_0x08;
+    float    f_0x0C;
+    uint8_t  flag_0x10;
+    uint8_t  pad_0x11[3];
+} Rec248HeadEntry;
+_Static_assert(sizeof(Rec248HeadEntry) == 0x14, "Rec248HeadEntry");
+
+static uint32_t construct_record_248(uint32_t self, uint32_t index)
+{
+    Record248Handle *h = GUEST(Record248Handle, self);
+    Record248 *r = GUEST(Record248, self);
+    Rec248HeadEntry *e = GUEST(Rec248HeadEntry, self + (uint32_t)offsetof(Record248, unknown_0x00C));
+    const uint32_t fill_a[1] = { 8u }, fill_b[1] = { 0x46u };
+    h->index = index;
+    h->live = 1u;
+    r->field_0x08 = 0u;
+    for (uint32_t i = 0; i < 16u; i++) {
+        e[i].flag_0x00 = 0u; e[i].f_0x04 = 0.0f; e[i].d_0x08 = 0u;
+        e[i].f_0x0C = 0.0f; e[i].flag_0x10 = 0u;
+    }
+    for (uint32_t i = 0; i < 4u; i++) {
+        r->tail.entry[i].value = 0.0f;
+        r->tail.entry[i].unknown_0x04[0] = 0u;
+        r->tail.entry[i].unknown_0x04[1] = 0u;
+    }
+    r->tail.at_17c.field_0x17C = 0u;
+    r->tail.at_1f8.dirty = 0u;
+    guest_call(MEM_FILL_FF280_VA, self + (uint32_t)offsetof(Record248, tail.at_1f8.value), 0, 1, fill_a);
+    guest_call(MEM_FILL_FF280_VA, self + (uint32_t)offsetof(Record248, tail.at_1f8.value) + 8u, 0, 1, fill_b);
+    return self;
+}
+
+void records_glue_construct_record_248(void)
+{
+    g_eax = construct_record_248(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int records_writes_construct_record_248(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x248u);
+}

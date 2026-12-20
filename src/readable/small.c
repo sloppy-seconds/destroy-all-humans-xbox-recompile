@@ -3918,3 +3918,137 @@ int small_writes_stamp_globals(GuestRange *out, int max)
     n = add_write_range(out, max, n, STAMP_HASH_VA + 0x68u, 0x1Cu);
     return add_write_range(out, max, n, STAMP_HASH_VA + 0x84u, 2u);
 }
+
+/* 0x00113EE0: reset a 0xA8-byte block: zero the 38 dwords through +0x97,
+ * set the byte flag at +0x98, the -2 sentinel at +0x9C, and clear the two
+ * dwords at +0xA0. thiscall; ret 0. */
+typedef struct {
+    uint32_t zero_0x00[38];          /* +0x00..+0x97 */
+    uint8_t  flag_0x98;
+    uint8_t  pad_0x99[3];
+    uint32_t sentinel_0x9C;          /* -2 */
+    uint32_t zero_0xA0[2];
+} InitBlock113EE0;
+_Static_assert(offsetof(InitBlock113EE0, sentinel_0x9C) == 0x9C, "InitBlock113EE0");
+_Static_assert(sizeof(InitBlock113EE0) == 0xA8, "InitBlock113EE0");
+
+static void reset_init_block(uint32_t self)
+{
+    InitBlock113EE0 *b = GUEST(InitBlock113EE0, self);
+    for (uint32_t i = 0; i < 38u; i++)
+        b->zero_0x00[i] = 0u;
+    b->flag_0x98 = 1u;
+    b->sentinel_0x9C = 0xFFFFFFFEu;
+    b->zero_0xA0[0] = 0u;
+    b->zero_0xA0[1] = 0u;
+}
+
+void small_glue_reset_init_block(void)
+{
+    reset_init_block(g_ecx);
+    guest_return(0);
+}
+
+int small_writes_reset_init_block(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0xA8u);
+}
+
+/* 0x000C6EB0: construct a parameter block: -10.0 at +0x04, the +-500 clamps
+ * at +0x20/+0x30, and a fixed field of small tuning floats through +0x8C.
+ * thiscall; ret 0. */
+typedef struct {
+    uint32_t zero_0x00;
+    float    f_0x04;                 /* -9.8 */
+    uint32_t zero_0x08;
+    uint32_t zero_0x0C;
+    uint8_t  flag_0x10;
+    uint8_t  pad_0x11[3];
+    uint32_t count_0x14;             /* 1024 */
+    uint8_t  pad_0x18[8];
+    float    lo_0x20;                /* -500.0 */
+    float    lo_0x24;
+    float    lo_0x28;
+    uint32_t zero_0x2C;
+    float    hi_0x30;                /* +500.0 */
+    float    hi_0x34;
+    float    hi_0x38;
+    uint32_t zero_0x3C;
+    uint32_t zero_0x40;
+    float    f_0x44;                 /* 0.6 */
+    float    f_0x48;                 /* 1.0 */
+    uint32_t count_0x4C;             /* 4 */
+    uint8_t  zero_0x50;
+    uint8_t  zero_0x51;
+    uint8_t  pad_0x52[2];
+    float    f_0x54;                 /* -0.03 */
+    float    f_0x58;                 /* 0.3 */
+    float    f_0x5C;                 /* 0.001 */
+    float    f_0x60;                 /* 0.1 */
+    uint8_t  flag_0x64;
+    uint8_t  pad_0x65[3];
+    float    f_0x68;                 /* 0.05 */
+    float    f_0x6C;                 /* 0.2 */
+    float    f_0x70;                 /* 0.01 */
+    float    f_0x74;                 /* 0.999 */
+    uint8_t  flag_0x78;
+    uint8_t  pad_0x79[3];
+    float    f_0x7C;                 /* 0.01 */
+    uint32_t count_0x80;             /* 20 */
+    uint8_t  flag_0x84;
+    uint8_t  pad_0x85[3];
+    float    f_0x88;                 /* 0.2 */
+    float    f_0x8C;                 /* 10.0 */
+} ParamsC6EB0;
+_Static_assert(offsetof(ParamsC6EB0, f_0x8C) == 0x8C, "ParamsC6EB0");
+
+static void construct_params(uint32_t self)
+{
+    ParamsC6EB0 *p = GUEST(ParamsC6EB0, self);
+    p->zero_0x00 = 0u;
+    p->f_0x04 = -9.8f;
+    p->zero_0x08 = 0u;
+    p->zero_0x0C = 0u;
+    p->flag_0x10 = 1u;
+    p->count_0x14 = 0x400u;
+    p->lo_0x20 = -500.0f;
+    p->lo_0x24 = -500.0f;
+    p->lo_0x28 = -500.0f;
+    p->zero_0x2C = 0u;
+    p->hi_0x30 = 500.0f;
+    p->hi_0x34 = 500.0f;
+    p->hi_0x38 = 500.0f;
+    p->zero_0x3C = 0u;
+    p->zero_0x40 = 0u;
+    p->f_0x44 = 0.6f;
+    p->f_0x48 = 1.0f;
+    p->count_0x4C = 4u;
+    p->zero_0x50 = 0u;
+    p->zero_0x51 = 0u;
+    p->f_0x54 = -0.03f;
+    p->f_0x58 = 0.3f;
+    p->f_0x5C = 0.001f;
+    p->f_0x60 = 0.1f;
+    p->flag_0x64 = 1u;
+    p->f_0x68 = 0.05f;
+    p->f_0x6C = 0.2f;
+    p->f_0x70 = 0.01f;
+    p->f_0x74 = 0.999f;
+    p->flag_0x78 = 1u;
+    p->f_0x7C = 0.01f;
+    p->count_0x80 = 20u;
+    p->flag_0x84 = 1u;
+    p->f_0x88 = 0.2f;
+    p->f_0x8C = 10.0f;
+}
+
+void small_glue_construct_params(void)
+{
+    construct_params(g_ecx);
+    guest_return(0);
+}
+
+int small_writes_construct_params(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x90u);
+}

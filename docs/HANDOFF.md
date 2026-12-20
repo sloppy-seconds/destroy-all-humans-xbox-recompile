@@ -100,6 +100,17 @@ nothing from `/var/tmp` committed.
   300 s. Deferred with notes: 181490 (SEH chain registration through
   `g_fs_base`, callee args in eax/edx not on the stack despite the pushes),
   D2200 (SET_LO8 leaves old eax bits in the return value on two paths).
+- **Batch 25 (2026-12-21): four mediums, all live first try.** D1C80
+  (flag_objects), FF280 (construct_record_248 — it is the Record248
+  constructor, reusing records.c's struct), 113EE0 (reset_init_block),
+  C6EB0 (construct_params). Lessons: (1) the filtered lift view hides the
+  CMP operands — D1C80's loop guard looked like a null check on the slot but
+  was `cmp u16 [obj+0x44], 0`; read the raw `_fa/_fb` lines before writing
+  any branch; (2) a conditional-writer void routine goes BLIND when no
+  captured case writes — declare every byte the routine *can* write (all
+  non-null obj flags), not only the ones this case touched, so the control
+  byte exists; (3) more float decodings: 0xC11CCCCD = -9.8f, 0x3F7FBE77 =
+  0.999f, 0xBCF5C28F = -0.03f.
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),

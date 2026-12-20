@@ -4054,3 +4054,66 @@ int objects_writes_attachment_vec3(GuestRange *out, int max)
         return 0;
     return add_write_range(out, max, 0, guest_arg(0), 12u);
 }
+
+/* 0x000D1C80: walk the two object tables of self (256 slots at +0x454,
+ * 16 at +0x898); for every object whose u16 state at +0x44 is nonzero and
+ * whose mode byte at [[obj+0x40]+9] selects a bit present in the caller's
+ * mask byte, set bit 0x10 of its flag byte at +0x46.
+ * thiscall, 1 stack arg; ret 4. */
+typedef struct { uint8_t unknown_0x00[0x40]; uint32_t mode_0x40; } ObjMode40;
+typedef struct { uint8_t unknown_0x00[0x44]; uint16_t state_0x44; uint8_t flag_0x46; } ObjFlag46;
+typedef struct { uint8_t unknown_0x00[9]; uint8_t shift_0x09; } ModeShift09;
+_Static_assert(offsetof(ObjMode40, mode_0x40) == 0x40, "ObjMode40");
+_Static_assert(offsetof(ObjFlag46, state_0x44) == 0x44, "ObjFlag46");
+_Static_assert(offsetof(ObjFlag46, flag_0x46) == 0x46, "ObjFlag46");
+_Static_assert(offsetof(ModeShift09, shift_0x09) == 9, "ModeShift09");
+
+#define FLAG_TABLE1_454 0x454u
+#define FLAG_TABLE2_898 0x898u
+
+static void flag_objects_table(uint32_t table, uint32_t count, uint32_t mask)
+{
+    const uint32_t *slots = GUEST(const uint32_t, table);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t obj = slots[i];
+        if (obj == 0u)
+            continue;
+        if (GUEST(const ObjFlag46, obj)->state_0x44 == 0u)
+            continue;
+        const uint32_t mode = GUEST(const ObjMode40, obj)->mode_0x40;
+        const uint32_t shift = GUEST(const ModeShift09, mode)->shift_0x09 & 31u;
+        if (((mask & 0xFFu) & ((1u << shift) & 0xFFu)) != 0u) {
+            ObjFlag46 *o = GUEST(ObjFlag46, obj);
+            o->flag_0x46 = (uint8_t)(o->flag_0x46 | 0x10u);
+        }
+    }
+}
+
+static void flag_objects(uint32_t self, uint32_t mask)
+{
+    flag_objects_table(self + FLAG_TABLE1_454, 0x100u, mask);
+    flag_objects_table(self + FLAG_TABLE2_898, 0x10u, mask);
+}
+
+void objects_glue_flag_objects(void)
+{
+    flag_objects(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int objects_writes_flag_objects(GuestRange *out, int max)
+{
+    int n = 0;
+    for (uint32_t t = 0; t < 2u; t++) {
+        const uint32_t table = g_ecx + (t == 0u ? FLAG_TABLE1_454 : FLAG_TABLE2_898);
+        const uint32_t count = t == 0u ? 0x100u : 0x10u;
+        const uint32_t *slots = GUEST(const uint32_t, table);
+        for (uint32_t i = 0; i < count; i++) {
+            if (slots[i] == 0u)
+                continue;
+            n = add_write_range(out, max, n, slots[i] + 0x46u, 1u);
+            if (n < 0) return n;
+        }
+    }
+    return n;
+}
