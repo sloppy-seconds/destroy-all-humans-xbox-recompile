@@ -67,7 +67,9 @@ void sub_001AE6E0(void); void small_glue_clear_boot_block(void); int small_write
 void sub_001AE5B0(void); void small_glue_init_cos_84(void); int small_writes_init_cos_84(GuestRange *, int);
 void sub_001AE630(void); void small_glue_init_table(void); int small_writes_init_table(GuestRange *, int);
 void sub_000DDCE0(void); void small_glue_bitmap_clear_fwd(void); int small_writes_bitmap_clear_fwd(GuestRange *, int);
+void sub_000EC3E0(void); void small_glue_quantize_pair(void); int small_writes_quantize_pair(GuestRange *, int);
 void sub_00050F30(void); void objects_glue_reset_state(void); int objects_writes_reset_state(GuestRange *, int);
+void sub_0007B9F0(void); void objects_glue_scatter_copy(void); int objects_writes_scatter_copy(GuestRange *, int);
 void sub_000FACE0(void);
 void sub_000DDF10(void); void containers_glue_erase_six_lists(void); int containers_writes_erase_six_lists(GuestRange *, int);
 void sub_0005BEB0(void);
@@ -2526,6 +2528,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000FACE0u, "node_list_erase", sub_000FACE0, containers_glue_node_list_erase, RET_INT, containers_writes_node_list_erase },
     { 0x000DDF10u, "erase_six_lists", sub_000DDF10, containers_glue_erase_six_lists, RET_VOID, containers_writes_erase_six_lists },
     { 0x00050F30u, "reset_state", sub_00050F30, objects_glue_reset_state, RET_INT, objects_writes_reset_state },
+    { 0x0007B9F0u, "scatter_copy", sub_0007B9F0, objects_glue_scatter_copy, RET_INT, objects_writes_scatter_copy },
     { 0x001AE890u, "init_scaled_a", sub_001AE890, small_glue_init_scaled_a, RET_VOID, small_writes_init_scaled_a },
     { 0x001AE8B0u, "init_scaled_b", sub_001AE8B0, small_glue_init_scaled_b, RET_VOID, small_writes_init_scaled_b },
     { 0x001AF470u, "init_cos_a", sub_001AF470, small_glue_init_cos_a, RET_VOID, small_writes_init_cos_a },
@@ -2536,6 +2539,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x001AE5B0u, "init_cos_84", sub_001AE5B0, small_glue_init_cos_84, RET_VOID, small_writes_init_cos_84 },
     { 0x001AE630u, "init_table", sub_001AE630, small_glue_init_table, RET_INT, small_writes_init_table },
     { 0x000DDCE0u, "bitmap_clear_fwd", sub_000DDCE0, small_glue_bitmap_clear_fwd, RET_INT, small_writes_bitmap_clear_fwd },
+    { 0x000EC3E0u, "quantize_pair", sub_000EC3E0, small_glue_quantize_pair, RET_INT, small_writes_quantize_pair },
     { 0x0005BEB0u, "spring_step", sub_0005BEB0, objects_glue_spring_step, RET_VOID, objects_writes_spring },
     { 0x000B8B30u, "vec4_transform_point_sse", sub_000B8B30, matrix_glue_vec4_transform_point_sse, RET_INT, matrix_writes_vec4 },
     { 0x000C7F70u, "mat4_multiply_affine_sse", sub_000C7F70, matrix_glue_multiply_affine_sse, RET_INT, matrix_writes_mat4 },

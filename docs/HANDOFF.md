@@ -154,6 +154,12 @@ nothing from `/var/tmp` committed.
   push order — first push is the LAST arg block read), DDCE0
   bitmap_clear_fwd (callee ecx = entry ecx+4, NOT arg0+4 — DDCE0 ignores
   its ecx for the object but advances it for the callee).**
+- **Batch 32 (2026-12-21): 7B9F0 scatter_copy (x87 ring as a pure value
+  pipe — model final values, not the fst/fstp dance; the two chain links
+  are +0x34 and +0x134, NOT the same offset — a debug print in the glue
+  pinned it), EC3E0 quantize_pair (SSE; the swap's write to the caller's
+  arg slot [E+8] is visible and must be declared; comiss jbe = `!(a > b)`
+  so the block guard is plain `>`).**
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),

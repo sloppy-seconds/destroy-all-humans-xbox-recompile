@@ -7,6 +7,8 @@
 #include "types/globals.h"
 #include "types/nodes.h"
 #include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---------------------------------------------------------------- a stack of
@@ -4189,4 +4191,120 @@ int objects_writes_reset_state(GuestRange *out, int max)
     n = add_write_range(out, max, n, g_ecx + 0x214u, 0xCu);
     n = add_write_range(out, max, n, g_ecx + 0x22Cu, 0xCu);
     return add_write_range(out, max, n, g_ecx + 0x244u, 0xCu);
+}
+
+/* 0x0007B9F0: scatter-copy from self into the object three links away
+ * (dst = [[[self+0x54]+0x34]+0x134]): float pairs and dword pairs from
+ * self's 0x1DC..0x25C window land in dst's 0x8C..0x10C window. thiscall,
+ * no stack args; ret; eax = dst. */
+typedef struct {
+    uint8_t  unknown_0x00[0x34];
+    uint32_t link_0x34;
+} Link7B9F0;
+
+typedef struct {
+    uint8_t  unknown_0x00[0x134];
+    uint32_t dst_0x134;
+} Mid7B9F0;
+_Static_assert(offsetof(Mid7B9F0, dst_0x134) == 0x134, "Mid7B9F0");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x54];
+    uint32_t ref_0x54;
+    uint8_t  unknown_0x58[0x184];
+    float    f_1DC;
+    uint8_t  unknown_1E0[4];
+    float    f_1E4;
+    uint8_t  unknown_1E8[0xC];
+    float    f_1F4;
+    uint8_t  unknown_1F8[4];
+    float    f_1FC;
+    uint8_t  unknown_200[0xC];
+    uint32_t d_20C;
+    uint32_t d_214;
+    uint8_t  unknown_218[0xC];
+    float    f_224;
+    uint8_t  unknown_228[4];
+    float    f_22C;
+    uint8_t  unknown_230[0xC];
+    float    f_23C;
+    uint8_t  unknown_240[4];
+    float    f_244;
+    uint8_t  unknown_248[0x10];
+    uint32_t d_254;
+    uint8_t  unknown_258[4];
+    uint32_t d_25C;
+} Self7B9F0;
+_Static_assert(offsetof(Self7B9F0, ref_0x54) == 0x54, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, f_1DC) == 0x1DC, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, d_20C) == 0x20C, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, d_25C) == 0x25C, "Self7B9F0");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x8C];
+    float    a_8C;
+    float    b_90;
+    float    c_94;
+    uint8_t  unknown_98[0xC];
+    float    d_A4;
+    float    e_A8;
+    float    f_AC;
+    uint8_t  unknown_B0[0xC];
+    uint32_t g_BC;
+    uint32_t h_C0;
+    uint32_t i_C4;
+    uint8_t  unknown_C8[0xC];
+    float    j_D4;
+    float    k_D8;
+    float    l_DC;
+    uint8_t  unknown_E0[0xC];
+    float    m_EC;
+    float    n_F0;
+    float    o_F4;
+    uint8_t  unknown_F8[0xC];
+    uint32_t p_104;
+    uint32_t q_108;
+    uint32_t r_10C;
+} Dst7B9F0;
+_Static_assert(offsetof(Dst7B9F0, a_8C) == 0x8C, "Dst7B9F0");
+_Static_assert(offsetof(Dst7B9F0, r_10C) == 0x10C, "Dst7B9F0");
+
+static uint32_t scatter_copy_7b9f0(uint32_t self)
+{
+    const Self7B9F0 *s = GUEST(const Self7B9F0, self);
+    const uint32_t mid = GUEST(const Link7B9F0, s->ref_0x54)->link_0x34;
+    const uint32_t dst = GUEST(const Mid7B9F0, mid)->dst_0x134;
+    Dst7B9F0 *d = GUEST(Dst7B9F0, dst);
+    d->a_8C = d->b_90 = s->f_1DC;
+    d->c_94 = s->f_1E4;
+    d->d_A4 = d->e_A8 = s->f_1F4;
+    d->f_AC = s->f_1FC;
+    d->g_BC = d->h_C0 = s->d_20C;
+    d->i_C4 = s->d_214;
+    d->j_D4 = d->k_D8 = s->f_224;
+    d->l_DC = s->f_22C;
+    d->m_EC = d->n_F0 = s->f_23C;
+    d->o_F4 = s->f_244;
+    d->p_104 = d->q_108 = s->d_254;
+    d->r_10C = s->d_25C;
+    return dst;
+}
+
+void objects_glue_scatter_copy(void)
+{
+    g_eax = scatter_copy_7b9f0(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_scatter_copy(GuestRange *out, int max)
+{
+    const Self7B9F0 *s = GUEST(const Self7B9F0, g_ecx);
+    const uint32_t mid = GUEST(const Link7B9F0, s->ref_0x54)->link_0x34;
+    const uint32_t dst = GUEST(const Mid7B9F0, mid)->dst_0x134;
+    int n = add_write_range(out, max, 0, dst + 0x8Cu, 0xCu);
+    n = add_write_range(out, max, n, dst + 0xA4u, 0xCu);
+    n = add_write_range(out, max, n, dst + 0xBCu, 0xCu);
+    n = add_write_range(out, max, n, dst + 0xD4u, 0xCu);
+    n = add_write_range(out, max, n, dst + 0xECu, 0xCu);
+    return add_write_range(out, max, n, dst + 0x104u, 0xCu);
 }

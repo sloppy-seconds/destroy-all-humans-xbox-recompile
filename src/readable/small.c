@@ -4239,3 +4239,73 @@ int small_writes_bitmap_clear_fwd(GuestRange *out, int max)
     /* the callee's bitmap word array is the block behind [ecx+0x18] */
     return add_write_range(out, max, 0, GUEST_U32(g_ecx + 0x18u), 0x400u);
 }
+
+/* 0x000EC3E0: quantize a float pair: order them (the larger lands back in
+ * the caller's arg slot), split each through the scale constant into two
+ * byte-weighted floats, and derive a blend ratio; when the ratio exceeds
+ * the threshold the pair is re-derived from the sum instead. thiscall
+ * (ecx, edx = out pointers), 4 stack args (f0, f1, out2, out3); ret 16;
+ * eax = out3. */
+#define QP_K1_VA 0x00234D2Cu
+#define QP_K2_VA 0x002342B4u
+#define QP_K3_VA 0x00234D28u
+#define QP_K4_VA 0x00225C28u
+#define QP_K5_VA 0x00251E04u
+#define QP_K6_VA 0x00225C3Cu
+
+static uint32_t quantize_pair(uint32_t out_ecx, uint32_t out_edx, uint32_t out_a2,
+                              uint32_t out_a3, uint32_t slot8, float f0, float f1)
+{
+    const float k1 = *GUEST(const float, QP_K1_VA);
+    const float k2 = *GUEST(const float, QP_K2_VA);
+    const float k3 = *GUEST(const float, QP_K3_VA);
+    const float k4 = *GUEST(const float, QP_K4_VA);
+    const float k5 = *GUEST(const float, QP_K5_VA);
+    const float k6 = *GUEST(const float, QP_K6_VA);
+    float lo = f0, hi = f1;
+    float ratio, top;
+    int32_t e0, e1;
+    float xmm2, xmm3;
+    if (f0 > f1) {
+        lo = f1;
+        hi = f0;
+        *GUEST(float, slot8) = f0;
+    }
+    e0 = sse_cvttss2si(lo * k1);
+    e1 = sse_cvttss2si(hi * k1);
+    xmm2 = (float)(int32_t)(e0 >> 8);
+    xmm3 = (float)(e0 & 0xFF);
+    ratio = k4 / ((float)e1 * k3 - (float)e0 * k3);
+    xmm2 = xmm2 * k2;
+    xmm3 = xmm3 * k2;
+    top = ratio;
+    if (ratio > k5) {
+        const float s = ((*GUEST(const float, slot8) + lo) * k6 - k6 / k5) * k1;
+        const int32_t e = sse_cvttss2si(s);
+        xmm2 = (float)(int32_t)(e >> 8) * k2;
+        xmm3 = (float)(e & 0xFF) * k2;
+        top = k5;
+    }
+    *GUEST(float, out_ecx) = xmm2;
+    *GUEST(float, out_edx) = top / k5;
+    *GUEST(float, out_a3) = top * k2;
+    *GUEST(float, out_a2) = xmm3;
+    return out_a3;
+}
+
+void small_glue_quantize_pair(void)
+{
+    g_eax = quantize_pair(g_ecx, g_edx, guest_arg(2), guest_arg(3),
+                          g_esp + 8u, *GUEST(const float, g_esp + 4u),
+                          *GUEST(const float, g_esp + 8u));
+    guest_return(16);
+}
+
+int small_writes_quantize_pair(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 4u);
+    n = add_write_range(out, max, n, g_edx, 4u);
+    n = add_write_range(out, max, n, guest_arg(2), 4u);
+    n = add_write_range(out, max, n, guest_arg(3), 4u);
+    return add_write_range(out, max, n, g_esp + 8u, 4u);
+}
