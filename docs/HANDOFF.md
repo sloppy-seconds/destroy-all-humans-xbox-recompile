@@ -27,8 +27,23 @@ nothing from `/var/tmp` committed.
   E-0x14, not E-8); `compare()` reports the FIRST difference only — an eax mismatch can
   mask a memory mismatch; `guest_arg(i)` reads from the CURRENT g_esp, capture args at
   entry before moving it. C79D0 (848 calls) likely unlocks the same way — its callee
-  0x174850 reads caller slots too. Next mediums: the x87 trio CEEE0 (4 calls, two-loop
-  search), 1A72F0, 17BD70; small 1-call cards 89980 / 8AEF0 / 5FF10. 9E0D0 (easy, 73
+  0x174850 reads caller slots too. (The trio it named as next landed in batch 19
+  except 17BD70.)
+- **Batch 19 (2026-12-21): C79D0 unlocked, plus the x87 pair.** C79D0
+  (forward_range_request, 848 route calls — the biggest card) is a pure 6-arg
+  forwarder to 0x174850; no frame marshalling was needed, only `guest_thiscall`
+  with the handler's `this` = `[self+0x34]` and generous declared spans for the
+  blocks reached through `[[arg+4]]` chains (9 replay cases, **424 live calls**,
+  0 mismatches). CEEE0 (scale_lookup, RET_ST0): the found path's `fild` reads
+  the frame slot the original overwrote — `[E-C+0x14] = [E+8]`, a hex slip that
+  cost two rounds — and the multiply needs `x87_mul` (precision-control
+  rounding), not plain double math; the found path also returns eax = table
+  base. 1A72F0 (vec3_minmax_accum): min/max box over strided vec3s via
+  `x87_compare_pushed`; its `esp += 4; return` is a plain `ret` (guest_return(0))
+  and the writes function must NOT double-deref `guest_arg(3)`. All three
+  verified live (4 and 3 calls, 0 mismatches, 300 s). Next: 17BD70 (170 insns,
+  multi-loop trig table — needs `x87_fcos`/`x87_fsin`, precedent in vecmath.c);
+  small 1-call cards 89980 / 8AEF0 / 5FF10; 9E0D0 (easy, 73
   insns of /6 arithmetic) was deferred from batch 15.
 - **Capture and replay** (`src/readable/replay.c`): `DAH_READABLE=capture` records real
   calls (RAM + the contiguous window, pages stored once); `DAH_READABLE=replay` checks a

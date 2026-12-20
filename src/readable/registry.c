@@ -332,6 +332,8 @@ void sub_00069660(void); void arrays_glue_vector56_append(void); int arrays_writ
 void sub_00059E50(void); void arrays_glue_vector76_append(void); int arrays_writes_vector76_append(GuestRange *, int);
 void sub_0011D560(void); void arrays_glue_sorted_dword_insert(void); int arrays_writes_sorted_dword_insert(GuestRange *, int);
 void sub_0010E720(void); void arrays_glue_dword_vector_insert(void); int arrays_writes_dword_vector_insert(GuestRange *, int);
+void sub_000CEEE0(void); void arrays_glue_scale_lookup(void); int arrays_writes_scale_lookup(GuestRange *, int);
+void sub_001A72F0(void); void geometry_glue_vec3_minmax_accum(void); int geometry_writes_vec3_minmax(GuestRange *, int);
 void sub_000D8850(void);
 void sub_00111590(void);
 void sub_00111620(void);
@@ -3282,6 +3284,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x00059E50u, "vector76_append", sub_00059E50, arrays_glue_vector76_append, RET_INT, arrays_writes_vector76_append },
     { 0x0011D560u, "sorted_dword_insert", sub_0011D560, arrays_glue_sorted_dword_insert, RET_INT, arrays_writes_sorted_dword_insert },
     { 0x0010E720u, "dword_vector_insert", sub_0010E720, arrays_glue_dword_vector_insert, RET_INT, arrays_writes_dword_vector_insert },
+    { 0x000CEEE0u, "scale_lookup", sub_000CEEE0, arrays_glue_scale_lookup, RET_ST0, arrays_writes_scale_lookup },
+    { 0x001A72F0u, "vec3_minmax_accum", sub_001A72F0, geometry_glue_vec3_minmax_accum, RET_INT, geometry_writes_vec3_minmax },
     { 0x0010EF50u, "spherical_to_vec3", sub_0010EF50, vecmath_glue_spherical_to_vec3, RET_VOID, vecmath_writes_spherical_to_vec3 },
     { 0x001078C0u, "object_record_for_key", sub_001078C0, animation_glue_object_record_for_key, RET_INT, small_writes_none },
     { 0x00107A90u, "object_composed_matrix", sub_00107A90, matrix_glue_object_composed_matrix, RET_INT, matrix_writes_object_composed_matrix },

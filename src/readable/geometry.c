@@ -1965,3 +1965,84 @@ void geometry_glue_angle_minus_base(void)
     guest_return(0);
     guest_return_st0(r);
 }
+
+/* 0x001A72F0: accumulate the component-wise min and max of count strided
+ * 3-float vectors into a 0x20-byte box: min at +0x00..0x08, max at
+ * +0x10..0x18, both zero-padded at +0x0C/+0x1C, both seeded with the first
+ * vector. Each component merge is an x87 compare that keeps the vector value
+ * when the box value loses or is unordered, and the original fst's the box
+ * value into the caller's first argument slot (slot_va) as scratch. The
+ * caller's eax keeps the last compare's fnstsw residue. */
+typedef struct { float min_0x00; float min_0x04; float min_0x08; uint32_t zero_0x0C;
+                 float max_0x10; float max_0x14; float max_0x18; uint32_t zero_0x1C; } MinMaxBox;
+_Static_assert(offsetof(MinMaxBox, max_0x10) == 0x10, "MinMaxBox max");
+_Static_assert(sizeof(MinMaxBox) == 0x20, "MinMaxBox size");
+
+typedef struct { float x_0x00; float y_0x04; float z_0x08; } Vec3;  /* +0x00, +0x04, +0x08 */
+_Static_assert(offsetof(Vec3, y_0x04) == 4, "Vec3 y");
+_Static_assert(offsetof(Vec3, z_0x08) == 8, "Vec3 z");
+
+/* max(x, a) by an x87 compare: a when x is below it or unordered */
+static double box_maxf(float x, float a, uint16_t *status)
+{
+    return (x87_compare_pushed(a, x, a, status) & (X87_C0 | X87_C3)) ? (double)a : (double)x;
+}
+
+/* min(x, a) by an x87 compare: x only when strictly below, a when equal or unordered */
+static double box_minf(float x, float a, uint16_t *status)
+{
+    return ((x87_compare_pushed(a, x, a, status) & (X87_C0 | X87_C2)) == X87_C0)
+               ? (double)x : (double)a;
+}
+
+static void vec3_minmax_accum(uint32_t a_va, int32_t count, uint32_t stride,
+                              uint32_t dst_va, uint32_t slot_va, uint16_t *status)
+{
+    MinMaxBox *d = GUEST(MinMaxBox, dst_va);
+    uint16_t sw = 0;
+    const Vec3 *first = GUEST(const Vec3, a_va);
+    d->min_0x00 = first->x_0x00;
+    d->min_0x04 = first->y_0x04;
+    d->min_0x08 = first->z_0x08;
+    d->zero_0x0C = 0;
+    d->max_0x10 = d->min_0x00;
+    d->max_0x14 = d->min_0x04;
+    d->max_0x18 = d->min_0x08;
+    d->zero_0x1C = d->zero_0x0C;
+    if (count <= 0)
+        return;
+    for (int32_t i = 0; i < count; i++, a_va += stride) {
+        const Vec3 *v = GUEST(const Vec3, a_va);
+        const float px = v->x_0x00;
+        const float py = v->y_0x04;
+        const float pz = v->z_0x08;
+        d->max_0x10 = (float)box_maxf(d->max_0x10, px, &sw);
+        d->max_0x14 = (float)box_maxf(d->max_0x14, py, &sw);
+        d->max_0x18 = (float)box_maxf(d->max_0x18, pz, &sw);
+        *GUEST(float, slot_va) = d->min_0x00;
+        d->min_0x00 = (float)box_minf(d->min_0x00, px, &sw);
+        *GUEST(float, slot_va) = d->min_0x04;
+        d->min_0x04 = (float)box_minf(d->min_0x04, py, &sw);
+        *GUEST(float, slot_va) = d->min_0x08;
+        d->min_0x08 = (float)box_minf(d->min_0x08, pz, &sw);
+    }
+    *status = sw;
+}
+
+void geometry_glue_vec3_minmax_accum(void)
+{
+    const uint32_t a = GUEST_U32(g_esp + 4u);
+    const int32_t count = (int32_t)GUEST_U32(g_esp + 8u);
+    const uint32_t stride = GUEST_U32(g_esp + 0xCu);
+    const uint32_t dst = GUEST_U32(g_esp + 0x10u);
+    uint16_t sw = 0;
+    vec3_minmax_accum(a, count, stride, dst, g_esp + 4u, &sw);
+    g_eax = count > 0 ? (((uint32_t)count & 0xFFFF0000u) | sw) : (uint32_t)count;
+    guest_return(0);
+}
+
+int geometry_writes_vec3_minmax(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(3), 0x20u);
+    return add_write_range(out, max, n, g_esp + 4u, 4u);  /* the fst scratch slot */
+}

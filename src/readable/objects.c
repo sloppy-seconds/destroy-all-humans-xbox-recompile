@@ -3755,7 +3755,7 @@ static uint32_t forward_range_request(uint32_t self_va, uint32_t a0, uint32_t a1
     const RangeForwarder *s = GUEST(const RangeForwarder, self_va);
     const uint32_t args[6] = { s->field_0x34, s->field_0x38, s->field_0x90,
                                self_va + (uint32_t)offsetof(RangeForwarder, block_0x50), a0, a1 };
-    return guest_thiscall(RANGE_HANDLER_VA, self_va, 6, args);
+    return guest_thiscall(RANGE_HANDLER_VA, s->field_0x34, 6, args);
 }
 
 /* thiscall 2p (ret 8); eax = the handler's result */
@@ -3767,7 +3767,15 @@ void objects_glue_forward_range_request(void)
 
 int objects_writes_forward_range_request(GuestRange *out, int max)
 {
-    return add_write_range(out, max, 0, g_ecx, 0x400);   /* the handler works on the object */
+    const RangeForwarder *s = GUEST(const RangeForwarder, g_ecx);
+    const uint32_t a1 = guest_arg(1);                       /* the caller's request record */
+    int n = add_write_range(out, max, 0, g_ecx, 0x400);     /* the handler works on the object */
+    n = add_write_range(out, max, n, s->field_0x34, 0x1000u);
+    n = add_write_range(out, max, n, a1, 0x40u);            /* the record on the caller's stack */
+    n = add_write_range(out, max, n, GUEST_U32(a1 + 4u), 0x1000u);  /* the block it points at */
+    n = add_write_range(out, max, n, GUEST_U32(guest_arg(0) + 4u), 0x1000u);  /* a0's block */
+    n = add_write_range(out, max, n, 0x00740000u, 0x1000u);
+    return add_write_range(out, max, n, 0x0020A000u, 0x1000u);      /* the counter page */
 }
 
 /* 0x0005D8F0: run the constructor step at 0x00134650 on the object, then

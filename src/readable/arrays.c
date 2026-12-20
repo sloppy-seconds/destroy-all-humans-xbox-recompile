@@ -2035,3 +2035,109 @@ int arrays_writes_dword_vector_insert(GuestRange *out, int max)
     n = add_write_range(out, max, n, v->base_0x0C, 0x4000u);   /* finder + gap work */
     return add_write_range(out, max, n, 0x0020A000u, 0x1000u); /* the counter page */
 }
+
+/* 0x000CEEE0: look up a scaled int16 table. [self] is the base of count=[self+4]
+ * 0xC-byte entries: an int16 value at +0, a key-list pointer at +4 and its count
+ * at +8 (list items stride 0x14, key at +0). Scan the values four at a time
+ * while probe > value * scale (scale at 0x232960), then one at a time to the
+ * first entry that is not above; from that entry on, search each key list for
+ * key. Found: the original stores the entry's int16 into the float argument
+ * slot (slot_va) and filds it, so ST0 = (double)value * scale and eax = the
+ * table base; the key-search prologue first parks the base in that slot, so a
+ * search that runs out leaves the base there. Not found without entering the
+ * search: ST0 = the constant at 0x2262E8 and eax = the scan index, slot kept. */
+#define SCALE_232960_VA 0x00232960u
+#define SCALE_CONST_VA  0x002262E8u
+
+typedef struct { uint32_t base_0x00; uint32_t count_0x04; } ScaleTable;   /* +0x00, +0x04 */
+_Static_assert(offsetof(ScaleTable, base_0x00) == 0, "ScaleTable base");
+_Static_assert(offsetof(ScaleTable, count_0x04) == 4, "ScaleTable count");
+
+typedef struct { int16_t value_0x00; uint8_t unknown_0x02[2];
+                 uint32_t keys_0x04; uint32_t keys_count_0x08; } ScaleEntry;  /* +0x00, +0x04, +0x08 */
+_Static_assert(offsetof(ScaleEntry, value_0x00) == 0, "ScaleEntry value");
+_Static_assert(offsetof(ScaleEntry, keys_0x04) == 4, "ScaleEntry keys");
+_Static_assert(offsetof(ScaleEntry, keys_count_0x08) == 8, "ScaleEntry keys_count");
+
+typedef struct { uint32_t key_0x00; uint8_t unknown_0x04[0x10]; } ScaleKeyItem;  /* +0x00 key */
+_Static_assert(offsetof(ScaleKeyItem, key_0x00) == 0, "ScaleKeyItem key");
+_Static_assert(sizeof(ScaleKeyItem) == 0x14, "ScaleKeyItem size");
+_Static_assert(sizeof(ScaleEntry) == 0xC, "ScaleEntry size");
+
+/* 1 while probe > value(i) * scale; NaN counts as not above, as the original's
+ * float compare-and-below-or-equal does */
+static int scale_above(uint32_t base, uint32_t i, float probe, float scale)
+{
+    const int16_t v = GUEST(const ScaleEntry, base + i * sizeof(ScaleEntry))->value_0x00;
+    return probe > (float)(int32_t)v * scale;
+}
+
+/* 1 if entry i's key list holds key (empty lists skip) */
+static int scale_entry_has_key(uint32_t base, uint32_t i, uint32_t key)
+{
+    const ScaleEntry *e = GUEST(const ScaleEntry, base + i * sizeof(ScaleEntry));
+    if ((int32_t)e->keys_count_0x08 <= 0)
+        return 0;
+    for (uint32_t j = 0; (int32_t)j < (int32_t)e->keys_count_0x08; j++)
+        if (GUEST_U32(e->keys_0x04 + j * sizeof(ScaleKeyItem)) == key)
+            return 1;
+    return 0;
+}
+
+static double scale_lookup(uint32_t self_va, uint32_t key, float probe,
+                           uint32_t slot_va, uint32_t *eax_out)
+{
+    const ScaleTable *t = GUEST(const ScaleTable, self_va);
+    const uint32_t base = t->base_0x00;
+    const uint32_t count = t->count_0x04;
+    const float scale = *GUEST(const float, SCALE_232960_VA);
+    uint32_t i = 0;
+    if ((int32_t)count >= 4) {
+        for (;;) {
+            if (!scale_above(base, i, probe, scale))
+                break;
+            if (!scale_above(base, i + 1u, probe, scale)) { i++; break; }
+            if (!scale_above(base, i + 2u, probe, scale)) { i += 2u; break; }
+            if (!scale_above(base, i + 3u, probe, scale)) { i += 3u; break; }
+            i += 4u;
+            if (!((int32_t)i < (int32_t)count - 3))
+                break;
+        }
+    }
+    if ((int32_t)i < (int32_t)count) {
+        while ((int32_t)i < (int32_t)count) {
+            if (!scale_above(base, i, probe, scale))
+                break;                    /* this index is the found one */
+            i++;
+        }
+    }
+    if ((int32_t)i < (int32_t)count)
+        GUEST_U32(slot_va) = base;        /* the search parks the base here */
+    for (; (int32_t)i < (int32_t)count; i++) {
+        if (scale_entry_has_key(base, i, key)) {
+            const int16_t v = GUEST(const ScaleEntry, base + i * sizeof(ScaleEntry))->value_0x00;
+            GUEST_U32(slot_va) = (uint32_t)(int32_t)v;
+            *eax_out = base;
+            return x87_mul((double)(int32_t)v, (double)scale);
+        }
+    }
+    *eax_out = i;
+    return *GUEST(const float, SCALE_CONST_VA);
+}
+
+/* thiscall ecx=table, key at [esp+4], probe float at [esp+8]; ret 8; ST0 */
+void arrays_glue_scale_lookup(void)
+{
+    const uint32_t key = GUEST_U32(g_esp + 4u);
+    const float probe = *GUEST(const float, g_esp + 8u);
+    uint32_t out_eax = 0;
+    const double r = scale_lookup(g_ecx, key, probe, g_esp + 8u, &out_eax);
+    g_eax = out_eax;
+    guest_return(8);
+    guest_return_st0(r);
+}
+
+int arrays_writes_scale_lookup(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 8u, 4u);  /* the frame scratch slot */
+}
