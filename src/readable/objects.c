@@ -3730,3 +3730,141 @@ int objects_writes_block_zero_init(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx + 0x10u, BLOCK_ZERO_SIZE);
     return add_write_range(out, max, n, g_ecx + 0x2240u, 4);
 }
+
+/* 0x000C79D0: forward a request to the handler at 0x00174850: the fields at
+ * +0x34, +0x38 and +0x90, the inline block at +0x50, and the caller's two
+ * arguments; the handler's result is the result. */
+#define RANGE_HANDLER_VA 0x00174850u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x34];
+    uint32_t field_0x34;
+    uint32_t field_0x38;
+    uint8_t  unknown_0x3c[0x14];
+    uint8_t  block_0x50[0x3c];
+    uint8_t  unknown_0x8c[4];
+    uint32_t field_0x90;
+} RangeForwarder;
+_Static_assert(offsetof(RangeForwarder, field_0x34) == 0x34, "RangeForwarder layout");
+_Static_assert(offsetof(RangeForwarder, field_0x38) == 0x38, "RangeForwarder layout");
+_Static_assert(offsetof(RangeForwarder, block_0x50) == 0x50, "RangeForwarder layout");
+_Static_assert(offsetof(RangeForwarder, field_0x90) == 0x90, "RangeForwarder layout");
+
+static uint32_t forward_range_request(uint32_t self_va, uint32_t a0, uint32_t a1)
+{
+    const RangeForwarder *s = GUEST(const RangeForwarder, self_va);
+    const uint32_t args[6] = { s->field_0x34, s->field_0x38, s->field_0x90,
+                               self_va + (uint32_t)offsetof(RangeForwarder, block_0x50), a0, a1 };
+    return guest_thiscall(RANGE_HANDLER_VA, self_va, 6, args);
+}
+
+/* thiscall 2p (ret 8); eax = the handler's result */
+void objects_glue_forward_range_request(void)
+{
+    g_eax = forward_range_request(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int objects_writes_forward_range_request(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x400);   /* the handler works on the object */
+}
+
+/* 0x0005D8F0: run the constructor step at 0x00134650 on the object, then
+ * install its three vtables and return the object. */
+#define CONSTRUCT_134650_VA 0x00134650u
+#define VTABLE_22A814 0x0022A814u
+#define VTABLE_22A804 0x0022A804u
+#define VTABLE_22A7D4 0x0022A7D4u
+
+typedef struct { uint32_t vtable_0x00; uint32_t vtable_0x04; uint32_t vtable_0x08; } TripleVtableHead;
+
+static uint32_t construct_vtables_22a7d4(uint32_t self_va)
+{
+    guest_thiscall(CONSTRUCT_134650_VA, self_va, 0, NULL);
+    TripleVtableHead *o = GUEST(TripleVtableHead, self_va);
+    o->vtable_0x00 = VTABLE_22A814;
+    o->vtable_0x04 = VTABLE_22A804;
+    o->vtable_0x08 = VTABLE_22A7D4;
+    return self_va;
+}
+
+void objects_glue_construct_vtables_22a7d4(void)
+{
+    g_eax = construct_vtables_22a7d4(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_construct_vtables_22a7d4(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x4000);   /* the callee works on the object */
+}
+
+/* 0x000D9400: register the object against the record address 0x000D91F0
+ * (0x000B3EE2), then store 0x000D9370 as the value at +0x44 of the object
+ * *0x00250A5C (0x000D7610) and return the object. */
+#define REGISTER_B3EE2_VA 0x000B3EE2u
+#define REGISTER_RECORD_D91F0 0x000D91F0u
+#define HOLDER_250A5C_VA 0x00250A5Cu
+#define EXCHANGE_D7610_VA 0x000D7610u
+#define VALUE_D9370 0x000D9370u
+
+static uint32_t register_object_d91f0(uint32_t self_va)
+{
+    const uint32_t arg[1] = { REGISTER_RECORD_D91F0 };
+    guest_thiscall(REGISTER_B3EE2_VA, self_va, 1, arg);
+    guest_thiscall(EXCHANGE_D7610_VA, VALUE_D9370, 0, NULL);
+    return self_va;
+}
+
+void objects_glue_register_object_d91f0(void)
+{
+    g_eax = register_object_d91f0(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_register_object_d91f0(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, GUEST_U32(HOLDER_250A5C_VA) + 0x44u, 4);
+    return add_write_range(out, max, n, 0x00287998u, 4);   /* the callee's registry word */
+}
+
+/* 0x000D3250: walk the 64 slots of 0x90 bytes and, for each slot in use --
+ * flag bit 4 at +0x80 set, or a non-null object at +4 -- run 0x000D3CC0 and
+ * 0x000D3EA0 on it. */
+#define SLOT_ARRAY_COUNT 0x40u
+#define SLOT_ARRAY_STRIDE 0x90u
+#define SLOT_UPDATE_D3CC0_VA 0x000D3CC0u
+#define SLOT_UPDATE_D3EA0_VA 0x000D3EA0u
+
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t object_0x04;
+    uint8_t  unknown_0x08[0x78];
+    uint8_t  flags_0x80;
+} UpdateSlot;
+_Static_assert(offsetof(UpdateSlot, object_0x04) == 4, "UpdateSlot layout");
+_Static_assert(offsetof(UpdateSlot, flags_0x80) == 0x80, "UpdateSlot layout");
+
+static void update_used_slots(uint32_t self_va)
+{
+    for (unsigned i = 0; i < SLOT_ARRAY_COUNT; i++) {
+        const uint32_t slot = self_va + i * SLOT_ARRAY_STRIDE;
+        const UpdateSlot *s = GUEST(const UpdateSlot, slot);
+        if (!(s->flags_0x80 & 4u) && !s->object_0x04)
+            continue;
+        guest_thiscall(SLOT_UPDATE_D3CC0_VA, slot, 0, NULL);
+        guest_thiscall(SLOT_UPDATE_D3EA0_VA, slot, 0, NULL);
+    }
+}
+
+void objects_glue_update_used_slots(void)
+{
+    update_used_slots(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_update_used_slots(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, SLOT_ARRAY_COUNT * SLOT_ARRAY_STRIDE);
+}

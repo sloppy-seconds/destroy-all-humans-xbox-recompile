@@ -3547,3 +3547,63 @@ void small_glue_count_leading_sentinels(void)
     g_eax = count_leading_sentinels(g_ecx);
     guest_return(0);
 }
+
+/* 0x00082330 / 0x00051000: push onto the FPU stack the float at +0x14 of the
+ * object held in the field at +0x0C / +0x70. */
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t ptr_0x0C; } Holder0C;
+typedef struct { uint8_t unknown_0x00[0x70]; uint32_t ptr_0x70; } Holder70;
+typedef struct { uint8_t unknown_0x00[0x14]; float value_0x14; } FloatHolder14;
+_Static_assert(offsetof(Holder0C, ptr_0x0C) == 0x0C, "Holder0C layout");
+_Static_assert(offsetof(Holder70, ptr_0x70) == 0x70, "Holder70 layout");
+_Static_assert(offsetof(FloatHolder14, value_0x14) == 0x14, "FloatHolder14 layout");
+
+static double float_14_via_0c(uint32_t self_va)
+{
+    const uint32_t p = GUEST(const Holder0C, self_va)->ptr_0x0C;
+    return *GUEST(const float, p + (uint32_t)offsetof(FloatHolder14, value_0x14));
+}
+
+static double float_14_via_70(uint32_t self_va)
+{
+    const uint32_t p = GUEST(const Holder70, self_va)->ptr_0x70;
+    return *GUEST(const float, p + (uint32_t)offsetof(FloatHolder14, value_0x14));
+}
+
+void small_glue_float_14_via_0c(void)
+{
+    const double r = float_14_via_0c(g_ecx);
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+void small_glue_float_14_via_70(void)
+{
+    const double r = float_14_via_70(g_ecx);
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+/* 0x000CE670: run the routine at 0x000CE570 on the global object at 0x270DB0
+ * and keep its result at 0x2745B4. */
+#define GLOBAL_270DB0_VA 0x00270DB0u
+#define GLOBAL_2745B4_VA 0x002745B4u
+#define REFRESH_CE570_VA 0x000CE570u
+
+static uint32_t refresh_2745b4(void)
+{
+    const uint32_t v = guest_thiscall(REFRESH_CE570_VA, GLOBAL_270DB0_VA, 0, NULL);
+    *GUEST(uint32_t, GLOBAL_2745B4_VA) = v;
+    return v;
+}
+
+void small_glue_refresh_2745b4(void)
+{
+    g_eax = refresh_2745b4();
+    guest_return(0);
+}
+
+int small_writes_2745b4(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, GLOBAL_270DB0_VA, 0x4000);   /* the callee's */
+    return add_write_range(out, max, n, GLOBAL_2745B4_VA, 4);
+}
