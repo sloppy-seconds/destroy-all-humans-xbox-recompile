@@ -3815,3 +3815,34 @@ int containers_writes_erase_six_lists(GuestRange *out, int max)
     }
     return n;
 }
+
+/* 0x000CE8A0: indexed table lookup: table = self's pointer table at
+ * +0x3404[arg0]; when nonzero, probe it for key [arg1]; the found entry
+ * (or the not-found marker) lands back in the caller's arg0 slot and the
+ * return is 1 when found, 0 when the table was null or the key absent. */
+typedef struct {
+    uint8_t  unknown_0x00[0x3404];
+    uint32_t tables_0x3404[];
+} TablesCE8A0;
+
+static uint32_t lookup_flag(uint32_t self, uint32_t idx, uint32_t out_slot)
+{
+    const TablesCE8A0 *t = GUEST(const TablesCE8A0, self);
+    const uint32_t table = t->tables_0x3404[idx];
+    uint32_t args[2];
+    if (!table)
+        return 0u;
+    args[0] = out_slot;
+    args[1] = out_slot + 4u;
+    guest_call_raw(0x0019E6E0u, table, 0u, 2u, args);
+    return GUEST_U32(out_slot) != PROBE_NOT_FOUND ? 1u : 0u;
+}
+void containers_glue_lookup_flag(void)
+{
+    g_eax = lookup_flag(g_ecx, guest_arg(0), g_esp + 4u);
+    guest_return(8);
+}
+int containers_writes_lookup_flag(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, 4u);
+}

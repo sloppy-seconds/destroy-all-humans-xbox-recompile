@@ -2650,3 +2650,36 @@ int arrays_writes_find_slot(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, guest_arg(0), 4u);
     return add_write_range(out, max, n, guest_arg(1), 4u);
 }
+
+/* 0x000E36C0: insert into the open map at self+0x20: key and value come
+ * through pointers to the caller's own arg slots; the entry address
+ * lands in a local slot that also becomes the return ecx. eax = that
+ * local slot. */
+static uint32_t map_insert_via_slots(uint32_t self, uint32_t slot, uint32_t key_slot)
+{
+    uint32_t args[3];
+    *GUEST(uint32_t, slot) = self;
+    args[0] = slot;
+    args[1] = key_slot;
+    args[2] = key_slot + 4u;
+    guest_call_raw(0x000E33D0u, self + 0x20u, 0u, 3u, args);
+    return GUEST_U32(slot);           /* the popped ecx */
+}
+void arrays_glue_map_insert_via_slots(void)
+{
+    const uint32_t slot = g_esp - 4u;
+    g_ecx = map_insert_via_slots(g_ecx, slot, g_esp + 4u);
+    g_eax = slot;
+    guest_return(8);
+}
+int arrays_writes_map_insert_via_slots(GuestRange *out, int max)
+{
+    const OpenMap *map = GUEST(const OpenMap, g_ecx + 0x20u);
+    uint32_t i = map_probe_free(map, GUEST_U32(g_esp + 4u));
+    uint32_t e = map->entries + i * 8u;
+    int n = add_write_range(out, max, 0, g_ecx + 0x20u + 0x0Cu, 4u);
+    n = add_write_range(out, max, n, map->free + 4u * i, 4u);
+    if (e)
+        n = add_write_range(out, max, n, e, 8u);
+    return n;
+}
