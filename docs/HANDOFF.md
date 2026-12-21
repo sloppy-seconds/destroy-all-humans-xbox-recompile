@@ -171,7 +171,18 @@ nothing from `/var/tmp` committed.
   the loop init register, don't assume it matches the ctor loop. R2 name
   fires on address-like tokens (d36c0) and R2 machine_words on `eax` in
   comments; callees clobber ecx — capture self before guest_call_raw.**
-  (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
+- **Batch 36 (2026-12-21): CE8A0 lookup_flag, E36C0 map_insert_via_slots —
+  frame-marshalling wrappers whose pointer args point at the caller's own
+  arg slots (pass `g_esp+4`/`g_esp+8` straight through). Both are `ret 8`
+  despite the plain-ret look of the lift's tail block — read the return
+  line of EVERY exit, not the first. A readable fn touching `g_ecx` also
+  grades R1: return the popped ecx and let the glue assign it.**
+- **Session end (2026-12-21): 1234 verified, 27 written, 1 claimed. Medium
+  head exhausted: 680E0 deferred (needs 675D0 ported first — its callee
+  writes are unknown), 181490 (SEH), D2200 (eax residue), 75470 (callee
+  chain > 32 KB snapshot cap). Remaining easy head: 8A8E0/8A970 (60/95
+  insn binary searches over 72-byte records), 363B0 (80 insns, callee is
+  the empty routine 29B30).**
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
   5FF10 (refresh_selection, two callee calls + kind-pick), 9E0D0
