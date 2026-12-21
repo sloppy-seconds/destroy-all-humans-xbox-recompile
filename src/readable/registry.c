@@ -424,6 +424,7 @@ void sub_00082550(void);
 void sub_000CE640(void);
 void sub_00035020(void);
 void sub_000CFCE0(void);
+void sub_000D2200(void); void objects_glue_slot_take_or_release(void); int objects_writes_slot_take_or_release(GuestRange *, int);
 void sub_000CFD00(void);
 void sub_000E27D0(void);
 void sub_000CFB50(void);
@@ -1414,6 +1415,7 @@ void sub_000F3360(void);
 void leaves_glue_lod_level_distance(void);
 
 void sub_000507B0(void);
+void sub_00075470(void); void lists_glue_construct_thread_pool(void); int lists_writes_construct_thread_pool(GuestRange *, int);
 void lists_glue_pool_thread_free_list(void);
 int lists_writes_pool_thread_free_list(GuestRange *, int);
 void sub_0008C370(void);
@@ -1812,6 +1814,7 @@ void sub_000B73D0(void);
 void nodes_glue_construct_230e90(void);
 int nodes_writes_ecx_20b(GuestRange *, int);
 void sub_000B8CE0(void);
+void sub_00181490(void); void objects_glue_construct_buffered_object(void); int objects_writes_construct_buffered_object(GuestRange *, int);
 void leaves_glue_set_8_c(void);
 void sub_000C6480(void);
 void nodes_glue_construct_2320c8(void);
@@ -2529,6 +2532,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000CE640u, "find_in_table_2c04", sub_000CE640, objects_glue_find_in_table_2c04, RET_INT, objects_writes_none },
     { 0x00035020u, "set_74_78", sub_00035020, objects_glue_set_74_78, RET_INT, objects_writes_74_78 },
     { 0x000CFCE0u, "flags_46_update", sub_000CFCE0, objects_glue_flags_46_update, RET_INT, objects_writes_flags_46 },
+    { 0x000D2200u, "slot_take_or_release", sub_000D2200, objects_glue_slot_take_or_release, RET_INT, objects_writes_slot_take_or_release },
     { 0x000CFD00u, "set_kind3_vector", sub_000CFD00, objects_glue_set_kind3_vector, RET_INT, objects_writes_kind3_vector },
     { 0x000E27D0u, "mark_up_tree", sub_000E27D0, objects_glue_mark_up_tree, RET_INT, objects_writes_mark_up_tree },
     { 0x000CFB50u, "construct_232a14", sub_000CFB50, objects_glue_construct_232a14, RET_INT, objects_writes_ecx_8 },
@@ -2902,6 +2906,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00108000u, "set_flag_80", sub_00108000, leaves_glue_set_flag_80, RET_INT, leaves_writes_owner_2c },
     { 0x000F3360u, "lod_level_distance", sub_000F3360, leaves_glue_lod_level_distance, RET_ST0, leaves_writes_none },
     { 0x000507B0u, "pool_thread_free_list", sub_000507B0, lists_glue_pool_thread_free_list, RET_INT, lists_writes_pool_thread_free_list },
+    { 0x00075470u, "construct_thread_pool", sub_00075470, lists_glue_construct_thread_pool, RET_INT, lists_writes_construct_thread_pool },
     { 0x0008C370u, "is_one_of_four_ids_b", sub_0008C370, ids_glue_is_one_of_four_ids_b, RET_INT, leaves_writes_none },
     { 0x001161B0u, "reset_114", sub_001161B0, classes_glue_reset_114, RET_INT, classes_writes_ecx_114_20 },
     { 0x000FBC60u, "set_flag_4", sub_000FBC60, leaves_glue_set_flag_4, RET_INT, leaves_writes_set_flag_4 },
@@ -3048,6 +3053,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000A9E60u, "construct_2302d0", sub_000A9E60, classes_glue_construct_2302d0, RET_INT, classes_writes_ecx_3c_b },
     { 0x000B73D0u, "construct_230e90", sub_000B73D0, nodes_glue_construct_230e90, RET_INT, nodes_writes_ecx_20b },
     { 0x000B8CE0u, "set_8_c", sub_000B8CE0, leaves_glue_set_8_c, RET_INT, leaves_writes_ecx_8_8 },
+    { 0x00181490u, "construct_buffered_object", sub_00181490, objects_glue_construct_buffered_object, RET_INT, objects_writes_construct_buffered_object },
     { 0x000C6480u, "construct_2320c8", sub_000C6480, nodes_glue_construct_2320c8, RET_INT, leaves_writes_ecx_12c },
     { 0x000D1DC0u, "retarget_masked", sub_000D1DC0, timing_glue_retarget_masked, RET_INT, timing_writes_ecx_91c_a0 },
     { 0x000D9C00u, "table_250b28_at", sub_000D9C00, arrays_glue_table_250b28_at, RET_INT, leaves_writes_none },

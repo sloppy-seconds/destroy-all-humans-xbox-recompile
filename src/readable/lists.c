@@ -310,7 +310,7 @@ int lists_writes_pool_thread_free_list(GuestRange *out, int max)
     if (n <= 0)
         return k;
     span = (uint32_t)(n - 1) * size + 4u;
-    if (span > 6u * 512u || size < 4u)
+    if (span > READABLE_SNAP_BYTES || size < 4u)
         return -1;
     return add_write_range(out, max, k, GUEST_U32(g_ecx + 0x0Cu), span);
 }
@@ -2605,4 +2605,47 @@ int lists_writes_pool_take_clear(GuestRange *out, int max)
     n = add_write_range(out, max, n, pool + 0xCB8u, 4u);
     n = add_write_range(out, max, n, pool + 0xCCCu, 4u);
     return add_write_range(out, max, n, node, 4u);
+}
+
+/* 0x00075470: construct a fixed-size pool object: 0xC8 elements of 0x138 bytes
+ * inline right after the header, then thread its free list
+ * (pool_thread_free_list). Returns self. */
+typedef struct {
+    uint32_t field_0x00;
+    int32_t  count_0x04;
+    uint32_t size_0x08;
+    uint32_t base_0x0C;
+    uint8_t  flag_0x10;
+    uint8_t  unknown_0x11[3];
+    uint32_t free_0x14;          /* threaded by the callee */
+} Pool75470;                     /* elements start at +0x18 */
+_Static_assert(sizeof(Pool75470) == 0x18, "Pool75470 size");
+
+#define POOL_COUNT_75470 0xC8u
+#define POOL_SIZE_75470  0x138u
+
+static uint32_t construct_thread_pool(uint32_t self)
+{
+    Pool75470 *p = GUEST(Pool75470, self);
+    p->field_0x00 = 0;
+    p->count_0x04 = POOL_COUNT_75470;
+    p->size_0x08 = POOL_SIZE_75470;
+    p->base_0x0C = self + 0x18u;
+    p->flag_0x10 = 0;
+    guest_call(0x000507B0u, self, 0u, 0u, NULL);
+    return self;
+}
+
+void lists_glue_construct_thread_pool(void)
+{
+    g_eax = construct_thread_pool(g_ecx);
+    guest_return(0);
+}
+
+int lists_writes_construct_thread_pool(GuestRange *out, int max)
+{
+    int k = add_write_range(out, max, 0, g_ecx, 0x18u);
+    const uint32_t base = g_ecx + 0x18u;
+    const uint32_t span = (POOL_COUNT_75470 - 2u) * POOL_SIZE_75470 + 4u;
+    return add_write_range(out, max, k, base, span);
 }

@@ -362,7 +362,12 @@ are scratch in every convention the title uses and are not compared.
 Not seen: a write outside the declared ranges (declare generously -- a whole struct, not the
 one field you think changes), and side effects through callees that touch memory you did not
 declare. A routine with callees must declare what its callees write too, or be verified
-after its callees are readable.
+after its callees are readable. `g_fs_base` is saved per replay case but never compared: an
+SEH-touching port (one that registers a chain frame) passes replay while corrupting the
+chain, and only the live gate shows it. And `guest_call_raw` writes its arguments at the
+current `g_esp` — a glue that builds a frame below entry esp must move `g_esp` below that
+frame before calling, or the call lands on the frame's slots (181490's saved chain read
+back the return mark).
 
 ## `DAH_READABLE=trace`: routines with unported callees
 

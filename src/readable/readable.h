@@ -233,7 +233,9 @@ typedef struct { uint32_t va, len; } GuestRange;
  * declaring more ranges returns -1, more bytes is refused by the harness: either way
  * it is not compared (counted as skipped). */
 #define READABLE_MAX_RANGES 512
-#define READABLE_SNAP_BYTES (64u * 512u)
+#define READABLE_SNAP_BYTES (192u * 512u)   /* 96 KB: a pool free-list build
+                                              * (0x00075470's callee) covers
+                                              * 60 KB in one range */
 
 /* The bytes a set of ranges covers (what READABLE_SNAP_BYTES bounds). */
 static inline uint32_t guest_ranges_bytes(const GuestRange *r, int n)

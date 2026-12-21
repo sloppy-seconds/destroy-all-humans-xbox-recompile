@@ -220,6 +220,28 @@ nothing from `/var/tmp` committed.
   exists). All three callees were already readable, so the port is three
   guest_call sites. 4 replay cases, live 9 calls 0 mismatches, grade R2
   (42-line body, genuinely that shape). farm_dspawn route again. 1239 verified.
+- **Batch 40 (2026-12-21): the three deferred cards, all closed.**
+  **D2200 slot_take_or_release** — five paths, three of which return register
+  residue: the return register is the low byte written over whatever the last
+  load or callee left, so the no-node path returns the *entry* value masked,
+  the release paths return the released object masked, and the emptying path
+  returns the record pointer masked. The two null guards differ: the first
+  leaves the caller's value, the second's load zeroes it. Grade R3?.
+  **181490 construct_buffered_object** — the SEH card. The registration lives
+  entirely in frame slots below entry esp and restores the chain before
+  returning, so the port reproduces it slot for slot in the glue and the only
+  visible effect is the chain value passing through. **The trap: `guest_call_raw`
+  writes its arguments at `g_esp`, so calling at entry esp lands the return
+  mark on the saved-chain slot and the restore reads `0xCA11BAC0` back into
+  `g_fs_base`.** Replay cannot see this at all — `fs_base` is saved per case
+  but never compared — and it passed 2/2 while the live shadow crashed at boot
+  0.3 s. Fix: move `g_esp` below the SEH frame before the call, as the
+  original's own pushes did. Grade R3?. **75470 construct_thread_pool** —
+  unblocked by raising `READABLE_SNAP_BYTES` 32 KB → 96 KB (the pool's
+  free-list thread is one 60 KB range) and lifting the matching cap inside
+  `lists_writes_pool_thread_free_list`; the capture format is page-based and
+  unaffected. 507B0 re-gated with the raised cap: 313 calls, 0 mismatches.
+  1242 verified.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
   5FF10 (refresh_selection, two callee calls + kind-pick), 9E0D0

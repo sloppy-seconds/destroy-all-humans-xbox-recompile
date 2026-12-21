@@ -4513,3 +4513,189 @@ int objects_writes_construct_ptr_array_af5b0(GuestRange *out, int max)
     n = add_write_range(out, max, n, g_ecx + 0x2A80u, 0xA0u);
     return add_write_range(out, max, n, g_ecx + 0x2B20u, 4u);
 }
+
+/* 0x000D2200: hand a slot over to a new owner, or release it.
+
+ * self holds a node at +0x00, the current owner at +0x08 and a tag at +0x0C.
+ * The node's object (node+0x04) carries a record at +0x40 whose signed byte at
+ * +8 is the slot's priority.
+
+ * With a priority, and the slot's own priority not above the record's, the
+ * owner is released (flags_46_update) unless the slot already belongs to the
+ * new owner, in which case the slot is emptied instead. Either way the new
+ * owner and the tag land in the slot. Without a priority the slot is simply
+ * taken over.
+
+ * The return value is the low byte written over whatever the last load or
+ * callee left in the return register, so three of the five paths return
+ * register residue: the entry
+ * value on the no-node path, the released object on the release paths, and the
+ * record pointer on the emptying path. */
+typedef struct {
+    uint8_t unknown_0x00[4];
+    uint32_t object_0x04;            /* +0x04 the object carrying the record */
+} NodeD2200;
+typedef struct {
+    uint8_t unknown_0x00[0x40];
+    uint32_t record_0x40;            /* +0x40 */
+} ObjectD2200;
+typedef struct {
+    uint8_t unknown_0x00[8];
+    int8_t priority_0x08;            /* +0x08 signed */
+} RecordD2200;
+typedef struct {
+    uint32_t node_0x00;              /* +0x00 */
+    uint8_t unknown_0x04[4];
+    uint32_t owner_0x08;             /* +0x08 */
+    uint32_t tag_0x0C;               /* +0x0C */
+} SlotD2200;
+_Static_assert(offsetof(NodeD2200, object_0x04) == 0x04, "NodeD2200 layout");
+_Static_assert(offsetof(ObjectD2200, record_0x40) == 0x40, "ObjectD2200 layout");
+_Static_assert(offsetof(RecordD2200, priority_0x08) == 0x08, "RecordD2200 layout");
+_Static_assert(offsetof(SlotD2200, owner_0x08) == 0x08, "SlotD2200 layout");
+_Static_assert(offsetof(SlotD2200, tag_0x0C) == 0x0C, "SlotD2200 layout");
+
+/* the record the priority is read from lives at object+0x40 of the node's
+ * object; the two null guards and their return-register consequences live at
+ * the call site, since the original zeroes the register only on the second
+ * one */
+
+static uint32_t slot_take_or_release(uint32_t self, uint32_t want_rec, uint32_t owner,
+                                     uint32_t entry_return)
+{
+    SlotD2200 *slot = GUEST(SlotD2200, self);
+    const uint32_t node = slot->node_0x00;
+    if (node == 0) {
+        /* no node at all: the return register is still the caller's */
+        slot->owner_0x08 = owner;
+        slot->tag_0x0C = want_rec;
+        return (entry_return & ~0xFFu) | 1u;
+    }
+    const uint32_t object_va = GUEST(const NodeD2200, node)->object_0x04;
+    if (object_va == 0) {
+        /* the load of the object zeroed the return register before the branch */
+        slot->owner_0x08 = owner;
+        slot->tag_0x0C = want_rec;
+        return 1u;
+    }
+    const uint32_t record = GUEST(const ObjectD2200, object_va)->record_0x40;
+    const uint32_t rec_va = record;
+    const int8_t want = GUEST(const RecordD2200, want_rec)->priority_0x08;
+    const int8_t have = GUEST(const RecordD2200, rec_va)->priority_0x08;
+    if (want > have) {
+        /* the current owner is released */
+        const uint32_t released = guest_call(0x000CFCE0u, owner, 0u, 0u, NULL);
+        return released & ~0xFFu;
+    }
+    if (node != owner) {
+        const uint32_t released = guest_call(0x000CFCE0u, node, 0u, 0u, NULL);
+        slot->owner_0x08 = owner;
+        slot->tag_0x0C = want_rec;
+        return (released & ~0xFFu) | 1u;
+    }
+    /* already ours: empty the slot, and the return register keeps the record pointer */
+    slot->owner_0x08 = owner;
+    slot->tag_0x0C = want_rec;
+    slot->node_0x00 = 0;
+    return (record & ~0xFFu) | 1u;
+}
+
+void objects_glue_slot_take_or_release(void)
+{
+    const uint32_t eax_in = g_eax;
+    g_eax = slot_take_or_release(g_ecx, guest_arg(0), guest_arg(1), eax_in);
+    guest_return(8);
+}
+
+int objects_writes_slot_take_or_release(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t want_rec = guest_arg(0);
+    const uint32_t owner = guest_arg(1);
+    const uint32_t node = GUEST_U32(self);
+    int n = add_write_range(out, max, 0, self + 0x08u, 4u);
+    n = add_write_range(out, max, n, self + 0x0Cu, 4u);
+    n = add_write_range(out, max, n, self, 4u);
+    /* flags_46_update on whichever handle is released */
+    const uint32_t own_obj = GUEST_U32(owner + 4u);
+    n = add_write_range(out, max, n, own_obj + 0x46u, 2u);
+    if (node != 0) {
+        const uint32_t node_obj = GUEST_U32(node + 4u);
+        n = add_write_range(out, max, n, node_obj + 0x46u, 2u);
+    }
+    (void)want_rec;
+    return n;
+}
+
+/* 0x00181490: construct a buffered object.
+
+ * Registers an SEH frame (handler 0x001AD1F8) around the construction, sets
+ * state to 1, zeroes the buffer pair and the field at +0x14, stores the
+ * vtable, and hands the inline buffer — self aligned up past +0x2F — with its
+ * size 0x4000 to set_8_c, which lands them at +0x08/+0x0C. The SEH frame
+ * lives entirely in the frame below entry esp and restores the chain before
+ * returning, so its only visible trace is the chain value passing through.
+ * Returns self. */
+typedef struct {
+    uint32_t vtable_0x00;
+    uint32_t state_0x04;
+    uint32_t buf_0x08;
+    uint32_t size_0x0C;
+    uint32_t field_0x10;
+    int32_t field_0x14;
+} Buffered181490;
+_Static_assert(sizeof(Buffered181490) == 0x18, "Buffered181490 size");
+
+#define BUFFERED_VTABLE_181490 0x0023D7B8u
+#define BUFFERED_HANDLER_181490 0x001AD1F8u
+#define BUFFERED_SIZE_181490 0x4000u
+
+static uint32_t construct_buffered_object(uint32_t self)
+{
+    Buffered181490 *o = GUEST(Buffered181490, self);
+    o->state_0x04 = 1;
+    o->buf_0x08 = 0;
+    o->size_0x0C = 0;
+    o->field_0x10 = 0;
+    o->field_0x14 = -1;
+    const uint32_t buf = (self + 0x2Fu) & ~0xFu;
+    o->vtable_0x00 = BUFFERED_VTABLE_181490;
+    const uint32_t args[2] = { buf, BUFFERED_SIZE_181490 };
+    guest_call(0x000B8CE0u, self, 0u, 2, args);
+    return self;
+}
+
+extern __thread uint32_t g_fs_base;   /* the guest SEH chain head (recomp runtime) */
+
+void objects_glue_construct_buffered_object(void)
+{
+    const uint32_t esp0 = g_esp;
+    const uint32_t self = g_ecx;
+    /* the SEH registration, slot for slot, exactly where the original put it */
+    GUEST_U32(esp0 - 0x04u) = 0xFFFFFFFFu;
+    GUEST_U32(esp0 - 0x08u) = BUFFERED_HANDLER_181490;
+    GUEST_U32(esp0 - 0x0Cu) = g_fs_base;
+    g_fs_base = esp0 - 0x0Cu;
+    GUEST_U32(esp0 - 0x10u) = self;
+    GUEST_U32(esp0 - 0x14u) = self;
+    GUEST_U32(esp0 - 0x04u) = 0u;
+
+    /* the callee's args go below the SEH frame, as the original's pushes put
+     * them: guest_call_raw writes at g_esp, and at entry esp it would land on
+     * the saved chain slot */
+    g_esp = esp0 - 0x18u;
+    g_eax = construct_buffered_object(self);
+    g_esp = esp0;
+
+    /* the callee's ret 8 leaves the saved chain at [esp+8] of the epilogue */
+    g_fs_base = GUEST_U32(esp0 - 0x0Cu);
+    guest_return(0);
+}
+
+int objects_writes_construct_buffered_object(GuestRange *out, int max)
+{
+    if (max < 1) return 0;
+    out[0].va = g_ecx;
+    out[0].len = 0x18;
+    return 1;
+}
