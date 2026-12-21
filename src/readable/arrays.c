@@ -2931,3 +2931,89 @@ int arrays_writes_erase_record_gap(GuestRange *out, int max)
     (void)n1;
     return k;
 }
+
+/* 0x000675D0: open a gap of n1 = (arg0 - arg1)/64 records in self's
+ * inline 64-byte record array (count at +0, records from self+4):
+ * arg1 is the insertion pointer, q = (data + count*64 - arg1)/64 records
+ * below the end, so records [count-q .. count-1] shift up by n1. The
+ * original splits the backward copy into a 4-times-unrolled loop over
+ * floor(n1/4) groups, a remainder loop for n1 mod 4 records, and a final
+ * loop for the remaining q-n1 records; the two arg slots are parked with
+ * q-n1 and n1. thiscall, 2 stack args; ret 8; eax = new count when no
+ * gap is opened, self otherwise. */
+typedef struct { uint32_t w_0x00[16]; } Rec64_675D0;
+static void shift_gap64(uint32_t data, int32_t src_idx, int32_t gap,
+                        int32_t n, int check_null)
+{
+    uint32_t src = data + (uint32_t)src_idx * 64u;
+    uint32_t dst = data + (uint32_t)(src_idx + gap) * 64u;
+    int32_t i;
+    for (i = 0; i < n; i++) {
+        if (!check_null || dst != 0u) {
+            const Rec64_675D0 *s = GUEST(const Rec64_675D0, src);
+            Rec64_675D0 *d = GUEST(Rec64_675D0, dst);
+            int w;
+            for (w = 0; w < 16; w++)
+                d->w_0x00[w] = s->w_0x00[w];
+        }
+        src -= 64u;
+        dst -= 64u;
+    }
+}
+static uint32_t insert_record_gap64(uint32_t self, uint32_t slot4, uint32_t slot8)
+{
+    int32_t count = (int32_t)GUEST_U32(self);
+    const uint32_t data = self + 4u;
+    const uint32_t arg0 = GUEST_U32(slot4);
+    const uint32_t arg1 = GUEST_U32(slot8);
+    const int32_t n1 = (int32_t)(arg0 - arg1) >> 6;
+    const int32_t q = (int32_t)(data + (uint32_t)count * 64u - arg1) >> 6;
+    int32_t tail, groups = 0, idx;
+    if (q > 0) {
+        *GUEST(int32_t, slot4) = q - n1;
+        *GUEST(int32_t, slot8) = n1;
+        tail = n1;
+    } else {
+        *GUEST(int32_t, slot4) = 0;
+        *GUEST(int32_t, slot8) = 0;
+        tail = 0;
+    }
+    idx = count - 1;
+    if (tail >= 4) {
+        groups = ((tail - 4) >> 2) + 1;
+        shift_gap64(data, idx, n1, groups * 4, 1);
+        idx -= groups * 4;
+    }
+    if (tail - groups * 4 > 0) {
+        shift_gap64(data, idx, n1, tail - groups * 4, 1);
+        idx -= tail - groups * 4;
+    }
+    count += n1;
+    *GUEST(int32_t, self) = count;
+    if (tail <= 0)
+        return (uint32_t)count;
+    if (q - n1 > 0)
+        shift_gap64(data, idx, n1, q - n1, 0);
+    return self;
+}
+void arrays_glue_insert_record_gap64(void)
+{
+    g_eax = insert_record_gap64(g_ecx, g_esp + 4u, g_esp + 8u);
+    guest_return(8);
+}
+int arrays_writes_insert_record_gap64(GuestRange *out, int max)
+{
+    const int32_t count = (int32_t)GUEST_U32(g_ecx);
+    const uint32_t data = g_ecx + 4u;
+    const uint32_t arg0 = guest_arg(0);
+    const uint32_t arg1 = guest_arg(1);
+    const int32_t n1 = (int32_t)(arg0 - arg1) >> 6;
+    const int32_t q = (int32_t)(data + (uint32_t)count * 64u - arg1) >> 6;
+    int k = add_write_range(out, max, 0, g_ecx, 4u);
+    k = add_write_range(out, max, k, g_esp + 4u, 4u);
+    k = add_write_range(out, max, k, g_esp + 8u, 4u);
+    if (q > 0 && q + n1 > 0)
+        k = add_write_range(out, max, k, data + (uint32_t)(count - q) * 64u,
+                            (uint32_t)(q + n1) * 64u);
+    return k;
+}

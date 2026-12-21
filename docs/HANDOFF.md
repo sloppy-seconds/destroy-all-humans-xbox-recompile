@@ -197,6 +197,17 @@ nothing from `/var/tmp` committed.
   a `GUEST(...)` address argument fires R1 offsets — precompute the address
   into a variable first. Easy head now exhausted; next value is porting
   675D0 to unlock 680E0.
+- **Batch 38 (2026-12-21): 675D0 insert_record_gap64 — the 680E0 unlock.**
+  The 64-byte-record sibling of 8A970 (unrolled ×4 + remainder + tail loop,
+  counters parked in the arg slots). No farm route reached it: its callers
+  are vtable-reached and the one farm path (680E0) needs a non-empty
+  sub-array. **Unlocked with a Lua eval chunk**: `instance
+  .SetDirectedSpawnLevel(1, {{...}})` (the farm's own directed-spawn
+  binding, 6A260 → 69A70 → 675D0) — new route `farm_dspawn` (txt symlink +
+  .eval + tools/routes/lua/directed_spawn_level.lua). 2 replay cases pass,
+  live 2 calls 0 mismatches, grade R3?. Lua 4.0 gotcha: no pcall — a chunk
+  that errors dies silently (status=1 syntax / 3 runtime, no message).
+  680E0 is now unblocked: its callee 675D0 is readable.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
   5FF10 (refresh_selection, two callee calls + kind-pick), 9E0D0
