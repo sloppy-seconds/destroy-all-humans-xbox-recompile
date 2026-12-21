@@ -4308,3 +4308,208 @@ int objects_writes_scatter_copy(GuestRange *out, int max)
     n = add_write_range(out, max, n, dst + 0xECu, 0xCu);
     return add_write_range(out, max, n, dst + 0x104u, 0xCu);
 }
+
+/* 0x00089A20: construct a 0x3C-byte object: the base constructor runs
+ * first, then the class word 0x22EB5C overwrites +0, the fields at
+ * +8..+0x18 clear, and the embedded block at +0x1C gets its back-pointer
+ * (+0x38 := &block) and a count of 1 with six zero dwords. */
+typedef struct {
+    uint32_t class_0x00;
+    uint32_t link_0x04;
+    uint32_t z_0x08;
+    uint32_t z_0x0C;
+    uint32_t z_0x10;
+    uint8_t  b_0x14;
+    uint8_t  pad_0x15[3];
+    uint32_t z_0x18;
+    uint32_t blk_0x1C[7];
+    uint32_t back_0x38;
+} Obj89A20;
+_Static_assert(offsetof(Obj89A20, blk_0x1C) == 0x1C, "Obj89A20");
+_Static_assert(offsetof(Obj89A20, back_0x38) == 0x38, "Obj89A20");
+
+static void construct_record_object(uint32_t self)
+{
+    Obj89A20 *p = GUEST(Obj89A20, self);
+    int i;
+    p->class_0x00 = 0x0022EB5Cu;
+    p->z_0x08 = 0u;
+    p->z_0x0C = 0u;
+    p->z_0x10 = 0u;
+    p->b_0x14 = 0u;
+    p->z_0x18 = 0u;
+    p->back_0x38 = self + offsetof(Obj89A20, blk_0x1C);
+    p->blk_0x1C[0] = 1u;
+    for (i = 1; i <= 6; i++)
+        p->blk_0x1C[i] = 0u;
+}
+void objects_glue_construct_record_object(void)
+{
+    const uint32_t self = g_ecx;   /* the callee may clobber ecx */
+    guest_call_raw(0x000899E0u, self, 0u, 0u, 0);
+    construct_record_object(self);
+    g_eax = self;
+    guest_return(0);
+}
+int objects_writes_construct_record_object(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x3Cu);
+}
+
+/* 0x000D36C0: build a 64-entry array: run the pending constructor on each
+ * 0x90-byte slot, then the stride-0x50 fill (fill float before each zero
+ * dword from +0x2440), then -1 marks at +0x3804/+0x3808 and a zero byte
+ * at +0x3800. eax = self. */
+typedef struct {
+    float    fill_0x00;
+    uint32_t zero_0x04;
+    uint8_t  unknown_0x08[0x48];
+} SlotD36C0;
+_Static_assert(sizeof(SlotD36C0) == 0x50, "SlotD36C0");
+
+typedef struct {
+    uint8_t   unknown_0x00[0x2440];
+    SlotD36C0 slots_0x2440[64];
+} BodyD36C0;
+_Static_assert(offsetof(BodyD36C0, slots_0x2440) == 0x2440, "BodyD36C0");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x3800];
+    uint8_t  flag_0x3800;
+    uint8_t  unknown_3801[3];
+    uint32_t mark_0x3804;
+    uint32_t mark_0x3808;
+} TailD36C0;
+_Static_assert(offsetof(TailD36C0, mark_0x3804) == 0x3804, "TailD36C0");
+
+static void fill_pending_array_tail(uint32_t self)
+{
+    const float fill = *GUEST(const float, 0x002262E8u);
+    BodyD36C0 *b = GUEST(BodyD36C0, self);
+    TailD36C0 *t = GUEST(TailD36C0, self);
+    int i;
+    for (i = 0; i < 0x40; i++) {
+        b->slots_0x2440[i].fill_0x00 = fill;
+        b->slots_0x2440[i].zero_0x04 = 0u;
+    }
+    t->flag_0x3800 = 0u;
+    t->mark_0x3804 = 0xFFFFFFFFu;
+    t->mark_0x3808 = 0xFFFFFFFFu;
+}
+void objects_glue_construct_pending_array(void)
+{
+    const uint32_t self = g_ecx;
+    int i;
+    for (i = 0; i < 0x40; i++)
+        guest_call_raw(0x000D3C80u, self + (uint32_t)i * 0x90u, 0u, 0u, 0);
+    fill_pending_array_tail(self);
+    g_eax = self;
+    guest_return(0);
+}
+int objects_writes_construct_pending_array(GuestRange *out, int max)
+{
+    int n = 0;
+    int i;
+    for (i = 0; i < 0x40; i++)
+        n = add_write_range(out, max, n, g_ecx + (uint32_t)i * 0x90u, 0x81u);
+    n = add_write_range(out, max, n, g_ecx + 0x2440u, 0x1404u);
+    return add_write_range(out, max, n, g_ecx + 0x3800u, 1u);
+}
+
+/* 0x000E9DD0: construct a 0x27C-byte object: class word 0x234BF0, a
+ * zeroed field set, the sub-block at +0x200 handed to the range
+ * initialiser, and two floats from the global block. eax = self. */
+typedef struct {
+    uint8_t  unknown_0x00[0xD4];
+    uint32_t z_0xD4;
+    uint8_t  b_0xD8;
+    uint8_t  b_0xD9;
+    uint8_t  unknown_0xDA[0x12];
+    uint32_t z_0xEC;
+    uint32_t z_0xF0;
+    uint8_t  unknown_0xF4[0xF8];
+    float    f_0x1EC;
+    float    f_0x1F0;
+    uint32_t z_0x1F4;
+    uint8_t  unknown_0x1F8[0x28];
+    uint8_t  b_0x220;
+    uint8_t  unknown_0x221[0x57];
+    uint32_t z_0x278;
+} TailE9DD0;
+_Static_assert(offsetof(TailE9DD0, z_0x278) == 0x278, "TailE9DD0");
+
+static void construct_range_object_tail(uint32_t self)
+{
+    const float k = *GUEST(const float, 0x00229940u);
+    TailE9DD0 *t = GUEST(TailE9DD0, self);
+    t->b_0x220 = 0u;
+    t->z_0x278 = 0u;
+    t->z_0xD4 = 0u;
+    t->z_0x1F4 = 0u;
+    t->z_0xF0 = 0u;
+    t->z_0xEC = 0u;
+    t->b_0xD8 = 0u;
+    t->b_0xD9 = 0u;
+    t->f_0x1EC = k;
+    t->f_0x1F0 = k;
+}
+void objects_glue_construct_range_object(void)
+{
+    const uint32_t self = g_ecx;
+    *GUEST(uint32_t, self) = 0x00234BF0u;
+    *GUEST(uint32_t, self + 0xD0u) = 0u;
+    guest_call_raw(0x000D8380u, self + 0x200u, 0u, 0u, 0);
+    construct_range_object_tail(self);
+    g_eax = self;
+    guest_return(0);
+}
+int objects_writes_construct_range_object(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 4u);
+    n = add_write_range(out, max, n, g_ecx + 0xD0u, 0xAu);
+    n = add_write_range(out, max, n, g_ecx + 0xECu, 8u);
+    n = add_write_range(out, max, n, g_ecx + 0x1ECu, 0xCu);
+    n = add_write_range(out, max, n, g_ecx + 0x200u, 0x18u);
+    n = add_write_range(out, max, n, g_ecx + 0x220u, 1u);
+    return add_write_range(out, max, n, g_ecx + 0x278u, 4u);
+}
+
+/* 0x000AF5B0: build a 40-entry array of 0x110-byte elements from +0x10:
+ * run the constructor on each, then write each element's address into
+ * the pointer table at +0x2A80, and 0x28 at +0x2B20. Returns self. */
+typedef struct {
+    uint8_t  unknown_0x00[0x2A80];
+    uint32_t tbl_0x2A80[40];
+    uint32_t count_0x2B20;
+} TableAF5B0;
+_Static_assert(offsetof(TableAF5B0, count_0x2B20) == 0x2B20, "TableAF5B0");
+
+static void fill_ptr_table(uint32_t self)
+{
+    TableAF5B0 *t = GUEST(TableAF5B0, self);
+    int i;
+    for (i = 0; i < 0x28; i++)
+        t->tbl_0x2A80[i] = self + (uint32_t)i * 0x110u;
+    t->count_0x2B20 = 0x28u;
+}
+void objects_glue_construct_ptr_array_af5b0(void)
+{
+    const uint32_t self = g_ecx;
+    int i;
+    for (i = 0; i < 0x28; i++)
+        guest_call_raw(0x000E2300u, self + 0x10u + (uint32_t)i * 0x110u, 0u, 0u, 0);
+    fill_ptr_table(self);
+    g_eax = self;
+    guest_return(0);
+}
+int objects_writes_construct_ptr_array_af5b0(GuestRange *out, int max)
+{
+    int n = 0;
+    int i;
+    for (i = 0; i < 0x28; i++) {
+        n = add_write_range(out, max, n, g_ecx + 0x10u + (uint32_t)i * 0x110u, 0x50u);
+        n = add_write_range(out, max, n, g_ecx + 0xE0u + (uint32_t)i * 0x110u, 0x14u);
+    }
+    n = add_write_range(out, max, n, g_ecx + 0x2A80u, 0xA0u);
+    return add_write_range(out, max, n, g_ecx + 0x2B20u, 4u);
+}

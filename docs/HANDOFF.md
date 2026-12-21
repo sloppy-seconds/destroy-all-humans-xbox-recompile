@@ -164,6 +164,13 @@ nothing from `/var/tmp` committed.
   does NOT set eax — immediate-store setters are RET_VOID (the replay's
   eax diff caught all four at once). A raw `self + 0x38u` read grades R1 —
   even a one-field getter needs a padded struct.**
+- **Batch 34-35 (2026-12-21): constructor arrays. A callee's write spans are
+  relative to the ELEMENT (self+0x10+i*stride+field), not self+i*stride —
+  an off-by-element-base undeclared write shows as "N words outside".
+  The pointer-table loop's first entry was `self`, not `self+0x10` — trace
+  the loop init register, don't assume it matches the ctor loop. R2 name
+  fires on address-like tokens (d36c0) and R2 machine_words on `eax` in
+  comments; callees clobber ecx — capture self before guest_call_raw.**
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
