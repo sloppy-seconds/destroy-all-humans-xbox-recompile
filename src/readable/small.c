@@ -4438,3 +4438,189 @@ void small_glue_set_class_240120(void)
     set_class_240120(g_ecx);
     guest_return(0);
 }
+
+/* ---- small setters (easy batch 34) ---- */
+
+/* 0x00082570/80/90: store the argument into self+0x60/0x64/0x68. */
+static void set_field_60_64_68(uint32_t self, uint32_t off, uint32_t v)
+{
+    *GUEST(uint32_t, self + off) = v;
+}
+static uint32_t set_field_60(uint32_t self, uint32_t v)
+{
+    set_field_60_64_68(self, 0x60u, v);
+    return v;
+}
+static uint32_t set_field_64(uint32_t self, uint32_t v)
+{
+    set_field_60_64_68(self, 0x64u, v);
+    return v;
+}
+static uint32_t set_field_68(uint32_t self, uint32_t v)
+{
+    set_field_60_64_68(self, 0x68u, v);
+    return v;
+}
+void small_glue_set_field_60(void)
+{
+    g_eax = set_field_60(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+void small_glue_set_field_64(void)
+{
+    g_eax = set_field_64(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+void small_glue_set_field_68(void)
+{
+    g_eax = set_field_68(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+int small_writes_field_60(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 0x60u, 4u);
+}
+int small_writes_field_64(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 0x64u, 4u);
+}
+int small_writes_field_68(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 0x68u, 4u);
+}
+
+/* 0x000BBD10: stamp the class word 0x230C9C into self[0] and self[+8]. */
+typedef struct {
+    uint32_t class_0x00;
+    uint8_t  unknown_0x04[4];
+    uint32_t class_0x08;
+} PairBBD10;
+_Static_assert(offsetof(PairBBD10, class_0x08) == 8, "PairBBD10");
+
+static void stamp_class_pair(uint32_t self)
+{
+    PairBBD10 *p = GUEST(PairBBD10, self);
+    p->class_0x08 = 0x00230C9Cu;
+    p->class_0x00 = 0x00230C9Cu;
+}
+void small_glue_stamp_class_pair(void)
+{
+    stamp_class_pair(g_ecx);
+    guest_return(0);
+}
+int small_writes_self_0_8(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0xCu);
+}
+
+/* 0x000DB940: set the byte at +0x30 of the object referenced by self+0x4B4. */
+typedef struct {
+    uint8_t  unknown_0x00[0x4B4];
+    uint32_t ref_0x4B4;
+} Ref4B4DB940;
+_Static_assert(offsetof(Ref4B4DB940, ref_0x4B4) == 0x4B4, "Ref4B4DB940");
+
+typedef struct {
+    uint8_t unknown_0x00[0x30];
+    uint8_t flag_0x30;
+} Flag30DB940;
+_Static_assert(offsetof(Flag30DB940, flag_0x30) == 0x30, "Flag30DB940");
+
+static uint32_t set_ref_flag_db940(uint32_t self)
+{
+    const uint32_t ref = GUEST(const Ref4B4DB940, self)->ref_0x4B4;
+    GUEST(Flag30DB940, ref)->flag_0x30 = 1u;
+    return ref;
+}
+void small_glue_set_ref_flag_db940(void)
+{
+    g_eax = set_ref_flag_db940(g_ecx);
+    guest_return(0);
+}
+int small_writes_ref_flag_db940(GuestRange *out, int max)
+{
+    const uint32_t ref = GUEST(const Ref4B4DB940, g_ecx)->ref_0x4B4;
+    return add_write_range(out, max, 0, ref + 0x30u, 1u);
+}
+
+/* 0x00122C50: publish the float argument into the global at 0x2591A8. */
+static void set_global_f_2591a8(float v)
+{
+    *GUEST(float, 0x002591A8u) = v;
+}
+void small_glue_set_global_f_2591a8(void)
+{
+    set_global_f_2591a8(*GUEST(const float, g_esp + 4u));
+    guest_return(4);
+}
+int small_writes_global_f_2591a8(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, 0x002591A8u, 4u);
+}
+
+/* 0x001AA1D0: construct self from the object at arg0: class words, a
+ * live flag, and a copy of arg0's first dword. */
+typedef struct {
+    uint32_t vtable_0x00;
+    uint8_t  unknown_0x04[2];
+    uint16_t live_0x06;
+    uint32_t class_0x08;      /* 0x230588 then overwritten with 0x2406D0 */
+    uint8_t  unknown_0x0C[0x14 - 0x0C];
+    uint32_t src_0x14;
+} Construct1AA1D0;
+_Static_assert(offsetof(Construct1AA1D0, live_0x06) == 6, "Construct1AA1D0");
+_Static_assert(offsetof(Construct1AA1D0, class_0x08) == 8, "Construct1AA1D0");
+_Static_assert(offsetof(Construct1AA1D0, src_0x14) == 0x14, "Construct1AA1D0");
+
+static uint32_t construct_1aa1d0(uint32_t self, uint32_t arg)
+{
+    Construct1AA1D0 *p = GUEST(Construct1AA1D0, self);
+    p->live_0x06 = 1u;
+    p->vtable_0x00 = 0x002406E0u;
+    p->class_0x08 = 0x002406D0u;
+    p->src_0x14 = GUEST_U32(arg);
+    return self;
+}
+void small_glue_construct_1aa1d0(void)
+{
+    g_eax = construct_1aa1d0(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+int small_writes_construct_1aa1d0(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x18u);
+}
+
+/* 0x001A4210: construct self: class word, arg0 link, and the four scale
+ * floats (two constants from the global float block). */
+typedef struct {
+    uint32_t class_0x00;
+    uint32_t link_0x04;
+    float    scale_0x08;
+    float    scale_0x0C;
+    float    scale_0x10;
+    float    one_0x14;
+} Construct1A4210;
+_Static_assert(offsetof(Construct1A4210, one_0x14) == 0x14, "Construct1A4210");
+
+static uint32_t construct_1a4210(uint32_t self, uint32_t arg)
+{
+    Construct1A4210 *p = GUEST(Construct1A4210, self);
+    const float k = *GUEST(const float, 0x00225C3Cu);
+    p->class_0x00 = 0x00240120u;
+    p->link_0x04 = arg;
+    p->scale_0x08 = k;
+    p->scale_0x0C = k;
+    p->scale_0x10 = k;
+    p->one_0x14 = *GUEST(const float, 0x00225C28u);
+    return self;
+}
+void small_glue_construct_1a4210(void)
+{
+    g_eax = construct_1a4210(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+int small_writes_construct_1a4210(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x18u);
+}

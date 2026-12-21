@@ -80,6 +80,17 @@ void sub_00181460(void); void small_glue_set_class_23d78c(void);
 void sub_001A4250(void); void small_glue_set_class_240120(void);
 int small_writes_class_word(GuestRange *, int); int small_writes_global_285d18(GuestRange *, int);
 int small_writes_global_285da4(GuestRange *, int);
+void sub_00082570(void); void small_glue_set_field_60(void);
+void sub_00082580(void); void small_glue_set_field_64(void);
+void sub_00082590(void); void small_glue_set_field_68(void);
+void sub_000BBD10(void); void small_glue_stamp_class_pair(void);
+void sub_000DB940(void); void small_glue_set_ref_flag_db940(void);
+void sub_00122C50(void); void small_glue_set_global_f_2591a8(void);
+void sub_001AA1D0(void); void small_glue_construct_1aa1d0(void);
+void sub_001A4210(void); void small_glue_construct_1a4210(void);
+int small_writes_field_60(GuestRange *, int); int small_writes_field_64(GuestRange *, int); int small_writes_field_68(GuestRange *, int); int small_writes_self_0_8(GuestRange *, int);
+int small_writes_ref_flag_db940(GuestRange *, int); int small_writes_global_f_2591a8(GuestRange *, int);
+int small_writes_construct_1aa1d0(GuestRange *, int); int small_writes_construct_1a4210(GuestRange *, int);
 void sub_000EC3E0(void); void small_glue_quantize_pair(void); int small_writes_quantize_pair(GuestRange *, int);
 void sub_00050F30(void); void objects_glue_reset_state(void); int objects_writes_reset_state(GuestRange *, int);
 void sub_001AA960(void); void geometry_glue_unit_orthogonal_check(void); int geometry_writes_unit_orthogonal_check(GuestRange *, int);
@@ -2565,6 +2576,14 @@ static const ReadableRoutine k_routines[] = {
     { 0x000FBCA0u, "clear_global_285da4", sub_000FBCA0, small_glue_clear_global_285da4, RET_VOID, small_writes_global_285da4 },
     { 0x00181460u, "set_class_23d78c", sub_00181460, small_glue_set_class_23d78c, RET_VOID, small_writes_class_word },
     { 0x001A4250u, "set_class_240120", sub_001A4250, small_glue_set_class_240120, RET_VOID, small_writes_class_word },
+    { 0x00082570u, "set_field_60", sub_00082570, small_glue_set_field_60, RET_INT, small_writes_field_60 },
+    { 0x00082580u, "set_field_64", sub_00082580, small_glue_set_field_64, RET_INT, small_writes_field_64 },
+    { 0x00082590u, "set_field_68", sub_00082590, small_glue_set_field_68, RET_INT, small_writes_field_68 },
+    { 0x000BBD10u, "stamp_class_pair", sub_000BBD10, small_glue_stamp_class_pair, RET_VOID, small_writes_self_0_8 },
+    { 0x000DB940u, "set_ref_flag_db940", sub_000DB940, small_glue_set_ref_flag_db940, RET_INT, small_writes_ref_flag_db940 },
+    { 0x00122C50u, "set_global_f_2591a8", sub_00122C50, small_glue_set_global_f_2591a8, RET_VOID, small_writes_global_f_2591a8 },
+    { 0x001AA1D0u, "construct_1aa1d0", sub_001AA1D0, small_glue_construct_1aa1d0, RET_INT, small_writes_construct_1aa1d0 },
+    { 0x001A4210u, "construct_1a4210", sub_001A4210, small_glue_construct_1a4210, RET_INT, small_writes_construct_1a4210 },
     { 0x000EC3E0u, "quantize_pair", sub_000EC3E0, small_glue_quantize_pair, RET_INT, small_writes_quantize_pair },
     { 0x0005BEB0u, "spring_step", sub_0005BEB0, objects_glue_spring_step, RET_VOID, objects_writes_spring },
     { 0x000B8B30u, "vec4_transform_point_sse", sub_000B8B30, matrix_glue_vec4_transform_point_sse, RET_INT, matrix_writes_vec4 },
