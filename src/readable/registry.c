@@ -91,6 +91,8 @@ void sub_001A4210(void); void small_glue_construct_1a4210(void);
 int small_writes_field_60(GuestRange *, int); int small_writes_field_64(GuestRange *, int); int small_writes_field_68(GuestRange *, int); int small_writes_self_0_8(GuestRange *, int);
 int small_writes_ref_flag_db940(GuestRange *, int); int small_writes_global_f_2591a8(GuestRange *, int);
 int small_writes_construct_1aa1d0(GuestRange *, int); int small_writes_construct_1a4210(GuestRange *, int);
+void sub_000D3290(void); void small_glue_fill_stride_slots(void); int small_writes_fill_stride_slots(GuestRange *, int);
+void sub_0010DC80(void); void small_glue_vertex_total(void);
 void sub_000EC3E0(void); void small_glue_quantize_pair(void); int small_writes_quantize_pair(GuestRange *, int);
 void sub_00050F30(void); void objects_glue_reset_state(void); int objects_writes_reset_state(GuestRange *, int);
 void sub_001AA960(void); void geometry_glue_unit_orthogonal_check(void); int geometry_writes_unit_orthogonal_check(GuestRange *, int);
@@ -2584,6 +2586,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x00122C50u, "set_global_f_2591a8", sub_00122C50, small_glue_set_global_f_2591a8, RET_VOID, small_writes_global_f_2591a8 },
     { 0x001AA1D0u, "construct_1aa1d0", sub_001AA1D0, small_glue_construct_1aa1d0, RET_INT, small_writes_construct_1aa1d0 },
     { 0x001A4210u, "construct_1a4210", sub_001A4210, small_glue_construct_1a4210, RET_INT, small_writes_construct_1a4210 },
+    { 0x000D3290u, "fill_stride_slots", sub_000D3290, small_glue_fill_stride_slots, RET_INT, small_writes_fill_stride_slots },
+    { 0x0010DC80u, "vertex_total", sub_0010DC80, small_glue_vertex_total, RET_INT, leaves_writes_none },
     { 0x000EC3E0u, "quantize_pair", sub_000EC3E0, small_glue_quantize_pair, RET_INT, small_writes_quantize_pair },
     { 0x0005BEB0u, "spring_step", sub_0005BEB0, objects_glue_spring_step, RET_VOID, objects_writes_spring },
     { 0x000B8B30u, "vec4_transform_point_sse", sub_000B8B30, matrix_glue_vec4_transform_point_sse, RET_INT, matrix_writes_vec4 },

@@ -4624,3 +4624,80 @@ int small_writes_construct_1a4210(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, 0x18u);
 }
+
+/* 0x000D3290: fill self's 64 stride-0x50 slots from +0x2440: each slot's
+ * head gets 0 and the dword before it the fill float; then -1 into the
+ * two dwords at +0x3804/+0x3808. eax = -1. */
+#define D3290_FILL_VA 0x002262E8u
+
+typedef struct {
+    float    fill_0x00;
+    uint32_t zero_0x04;
+    uint8_t  unknown_0x08[0x48];
+} SlotD3290;
+_Static_assert(sizeof(SlotD3290) == 0x50, "SlotD3290");
+
+typedef struct {
+    uint8_t   unknown_0x00[0x2440];
+    SlotD3290 slots_0x2440[64];
+} BodyD3290;
+_Static_assert(offsetof(BodyD3290, slots_0x2440) == 0x2440, "BodyD3290");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x3804];
+    uint32_t mark_0x3804;
+    uint32_t mark_0x3808;
+} TailD3290;
+_Static_assert(offsetof(TailD3290, mark_0x3804) == 0x3804, "TailD3290");
+
+static uint32_t fill_stride_slots(uint32_t self)
+{
+    const float fill = *GUEST(const float, D3290_FILL_VA);
+    BodyD3290 *b = GUEST(BodyD3290, self);
+    TailD3290 *t = GUEST(TailD3290, self);
+    int i;
+    for (i = 0; i < 0x40; i++) {
+        b->slots_0x2440[i].fill_0x00 = fill;
+        b->slots_0x2440[i].zero_0x04 = 0u;
+    }
+    t->mark_0x3804 = 0xFFFFFFFFu;
+    t->mark_0x3808 = 0xFFFFFFFFu;
+    return 0xFFFFFFFFu;
+}
+void small_glue_fill_stride_slots(void)
+{
+    g_eax = fill_stride_slots(g_ecx);
+    guest_return(0);
+}
+int small_writes_fill_stride_slots(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + 0x2440u, 0x1404u);
+    return add_write_range(out, max, n, g_ecx + 0x3804u, 8u);
+}
+
+/* 0x0010DC80: total vertex size: when bit 2 of the top byte of [self] is
+ * set, the callee's per-vertex size plus the dword at self+4; else 0. */
+typedef struct {
+    uint32_t flags_0x00;
+    uint32_t extra_0x04;
+} VertexHdr10DC80;
+
+static uint32_t vertex_flag_10dc80(uint32_t self)
+{
+    return (GUEST(const VertexHdr10DC80, self)->flags_0x00 >> 8) & 2u;
+}
+static uint32_t vertex_total_10dc80(uint32_t self, uint32_t size)
+{
+    return size + GUEST(const VertexHdr10DC80, self)->extra_0x04;
+}
+void small_glue_vertex_total(void)
+{
+    if (!vertex_flag_10dc80(g_ecx)) {
+        g_eax = 0u;
+    } else {
+        const uint32_t self = g_ecx;   /* the callee may clobber ecx */
+        guest_call_raw(0x0010DA70u, self, 0u, 0u, 0);
+        g_eax = vertex_total_10dc80(self, g_eax);
+    }
+    guest_return(0);
+}
