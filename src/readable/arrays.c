@@ -3017,3 +3017,127 @@ int arrays_writes_insert_record_gap64(GuestRange *out, int max)
                             (uint32_t)(q + n1) * 64u);
     return k;
 }
+
+/* 0x000680E0: rebuild the directed-spawn record vector at self+0x6B0 from the
+ * sub-records of one 0x11C-byte record of the array at self.
+ *
+ * The record is the last one (searching down from count-1) whose sub-array
+ * count at +8 is non-zero; if none, index 0. The 64-byte vector is cleared
+ * (record64_erase over [base, end)), then each 56-byte sub-record at rec+0xC
+ * is copied to scratch, a float is drawn from the global generator over the
+ * float pair at sub+0x10 (rng_in_range_float), one record is appended to the
+ * vector (insert_record_gap64 at the end), and the scratch lands in the new
+ * slot with the float at +0x38 and zero at +0x3C; the sub-array end is re-read
+ * from the record each round, as the original does. Finally self+0x960 and
+ * self+0x994 are zeroed. Returns the sub-array start when the sub-array is
+ * empty, self otherwise. */
+#define SPAWN_RNG_GEN_680E0 0x00278A58u
+
+typedef struct {
+    uint8_t unknown_0x00[8];
+    uint32_t sub_count_0x08;         /* number of 56-byte sub-records */
+    uint8_t sub_data_0x0C[];         /* the sub-records, inline */
+} Rec11C_680E0;
+
+typedef struct {
+    uint8_t copied_0x00[0x38];       /* the 56 bytes copied from the sub-record */
+    uint32_t rand_0x38;              /* the drawn float, as bits */
+    uint32_t zero_0x3C;
+} Spawn64_680E0;
+_Static_assert(sizeof(Spawn64_680E0) == 0x40, "Spawn64_680E0 size");
+
+typedef struct {
+    uint8_t records_0x00[0x6B0];     /* 0x11C-byte records start here */
+    uint32_t vec_count_0x6B0;        /* 64-byte spawn vector: count ... */
+    uint8_t vec_records_0x6B4[0x298]; /* ... and records, up to 0x94C */
+    uint32_t rec_count_0x94C;        /* number of 0x11C-byte records */
+    uint8_t unknown_0x950[0x10];
+    uint32_t zero_0x960;
+    uint8_t unknown_0x964[0x30];
+    uint32_t zero_0x994;
+} Self680E0;
+_Static_assert(offsetof(Self680E0, vec_count_0x6B0) == 0x6B0, "vec at 6B0");
+_Static_assert(offsetof(Self680E0, rec_count_0x94C) == 0x94C, "count at 94C");
+_Static_assert(offsetof(Self680E0, zero_0x960) == 0x960, "zero at 960");
+_Static_assert(offsetof(Self680E0, zero_0x994) == 0x994, "zero at 994");
+
+/* the record index the downward search lands on: last with a non-empty
+ * sub-array, else 0 */
+static uint32_t spawn_found_index_680E0(uint32_t self)
+{
+    const Self680E0 *s = GUEST(const Self680E0, self);
+    uint32_t found = 0;
+    for (int32_t i = (int32_t)s->rec_count_0x94C - 1; i >= 0; i--) {
+        const uint32_t rec_va = self + (uint32_t)i * 0x11Cu;
+        const uint32_t sub_cnt_va = rec_va + 8u;
+        if (GUEST_U32(sub_cnt_va) != 0) {
+            found = (uint32_t)i;
+            break;
+        }
+    }
+    return found;
+}
+
+static uint32_t rebuild_spawn_vector(uint32_t self)
+{
+    Self680E0 *s = GUEST(Self680E0, self);
+    const uint32_t rec_va = self + spawn_found_index_680E0(self) * 0x11Cu;
+    const uint32_t sub_cnt_va = rec_va + 8u;
+    const uint32_t sub_start = rec_va + 0xCu;
+
+    const uint32_t vec = self + (uint32_t)offsetof(Self680E0, vec_count_0x6B0);
+    const uint32_t base = vec + 4u;
+    const uint32_t erase_args[2] = { base, base + s->vec_count_0x6B0 * 64u };
+    guest_call(0x00067480u, vec, 0u, 2, erase_args);
+
+    uint32_t sub = sub_start;
+    uint32_t sub_end = sub_start + GUEST_U32(sub_cnt_va) * 0x38u;
+    while (sub != sub_end) {
+        uint32_t scratch[14];
+        memcpy(scratch, GUEST(void, sub), sizeof scratch);
+        const uint32_t range_va = sub + 0x10u;
+        guest_call(0x000D4300u, SPAWN_RNG_GEN_680E0, range_va, 1, &range_va);
+        const float drawn = (float)guest_pop_st0();
+
+        const uint32_t old_count = GUEST_U32(vec);
+        const uint32_t end = base + old_count * 64u;
+        const uint32_t append_args[2] = { end + 0x40u, end };
+        guest_call(0x000675D0u, vec, 0u, 2, append_args);
+
+        const uint32_t slot = end;
+        if (slot != 0) {
+            Spawn64_680E0 *out = GUEST(Spawn64_680E0, slot);
+            memcpy(out->copied_0x00, scratch, sizeof scratch);
+            uint32_t bits;
+            memcpy(&bits, &drawn, sizeof bits);
+            out->rand_0x38 = bits;
+            out->zero_0x3C = 0;
+        }
+        sub += 0x38u;
+        sub_end = sub_start + GUEST_U32(sub_cnt_va) * 0x38u;
+    }
+
+    s->zero_0x960 = 0;
+    s->zero_0x994 = 0;
+    return sub == sub_start ? sub_start : self;
+}
+
+void arrays_glue_rebuild_spawn_vector(void)
+{
+    g_eax = rebuild_spawn_vector(g_ecx);
+    guest_return(0);
+}
+
+int arrays_writes_rebuild_spawn_vector(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t rec_va = self + spawn_found_index_680E0(self) * 0x11Cu;
+    const uint32_t sub_cnt_va = rec_va + 8u;
+    const uint32_t sub_count = GUEST_U32(sub_cnt_va);
+    const uint32_t vec = self + (uint32_t)offsetof(Self680E0, vec_count_0x6B0);
+    const uint32_t vec_count = GUEST_U32(vec);
+    int k = add_write_range(out, max, 0, vec, 4u + (vec_count + sub_count) * 64u);
+    k = add_write_range(out, max, k, self + 0x960u, 4u);
+    k = add_write_range(out, max, k, self + 0x994u, 4u);
+    return add_write_range(out, max, k, SPAWN_RNG_GEN_680E0, 0x40u);
+}

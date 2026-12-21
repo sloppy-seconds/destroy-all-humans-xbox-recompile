@@ -208,6 +208,18 @@ nothing from `/var/tmp` committed.
   live 2 calls 0 mismatches, grade R3?. Lua 4.0 gotcha: no pcall — a chunk
   that errors dies silently (status=1 syntax / 3 runtime, no message).
   680E0 is now unblocked: its callee 675D0 is readable.
+- **Batch 39 (2026-12-21): 680E0 rebuild_spawn_vector — the 675D0 unlock paid
+  off at once.** Clears the 64-byte vector at self+0x6B0 (record64_erase over
+  the whole range), then for each 56-byte sub-record of the last 0x11C record
+  with a non-empty sub-array: scratch-copy, rng_in_range_float draw over the
+  float pair at sub+0x10, insert_record_gap64 append, scratch + float bits at
+  +0x38 + zero at +0x3C. Two traps: the erase happens *before* the empty
+  branch, so the empty path erases too and returns the sub-array start, not
+  self; and the loop re-reads the sub-count from the record each round (the
+  append can land on top of the record array — that is why the scratch copy
+  exists). All three callees were already readable, so the port is three
+  guest_call sites. 4 replay cases, live 9 calls 0 mismatches, grade R2
+  (42-line body, genuinely that shape). farm_dspawn route again. 1239 verified.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
   5FF10 (refresh_selection, two callee calls + kind-pick), 9E0D0
