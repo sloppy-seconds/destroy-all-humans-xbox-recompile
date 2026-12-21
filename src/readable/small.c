@@ -4309,3 +4309,132 @@ int small_writes_quantize_pair(GuestRange *out, int max)
     n = add_write_range(out, max, n, guest_arg(3), 4u);
     return add_write_range(out, max, n, g_esp + 8u, 4u);
 }
+
+/* ---- one-instruction accessors (easy batch) ---- */
+
+/* 0x000BB5E0: store the class word 0x231630 into [ecx]; eax = the word. */
+static void set_class_231630(uint32_t self)
+{
+    *GUEST(uint32_t, self) = 0x00231630u;
+}
+void small_glue_set_class_231630(void)
+{
+    set_class_231630(g_ecx);
+    guest_return(0);
+}
+int small_writes_class_word(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 4u);
+}
+
+/* 0x000BB690: return the dword at self+0x38. */
+typedef struct {
+    uint8_t  unknown_0x00[0x38];
+    uint32_t field_0x38;
+} Obj38BB690;
+_Static_assert(offsetof(Obj38BB690, field_0x38) == 0x38, "Obj38BB690");
+
+static uint32_t get_field_38(uint32_t self)
+{
+    return GUEST(const Obj38BB690, self)->field_0x38;
+}
+void small_glue_get_field_38(void)
+{
+    g_eax = get_field_38(g_ecx);
+    guest_return(0);
+}
+
+/* 0x000D3230: return the address of the static block at 0x24BAE8. */
+static uint32_t get_static_24bae8(void) { return 0x0024BAE8u; }
+void small_glue_get_static_24bae8(void)
+{
+    g_eax = get_static_24bae8();
+    guest_return(0);
+}
+
+/* 0x000D3240: return the constant size 0x48B0. */
+static uint32_t get_size_48b0(void) { return 0x48B0u; }
+void small_glue_get_size_48b0(void)
+{
+    g_eax = get_size_48b0();
+    guest_return(0);
+}
+
+/* 0x000D9BF0: return the global dword at 0x250B10. */
+static uint32_t get_global_250b10(void) { return GUEST_U32(0x00250B10u); }
+void small_glue_get_global_250b10(void)
+{
+    g_eax = get_global_250b10();
+    guest_return(0);
+}
+
+/* 0x000E4D40: identity: return self, popping one caller arg. */
+static uint32_t identity_self(uint32_t self) { return self; }
+void small_glue_identity_self(void)
+{
+    g_eax = identity_self(g_ecx);
+    guest_return(4);
+}
+
+/* 0x000F81C0: stamp the magic word into the global at 0x285D18. */
+static void stamp_285d18(void)
+{
+    *GUEST(uint32_t, 0x00285D18u) = 0xE493D172u;
+}
+void small_glue_stamp_285d18(void)
+{
+    stamp_285d18();
+    guest_return(0);
+}
+int small_writes_global_285d18(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, 0x00285D18u, 4u);
+}
+
+/* 0x000FBC90: publish self into the global at 0x285DA4 (eax untouched). */
+static void set_global_285da4(uint32_t self)
+{
+    *GUEST(uint32_t, 0x00285DA4u) = self;
+}
+void small_glue_set_global_285da4(void)
+{
+    set_global_285da4(g_ecx);
+    guest_return(0);
+}
+int small_writes_global_285da4(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, 0x00285DA4u, 4u);
+}
+
+/* 0x000FBCA0: clear the global at 0x285DA4 (eax untouched). */
+static void clear_global_285da4(void)
+{
+    *GUEST(uint32_t, 0x00285DA4u) = 0u;
+}
+void small_glue_clear_global_285da4(void)
+{
+    clear_global_285da4();
+    guest_return(0);
+}
+
+/* 0x00181460: store the class word 0x23D78C into [ecx]; eax = the word. */
+static void set_class_23d78c(uint32_t self)
+{
+    *GUEST(uint32_t, self) = 0x0023D78Cu;
+}
+void small_glue_set_class_23d78c(void)
+{
+    set_class_23d78c(g_ecx);
+    guest_return(0);
+}
+
+/* 0x001A4250: store the class word 0x240120 into [ecx]; eax = the word. */
+static void set_class_240120(uint32_t self)
+{
+    *GUEST(uint32_t, self) = 0x00240120u;
+}
+void small_glue_set_class_240120(void)
+{
+    set_class_240120(g_ecx);
+    guest_return(0);
+}

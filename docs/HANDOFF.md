@@ -160,6 +160,10 @@ nothing from `/var/tmp` committed.
   pinned it), EC3E0 quantize_pair (SSE; the swap's write to the caller's
   arg slot [E+8] is visible and must be declared; comiss jbe = `!(a > b)`
   so the block guard is plain `>`).**
+- **Batch 33 (2026-12-21): eleven one-instruction accessors. `mov [ecx], imm`
+  does NOT set eax — immediate-store setters are RET_VOID (the replay's
+  eax diff caught all four at once). A raw `self + 0x38u` read grades R1 —
+  even a one-field getter needs a padded struct.**
   (mostly 1–2 route calls, many unreachable in a 300 s window) and 2885 hard.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
