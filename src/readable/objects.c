@@ -4699,3 +4699,369 @@ int objects_writes_construct_buffered_object(GuestRange *out, int max)
     out[0].len = 0x18;
     return 1;
 }
+
+/* ---------------------------------------------------------------------
+ * Batch 42: the boot-time subsystem constructors reached from the title
+ * init chain. Each is a thiscall `ret` whose only result is self.
+ * ------------------------------------------------------------------- */
+
+/* 0x000CE570: construct the 0x3004-byte record table at self: 0x100
+ * entries of 0x2C bytes { -1, 0, 0, 0, 0, 0 } at the head, a zero word
+ * at +0x2C00 and a -1-filled block of 0x100 dwords at +0x2C04. */
+typedef struct {
+    uint32_t mark_0x00;
+    uint32_t zero_0x04[4];
+    uint8_t unknown_0x14[0x10];
+    uint16_t half_0x24;
+    uint16_t half_0x26;
+    uint8_t unknown_0x28[4];
+} Rec2C_570;
+_Static_assert(sizeof(Rec2C_570) == 0x2Cu, "record size");
+static uint32_t construct_record_table(uint32_t self)
+{
+    Rec2C_570 *recs = GUEST(Rec2C_570, self);
+    const uint32_t fill_addr = self + 0x2C04u;
+    uint32_t *fill = GUEST(uint32_t, fill_addr);
+    const uint32_t mark = self + 0x2C00u;
+    uint32_t i, j;
+    for (i = 0; i < 0x100u; i++) {
+        recs[i].mark_0x00 = 0xFFFFFFFFu;
+        for (j = 0; j < 4u; j++)
+            recs[i].zero_0x04[j] = 0u;
+        recs[i].half_0x24 = 0u;
+        recs[i].half_0x26 = 0u;
+    }
+    for (i = 0; i < 0x100u; i++)
+        fill[i] = 0xFFFFFFFFu;
+    *GUEST(uint32_t, mark) = 0u;
+    return self;
+}
+void objects_glue_construct_record_table(void)
+{
+    g_eax = construct_record_table(g_ecx);
+    guest_return(0);
+}
+int objects_writes_construct_record_table(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 0x2C04u);
+    return add_write_range(out, max, n, g_ecx + 0x2C04u, 0x400u);
+}
+
+/* 0x00134650: construct the 0x3A7C-byte system object at self: vtable
+ * words in the header, 0x100 zeroed 0x38-byte slots from +0x30 and
+ * three zero words further in. */
+typedef struct {
+    uint32_t vtable_0x00;
+    uint32_t vtable_0x04;
+    uint32_t vtable_0x08;
+    uint8_t unknown_0x0C[2];
+    uint16_t flag_0x0E;
+    uint32_t zero_0x10;
+    uint32_t unknown_0x14;
+} SysHdr_650;
+_Static_assert(offsetof(SysHdr_650, flag_0x0E) == 0xEu, "sys hdr flag");
+_Static_assert(sizeof(SysHdr_650) == 0x18u, "sys hdr size");
+typedef struct {
+    float f_0x00;
+    uint32_t w_0x04;
+    uint32_t w_0x08;
+    uint16_t h_0x0C;
+    uint16_t pad_0x0E;
+    uint32_t w_0x10;
+    uint32_t w_0x14;
+    float f_0x18;
+    float f_0x1C;
+    uint8_t unknown_0x20[0x18u];
+} Slot38_650;
+_Static_assert(sizeof(Slot38_650) == 0x38u, "slot size");
+static uint32_t construct_system_object(uint32_t self)
+{
+    SysHdr_650 *h = GUEST(SysHdr_650, self);
+    const uint32_t slots_addr = self + 0x30u;
+    Slot38_650 *slots = GUEST(Slot38_650, slots_addr);
+    const uint32_t w3818 = self + 0x3818u;
+    const uint32_t w38E4 = self + 0x38E4u;
+    const uint32_t w3A78 = self + 0x3A78u;
+    uint32_t i;
+    h->vtable_0x04 = 0x00230588u;
+    h->flag_0x0E = 1u;
+    h->zero_0x10 = 0u;
+    h->vtable_0x08 = 0x00230CDCu;
+    h->vtable_0x00 = 0x00237D4Cu;
+    h->vtable_0x04 = 0x00237D3Cu;
+    h->vtable_0x08 = 0x00237D0Cu;
+    h->unknown_0x14 = 0u;
+    for (i = 0; i < 0x100u; i++) {
+        slots[i].f_0x00 = 0.0f;
+        slots[i].w_0x04 = 0u;
+        slots[i].w_0x08 = 0u;
+        slots[i].h_0x0C = 0u;
+        slots[i].w_0x10 = 0u;
+        slots[i].w_0x14 = 0u;
+        slots[i].f_0x18 = 0.0f;
+        slots[i].f_0x1C = 0.0f;
+    }
+    *GUEST(uint32_t, w3818) = 0u;
+    *GUEST(uint32_t, w38E4) = 0u;
+    *GUEST(uint32_t, w3A78) = 0u;
+    return self;
+}
+void objects_glue_construct_system_object(void)
+{
+    g_eax = construct_system_object(g_ecx);
+    guest_return(0);
+}
+int objects_writes_construct_system_object(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 0x18u);
+    n = add_write_range(out, max, n, g_ecx + 0x30u, 0x3800u);
+    n = add_write_range(out, max, n, g_ecx + 0x38E4u, 4u);
+    return add_write_range(out, max, n, g_ecx + 0x3A78u, 4u);
+}
+
+/* 0x000DB2D0: construct the 0x4A3C-byte manager at self: reset the head
+ * object, store the vtable and the two buffer pointers, init four
+ * embedded 0xC04-byte system objects, then clear the tail flags block. */
+#define SYS_OBJ_INIT_DB2D0_VA 0x000DBCE0u
+#define HEAD_RESET_DB2D0_VA 0x000DAB00u
+static const uint32_t k_sys_args_db2d0[3] = { 0x00000000u, 1u, 0x1000u };
+static uint32_t construct_manager(uint32_t self)
+{
+    const uint32_t vt_slot = self;
+    const uint32_t f1c = self + 0x1Cu;
+    const uint32_t f20 = self + 0x20u;
+    const uint32_t buf = self + 0x24u;
+    const uint32_t bufptr_slot = self + 0x1A14u;
+    const uint32_t obj0 = self + 0x1A18u;
+    const uint32_t obj1 = self + 0x261Cu;
+    const uint32_t obj2 = self + 0x3220u;
+    const uint32_t obj3 = self + 0x3E24u;
+    const uint32_t flags_slot = self + 0x4A30u;
+    uint32_t a0;
+    guest_call(HEAD_RESET_DB2D0_VA, self, 0u, 0u, 0);
+    *GUEST(uint32_t, vt_slot) = 0x00233B18u;
+    *GUEST(uint32_t, f1c) = 0u;
+    *GUEST(uint32_t, f20) = 0u;
+    *GUEST(uint32_t, bufptr_slot) = buf;
+    a0 = buf;
+    guest_call(SYS_OBJ_INIT_DB2D0_VA, obj0, 0u, 3u, (const uint32_t[]){ a0, 1u, 0x1000u });
+    a0 = *GUEST(const uint32_t, bufptr_slot);
+    guest_call(SYS_OBJ_INIT_DB2D0_VA, obj1, 0u, 3u, (const uint32_t[]){ a0, 1u, 0x1000u });
+    a0 = *GUEST(const uint32_t, bufptr_slot);
+    guest_call(SYS_OBJ_INIT_DB2D0_VA, obj2, 0u, 3u, (const uint32_t[]){ a0, 1u, 0x1000u });
+    a0 = *GUEST(const uint32_t, bufptr_slot);
+    guest_call(SYS_OBJ_INIT_DB2D0_VA, obj3, 0u, 3u, (const uint32_t[]){ a0, 1u, 0x1000u });
+    {
+        const uint32_t cleared = (*GUEST(const uint32_t, flags_slot) & 0xFFFFFFC9u) | 1u;
+        const uint32_t f28 = self + 0x4A28u, f2c = self + 0x4A2Cu;
+        const uint32_t f34 = self + 0x4A34u, f38 = self + 0x4A38u;
+        *GUEST(uint32_t, f28) = 0u;
+        *GUEST(uint32_t, f2c) = 0u;
+        *GUEST(uint32_t, flags_slot) = cleared;
+        *GUEST(uint32_t, f34) = 0u;
+        *GUEST(uint8_t, f38) = 0u;
+    }
+    return self;
+}
+void objects_glue_construct_manager(void)
+{
+    g_eax = construct_manager(g_ecx);
+    guest_return(0);
+}
+int objects_writes_construct_manager(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 0x24u);
+    n = add_write_range(out, max, n, g_ecx + 0x1A14u, 4u);
+    n = add_write_range(out, max, n, g_ecx + 0x1A18u, 0xC04u);
+    n = add_write_range(out, max, n, g_ecx + 0x261Cu, 0xC04u);
+    n = add_write_range(out, max, n, g_ecx + 0x3220u, 0xC04u);
+    n = add_write_range(out, max, n, g_ecx + 0x3E24u, 0xC04u);
+    return add_write_range(out, max, n, g_ecx + 0x4A28u, 0x14u);
+}
+
+/* 0x00097950: construct the 0x104-byte tuning block at self: a table of
+ * small integer constants, a memset-filled tail and three magic words
+ * over the filled part. */
+#define TAIL_FILL_97950_VA 0x000D51D0u
+static const uint32_t k_tune_97950[50] = {
+    0x104u, 0xCu, 0x1Au, 0x42u, 0x93u, 7u, 9u, 5u, 6u, 0x30u,
+    4u, 0x18u, 0x79u, 0u, 0x54u, 0x40u, 0x54u, 0x5Cu, 8u, 0x70u,
+    0x190u, 0x4D8u, 0x280u, 0x48Cu, 0xC0u, 0x48u, 0x4Cu, 0x60u, 0x64u, 0xCu,
+    0x14u, 0x1A0u, 0x1E8u, 0x490u, 0x67Cu, 0x7Cu, 0xC8u, 0x11Cu, 0xB8u, 0x1E0u,
+    0x20u, 0x124u, 0x124u, 0x150u, 0x150u, 8u, 0x1Cu, 0x50u, 0x50u, 0x54u
+};
+static uint32_t construct_tuning_block(uint32_t self)
+{
+    uint32_t *w = GUEST(uint32_t, self);
+    const uint32_t tail = self + 0xC8u;
+    uint32_t i;
+    for (i = 0; i < 50u; i++)
+        w[i] = k_tune_97950[i];
+    {
+        const uint32_t args[1] = { 0x3Cu };
+        const uint32_t t4 = tail + 4u, t38 = tail + 0x38u;
+        guest_call(TAIL_FILL_97950_VA, tail, 0u, 1u, args);
+        *GUEST(uint32_t, tail) = 0x3A921669u;
+        *GUEST(uint32_t, t4) = 0x88B2EE0Au;
+        *GUEST(uint32_t, t38) = 0xA141094Du;
+    }
+    return self;
+}
+void objects_glue_construct_tuning_block(void)
+{
+    g_eax = construct_tuning_block(g_ecx);
+    guest_return(0);
+}
+int objects_writes_construct_tuning_block(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 0xC8u);
+    return add_write_range(out, max, n, g_ecx + 0xC8u, 0x3Cu);
+}
+
+/* 0x000D1E30: construct the 0xA34-byte camera-like controller at self:
+ * vtable, zeroed float fields, two embedded sub-objects at +0x9EC, a
+ * block of float constants and sentinels at +0xA00, three runs of
+ * 1.0f/0.0f floats around +0x900, and a final field-0x50 setup call. */
+#define SUBOBJ_CTOR_D1E30_VA 0x000CFB50u
+#define FIELD50_SETUP_D1E30_VA 0x000D0430u
+#define FLT_ONE_D1E30 0x00225C28u
+#define FLT_A_D1E30 0x00225C3Cu
+#define FLT_B_D1E30 0x00229F90u
+#define FLT_C_D1E30 0x00233368u
+#define FLT_D_D1E30 0x00229C44u
+#define FLT_E_D1E30 0x00225C84u
+typedef struct {
+    uint32_t w_0x00;
+    uint32_t w_0x04;
+    float f_0x08;
+    float f_0x0C;
+    float f_0x10;
+    uint32_t w_0x14;
+    float f_0x18;
+    uint32_t w_0x1C;
+    float f_0x20;
+    float f_0x24;
+    float f_0x28;
+    float f_0x2C;
+    uint32_t w_0x30;
+} CtrlBlk_1E30;
+_Static_assert(sizeof(CtrlBlk_1E30) == 0x34u, "ctrl block");
+static uint32_t construct_controller(uint32_t self)
+{
+    const uint32_t vt_slot = self;
+    const uint32_t f4 = self + 4u;
+    const uint32_t f40 = self + 0x40u;
+    const uint32_t f9dc = self + 0x9DCu;
+    const uint32_t b9e8 = self + 0x9E8u, b9e9 = self + 0x9E9u;
+    const uint32_t sub0 = self + 0x9ECu, sub1 = self + 0x9ECu + 8u;
+    const uint32_t blk_addr = self + 0xA00u;
+    const uint32_t h854 = self + 0x854u, h8d8 = self + 0x8D8u;
+    const uint32_t runs_addr = self + 0x8DCu;
+    float *runs = GUEST(float, runs_addr);
+    const float one = *GUEST(const float, FLT_ONE_D1E30);
+    float *hf = GUEST(float, f4);
+    CtrlBlk_1E30 *blk = GUEST(CtrlBlk_1E30, blk_addr);
+    uint32_t i;
+    *GUEST(uint32_t, vt_slot) = 0x00233370u;
+    for (i = 0; i < 7u; i++)
+        hf[i] = 0.0f;
+    { float *f40f = GUEST(float, f40);
+      f40f[0] = 0.0f; f40f[1] = one; f40f[2] = 0.0f; f40f[3] = one; }
+    *GUEST(uint32_t, f9dc) = 0u;
+    *GUEST(uint8_t, b9e8) = 0u;
+    *GUEST(uint8_t, b9e9) = 0u;
+    guest_call(SUBOBJ_CTOR_D1E30_VA, sub0, 0u, 0u, 0);
+    guest_call(SUBOBJ_CTOR_D1E30_VA, sub1, 0u, 0u, 0);
+    blk->f_0x10 = *GUEST(const float, FLT_A_D1E30);
+    blk->f_0x18 = *GUEST(const float, FLT_B_D1E30);
+    blk->f_0x20 = *GUEST(const float, FLT_C_D1E30);
+    blk->f_0x24 = *GUEST(const float, FLT_D_D1E30);
+    blk->f_0x28 = *GUEST(const float, FLT_D_D1E30);
+    blk->f_0x2C = *GUEST(const float, FLT_E_D1E30);
+    blk->w_0x00 = 0xFFFFD8F0u;
+    blk->w_0x14 = 0xFFFFD8F0u;
+    blk->w_0x1C = 0xFFFFD8F0u;
+    blk->w_0x04 = 0u;
+    blk->f_0x08 = 0.0f;
+    blk->f_0x0C = one;
+    blk->w_0x30 = 0xFFFFFFFFu;
+    *GUEST(uint16_t, h854) = 0x100u;
+    *GUEST(uint16_t, h8d8) = 0x10u;
+    for (i = 0; i < 48u; i++)
+        runs[i] = one;
+    for (i = 48u; i < 64u; i++)
+        runs[i] = 0.0f;
+    {
+        const uint32_t args[1] = { 1u };
+        guest_call(FIELD50_SETUP_D1E30_VA, self, 0u, 1u, args);
+    }
+    return self;
+}
+void objects_glue_construct_controller(void)
+{
+    g_eax = construct_controller(g_ecx);
+    guest_return(0);
+}
+int objects_writes_construct_controller(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 0x20u);
+    n = add_write_range(out, max, n, g_ecx + 0x40u, 0x10u);
+    n = add_write_range(out, max, n, g_ecx + 0x9DCu, 0x10u);
+    n = add_write_range(out, max, n, g_ecx + 0x9ECu, 0x10u);
+    n = add_write_range(out, max, n, g_ecx + 0xA00u, 0x34u);
+    n = add_write_range(out, max, n, g_ecx + 0x854u, 2u);
+    n = add_write_range(out, max, n, g_ecx + 0x8D8u, 2u);
+    n = add_write_range(out, max, n, g_ecx + 0x8DCu, 0x100u);
+    return add_write_range(out, max, n, g_ecx, 0x54u);
+}
+
+/* 0x000677B0: construct the 0x144-byte physics descriptor at self: a
+ * zeroed header and a lattice of 0x40-byte cells, each cell zero except
+ * for a 0.1f at its head and a 0.5f at +0x44, with the cells' outer
+ * holes left untouched. */
+static uint32_t construct_physics_descriptor(uint32_t self)
+{
+    static const uint32_t zero_offs[61] = {
+        0x00u, 0x04u, 0x08u, 0x0Cu, 0x10u, 0x14u, 0x18u, 0x1Cu, 0x20u,
+        0x30u, 0x34u, 0x3Cu, 0x40u, 0x44u, 0x48u, 0x4Cu, 0x50u, 0x54u,
+        0x58u, 0x5Cu, 0x60u, 0x70u, 0x74u, 0x7Cu, 0x80u, 0x84u, 0x88u,
+        0x8Cu, 0x90u, 0x94u, 0x98u, 0x9Cu, 0xA0u, 0xB0u, 0xB4u, 0xBCu,
+        0xC0u, 0xC4u, 0xC8u, 0xCCu, 0xD0u, 0xD4u, 0xD8u, 0xDCu, 0xE0u,
+        0xF0u, 0xF4u, 0xFCu, 0x100u, 0x104u, 0x108u, 0x10Cu, 0x110u,
+        0x114u, 0x118u, 0x11Cu, 0x120u, 0x130u, 0x134u, 0x13Cu, 0x140u
+    };
+    static const uint32_t half_offs[5] = { 0x28u, 0x68u, 0xA8u, 0xE8u, 0x128u };
+    static const uint32_t tenth_offs[5] = { 0x24u, 0x64u, 0xA4u, 0xE4u, 0x124u };
+    uint32_t i;
+    for (i = 0; i < 61u; i++) {
+        const uint32_t slot = self + zero_offs[i];
+        *GUEST(uint32_t, slot) = 0u;
+    }
+    for (i = 0; i < 5u; i++) {
+        const uint32_t slot = self + half_offs[i];
+        *GUEST(float, slot) = 0.5f;
+    }
+    for (i = 0; i < 5u; i++) {
+        const uint32_t slot = self + tenth_offs[i];
+        *GUEST(float, slot) = 0.1f;
+    }
+    return self;
+}
+void objects_glue_construct_physics_descriptor(void)
+{
+    g_eax = construct_physics_descriptor(g_ecx);
+    guest_return(0);
+}
+int objects_writes_construct_physics_descriptor(GuestRange *out, int max)
+{
+    static const uint32_t starts[8] = {
+        0x00u, 0x30u, 0x70u, 0x7Cu, 0xB0u, 0xBCu, 0xF0u, 0xFCu
+    };
+    static const uint32_t lens[8] = {
+        0x2Cu, 0x3Cu, 8u, 0x30u, 8u, 0x30u, 8u, 0x48u
+    };
+    int i, n = 0;
+    for (i = 0; i < 8; i++)
+        n = add_write_range(out, max, n, g_ecx + starts[i], lens[i]);
+    return n;
+}

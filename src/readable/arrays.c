@@ -3141,3 +3141,295 @@ int arrays_writes_rebuild_spawn_vector(GuestRange *out, int max)
     k = add_write_range(out, max, k, self + 0x994u, 4u);
     return add_write_range(out, max, k, SPAWN_RNG_GEN_680E0, 0x40u);
 }
+
+/* ---------------------------------------------------------------------
+ * Batch 42: the std::vector range operations for the two element sizes
+ * the title uses (0x4C and 0x1C bytes). The magic constants in the
+ * originals are the compiler's signed division by the element size;
+ * the differences are always exact multiples, so plain C division is
+ * faithful.
+ * ------------------------------------------------------------------- */
+
+static void copy_dwords_n(uint32_t dst, uint32_t src, uint32_t n)
+{
+    uint32_t *d = GUEST(uint32_t, dst);
+    const uint32_t *s = GUEST(const uint32_t, src);
+    uint32_t i;
+    for (i = 0; i < n; i++)
+        d[i] = s[i];
+}
+
+typedef struct {
+    uint8_t pad_0x00[4];
+    uint32_t count_0x04;
+    uint8_t pad_0x08[4];
+    uint32_t data_0x0C;
+} VecHdr;
+_Static_assert(offsetof(VecHdr, count_0x04) == 4u, "vec count offset");
+_Static_assert(offsetof(VecHdr, data_0x0C) == 0xCu, "vec data offset");
+
+/* 0x00059C40: erase [first, last) from the 0x4C-stride vector at self:
+ * shift the elements above the gap down over it and shrink the count.
+ * The result is the new count. */
+static uint32_t erase_range_76(uint32_t self, uint32_t first, uint32_t last)
+{
+    const VecHdr *v = GUEST(const VecHdr, self);
+    const uint32_t count = v->count_0x04;
+    const uint32_t data = v->data_0x0C;
+    const uint32_t n_removed = (uint32_t)((int32_t)(last - first) / 76);
+    const uint32_t n_after = (uint32_t)((int32_t)(data + count * 76u - last) / 76);
+    const uint32_t first_idx = (uint32_t)((int32_t)(first - data) / 76);
+    uint32_t i;
+    for (i = 0; i < n_after; i++) {
+        const uint32_t dst = data + (first_idx + i) * 76u;
+        const uint32_t src = data + (first_idx + n_removed + i) * 76u;
+        copy_dwords_n(dst, src, 19u);
+    }
+    const uint32_t new_count = count - n_removed;
+    VecHdr *w = GUEST(VecHdr, self);
+    w->count_0x04 = new_count;
+    return new_count;
+}
+void arrays_glue_erase_range_76(void)
+{
+    g_eax = erase_range_76(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+int arrays_writes_erase_range_76(GuestRange *out, int max)
+{
+    const VecHdr *v = GUEST(const VecHdr, g_ecx);
+    const uint32_t count = v->count_0x04;
+    const uint32_t data = v->data_0x0C;
+    const uint32_t first = guest_arg(0), last = guest_arg(1);
+    const uint32_t n_removed = (uint32_t)((int32_t)(last - first) / 76);
+    const uint32_t n_after = (uint32_t)((int32_t)(data + count * 76u - last) / 76);
+    const uint32_t first_idx = (uint32_t)((int32_t)(first - data) / 76);
+    int n = add_write_range(out, max, 0, g_ecx + 4u, 4u);
+    if ((int32_t)n_after > 0)
+        return add_write_range(out, max, n, data + first_idx * 76u,
+                               (n_after + n_removed) * 76u);
+    return n;
+}
+
+/* 0x0005CA70: erase [first, last) from the 0x1C-stride vector: shift the
+ * tail down, shrink the count, and run the (empty) element destructor
+ * over each erased element. */
+#define ELEM_DTOR_5CA70_VA 0x00029B30u
+static void erase_range_28(uint32_t self, uint32_t first, uint32_t last)
+{
+    const VecHdr *v = GUEST(const VecHdr, self);
+    const uint32_t count = v->count_0x04;
+    const uint32_t data = v->data_0x0C;
+    const uint32_t n_removed = (uint32_t)((int32_t)(last - first) / 28);
+    const uint32_t n_after = (uint32_t)((int32_t)(data + count * 28u - last) / 28);
+    const uint32_t first_idx = (uint32_t)((int32_t)(first - data) / 28);
+    uint32_t i;
+    for (i = 0; i < n_after; i++) {
+        const uint32_t dst = data + (first_idx + i) * 28u;
+        const uint32_t src = data + (first_idx + n_removed + i) * 28u;
+        copy_dwords_n(dst, src, 7u);
+    }
+    const uint32_t new_count = count - n_removed;
+    VecHdr *w = GUEST(VecHdr, self);
+    w->count_0x04 = new_count;
+    for (i = 0; i < n_removed; i++) {
+        const uint32_t elem = data + (new_count + i) * 28u;
+        guest_call(ELEM_DTOR_5CA70_VA, elem, 0u, 0u, 0);
+    }
+}
+void arrays_glue_erase_range_28(void)
+{
+    erase_range_28(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+int arrays_writes_erase_range_28(GuestRange *out, int max)
+{
+    const VecHdr *v = GUEST(const VecHdr, g_ecx);
+    const uint32_t count = v->count_0x04;
+    const uint32_t data = v->data_0x0C;
+    const uint32_t first = guest_arg(0), last = guest_arg(1);
+    const uint32_t n_removed = (uint32_t)((int32_t)(last - first) / 28);
+    const uint32_t n_after = (uint32_t)((int32_t)(data + count * 28u - last) / 28);
+    const uint32_t first_idx = (uint32_t)((int32_t)(first - data) / 28);
+    int n = add_write_range(out, max, 0, g_ecx + 4u, 4u);
+    if ((int32_t)n_after > 0)
+        return add_write_range(out, max, n, data + first_idx * 28u,
+                               (n_after + n_removed) * 28u);
+    return n;
+}
+
+/* 0x00059B40: open a gap of n_ins = (arg0 - arg1)/76 elements at arg1 in
+ * the 0x4C-stride vector at self, shifting the elements above arg1 up by
+ * n_ins (backwards, so the copies cannot overlap). The gap itself is
+ * left for the caller to fill; the result is the new count. */
+static uint32_t insert_range_76(uint32_t self, uint32_t arg0, uint32_t arg1,
+                                uint32_t *tail_out, uint32_t *head_out)
+{
+    const VecHdr *v = GUEST(const VecHdr, self);
+    const uint32_t count = v->count_0x04;
+    const uint32_t data = v->data_0x0C;
+    const uint32_t n_ins = (uint32_t)((int32_t)(arg0 - arg1) / 76);
+    const uint32_t n_after = (uint32_t)((int32_t)(data + count * 76u - arg1) / 76);
+    const uint32_t head = (n_after > 0u) ? n_ins : 0u;
+    const uint32_t tail = (n_after > 0u) ? (n_after - n_ins) : 0u;
+    uint32_t i = count - 1u;
+    uint32_t k;
+    if (head > 0u) {
+        for (k = 0; k < head; k++) {
+            const uint32_t dst = data + (i + n_ins - k) * 76u;
+            const uint32_t src = data + (i - k) * 76u;
+            if (dst != 0u)
+                copy_dwords_n(dst, src, 19u);
+        }
+        i -= head;
+    }
+    for (k = 0; k < tail; k++) {
+        const uint32_t dst = data + (i + n_ins - k) * 76u;
+        const uint32_t src = data + (i - k) * 76u;
+        copy_dwords_n(dst, src, 19u);
+    }
+    const uint32_t new_count = count + n_ins;
+    VecHdr *w = GUEST(VecHdr, self);
+    w->count_0x04 = new_count;
+    *tail_out = tail;
+    *head_out = head;
+    return new_count;
+}
+void arrays_glue_insert_range_76(void)
+{
+    uint32_t tail = 0u, head = 0u;
+    g_eax = insert_range_76(g_ecx, guest_arg(0), guest_arg(1), &tail, &head);
+    /* the original parks the two split counts in the caller's argument
+     * slots: [E+4] always gets the tail, [E+8] gets the head when non-zero */
+    *GUEST(uint32_t, g_esp + 4u) = tail;
+    if (head > 0u)
+        *GUEST(uint32_t, g_esp + 8u) = head;
+    guest_return(8);
+}
+int arrays_writes_insert_range_76(GuestRange *out, int max)
+{
+    const VecHdr *v = GUEST(const VecHdr, g_ecx);
+    const uint32_t count = v->count_0x04;
+    const uint32_t data = v->data_0x0C;
+    const uint32_t arg0 = guest_arg(0), arg1 = guest_arg(1);
+    const uint32_t n_ins = (uint32_t)((int32_t)(arg0 - arg1) / 76);
+    int n = add_write_range(out, max, 0, g_ecx + 4u, 4u);
+    n = add_write_range(out, max, n, g_esp + 4u, 8u);
+    return add_write_range(out, max, n, data, (count + n_ins) * 76u);
+}
+
+/* 0x0010E370: binary search the sorted dword vector at self for *arg1;
+ * arg0 receives a pointer to the match, or to the insertion point when
+ * there is none. The result is arg0, or 0 when the vector is empty. */
+static uint32_t find_sorted(uint32_t self, uint32_t out_pp, uint32_t val_p)
+{
+    const VecHdr *v = GUEST(const VecHdr, self);
+    const uint32_t count = v->count_0x04;
+    const uint32_t data = v->data_0x0C;
+    uint32_t *out = GUEST(uint32_t, out_pp);
+    if (count == 0u) {
+        *out = data;
+        return out_pp;
+    }
+    const uint32_t value = *GUEST(const uint32_t, val_p);
+    const uint32_t *arr = GUEST(const uint32_t, data);
+    uint32_t lo = 0u, hi = count - 1u, mid = 0u;
+    while ((int32_t)lo <= (int32_t)hi) {
+        uint32_t v2;
+        mid = (lo + hi) >> 1;
+        v2 = arr[mid];
+        if (v2 > value) {
+            hi = mid - 1u;
+        } else if (v2 == value) {
+            *out = data + mid * 4u;
+            return out_pp;
+        } else {
+            lo = mid + 1u;
+        }
+    }
+    /* not found: the original probes the last mid once more and steps
+     * past it when the value is above it */
+    if (arr[mid] < value)
+        mid = mid + 1u;
+    *out = data + mid * 4u;
+    return out_pp;
+}
+void arrays_glue_find_sorted(void)
+{
+    g_eax = find_sorted(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+int arrays_writes_find_sorted(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), 4u);
+}
+
+/* 0x0010E520: grow a 10-entry sorted arena block. When the caller's
+ * capacity word still says 10 and the arena has a free block, take the
+ * free block, copy the old block's 8-byte entries into it, hand it back
+ * through the caller's slots (capacity 0x64), retire the old block onto
+ * the arena's scratch list and bump the arena counters. The result is
+ * the arena's previous scratch head, or the unchanged capacity when
+ * nothing was done. */
+static uint32_t grow_arena(uint32_t self, uint32_t cap_p, uint32_t block_pp,
+                           uint32_t needed)
+{
+    const uint32_t cap = *GUEST(const uint32_t, cap_p);
+    const uint32_t used_slot = self + 0x2F30u;
+    const uint32_t used_end_slot = self + 0x2F34u;
+    const uint32_t free_slot = self + 0x2F44u;
+    const uint32_t live_slot = self + 0xCB8u;
+    const uint32_t ccc_slot = self + 0xCCCu;
+    uint32_t free_head, old_block, n, k, old_ccc;
+    if ((int32_t)needed <= (int32_t)cap)
+        return cap;
+    if (cap != 0xAu)
+        return cap;
+    if (*GUEST(const uint32_t, used_slot) == *GUEST(const uint32_t, used_end_slot))
+        return cap;
+    old_block = *GUEST(const uint32_t, block_pp);
+    *GUEST(uint32_t, used_slot) = *GUEST(const uint32_t, used_slot) + 1u;
+    free_head = *GUEST(const uint32_t, free_slot);
+    *GUEST(uint32_t, free_slot) = *GUEST(const uint32_t, free_head);
+    n = *GUEST(const uint32_t, old_block);
+    if ((int32_t)n > 0) {
+        const uint32_t *src = GUEST(const uint32_t, old_block);
+        uint32_t *dst = GUEST(uint32_t, free_head);
+        for (k = 0; k < n; k++) {
+            dst[k * 2u] = src[k * 2u];
+            dst[k * 2u + 1u] = src[k * 2u + 1u];
+        }
+    }
+    *GUEST(uint32_t, free_head) = n;
+    *GUEST(uint32_t, cap_p) = 0x64u;
+    *GUEST(uint32_t, block_pp) = free_head;
+    *GUEST(uint32_t, live_slot) = *GUEST(const uint32_t, live_slot) - 1u;
+    old_ccc = *GUEST(const uint32_t, ccc_slot);
+    *GUEST(uint32_t, old_block) = old_ccc;
+    *GUEST(uint32_t, ccc_slot) = old_block;
+    return old_ccc;
+}
+void arrays_glue_grow_arena(void)
+{
+    g_eax = grow_arena(g_ecx, guest_arg(0), guest_arg(1), guest_arg(2));
+    guest_return(12);
+}
+int arrays_writes_grow_arena(GuestRange *out, int max)
+{
+    const uint32_t free_slot = g_ecx + 0x2F44u;
+    int n = add_write_range(out, max, 0, g_ecx + 0x2F30u, 4u);
+    n = add_write_range(out, max, n, free_slot, 4u);
+    n = add_write_range(out, max, n, g_ecx + 0xCB8u, 4u);
+    n = add_write_range(out, max, n, g_ecx + 0xCCCu, 4u);
+    n = add_write_range(out, max, n, guest_arg(0), 4u);
+    {
+        const uint32_t old_block = *GUEST(const uint32_t, guest_arg(1));
+        const uint32_t free_head = *GUEST(const uint32_t, free_slot);
+        const uint32_t cnt = *GUEST(const uint32_t, old_block);
+        n = add_write_range(out, max, n, guest_arg(1), 4u);
+        n = add_write_range(out, max, n, old_block, 4u);
+        if (cnt <= 0x1000u)
+            n = add_write_range(out, max, n, free_head, cnt * 8u + 4u);
+    }
+    return n;
+}

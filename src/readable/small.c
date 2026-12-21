@@ -4701,3 +4701,316 @@ void small_glue_vertex_total(void)
     }
     guest_return(0);
 }
+
+/* ---------------------------------------------------------------------
+ * Batch 41: boot-time global initialisers reached from the title's init
+ * chain. All are `ret` with no stack args; the return register holds the last value
+ * the original loaded, reproduced exactly where the original loaded one.
+ * ------------------------------------------------------------------- */
+
+/* { handler, 0 } descriptor pairs at stride 0x10; the result is the
+ * last handler address stored. */
+static uint32_t init_class_words(uint32_t dst, const uint32_t *handlers, int count)
+{
+    int i;
+    for (i = 0; i < count; i++) {
+        const uint32_t pair = dst + (uint32_t)i * 0x10u;
+        const uint32_t zero_slot = pair + 4u;
+        *GUEST(uint32_t, pair) = handlers[i];
+        *GUEST(uint32_t, zero_slot) = 0u;
+    }
+    return handlers[count - 1];
+}
+
+static const uint32_t k_class_a_1ae330[5] = { 0x0009F2F0u, 0x0004BA90u, 0x0004BC00u, 0x0004BD10u, 0x0004BDF0u };
+static const uint32_t k_class_b_1ae4b0[7] = { 0x0004F7D0u, 0x0004FFD0u, 0x00050120u, 0x00050300u, 0x000503D0u, 0x000504E0u, 0x000505E0u };
+static const uint32_t k_class_c_1ae6f0[2] = { 0x0009A510u, 0x0009A5A0u };
+static const uint32_t k_class_d_1ae720[3] = { 0x0009A970u, 0x0009AB60u, 0x0009B280u };
+static const uint32_t k_class_e_1ae760[3] = { 0x0009C310u, 0x0009C700u, 0x0009CE10u };
+static const uint32_t k_class_f_1ae7a0[4] = { 0x000A1A90u, 0x000A16C0u, 0x000A1AF0u, 0x000A1850u };
+static const uint32_t k_class_g_1ae7f0[5] = { 0x000A43E0u, 0x000A3900u, 0x000A44F0u, 0x000A3D60u, 0x000A3B00u };
+static const uint32_t k_class_h_1ae850[3] = { 0x000A6700u, 0x000A6920u, 0x000A6730u };
+
+void small_glue_init_class_a(void) { g_eax = init_class_words(0x002470E8u, k_class_a_1ae330, 5); guest_return(0); }
+void small_glue_init_class_b(void) { g_eax = init_class_words(0x002475A0u, k_class_b_1ae4b0, 7); guest_return(0); }
+void small_glue_init_class_c(void) { g_eax = init_class_words(0x0024A270u, k_class_c_1ae6f0, 2); guest_return(0); }
+void small_glue_init_class_d(void) { g_eax = init_class_words(0x0024A338u, k_class_d_1ae720, 3); guest_return(0); }
+void small_glue_init_class_e(void) { g_eax = init_class_words(0x0024A548u, k_class_e_1ae760, 3); guest_return(0); }
+void small_glue_init_class_f(void) { g_eax = init_class_words(0x0024A888u, k_class_f_1ae7a0, 4); guest_return(0); }
+void small_glue_init_class_g(void) { g_eax = init_class_words(0x0024AB98u, k_class_g_1ae7f0, 5); guest_return(0); }
+void small_glue_init_class_h(void) { g_eax = init_class_words(0x0024ACD0u, k_class_h_1ae850, 3); guest_return(0); }
+
+int small_writes_init_class_a(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x002470E8u, 0x50u); }
+int small_writes_init_class_b(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x002475A0u, 0x70u); }
+int small_writes_init_class_c(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0024A270u, 0x20u); }
+int small_writes_init_class_d(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0024A338u, 0x30u); }
+int small_writes_init_class_e(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0024A548u, 0x30u); }
+int small_writes_init_class_f(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0024A888u, 0x40u); }
+int small_writes_init_class_g(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0024AB98u, 0x50u); }
+int small_writes_init_class_h(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0024ACD0u, 0x30u); }
+
+/* A table of 12 float constants staged on the stack and copied with
+ * rep movsd; the staging is invisible, the destination is the effect. */
+static void copy_dwords(uint32_t dst, const uint32_t *vals, int n)
+{
+    uint32_t slot = dst;
+    int i;
+    for (i = 0; i < n; i++) {
+        *GUEST(uint32_t, slot) = vals[i];
+        slot += 4u;
+    }
+}
+
+static const uint32_t k_floats_a_1ae430[12] = {
+    0x43FA0000u, 0x41A00000u, 0x42C80000u, 0x41200000u, 0x42C80000u, 0x41200000u,
+    0x42C80000u, 0x41200000u, 0x42A00000u, 0x41200000u, 0x42C80000u, 0x41200000u
+};
+static const uint32_t k_floats_b_1ae530[12] = {
+    0x42C80000u, 0x41200000u, 0x42C80000u, 0x41200000u, 0x42C80000u, 0x41200000u,
+    0x42C80000u, 0x41200000u, 0x42C80000u, 0x41200000u, 0x42C80000u, 0x41200000u
+};
+
+void small_glue_init_floats_a(void) { copy_dwords(0x0025ABD0u, k_floats_a_1ae430, 12); guest_return(0); }
+void small_glue_init_floats_b(void) { copy_dwords(0x0025AC08u, k_floats_b_1ae530, 12); guest_return(0); }
+
+int small_writes_init_floats_a(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0025ABD0u, 0x30u); }
+int small_writes_init_floats_b(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0025AC08u, 0x30u); }
+
+/* Pointer table: entry i = base + i * stride, then the count word.
+ * the result is base + count * stride (the running pointer's last value). */
+static uint32_t init_ptr_table(uint32_t table, uint32_t base, uint32_t stride,
+                               uint32_t count, uint32_t count_va)
+{
+    uint32_t cur = base;
+    uint32_t slot = table;
+    uint32_t i;
+    for (i = 0; i < count; i++) {
+        *GUEST(uint32_t, slot) = cur;
+        slot += 4u;
+        cur += stride;
+    }
+    *GUEST(uint32_t, count_va) = count;
+    return cur;
+}
+
+void small_glue_init_ptrs_a(void) { g_eax = init_ptr_table(0x00266220u, 0x00265CD0u, 0x44u, 0x14u, 0x00266270u); guest_return(0); }
+void small_glue_init_ptrs_b(void) { g_eax = init_ptr_table(0x00267CC0u, 0x00266280u, 0x38u, 0x78u, 0x00267EA0u); guest_return(0); }
+void small_glue_init_ptrs_c(void) { g_eax = init_ptr_table(0x0026A2A0u, 0x00267EB0u, 0x5Cu, 0x64u, 0x0026A430u); guest_return(0); }
+void small_glue_init_ptrs_d(void) { g_eax = init_ptr_table(0x0026C0E8u, 0x0026A4C8u, 0x48u, 0x64u, 0x0026C278u); guest_return(0); }
+void small_glue_init_ptrs_e(void) { g_eax = init_ptr_table(0x0026DB88u, 0x0026C288u, 0x50u, 0x50u, 0x0026DCC8u); guest_return(0); }
+
+int small_writes_init_ptrs_a(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x00266220u, 0x54u); }
+int small_writes_init_ptrs_b(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x00267CC0u, 0x1E4u); }
+int small_writes_init_ptrs_c(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0026A2A0u, 0x194u); }
+int small_writes_init_ptrs_d(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0026C0E8u, 0x194u); }
+int small_writes_init_ptrs_e(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0026DB88u, 0x144u); }
+
+/* Free-list head 0x00270AB0: push a static node onto it. The result is
+ * the previous head. */
+#define FREE_LIST_HEAD_1AEB80 0x00270AB0u
+static uint32_t link_free_list(uint32_t node, uint32_t link_va)
+{
+    const uint32_t old = *GUEST(const uint32_t, FREE_LIST_HEAD_1AEB80);
+    *GUEST(uint32_t, link_va) = old;
+    *GUEST(uint32_t, FREE_LIST_HEAD_1AEB80) = node;
+    return old;
+}
+
+void small_glue_link_free_a(void) { g_eax = link_free_list(0x0024B62Cu, 0x0024B630u); guest_return(0); }
+void small_glue_link_free_b(void) { g_eax = link_free_list(0x0025A818u, 0x0025A81Cu); guest_return(0); }
+void small_glue_link_free_c(void) { g_eax = link_free_list(0x0025A82Cu, 0x0025A830u); guest_return(0); }
+void small_glue_link_free_d(void) { g_eax = link_free_list(0x0025A838u, 0x0025A83Cu); guest_return(0); }
+void small_glue_link_free_e(void) { g_eax = link_free_list(0x0025A864u, 0x0025A868u); guest_return(0); }
+void small_glue_link_free_f(void) { g_eax = link_free_list(0x0025A870u, 0x0025A874u); guest_return(0); }
+
+int small_writes_link_free_a(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, 0x0024B630u, 4u);
+    return add_write_range(out, max, n, FREE_LIST_HEAD_1AEB80, 4u);
+}
+int small_writes_link_free_b(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, 0x0025A81Cu, 4u);
+    return add_write_range(out, max, n, FREE_LIST_HEAD_1AEB80, 4u);
+}
+int small_writes_link_free_c(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, 0x0025A830u, 4u);
+    return add_write_range(out, max, n, FREE_LIST_HEAD_1AEB80, 4u);
+}
+int small_writes_link_free_d(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, 0x0025A83Cu, 4u);
+    return add_write_range(out, max, n, FREE_LIST_HEAD_1AEB80, 4u);
+}
+int small_writes_link_free_e(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, 0x0025A868u, 4u);
+    return add_write_range(out, max, n, FREE_LIST_HEAD_1AEB80, 4u);
+}
+int small_writes_link_free_f(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, 0x0025A874u, 4u);
+    return add_write_range(out, max, n, FREE_LIST_HEAD_1AEB80, 4u);
+}
+
+/* Single global word stores (boot flags / RNG seeds). */
+static void set_global_word(uint32_t va, uint32_t v) { *GUEST(uint32_t, va) = v; }
+
+void small_glue_set_boot_a(void) { set_global_word(0x0025ABA0u, 0x3EB2B8C3u); guest_return(0); }
+void small_glue_set_boot_b(void) { set_global_word(0x0025AB94u, 0xBF860A92u); guest_return(0); }
+void small_glue_set_boot_c(void) { set_global_word(0x0025AB98u, 0xBEB2B8C3u); guest_return(0); }
+void small_glue_set_boot_d(void) { set_global_word(0x0025AB9Cu, 0x3DB2B8C3u); guest_return(0); }
+void small_glue_set_boot_e(void) { set_global_word(0x002789ACu, 0x00275198u); guest_return(0); }
+void small_glue_set_boot_f(void) { set_global_word(0x002789A8u, 0x00275188u); guest_return(0); }
+
+int small_writes_set_boot_a(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0025ABA0u, 4u); }
+int small_writes_set_boot_b(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0025AB94u, 4u); }
+int small_writes_set_boot_c(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0025AB98u, 4u); }
+int small_writes_set_boot_d(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0025AB9Cu, 4u); }
+int small_writes_set_boot_e(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x002789ACu, 4u); }
+int small_writes_set_boot_f(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x002789A8u, 4u); }
+
+/* Accessors returning the address of a static data block. */
+void small_glue_get_static_a(void) { g_eax = 0x00286EF4u; guest_return(0); }
+void small_glue_get_static_b(void) { g_eax = 0x00286F94u; guest_return(0); }
+void small_glue_get_static_c(void) { g_eax = 0x0028732Cu; guest_return(0); }
+void small_glue_get_static_d(void) { g_eax = 0x00287450u; guest_return(0); }
+void small_glue_get_static_e(void) { g_eax = 0x0028774Cu; guest_return(0); }
+void small_glue_get_static_f(void) { g_eax = 0x002877C4u; guest_return(0); }
+void small_glue_get_static_g(void) { g_eax = 0x002877ECu; guest_return(0); }
+
+/* Cubic-curve setup forwarders: fixed control points into a static
+ * segment object (callee cubic_segment_setup writes 0x18 at ecx). */
+#define CUBIC_SETUP_1AE390_VA 0x000D7F40u
+static const uint32_t k_cubic_a_1ae390[5] = { 0u, 0x3E800000u, 0x3F400000u, 0x3F800000u, 0x3F800000u };
+static const uint32_t k_cubic_b_1ae3c0[5] = { 0u, 0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u };
+
+static void init_cubic(uint32_t segment, const uint32_t *points)
+{
+    guest_call(CUBIC_SETUP_1AE390_VA, segment, 0u, 5u, points);
+}
+
+void small_glue_init_cubic_a(void) { init_cubic(0x0025AB7Cu, k_cubic_a_1ae390); guest_return(0); }
+void small_glue_init_cubic_b(void) { init_cubic(0x0025ABA4u, k_cubic_b_1ae3c0); guest_return(0); }
+void small_glue_init_cubic_c(void) { init_cubic(0x0025B144u, k_cubic_a_1ae390); guest_return(0); }
+
+int small_writes_init_cubic_a(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0025AB7Cu, 0x18u); }
+int small_writes_init_cubic_b(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0025ABA4u, 0x18u); }
+int small_writes_init_cubic_c(GuestRange *out, int max) { return add_write_range(out, max, 0, 0x0025B144u, 0x18u); }
+
+/* 0x001AEFC0: seed the free-record pool: 0x400 records of 0x14 bytes,
+ * each { next_free_marker, 0, 0, 0, 0 }. The result is the end pointer. */
+#define FREE_RECORDS_1AEFC0 0x0027E738u
+#define FREE_RECORDS_END_1AEFC0 0x00283740u
+static uint32_t init_free_records(void)
+{
+    uint32_t rec = FREE_RECORDS_1AEFC0;
+    uint32_t i;
+    for (i = 0; i < 0x400u; i++) {
+        const uint32_t s1 = rec + 4u, s2 = rec + 8u, s3 = rec + 0xCu, s4 = rec + 0x10u;
+        *GUEST(uint32_t, rec) = 0x002347D4u;
+        *GUEST(uint32_t, s1) = 0u;
+        *GUEST(uint32_t, s2) = 0u;
+        *GUEST(uint32_t, s3) = 0u;
+        *GUEST(uint32_t, s4) = 0u;
+        rec += 0x14u;
+    }
+    return FREE_RECORDS_END_1AEFC0; /* the original's running pointer */
+}
+void small_glue_init_free_records(void) { g_eax = init_free_records(); guest_return(0); }
+int small_writes_init_free_records(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, FREE_RECORDS_1AEFC0, 0x400u * 0x14u);
+}
+
+/* 0x00089C70: mark the object ready: [self+8] = 3. Immediate store, so
+ * the return register keeps the caller's value. */
+static void set_state_three(uint32_t self)
+{
+    const uint32_t slot = self + 8u;
+    *GUEST(uint32_t, slot) = 3u;
+}
+void small_glue_set_state_three(void) { set_state_three(g_ecx); guest_return(0); }
+int small_writes_set_state_three(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 8u, 4u);
+}
+
+/* 0x000E0A30: clear the far flag at self+0x488. */
+static void clear_far_flag(uint32_t self)
+{
+    const uint32_t slot = self + 0x488u;
+    *GUEST(uint32_t, slot) = 0u;
+}
+void small_glue_clear_far_flag(void) { clear_far_flag(g_ecx); guest_return(0); }
+int small_writes_clear_far_flag(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 0x488u, 4u);
+}
+
+/* 0x00042620: store the caller's word at self+0x48 and hand it back. */
+static uint32_t set_target_word(uint32_t self, uint32_t value)
+{
+    const uint32_t slot = self + 0x48u;
+    *GUEST(uint32_t, slot) = value;
+    return value;
+}
+void small_glue_set_target_word(void) { g_eax = set_target_word(g_ecx, guest_arg(0)); guest_return(4); }
+int small_writes_set_target_word(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 0x48u, 4u);
+}
+
+/* 0x0012B600: the status byte at self+0xB1 (the low byte; the upper
+ * bytes of the return register are the caller's, so only the low byte
+ * is the result). */
+static uint32_t get_status_byte(uint32_t self)
+{
+    const uint32_t slot = self + 0xB1u;
+    return *GUEST(const uint8_t, slot);
+}
+void small_glue_get_status_byte(void) { g_eax = get_status_byte(g_ecx); guest_return(0); }
+
+/* 0x001AA930: fill a 16-byte descriptor block the caller allocated:
+ * { 0, 0xD0, 0x2C, 5 }; the block pointer is the result. */
+static uint32_t init_descriptor_block(uint32_t block)
+{
+    const uint32_t s1 = block + 4u, s2 = block + 8u, s3 = block + 0xCu;
+    *GUEST(uint32_t, block) = 0u;
+    *GUEST(uint32_t, s1) = 0xD0u;
+    *GUEST(uint32_t, s2) = 0x2Cu;
+    *GUEST(uint32_t, s3) = 5u;
+    return block;
+}
+void small_glue_init_descriptor_block(void) { g_eax = init_descriptor_block(guest_arg(0)); guest_return(4); }
+int small_writes_init_descriptor_block(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), 0x10u);
+}
+
+/* 0x0002DDE0: is bit set in the flags word of the object passed as the
+ * stack argument? Forwarder to flags_any with mask 9. */
+#define FLAGS_ANY_2DDE0_VA 0x000417A0u
+static const uint32_t k_mask_nine_2ddee[1] = { 9u };
+static uint32_t flags_any_nine(uint32_t obj)
+{
+    return guest_call(FLAGS_ANY_2DDE0_VA, obj, 0u, 1u, k_mask_nine_2ddee);
+}
+void small_glue_flags_any_nine(void) { g_eax = flags_any_nine(guest_arg(0)); guest_return(4); }
+
+/* 0x000816A0: hand the linked successor to the empty routine: a tail
+ * jump whose only visible effect is reading the link. */
+#define NEXT_NOOP_816A0_VA 0x00029B30u
+static void tail_next_noop(uint32_t self)
+{
+    const uint32_t slot = self + 0x138u;
+    guest_tail_jump(NEXT_NOOP_816A0_VA, *GUEST(const uint32_t, slot));
+}
+void small_glue_tail_next_noop(void) { tail_next_noop(g_ecx); }
+/* The routine writes nothing; the link slot it reads is declared so the
+ * negative control has a byte to flip. */
+int small_writes_tail_next_noop(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 0x138u, 4u);
+}

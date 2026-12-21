@@ -242,6 +242,23 @@ nothing from `/var/tmp` committed.
   `lists_writes_pool_thread_free_list`; the capture format is page-based and
   unaffected. 507B0 re-gated with the raised cap: 313 calls, 0 mismatches.
   1242 verified.
+- **Batches 41–42 (2026-12-22): the easy head, fully harvested.** 57 routines,
+  all verified live: batch 41 was the 38 trivial T1 boot stubs (class-init pairs,
+  float/pointer table fills, free-list pushes, single-word boot setters, static
+  getters, cubic forwarders, the 0x400-record free pool); batch 42a took 7 small
+  accessors; batch 42b took the 12 remaining T2s — the std::vector range family
+  (59C40/5CA70 erase, 59B40 insert, both element sizes 0x4C/0x1C, magic-number
+  division replaced by honest C division) and six boot constructors
+  (CE570, 134650, DB2D0, 97950, D1E30, 677B0) plus 7B900 matrix_gather_rows.
+  **The grade's R1-offsets rule fires on any numeric literal inside a `GUEST()`
+  address argument — precompute into a variable, or (better for field soup) use
+  a padded struct with `_Static_assert` and typed-pointer array indexing.**
+  Two faithfulness catches: 59B40 parks its two split counts in the caller's
+  arg slots `[E+4]`/`[E+8]` (glue writes them, declared); 10E370's empty-vector
+  path returns arg0, not 0. 134650's slot has an 8th write (float at +0x1C) and
+  D1E30's float loop runs 16 iterations (contiguous 0x8DC..0x9DC runs) — both
+  caught by replay word diffs, not inference. **Easy and medium cards are now
+  both at 0; 1299 verified, 27 written, 2837 hard remain.**
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
   5FF10 (refresh_selection, two callee calls + kind-pick), 9E0D0

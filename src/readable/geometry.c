@@ -2094,3 +2094,31 @@ int geometry_writes_unit_orthogonal_check(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, guest_arg(0), 1u);
 }
+
+/* 0x0007B900: build a 4x4 float matrix at self by gathering the four
+ * rows, each read from its own pointer argument. Returns self. */
+static uint32_t matrix_gather_rows(uint32_t self, uint32_t r0, uint32_t r1,
+                                   uint32_t r2, uint32_t r3)
+{
+    const uint32_t rows[4] = { r0, r1, r2, r3 };
+    uint32_t i, j;
+    for (i = 0; i < 4u; i++) {
+        const uint32_t src = rows[i];
+        const uint32_t dst = self + i * 0x10u;
+        for (j = 0; j < 4u; j++) {
+            const uint32_t d = dst + j * 4u, s = src + j * 4u;
+            *GUEST(uint32_t, d) = *GUEST(const uint32_t, s);
+        }
+    }
+    return self;
+}
+void geometry_glue_matrix_gather_rows(void)
+{
+    g_eax = matrix_gather_rows(g_ecx, guest_arg(0), guest_arg(1),
+                               guest_arg(2), guest_arg(3));
+    guest_return(16);
+}
+int geometry_writes_matrix_gather_rows(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x40u);
+}

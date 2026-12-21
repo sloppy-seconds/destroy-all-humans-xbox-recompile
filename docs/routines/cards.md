@@ -15,89 +15,19 @@ them. Take the first one nobody has claimed in your class. The skill:
 
 | class | count |
 |---|---:|
-| easy | 69 |
-| medium | 1 |
+| easy | 0 |
+| medium | 0 |
 | hard | 2837 |
 
 ## easy
 
 | VA | tier | insns | callers | route calls | flags | lifted C |
 |---|---|---:|---:|---:|---|---|
-| 0x0008A8E0 | T2 | 60 | 2 | 1 |  | [recomp_0012.c:28729](../../src/recomp/gen/recomp_0012.c#L28729) |
-| 0x000363B0 | T2 | 80 | 2 | 3 | callees: 0x29B30 | [recomp_0004.c:9051](../../src/recomp/gen/recomp_0004.c#L9051) |
-| 0x0008A970 | T2 | 95 | 2 | 1 |  | [recomp_0012.c:28857](../../src/recomp/gen/recomp_0012.c#L28857) |
-| 0x00075470 | T2 | 12 | 1 | 6 | callees: 0x507B0 | [recomp_0010.c:18194](../../src/recomp/gen/recomp_0010.c#L18194) |
-| 0x000E36C0 | T2 | 13 | 1 | 1 | callees: 0xE33D0 | [recomp_0022.c:9200](../../src/recomp/gen/recomp_0022.c#L9200) |
-| 0x000CE8A0 | T2 | 16 | 1 | 1 | callees: 0x19E6E0 | [recomp_0019.c:22151](../../src/recomp/gen/recomp_0019.c#L22151) |
-| 0x00089A20 | T2 | 24 | 1 | 1 | callees: 0x899E0 | [recomp_0012.c:25945](../../src/recomp/gen/recomp_0012.c#L25945) |
-| 0x000E9DD0 | T2 | 26 | 1 | 1 | callees: 0xD8380 | [recomp_0023.c:5292](../../src/recomp/gen/recomp_0023.c#L5292) |
-| 0x000AF5B0 | T2 | 27 | 1 | 1 | callees: 0xE2300 | [recomp_0016.c:14807](../../src/recomp/gen/recomp_0016.c#L14807) |
-| 0x000CE570 | T1 | 28 | 1 | 1 |  | [recomp_0019.c:21387](../../src/recomp/gen/recomp_0019.c#L21387) |
-| 0x00181490 | T2 | 28 | 1 | 3 | callees: 0xB8CE0 | [recomp_0036.c:23846](../../src/recomp/gen/recomp_0036.c#L23846) |
-| 0x000D36C0 | T2 | 30 | 1 | 1 | callees: 0xD3C80 | [recomp_0020.c:4591](../../src/recomp/gen/recomp_0020.c#L4591) |
-| 0x00134650 | T1 | 31 | 1 | 3 |  | [recomp_0030.c:19838](../../src/recomp/gen/recomp_0030.c#L19838) |
-| 0x000D2200 | T2 | 41 | 1 | 2 | callees: 0xCFCE0 | [recomp_0020.c:198](../../src/recomp/gen/recomp_0020.c#L198) |
-| 0x0007B900 | T2 | 44 | 1 | 1 |  | [recomp_0011.c:7941](../../src/recomp/gen/recomp_0011.c#L7941) |
-| 0x000DB2D0 | T2 | 45 | 1 | 1 | callees: 0xDAB00, 0xDBCE0 | [recomp_0021.c:8124](../../src/recomp/gen/recomp_0021.c#L8124) |
-| 0x0010E520 | T2 | 53 | 1 | 3 |  | [recomp_0026.c:10262](../../src/recomp/gen/recomp_0026.c#L10262) |
-| 0x0010E370 | T2 | 55 | 1 | 3 |  | [recomp_0026.c:9886](../../src/recomp/gen/recomp_0026.c#L9886) |
-| 0x00059C40 | T2 | 60 | 1 | 2 |  | [recomp_0007.c:26932](../../src/recomp/gen/recomp_0007.c#L26932) |
-| 0x00097950 | T2 | 71 | 1 | 3 | callees: 0xD51D0 | [recomp_0014.c:5556](../../src/recomp/gen/recomp_0014.c#L5556) |
-| 0x000D1E30 | T2 | 72 | 1 | 1 | callees: 0xCFB50, 0xD0430 | [recomp_0019.c:32274](../../src/recomp/gen/recomp_0019.c#L32274) |
-| 0x000677B0 | T2 | 85 | 1 | 6 |  | [recomp_0009.c:3120](../../src/recomp/gen/recomp_0009.c#L3120) |
-| 0x0005CA70 | T2 | 86 | 1 | 2 | callees: 0x29B30 | [recomp_0007.c:36931](../../src/recomp/gen/recomp_0007.c#L36931) |
-| 0x00059B40 | T2 | 93 | 1 | 5 |  | [recomp_0007.c:26697](../../src/recomp/gen/recomp_0007.c#L26697) |
-| 0x000816A0 | T2 | 2 | 0 | 4 | callees: 0x29B30 tail | [recomp_0011.c:25114](../../src/recomp/gen/recomp_0011.c#L25114) |
-| 0x00089C70 | T1 | 2 | 0 | 2 |  | [recomp_0012.c:26472](../../src/recomp/gen/recomp_0012.c#L26472) |
-| 0x000E0A30 | T1 | 2 | 0 | 4 |  | [recomp_0022.c:591](../../src/recomp/gen/recomp_0022.c#L591) |
-| 0x0012B600 | T1 | 2 | 0 | 2 |  | [recomp_0029.c:19520](../../src/recomp/gen/recomp_0029.c#L19520) |
-| 0x00166490 | T1 | 2 | 0 | 2 |  | [recomp_0035.c:8998](../../src/recomp/gen/recomp_0035.c#L8998) |
-| 0x001707A0 | T1 | 2 | 0 | 6 |  | [recomp_0035.c:32830](../../src/recomp/gen/recomp_0035.c#L32830) |
-| 0x001853A0 | T1 | 2 | 0 | 6 |  | [recomp_0037.c:2179](../../src/recomp/gen/recomp_0037.c#L2179) |
-| 0x0018F7C0 | T1 | 2 | 0 | 2 |  | [recomp_0038.c:212](../../src/recomp/gen/recomp_0038.c#L212) |
-| 0x001A5AF0 | T1 | 2 | 0 | 6 |  | [recomp_0040.c:14988](../../src/recomp/gen/recomp_0040.c#L14988) |
-| 0x001A9D70 | T1 | 2 | 0 | 4 |  | [recomp_0040.c:25249](../../src/recomp/gen/recomp_0040.c#L25249) |
-| 0x001A9E80 | T1 | 2 | 0 | 2 |  | [recomp_0040.c:25461](../../src/recomp/gen/recomp_0040.c#L25461) |
-| 0x001AE3F0 | T1 | 2 | 0 | 2 |  | [recomp_0044.c:5285](../../src/recomp/gen/recomp_0044.c#L5285) |
-| 0x001AE400 | T1 | 2 | 0 | 2 |  | [recomp_0044.c:5302](../../src/recomp/gen/recomp_0044.c#L5302) |
-| 0x001AE410 | T1 | 2 | 0 | 2 |  | [recomp_0044.c:5319](../../src/recomp/gen/recomp_0044.c#L5319) |
-| 0x001AE420 | T1 | 2 | 0 | 2 |  | [recomp_0044.c:5336](../../src/recomp/gen/recomp_0044.c#L5336) |
-| 0x001AEF30 | T1 | 2 | 0 | 2 |  | [recomp_0045.c:1949](../../src/recomp/gen/recomp_0045.c#L1949) |
-| 0x001AEF40 | T1 | 2 | 0 | 2 |  | [recomp_0045.c:1966](../../src/recomp/gen/recomp_0045.c#L1966) |
-| 0x00042620 | T1 | 3 | 0 | 2 |  | [recomp_0005.c:18251](../../src/recomp/gen/recomp_0005.c#L18251) |
-| 0x0002DDE0 | T2 | 4 | 0 | 4 | callees: 0x417A0 | [recomp_0003.c:18129](../../src/recomp/gen/recomp_0003.c#L18129) |
-| 0x001AEB80 | T1 | 4 | 0 | 2 |  | [recomp_0045.c:1223](../../src/recomp/gen/recomp_0045.c#L1223) |
-| 0x001AF490 | T1 | 4 | 0 | 2 |  | [recomp_0045.c:2974](../../src/recomp/gen/recomp_0045.c#L2974) |
-| 0x001AF4B0 | T1 | 4 | 0 | 2 |  | [recomp_0045.c:2993](../../src/recomp/gen/recomp_0045.c#L2993) |
-| 0x001AF4D0 | T1 | 4 | 0 | 2 |  | [recomp_0045.c:3012](../../src/recomp/gen/recomp_0045.c#L3012) |
-| 0x001AF6E0 | T1 | 4 | 0 | 2 |  | [recomp_0045.c:3400](../../src/recomp/gen/recomp_0045.c#L3400) |
-| 0x001AF740 | T1 | 4 | 0 | 2 |  | [recomp_0045.c:3460](../../src/recomp/gen/recomp_0045.c#L3460) |
-| 0x001AA930 | T1 | 6 | 0 | 6 |  | [recomp_0041.c:799](../../src/recomp/gen/recomp_0041.c#L799) |
-| 0x001AE390 | T2 | 8 | 0 | 2 | callees: 0xD7F40 | [recomp_0044.c:5223](../../src/recomp/gen/recomp_0044.c#L5223) |
-| 0x001AE3C0 | T2 | 8 | 0 | 2 | callees: 0xD7F40 | [recomp_0044.c:5254](../../src/recomp/gen/recomp_0044.c#L5254) |
-| 0x001AE5D0 | T2 | 8 | 0 | 2 | callees: 0xD7F40 | [recomp_0045.c:214](../../src/recomp/gen/recomp_0045.c#L214) |
-| 0x001AE6F0 | T1 | 8 | 0 | 2 |  | [recomp_0045.c:386](../../src/recomp/gen/recomp_0045.c#L386) |
-| 0x001AE720 | T1 | 11 | 0 | 2 |  | [recomp_0045.c:415](../../src/recomp/gen/recomp_0045.c#L415) |
-| 0x001AE760 | T1 | 11 | 0 | 2 |  | [recomp_0045.c:447](../../src/recomp/gen/recomp_0045.c#L447) |
-| 0x001AE850 | T1 | 11 | 0 | 2 |  | [recomp_0045.c:552](../../src/recomp/gen/recomp_0045.c#L552) |
-| 0x001AE8D0 | T1 | 11 | 0 | 2 |  | [recomp_0045.c:646](../../src/recomp/gen/recomp_0045.c#L646) |
-| 0x001AE900 | T1 | 11 | 0 | 2 |  | [recomp_0045.c:689](../../src/recomp/gen/recomp_0045.c#L689) |
-| 0x001AE930 | T1 | 11 | 0 | 2 |  | [recomp_0045.c:732](../../src/recomp/gen/recomp_0045.c#L732) |
-| 0x001AE960 | T1 | 11 | 0 | 2 |  | [recomp_0045.c:775](../../src/recomp/gen/recomp_0045.c#L775) |
-| 0x001AE990 | T1 | 11 | 0 | 2 |  | [recomp_0045.c:818](../../src/recomp/gen/recomp_0045.c#L818) |
-| 0x001AEFC0 | T1 | 13 | 0 | 2 |  | [recomp_0045.c:2109](../../src/recomp/gen/recomp_0045.c#L2109) |
-| 0x001AE7A0 | T1 | 14 | 0 | 2 |  | [recomp_0045.c:479](../../src/recomp/gen/recomp_0045.c#L479) |
-| 0x001AE330 | T1 | 17 | 0 | 2 |  | [recomp_0044.c:5185](../../src/recomp/gen/recomp_0044.c#L5185) |
-| 0x001AE7F0 | T1 | 17 | 0 | 2 |  | [recomp_0045.c:514](../../src/recomp/gen/recomp_0045.c#L514) |
-| 0x001AE430 | T1 | 23 | 0 | 2 |  | [recomp_0045.c:17](../../src/recomp/gen/recomp_0045.c#L17) |
-| 0x001AE4B0 | T1 | 23 | 0 | 2 |  | [recomp_0045.c:74](../../src/recomp/gen/recomp_0045.c#L74) |
-| 0x001AE530 | T1 | 23 | 0 | 2 |  | [recomp_0045.c:118](../../src/recomp/gen/recomp_0045.c#L118) |
 
 ## medium
 
 | VA | tier | insns | callers | route calls | flags | lifted C |
 |---|---|---:|---:|---:|---|---|
-| 0x000680E0 | T2 | 106 | 1 | 3 | x87; callees: 0x67480, 0x675D0 (not readable), 0xD4300 | [recomp_0009.c:4724](../../src/recomp/gen/recomp_0009.c#L4724) |
 
 ## hard
 
