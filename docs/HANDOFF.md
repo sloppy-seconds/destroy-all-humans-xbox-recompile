@@ -183,6 +183,20 @@ nothing from `/var/tmp` committed.
   chain > 32 KB snapshot cap). Remaining easy head: 8A8E0/8A970 (60/95
   insn binary searches over 72-byte records), 363B0 (80 insns, callee is
   the empty routine 29B30).**
+- **Batch 37 (2026-12-21): the last three easy-head cards.** 8A8E0
+  find_record_slot (binary search over the 72-byte array; the empty-array
+  path *returns immediately* — a truncated lift view had made it look like
+  a fall-through, and the wrong model wrote through a double-dereferenced
+  out pointer; the args are out-pointer/key-pointer, both deref'd once),
+  8A970 insert_record_gap (opens an n1-record gap via two backward rep-movsd
+  loops, counters parked in the caller's arg slots — visible writes), and
+  363B0 erase_record_gap (the inverse over 20-byte records, 18 of 20 bytes
+  copied, tail records handed to the verified empty 29B30; passed replay
+  first try). All three verified live (1/1/3 calls, 0 mismatches, 300 s).
+  Grade lessons: register-named locals (esi/edi) fire R1; arithmetic inside
+  a `GUEST(...)` address argument fires R1 offsets — precompute the address
+  into a variable first. Easy head now exhausted; next value is porting
+  675D0 to unlock 680E0.
 - **Batch 20 (2026-12-21): the four deferred smalls.** 89980 (retire_global_block,
   tail-jump chain via `guest_tail_jump` after a real `guest_thiscall` notify),
   5FF10 (refresh_selection, two callee calls + kind-pick), 9E0D0

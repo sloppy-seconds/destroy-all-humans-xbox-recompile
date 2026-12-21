@@ -2683,3 +2683,251 @@ int arrays_writes_map_insert_via_slots(GuestRange *out, int max)
         n = add_write_range(out, max, n, e, 8u);
     return n;
 }
+
+/* 0x0008A8E0: binary search self's 72-byte record array (count at +4,
+ * data at +0xC) for the key at [key_slot]. An exact hit stores the record
+ * address into *out_slot; otherwise the array is re-probed at the last
+ * midpoint and, if that record is below the key, the next one is chosen
+ * (upper-bound insertion point). An empty array just publishes its data
+ * pointer through out_slot and returns. thiscall, 2 stack args
+ * (out pointer, key pointer); ret 8; eax = the out pointer. */
+static uint32_t find_record_slot(uint32_t self, uint32_t out_slot, uint32_t key_slot)
+{
+    const Array72_8A730 *a = GUEST(const Array72_8A730, self);
+    const uint32_t out = GUEST_U32(out_slot);
+    const uint32_t count = (uint32_t)a->count_0x04;
+    uint32_t idx = 0u;
+    int32_t hi, lo = 0;
+    if (count == 0u) {
+        *GUEST(uint32_t, out) = a->data_0x0C;
+        return out;
+    }
+    hi = (int32_t)(count - 1u);
+    if (hi >= 0) {
+        const uint32_t arr = a->data_0x0C;
+        const uint32_t key = GUEST_U32(GUEST_U32(key_slot));
+        for (;;) {
+            const int32_t sum = hi + lo;
+            const int32_t mid = (sum - (sum < 0 ? -1 : 0)) >> 1;
+            const uint32_t rec_addr = arr + (uint32_t)mid * 72u;
+            const uint32_t rec = GUEST_U32(rec_addr);
+            idx = (uint32_t)mid;
+            if (rec > key) {
+                hi = mid - 1;
+            } else if (rec == key) {
+                *GUEST(uint32_t, out) = rec_addr;
+                return out;
+            } else {
+                lo = mid + 1;
+            }
+            if (!(lo <= hi))
+                break;
+        }
+    }
+    {
+        const uint32_t arr = a->data_0x0C;
+        const uint32_t key = GUEST_U32(GUEST_U32(key_slot));
+        const uint32_t probe_addr = arr + idx * 72u;
+        if (GUEST_U32(probe_addr) < key) {
+            const uint32_t next_addr = probe_addr + 72u;
+            *GUEST(uint32_t, out) = next_addr;
+        } else {
+            *GUEST(uint32_t, out) = probe_addr;
+        }
+    }
+    return out;
+}
+void arrays_glue_find_record_slot(void)
+{
+    g_eax = find_record_slot(g_ecx, g_esp + 4u, g_esp + 8u);
+    guest_return(8);
+}
+int arrays_writes_find_record_slot(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, GUEST_U32(g_esp + 4u), 4u);
+}
+
+/* 0x0008A970: open a gap of n1 = (arg0 - arg1)/72 records at record
+ * index count - q2, where q2 = (base + count*72 - arg1)/72 — i.e. arg1
+ * is the insertion pointer and arg0 = arg1 + n1*72 its end. The two
+ * backward rep-movsd loops together shift records [count-q2 .. count-1]
+ * up by n1; the loop counters are parked in the caller's arg slots.
+ * thiscall, 2 stack args; ret 8; eax = new count. */
+static int32_t div72_magic(int32_t d)
+{
+    const int64_t p = (int64_t)(int32_t)0x38E38E39 * (int64_t)d;
+    const int32_t hi = (int32_t)((uint64_t)p >> 32);
+    const int32_t q = hi >> 4;
+    return q + (q >> 31);
+}
+static void copy72(uint32_t dst, uint32_t src)
+{
+    const uint32_t *s = GUEST(const uint32_t, src);
+    uint32_t *d = GUEST(uint32_t, dst);
+    uint32_t w;
+    for (w = 0; w < 18u; w++)
+        d[w] = s[w];
+}
+static uint32_t insert_record_gap(uint32_t self, uint32_t slot4, uint32_t slot8)
+{
+    Array72_8A730 *a = GUEST(Array72_8A730, self);
+    const uint32_t arg0 = GUEST_U32(slot4);
+    const uint32_t arg1 = GUEST_U32(slot8);
+    const int32_t count = a->count_0x04;
+    const uint32_t base = a->data_0x0C;
+    const int32_t n1 = div72_magic((int32_t)(arg0 - arg1));
+    const int32_t q2 = div72_magic((int32_t)(base + (uint32_t)count * 72u - arg1));
+    int32_t ctr, shift_n;
+    if (q2 > 0) {
+        ctr = q2 - n1;
+        shift_n = n1;
+        *GUEST(int32_t, slot4) = ctr;
+    } else {
+        ctr = 0;
+        shift_n = 0;
+        *GUEST(int32_t, slot4) = 0;
+    }
+    if (shift_n > 0) {
+        uint32_t src = base + (uint32_t)(count - 1) * 72u;
+        uint32_t dst = base + (uint32_t)(count - 1 + n1) * 72u;
+        int32_t j;
+        *GUEST(int32_t, slot8) = (count - 1) * 72;
+        for (j = shift_n; j != 0; j--) {
+            if (dst != 0u)
+                copy72(dst, src);
+            dst -= 72u;
+            src -= 72u;
+            *GUEST(int32_t, slot8) = (int32_t)((count - 1) * 72 - (shift_n - j + 1) * 72);
+        }
+    }
+    if (ctr > 0) {
+        uint32_t src = base + (uint32_t)(count - 1 - n1) * 72u;
+        uint32_t dst = base + (uint32_t)(count - 1) * 72u;
+        int32_t j;
+        *GUEST(int32_t, slot4) = ctr;
+        for (j = ctr; j != 0; j--) {
+            copy72(dst, src);
+            dst -= 72u;
+            src -= 72u;
+            *GUEST(int32_t, slot4) = j - 1;
+        }
+    }
+    a->count_0x04 = count + n1;
+    return (uint32_t)(count + n1);
+}
+void arrays_glue_insert_record_gap(void)
+{
+    const uint32_t self = g_ecx;
+    g_eax = insert_record_gap(self, g_esp + 4u, g_esp + 8u);
+    g_ecx = self;
+    guest_return(8);
+}
+int arrays_writes_insert_record_gap(GuestRange *out, int max)
+{
+    const Array72_8A730 *a = GUEST(const Array72_8A730, g_ecx);
+    const uint32_t arg0 = guest_arg(0);
+    const uint32_t arg1 = guest_arg(1);
+    const int32_t count = a->count_0x04;
+    const uint32_t base = a->data_0x0C;
+    const int32_t n1 = div72_magic((int32_t)(arg0 - arg1));
+    const int32_t q2 = div72_magic((int32_t)(base + (uint32_t)count * 72u - arg1));
+    int k = add_write_range(out, max, 0, g_ecx + 4u, 4u);
+    k = add_write_range(out, max, k, g_esp + 4u, 4u);
+    if (n1 > 0)
+        k = add_write_range(out, max, k, g_esp + 8u, 4u);
+    if (q2 > 0 && q2 + n1 > 0)
+        k = add_write_range(out, max, k, base + (uint32_t)(count - q2) * 72u,
+                            (uint32_t)(q2 + n1) * 72u);
+    return k;
+}
+
+/* 0x000363B0: close a gap of n1 = (arg1 - arg0)/20 records in self's
+ * 20-byte record array (count at +0, data at +8): arg1 is the gap-end
+ * pointer, q2 = (data + count*20 - arg1)/20 records below it, and the
+ * gap starts at record idx = (arg0 - data)/20. The copy loop shifts
+ * records [idx+n1-q2+1 .. idx+n1] down by n1 (18 of the 20 bytes each),
+ * the count loses n1, and each of the n1 orphaned tail records gets a
+ * call to the (empty) destructor 0x29B30. thiscall, 2 stack args;
+ * ret 8; eax = new count. */
+typedef struct { int32_t count_0x00; uint8_t unknown_0x04[4]; uint32_t data_0x08; } Array20_363B0;
+_Static_assert(offsetof(Array20_363B0, count_0x00) == 0, "Array20_363B0");
+_Static_assert(offsetof(Array20_363B0, data_0x08) == 8, "Array20_363B0");
+typedef struct {
+    uint32_t w_0x00[4];
+    uint8_t b_0x10[2];
+    uint8_t unknown_0x12[2];
+} Rec20_363B0;
+_Static_assert(sizeof(Rec20_363B0) == 20, "Rec20_363B0");
+static int32_t div20_magic(int32_t d)
+{
+    const int64_t p = (int64_t)(int32_t)0x66666667 * (int64_t)d;
+    const int32_t hi = (int32_t)((uint64_t)p >> 32);
+    const int32_t q = hi >> 3;
+    return q + (q >> 31);
+}
+static void copy18(uint32_t dst, uint32_t src)
+{
+    const Rec20_363B0 *s = GUEST(const Rec20_363B0, src);
+    Rec20_363B0 *d = GUEST(Rec20_363B0, dst);
+    d->w_0x00[0] = s->w_0x00[0];
+    d->w_0x00[1] = s->w_0x00[1];
+    d->w_0x00[2] = s->w_0x00[2];
+    d->w_0x00[3] = s->w_0x00[3];
+    d->b_0x10[0] = s->b_0x10[0];
+    d->b_0x10[1] = s->b_0x10[1];
+}
+static uint32_t erase_record_gap(uint32_t self, uint32_t slot4, uint32_t slot8)
+{
+    Array20_363B0 *a = GUEST(Array20_363B0, self);
+    const uint32_t arg0 = GUEST_U32(slot4);
+    const uint32_t arg1 = GUEST_U32(slot8);
+    int32_t count = a->count_0x00;
+    const uint32_t data = a->data_0x08;
+    const int32_t n1 = div20_magic((int32_t)(arg1 - arg0));
+    const int32_t q2 = div20_magic((int32_t)(data + (uint32_t)count * 20u - arg1));
+    const int32_t idx = div20_magic((int32_t)(arg0 - data));
+    if (idx > 0) {
+        uint32_t src = data + (uint32_t)(idx + n1) * 20u;
+        uint32_t dst = data + (uint32_t)idx * 20u;
+        int32_t j;
+        for (j = q2; j != 0; j--) {
+            copy18(dst, src);
+            src -= 20u;
+            dst -= 20u;
+        }
+    }
+    count -= n1;
+    a->count_0x00 = count;
+    if (count > 0) {
+        uint32_t off = (uint32_t)count * 20u;
+        int32_t j;
+        for (j = n1; j != 0; j--) {
+            const uint32_t rec = data + off;
+            guest_call_raw(0x00029B30u, rec, 0u, 0u, NULL);
+            off += 20u;
+        }
+    }
+    return (uint32_t)count;
+}
+void arrays_glue_erase_record_gap(void)
+{
+    g_eax = erase_record_gap(g_ecx, g_esp + 4u, g_esp + 8u);
+    guest_return(8);
+}
+int arrays_writes_erase_record_gap(GuestRange *out, int max)
+{
+    const Array20_363B0 *a = GUEST(const Array20_363B0, g_ecx);
+    const uint32_t arg0 = guest_arg(0);
+    const uint32_t arg1 = guest_arg(1);
+    const int32_t count = a->count_0x00;
+    const uint32_t data = a->data_0x08;
+    const int32_t n1 = div20_magic((int32_t)(arg1 - arg0));
+    const int32_t q2 = div20_magic((int32_t)(data + (uint32_t)count * 20u - arg1));
+    const int32_t idx = div20_magic((int32_t)(arg0 - data));
+    int k = add_write_range(out, max, 0, g_ecx, 4u);
+    if (idx > 0 && q2 > 0)
+        k = add_write_range(out, max, k, data + (uint32_t)(idx + 1 - q2) * 20u,
+                            (uint32_t)q2 * 20u);
+    (void)n1;
+    return k;
+}

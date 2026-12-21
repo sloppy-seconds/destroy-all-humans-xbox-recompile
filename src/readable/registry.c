@@ -99,6 +99,9 @@ void sub_000E9DD0(void); void objects_glue_construct_range_object(void); int obj
 void sub_000AF5B0(void); void objects_glue_construct_ptr_array_af5b0(void); int objects_writes_construct_ptr_array_af5b0(GuestRange *, int);
 void sub_000CE8A0(void); void containers_glue_lookup_flag(void); int containers_writes_lookup_flag(GuestRange *, int);
 void sub_000E36C0(void); void arrays_glue_map_insert_via_slots(void); int arrays_writes_map_insert_via_slots(GuestRange *, int);
+void sub_0008A8E0(void); void arrays_glue_find_record_slot(void); int arrays_writes_find_record_slot(GuestRange *, int);
+void sub_0008A970(void); void arrays_glue_insert_record_gap(void); int arrays_writes_insert_record_gap(GuestRange *, int);
+void sub_000363B0(void); void arrays_glue_erase_record_gap(void); int arrays_writes_erase_record_gap(GuestRange *, int);
 void sub_000EC3E0(void); void small_glue_quantize_pair(void); int small_writes_quantize_pair(GuestRange *, int);
 void sub_00050F30(void); void objects_glue_reset_state(void); int objects_writes_reset_state(GuestRange *, int);
 void sub_001AA960(void); void geometry_glue_unit_orthogonal_check(void); int geometry_writes_unit_orthogonal_check(GuestRange *, int);
@@ -2600,6 +2603,9 @@ static const ReadableRoutine k_routines[] = {
     { 0x000AF5B0u, "construct_ptr_array", sub_000AF5B0, objects_glue_construct_ptr_array_af5b0, RET_INT, objects_writes_construct_ptr_array_af5b0 },
     { 0x000CE8A0u, "lookup_flag", sub_000CE8A0, containers_glue_lookup_flag, RET_INT, containers_writes_lookup_flag },
     { 0x000E36C0u, "map_insert_via_slots", sub_000E36C0, arrays_glue_map_insert_via_slots, RET_INT, arrays_writes_map_insert_via_slots },
+    { 0x0008A8E0u, "find_record_slot", sub_0008A8E0, arrays_glue_find_record_slot, RET_INT, arrays_writes_find_record_slot },
+    { 0x0008A970u, "insert_record_gap", sub_0008A970, arrays_glue_insert_record_gap, RET_INT, arrays_writes_insert_record_gap },
+    { 0x000363B0u, "erase_record_gap", sub_000363B0, arrays_glue_erase_record_gap, RET_INT, arrays_writes_erase_record_gap },
     { 0x000EC3E0u, "quantize_pair", sub_000EC3E0, small_glue_quantize_pair, RET_INT, small_writes_quantize_pair },
     { 0x0005BEB0u, "spring_step", sub_0005BEB0, objects_glue_spring_step, RET_VOID, objects_writes_spring },
     { 0x000B8B30u, "vec4_transform_point_sse", sub_000B8B30, matrix_glue_vec4_transform_point_sse, RET_INT, matrix_writes_vec4 },
