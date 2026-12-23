@@ -290,12 +290,13 @@ void containers_glue_slot_table_release(void)
     guest_return(4);
 }
 
-int containers_writes_slot_table(GuestRange *out, int max)
+int containers_writes_slot_table_at(GuestRange *out, int max, int n0, uint32_t ecx,
+                                    uint32_t index)
 {
-    SlotTable *t = GUEST(SlotTable, g_ecx);
-    uint32_t index = guest_arg(0), run = 0, start;
-    int n = 0;
-    if (add_range(out, &n, max, g_ecx + 0x0C, 4)) return -1;
+    SlotTable *t = GUEST(SlotTable, ecx);
+    uint32_t run = 0, start;
+    int n = n0;
+    if (add_range(out, &n, max, ecx + 0x0C, 4)) return -1;
     if (index > t->mask) return -1;              /* not a valid call: don't compare */
     /* the deleted run before index (all of the ring at most) */
     while (run < t->mask && GUEST_U32(t->states + 4u * ((index - run - 1) & t->mask)) == SLOT_DELETED)
@@ -308,6 +309,11 @@ int containers_writes_slot_table(GuestRange *out, int max)
         if (add_range(out, &n, max, t->states + 4u * start, 4u * (t->mask + 1 - start))) return -1;
     }
     return n;
+}
+
+int containers_writes_slot_table(GuestRange *out, int max)
+{
+    return containers_writes_slot_table_at(out, max, 0, g_ecx, guest_arg(0));
 }
 
 void containers_glue_erase_133f50(void)
@@ -358,11 +364,18 @@ void containers_glue_probe_table_find(void)
     guest_return(8);
 }
 
+/* The explicit-slot form, so a caller whose call site pushes its own argument
+ * can compose it (0x00108EA0 calls 0x000CE830 with its result in a slot of
+ * its own frame). */
+int probe_table_writes(GuestRange *out, int max, int n, uint32_t arg0_slot_va)
+{
+    return add_write_range(out, max, n, arg0_slot_va, 4u);
+}
+
 int containers_writes_arg0_dword(GuestRange *out, int max)
 {
     if (max < 1) return 0;
-    out[0].va = guest_arg(0); out[0].len = 4;
-    return 1;
+    return probe_table_writes(out, max, 0, guest_arg(0));
 }
 
 /* 0x000CE830: the value stored under `key` in the probe table number `slot` of
@@ -2449,6 +2462,159 @@ void containers_glue_sorted_key_value_insert(void)
     guest_return(8);
 }
 
+/* 0x0008B230: insert the pair at arg (key first) into the owner's table at +0x3A4C,
+ * unless the table's count equals its +8 field, which marks it empty: then nothing
+ * is inserted. The result is the inserted entry's address with its low byte forced
+ * to 1 (the callee's own low byte is dropped), or 0 when the table was empty. */
+static uint32_t sorted_pair_insert_unless_empty(uint32_t self, uint32_t pair_at, uint32_t found_slot)
+{
+    const uint32_t table_at = self + (uint32_t)offsetof(OwnerOfPairTable, table);
+    const uint32_t count_at = table_at + (uint32_t)offsetof(SortedPairTable, count);
+    const uint32_t mark_at = table_at + 0x08u;
+    uint32_t slot;
+
+    if (GUEST_U32(count_at) == GUEST_U32(mark_at))
+        return 0u;
+    slot = sorted_key_value_insert(table_at, pair_at, found_slot);
+    return (slot & 0xFFFFFF00u) | 1u;
+}
+
+/* thiscall, one argument (the pair's address); the search result lives in a local
+ * below the entry's slot. */
+void containers_glue_sorted_pair_insert_unless_empty(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, pair = guest_arg(0);
+    g_esp = entry - 0x10u;
+    g_eax = sorted_pair_insert_unless_empty(self, pair, entry - 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int containers_writes_sorted_pair_insert_unless_empty(GuestRange *out, int max)
+{
+    const uint32_t table_at = g_ecx + (uint32_t)offsetof(OwnerOfPairTable, table);
+    const uint32_t count_at = table_at + (uint32_t)offsetof(SortedPairTable, count);
+    const SortedPairTable *table;
+    int n;
+
+    if (GUEST_U32(count_at) == GUEST_U32(table_at + 0x08u))
+        return 0;
+    table = GUEST(const SortedPairTable, table_at);
+    n = add_write_range(out, max, 0, count_at, sizeof(uint32_t));
+    return add_write_range(out, max, n, table->entries,
+                           (table->count + 1u) * (uint32_t)sizeof(KeyValue));
+}
+
+/* 0x0008AD60 finds the 12-byte record whose first dword is the key in the
+ * owner's table at +0x3A5C, answering with the record's address or 0; it
+ * writes only frame slots. 0x0008B190 inserts a record (three stack dwords,
+ * ret 12), making room through 0x0008AE80. Both are called lifted. */
+#define RECORD12_FIND_VA   0x0008AD60u
+#define RECORD12_INSERT_VA 0x0008B190u
+
+/* 0x0008B260: overwrite or insert the 12-byte record at arg in the owner's
+ * table at +0x3A5C, whose records are sorted by their first dword. When the
+ * key is already present the record is copied over the old one in place;
+ * otherwise room is made and the record is inserted, unless the table's count
+ * equals its +8 field, which marks it empty: then nothing happens. The result
+ * is the callee's address with its low byte forced to 1 (the callee's own low
+ * byte is dropped), or 0 when the table was empty. */
+static uint32_t sorted_record12_upsert(uint32_t self, uint32_t rec_at)
+{
+    const uint32_t table_at = self + 0x3A5Cu;
+    const uint32_t count_at = table_at + 4u, mark_at = table_at + 8u;
+    const uint32_t key = GUEST_U32(rec_at);
+    const uint32_t rec_b = rec_at + 4u, rec_c = rec_at + 8u;
+    uint32_t slot = guest_call_raw(RECORD12_FIND_VA, self, 0u, 1u, &key);
+
+    if (slot) {
+        const uint32_t slot_b = slot + 4u, slot_c = slot + 8u;
+        *GUEST(uint32_t, slot) = GUEST_U32(rec_at);
+        *GUEST(uint32_t, slot_b) = GUEST_U32(rec_b);
+        *GUEST(uint32_t, slot_c) = GUEST_U32(rec_c);
+        return (slot & 0xFFFFFF00u) | 1u;
+    }
+    if (GUEST_U32(count_at) == GUEST_U32(mark_at))
+        return 0u;
+    {
+        const uint32_t rec[3] = { GUEST_U32(rec_at), GUEST_U32(rec_b),
+                                  GUEST_U32(rec_c) };
+        const uint32_t ins =
+            guest_call_raw(RECORD12_INSERT_VA, table_at, 0u, 3u, rec);
+        return (ins & 0xFFFFFF00u) | 1u;
+    }
+}
+
+/* thiscall, one argument (the record's address); ret 4. */
+void containers_glue_sorted_record12_upsert(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, rec = guest_arg(0);
+    g_esp = entry - 0x10u;
+    g_eax = sorted_record12_upsert(self, rec);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int containers_writes_sorted_record12_upsert(GuestRange *out, int max)
+{
+    const uint32_t table_at = g_ecx + 0x3A5Cu;
+    const uint32_t count_at = table_at + 4u, mark_at = table_at + 8u;
+    const uint32_t entries_at = table_at + 0x0Cu;
+    const uint32_t count = GUEST_U32(count_at);
+    const uint32_t entries = GUEST_U32(entries_at);
+    int n = 0;
+
+    if (count != GUEST_U32(mark_at)) {
+        n = add_write_range(out, max, n, count_at, 4u);
+        return add_write_range(out, max, n, entries, (count + 1u) * 12u);
+    }
+    if (count != 0u)
+        return add_write_range(out, max, n, entries, count * 12u);
+    return 0;
+}
+
+/* 0x00097DE0 handles the tagged command packet through two vtable slots; its
+ * writes cannot be bounded, so the predictor declines that path. 0x00111650 is
+ * the readable list_message. Both are reached by call. */
+#define TAGGED_COMMAND_RUN_VA 0x00097DE0u
+#define LIST_MESSAGE_VA       0x00111650u
+#define TAGGED_COMMAND_A      0x1E8B523Cu
+#define TAGGED_COMMAND_B      0x7A79A6EAu
+
+/* 0x000980E0: if the packet carries the tagged-command header (two magic
+ * dwords at +4/+8) run the command handler 0x00097DE0 on the object, then
+ * always deliver the packet to the object's message lists (0x00111650);
+ * the result is the list delivery's. */
+static uint32_t tagged_message_dispatch(uint32_t self, uint32_t packet)
+{
+    const uint32_t tag_a_at = packet + 4u, tag_b_at = packet + 8u;
+    if (GUEST_U32(tag_a_at) == TAGGED_COMMAND_A &&
+        GUEST_U32(tag_b_at) == TAGGED_COMMAND_B)
+        guest_call_raw(TAGGED_COMMAND_RUN_VA, self, 0u, 0u, NULL);
+    return guest_call_raw(LIST_MESSAGE_VA, self, 0u, 1u, &packet);
+}
+
+/* thiscall, one argument (the packet's address); ret 4. */
+void containers_glue_tagged_message_dispatch(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, packet = guest_arg(0);
+    g_esp = entry - 0x40u;
+    g_eax = tagged_message_dispatch(self, packet);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int containers_writes_tagged_message_dispatch(GuestRange *out, int max)
+{
+    const uint32_t packet = guest_arg(0);
+    const uint32_t tag_a_at = packet + 4u, tag_b_at = packet + 8u;
+
+    if (GUEST_U32(tag_a_at) == TAGGED_COMMAND_A &&
+        GUEST_U32(tag_b_at) == TAGGED_COMMAND_B)
+        return -1;                       /* 0x00097DE0 dispatches through vtables */
+    return containers_writes_list_message(out, max);
+}
+
 #define INLINE_ARRAY24_MAKE_ROOM_VA 0x00094750u
 
 /* 0x00094B20: insert a copy of an element at a position (an address inside the array):
@@ -3312,6 +3478,97 @@ int containers_writes_inline_ids_remove(GuestRange *out, int max)
     return add_write_range(out, max, n,
                            array + (uint32_t)offsetof(InlineDwordArray, items) + index * (uint32_t)sizeof(uint32_t),
                            ((uint32_t)a->count - index) * (uint32_t)sizeof(uint32_t));
+}
+
+/* 0x00123700: a nonzero request adds this object's id when the flag at +0xC0
+ * is clear; a zero request removes it when the flag is set. The callee receives
+ * the global inline-id owner and this object as its value. */
+#define INLINE_IDS_OWNER_VA 0x00286888u
+#define INLINE_IDS_ADD_VA   0x00134390u
+#define INLINE_IDS_REMOVE_VA 0x00134400u
+
+typedef struct {
+    uint8_t unknown_0x00[0xC0];
+    uint8_t flag_0xC0;
+} InlineStateOwner;
+_Static_assert(offsetof(InlineStateOwner, flag_0xC0) == 0xC0, "InlineStateOwner layout");
+
+typedef enum {
+    INLINE_STATE_NONE,
+    INLINE_STATE_ADD,
+    INLINE_STATE_REMOVE
+} InlineStateOperation;
+
+static InlineStateOperation inline_state_operation(uint32_t self, uint32_t requested)
+{
+    const uint8_t current = GUEST(const InlineStateOwner, self)->flag_0xC0;
+    if (requested != 0 && current == 0)
+        return INLINE_STATE_ADD;
+    if (requested == 0 && current == 1)
+        return INLINE_STATE_REMOVE;
+    return INLINE_STATE_NONE;
+}
+
+static uint32_t inline_state_result(uint32_t self, uint32_t entry_eax)
+{
+    return (entry_eax & 0xFFFFFF00u) | GUEST(const InlineStateOwner, self)->flag_0xC0;
+}
+
+void containers_glue_inline_ids_state_update(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const uint32_t entry_esi = g_esi, entry_eax = g_eax;
+    const uint32_t requested = *GUEST(uint8_t, entry + 4u);
+    const InlineStateOperation op = inline_state_operation(self, requested);
+    g_eax = inline_state_result(self, entry_eax);
+
+    if (op != INLINE_STATE_NONE) {
+        const uint32_t owner = GUEST_U32(INLINE_IDS_OWNER_VA);
+        g_esi = self;
+        g_esp = entry - 4u;                 /* the saved esi slot */
+        if (op == INLINE_STATE_ADD)
+            g_eax = guest_thiscall(INLINE_IDS_ADD_VA, owner, 1, &self);
+        else
+            g_eax = guest_thiscall(INLINE_IDS_REMOVE_VA, owner, 1, &self);
+        g_esp = entry;
+        g_esi = entry_esi;
+        GUEST(InlineStateOwner, self)->flag_0xC0 = op == INLINE_STATE_ADD ? 1 : 0;
+    }
+    guest_return(8);
+}
+
+int containers_writes_inline_ids_state_update(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t requested = *GUEST(uint8_t, g_esp + 4u);
+    const InlineStateOperation op = inline_state_operation(self, requested);
+    uint32_t owner, array;
+    const InlineDwordArray *ids;
+    int n;
+
+    if (op == INLINE_STATE_NONE)
+        return 0;
+    owner = GUEST_U32(INLINE_IDS_OWNER_VA);
+    array = owner + (uint32_t)offsetof(HasInlineIds, ids);
+    ids = GUEST(const InlineDwordArray, array);
+    n = add_write_range(out, max, 0, array, sizeof ids->count);
+    if (op == INLINE_STATE_ADD) {
+        n = add_write_range(out, max, n,
+                            array + (uint32_t)offsetof(InlineDwordArray, items) +
+                                (uint32_t)ids->count * (uint32_t)sizeof(uint32_t),
+                            sizeof(uint32_t));
+    } else {
+        const uint32_t index = inline_dword_array_index_of(ids, self);
+        if (index != (uint32_t)ids->count) {
+            n = add_write_range(out, max, n,
+                                array + (uint32_t)offsetof(InlineDwordArray, items) +
+                                    index * (uint32_t)sizeof(uint32_t),
+                                ((uint32_t)ids->count - index) * (uint32_t)sizeof(uint32_t));
+        }
+    }
+    return add_write_range(out, max, n,
+                           self + (uint32_t)offsetof(InlineStateOwner, flag_0xC0),
+                           sizeof(uint8_t));
 }
 
 /* 0x0008DA50: take a value out of an object's three dword lists: out of the first of the

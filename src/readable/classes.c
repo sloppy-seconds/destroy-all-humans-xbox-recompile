@@ -2546,3 +2546,177 @@ int classes_writes_construct_sentinel(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, 0x54u);
 }
+
+/* 0x000D9F50: construct an object of the class with the vtable at 0x00233980:
+ * run the base constructor 0x000DA9E0 (which stores 0x002339F8 and, through
+ * its own base, 0x00233A08), then replace the vtable and clear the two words
+ * after it. Returns self. */
+#define CONSTRUCT_2339F8_VA 0x000DA9E0u
+#define VTABLE_233980 0x00233980u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t zero_0x04;
+    uint32_t zero_0x08;
+} Obj233980;
+
+static uint32_t construct_233980(uint32_t self_va)
+{
+    guest_thiscall(CONSTRUCT_2339F8_VA, self_va, 0, NULL);
+    Obj233980 *o = GUEST(Obj233980, self_va);
+    o->vtable = VTABLE_233980;
+    o->zero_0x04 = 0;
+    o->zero_0x08 = 0;
+    return self_va;
+}
+
+void classes_glue_construct_233980(void)
+{
+    g_eax = construct_233980(g_ecx);
+    guest_return(0);
+}
+
+int classes_writes_construct_233980(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0xCu);
+}
+
+/* 0x000D9510: construct a named object of the class with the vtable at
+ * 0x0023389C: store the vtable, copy the name argument into +5 (bounded by
+ * 0x10, always terminated), self-link the list node at +0x18, mark +4, and
+ * append the record at [0x00250AF0]+self to the global list whose sentinel
+ * head is 0x00250AE4 and whose tail pointer is 0x00250AE8, bumping the count
+ * at 0x00250AF4. Returns self. */
+#define VTABLE_23389C 0x0023389Cu
+#define NAME_COPY_9510_VA 0x000D52A0u
+#define LIST_HEAD_9510_VA 0x00250AE4u
+#define LIST_TAIL_9510_VA 0x00250AE8u
+#define LIST_BASE_9510_VA 0x00250AF0u
+#define LIST_COUNT_9510_VA 0x00250AF4u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint8_t  marked_0x04;        /* +0x04 */
+    uint8_t  name_0x05[0x10];    /* +0x05  strncpy(name, arg, 0x10): all 0x10 written */
+    uint8_t  unknown_0x15[3];
+    uint32_t node_0x18;          /* +0x18  self-linked node: next, prev, object */
+    uint32_t node_prev_0x1C;
+    uint32_t node_obj_0x20;
+} NamedObj_9510;
+_Static_assert(offsetof(NamedObj_9510, name_0x05) == 0x05, "name at +5");
+_Static_assert(offsetof(NamedObj_9510, node_0x18) == 0x18, "node at +0x18");
+_Static_assert(sizeof(NamedObj_9510) == 0x24, "written span");
+
+typedef struct {
+    uint32_t back_0x00;          /* +0x00  the list sentinel, 0x00250AE4 */
+    uint32_t prev_0x04;          /* +0x04  the old tail */
+    uint32_t obj_0x08;           /* +0x08  this object */
+} ListRec_9510;
+
+static uint32_t construct_named_object(uint32_t self_va, uint32_t name_va)
+{
+    NamedObj_9510 *o = GUEST(NamedObj_9510, self_va);
+    o->vtable = VTABLE_23389C;
+    uint32_t name_at = self_va + (uint32_t)offsetof(NamedObj_9510, name_0x05);
+    const uint32_t size_arg = 0x10u;
+    guest_call(NAME_COPY_9510_VA, name_at, name_va, 1, &size_arg);
+    uint32_t node_at = self_va + (uint32_t)offsetof(NamedObj_9510, node_0x18);
+    o->node_0x18 = node_at;
+    o->node_prev_0x1C = node_at;
+    o->node_obj_0x20 = 0;
+    o->marked_0x04 = 1;
+    uint32_t rec_va = GUEST_U32(LIST_BASE_9510_VA) + self_va;
+    uint32_t tail_va = GUEST_U32(LIST_TAIL_9510_VA);
+    if (rec_va != 0)
+    {
+        ListRec_9510 *rec = GUEST(ListRec_9510, rec_va);
+        rec->back_0x00 = LIST_HEAD_9510_VA;
+        rec->prev_0x04 = tail_va;
+        rec->obj_0x08 = self_va;
+    }
+    GUEST_U32(LIST_TAIL_9510_VA) = rec_va;
+    GUEST_U32(tail_va) = rec_va;
+    GUEST_U32(LIST_COUNT_9510_VA) = GUEST_U32(LIST_COUNT_9510_VA) + 1u;
+    return self_va;
+}
+
+void classes_glue_construct_named_object(void)
+{
+    g_eax = construct_named_object(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int classes_writes_construct_named_object(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(NamedObj_9510));
+    if (n < 0)
+        return -1;
+    n = add_write_range(out, max, n, LIST_TAIL_9510_VA, 4u);
+    if (n < 0)
+        return -1;
+    n = add_write_range(out, max, n, LIST_COUNT_9510_VA, 4u);
+    if (n < 0)
+        return -1;
+    uint32_t tail_va = GUEST_U32(LIST_TAIL_9510_VA);
+    n = add_write_range(out, max, n, tail_va, 4u);
+    if (n < 0)
+        return -1;
+    uint32_t rec_va = GUEST_U32(LIST_BASE_9510_VA) + g_ecx;
+    if (rec_va == 0)
+        return n;
+    return add_write_range(out, max, n, rec_va, sizeof(ListRec_9510));
+}
+
+/* 0x000B0B50: construct an object of the class with the vtable at 0x00230654:
+ * copy the two 3-dword argument blocks to +4 and +0x10, store the length of
+ * the second triple (0x000D4E40, x87 float) at +0x1C, and clear +0x20..+0x2C.
+ * Returns self. */
+#define VTABLE_230654 0x00230654u
+#define VEC3_LEN_B0B50_VA 0x000D4E40u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t a_0x04[3];          /* +0x04  the first argument block */
+    uint32_t b_0x10[3];          /* +0x10  the second argument block */
+    float length_0x1C;           /* +0x1C  the second triple's length */
+    uint32_t zero_0x20;
+    uint32_t zero_0x24;
+    uint32_t zero_0x28;
+    uint8_t  zero_0x2C;
+} Vec3Pair_B0B50;
+_Static_assert(offsetof(Vec3Pair_B0B50, b_0x10) == 0x10, "b at +0x10");
+_Static_assert(offsetof(Vec3Pair_B0B50, length_0x1C) == 0x1C, "length at +0x1C");
+_Static_assert(offsetof(Vec3Pair_B0B50, zero_0x2C) == 0x2C, "tail byte at +0x2C");
+
+static void construct_vec3_pair(uint32_t self_va, uint32_t a, uint32_t b)
+{
+    Vec3Pair_B0B50 *o = GUEST(Vec3Pair_B0B50, self_va);
+    const uint32_t *sa = GUEST(const uint32_t, a);
+    const uint32_t *sb = GUEST(const uint32_t, b);
+    o->vtable = VTABLE_230654;
+    for (unsigned i = 0; i < 3u; i++)
+    {
+        o->a_0x04[i] = sa[i];
+        o->b_0x10[i] = sb[i];
+    }
+    const uint32_t b_at = self_va + (uint32_t)offsetof(Vec3Pair_B0B50, b_0x10);
+    guest_call(VEC3_LEN_B0B50_VA, b_at, 0, 0, NULL);
+    o->length_0x1C = (float)guest_pop_st0();
+    o->zero_0x20 = 0;
+    o->zero_0x24 = 0;
+    o->zero_0x28 = 0;
+    o->zero_0x2C = 0;
+}
+
+void classes_glue_construct_vec3_pair(void)
+{
+    uint32_t self = g_ecx;
+    construct_vec3_pair(self, guest_arg(0), guest_arg(1));
+    g_eax = self;
+    guest_return(8);
+}
+
+int classes_writes_construct_vec3_pair(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x2Du);
+}

@@ -5065,3 +5065,398 @@ int objects_writes_construct_physics_descriptor(GuestRange *out, int max)
         n = add_write_range(out, max, n, g_ecx + starts[i], lens[i]);
     return n;
 }
+/* 0x00114AD0 constructs the base part of the object (and through it the handle
+ * slot allocation); it stays lifted. */
+#define HANDLE_OBJECT_BASE_CTOR_VA  0x00114AD0u
+#define HANDLE_OBJECT_MGR_GLOBAL_VA 0x0028676Cu
+
+/* 0x00097F40: construct a handle-registered object. The base constructor
+ * 0x00114AD0 (lifted) reserves a slot in the global handle manager and fills
+ * the first 0x1C bytes with its own argument; this routine then installs the
+ * two vtable words, copies the source link at arg1+0x12C, zeroes the state
+ * bytes and stores the remaining arguments. Returns self. */
+static uint32_t handle_object_construct(uint32_t self, uint32_t ctor_arg,
+                                        uint32_t arg1, uint32_t arg2,
+                                        uint32_t arg3)
+{
+    const uint32_t a00 = self;
+    const uint32_t a1c = self + 0x1Cu, a20 = self + 0x20u, a24 = self + 0x24u;
+    const uint32_t a28 = self + 0x28u, a2c = self + 0x2Cu, a30 = self + 0x30u;
+    const uint32_t a34 = self + 0x34u, a35 = self + 0x35u, a36 = self + 0x36u;
+    const uint32_t a37 = self + 0x37u, a38 = self + 0x38u, a3c = self + 0x3Cu;
+    const uint32_t a40 = self + 0x40u;
+    const uint32_t src_at = arg1 + 0x12Cu;
+    uint32_t pushed = ctor_arg;
+    uint32_t link;
+    guest_call_raw(HANDLE_OBJECT_BASE_CTOR_VA, self, 0u, 1u, &pushed);
+    *GUEST(uint32_t, a1c) = 0x002297B8u;
+    *GUEST(uint32_t, a20) = arg1;
+    *GUEST(uint32_t, a00) = 0x0022F1D0u;
+    *GUEST(uint32_t, a1c) = 0x0022FDF8u;
+    link = GUEST_U32(src_at);
+    *GUEST(uint8_t, a28) = 0u;
+    *GUEST(uint32_t, a2c) = 0u;
+    *GUEST(uint32_t, a30) = 0u;
+    *GUEST(uint8_t, a34) = 0u;
+    *GUEST(uint8_t, a35) = 0u;
+    *GUEST(uint8_t, a36) = 0u;
+    *GUEST(uint8_t, a37) = 0u;
+    *GUEST(uint32_t, a40) = arg3;
+    *GUEST(uint32_t, a24) = link;
+    *GUEST(uint32_t, a38) = 0xFFFFFFFFu;
+    *GUEST(uint32_t, a3c) = arg2;
+    return self;
+}
+
+/* thiscall, three stack arguments; ret 16. */
+void objects_glue_handle_object_construct(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t self = g_ecx;
+    const uint32_t a0 = guest_arg(0), a1 = guest_arg(1);
+    const uint32_t a2 = guest_arg(2), a3 = guest_arg(3);
+    g_esp = entry - 0x10u;
+    g_eax = handle_object_construct(self, a0, a1, a2, a3);
+    g_esp = entry;
+    guest_return(16);
+}
+
+/* The base constructor's chain writes self[0..0x44), five manager words and
+ * the four bytes of the popped slot object. The two refill paths (free list
+ * empty) carve fresh blocks and are declined. */
+int objects_writes_handle_object_construct(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t mgr = GUEST_U32(HANDLE_OBJECT_MGR_GLOBAL_VA);
+    const uint32_t mgr_free_at = mgr + 0x44u;
+    uint32_t free_count, slots_at, slot_at;
+    int n;
+    if (mgr == 0u)
+        return -1;
+    free_count = GUEST_U32(mgr_free_at);
+    if (free_count == 0u)
+        return -1;   /* 0x000D8700 / the block scan: unbounded */
+    slots_at = GUEST_U32(mgr + 0x40u);
+    slot_at = slots_at + (free_count - 1u) * 4u;
+    n = add_write_range(out, max, 0, self, 0x44u);
+    n = add_write_range(out, max, n, mgr + 0x28u, 4u);
+    n = add_write_range(out, max, n, mgr_free_at, 4u);
+    n = add_write_range(out, max, n, mgr + 0x48u, 8u);   /* the 0x48 and 0x4C words */
+    n = add_write_range(out, max, n, mgr + 0x50u, 4u);
+    return add_write_range(out, max, n, GUEST_U32(slot_at), 4u);
+}
+
+/* 0x000DA910: signal the event object stored at self+0x00 through the XAPI
+ * SetEvent thunk (lifted; it jumps to the kernel bridge). The bridge writes
+ * guest memory only for an allowlisted title-built event, where it sets the
+ * signal-state word at event+0x04 to 1; every other handle goes through a
+ * host shadow and leaves guest memory alone. The thunk always returns
+ * success, so the routine returns 1. */
+#define SET_EVENT_THUNK_VA 0x000B4143u
+
+static uint32_t object_signal_event(uint32_t ev)
+{
+    return guest_call_raw(SET_EVENT_THUNK_VA, 0u, 0u, 1u, &ev);
+}
+
+/* thiscall, no stack arguments. */
+void objects_glue_object_signal_event(void)
+{
+    const uint32_t ev = GUEST_U32(g_ecx);
+    g_eax = object_signal_event(ev);
+    guest_return(0);
+}
+
+/* The bridge treats a word as a title-built KEVENT when the type byte is 0
+ * or 1 and the size byte is 4, in RAM or the contiguous window. Declaring
+ * the signal word for every such object over-declares the host-shadow cases
+ * (a KeInitializeEvent shadow or an NtCreateEvent handle writes nothing),
+ * which is safe; a token-shaped handle is rejected before any read. */
+int objects_writes_object_signal_event(GuestRange *out, int max)
+{
+    const uint32_t ev = GUEST_U32(g_ecx);
+    if (ev >= 0x10000u && (ev & 3u) == 0u &&
+        (ev < 0x04000000u || (ev >= 0x80000000u && ev < 0x84000000u))) {
+        const uint32_t hdr = GUEST_U32(ev);
+        if ((hdr & 0xFFu) <= 1u && ((hdr >> 16) & 0xFFu) == 4u)
+            return add_write_range(out, max, 0, ev + 4u, 4u);
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- 0x0020C8F0
+ * Conditional state update on an object (in the return register) with a
+ * value (in the argument register). When field_28C is nonzero the object is
+ * updated: field_28C is cleared, and depending on unsigned comparisons
+ * among (value - field_28C), field_290 and field_298, either fields 290/
+ * 294/298/29C are rewritten as a block or just 298/29C. Returns the object.
+ * Plain return, no stack args. */
+static uint32_t state_update(uint32_t obj, uint32_t value)
+{
+    uint32_t d_at = obj + 0x28Cu;
+    uint32_t e_at = obj + 0x290u;
+    uint32_t f_at = obj + 0x294u;
+    uint32_t g_at = obj + 0x298u;
+    uint32_t h_at = obj + 0x29Cu;
+    uint32_t c_at = obj + 0xCu;
+    uint32_t d = GUEST_U32(d_at);
+    if (d == 0u)
+        return obj;
+    uint32_t e = GUEST_U32(e_at);
+    uint32_t c = value - d;
+    *GUEST(uint32_t, d_at) = 0u;
+    if (c > e) {
+        uint32_t f = GUEST_U32(f_at);
+        uint32_t g = GUEST_U32(c_at);
+        *GUEST(uint32_t, g_at) = e;
+        *GUEST(uint32_t, e_at) = c;
+        *GUEST(uint32_t, f_at) = g;
+        *GUEST(uint32_t, h_at) = f;
+    } else if (c > GUEST_U32(g_at)) {
+        uint32_t g = GUEST_U32(c_at);
+        *GUEST(uint32_t, g_at) = c;
+        *GUEST(uint32_t, h_at) = g;
+    }
+    return obj;
+}
+
+void objects_glue_state_update(void)
+{
+    g_eax = state_update(g_eax, g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_state_update(GuestRange *out, int max)
+{
+    uint32_t obj = g_eax;
+    uint32_t value = g_ecx;
+    uint32_t d_at = obj + 0x28Cu;
+    uint32_t e_at = obj + 0x290u;
+    uint32_t f_at = obj + 0x294u;
+    uint32_t g_at = obj + 0x298u;
+    uint32_t h_at = obj + 0x29Cu;
+    uint32_t c_at = obj + 0xCu;
+    uint32_t d = GUEST_U32(d_at);
+    int n = 0;
+    if (d == 0u)
+        return 0;
+    n = add_write_range(out, max, n, d_at, 4u);
+    if (n < 0)
+        return -1;
+    if (value - d > GUEST_U32(e_at)) {
+        n = add_write_range(out, max, n, g_at, 4u);
+        if (n < 0)
+            return -1;
+        n = add_write_range(out, max, n, e_at, 4u);
+        if (n < 0)
+            return -1;
+        n = add_write_range(out, max, n, f_at, 4u);
+        if (n < 0)
+            return -1;
+        n = add_write_range(out, max, n, h_at, 4u);
+        if (n < 0)
+            return -1;
+    } else if (value - d > GUEST_U32(g_at)) {
+        n = add_write_range(out, max, n, g_at, 4u);
+        if (n < 0)
+            return -1;
+        n = add_write_range(out, max, n, h_at, 4u);
+        if (n < 0)
+            return -1;
+    }
+    return n;
+}
+
+/* ---------------------------------------------------------------- 0x001083B0
+ * In the 0x70-byte record array at this->+0x08, record `index` (arg 2): when
+ * the record's first dword (an object pointer) is non-zero, store
+ * arg1 * *(float*)(that object + 0x30) into the record's +8. Then tick the
+ * array's owner (0x000CCD90, animator_tick) with dt 0; when its al is non-zero
+ * and this->+0x28 is non-zero, set bit 0x10 in this->+0x4C. eax is left as the
+ * last load or the or result -- no meaningful return. */
+#define ANIMATOR_TICK_VA 0x000CCD90u
+
+typedef struct {
+    uint32_t obj;                /* +0x00 */
+    uint8_t  unknown_0x04[4];
+    float    field_0x08;         /* +0x08 arg1 * obj->+0x30 */
+    uint8_t  unknown_0x0C[0x64];
+} ScaleRecord70;
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t records;            /* +0x08 the 0x70-byte record array */
+    uint8_t  unknown_0x0C[0x1C];
+    uint32_t flag_holder;        /* +0x28 */
+    uint8_t  unknown_0x2C[0x20];
+    uint32_t flags_0x4C;         /* +0x4C */
+} ScaleOwner;
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    float    scale;              /* +0x30 the record's object scales arg1 by */
+} ScaleSource;
+_Static_assert(sizeof(ScaleRecord70) == 0x70, "ScaleRecord70 size");
+_Static_assert(offsetof(ScaleOwner, flags_0x4C) == 0x4C, "ScaleOwner layout");
+_Static_assert(offsetof(ScaleSource, scale) == 0x30, "ScaleSource layout");
+
+/* animation.c: animator_tick's write predictor with explicit arguments, so
+ * this routine can compose it at its own call site. */
+int animator_tick_writes(GuestRange *out, int max, uint32_t animator, uint32_t dt);
+
+static void scale_record_tick(ScaleOwner *o, float arg1, uint32_t index)
+{
+    if (!o->records)
+        return;
+    ScaleRecord70 *r = &GUEST(ScaleRecord70, o->records)[index];
+    if (r->obj) {
+        const ScaleSource *src = GUEST(const ScaleSource, r->obj);
+        r->field_0x08 = arg1 * src->scale;
+    }
+    uint32_t dt = 0;
+    uint32_t ticked = guest_thiscall(ANIMATOR_TICK_VA, o->records, 1, &dt);
+    if ((ticked & 0xFFu) && o->flag_holder)
+        o->flags_0x4C |= 0x10u;
+}
+
+void objects_glue_scale_record_tick(void)
+{
+    uint32_t arg1_bits = guest_arg(0);
+    float arg1;
+    memcpy(&arg1, &arg1_bits, 4);
+    scale_record_tick(GUEST(ScaleOwner, g_ecx), arg1, guest_arg(1));
+    guest_return(8);
+}
+
+int objects_writes_scale_record_tick(GuestRange *out, int max)
+{
+    const ScaleOwner *o = GUEST(const ScaleOwner, g_ecx);
+    if (!o->records)
+        return 0;                       /* the early return writes nothing */
+    int n = 0;
+    uint32_t rec_va = o->records + guest_arg(1) * 0x70u;
+    if (GUEST_U32(rec_va))
+        n = add_write_range(out, max, n, rec_va + 8u, 4u);
+    /* The tick runs with dt 0; compose its predictor. The +0x4C write depends
+     * on the tick's return, which a predictor cannot know: over-declare it
+     * whenever the guard field is non-zero (safe; under-declaring is not). */
+    n = animator_tick_writes(out, max, o->records, 0u);
+    if (n < 0)
+        return -1;
+    if (o->flag_holder)
+        n = add_write_range(out, max, n, g_ecx + 0x4Cu, 4u);
+    return n;
+}
+
+/* ---------------------------------------------------------------- 0x00108EA0
+ * Registers the sub-object at this->+0x08: arg2 goes to this->+0x0C, the
+ * vtable 0x00108B90 to the sub-object's +0x1C8 and `this` to its +0x1CC.
+ * Then looks `want` (the dword at [[this]->vtable+0x18]+4) up in the search
+ * table at [0x2745B4]+0x2C04 (0x000CE640, read-only), probes the table number
+ * [0x2745B4] with that index (0x000CE830), and starts the clip (0x000CC780) on
+ * the sub-object with (probed, arg1, arg3, arg4, arg5). Sets bit 0x10 in
+ * this->+0x4C when this->+0x28 is non-zero. Returns al = (probed != 0); the
+ * rest of eax is the last load or the or result. */
+#define PROBE_GLOBAL_VA     0x002745B4u
+#define REG_SUB_VTABLE_VAL  0x00108B90u
+#define REG_FLAGS_SET       0x10u
+
+typedef struct {
+    uint32_t vtable;              /* +0x00 */
+    uint8_t  unknown_0x04[4];
+    uint32_t child;               /* +0x08 the sub-object */
+    uint32_t arg2_slot;           /* +0x0C arg2 is stored here */
+    uint8_t  unknown_0x10[0x18];
+    uint32_t flag_holder;         /* +0x28 guards the flags write */
+    uint8_t  unknown_0x2C[0x20];
+    uint32_t flags;               /* +0x4C bit REG_FLAGS_SET is set */
+} RegisterOwner;
+typedef struct {
+    uint8_t  unknown_0x00[0x1C8];
+    uint32_t vtable_0x1C8;        /* +0x1C8 = REG_SUB_VTABLE_VAL */
+    uint32_t owner_0x1CC;         /* +0x1CC = the owner */
+} RegisterSub;
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t link_0x18;           /* +0x18 */
+} RegisterVtable;
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t want_0x04;           /* +0x04 the value looked up */
+} RegisterLink;
+_Static_assert(offsetof(RegisterOwner, flags) == 0x4C, "RegisterOwner layout");
+_Static_assert(offsetof(RegisterSub, owner_0x1CC) == 0x1CC, "RegisterSub layout");
+
+/* animation.c: the explicit-argument write predictor, so this routine can
+ * compose its callee at its own call site. */
+int clip_start_writes(GuestRange *out, int max, int n, uint32_t animator,
+                      uint32_t idx, uint32_t arg_slots_va);
+
+#define FIND_IN_TABLE_2C04_VA 0x000CE640u
+#define PROBE_TABLE_VALUE_VA  0x000CE830u
+#define CLIP_START_VA         0x000CC780u
+
+static uint32_t register_child_object(uint32_t self_va, uint32_t entry_eax, uint32_t edx,
+                                    RegisterOwner *o, uint32_t arg1, uint32_t arg2,
+                                    uint32_t arg3, uint32_t arg4, uint32_t arg5)
+{
+    RegisterSub *s;
+    if (!o->child)
+        return entry_eax & ~0xFFu;          /* al was cleared at entry */
+    s = GUEST(RegisterSub, o->child);
+    o->arg2_slot = arg2;
+    s->vtable_0x1C8 = REG_SUB_VTABLE_VAL;
+    s->owner_0x1CC = self_va;
+    {
+        const RegisterLink *link =
+            GUEST(const RegisterLink, GUEST(const RegisterVtable, o->vtable)->link_0x18);
+        uint32_t want = link->want_0x04;
+        uint32_t global = GUEST_U32(PROBE_GLOBAL_VA);
+        uint32_t found = guest_thiscall(FIND_IN_TABLE_2C04_VA, global, 1, &want);
+        uint32_t probe_args[2] = { found, arg1 };
+        uint32_t probed = guest_call(PROBE_TABLE_VALUE_VA, global, edx, 2, probe_args);
+        uint32_t clip_args[5] = { probed, arg1, arg3, arg4, arg5 };
+        uint32_t prev;
+        guest_thiscall(CLIP_START_VA, o->child, 5, clip_args);
+        if (o->flag_holder) {
+            o->flags |= REG_FLAGS_SET;
+            prev = o->flags;
+        } else {
+            prev = 0;
+        }
+        return (prev & ~0xFFu) | (probed != 0 ? 1u : 0u);
+    }
+}
+
+void objects_glue_register_child_object(void)
+{
+    uint32_t self = g_ecx;
+    g_eax = register_child_object(self, g_eax, g_edx, GUEST(RegisterOwner, self),
+                                guest_arg(0), guest_arg(1), guest_arg(2),
+                                guest_arg(3), guest_arg(4));
+    guest_return(0x14);
+}
+
+int objects_writes_register_child_object(GuestRange *out, int max)
+{
+    const RegisterOwner *o = GUEST(const RegisterOwner, g_ecx);
+    uint32_t E0 = g_esp;
+    int n = 0;
+    if (!o->child)
+        return 0;                       /* the early return writes nothing */
+    n = add_write_range(out, max, n, g_ecx + offsetof(RegisterOwner, arg2_slot), 4u);
+    n = add_write_range(out, max, n, o->child + offsetof(RegisterSub, vtable_0x1C8), 4u);
+    n = add_write_range(out, max, n, o->child + offsetof(RegisterSub, owner_0x1CC), 4u);
+    if (n < 0)
+        return -1;
+    /* 0xCE830's only write is its arg0 slot (0x0019E6E0 stores the found hash
+     * entry or the not-found marker through the pointer in that slot), and
+     * 0xCC780's arg-slot scratch likewise: both are this routine's own
+     * outgoing-argument frame, dead on return — the harness never compares
+     * them, so they are not declared. What outlives the call is the channel
+     * and the animator fields, composed with the index from arg3. */
+    n = clip_start_writes(out, max, n, o->child, GUEST_U32(E0 + offsetof(RegisterOwner, arg2_slot)), 0);
+    if (n < 0)
+        return -1;
+    if (o->flag_holder)                 /* not guarded by a call result */
+        n = add_write_range(out, max, n, g_ecx + offsetof(RegisterOwner, flags), 4u);
+    return n;
+}

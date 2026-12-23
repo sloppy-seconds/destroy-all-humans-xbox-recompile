@@ -15,6 +15,7 @@
 #include "types/objects.h"
 #include "types/resources.h"
 #include <stdbool.h>
+#include <math.h>
 #include <string.h>
 
 int small_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
@@ -35,6 +36,378 @@ void small_glue_const_15(void) { g_eax = 0x15; guest_return(0); }   /* 0x0016504
 
 /* 0x0004F510: returns this. */
 void small_glue_self(void) { g_eax = g_ecx; guest_return(0); }
+
+/* 0x0003BF80 (4 bytes): the low result byte is the byte at this->+4; the
+ * upper bits are preserved from entry. Plain return, no stack args. Called
+ * from the 0x1B500 family; writes nothing, so the predictor is
+ * small_writes_none and the integer-result kind lets the negative control
+ * flip the result register. */
+static uint8_t small_field_byte(uint32_t self)
+{
+    uint32_t at = self + 4u;
+    return *GUEST(uint8_t, at);
+}
+
+void small_glue_byte_getter(void)
+{
+    g_eax = (g_eax & 0xFFFFFF00u) | small_field_byte(g_ecx);
+    guest_return(0);
+}
+
+/* 0x0014A2F0: copy a 32-byte source into the two vectors at this+0x10 and
+ * this+0x20, and its fourth lane to this+4. The copy happens when the flag at
+ * this+8 is zero, or when that lane is strictly below this+0x1c. The comparison
+ * is the original x87 sequence; greater, equal and unordered values skip it. */
+typedef struct { float v[8]; } SmallSourceVectors;
+typedef struct {
+    uint8_t unknown_0x00[4];
+    uint32_t scalar_0x04;
+    uint8_t flag_0x08;
+    uint8_t unknown_0x09[7];
+    float first_0x10[4];
+    float second_0x20[4];
+} SmallDestination;
+_Static_assert(offsetof(SmallDestination, scalar_0x04) == 0x04, "SmallDestination layout");
+_Static_assert(offsetof(SmallDestination, flag_0x08) == 0x08, "SmallDestination layout");
+_Static_assert(offsetof(SmallDestination, first_0x10) == 0x10, "SmallDestination layout");
+_Static_assert(offsetof(SmallDestination, second_0x20) == 0x20, "SmallDestination layout");
+
+static uint32_t small_update_if_less(uint32_t self, uint32_t source, uint32_t entry_eax)
+{
+    SmallDestination *dst = GUEST(SmallDestination, self);
+    const SmallSourceVectors *src = GUEST(const SmallSourceVectors, source);
+    uint32_t result = entry_eax & 0xFFFF0000u;
+
+    if (dst->flag_0x08 != 0) {
+        const uint16_t cc = x87_compare(src->v[3], dst->first_0x10[3]);
+        const uint16_t status = x87_status_word();
+        const bool skip = ((cc & X87_C0) != 0) == ((cc & X87_C2) != 0);
+        if (skip)
+            return result | status;
+    }
+
+    dst->flag_0x08 = 1;
+    memcpy(dst->first_0x10, src->v, sizeof dst->first_0x10);
+    memcpy(dst->second_0x20, src->v + 4, sizeof dst->second_0x20);
+    memcpy(&dst->scalar_0x04, &src->v[3], sizeof dst->scalar_0x04);
+    memcpy(&result, &src->v[3], sizeof result);
+    return result;
+}
+
+void small_glue_update_if_less(void)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t source = guest_arg(0);
+    const uint32_t entry_eax = g_eax;
+    g_edx = source;
+    g_eax = small_update_if_less(self, source, entry_eax);
+    guest_return(4);
+}
+
+int small_writes_update_if_less(GuestRange *out, int max)
+{
+    SmallDestination *dst = GUEST(SmallDestination, g_ecx);
+    const SmallSourceVectors *src = GUEST(const SmallSourceVectors, guest_arg(0));
+    if (dst->flag_0x08 == 0 || src->v[3] < dst->first_0x10[3]) {
+        int n = add_write_range(out, max, 0,
+                                g_ecx + (uint32_t)offsetof(SmallDestination, scalar_0x04),
+                                sizeof dst->scalar_0x04);
+        n = add_write_range(out, max, n,
+                            g_ecx + (uint32_t)offsetof(SmallDestination, flag_0x08),
+                            sizeof dst->flag_0x08);
+        n = add_write_range(out, max, n,
+                            g_ecx + (uint32_t)offsetof(SmallDestination, first_0x10),
+                            sizeof dst->first_0x10);
+        return add_write_range(out, max, n,
+                               g_ecx + (uint32_t)offsetof(SmallDestination, second_0x20),
+                               sizeof dst->second_0x20);
+    }
+    return 0;
+}
+
+/* 0x0014A1D0: if the source's second-vector second lane is strictly below
+ * this+0x24, copy the two vector pieces, record the terminal node of the
+ * pointer chain at argument 0, and store the source lane at this+4. Otherwise
+ * leave the object alone and return the comparison status in the low word. */
+typedef struct {
+    uint8_t unknown_0x00[4];
+    uint32_t scalar_0x04;
+    uint8_t unknown_0x08[8];
+    float first_0x10[4];
+    uint32_t second_0x20;
+    float compare_0x24;
+    uint8_t unknown_0x28[8];
+    uint32_t list_0x30;
+} SmallDestinationPair;
+typedef struct {
+    uint8_t unknown_0x00[0x0C];
+    uint32_t next_0x0C;
+} SmallListNode;
+_Static_assert(offsetof(SmallListNode, next_0x0C) == 0x0C, "SmallListNode layout");
+_Static_assert(offsetof(SmallDestinationPair, scalar_0x04) == 0x04, "SmallDestinationPair layout");
+_Static_assert(offsetof(SmallDestinationPair, first_0x10) == 0x10, "SmallDestinationPair layout");
+_Static_assert(offsetof(SmallDestinationPair, second_0x20) == 0x20, "SmallDestinationPair layout");
+_Static_assert(offsetof(SmallDestinationPair, compare_0x24) == 0x24, "SmallDestinationPair layout");
+_Static_assert(offsetof(SmallDestinationPair, list_0x30) == 0x30, "SmallDestinationPair layout");
+
+static uint32_t small_update_pair_if_less(uint32_t self, uint32_t source, uint32_t list,
+                                          uint32_t entry_eax, bool *copied)
+{
+    SmallDestinationPair *dst = GUEST(SmallDestinationPair, self);
+    const SmallSourceVectors *src = GUEST(const SmallSourceVectors, source);
+    const uint16_t cc = x87_compare(src->v[5], dst->compare_0x24);
+    const uint16_t status = x87_status_word();
+    const bool skip = ((cc & X87_C0) != 0) == ((cc & X87_C2) != 0);
+    uint32_t result = (entry_eax & 0xFFFF0000u) | status;
+    float first[4];
+    uint32_t second, compare, scalar;
+    uint32_t node, last;
+
+    if (skip) {
+        *copied = false;
+        return result;
+    }
+    *copied = true;
+
+    memcpy(first, src->v, sizeof first);
+    memcpy(dst->first_0x10, first, sizeof first);
+    memcpy(&second, &src->v[4], sizeof second);
+    memcpy(&dst->second_0x20, &second, sizeof second);
+    memcpy(&compare, &src->v[5], sizeof compare);
+    last = list;
+    memcpy(&dst->compare_0x24, &compare, sizeof compare);
+    node = GUEST(const SmallListNode, last)->next_0x0C;
+    while (node != 0) {
+        last = node;
+        node = GUEST(const SmallListNode, last)->next_0x0C;
+    }
+    dst->list_0x30 = last;
+    memcpy(&scalar, &src->v[5], sizeof scalar);
+    memcpy(&dst->scalar_0x04, &scalar, sizeof scalar);
+    result = scalar;
+    return result;
+}
+
+void small_glue_update_pair_if_less(void)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t list = guest_arg(0);
+    const uint32_t source = guest_arg(1);
+    const uint32_t entry_eax = g_eax;
+    bool copied;
+    g_eax = small_update_pair_if_less(self, source, list, entry_eax, &copied);
+    if (copied)
+        g_edx = 0;
+    guest_return(8);
+}
+
+int small_writes_update_pair_if_less(GuestRange *out, int max)
+{
+    SmallDestinationPair *dst = GUEST(SmallDestinationPair, g_ecx);
+    const SmallSourceVectors *src = GUEST(const SmallSourceVectors, guest_arg(1));
+    if (src->v[5] < dst->compare_0x24) {
+        int n = add_write_range(out, max, 0,
+                                g_ecx + (uint32_t)offsetof(SmallDestinationPair, first_0x10),
+                                sizeof dst->first_0x10);
+        n = add_write_range(out, max, n,
+                            g_ecx + (uint32_t)offsetof(SmallDestinationPair, second_0x20),
+                            sizeof dst->second_0x20);
+        n = add_write_range(out, max, n,
+                            g_ecx + (uint32_t)offsetof(SmallDestinationPair, compare_0x24),
+                            sizeof dst->compare_0x24);
+        n = add_write_range(out, max, n,
+                            g_ecx + (uint32_t)offsetof(SmallDestinationPair, list_0x30),
+                            sizeof dst->list_0x30);
+        return add_write_range(out, max, n,
+                               g_ecx + (uint32_t)offsetof(SmallDestinationPair, scalar_0x04),
+                               sizeof dst->scalar_0x04);
+    }
+    return 0;
+}
+
+/* 0x00143034 (8 bytes): the double-indirect global getter -- the dword the
+ * pointer at 0x225B60 points at. Plain return, no stack args; writes nothing. */
+static uint32_t small_indirect_global(uint32_t va)
+{
+    return GUEST_U32(GUEST_U32(va));
+}
+
+void small_glue_indirect_get(void)
+{
+    g_eax = small_indirect_global(0x225B60u);
+    guest_return(0);
+}
+
+/* 0x001E0180 (9 bytes): cvttss2si of the float argument -- truncate toward
+ * zero to int32; NaN, infinities and out-of-range give the integer indefinite
+ * 0x80000000 (the same semantics as recomp_cvt_si32 with truncate=1). cdecl,
+ * one stack argument, callee pops it; writes nothing. */
+static uint32_t small_cvtt_f32(uint32_t bits)
+{
+    float f;
+    memcpy(&f, &bits, 4);
+    double d = (double)f;
+    double t = isfinite(d) ? trunc(d) : d;
+    if (!(t >= -2147483648.0 && t <= 2147483647.0))
+        return 0x80000000u;
+    return (uint32_t)(int32_t)t;
+}
+
+void small_glue_float_to_i32(void)
+{
+    g_eax = small_cvtt_f32(guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x001DD430: map a resource's type and auxiliary flags to its status.
+ * The type is the masked value at the start of the resource; the auxiliary
+ * dword is used only for the two more specific type cases. Writes nothing. */
+typedef struct {
+    uint32_t type_flags;
+    uint8_t padding[8];
+    uint32_t auxiliary_flags;
+} SmallResourceType;
+_Static_assert(sizeof(SmallResourceType) == 0x10, "SmallResourceType size");
+_Static_assert(offsetof(SmallResourceType, auxiliary_flags) == 0x0C,
+               "SmallResourceType auxiliary layout");
+
+static uint32_t small_resource_type_status(uint32_t resource)
+{
+    const SmallResourceType *r = GUEST(const SmallResourceType, resource);
+    switch (r->type_flags & 0x70000u) {
+    case 0x00000u: return 6u;
+    case 0x10000u: return 7u;
+    case 0x20000u: return 8u;
+    case 0x30000u: return 9u;
+    case 0x40000u:
+        if (r->auxiliary_flags & 4u) return 5u;
+        return (r->auxiliary_flags & 0xF0u) > 0x20u ? 4u : 3u;
+    case 0x50000u:
+        return (r->auxiliary_flags & 0xF0u) > 0x20u ? 2u : 1u;
+    default: return 10u;
+    }
+}
+
+void small_glue_resource_type_status(void)
+{
+    g_eax = small_resource_type_status(guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x00197470 (24 bytes): a tag dispatch on the dword at this. Tag 0 returns
+ * the dword the pointer at this+4 points at; tag 4 returns the dword at
+ * (that pointer)+4; any other tag is the value itself. Plain return, no
+ * stack args; writes nothing. */
+static uint32_t small_tag_dispatch(uint32_t self)
+{
+    uint32_t v = GUEST_U32(self);
+    uint32_t ptr_at = self + 4u;
+    if (v == 0u) {
+        uint32_t ptr = GUEST_U32(ptr_at);
+        return GUEST_U32(ptr);
+    }
+    if (v == 4u) {
+        uint32_t ptr = GUEST_U32(ptr_at);
+        uint32_t at = ptr + 4u;
+        return GUEST_U32(at);
+    }
+    return v;
+}
+
+void small_glue_tag_dispatch(void)
+{
+    g_eax = small_tag_dispatch(g_ecx);
+    guest_return(0);
+}
+
+/* 0x00190BD0 (33 bytes): an indexed dword read with a bounds check; the
+ * index and the object arrive in registers, plain return. A negative index
+ * reads at [self]+index*8; a non-negative one reads at [self+0x10]+index*8-8
+ * and returns -1 when that address is >= [self] (unsigned). A zero address
+ * also returns -1. Writes nothing. */
+static uint32_t small_indexed_read(uint32_t self, int32_t index)
+{
+    uint32_t addr;
+    uint32_t base_at = self + 0x10u;
+    if (index < 0) {
+        addr = GUEST_U32(self) + (uint32_t)index * 8u;
+    } else {
+        addr = GUEST_U32(base_at) + (uint32_t)index * 8u - 8u;
+        if (addr >= GUEST_U32(self))
+            return 0xFFFFFFFFu;
+    }
+    if (addr == 0u)
+        return 0xFFFFFFFFu;
+    return GUEST_U32(addr);
+}
+
+void small_glue_indexed_read(void)
+{
+    g_eax = small_indexed_read(g_ecx, (int32_t)g_edx);
+    guest_return(0);
+}
+
+/* 0x00197A90 (45 bytes): a linked-list search. The start node is computed
+ * from the object: ([self+8]-1) & *ptr, scaled by 20, added to [self]. Then
+ * walk the nodes (next pointer at +0x10) looking for one whose first dword
+ * is 3 and whose second dword is ptr itself; return that node+8, or the
+ * constant 0x23F2F8 when the list ends. Registers in, plain return; writes
+ * nothing. */
+static uint32_t small_list_search(uint32_t self, uint32_t ptr)
+{
+    uint32_t a_at = self + 8u;
+    uint32_t base = GUEST_U32(self);
+    uint32_t a = (GUEST_U32(a_at) - 1u) & GUEST_U32(ptr);
+    uint32_t node = base + a * 20u;
+    while (node != 0u) {
+        uint32_t f_at = node + 4u;
+        uint32_t next_at = node + 0x10u;
+        if (GUEST_U32(node) == 3u && GUEST_U32(f_at) == ptr)
+            return node + 8u;
+        node = GUEST_U32(next_at);
+    }
+    return 0x23F2F8u;
+}
+
+void small_glue_list_search(void)
+{
+    g_eax = small_list_search(g_ecx, g_edx);
+    guest_return(0);
+}
+
+/* 0x0019FD10 (60 bytes): walk a list from [self+0x184] until the sentinel
+ * [[self+0x180]+4], accumulating ([node+0x10]-[node+0x14])*[node+0xC] per
+ * node (node = [cur+8], next = [cur+4]); return the sum. Registers in,
+ * plain return; writes nothing. */
+static uint32_t small_list_sum(uint32_t self)
+{
+    uint32_t cur_at = self + 0x184u;
+    uint32_t obj2_at = self + 0x180u;
+    uint32_t cur = GUEST_U32(cur_at);
+    uint32_t obj2 = GUEST_U32(obj2_at);
+    uint32_t end_at = obj2 + 4u;
+    uint32_t end = GUEST_U32(end_at);
+    uint32_t sum = 0u;
+    while (cur != end) {
+        uint32_t n8_at = cur + 8u;
+        uint32_t node = GUEST_U32(n8_at);
+        uint32_t n16_at = node + 0x10u;
+        uint32_t n14_at = node + 0x14u;
+        uint32_t n12_at = node + 0xCu;
+        uint32_t next_at = cur + 4u;
+        uint32_t diff = GUEST_U32(n16_at) - GUEST_U32(n14_at);
+        uint32_t next = GUEST_U32(next_at);
+        sum += diff * GUEST_U32(n12_at);
+        cur = next;
+    }
+    return sum;
+}
+
+void small_glue_list_sum(void)
+{
+    g_eax = small_list_sum(g_ecx);
+    guest_return(0);
+}
 
 /* ---------------------------------------------------------------- globals */
 

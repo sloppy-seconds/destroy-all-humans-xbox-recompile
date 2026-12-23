@@ -97,8 +97,10 @@ int damage_writes_0xe8(GuestRange *out, int max) { return add_write_range(out, m
 
 static void remember_hit_vector(uint32_t self, const DamageVec3 *v)
 {
-    *GUEST(DamageVec3, self + 0x1D0u) = *v;
-    GUEST_U32(self + 0x1DCu) = GUEST_U32(HIT_MEMORY_SECONDS_VA);
+    uint32_t mem_at = self + 0x1D0u;
+    uint32_t timer_at = self + 0x1DCu;
+    *GUEST(DamageVec3, mem_at) = *v;
+    GUEST_U32(timer_at) = GUEST_U32(HIT_MEMORY_SECONDS_VA);
 }
 
 void damage_glue_remember_hit_vector(void)

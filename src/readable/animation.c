@@ -1299,9 +1299,10 @@ void animation_glue_animator_tick(void)
     guest_return(4);
 }
 
-int animation_writes_animator_tick(GuestRange *out, int max)
+/* The explicit-argument form, so a caller whose call site sets up its own
+ * registers can compose it (0x001083B0 ticks the animator with dt 0). */
+int animator_tick_writes(GuestRange *out, int max, uint32_t animator, uint32_t dt)
 {
-    uint32_t animator = g_ecx, dt = guest_arg(0);
     int n = 0;
     /* the lifted pushes (idx, dt) at esp-0x14/esp-0x18 inside its frame;
      * CC970 writes its argument slots, so declare them at that position */
@@ -1311,6 +1312,11 @@ int animation_writes_animator_tick(GuestRange *out, int max)
         n = writes_chan_resample(out, max, n, animator, dt, idx, 0u);
     }
     return n;
+}
+
+int animation_writes_animator_tick(GuestRange *out, int max)
+{
+    return animator_tick_writes(out, max, g_ecx, guest_arg(0));
 }
 
 /* ---- 0x000CF570: pose one track entry at a time, every track type ----
@@ -1582,21 +1588,29 @@ void animation_glue_clip_start(void)
     guest_return(20);
 }
 
-int animation_writes_clip_start(GuestRange *out, int max)
+/* The explicit-argument form, so a caller whose call site sets up its own
+ * frame can compose it (0x00108EA0 calls 0x000CC780 with five of its own
+ * arguments and its arg0 slot in the middle of its frame). */
+int clip_start_writes(GuestRange *out, int max, int n, uint32_t animator,
+                      uint32_t idx, uint32_t arg_slots_va)
 {
-    uint32_t animator = g_ecx, E = g_esp;
-    uint32_t idx  = guest_arg(2);
     uint32_t chan = animator + idx * 0x70u;
-    int n = 0;
-    n = add_write_range(out, max, n, E + 4u, 0x18u);   /* arg slots: the
-                                                       * lifted uses a2/a3/a4
-                                                       * as float scratch */
+    if (arg_slots_va)    /* 0: the caller's outgoing slots are its own frame,
+                          * dead on return — the harness never compares them */
+        n = add_write_range(out, max, n, arg_slots_va, 0x18u);   /* arg slots: the
+                                                                  * lifted uses a2/a3/a4
+                                                                  * as float scratch */
     n = add_write_range(out, max, n, chan, 0x18u);
     n = add_write_range(out, max, n, animator + 0x14u, 2u);
     n = add_write_range(out, max, n, animator + 0x84u, 2u);
     n = add_write_range(out, max, n, animator + 0xF4u, 2u);
     n = add_write_range(out, max, n, animator + 0x164u, 2u);
     return n;
+}
+
+int animation_writes_clip_start(GuestRange *out, int max)
+{
+    return clip_start_writes(out, max, 0, g_ecx, guest_arg(2), g_esp + 4u);
 }
 
 /* ---- 0x00107D50: has the animation table an entry for this object's kind? ----

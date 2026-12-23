@@ -3433,3 +3433,211 @@ int arrays_writes_grow_arena(GuestRange *out, int max)
     }
     return n;
 }
+
+/* 0x0010E790: insert the key argument into the open-addressing map at self
+ * when it is absent, the count has not passed the mask word, and the free-slot
+ * cursor (+0x20) has not reached its end (+0x24). The insert opens a slot in the
+ * dword vector at +0x10 (0x0010E720), pops the free list at +0x34 (bumping
+ * +0x20), stamps the pool node (0x0011D650, pool = self), and fills the map
+ * entry (0x00110270: key = the key, value = self, entry address parked in
+ * the caller's own arg slot). The callees take pointers to the caller's
+ * frame slots, so the glue rebuilds the frame. eax = self when inserted, 0
+ * otherwise; ecx exits as the finder's answer (popped from the out slot). */
+#define HASHFIND_790_VA   0x0010E290u
+#define VECINSERT_790_VA  0x0010E720u
+#define POOLTAKE_790_VA   0x0011D650u
+#define MAPINSERT_790_VA  0x00110270u
+#define NOT_FOUND_790     0xA00FA00Fu
+#define SLOT_NEVER_790    2u
+#define SLOT_INUSE_790    0u
+#define MAP_STAMP_790     0x00236BE0u   /* the vtable pool_take_clear stamps on the node */
+#define POOL_COUNT_790    3256u
+#define POOL_HEAD_790     3276u
+
+typedef struct {
+    int32_t  mask_0x00;          /* +0x00  the probe mask (the node gets the stamp) */
+    uint32_t entries_0x04;       /* +0x04 */
+    uint32_t states_0x08;        /* +0x08  the free/state array */
+    uint32_t count_0x0C;         /* +0x0C */
+    uint8_t  vec_0x10[0x10];     /* +0x10  dword vector: offset +0x14, base +0x1C */
+    uint32_t free_pos_0x20;      /* +0x20 */
+    uint32_t free_end_0x24;      /* +0x24 */
+    uint8_t  unknown_0x28[0xC];
+    uint32_t free_head_0x34;     /* +0x34  free-list head */
+} Map790;
+_Static_assert(offsetof(Map790, free_pos_0x20) == 0x20, "free pos at +0x20");
+_Static_assert(offsetof(Map790, free_head_0x34) == 0x34, "free head at +0x34");
+
+/* the finder's answer, recomputed from the entry state exactly as 0x10E290 */
+static uint32_t map790_find(const Map790 *m, uint32_t key)
+{
+    const uint32_t *states = GUEST(const uint32_t, m->states_0x08);
+    const uint32_t *entries = GUEST(const uint32_t, m->entries_0x04);
+    uint32_t slot = key & (uint32_t)m->mask_0x00;
+    for (int32_t probes = 0; probes <= m->mask_0x00; probes++)
+    {
+        if (states[slot] == SLOT_NEVER_790)
+            break;
+        if (states[slot] == SLOT_INUSE_790 && entries[slot * 2u] == key)
+            return m->entries_0x04 + slot * 8u;
+        slot = (slot + 1u) & (uint32_t)m->mask_0x00;
+    }
+    return NOT_FOUND_790;
+}
+
+static int map_insert_if_absent_decide(const Map790 *m, uint32_t found)
+{
+    if (found != NOT_FOUND_790)
+        return 0;
+    if ((int32_t)m->count_0x0C > m->mask_0x00)
+        return 0;
+    return m->free_pos_0x20 != m->free_end_0x24;
+}
+
+void arrays_glue_map_insert_if_absent(void)
+{
+    const uint32_t e = g_esp, self = g_ecx, edi0 = g_edi, edx0 = g_edx;
+    uint32_t *f = GUEST(uint32_t, e - 0x1Cu);
+    f[0] = self;                    /* E-4:  the finder's out slot, then found */
+    f[1] = self;                    /* E-8:  the saved source index */
+    f[2] = e + 4u;                  /* E-0xC: &key slot, then the saved edi */
+    f[3] = e - 4u;                  /* E-0x10: &out slot, then value slots */
+    g_esp = e - 8u;
+    const uint32_t outp = guest_call_raw(HASHFIND_790_VA, self, edx0, 2,
+                                         (const uint32_t[]){ e - 4u, e + 4u });
+    const uint32_t found = GUEST_U32(outp);
+    g_esi = self;
+    if (!map_insert_if_absent_decide(GUEST(const Map790, self), found))
+    {
+        const uint32_t count_at = self + 0xCu;
+        g_eax = 0;
+        g_ecx = found;
+        g_edx = (found != NOT_FOUND_790) ? edx0 : GUEST_U32(count_at);
+        g_esp = e + 8u;
+        return;
+    }
+    f[2] = edi0;                    /* E-0xC: the saved edi */
+    g_esp = e - 0xCu;
+    guest_call_raw(VECINSERT_790_VA, self + 0x10u, GUEST_U32(e + 4u), 0, NULL);
+    Map790 *m = GUEST(Map790, self);
+    m->free_pos_0x20 = m->free_pos_0x20 + 1u;
+    const uint32_t node = m->free_head_0x34;      /* the popped free node */
+    const uint32_t next = GUEST_U32(node);
+    m->free_head_0x34 = next;
+    g_esp = e - 0xCu;
+    guest_call_raw(POOLTAKE_790_VA, node, next, 1, (const uint32_t[]){ self });
+    g_esp = e - 0xCu;
+    guest_call_raw(MAPINSERT_790_VA, self, g_edx, 3,
+                   (const uint32_t[]){ e, e + 4u, node });
+    g_eax = node;                   /* the pool take returns the node; eax = edi */
+    g_ecx = found;
+    g_edi = edi0;
+    g_esp = e + 8u;
+}
+
+/* The skipping paths write only the frame (the finder's out slot). The
+ * inserting path: the vector insert's base block and counter page, the free
+ * list and pool heads inside the self span, the stamped node, the node the
+ * pool take hands back, and map_insert's count / free slot / entry — the
+ * probe runs on the stamped mask word, deterministic from the entry state. */
+int arrays_writes_map_insert_if_absent(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx, key = guest_arg(0);
+    const Map790 *m = GUEST(const Map790, self);
+    const uint32_t found = map790_find(m, key);
+    if (!map_insert_if_absent_decide(m, found))
+        return 0;
+    const uint32_t node = m->free_head_0x34;
+    const uint32_t node2 = GUEST_U32(self + POOL_HEAD_790);
+    int n = add_write_range(out, max, 0, self, 0x38u);
+    if (node)
+        n = add_write_range(out, max, n, node, 0x10u);
+    n = add_write_range(out, max, n, self + POOL_COUNT_790, 4u);
+    n = add_write_range(out, max, n, self + POOL_HEAD_790, 4u);
+    if (node2)
+        n = add_write_range(out, max, n, node2, 4u);
+    /* map_insert probes with the map's own mask: pool_take_clear stamps the
+     * node it pops, not the map header. */
+    const uint32_t mask = (uint32_t)m->mask_0x00;
+    const uint32_t *free_arr = GUEST(const uint32_t, m->states_0x08);
+    uint32_t h = key & mask, probes = 0;
+    while (probes <= mask && free_arr[h] == 0u)
+    {
+        h = (h + 1u) & mask;
+        probes++;
+    }
+    const uint32_t free_at = m->states_0x08 + h * 4u;
+    n = add_write_range(out, max, n, free_at, 4u);
+    const uint32_t entry_at = m->entries_0x04 + h * 8u;
+    n = add_write_range(out, max, n, entry_at, 8u);
+    const uint32_t base = GUEST_U32(self + 0x1Cu);
+    if (base)
+        n = add_write_range(out, max, n, base, 0x4000u);
+    return add_write_range(out, max, n, 0x0020A000u, 0x1000u);
+}
+
+/* 0x000945D0 — erase elements from a vector of 24-byte items and hand back the
+ * new count. The caller names the range as start/end byte pointers; the three
+ * lifted imul 0x2AAAAAAB / sar 2 pairs divide by 24, the element size, so
+ * q1 is the erased element count, q3 the index of the first one and q2 the
+ * number of items still after the range, computed as
+ * (self + 4 + 24 * [self] - end) / 24. Those q2 items move down from
+ * self + 4 + 24*(q3 + q1) to self + 4 + 24*q3, in 96-byte block iterations
+ * (four elements each, only when q2 is at least 4) followed by 24-byte tail
+ * iterations for whatever the blocks did not cover. thiscall 2p; ret 8;
+ * eax = [self] - q1, also stored back at [self]. */
+static uint32_t vector_erase_shift_tail(uint32_t self, uint32_t start, uint32_t end)
+{
+    uint32_t *count = GUEST(uint32_t, self);
+    const uint32_t c = *count;
+    const int32_t q1 = (int32_t)(end - start) / 24;
+    const int32_t q3 = (int32_t)(start - self - 4u) / 24;
+    const int32_t q2 = (int32_t)(self + 4u + 24u * c - end) / 24;
+    const uint32_t dst = self + 24u * (uint32_t)q3 + 4u;
+    const uint32_t src = self + 24u * (uint32_t)(q3 + q1) + 4u;
+    int32_t nb = 0;
+    if (q2 >= 4)
+        nb = ((q2 - 4) >> 2) + 1;
+    for (int32_t i = 0; i < nb; i++) {
+        const uint32_t s_at = src + (uint32_t)(96 * i);
+        const uint32_t d_at = dst + (uint32_t)(96 * i);
+        const uint32_t *sp = GUEST(const uint32_t, s_at);
+        uint32_t *dp = GUEST(uint32_t, d_at);
+        for (int w = 0; w < 24; w++)
+            dp[w] = sp[w];
+    }
+    const int32_t ntail = q2 - 4 * nb;
+    for (int32_t i = 0; i < ntail; i++) {
+        const uint32_t s_at = src + (uint32_t)(96 * nb) + (uint32_t)(24 * i);
+        const uint32_t d_at = dst + (uint32_t)(96 * nb) + (uint32_t)(24 * i);
+        const uint32_t *sp = GUEST(const uint32_t, s_at);
+        uint32_t *dp = GUEST(uint32_t, d_at);
+        for (int w = 0; w < 6; w++)
+            dp[w] = sp[w];
+    }
+    *count = c - (uint32_t)q1;
+    return c - (uint32_t)q1;
+}
+
+void arrays_glue_vector_erase_shift_tail(void)
+{
+    const uint32_t ebx = g_ebx, esi = g_esi, edi = g_edi, ebp = g_ebp;
+    const uint32_t start = guest_arg(0), end = guest_arg(1);
+    g_eax = vector_erase_shift_tail(g_ecx, start, end);
+    g_ebx = ebx; g_esi = esi; g_edi = edi; g_ebp = ebp;
+    guest_return(8);
+}
+
+int arrays_writes_vector_erase_shift_tail(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t start = guest_arg(0), end = guest_arg(1);
+    const uint32_t c = GUEST_U32(self);
+    const int32_t q3 = (int32_t)(start - self - 4u) / 24;
+    const int32_t q2 = (int32_t)(self + 4u + 24u * c - end) / 24;
+    const uint32_t dst = self + 24u * (uint32_t)q3 + 4u;
+    int n = add_write_range(out, max, 0, self, 4u);
+    if (q2 > 0)
+        n = add_write_range(out, max, n, dst, (uint32_t)(24 * q2));
+    return n;
+}

@@ -1639,9 +1639,9 @@ void lists_glue_owner_release_links(void)
 }
 
 /* the release's own ranges, for this owner's pool and chain head */
-int lists_writes_owner_release_links(GuestRange *out, int max)
+static int release_links_ranges_for(GuestRange *out, int max, uint32_t self_va)
 {
-    const PoolOwner *self = GUEST(const PoolOwner, g_ecx);
+    const PoolOwner *self = GUEST(const PoolOwner, self_va);
     uint32_t settings = GUEST_U32(SETTINGS_GLOBAL_VA);
     uint32_t pools_va = GUEST(const PoolSettings, settings)->pools;
     if (pools_va == 0 || self->descriptor == 0)
@@ -1651,7 +1651,12 @@ int lists_writes_owner_release_links(GuestRange *out, int max)
     if (!owner_pool_for(self, pools_va, &pool))
         return 0;
     return link_pool_release_chain_ranges(out, max, pool,
-                                          g_ecx + (uint32_t)offsetof(PoolOwner, link_head));
+                                          self_va + (uint32_t)offsetof(PoolOwner, link_head));
+}
+
+int lists_writes_owner_release_links(GuestRange *out, int max)
+{
+    return release_links_ranges_for(out, max, g_ecx);
 }
 
 /* 0x0011A390: give every node of the owner's chain back to its pool and forget the
@@ -2648,4 +2653,397 @@ int lists_writes_construct_thread_pool(GuestRange *out, int max)
     const uint32_t base = g_ecx + 0x18u;
     const uint32_t span = (POOL_COUNT_75470 - 2u) * POOL_SIZE_75470 + 4u;
     return add_write_range(out, max, k, base, span);
+}
+
+/* 0x0004B610: mark the object's render subtree. With a populated holder
+ * ([holder+4] != 0) the object at +0x10 gets its sub-object's and its own
+ * +0x4C flag bit 0x20 set (only when the sub-object's bit 5 is clear), and
+ * every item of its +0x20 array gets +0x2C |= 0x20; eax ends as the object.
+ * With an empty holder the link owner at +0x3C gets +0x2C |= 0x20 and the
+ * release 0x000E2800 runs as a tail call, whose eax the routine returns. */
+#define RELEASE_LINKS_610_VA 0x000E2800u
+
+typedef struct { uint8_t unknown_0x00[0x2C]; uint32_t flags_0x2C; } Flagged_610;
+_Static_assert(offsetof(Flagged_610, flags_0x2C) == 0x2C, "flags at +0x2C");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t holder_0x0C;        /* +0x0C  [holder+4] counts the subtree */
+    uint32_t obj_0x10;           /* +0x10  the render object */
+    uint8_t  unknown_0x14[0x28];
+    uint32_t owner_0x3C;         /* +0x3C  the link owner */
+} Self_4B610;
+_Static_assert(offsetof(Self_4B610, holder_0x0C) == 0x0C, "holder at +0xC");
+_Static_assert(offsetof(Self_4B610, obj_0x10) == 0x10, "obj at +0x10");
+_Static_assert(offsetof(Self_4B610, owner_0x3C) == 0x3C, "owner at +0x3C");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    int32_t  count_0x18;         /* +0x18  items in the array at +0x20 */
+    uint8_t  unknown_0x1C[4];
+    uint32_t items_0x20;         /* +0x20  Flagged_610 *[] */
+    uint8_t  unknown_0x24[0x28];
+    uint32_t flags_0x4C;         /* +0x4C  |= 8 with the sub-object */
+} Obj_4B610;
+_Static_assert(offsetof(Obj_4B610, count_0x18) == 0x18, "count at +0x18");
+_Static_assert(offsetof(Obj_4B610, items_0x20) == 0x20, "items at +0x20");
+_Static_assert(offsetof(Obj_4B610, flags_0x4C) == 0x4C, "flags at +0x4C");
+
+/* Returns eax for the direct exit; sets *tail_out to the link owner when the
+ * original tail-jumps the release instead (then eax is the callee's). */
+static uint32_t mark_subtree_flag20(uint32_t self_va, uint32_t *tail_out)
+{
+    const Self_4B610 *s = GUEST(const Self_4B610, self_va);
+    uint32_t holder = s->holder_0x0C;
+    uint32_t holder_count_at = holder + 4u;
+    if (GUEST_U32(holder_count_at) == 0)
+    {
+        uint32_t owner = s->owner_0x3C;
+        GUEST(Flagged_610, owner)->flags_0x2C |= 0x20u;
+        *tail_out = owner;
+        return 0;
+    }
+    uint32_t obj = s->obj_0x10;
+    uint32_t sub = GUEST_U32(obj);
+    GUEST(Flagged_610, sub)->flags_0x2C |= 0x20u;
+    Obj_4B610 *o = GUEST(Obj_4B610, obj);
+    o->flags_0x4C |= 8u;
+    const uint32_t *items = GUEST(const uint32_t, o->items_0x20);
+    for (int32_t i = 0; i < o->count_0x18; i++)
+        GUEST(Flagged_610, items[i])->flags_0x2C |= 0x20u;
+    return obj;
+}
+
+void lists_glue_mark_subtree_flag20(void)
+{
+    uint32_t tail = 0;
+    uint32_t eax = mark_subtree_flag20(g_ecx, &tail);
+    if (tail != 0)
+    {
+        g_edx = 0;                       /* the residue the original carries in */
+        guest_tail_jump(RELEASE_LINKS_610_VA, tail);
+        return;                          /* the callee's ret pops 0 */
+    }
+    g_eax = eax;
+    guest_return(0);
+}
+
+int lists_writes_mark_subtree_flag20(GuestRange *out, int max)
+{
+    const Self_4B610 *s = GUEST(const Self_4B610, g_ecx);
+    uint32_t holder = s->holder_0x0C;
+    uint32_t holder_count_at = holder + 4u;
+    if (GUEST_U32(holder_count_at) == 0)
+    {
+        uint32_t owner = s->owner_0x3C;
+        uint32_t owner_flags_at = owner + 0x2Cu;
+        int n = release_links_ranges_for(out, max, owner);
+        return add_write_range(out, max, n, owner_flags_at, 4u);
+    }
+    uint32_t obj = s->obj_0x10;
+    uint32_t sub = GUEST_U32(obj);
+    uint32_t sub_flags_at = sub + 0x2Cu;
+    uint32_t obj_flags_at = obj + 0x4Cu;
+    int n = add_write_range(out, max, 0, sub_flags_at, 4u);
+    if (n < 0)
+        return -1;
+    n = add_write_range(out, max, n, obj_flags_at, 4u);
+    if (n < 0)
+        return -1;
+    const Obj_4B610 *o = GUEST(const Obj_4B610, obj);
+    const uint32_t *items = GUEST(const uint32_t, o->items_0x20);
+    for (int32_t i = 0; i < o->count_0x18; i++)
+    {
+        uint32_t item_flags_at = items[i] + 0x2Cu;
+        n = add_write_range(out, max, n, item_flags_at, 4u);
+        if (n < 0)
+            return -1;
+    }
+    return n;
+}
+
+/* Insert or advance a 16-byte list record. The owner keeps a class table,
+ * a bitmap for direct slots, and an intrusive list; the remaining delta is
+ * consumed in key-sized chunks. Argument slots are scratch in the original. */
+typedef union {
+    uint32_t word;
+    uint8_t bytes[4];
+} ListRecordWord;
+
+typedef struct {
+    ListRecordWord owner;
+    ListRecordWord record;
+    ListRecordWord delta;
+} ListRecordArguments;
+_Static_assert(sizeof(ListRecordArguments) == 12, "ListRecordArguments layout");
+
+typedef struct {
+    uint32_t next;
+    uint32_t data;
+} ListRecordLink;
+_Static_assert(sizeof(ListRecordLink) == 8, "ListRecordLink layout");
+
+typedef struct {
+    uint16_t key;
+    uint8_t unknown_0x02[6];
+    ListRecordLink link;
+} ListRecordNode;
+_Static_assert(offsetof(ListRecordNode, link) == 8, "ListRecordNode layout");
+
+typedef struct {
+    uint16_t key;
+    uint16_t previous_key;
+    uint8_t tag;
+    uint8_t flags;
+    uint32_t next;
+    uint32_t data;
+} ListRecord;
+_Static_assert(sizeof(ListRecord) == 16, "ListRecord layout");
+_Static_assert(offsetof(ListRecord, next) == 8, "ListRecord links");
+
+typedef struct {
+    uint8_t unknown_0x00[0x2C];
+    uint32_t record_limit;
+} ListRecordClass;
+_Static_assert(offsetof(ListRecordClass, record_limit) == 0x2C, "ListRecordClass layout");
+
+typedef struct {
+    uint8_t unknown_0x00[0x30];
+    uint32_t accumulator;
+    uint8_t unknown_0x34[0x2C];
+    uint32_t class_table;
+    uint8_t unknown_0x64[0xFC];
+    uint8_t bitmap[0x20];
+    ListRecordLink list[128];
+} ListRecordOwner;
+_Static_assert(offsetof(ListRecordOwner, accumulator) == 0x30, "ListRecordOwner accumulator");
+_Static_assert(offsetof(ListRecordOwner, class_table) == 0x60, "ListRecordOwner class table");
+_Static_assert(offsetof(ListRecordOwner, bitmap) == 0x160, "ListRecordOwner bitmap");
+_Static_assert(offsetof(ListRecordOwner, list) == 0x180, "ListRecordOwner list");
+_Static_assert(sizeof(ListRecordOwner) == 0x580, "ListRecordOwner direct links");
+
+#define LIST_RECORD_DIRECT_LIMIT 0x80u
+#define LIST_RECORD_KEY_MAX      0xFF00u
+#define LIST_RECORD_KEY_SPECIAL  0xFF01u
+#define LIST_RECORD_KEY_BIAS     0x10u
+#define LIST_RECORD_FLAG_MASK    0xF8u
+#define LIST_RECORD_FINAL_FLAG   0x10u
+
+static uint32_t list_record_key(uint32_t remaining, uint8_t saved_flags, uint8_t *flags)
+{
+    if (remaining <= LIST_RECORD_KEY_MAX) {
+        *flags = saved_flags;
+        return remaining;
+    }
+    *flags = 0;
+    return remaining == LIST_RECORD_KEY_SPECIAL
+        ? LIST_RECORD_KEY_MAX - LIST_RECORD_KEY_BIAS
+        : LIST_RECORD_KEY_MAX;
+}
+
+static uint32_t list_record_begin(ListRecord *record, uint32_t remaining,
+                                  uint8_t saved_flags, uint16_t previous_key, uint8_t tag)
+{
+    uint8_t flags;
+    uint32_t key = list_record_key(remaining, saved_flags, &flags);
+    record->flags = flags;
+    record->flags &= LIST_RECORD_FLAG_MASK;
+    record->previous_key = previous_key;
+    record->tag = tag;
+    record->key = (uint16_t)key;
+    return key;
+}
+
+static uint32_t list_record_position(ListRecordOwner *owner, uint32_t owner_va,
+                                     uint32_t key, int *empty_direct)
+{
+    *empty_direct = 0;
+    if (key < LIST_RECORD_DIRECT_LIMIT) {
+        uint32_t link_va = owner_va + (uint32_t)offsetof(ListRecordOwner, list)
+                         + key * (uint32_t)sizeof(ListRecordLink);
+        if (owner->list[key].next == link_va)
+            *empty_direct = 1;
+        return link_va;
+    }
+
+    uint32_t sentinel_va = owner_va + (uint32_t)offsetof(ListRecordOwner, list);
+    uint32_t link_va = owner->list[0].next;
+    while (sentinel_va != link_va) {
+        ListRecordNode *node = GUEST(ListRecordNode,
+            link_va - (uint32_t)offsetof(ListRecordNode, link));
+        if (key <= node->key)
+            break;
+        link_va = node->link.next;
+    }
+    return link_va;
+}
+
+static void list_record_insert(ListRecord *record, uint32_t record_va,
+                               ListRecordLink *position, uint32_t position_va)
+{
+    uint32_t data_va = position->data;
+    uint32_t record_link_va = record_va + (uint32_t)offsetof(ListRecord, next);
+    record->next = position_va;
+    record->data = data_va;
+    *GUEST(uint32_t, data_va) = record_link_va;
+    position->data = record_link_va;
+}
+
+static void list_record_update_loop(ListRecordOwner *owner, uint32_t owner_va,
+                                    ListRecordClass *class, ListRecordArguments *args,
+                                    uint32_t current_va, uint32_t remaining,
+                                    uint16_t previous_key, uint8_t tag)
+{
+    for (;;) {
+        ListRecord *record = GUEST(ListRecord, current_va);
+        uint32_t key = list_record_begin(record, remaining, args->record.bytes[3],
+                                         previous_key, tag);
+        int empty_direct;
+        uint32_t position_va = list_record_position(owner, owner_va, key, &empty_direct);
+        if (empty_direct) {
+            uint32_t bitmap_va = owner_va + (uint32_t)offsetof(ListRecordOwner, bitmap)
+                               + (key >> 3);
+            args->owner.word = bitmap_va;
+            owner->bitmap[key >> 3] |= (uint8_t)(1u << (key & 7u));
+        }
+        list_record_insert(record, current_va, GUEST(ListRecordLink, position_va), position_va);
+        args->delta.word -= key;
+        current_va += key * (uint32_t)sizeof(ListRecord);
+        record = GUEST(ListRecord, current_va);
+        previous_key = (uint16_t)key;
+        if (current_va >= class->record_limit)
+            return;
+        remaining = args->delta.word;
+        if (remaining != 0)
+            continue;
+        if ((args->record.bytes[3] & LIST_RECORD_FINAL_FLAG) == 0)
+            record->previous_key = previous_key;
+        return;
+    }
+}
+
+static void list_record_update(uint32_t owner_va, uint32_t record_va, uint32_t delta,
+                               ListRecordArguments *args)
+{
+    ListRecordOwner *owner = GUEST(ListRecordOwner, owner_va);
+    ListRecord *record = GUEST(ListRecord, record_va);
+    const uint32_t *classes = GUEST(const uint32_t,
+        owner_va + (uint32_t)offsetof(ListRecordOwner, class_table));
+    uint8_t tag = record->tag;
+    uint16_t previous_key = record->previous_key;
+    uint8_t saved_flags = record->flags;
+    ListRecordClass *class = GUEST(ListRecordClass, classes[tag]);
+    uint32_t remaining = delta;
+
+    args->record.bytes[3] = saved_flags;
+    owner->accumulator += remaining;
+    if (remaining == 0) {
+        if ((args->record.bytes[3] & LIST_RECORD_FINAL_FLAG) == 0)
+            record->previous_key = previous_key;
+        return;
+    }
+    list_record_update_loop(owner, owner_va, class, args, record_va,
+                            remaining, previous_key, tag);
+}
+
+void lists_glue_list_record_update(void)
+{
+    uint32_t entry = g_esp;
+    uint32_t owner = guest_arg(0);
+    uint32_t record = guest_arg(1);
+    uint32_t delta = guest_arg(2);
+    list_record_update(owner, record, delta, GUEST(ListRecordArguments, entry + 4u));
+    guest_return(12);
+}
+
+static int list_record_range(GuestRange *out, int max, int n, uint32_t va, uint32_t len)
+{
+    n = add_write_range(out, max, n, va, len);
+    if (n >= 0 && guest_ranges_bytes(out, n) > READABLE_SNAP_BYTES)
+        return -1;
+    return n;
+}
+
+static int list_record_declare_list(GuestRange *out, int max, int n,
+                                    ListRecordOwner *owner, uint32_t owner_va)
+{
+    uint32_t sentinel_va = owner_va + (uint32_t)offsetof(ListRecordOwner, list);
+    uint32_t data = owner->list[0].data;
+    if (data) {
+        n = list_record_range(out, max, n, data, sizeof(uint32_t));
+        if (n < 0)
+            return -1;
+    }
+
+    uint32_t link_va = owner->list[0].next;
+    while (link_va != sentinel_va) {
+        if (!link_va)
+            return -1;
+        n = list_record_range(out, max, n, link_va, sizeof(ListRecordLink));
+        if (n < 0)
+            return -1;
+        ListRecordLink *link = GUEST(ListRecordLink, link_va);
+        data = link->data;
+        if (data) {
+            n = list_record_range(out, max, n, data, sizeof(uint32_t));
+            if (n < 0)
+                return -1;
+        }
+        link_va = link->next;
+    }
+    return n;
+}
+
+static int list_record_update_ranges(GuestRange *out, int max, int n,
+                                     uint32_t owner_va, uint32_t record_va, uint32_t delta,
+                                     uint32_t args_va)
+{
+    ListRecordOwner *owner = GUEST(ListRecordOwner, owner_va);
+    ListRecordArguments *args = GUEST(ListRecordArguments, args_va);
+    const uint32_t *classes = GUEST(const uint32_t,
+        owner_va + (uint32_t)offsetof(ListRecordOwner, class_table));
+    ListRecordClass *class = GUEST(ListRecordClass, classes[GUEST(ListRecord, record_va)->tag]);
+    uint32_t remaining = delta;
+
+    n = list_record_range(out, max, n, owner_va, sizeof(ListRecordOwner));
+    if (n < 0)
+        return -1;
+    n = list_record_range(out, max, n, args_va, sizeof(ListRecordArguments));
+    if (n < 0)
+        return -1;
+    if (remaining == 0)
+        return list_record_range(out, max, n, record_va, sizeof(ListRecord));
+
+    n = list_record_declare_list(out, max, n, owner, owner_va);
+    if (n < 0)
+        return -1;
+    uint32_t current_va = record_va;
+    for (;;) {
+        uint8_t flags;
+        uint32_t key;
+        n = list_record_range(out, max, n, current_va, sizeof(ListRecord));
+        if (n < 0)
+            return -1;
+        key = list_record_key(remaining, args->record.bytes[3], &flags);
+        if (key < LIST_RECORD_DIRECT_LIMIT) {
+            uint32_t data = owner->list[key].data;
+            if (data) {
+                n = list_record_range(out, max, n, data, sizeof(uint32_t));
+                if (n < 0)
+                    return -1;
+            }
+        }
+        remaining -= key;
+        current_va += key * (uint32_t)sizeof(ListRecord);
+        if (current_va >= class->record_limit || remaining == 0)
+            break;
+    }
+    return n;
+}
+
+int lists_writes_list_record_update(GuestRange *out, int max)
+{
+    uint32_t entry = g_esp;
+    return list_record_update_ranges(out, max, 0, guest_arg(0), guest_arg(1), guest_arg(2),
+                                     entry + 4u);
 }

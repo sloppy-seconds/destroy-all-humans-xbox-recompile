@@ -11,6 +11,8 @@
 #include "types/nodes.h"
 #include "types/objects.h"
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <float.h>
 #include <stdbool.h>
 #include <string.h>
@@ -686,6 +688,8 @@ int geometry_writes_scale_2d_apply(GuestRange *out, int max)
         }
         node_va = node->next;
     }
+    if (getenv("DAH_DEBUG_SCALER"))
+        fprintf(stderr, "[SCALER] writes: ranges=%d (~%u bytes)\n", n, (unsigned)n * 32u);
     return n;
 }
 
@@ -1136,7 +1140,8 @@ int geometry_writes_twiddle_table(GuestRange *out, int max)
     int k = add_write_range(out, max, 0, g_eax + 4u, 4);
     if (n <= 1)
         return k;
-    if (n > 6 * 128)
+    /* The table is n floats at g_esi; the snapshot pool bounds n*4 + 4 bytes. */
+    if ((uint32_t)n > (READABLE_SNAP_BYTES - 4u) / 4u)
         return -1;
     return add_write_range(out, max, k, g_esi, (uint32_t)n * 4u);
 }
@@ -2121,4 +2126,384 @@ void geometry_glue_matrix_gather_rows(void)
 int geometry_writes_matrix_gather_rows(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, 0x40u);
+}
+
+/* 0x00034140: advance the object's facing angle by one tweened step toward a
+ * target. ecx is the object (+0x0C speed, +0x30 turn scale, +0x44 angle,
+ * +0x48 scale-out, +0x70 -> +0x1C -> +0x4D0 target angle source, +0x90 the
+ * angle tween, +0x9C..+0xB0 a per-axis offset table); the stack arg is an
+ * angle fed to the first difference call. It negates the absolute value of
+ * the target into the caller's arg slot, tweens the +0x90 angle toward it
+ * (0x0005BC90) with a rate from the difference of that target and +0x90
+ * divided by speed times a constant, then rebuilds the object's three
+ * slot vectors from sines and cosines of the old and new angles (0x000D44D0,
+ * 0x000D4420), normalizes the third (0x000D5010) and stores the planar angle
+ * of its first two components (0x000D4680) back as +0x44, with 1.0 at +0x48.
+ * Returns nothing (the lifted exit eax is residue from inside the angle
+ * call, and no caller reads it). thiscall + 1 stack arg; pops 4. */
+#define TWEEN_ANGLE_DIFF_VA   0x00013F60u   /* stack (a, b); ST0 */
+#define TWEEN_ABS_VA          0x000D41A0u   /* stack (x); ST0 */
+#define TWEEN_SIN_VA          0x000D44D0u   /* stack (x); ST0 */
+#define TWEEN_COS_VA          0x000D4420u   /* stack (x); ST0 */
+#define TWEEN_STEP_VA         0x0005BC90u   /* ecx = tween, stack (target, step, shortest) */
+#define TWEEN_NORMALIZE_VA    0x000D5010u   /* ecx = vec, in place */
+#define TWEEN_ANGLE2_VA       0x000D4680u   /* stack (x, y); ST0 */
+#define TWEEN_TWO_PI_VA       0x00225C20u   /* float */
+#define TWEEN_RATE1_VA        0x0022885Cu   /* float */
+#define TWEEN_RATE2_VA        0x002288F0u   /* float */
+
+static float call_st0_float(uint32_t va, uint32_t ecx, unsigned nargs, const uint32_t *args)
+{
+    guest_call_raw(va, ecx, 0u, nargs, args);
+    return (float)guest_pop_st0();
+}
+
+static void orient_tween_update(uint32_t self, uint32_t a0, uint32_t e4_at, uint32_t vec_at)
+{
+    const uint32_t a44_at = self + 0x44u;
+    const uint32_t a48_at = self + 0x48u;
+    const uint32_t a0c_at = self + 0x0Cu;
+    const uint32_t a30_at = self + 0x30u;
+    const uint32_t tw_at = self + 0x90u;
+    const uint32_t a9c_at = self + 0x9Cu;
+    const uint32_t aa0_at = self + 0xA0u;
+    const uint32_t aa4_at = self + 0xA4u;
+    const uint32_t aa8_at = self + 0xA8u;
+    const uint32_t aac_at = self + 0xACu;
+    const uint32_t ab0_at = self + 0xB0u;
+
+    const uint32_t p70_at = self + 0x70u;
+    const uint32_t p70 = GUEST_U32(p70_at);
+    const uint32_t first_in[2] = { a0, GUEST_U32(a44_at) };
+    const double d1 = call_st0_float(TWEEN_ANGLE_DIFF_VA, a0, 2, first_in);
+
+    const uint32_t p1c_at = p70 + 0x1Cu;
+    const uint32_t p1c = GUEST_U32(p1c_at);
+    const uint32_t v_at = p1c + 0x4D0u;
+    const uint32_t v_bits = GUEST_U32(v_at);
+    const double v = (double)(float)v_bits;
+    const double neg_v = -(double)(float)v_bits;
+    /* The original compares -v with d1 on the x87: jnp (exactly one of C0/C2,
+     * i.e. strict-less or unordered) keeps d1, otherwise -v; then compares that
+     * with v and jne (C0 or C3) stores the survivor into the caller's arg
+     * slot, leaving v when the survivor is strictly above v. */
+    const bool d1_below = !(neg_v >= d1);   /* less or unordered */
+    const double st0 = d1_below ? d1 : neg_v;
+    const uint32_t e4_bits = (st0 > v) ? v_bits : angle_bits((float)st0);
+    GUEST_U32(e4_at) = e4_bits;
+
+    const uint32_t diff_in[2] = { e4_bits, GUEST_U32(tw_at) };
+    const double d2 = call_st0_float(TWEEN_ANGLE_DIFF_VA, tw_at, 2, diff_in);
+    const float speed = *GUEST(const volatile float, a0c_at);
+    const float rate1 = *GUEST(const volatile float, TWEEN_RATE1_VA);
+    const float c0 = *GUEST(const volatile float, TWEEN_TWO_PI_VA);
+    const double a0abs = fabs(d2);
+    /* jnp after fucompp fires exactly when a0abs equals c0 (C3 alone); the
+     * original then pops the difference and runs no tween at all. */
+    if (!(a0abs == (double)c0)) {
+        const float step = (float)x87_div(x87_mul((double)speed, (double)rate1), a0abs);
+        const uint32_t tw_args[3] = { e4_bits, angle_bits(step), 1u };
+        guest_call_raw(TWEEN_STEP_VA, tw_at, 0u, 3, tw_args);
+    }
+
+    const float angle = *GUEST(const volatile float, a44_at);
+    const float scale = *GUEST(const volatile float, a30_at);
+    const float two_pi = *GUEST(const volatile float, TWEEN_TWO_PI_VA);
+    const float rate2 = *GUEST(const volatile float, TWEEN_RATE2_VA);
+    const uint32_t angle_in = GUEST_U32(a44_at);
+
+    const float sin1 = call_st0_float(TWEEN_SIN_VA, 0u, 1, &angle_in);
+    GUEST_U32(e4_at) = angle_bits(sin1);
+    const float cos1 = call_st0_float(TWEEN_COS_VA, 0u, 1, &angle_in);
+
+    const double p = x87_mul((double)speed, (double)scale);
+    const float f28 = (float)x87_mul((double)cos1, p);
+    const float f2c = (float)x87_mul((double)sin1, p);
+    const float f10 = (float)x87_add((double)f28, *GUEST(const volatile float, aa8_at));
+    const float f14 = (float)x87_add((double)f2c, *GUEST(const volatile float, aac_at));
+    const float f18 = (float)x87_add(x87_mul(p, (double)two_pi),
+                                     *GUEST(const volatile float, ab0_at));
+
+    const float tv = *GUEST(const volatile float, tw_at);
+    const uint32_t f38_in = angle_bits((float)x87_add((double)tv, (double)angle));
+    const float sin2 = call_st0_float(TWEEN_SIN_VA, 0u, 1, &f38_in);
+    GUEST_U32(e4_at) = angle_bits(sin2);
+    const float cos2 = call_st0_float(TWEEN_COS_VA, 0u, 1, &f38_in);
+
+    const double q = x87_mul(x87_mul((double)scale, (double)rate2), (double)speed);
+    const float g28 = (float)x87_mul((double)cos2, q);
+    const float g2c = (float)x87_mul((double)sin2, q);
+    const float g30 = (float)x87_add(x87_mul(q, (double)two_pi),
+                                     *GUEST(const volatile float, aa4_at));
+    const float f1c = (float)x87_sub(x87_add((double)g28,
+                                             *GUEST(const volatile float, a9c_at)),
+                                     (double)f10);
+    const float f20 = (float)x87_sub(x87_add((double)g2c,
+                                             *GUEST(const volatile float, aa0_at)),
+                                     (double)f14);
+    const float f24 = (float)x87_sub((double)g30, (double)f18);
+
+    volatile float *const vec = GUEST(volatile float, vec_at);
+    vec[0] = f1c; vec[1] = f20; vec[2] = f24;
+    guest_call_raw(TWEEN_NORMALIZE_VA, vec_at, 0u, 0u, NULL);
+    const uint32_t ang2_in[2] = { angle_bits(vec[0]), angle_bits(vec[1]) };
+    const float new_angle = call_st0_float(TWEEN_ANGLE2_VA, 0u, 2, ang2_in);
+    *GUEST(volatile float, a44_at) = new_angle;
+    *GUEST(volatile float, a48_at) = 1.0f;
+}
+
+void geometry_glue_orient_tween_update(void)
+{
+    const uint32_t entry_esp = g_esp;
+    const uint32_t a0 = guest_arg(0);
+    g_esp = entry_esp - 0x40u;
+    const uint32_t vec_at = g_esp + 0x20u;
+    orient_tween_update(g_ecx, a0, entry_esp + 4u, vec_at);
+    g_esp = entry_esp;
+    guest_return(4);
+}
+
+int geometry_writes_orient_tween_update(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_esp + 4u, 4u);
+    n = add_write_range(out, max, n, g_ecx + 0x44u, 8u);
+    return add_write_range(out, max, n, g_ecx + 0x90u, 8u);
+}
+
+/* 0x00092D10 builds the current view matrix at self+0x3C from the last element
+ * of the array at self+0x38; 0x00092DB0 tweens that array in place; 0x000D8C60
+ * writes one 48-byte matrix per element into the block at self+0x0C. All three
+ * are called lifted; outside their frames they only touch the three blocks
+ * named here. */
+#define CAM_MATRIX_BUILD_VA 0x00092D10u
+#define CAM_ARRAY_TWEEN_VA  0x00092DB0u
+#define CAM_VIEWS_WRITE_VA  0x000D8C60u
+
+/* 0x00092EC0: refresh the camera rig while it is live (self+0x18): build the
+ * current matrix (0x00092D10), tween the element array (0x00092DB0), then
+ * write one matrix per element (0x000D8C60). The lifted exit leaves the zero
+ * of the failed liveness test as the result, or the last callee's result. */
+static uint32_t camera_array_update(uint32_t self)
+{
+    const uint32_t live_at = self + 0x18u;
+    if (!GUEST_U32(live_at))
+        return 0u;
+    guest_call_raw(CAM_MATRIX_BUILD_VA, self, 0u, 0u, NULL);
+    guest_call_raw(CAM_ARRAY_TWEEN_VA, self, 0u, 0u, NULL);
+    const uint32_t arr_at = self + 0x38u;
+    const uint32_t arr = GUEST_U32(arr_at);
+    return guest_call_raw(CAM_VIEWS_WRITE_VA, self, 0u, 1u, &arr);
+}
+
+/* thiscall, no arguments; ret 0. */
+void geometry_glue_camera_array_update(void)
+{
+    const uint32_t entry_esp = g_esp;
+    const uint32_t self = g_ecx;
+    g_esp = entry_esp - 0x100u;          /* the three callees' frames */
+    g_eax = camera_array_update(self);
+    g_esp = entry_esp;
+    guest_return(0);
+}
+
+int geometry_writes_camera_array_update(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t live_at = self + 0x18u, mat_at = self + 0x3Cu;
+    const uint32_t tween_gate_at = self + 0x20u, cnt30_at = self + 0x30u;
+    const uint32_t arr_at = self + 0x38u, cnt10_at = self + 0x10u, dst_at = self + 0xCu;
+    int n;
+
+    if (!GUEST_U32(live_at))
+        return 0;
+    n = add_write_range(out, max, 0, mat_at, 0x38u);
+    if (GUEST_U32(tween_gate_at)) {
+        const uint32_t cnt = GUEST_U32(cnt30_at);
+        if ((int32_t)(cnt - 3u) > 3) {
+            const uint32_t arr = GUEST_U32(arr_at);
+            const uint32_t span = 0x24u + (cnt - 3u) * 0xCu;
+            if (span > 0xC000u)
+                return -1;
+            n = add_write_range(out, max, n, arr, span);
+        }
+    }
+    {
+        const uint32_t cnt = GUEST_U32(cnt10_at);
+        if ((int32_t)cnt > 0) {
+            const uint32_t dst = GUEST_U32(dst_at);
+            const uint32_t span = cnt * 0x30u;
+            if (span > 0xC000u)
+                return -1;
+            n = add_write_range(out, max, n, dst, span);
+        }
+    }
+    return n;
+}
+
+/* 0x0009B740: rotate a local (1, 0, 0) vector, normalize it, then refresh
+ * the orientation ring and camera array belonging to the object at self+0x24.
+ * The local frame starts 0x18 bytes below the entry stack pointer; the saved
+ * register and outgoing argument slots are the original's stack layout. */
+typedef struct {
+    float source[3];
+    float output[3];
+} CameraRingLocals;
+_Static_assert(offsetof(CameraRingLocals, output) == 0x0Cu, "CameraRingLocals layout");
+
+/* Partial camera/orientation rig.  The two callees use disjoint parts of this
+ * layout: the camera matrix ends where the orientation vectors begin. */
+typedef struct {
+    uint8_t unknown_0x00[0x0C];
+    uint32_t destination_0x0C;
+    uint32_t count_0x10;
+    uint8_t unknown_0x14[0x04];
+    uint32_t live_0x18;
+    uint8_t unknown_0x1C[0x04];
+    uint32_t tween_gate_0x20;
+    uint8_t unknown_0x24[0x0C];
+    uint32_t count_0x30;
+    uint8_t unknown_0x34[0x04];
+    uint32_t array_0x38;
+    uint8_t matrix_0x3C[0x38];
+    float t74[3];
+    float t80[3];
+    float quat_0x8C[4];
+    float length_0x9C;
+} CameraRingRig;
+_Static_assert(offsetof(CameraRingRig, live_0x18) == 0x18, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, count_0x30) == 0x30, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, array_0x38) == 0x38, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, matrix_0x3C) == 0x3C, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, t74) == 0x74, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, t80) == 0x80, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, quat_0x8C) == 0x8C, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, length_0x9C) == 0x9C, "CameraRingRig layout");
+
+typedef struct {
+    uint8_t unknown_0x00[0x24];
+    CameraRingRig rig_0x24;
+} CameraRingOwner;
+_Static_assert(offsetof(CameraRingOwner, rig_0x24) == 0x24, "CameraRingOwner layout");
+
+static uint32_t camera_ring_update(uint32_t self, uint32_t frame,
+                                   uint32_t arg0, uint32_t arg1, uint32_t arg2)
+{
+    CameraRingLocals *local = GUEST(CameraRingLocals, frame);
+    local->source[0] = CONST_225C28_F;
+    local->source[1] = 0.0f;
+    local->source[2] = 0.0f;
+    const uint32_t source = frame + offsetof(CameraRingLocals, source);
+    const uint32_t output = frame + offsetof(CameraRingLocals, output);
+    const uint32_t rig = self + offsetof(CameraRingOwner, rig_0x24);
+
+    (void)guest_call(0x000D5D30u, output, source, 1, &arg2);
+    (void)guest_thiscall(0x000D5010u, output, 0, NULL);
+    uint32_t args[3] = { arg0, output, arg1 };
+    (void)guest_call(0x00092B20u, rig, output, 3, args);
+    return guest_thiscall(0x00092EC0u, rig, 0, NULL);
+}
+
+void geometry_glue_camera_ring_update(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t self = g_ecx;
+    const uint32_t arg0 = guest_arg(0), arg1 = guest_arg(1), arg2 = guest_arg(2);
+    const uint32_t saved = g_esi;
+    const uint32_t frame = entry - 0x18u;
+    GUEST_U32(frame - 4u) = saved;
+    g_esp = frame - 4u;
+    g_eax = camera_ring_update(self, frame, arg0, arg1, arg2);
+    g_esp = entry;
+    g_esi = saved;
+    guest_return(12);
+}
+
+/* The orientation callee's external writes, with its object passed explicitly. */
+static int camera_ring_orient_writes(GuestRange *out, int max, int n, uint32_t self)
+{
+    const CameraRingRig *r = GUEST(const CameraRingRig, self);
+    if (!r->live_0x18)
+        return n;
+    n = add_write_range(out, max, n, self + offsetof(CameraRingRig, t74), sizeof(r->t74));
+    n = add_write_range(out, max, n, self + offsetof(CameraRingRig, t80), sizeof(r->t80));
+    n = add_write_range(out, max, n, self + offsetof(CameraRingRig, quat_0x8C), sizeof(r->quat_0x8C));
+    n = add_write_range(out, max, n, self + offsetof(CameraRingRig, length_0x9C), sizeof(r->length_0x9C));
+    const uint32_t ring = r->array_0x38 + (r->count_0x30 - 3u) * 12u;
+    return add_write_range(out, max, n, ring, 36u);
+}
+
+/* The camera callee's external writes, with the same explicit object. */
+static int camera_ring_camera_writes(GuestRange *out, int max, int n, uint32_t self)
+{
+    const CameraRingRig *r = GUEST(const CameraRingRig, self);
+    if (!r->live_0x18)
+        return n;
+    n = add_write_range(out, max, n, self + offsetof(CameraRingRig, matrix_0x3C),
+                        sizeof(r->matrix_0x3C));
+    if (r->tween_gate_0x20) {
+        const uint32_t cnt = r->count_0x30;
+        if ((int32_t)(cnt - 3u) > 3) {
+            const uint32_t span = 0x24u + (cnt - 3u) * 0xCu;
+            if (span > 0xC000u)
+                return -1;
+            n = add_write_range(out, max, n, r->array_0x38, span);
+        }
+    }
+    if ((int32_t)r->count_0x10 > 0) {
+        const uint32_t span = r->count_0x10 * 0x30u;
+        if (span > 0xC000u)
+            return -1;
+        n = add_write_range(out, max, n, r->destination_0x0C, span);
+    }
+    return n;
+}
+
+int geometry_writes_camera_ring_update(GuestRange *out, int max)
+{
+    const uint32_t rig = g_ecx + offsetof(CameraRingOwner, rig_0x24);
+    int n = camera_ring_orient_writes(out, max, 0, rig);
+    if (n < 0)
+        return -1;
+    return camera_ring_camera_writes(out, max, n, rig);
+}
+
+/* 0x0008DC30: rotate the two floats at self (the pair at +0x00 and +0x04) by
+ * the angle: new_x = c*x - s*r, new_r = s*x + c*r, with c the fast cosine
+ * (float-rounded, and also left in the caller's argument slot, kept) and s the
+ * fast sine (kept at register width). The callees stay lifted. */
+#define ROTATE_COS_VA 0x000D4420u
+#define ROTATE_SIN_VA 0x000D44D0u
+
+static void vector2_rotate(uint32_t self, uint32_t angle, uint32_t cos_slot)
+{
+    const uint32_t x_at = self, r_at = self + 4u;
+    float c;
+    double s, x, r;
+    guest_call_raw(ROTATE_COS_VA, 0u, 0u, 1u, &angle);
+    c = (float)guest_pop_st0();
+    GUEST_U32(cos_slot) = angle_bits(c);
+    guest_call_raw(ROTATE_SIN_VA, 0u, 0u, 1u, &angle);
+    s = guest_pop_st0();
+    x = (double)*GUEST(const float, x_at);
+    r = (double)*GUEST(const float, r_at);
+    *GUEST(float, x_at) = (float)x87_sub(x87_mul((double)c, x), x87_mul(s, r));
+    *GUEST(float, r_at) = (float)x87_add(x87_mul(s, x), x87_mul((double)c, r));
+}
+
+/* thiscall, one stack argument; ret 4. */
+void geometry_glue_vector2_rotate(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t self = g_ecx;
+    const uint32_t angle = guest_arg(0);
+    g_esp = entry - 0x10u;
+    vector2_rotate(self, angle, entry + 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int geometry_writes_vector2_rotate(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 8u);
+    return add_write_range(out, max, n, g_esp + 4u, 4u);   /* the cosine slot */
 }

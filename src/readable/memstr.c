@@ -238,5 +238,102 @@ void memstr_glue_copy_forward(void)
 
 int memstr_writes_copy_forward(GuestRange *out, int max)
 {
-    return one_range(out, max, guest_arg(0), guest_arg(2));
+    /* the snapshot caps each range at 512 bytes anyway; declaring the whole
+     * copy would trip the 96 KB pool bound on large copies and skip them */
+    uint32_t n = guest_arg(2);
+    return one_range(out, max, guest_arg(0), n < 512u ? n : 512u);
+}
+
+/* 0x000DA9A0: fastcall (src in ecx, dst in edx). If the source contains a
+ * colon, bounded-copy the whole source into dst (0x104 bytes, always
+ * terminated). Otherwise dst becomes the default string at 0x002339F4 with
+ * the source appended. Returns dst either way; the append is a tail call. */
+#define COLON_FIND_9A0_VA   0x000D52F0u
+#define COLON_COPY_VA       0x000D52A0u
+#define COLON_PREFIX_VA     0x000D5280u
+#define COLON_APPEND_VA     0x000D52C0u
+#define COLON_DEFAULT_VA    0x002339F4u
+#define COLON_BUDGET        0x104u
+
+static uint32_t copy_colon_or_prefixed(uint32_t dst, uint32_t src)
+{
+    const uint32_t probe = (dst & ~0xFFu) | 0x3Au;   /* SET_LO8 keeps the upper bits */
+    if (guest_call(COLON_FIND_9A0_VA, src, probe, 0, NULL) != 0)
+    {
+        const uint32_t size_arg = COLON_BUDGET;
+        guest_call(COLON_COPY_VA, dst, src, 1, &size_arg);
+        return 0;                       /* done: the glue returns */
+    }
+    guest_call(COLON_PREFIX_VA, dst, COLON_DEFAULT_VA, 0, NULL);
+    return 1;                           /* done: the glue tail-jumps the append */
+}
+
+void memstr_glue_copy_colon_or_prefixed(void)
+{
+    uint32_t src = g_ecx, dst = g_edx;
+    if (copy_colon_or_prefixed(dst, src) == 0)
+    {
+        g_eax = dst;
+        guest_return(0);
+        return;
+    }
+    g_edx = src;
+    guest_tail_jump(COLON_APPEND_VA, dst);
+    g_eax = dst;                        /* strcat returns dst; the callee's ret pops 0 */
+}
+
+int memstr_writes_copy_colon_or_prefixed(GuestRange *out, int max)
+{
+    uint32_t prefixed = str_length(COLON_DEFAULT_VA) + str_length(g_ecx) + 1u;
+    uint32_t len = prefixed > COLON_BUDGET ? prefixed : COLON_BUDGET;
+    return one_range(out, max, g_edx, len);   /* one range covers both branches */
+}
+
+/* 0x000D5410 formats into a caller-supplied buffer; it is called lifted. */
+#define DEBUG_FORMAT_INTO_VA     0x000D5410u
+#define DEBUG_FORMAT_STRING_VA   0x0022EB78u
+#define DEBUG_WIDE_BUFFER_VA     0x00265A50u
+#define DEBUG_FORMAT_SIZE        0x80u
+
+/* 0x00089A70: format the value arg+1 through the fixed format string into a
+ * frame buffer, then copy it into the global wide buffer one byte at a time,
+ * each byte sign-extended to 16 bits (kept), stopping after the terminator's
+ * wide zero. Returns the global wide buffer. */
+static uint32_t debug_format_wide(uint32_t value, uint32_t buffer)
+{
+    const uint32_t shown = value + 1u;
+    const uint32_t args[4] = { buffer, DEBUG_FORMAT_SIZE,
+                               DEBUG_FORMAT_STRING_VA, shown };
+    guest_call_raw(DEBUG_FORMAT_INTO_VA, buffer, 0u, 4u, args);
+    {
+        uint32_t src = buffer, dst = DEBUG_WIDE_BUFFER_VA;
+        for (;;) {
+            const uint8_t ch = *GUEST(const uint8_t, src);
+            *GUEST(uint16_t, dst) = (uint16_t)(int16_t)(int8_t)ch;
+            src = src + 1u;
+            dst = dst + 2u;
+            if (ch == 0u)
+                break;
+        }
+    }
+    return DEBUG_WIDE_BUFFER_VA;
+}
+
+/* thiscall, one argument; ret 4. The frame buffer sits just below the entry
+ * slot and the format call's own frame below that. */
+void memstr_glue_debug_format_wide(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t value = guest_arg(0);
+    const uint32_t buffer = entry - DEBUG_FORMAT_SIZE;
+    g_esp = buffer - 0x10u;
+    g_eax = debug_format_wide(value, buffer);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int memstr_writes_debug_format_wide(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, DEBUG_WIDE_BUFFER_VA,
+                           DEBUG_FORMAT_SIZE * 2u);
 }

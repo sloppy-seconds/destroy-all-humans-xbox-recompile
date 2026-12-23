@@ -50,3 +50,47 @@ int strcrc_writes(GuestRange *out, int max)
     (void)out; (void)max;
     return 0;
 }
+
+/* Return 0 for the current token, or a one-based table slot; -1 means no match.
+ * A null current-token pointer also returns -1. The table is null-terminated. */
+#define LUA_TOKEN_CURRENT_VA 0x0023F488u
+#define LUA_TOKEN_TABLE_VA   0x0023F48Cu
+
+static int lua_string_equal(const char *a, const char *b)
+{
+    while (*a == *b) {
+        if (*a == '\0')
+            return 1;
+        a++;
+        b++;
+    }
+    return 0;
+}
+
+static int32_t lua_token_index(uint32_t name_va)
+{
+    const char *name = GUEST(const char, name_va);
+    const char *current = GUEST(const char, GUEST_U32(LUA_TOKEN_CURRENT_VA));
+    const uint32_t *table = GUEST(const uint32_t, LUA_TOKEN_TABLE_VA);
+
+    if (!current)
+        return -1;
+    if (lua_string_equal(current, name))
+        return 0;
+    for (uint32_t index = 0; table[index]; index++)
+        if (lua_string_equal(GUEST(const char, table[index]), name))
+            return (int32_t)(index + 1);
+    return -1;
+}
+
+void strcrc_glue_lua_token_index(void)
+{
+    g_eax = (uint32_t)lua_token_index(guest_arg(0));
+    guest_return(4);
+}
+
+int strcrc_writes_lua_token_index(GuestRange *out, int max)
+{
+    (void)out; (void)max;
+    return 0;
+}

@@ -8,6 +8,39 @@ Finished handover snapshots live in `docs/HANDOFF-done.md` and are not current.
 Branch `feat/typescript`. Tree clean: no probe in `registry.c` or `CMakeLists.txt`,
 nothing from `/var/tmp` committed.
 
+## Latest readable-C update (2026-12-23)
+
+- **0x001A0090 facing_node_set_world**, **0x0014A2F0 update_if_less**,
+  **0x0014A1D0 update_pair_if_less**, and **0x00123700
+  inline_ids_state_update** are verified on `farm_from_title` (16/16, 17/17,
+  17/17, and 17/17 replay cases respectively; live calls 31,881, 90,572,
+  94,851, and 112,469, all with 0 mismatches and 0 skipped).
+- **0x0009B740 camera_ring_update** is verified: replay 14/14 genuine cases;
+  live 15,051 calls, 0 mismatches, 0 skipped over 300 s. Its composed write
+  predictor covers both the orientation-ring and camera-array callees.
+- **0x001DF9B0 mat4_multiply_full** is verified: replay 17/17 usable cases
+  (one lifted-replay-unfaithful case excluded); live 140,805 calls, 0
+  mismatches, 0 skipped over 300 s.
+- **0x000B6FF0 box_bounds_vectors** is verified: replay 16/16 genuine cases;
+  live 46,262 calls, 0 mismatches, 0 skipped over 300 s. A separate shadow run
+  with its existing caller `box_world_bounds` also enabled finished with
+  46,261 caller calls and 0 mismatches.
+- **0x001DD430 resource_type_status** is verified: replay 15/15 genuine cases
+  on `farm_from_title` and 24/24 on a dense `farm_pk_cows` capture; live 19,122
+  calls, 0 mismatches, 0 skipped over 300 s. The captured resource headers are
+  concentrated on type `0x50000`, so the other lifted branches were not
+  independently exercised.
+- **0x00197160 lua_token_index** is verified: replay 3/3 genuine cases; live 5
+  calls, 0 mismatches, 0 skipped over 300 s. It returns 0 for the current token,
+  a one-based table slot for a match, and -1 for a null current token or no match.
+- **0x000B4B08 list_record_update** is verified: replay 8/8 genuine cases; live
+  19 calls, 0 mismatches, 0 skipped over 300 s. Its predictor covers the owner,
+  argument slots, visited records, list links, and possible data targets.
+- Manifest: **1360 verified / 25 written / 1 claimed** (1386 total).
+- The related `0x14358B` multiply remains deferred: registering it would
+  change existing readable callers. The `0x108EA0`, movie family, and
+  oversized write-range cases remain pending.
+
 ## Readable C by cheaper agents (issue 057, 2026-12-19)
 
 - **Batches 13b–17 landed 2026-12-21** (in-session, no subagents per user): 28 routines

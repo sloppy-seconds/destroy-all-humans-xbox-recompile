@@ -344,3 +344,156 @@ int handles_writes_handle_object_span(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_edx, sizeof(uint32_t));
     return add_write_range(out, max, n, guest_arg(0), sizeof(uint32_t));
 }
+
+/* 0x000E6430 releases one use of a handle and 0x000E6410 adds one use; both
+ * stay lifted (the release path of an issued handle reaches the allocator and
+ * the stream stop). */
+#define HANDLE_SUB_USE_VA 0x000E6430u
+#define HANDLE_ADD_USE_VA 0x000E6410u
+
+/* 0x000E5FF0 points one of the owner's
+ * handle slots (the pair array at +0x6C) at a new handle: release one use of
+ * the previous one, add one use of the new one, and store it sign-extended
+ * (kept). Returns the stored value. */
+static uint32_t handle_owner_set_handle(uint32_t self, uint32_t slot,
+                                        uint32_t next)
+{
+    const uint32_t slot_at = self + slot * 4u + 0x6Cu;
+    const uint32_t previous = *GUEST(const uint16_t, slot_at);
+    const uint32_t stored = (uint32_t)(int32_t)(int16_t)next;
+    guest_call_raw(HANDLE_SUB_USE_VA, previous, 0u, 0u, NULL);
+    guest_call_raw(HANDLE_ADD_USE_VA, next, 0u, 0u, NULL);
+    *GUEST(uint32_t, slot_at) = stored;
+    return stored;
+}
+
+/* thiscall, two stack arguments; ret 8. */
+void handles_glue_handle_owner_set_handle(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t self = g_ecx;
+    const uint32_t slot = guest_arg(0), next = guest_arg(1);
+    g_esp = entry - 0x10u;
+    g_eax = handle_owner_set_handle(self, slot, next);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* The release path is modelled from the table state by handle_release_use_ranges
+ * (defined below, shared with 0x000E6430); the add and the slot store are
+ * declared here. */
+static int handle_release_use_ranges(GuestRange *out, int max, int32_t s);
+
+int handles_writes_handle_owner_set_handle(GuestRange *out, int max)
+{
+    const uint32_t slot_at = g_ecx + guest_arg(0) * 4u + 0x6Cu;
+    const uint32_t next = guest_arg(1);
+    const int32_t previous = (int16_t)*GUEST(const uint16_t, slot_at);
+    int n = handle_release_use_ranges(out, max, previous);
+    if (n < 0)
+        return -1;
+    if ((int16_t)next >= 0) {
+        const uint32_t add_at =
+            HANDLE_TABLE_VA + (uint32_t)((int16_t)next & ~0x4000) * 20u;
+        n = add_write_range(out, max, n, add_at, 4u);
+    }
+    return add_write_range(out, max, n, slot_at, 4u);
+}
+
+/* 0x000E6430 releases one use of the handle in the low half of cx. An issued
+ * handle (bit 14 set) indexes the table with that bit masked out; its last
+ * release pushes the free stack and zeroes the entry's object and owner
+ * words. An unissued handle's last release also runs the teardown: the owner
+ * buffer is given back (0x0006B710) or the stream stopped (0x0019FDF0) when
+ * there is one, the object's +0x14 marker is set to -1 and its word zeroed.
+ * Answers the object for an unissued handle, zero otherwise (kept). */
+#define HANDLE_FREE_VA 0x0006B710u
+#define STREAM_STOP_VA 0x0019FDF0u
+
+static uint32_t handle_release_use(uint32_t id)
+{
+    const int32_t s = (int16_t)(id & 0xFFFFu);
+    uint32_t idx, entry_at, object_at, owner_at, extra_at, object, free_at;
+    uint32_t *count, *object_p, *owner_p, *extra_p;
+    if (s < 0)
+        return 0u;
+    idx = ((uint32_t)s & HANDLE_ISSUED) ? ((uint32_t)s & ~0x4000u) : (uint32_t)s;
+    entry_at = HANDLE_TABLE_VA + idx * 20u;
+    object_at = entry_at + 4u;
+    owner_at = entry_at + 8u;
+    extra_at = entry_at + 0x0Cu;
+    count = GUEST(uint32_t, entry_at);
+    object_p = GUEST(uint32_t, object_at);
+    owner_p = GUEST(uint32_t, owner_at);
+    extra_p = GUEST(uint32_t, extra_at);
+    object = *object_p;
+    *count = *count - 1u;
+    if (*count != 0u)
+        return ((uint32_t)s & HANDLE_ISSUED) ? 0u : object;
+    free_at = HANDLE_FREE_STACK_VA + *GUEST(const uint32_t, HANDLE_FREE_COUNT_VA) * 2u;
+    *GUEST(uint16_t, free_at) = (uint16_t)idx;
+    *GUEST(uint32_t, HANDLE_FREE_COUNT_VA) =
+        *GUEST(uint32_t, HANDLE_FREE_COUNT_VA) + 1u;
+    if ((uint32_t)s & HANDLE_ISSUED) {
+        *object_p = 0u;
+        *owner_p = 0u;
+        return 0u;
+    }
+    if (*owner_p != 0u) {
+        if (*extra_p != 0u) {
+            guest_call_raw(STREAM_STOP_VA, *extra_p, 0u, 0u, NULL);
+            *extra_p = 0u;
+        } else {
+            const uint32_t owner = *owner_p;
+            guest_call_raw(HANDLE_FREE_VA, 0u, 0u, 1u, &owner);
+            *owner_p = 0u;
+        }
+    }
+    {
+        const uint32_t marker_at = object + 0x14u;
+        *GUEST(uint16_t, marker_at) = 0xFFFFu;
+    }
+    *object_p = 0u;
+    return object;
+}
+
+void handles_glue_handle_release_use(void)
+{
+    g_eax = handle_release_use(g_ecx);
+    guest_return(0);
+}
+
+/* The release write set, shared with 0x000E5FF0: the counter word always; on
+ * the last use the free-stack push and the zeroed words; the unissued-owner
+ * teardown (allocator free or stream stop) is declined. */
+static int handle_release_use_ranges(GuestRange *out, int max, int32_t s)
+{
+    int n = 0;
+    uint32_t idx, entry_at, object_at, owner_at;
+    if (s < 0)
+        return 0;
+    idx = ((uint32_t)s & HANDLE_ISSUED) ? ((uint32_t)s & ~0x4000u) : (uint32_t)s;
+    entry_at = HANDLE_TABLE_VA + idx * 20u;
+    object_at = entry_at + 4u;
+    owner_at = entry_at + 8u;
+    n = add_write_range(out, max, n, entry_at, 4u);
+    if (GUEST_U32(entry_at) == 1u) {
+        const uint32_t free_count = GUEST_U32(HANDLE_FREE_COUNT_VA);
+        n = add_write_range(out, max, n, HANDLE_FREE_COUNT_VA, 4u);
+        n = add_write_range(out, max, n, HANDLE_FREE_STACK_VA + free_count * 2u, 2u);
+        if ((uint32_t)s & HANDLE_ISSUED) {
+            n = add_write_range(out, max, n, object_at, 8u);   /* +4 and +8 */
+        } else {
+            if (GUEST_U32(owner_at) != 0u)
+                return -1;   /* allocator free or stream stop */
+            n = add_write_range(out, max, n, GUEST_U32(object_at) + 0x14u, 2u);
+            n = add_write_range(out, max, n, object_at, 4u);
+        }
+    }
+    return n;
+}
+
+int handles_writes_handle_release_use(GuestRange *out, int max)
+{
+    return handle_release_use_ranges(out, max, (int16_t)(g_ecx & 0xFFFFu));
+}

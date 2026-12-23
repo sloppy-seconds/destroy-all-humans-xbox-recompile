@@ -108,6 +108,26 @@ static float fast_sin(float angle)
     return fast_cos(angle - HALF_PI, &scratch);
 }
 
+/* 0x000B40B4: cdecl (out, value), callee pops both stack arguments and
+ * returns out. value == 0xFFFFFFFF
+ * returns 0 and writes nothing; otherwise stores the negated 64-bit product
+ * -(value * 10000) at out (little-endian int64) and returns out. The lifted
+ * stores the product twice; the first pair is dead (overwritten with no read
+ * in between), so only the final negated pair is kept here. */
+static uint32_t scalar_neg_scaled_i64(uint32_t out, uint32_t value)
+{
+    if (value == 0xFFFFFFFFu)
+        return 0;
+    uint64_t product = (uint64_t)value * 10000u;
+    int64_t neg = -(int64_t)product;
+    uint32_t lo = (uint32_t)neg;
+    uint32_t hi_at = out + 4u;
+    uint32_t hi = (uint32_t)((uint64_t)neg >> 32);
+    *GUEST(uint32_t, out) = lo;
+    *GUEST(uint32_t, hi_at) = hi;
+    return out;
+}
+
 /* ---------------------------------------------------------------- vectors */
 
 /* 0x000D4770: out = a + b (SSE). */
@@ -197,6 +217,12 @@ static void vec3_normalize(Vec3 *v)
 
 /* ---------------------------------------------------------------- glue */
 
+void vecmath_glue_neg_scaled_i64(void)
+{
+    g_eax = scalar_neg_scaled_i64(guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
 #define VEC(va) GUEST(Vec3, (va))
 #define STACK_FLOAT(i) (*GUEST(float, g_esp + 4u + 4u * (i)))
 
@@ -247,6 +273,15 @@ void vecmath_glue_normalize(void)  { vec3_normalize(VEC(g_ecx)); guest_return(0)
 /* ---------------------------------------------------------------- writes */
 
 int vecmath_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
+
+/* 0x000B40B4: the 8-byte int64 at arg0, unless arg1 is 0xFFFFFFFF (then the
+ * early return writes nothing). */
+int vecmath_writes_neg_scaled_i64(GuestRange *out, int max)
+{
+    if (guest_arg(1) == 0xFFFFFFFFu)
+        return 0;
+    return add_write_range(out, max, 0, guest_arg(0), 8u);
+}
 
 /* The result vector at ecx. */
 int vecmath_writes_ecx_vec(GuestRange *out, int max)
@@ -2380,4 +2415,141 @@ int vecmath_writes_sincos_table_fill(GuestRange *out, int max)
 {
     int n = add_write_range(out, max, 0, g_eax, (uint32_t)sizeof(TrigHeader));
     return add_write_range(out, max, n, g_edi, 4u * g_ecx + 0x40u);
+}
+
+/* 0x00092B20: refresh an orientation ring of three vec3 slots. ecx is the
+ * object (+0x18 enable, +0x30 ring index, +0x38 slot array, +0x74 target
+ * vec3, +0x8C quaternion, +0x9C length); the stack args are a0 = the target
+ * vec3, a1 = the euler-angle triple, a2 = a vec3 copied to +0x80. It stores
+ * a0 at +0x74 and a2 at +0x80, builds the euler quaternion (0x000D5EF0) at
+ * +0x8C, then forms the vec3 {entry ebx bits, (a1 - a0).x, (a1 - a0).y} in
+ * frame slots (the original reads the pushed ebx back as the first float),
+ * stores its length (0x000D4E40) at +0x9C and compares it with the global at
+ * 0x22F074. With the length strictly greater, the quaternion conjugate over
+ * its squared length (0x000162A0) rotates that vec3 (0x000D5D30) into slot
+ * index edi-3 and copies it down to edi-2 and edi-1; otherwise the global
+ * quaternion 0x2509CC is stored at +0x8C and the +0x74 vec3 fills the three
+ * slots. Returns the edi-1 slot address, or 0 with the enable clear.
+ * thiscall + 3 stack args; ret 12. */
+#define ORIENT_VEC3_SUB_VA     0x000D4820u   /* ecx = out, edx = a, stack b */
+#define ORIENT_VEC3_LEN_VA     0x000D4E40u   /* ecx = vector; ST0 */
+#define ORIENT_VEC3_ROT_VA     0x000D5D30u   /* ecx = dst, edx = v, stack quat */
+#define ORIENT_VEC4_CONJ_VA    0x000162A0u   /* ecx = out, edx = in */
+#define ORIENT_QUAT_EULER_VA   0x000D5EF0u   /* ecx = quat, stack angles */
+#define ORIENT_LEN_LIMIT_VA    0x0022F074u   /* float */
+#define ORIENT_FALLBACK_VA     0x002509CCu   /* four floats */
+
+static uint32_t orient_ring3_update(uint32_t self, uint32_t a0, uint32_t a1, uint32_t a2,
+                                    uint32_t scratch_bits, uint32_t v_at)
+{
+    const uint32_t enable_at = self + 0x18u;
+    const uint32_t t74_at = self + 0x74u;
+    const uint32_t t80_at = self + 0x80u;
+    const uint32_t len9c_at = self + 0x9Cu;
+    const uint32_t base_at = self + 0x38u;
+    const uint32_t edi_at = self + 0x30u;
+    if (GUEST_U32(enable_at) == 0u)
+        return 0u;
+
+    volatile float *const t74 = GUEST(volatile float, t74_at);
+    const volatile float *const s0 = GUEST(const volatile float, a0);
+    t74[0] = s0[0]; t74[1] = s0[1]; t74[2] = s0[2];
+    volatile float *const t80 = GUEST(volatile float, t80_at);
+    const volatile float *const s2 = GUEST(const volatile float, a2);
+    t80[0] = s2[0]; t80[1] = s2[1]; t80[2] = s2[2];
+
+    const uint32_t q8c = self + 0x8Cu;
+    guest_call_raw(ORIENT_QUAT_EULER_VA, q8c, 0u, 1, &a1);
+
+    volatile uint32_t *const v = GUEST(volatile uint32_t, v_at);
+    v[0] = scratch_bits;
+    guest_call_raw(ORIENT_VEC3_SUB_VA, v_at + 4u, a1, 1, &a0);
+    guest_call_raw(ORIENT_VEC3_LEN_VA, v_at, 0u, 0u, NULL);
+    const double len = guest_pop_st0();
+    *GUEST(volatile float, len9c_at) = (float)len;
+
+    const double limit = *GUEST(const volatile float, ORIENT_LEN_LIMIT_VA);
+    const uint32_t base = GUEST_U32(base_at);
+    const uint32_t edi = GUEST_U32(edi_at);
+    const uint32_t ring_at = base + (edi - 3u) * 12u;
+    volatile float *const ring = GUEST(volatile float, ring_at);
+
+    if (len > limit) {
+        const uint32_t qf = v_at + 0xCu;
+        guest_call_raw(ORIENT_VEC4_CONJ_VA, qf, q8c, 0u, NULL);
+        guest_call_raw(ORIENT_VEC3_ROT_VA, ring_at, v_at, 1, &qf);
+        for (uint32_t d = 1u; d <= 2u; d++) {
+            ring[d * 3u + 0u] = ring[0];
+            ring[d * 3u + 1u] = ring[1];
+            ring[d * 3u + 2u] = ring[2];
+        }
+    } else {
+        volatile uint32_t *const q = GUEST(volatile uint32_t, q8c);
+        const volatile uint32_t *const fb = GUEST(const volatile uint32_t, ORIENT_FALLBACK_VA);
+        q[0] = fb[0]; q[1] = fb[1]; q[2] = fb[2]; q[3] = fb[3];
+        for (uint32_t d = 0u; d <= 2u; d++) {
+            ring[d * 3u + 0u] = t74[0];
+            ring[d * 3u + 1u] = t74[1];
+            ring[d * 3u + 2u] = t74[2];
+        }
+    }
+    return ring_at + 24u;
+}
+
+void vecmath_glue_orient_ring3_update(void)
+{
+    const uint32_t entry_esp = g_esp;
+    const uint32_t a0 = guest_arg(0), a1 = guest_arg(1), a2 = guest_arg(2);
+    const uint32_t ebx_bits = g_ebx;
+    g_esp = entry_esp - 0x40u;
+    const uint32_t v_at = g_esp + 0x20u;
+    g_eax = orient_ring3_update(g_ecx, a0, a1, a2, ebx_bits, v_at);
+    g_esp = entry_esp;
+    guest_return(12);
+}
+
+int vecmath_writes_orient_ring3_update(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t enable_at = self + 0x18u;
+    const uint32_t base_at = self + 0x38u;
+    const uint32_t edi_at = self + 0x30u;
+    if (GUEST_U32(enable_at) == 0u)
+        return 0;
+    int n = add_write_range(out, max, 0, self + 0x74u, 12u);
+    n = add_write_range(out, max, n, self + 0x80u, 12u);
+    n = add_write_range(out, max, n, self + 0x8Cu, 16u);
+    n = add_write_range(out, max, n, self + 0x9Cu, 4u);
+    const uint32_t base = GUEST_U32(base_at);
+    const uint32_t edi = GUEST_U32(edi_at);
+    return add_write_range(out, max, n, base + (edi - 3u) * 12u, 36u);
+}
+
+/* ---------------------------------------------------------------- quaternion rebuild */
+
+#define MATRIX_BUILD_FROM_DIRECTION_VA 0x000D6370u
+#define MAT3_TO_QUAT_VA                0x000D5710u
+
+/* 0x000D5EC0: recompute the quaternion at self from the direction vector at src.
+ * 0x000D6370 assembles an orientation matrix from the direction (crossing it with
+ * the x-axis, normalising, falling back to a fixed axis when degenerate) into a
+ * scratch below the frame, then 0x000D5710 converts that matrix into the
+ * quaternion at self. The scratch and both callees' frames lie below the entry
+ * stack pointer, so the only compared memory touched is the quaternion itself.
+ * The integer result is whatever the conversion left in the accumulator. */
+static uint32_t quat_rebuild_from_direction(uint32_t self, uint32_t src, uint32_t scratch)
+{
+    guest_call_raw(MATRIX_BUILD_FROM_DIRECTION_VA, scratch, src, 0u, NULL);
+    return guest_call_raw(MAT3_TO_QUAT_VA, self, scratch, 0u, NULL);
+}
+
+void vecmath_glue_quat_rebuild(void)
+{
+    const uint32_t entry_esp = g_esp;
+    const uint32_t self = g_ecx, src = g_edx;
+    const uint32_t frame = (entry_esp - 0x54u) & ~0xFu;
+    g_esp = frame;
+    g_eax = quat_rebuild_from_direction(self, src, frame + 0x10u);
+    g_esp = entry_esp;
+    guest_return(0);
 }

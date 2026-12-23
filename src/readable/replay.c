@@ -338,8 +338,20 @@ static void capture_slot(int i, uint32_t va, guest_fn lifted, uint32_t ret, cons
     uint64_t seq;
 
     if (pthread_mutex_trylock(&s_cap_mu) != 0) { lifted(); return; }
-    if (!capture_open() || !base || s_cap_taken[i] >= s_cap_budget
-        || (seq = ++s_cap_seen[i]) != s_cap_next[i] || g_esp >= size) {
+    /* DAH_CAPTURE_DENSE=1 also captures every call from #17 on, bounded by
+     * the budget: the power-of-two spread can miss a call whose state only
+     * appears late in a run (a second heap, a late level). */
+    static int dense = -1;
+    if (dense < 0)
+        dense = getenv("DAH_CAPTURE_DENSE") ? 1 : 0;
+    if (!capture_open() || !base || s_cap_taken[i] >= s_cap_budget) {
+        pthread_mutex_unlock(&s_cap_mu);
+        lifted();
+        return;
+    }
+    uint64_t seq_probe = ++s_cap_seen[i];
+    int want = (seq_probe == s_cap_next[i]) || (dense && seq_probe >= 17);
+    if (!want || (seq = seq_probe) == 0 || g_esp >= size) {
         pthread_mutex_unlock(&s_cap_mu);
         lifted();
         return;
@@ -513,6 +525,8 @@ static int undeclared_writes(const ReadableRoutine *rt, const CaseHdr *hd, const
             for (int k = 0; k < n && !in; k++)
                 in = va + 4u > r[k].va && va < r[k].va + r[k].len;
             if (!in && !words++) *at = va;
+            if (!in && getenv("DAH_REPLAY_DIFFDUMP"))
+                fprintf(stderr, "[REPLAY]   undeclared %08X: %08X -> %08X\n", va, u, v);
         }
     }
     if (!s_flip_va) s_flip_va = first_changed;
@@ -523,6 +537,7 @@ static int undeclared_writes(const ReadableRoutine *rt, const CaseHdr *hd, const
  * from entry esp + 4) even when the routine popped it: below the final esp, but
  * not the routine's own frame. Set per case. */
 static uint32_t s_args_lo, s_args_hi;
+static int s_diffdump = -1;
 
 /* Lifted vs other: "" when equal, else what differs (and where, for memory). */
 static const char *compare(const ReadableRoutine *rt, const RunResult *a, const uint8_t *ma,
@@ -531,6 +546,8 @@ static const char *compare(const ReadableRoutine *rt, const RunResult *a, const 
 {
     const CpuState *p = &a->out, *q = &b->out;
     *nwords = 0;
+    if (s_diffdump < 0)
+        s_diffdump = getenv("DAH_REPLAY_DIFFDUMP") != NULL;
     if (p->esp != q->esp) return "esp";
     if (p->ebx != q->ebx || p->esi != q->esi || p->edi != q->edi || p->ebp != q->ebp)
         return "callee-saved registers";
@@ -550,6 +567,8 @@ static const char *compare(const ReadableRoutine *rt, const RunResult *a, const 
             memcpy(&u, ma + o, 4); memcpy(&v, mb + o, 4);
             if (u != v) {
                 if (!*nwords) { *at = va; *x = u; *y = v; }
+                if (s_diffdump && *nwords < 48)
+                    fprintf(stderr, "[DIFF] %08X lifted %08X readable %08X\n", va, u, v);
                 (*nwords)++;
             }
         }
@@ -583,7 +602,8 @@ int dah_readable_replay_main(void)
         time_t t0 = time(NULL);
         if (!dah_readable_enabled(i)) continue;
         snprintf(dir, sizeof dir, "%s/cases/%08X", s_dir, rt->va);
-        for (uint64_t seq = 1; seq; seq *= 2) {
+        for (uint64_t seq = 1; seq;
+             seq = (seq < 16u) ? seq * 2u : (seq < 256u ? seq + 1u : seq * 2u)) {
             CaseHdr hd;
             RunResult a, a2, r, bk;
             FILE *f;

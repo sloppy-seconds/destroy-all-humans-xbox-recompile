@@ -71,9 +71,9 @@ void movie_glue_lua_is_playing(void)
 /* 0x00122780: play a file full screen. A movie already playing counts as
  * success; otherwise player 2 opens it. Either way on success: started,
  * and the mode is player 2. */
-static bool movie_full_screen(uint32_t path)
+static bool movie_full_screen(uint32_t path, uint32_t entry_edx)
 {
-    if (!movie_is_playing() && !(guest_call(P2_OPEN_VA, path, g_edx, 0, NULL) & 0xFFu))
+    if (!movie_is_playing() && !(guest_call(P2_OPEN_VA, path, entry_edx, 0, NULL) & 0xFFu))
         return false;
     MOVIE_FLAGS |= 1u;
     GUEST_U32(MOVIE_MODE_VA) = 2;
@@ -84,7 +84,7 @@ void movie_glue_full_screen(void)
 {
     uint32_t entry = g_esp;
     g_esp = entry - 4u;
-    bool ok = movie_full_screen(g_ecx);
+    bool ok = movie_full_screen(g_ecx, g_edx);
     g_esp = entry;
     g_eax = (g_eax & 0xFFFFFF00u) | (ok ? 1u : 0u);
     guest_return(0);
@@ -104,7 +104,7 @@ void movie_glue_lua_full_screen(void)
     g_esp = frame;
     guest_call(MOVIE_PATH_VA, name, buf, 0, NULL);
     g_esp = frame;
-    uint32_t ok = movie_full_screen(buf) ? 1u : 0u;
+    uint32_t ok = movie_full_screen(buf, g_edx) ? 1u : 0u;
     g_esp = frame;
     guest_call(LUA_PUSH_BOOL_VA, L, g_edx, 1, &ok);
     g_esp = entry;
@@ -112,20 +112,26 @@ void movie_glue_lua_full_screen(void)
     guest_return(0);
 }
 
-/* 0x00122850: stop the current player; bit 1 of the flags cleared. */
-static void movie_stop(void)
+/* 0x00122850: stop the current player; bit 1 of the flags cleared. The lift
+ * carries the flags byte in ecx's low half across the stop calls and leaves
+ * edx at its entry value; the callees overwrite ecx before reading it and
+ * never read edx, so the entry values are passed through explicitly. */
+static void movie_stop(uint32_t entry_ecx, uint32_t entry_edx)
 {
-    MOVIE_FLAGS &= (uint8_t)~2u;
+    uint8_t flags = *GUEST(const volatile uint8_t, MOVIE_FLAGS_VA);
+    flags &= (uint8_t)~2u;
+    *GUEST(volatile uint8_t, MOVIE_FLAGS_VA) = flags;
+    uint32_t stop_ecx = (entry_ecx & ~0xFFu) | flags;
     if (MOVIE_MODE != 1) {
-        guest_call(P2_STOP_VA, g_ecx, g_edx, 0, NULL);
+        guest_call(P2_STOP_VA, stop_ecx, entry_edx, 0, NULL);
         return;
     }
-    guest_call(P1_STOP_VA, g_ecx, g_edx, 0, NULL);
+    guest_call(P1_STOP_VA, stop_ecx, entry_edx, 0, NULL);
     if (GUEST_U32(MOVIE_P1_AUX_VA))
-        guest_call(P1_AUX_STOP_VA, MOVIE_P1_AUX_OBJ_VA, g_edx, 0, NULL);
+        guest_call(P1_AUX_STOP_VA, MOVIE_P1_AUX_OBJ_VA, entry_edx, 0, NULL);
 }
 
-void movie_glue_stop(void) { movie_stop(); guest_return(0); }
+void movie_glue_stop(void) { movie_stop(g_ecx, g_edx); guest_return(0); }
 
 /* 0x00122B00 movie.Stop(): no results. */
-void movie_glue_lua_stop(void) { movie_stop(); g_eax = 0; guest_return(0); }
+void movie_glue_lua_stop(void) { movie_stop(g_ecx, g_edx); g_eax = 0; guest_return(0); }

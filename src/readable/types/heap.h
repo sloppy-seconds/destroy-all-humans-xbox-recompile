@@ -41,12 +41,17 @@ typedef struct {
     uint32_t last_block;       /* +0x0c  the highest block, when it is free */
     uint32_t free_bytes;       /* +0x10  bytes currently on the free lists */
     uint32_t bucket_head[HEAP_BUCKETS]; /* +0x14  one list head per size class */
+    uint8_t  low_end_0x94;     /* +0x94  the low_end flag alloc-or-grow hands heap_alloc */
+    uint8_t  unknown_0x95[3];
+    uint32_t grow_span_0x98;   /* +0x98  bytes alloc-or-grow takes from the global span */
 } Heap;
 _Static_assert(offsetof(Heap, first_block) == 0x04, "Heap layout");
 _Static_assert(offsetof(Heap, end) == 0x08, "Heap layout");
 _Static_assert(offsetof(Heap, last_block) == 0x0c, "Heap layout");
 _Static_assert(offsetof(Heap, free_bytes) == 0x10, "Heap layout");
 _Static_assert(offsetof(Heap, bucket_head) == 0x14, "Heap layout");
+_Static_assert(offsetof(Heap, low_end_0x94) == 0x94, "Heap layout");
+_Static_assert(offsetof(Heap, grow_span_0x98) == 0x98, "Heap layout");
 
 uint32_t bucket_unlink(Heap *heap, uint32_t block, uint32_t size, uint32_t bucket);   /* small.c, 0x000DA1C0 */
 
@@ -60,5 +65,15 @@ uint32_t bucket_unlink(Heap *heap, uint32_t block, uint32_t size, uint32_t bucke
  * and calls slot 2 with the pointer. */
 #define HEAP_FREE_VA  0x000DA760u
 #define HEAP_FREE_SLOT 0x08u
+
+/* The allocator side of the same vtable: 0x0006B6F0 is the game's 16-byte
+ * allocation, dispatching to slot 1 -- 0x000D97F0, which allocates from the
+ * heap and grows it from the global span when first-fit fails. */
+#define HEAP_ALLOC_VA      0x000DA4D0u
+#define HEAP_ALLOC_GROW_VA 0x000D97F0u
+#define HEAP_ALLOC_SLOT    0x04u
+#define HEAP_GROW_VA       0x000DA3A0u
+#define SPAN_AVAIL_VA      0x000D81A0u
+#define SPAN_TAKE_VA       0x000D81B0u
 
 #endif /* DAH_READABLE_TYPES_HEAP_H */
