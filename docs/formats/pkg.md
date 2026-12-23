@@ -69,22 +69,10 @@ hash. Not yet checked across all groups.
 
 ## `<group>.dir`
 
-| offset | type | meaning |
-|---|---|---|
-| 0 | u32 | `0x48BBC7FA` in every `.dir`: a magic number |
-| 4 | u32 | `2` in every `.dir`: a version |
-| 8 | u32 | number of packages in the group (2 or 3: 3 when there is a `stream.pkg`) |
-| 12 | u32 | count A (3 to ~5,000; grows with the group) |
-| 16 | u32 | count B (5 to ~14,000) |
-| 20 | u32 | 0 |
-| 24 | u32[1 + A + B] | offsets within the `.dir` (`startup/e`: 9 = 1 + 3 + 5, ascending) |
-
-The first offset points at the package-name table: a u32 count, then that many
-`char[260]` names (260 is Windows' `MAX_PATH`), e.g. `resident`, `discard`. The A and
-B records that follow vary in size and hold 32-bit values that recur across records
-and look like name hashes. Next: test them against the game's own string hash
-(`string_crc` in `src/readable/`) on candidate type names, and find the reader from
-the `.dir` name builder (`sub_0019EA30`, which appends `.dir`).
+Read in full in `assets.md`: a header with 9 section offsets, the package names, a
+block table (each block a packed or stored piece of a package) and the entry table
+(type CRC, name CRC, block, offset, size). An earlier reading here took the header for
+`1 + A + B` offsets; it was wrong.
 
 ## Lua scripts
 

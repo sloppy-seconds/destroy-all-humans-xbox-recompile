@@ -96,3 +96,11 @@ screenshots/
 # Secrets: tokens and credentials never go in the repository.
 .env
 .env.*
+
+# Secrets: tokens and credentials never go in the repository.
+.env
+.env.*
+
+# The working list of what is needed. Local by choice: one .md per issue,
+# promoted to GitHub issues only when the tracker should be shared (issues/038).
+/issues/

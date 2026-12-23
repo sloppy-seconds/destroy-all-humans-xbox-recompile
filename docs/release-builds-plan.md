@@ -246,6 +246,19 @@ would mean reworking those guards.
       Unsigned `.exe`s trip SmartScreen ("unknown publisher"); code signing is
       optional and costs money.
 
+## Browser (static site; issues 028, 056)
+
+The distribution decided for the browser build (Paul, 2026-12-18): a static page on
+GitHub Pages, players bring their own disc (a folder or an .iso) and saves; the site
+carries the wasm and no game data. Build and publish:
+
+    WEB=1 tools/wasm_boot_build.sh      # build/wasm-web
+    tools/web_static_build.sh           # build/web-static, checked for disc files
+    # then, by hand: copy build/web-static to the Pages branch or repository and push
+
+Pages cannot send COOP/COEP headers; `coi-sw.js` (a service worker) adds them, so the
+first visit reloads once. Saves live in the browser's IndexedDB (F3 downloads a zip).
+
 ## Suggested order
 
 1. **Shared**: disc reading and per-user paths (done on Linux; the Win32 file backend

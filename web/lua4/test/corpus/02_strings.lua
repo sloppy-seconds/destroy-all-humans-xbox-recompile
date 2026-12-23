@@ -1,0 +1,20 @@
+-- string coercion and the string library
+print("10" + 5, "3" * "4", 10 .. 20, 1.5 .. "", 2^63 .. "", "0x10" + 0)
+print(strlen("hello"), strsub("hello", 2, 4), strsub("hello", -3), strsub("hello", 2))
+print(strupper("MiXed"), strlower("MiXed"), strrep("ab", 3), strrep("x", 0))
+print(strbyte("A"), strbyte("abc", 2), strchar(72, 105), strlen(strchar(0, 1, 2)))
+print(strfind("hello world", "wor"), strfind("hello", "l+"), strfind("a.b", ".", 1, 1))
+print(strfind("key = value", "(%w+)%s*=%s*(%w+)"))
+print(gsub("hello world", "o", "0"), gsub("abc", "(%w)", "%1%1"), gsub("abc", "", "-"))
+print(gsub("hello world", "(%w+)", function(w) return strupper(w) end))
+vars = {name = "Bob", age = 42} print(gsub("$name is $age", "%$(%w+)", function(n) return tostring(vars[n]) end))
+print(format("%d %5d %-5d| %05d %x %X %o", 42, 42, 42, 42, 255, 255, 8))
+print(format("%f %.2f %10.3f %e %.3e %g %g %g", 1/3, 1/3, 1/3, 12345.678, 0.000123, 1e20, 0.0001, 100))
+print(format("%s %10s %-10s| %q", "s", "right", "left", "a\nb\"c\0d"))
+print(format("%c%c%c %%", 76, 117, 97), format("%5.1s|", "abc"))
+print(format("%.14g %.16g %.20g", 0.1, 0.1, 0.1))
+print(tostring(12), tostring(nil), tostring("x"), type(print), type({}), type(1), type("1"))
+local s = ""
+for i = 1, 20 do s = s .. i .. "," end
+print(s, strlen(s))
+print(strfind("aaa", "a-", 2), strfind("[x]", "%[(.)%]"), gsub("  trim  ", "^%s*(.-)%s*$", "%1"))

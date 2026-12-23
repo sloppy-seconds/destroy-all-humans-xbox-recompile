@@ -222,3 +222,384 @@ void records_glue_record_248_has_8(void)
     g_eax = ((h->index * (uint32_t)sizeof(Record248)) & ~0xFFu) | has;
     guest_return(0);
 }
+
+/* 0x000FD600: when bit 0 of the flags byte (+0x88) is set, for each of the
+ * first four records ask the slot reset 0x000FFA70 (not readable yet: it marks
+ * as pending, and clears, every one of the record's sixteen slots whose number
+ * is not in the list) to run on the record that record's first dword names,
+ * with this object's list (+0x8C: a count, then the slot numbers at +8).
+ * Returns whether the loop ran, and the last callee's result (0). */
+#define RECORD_SLOT_RESET_VA 0x000FFA70u
+#define RECORD_COUNT_RESET   4
+
+typedef struct {
+    uint8_t  unknown_0x00[0x88];
+    uint8_t  flags;              /* +0x88 */
+    uint8_t  unknown_0x89[3];
+    uint8_t  slot_list[0x0C];    /* +0x8C  { count, unknown, slot numbers pointer } */
+} RecordOwner;
+_Static_assert(offsetof(RecordOwner, flags) == 0x88, "RecordOwner layout");
+_Static_assert(offsetof(RecordOwner, slot_list) == 0x8C, "RecordOwner layout");
+
+static bool owner_reset_record_slots(uint32_t owner_va, uint32_t *callee_result)
+{
+    uint32_t list_va = owner_va + offsetof(RecordOwner, slot_list);
+    if (!(GUEST(const RecordOwner, owner_va)->flags & 1u))
+        return false;
+    for (uint32_t i = 0; i < RECORD_COUNT_RESET; i++) {
+        uint32_t record_va = record_248_address(i);
+        *callee_result = guest_thiscall(RECORD_SLOT_RESET_VA, record_va, 1, &list_va);
+    }
+    return true;
+}
+
+void records_glue_owner_reset_record_slots(void)
+{
+    uint32_t result;
+    if (owner_reset_record_slots(g_ecx, &result))
+        g_eax = result;
+    guest_return(0);
+}
+
+/* the record each of the four names (the callee's target), whole */
+int records_writes_owner_reset_record_slots(GuestRange *out, int max)
+{
+    int n = 0;
+    if (!(GUEST(const RecordOwner, g_ecx)->flags & 1u))
+        return 0;
+    for (uint32_t i = 0; i < RECORD_COUNT_RESET; i++) {
+        uint32_t target = record_248_address(GUEST_U32(record_248_address(i)));
+        bool seen = false;
+        for (uint32_t j = 0; j < i; j++)
+            seen |= record_248_address(GUEST_U32(record_248_address(j))) == target;
+        if (!seen)
+            n = add_write_range(out, max, n, target, sizeof(Record248));
+    }
+    return n;
+}
+
+/* ---------------------------------------------------------------- slots a list does not name */
+
+/* The view of a Record248 this routine uses: sixteen 0x14-byte slots from +0x14, then four
+ * 12-byte entries (their first word is the one it clears). */
+typedef struct { uint32_t first; uint32_t unknown_0x04; uint8_t pending; uint8_t unknown_0x09[0x0B]; } Record248Slot;
+typedef struct { uint32_t cleared; uint32_t unknown_0x04[2]; } Record248Cleared;
+typedef struct {
+    uint8_t          unknown_0x00[0x14];
+    Record248Slot    slot[16];       /* +0x14 */
+    Record248Cleared cleared[4];     /* +0x154 */
+} Record248Slots;
+_Static_assert(offsetof(Record248Slots, slot) == 0x14, "Record248Slots layout");
+_Static_assert(offsetof(Record248Slots, cleared) == 0x154, "Record248Slots layout");
+_Static_assert(sizeof(Record248Slot) == 0x14 && sizeof(Record248Cleared) == 0x0C, "Record248Slots layout");
+
+typedef struct { uint32_t record_index; } RecordHandle;                       /* its first word */
+typedef struct { int32_t count; uint32_t unknown_0x04; uint32_t items; } SlotNumberList;   /* items: uint32_t[count] */
+_Static_assert(offsetof(SlotNumberList, items) == 0x08, "SlotNumberList layout");
+
+/* 0x000FFA70: in the record the handle names, every slot whose number the list does not hold
+ * is marked pending and its first word cleared; the four cleared entries are cleared whatever
+ * the list says. Returns 0. */
+static uint32_t record_mark_unlisted_slots(const RecordHandle *handle, const SlotNumberList *list)
+{
+    Record248Slots *record = GUEST(Record248Slots, record_248_address(handle->record_index));
+
+    for (uint32_t number = 0; number < 16; number++) {
+        bool listed = false;
+        for (int32_t i = 0; i < list->count && !listed; i++)
+            listed = GUEST(const uint32_t, list->items)[i] == number;
+        if (!listed) {
+            record->slot[number].pending = 1;
+            record->slot[number].first = 0;
+        }
+    }
+    for (int i = 0; i < 4; i++)
+        record->cleared[i].cleared = 0;
+    return 0;
+}
+
+/* thiscall, (number list); ret 4 */
+void records_glue_record_mark_unlisted_slots(void)
+{
+    g_eax = record_mark_unlisted_slots(GUEST(const RecordHandle, g_ecx), GUEST(const SlotNumberList, guest_arg(0)));
+    guest_return(4);
+}
+
+/* the slots and the cleared entries of the record, whole */
+int records_writes_record_mark_unlisted_slots(GuestRange *out, int max)
+{
+    uint32_t record = record_248_address(GUEST(const RecordHandle, g_ecx)->record_index);
+    return add_write_range(out, max, 0, record + (uint32_t)offsetof(Record248Slots, slot),
+                           (uint32_t)(offsetof(Record248Slots, cleared) + sizeof(((Record248Slots *)0)->cleared)
+                                      - offsetof(Record248Slots, slot)));
+}
+
+/* 0x000FEFD0: note that `self` uses record `index`: zero the record's first
+ * two float entries (marking it dirty when it is live), then register the
+ * pair in the global registry at *0x00258474 — an object already listed gets
+ * its record index refreshed, a new one takes a node from the registry's free
+ * range and is appended, and an exhausted range leaves the registry alone.
+ * Returns the registry header. */
+#define UPDATE_REGISTRY_VA 0x00258474u
+
+typedef struct {
+    uint32_t first;              /* +0x00  first node (the walk starts here) */
+    uint32_t tail;               /* +0x04 */
+    uint32_t used;               /* +0x08  nodes taken so far */
+    uint32_t limit;              /* +0x0C  nodes available */
+    uint8_t  unknown_0x10[0xC];
+    uint32_t free_nodes;         /* +0x1C  free-node chain head */
+    uint32_t count;              /* +0x20 */
+} UpdateRegistry;
+typedef struct {
+    uint32_t next;               /* +0x00 */
+    uint32_t prev;               /* +0x04 */
+    uint32_t key;                /* +0x08  the registered object */
+    uint32_t value;              /* +0x0C  the record index */
+} UpdateNode;
+_Static_assert(offsetof(UpdateRegistry, free_nodes) == 0x1C, "UpdateRegistry layout");
+_Static_assert(offsetof(UpdateRegistry, count) == 0x20, "UpdateRegistry layout");
+
+static uint32_t record_use_register(uint32_t self, uint32_t index)
+{
+    const uint32_t record = record_248_address(index);
+    for (uint32_t i = 0; i < 2; i++)
+        record_248_set_float(GUEST(Record248Handle, record), i, 0);
+
+    const uint32_t hdr = GUEST_U32(UPDATE_REGISTRY_VA);
+    UpdateRegistry *reg = GUEST(UpdateRegistry, hdr);
+    uint32_t node = reg->first;
+    while (node != hdr) {
+        UpdateNode *n = GUEST(UpdateNode, node);
+        if (n->key == self) {
+            if (node + 8u) {                 /* the original's never-taken guard (kept) */
+                *GUEST(uint32_t, node + (uint32_t)offsetof(UpdateNode, value)) = index;
+                return hdr;
+            }
+            break;
+        }
+        node = n->next;
+    }
+    if (reg->used == reg->limit)
+        return hdr;                          /* no node to be had */
+    const uint32_t fresh = reg->free_nodes;
+    const uint32_t tail = reg->tail;
+    reg->used++;
+    reg->free_nodes = GUEST_U32(fresh);      /* the chain's next sits at the node's +0 */
+    UpdateNode *n = GUEST(UpdateNode, fresh);
+    n->next = hdr;
+    n->prev = tail;
+    n->key = self;
+    n->value = index;
+    *GUEST(uint32_t, tail) = fresh;
+    reg->tail = fresh;
+    reg->count++;
+    return hdr;
+}
+
+/* thiscall (self), edx = the record index; ret 0; eax = the registry header */
+void records_glue_record_use_register(void)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t index = g_edx;
+    g_eax = record_use_register(self, index);
+    guest_return(0);
+}
+
+int records_writes_record_use_register(GuestRange *out, int max)
+{
+    const uint32_t record = record_248_address(g_edx);
+    int n = 0;
+    if (*GUEST(const uint8_t, record + 4u)) {      /* live: the two entries and the dirty byte */
+        /* the callee writes through the record's own index (its first dword) */
+        const uint32_t own = record_248_address(GUEST_U32(record));
+        n = add_write_range(out, max, 0, own + (uint32_t)offsetof(Record248, tail.at_1f8.value), 8);
+        n = add_write_range(out, max, n, own + (uint32_t)offsetof(Record248, tail.at_1f8.dirty), 1);
+    }
+    const uint32_t hdr = GUEST_U32(UPDATE_REGISTRY_VA);
+    const UpdateRegistry *reg = GUEST(const UpdateRegistry, hdr);
+    uint32_t node = reg->first;
+    while (node != hdr) {
+        const UpdateNode *nd = GUEST(const UpdateNode, node);
+        if (nd->key == g_ecx && node + 8u)
+            return add_write_range(out, max, n, node + (uint32_t)offsetof(UpdateNode, value), 4);
+        node = nd->next;
+    }
+    n = add_write_range(out, max, n, hdr + (uint32_t)offsetof(UpdateRegistry, tail),
+                        (uint32_t)(offsetof(UpdateRegistry, limit) + 4 - offsetof(UpdateRegistry, tail)));
+    n = add_write_range(out, max, n, hdr + (uint32_t)offsetof(UpdateRegistry, free_nodes), 8);
+    if (reg->used != reg->limit) {
+        n = add_write_range(out, max, n, reg->tail, 4);
+        n = add_write_range(out, max, n, reg->free_nodes, sizeof(UpdateNode));
+    }
+    return n;
+}
+
+/* 0x000FF280: construct a Record248 in place: stamp the caller's index and
+ * live byte, then zero the head entry array (16 x 0x14 at +0x0C), the tail
+ * entry block through +0x17C, the dirty byte, and the two float runs behind
+ * mem_fill. thiscall, 1 stack arg; ret 4; eax = self. */
+#define MEM_FILL_FF280_VA 0x000D51D0u
+
+typedef struct {
+    uint8_t  flag_0x00;
+    uint8_t  pad_0x01[3];
+    float    f_0x04;
+    uint32_t d_0x08;
+    float    f_0x0C;
+    uint8_t  flag_0x10;
+    uint8_t  pad_0x11[3];
+} Rec248HeadEntry;
+_Static_assert(sizeof(Rec248HeadEntry) == 0x14, "Rec248HeadEntry");
+
+static uint32_t construct_record_248(uint32_t self, uint32_t index)
+{
+    Record248Handle *h = GUEST(Record248Handle, self);
+    Record248 *r = GUEST(Record248, self);
+    Rec248HeadEntry *e = GUEST(Rec248HeadEntry, self + (uint32_t)offsetof(Record248, unknown_0x00C));
+    const uint32_t fill_a[1] = { 8u }, fill_b[1] = { 0x46u };
+    h->index = index;
+    h->live = 1u;
+    r->field_0x08 = 0u;
+    for (uint32_t i = 0; i < 16u; i++) {
+        e[i].flag_0x00 = 0u; e[i].f_0x04 = 0.0f; e[i].d_0x08 = 0u;
+        e[i].f_0x0C = 0.0f; e[i].flag_0x10 = 0u;
+    }
+    for (uint32_t i = 0; i < 4u; i++) {
+        r->tail.entry[i].value = 0.0f;
+        r->tail.entry[i].unknown_0x04[0] = 0u;
+        r->tail.entry[i].unknown_0x04[1] = 0u;
+    }
+    r->tail.at_17c.field_0x17C = 0u;
+    r->tail.at_1f8.dirty = 0u;
+    guest_call(MEM_FILL_FF280_VA, self + (uint32_t)offsetof(Record248, tail.at_1f8.value), 0, 1, fill_a);
+    guest_call(MEM_FILL_FF280_VA, self + (uint32_t)offsetof(Record248, tail.at_1f8.value) + 8u, 0, 1, fill_b);
+    return self;
+}
+
+void records_glue_construct_record_248(void)
+{
+    g_eax = construct_record_248(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int records_writes_construct_record_248(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x248u);
+}
+
+/* 0x000FF390: construct four consecutive Record248s, numbered 0 to 3 (0x000FF280 each); a
+ * record that would sit at address 0 is skipped (kept). Returns the first one. */
+enum { RECORD_248_SET_COUNT = 4 };
+
+static uint32_t construct_record_248_set(uint32_t self)
+{
+    for (uint32_t i = 0; i < RECORD_248_SET_COUNT; i++) {
+        const uint32_t record = self + i * (uint32_t)sizeof(Record248);
+        if (record)
+            construct_record_248(record, i);
+    }
+    return self;
+}
+
+/* thiscall, no arguments; eax = this */
+void records_glue_construct_record_248_set(void)
+{
+    g_eax = construct_record_248_set(g_ecx);
+    guest_return(0);
+}
+
+int records_writes_construct_record_248_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, RECORD_248_SET_COUNT * (uint32_t)sizeof(Record248));
+}
+
+/* 0x000FEF30: find the node in the list at *0x258474 whose key at +8 is
+ * `self`, zero its record's first two floats through the record routines,
+ * unlink it, and push it onto the list's free stack. thiscall; ret 0. */
+#define LIST_258474_VA     0x00258474u
+#define RECORD_AT_FEF30_VA  0x000FF250u
+#define RECORD_SET_FEF30_VA 0x000FF1E0u
+
+typedef struct {
+    uint32_t next_0x00;
+    uint32_t prev_0x04;
+    uint32_t key_0x08;
+    uint32_t rec_0x0C;
+} Node258474;
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t count_0x08;
+    uint8_t  unknown_0x0C[0x1C - 0x0C];
+    uint32_t top_0x1C;
+    uint32_t in_use_0x20;
+} List258474;
+_Static_assert(offsetof(List258474, count_0x08) == 8, "List258474");
+_Static_assert(offsetof(List258474, top_0x1C) == 0x1C, "List258474");
+_Static_assert(offsetof(List258474, in_use_0x20) == 0x20, "List258474");
+
+static void list_retire_node(uint32_t key)
+{
+    const uint32_t head_va = GUEST_U32(LIST_258474_VA);
+    const Node258474 *head = GUEST(const Node258474, head_va);
+    uint32_t n_va = head->next_0x00;
+    while (n_va != head_va) {
+        const Node258474 *n = GUEST(const Node258474, n_va);
+        if (n->key_0x08 == key)
+            break;
+        n_va = n->next_0x00;
+    }
+    if (n_va == head_va)
+        return;
+    {
+        Node258474 *n = GUEST(Node258474, n_va);
+        const uint32_t rec = record_248_address(n->rec_0x0C);
+        const uint32_t args0[2] = { 0u, 0u }, args1[2] = { 1u, 0u };
+        guest_call(RECORD_SET_FEF30_VA, rec, 0, 2, args0);
+        guest_call(RECORD_SET_FEF30_VA, rec, 0, 2, args1);
+        GUEST(Node258474, n->prev_0x04)->next_0x00 = n->next_0x00;
+        GUEST(Node258474, n->next_0x00)->prev_0x04 = n->prev_0x04;
+        {
+            List258474 *l = GUEST(List258474, GUEST_U32(LIST_258474_VA));
+            n->next_0x00 = l->top_0x1C;
+            n->prev_0x04 = 0u;
+            l->count_0x08 -= 1u;
+            l->top_0x1C = n_va;
+            l->in_use_0x20 -= 1u;
+        }
+    }
+}
+
+void records_glue_retire_record_node(void)
+{
+    list_retire_node(g_ecx);
+    guest_return(0);
+}
+
+int records_writes_retire_record_node(GuestRange *out, int max)
+{
+    const uint32_t head_va = GUEST_U32(LIST_258474_VA);
+    const Node258474 *head = GUEST(const Node258474, head_va);
+    uint32_t n_va = head->next_0x00;
+    while (n_va != head_va) {
+        const Node258474 *n = GUEST(const Node258474, n_va);
+        if (n->key_0x08 == g_ecx)
+            break;
+        n_va = n->next_0x00;
+    }
+    if (n_va == head_va)
+        return add_write_range(out, max, 0, head_va, 4u);  /* read-only path: flip byte */
+    {
+        const Node258474 *n = GUEST(const Node258474, n_va);
+        /* the callee writes through the record's own index (its first dword) */
+        const uint32_t rec = record_248_address(GUEST_U32(record_248_address(n->rec_0x0C)));
+        const uint32_t l_va = GUEST_U32(LIST_258474_VA);
+        int n2 = add_write_range(out, max, 0, n_va, 8u);
+        n2 = add_write_range(out, max, n2, n->prev_0x04, 4u);
+        n2 = add_write_range(out, max, n2, n->next_0x00 + 4u, 4u);
+        n2 = add_write_range(out, max, n2, l_va + 8u, 4u);
+        n2 = add_write_range(out, max, n2, l_va + 0x1Cu, 8u);
+        n2 = add_write_range(out, max, n2, rec + 0x1F8u, 8u);
+        return add_write_range(out, max, n2, rec + 0x246u, 1u);
+    }
+}

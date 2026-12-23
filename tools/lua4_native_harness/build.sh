@@ -8,6 +8,11 @@
 # LUA40_SRC=<dir> uses an existing lua-4.0 tree. Built with LUA_NUM_TYPE=float, as the
 # game is, with a 32-bit `long` (below). Only the libraries the game links:
 # base, string, math.
+#
+# GAME=1 builds build/lua4_native_game/lua4_harness instead: the same, plus
+# tools/lua4_game_patch.sh, web/lua4/csrc/msvc_crt.c and x87_math.c, i.e. the VM as
+# the game has it (unary minus, the MSVC CRT's number text and float -> int, the math
+# library on the x87). Its output should equal the game's line for line.
 set -euo pipefail
 PROJ=$(cd "$(dirname "$0")/../.." && pwd)
 SHA=b476abc737bf82781cb215e59a259bf23adbdc82425907b51f37ba29c0e71337
@@ -21,10 +26,13 @@ if [ ! -f "$SRC/src/lvm.c" ]; then
   SRC=$PROJ/references/lua40-dl/lua
 fi
 grep -q '"Lua 4.0"' "$SRC/include/lua.h"
+GAME=${GAME:-0}
 OUT=$PROJ/build/lua4_native
+[ "$GAME" = 1 ] && OUT=$PROJ/build/lua4_native_game
 rm -rf "$OUT"; mkdir -p "$OUT/obj"
 cp -r "$SRC/src" "$SRC/include" "$OUT/"
 SRC=$OUT
+[ "$GAME" = 1 ] && "$PROJ/tools/lua4_game_patch.sh" "$SRC"
 # The one change: on this 64-bit host `long` is 64 bits, on the Xbox 32 (ILP32). Lua 4.0
 # keeps instructions, string hashes and the GC counters in `unsigned long`, so they are
 # made `unsigned int` here, as the game has them. Without this, an instruction that
@@ -42,5 +50,7 @@ for f in "$SRC"/src/*.c "$SRC"/src/lib/lauxlib.c "$SRC"/src/lib/lbaselib.c \
   [ "$(basename "$f")" = ltests.c ] && continue
   $CC $CFLAGS -c "$f" -o "$OUT/obj/$(basename "${f%.c}").o"
 done
-$CC $CFLAGS "$PROJ/tools/lua4_native_harness/harness.c" "$OUT"/obj/*.o -lm -o "$OUT/lua4_harness"
+EXTRA=""
+[ "$GAME" = 1 ] && EXTRA="$PROJ/web/lua4/csrc/msvc_crt.c $PROJ/web/lua4/csrc/x87_math.c"
+$CC $CFLAGS "$PROJ/tools/lua4_native_harness/harness.c" $EXTRA "$OUT"/obj/*.o -lm -o "$OUT/lua4_harness"
 echo "$OUT/lua4_harness"

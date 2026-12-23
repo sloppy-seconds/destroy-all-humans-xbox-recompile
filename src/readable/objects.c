@@ -6,7 +6,10 @@
 #include "readable.h"
 #include "types/globals.h"
 #include "types/nodes.h"
+#include "types/heap.h"
 #include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---------------------------------------------------------------- a stack of
@@ -99,6 +102,49 @@ int objects_writes_arg0_byte(GuestRange *out, int max)
     return 1;
 }
 
+/* 0x0012CFE0: the vector of the source at this+0x20, copied to *out: the source's
+ * holder vector (holder +0x3C, vector at its +0x40) when the source's attachment
+ * flag is set, else the default vector at 0x00278BEC (three floats in the image). */
+#define DEFAULT_VEC3_VA 0x00278BECu
+
+typedef struct { float x, y, z; } Vec3;
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t source; } VectorUser;      /* +0x20 */
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t holder; uint8_t unknown_0x40[4]; uint32_t attached; } VectorSource;
+typedef struct { uint8_t unknown_0x00[0x40]; Vec3 vec; } VectorHolder;          /* +0x40 */
+_Static_assert(offsetof(VectorUser, source) == 0x20, "VectorUser layout");
+_Static_assert(offsetof(VectorSource, holder) == 0x3C, "VectorSource layout");
+_Static_assert(offsetof(VectorSource, attached) == 0x44, "VectorSource layout");
+_Static_assert(offsetof(VectorHolder, vec) == 0x40, "VectorHolder layout");
+
+static void source_vector_or_default(uint32_t self, Vec3 *out)
+{
+    uint32_t source = GUEST(const VectorUser, self)->source;
+    if (attached_byte_29(GUEST(const HasAttachment, source))) {
+        const Vec3 *v = &GUEST(const VectorHolder, GUEST(const VectorSource, source)->holder)->vec;
+        *out = *v;
+    } else {
+        const float *d = GUEST(const float, DEFAULT_VEC3_VA);
+        out->x = d[0];
+        out->y = d[1];
+        out->z = d[2];
+    }
+}
+
+/* Thiscall, ret 4: ecx = the user; one stack argument, the output vector. eax on
+ * return is that output pointer. */
+void objects_glue_source_vector_or_default(void)
+{
+    uint32_t out = guest_arg(0);
+    source_vector_or_default(g_ecx, GUEST(Vec3, out));
+    g_eax = out;
+    guest_return(4);
+}
+
+int objects_writes_vec3_arg0(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(Vec3));
+}
+
 /* 0x000817C0: field +0x48 of the object at +0x130. */
 typedef struct { uint8_t unknown_0x00[0x48]; uint32_t field_0x48; } Linked130;
 typedef struct { uint8_t unknown_0x00[0x130]; uint32_t linked; } HasLinked130;      /* +0x130 */
@@ -108,6 +154,43 @@ _Static_assert(offsetof(HasLinked130, linked) == 0x130, "HasLinked130 layout");
 static uint32_t field_130_48(const HasLinked130 *o) { return GUEST(const Linked130, o->linked)->field_0x48; }
 
 void objects_glue_field_130_48(void) { g_eax = field_130_48(GUEST(HasLinked130, g_ecx)); guest_return(0); }
+
+/* 0x000804A0: when bit 1 of the flags word of the info block hanging off the
+ * object's body (+0x130, then +0x4C) is clear, ask the class check at
+ * 0x00081C80 (not readable yet) and answer what it says; when the bit is set
+ * the answer is false and the check is not asked. A missing info block counts
+ * as flags 0. `flags` returns the word read, for the glue's residue. */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t flags; } InfoBlock;
+typedef struct { uint8_t unknown_0x00[0x4C]; uint32_t info_va; } ObjectBody;   /* +0x30 + 0x1C */
+typedef struct {
+    uint8_t  unknown_0x00[0x130];
+    uint32_t body_va;            /* +0x130  ObjectBody * */
+} ObjectWithBody;
+_Static_assert(offsetof(InfoBlock, flags) == 8, "InfoBlock layout");
+_Static_assert(offsetof(ObjectBody, info_va) == 0x4C, "ObjectBody layout");
+_Static_assert(offsetof(ObjectWithBody, body_va) == 0x130, "ObjectWithBody layout");
+#define OBJECT_FLAG_SKIP_CLASS_CHECK 2u    /* bit 1 of InfoBlock.flags */
+#define OBJECT_CLASS_CHECK_VA 0x00081C80u
+
+static bool object_class_check_unless_flagged(uint32_t self, uint32_t *flags, uint32_t *check_result)
+{
+    uint32_t info_va = GUEST(const ObjectBody, GUEST(const ObjectWithBody, self)->body_va)->info_va;
+    *flags = info_va ? GUEST(const InfoBlock, info_va)->flags : 0;
+    if (*flags & OBJECT_FLAG_SKIP_CLASS_CHECK)
+        return false;
+    *check_result = guest_thiscall(OBJECT_CLASS_CHECK_VA, self, 0, NULL);
+    return true;
+}
+
+void objects_glue_object_class_check_unless_flagged(void)
+{
+    uint32_t flags, check_result = 0;
+    if (object_class_check_unless_flagged(g_ecx, &flags, &check_result))
+        g_eax = check_result;
+    else
+        g_eax = (flags >> 1) & ~0xFFu;   /* xor al, al over flags >> 1: al = false (kept) */
+    guest_return(0);
+}
 
 /* 0x00082550: true when the dwords at +0x30 and +0x34 are equal. */
 typedef struct { uint8_t unknown_0x00[0x30]; uint32_t field_0x30, field_0x34; } Pair30;
@@ -207,6 +290,52 @@ int objects_writes_kind3_vector(GuestRange *out, int max)
     return 2;
 }
 
+/* 0x000D0190: remember a position, and hand it to the handle's target when there is one
+ * (set_kind3_vector: the target's kind becomes 3). The position is read again for the
+ * object's own copy, after the target has been written. Returns the position's x (bits). */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    Handle4  handle;             /* +0x0C  its target (+0x10) may be 0 */
+    uint8_t  unknown_0x14[8];
+    uint8_t  has_position;       /* +0x1C */
+    uint8_t  unknown_0x1D[3];
+    uint32_t position[3];        /* +0x20 */
+} PositionedHandle;
+_Static_assert(offsetof(PositionedHandle, handle) == 0x0C, "PositionedHandle layout");
+_Static_assert(offsetof(PositionedHandle, has_position) == 0x1C, "PositionedHandle layout");
+_Static_assert(offsetof(PositionedHandle, position) == 0x20, "PositionedHandle layout");
+
+static uint32_t positioned_handle_set(PositionedHandle *o, const uint32_t *position)
+{
+    uint32_t x;
+    if (o->handle.target)
+        set_kind3_vector(&o->handle, position);
+    x = position[0];
+    o->position[0] = x;
+    o->position[1] = position[1];
+    o->position[2] = position[2];
+    o->has_position = 1;
+    return x;
+}
+
+/* thiscall, (pointer to the position); ret 4; eax = its x */
+void objects_glue_positioned_handle_set(void)
+{
+    g_eax = positioned_handle_set(GUEST(PositionedHandle, g_ecx), GUEST(const uint32_t, guest_arg(0)));
+    guest_return(4);
+}
+
+int objects_writes_positioned_handle_set(GuestRange *out, int max)
+{
+    uint32_t target = GUEST(const PositionedHandle, g_ecx)->handle.target;
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PositionedHandle, has_position),
+                            sizeof(PositionedHandle) - offsetof(PositionedHandle, has_position));
+    if (!target)
+        return n;
+    n = add_write_range(out, max, n, target + (uint32_t)offsetof(HandleTarget, vector), 3 * sizeof(uint32_t));
+    return add_write_range(out, max, n, target + (uint32_t)offsetof(HandleTarget, kind), sizeof(uint16_t));
+}
+
 /* 0x000E27D0: OR `mask` into the flags at +0x2C of this node, then walk up
  * the parent links (+8) OR-ing in bit 0, stopping at the root or at the first
  * parent that already has bit 0 -- the usual "mark dirty up to the first
@@ -248,6 +377,68 @@ int objects_writes_mark_up_tree(GuestRange *out, int max)
     return n;
 }
 
+/* 0x000E25B0: step an iterator to the next node of a tree in pre-order, counting the depth.
+ * Nodes have a parent (+8), a first child (+0xC) and a next sibling (+0x10); `root` is the
+ * node the tree hangs from, the iterator is a slot holding the current node (0 when done).
+ * Down to a first child: depth + 1. Otherwise to the next sibling, or up through the parents
+ * (depth - 1 per step) to the first one with a next sibling. Stepping off the root's last
+ * subtree sets the iterator to 0. */
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t parent;             /* +0x08 */
+    uint32_t first_child;        /* +0x0C */
+    uint32_t next_sibling;       /* +0x10 */
+} ChildTreeNode;
+_Static_assert(offsetof(ChildTreeNode, first_child) == 0x0C, "ChildTreeNode layout");
+_Static_assert(offsetof(ChildTreeNode, next_sibling) == 0x10, "ChildTreeNode layout");
+
+static void tree_preorder_next(uint32_t root, uint32_t *iterator, int32_t *depth)
+{
+    const ChildTreeNode *node = GUEST(const ChildTreeNode, *iterator);
+
+    if (node->first_child) {
+        *iterator = node->first_child;
+        (*depth)++;
+        return;
+    }
+    if (*iterator == root) {
+        *iterator = 0;
+        return;
+    }
+    if (node->next_sibling) {
+        *iterator = node->next_sibling;
+        return;
+    }
+    if (node->parent != root) {
+        do {
+            uint32_t parent = GUEST(const ChildTreeNode, *iterator)->parent;
+            if (GUEST(const ChildTreeNode, parent)->next_sibling)
+                break;
+            *iterator = parent;
+            (*depth)--;
+        } while (GUEST(const ChildTreeNode, *iterator)->parent != root);
+    }
+    uint32_t parent = GUEST(const ChildTreeNode, *iterator)->parent;
+    *iterator = parent == root ? 0 : GUEST(const ChildTreeNode, parent)->next_sibling;
+    (*depth)--;
+}
+
+/* ecx = root, edx = the iterator slot, one stack argument: the depth counter; ret 4. eax is
+ * left as the original leaves it (a node or the counter's address, depending on the path:
+ * the callers do not read it). */
+void objects_glue_tree_preorder_next(void)
+{
+    tree_preorder_next(g_ecx, GUEST(uint32_t, g_edx), GUEST(int32_t, guest_arg(0)));
+    guest_return(4);
+}
+
+/* the iterator slot and the depth counter */
+int objects_writes_tree_preorder_next(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_edx, sizeof(uint32_t));
+    return add_write_range(out, max, n, guest_arg(0), sizeof(int32_t));
+}
+
 /* ---------------------------------------------------------------- constructors */
 
 /* 0x000CFB50: vtable 0x00232A14, field +4 = 0. Returns the object. */
@@ -261,6 +452,61 @@ static void construct_232a14(Object232A14 *o)
 }
 
 void objects_glue_construct_232a14(void) { construct_232a14(GUEST(Object232A14, g_ecx)); g_eax = g_ecx; guest_return(0); }
+
+/* 0x001025E0: set an object to its starting state: a counter of 1, three zeroed words and two
+ * zeroed halves, the tuning floats at their defaults (the one at +0x10 is also kept at +0x0C
+ * and the one at +0x24 at +0x20), and the sub-object at +0x3C constructed (0x000CFB50).
+ * Returns the object. */
+#define TUNING_A_VA 0x00226E38u   /* 0.01f */
+#define TUNING_B_VA 0x002279D4u   /* 0.4f */
+#define TUNING_C_VA 0x00228B00u   /* 0.2f */
+#define TUNING_D_VA 0x00225C40u   /* 0.3f */
+
+typedef struct {
+    uint32_t started;            /* +0x00  1 */
+    uint16_t half_0x04, half_0x06;
+    uint32_t field_0x08;
+    float    tuning_a_copy;      /* +0x0C */
+    float    tuning_a;           /* +0x10 */
+    float    tuning_b;           /* +0x14 */
+    float    tuning_c, tuning_c2;/* +0x18, +0x1C */
+    float    tuning_d_copy;      /* +0x20 */
+    float    tuning_d;           /* +0x24 */
+    float    zero_0x28, zero_0x2C;
+    uint32_t zero_0x30, zero_0x34, zero_0x38;
+    Object232A14 sub;            /* +0x3C */
+} TunedObject;
+_Static_assert(offsetof(TunedObject, tuning_a) == 0x10, "TunedObject layout");
+_Static_assert(offsetof(TunedObject, tuning_d) == 0x24, "TunedObject layout");
+_Static_assert(offsetof(TunedObject, sub) == 0x3C, "TunedObject layout");
+
+static void construct_tuned_object(TunedObject *o)
+{
+    o->tuning_a = *GUEST(const float, TUNING_A_VA);
+    o->tuning_b = *GUEST(const float, TUNING_B_VA);
+    o->tuning_c = o->tuning_c2 = *GUEST(const float, TUNING_C_VA);
+    o->tuning_d = *GUEST(const float, TUNING_D_VA);
+    o->zero_0x28 = o->zero_0x2C = 0.0f;
+    o->zero_0x30 = o->zero_0x34 = o->zero_0x38 = 0;
+    construct_232a14(&o->sub);
+    o->field_0x08 = 0;
+    o->half_0x04 = o->half_0x06 = 0;
+    o->tuning_a_copy = o->tuning_a;
+    o->started = 1;
+    o->tuning_d_copy = o->tuning_d;
+}
+
+void objects_glue_construct_tuned_object(void)
+{
+    construct_tuned_object(GUEST(TunedObject, g_ecx));
+    g_eax = g_ecx;
+    guest_return(0);
+}
+
+int objects_writes_construct_tuned_object(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(TunedObject));
+}
 
 /* 0x0003A510: set the vtable to 0x00228A60 (the base-class step of a
  * destructor, or a trivial constructor). */
@@ -406,6 +652,10 @@ void objects_glue_lua_is_nil(void)   { g_eax = lua_type_of(g_ecx, (int32_t)guest
 void objects_glue_lua_is_none(void)  { g_eax = lua_type_of(g_ecx, (int32_t)guest_arg(0)) == -1; guest_return(4); }
 void objects_glue_lua_is_table(void) { g_eax = lua_type_of(g_ecx, (int32_t)guest_arg(0)) == 4;  guest_return(4); }
 
+/* 0x00139470 and 0x001393F0: the same for userdata (0) and function (5) */
+void objects_glue_lua_is_userdata(void) { g_eax = lua_type_of(g_ecx, (int32_t)guest_arg(0)) == 0;  guest_return(4); }
+void objects_glue_lua_is_function(void) { g_eax = lua_type_of(g_ecx, (int32_t)guest_arg(0)) == 5;  guest_return(4); }
+
 /* 0x00139410: the interpreter's "is string" test (a string or a number),
  * normalised to 0/1. */
 static bool lua_is_string(uint32_t L, int32_t index)
@@ -442,6 +692,242 @@ int objects_writes_lua_unref(GuestRange *out, int max)
     out[0].va = g_ecx + 0x58; out[0].len = 4;
     out[1].va = GUEST_U32(g_ecx + 0x50) + 12u * (uint32_t)ref + 8u; out[1].len = 4;
     return 2;
+}
+
+/* ---------------------------------------------------------------- Lua stack: pop, number test
+ * The interpreter's state keeps the stack top (+0x00), its end (+0x08) and its base
+ * (+0x10); a slot is 8 bytes: a type tag and a 4-byte value (a tag of 2 is a number,
+ * 3 a string, 1 nil). Indexes count from 1 at the base, or negative from the top. */
+#define LUA_SETTOP_VA   0x00190AE0u   /* thiscall (state), edx = the new top: an index */
+#define LUA_TONUMBER_VA 0x00190C20u   /* thiscall (state), edx = index: 1 when it is (or converts to) a number */
+
+typedef struct {
+    uint32_t top;                /* +0x00 first free slot */
+    uint32_t unknown_0x04;
+    uint32_t end;                /* +0x08 one past the last slot of the allocation */
+    uint32_t unknown_0x0C;
+    uint32_t base;               /* +0x10 slot 1 */
+} LuaState;
+_Static_assert(offsetof(LuaState, base) == 0x10, "LuaState layout");
+
+typedef struct { int32_t tag; uint32_t value; } LuaSlot;
+
+/* The slot an index names, or 0 when it is above the top (negative indexes are not
+ * checked, as the interpreter does not). Only the address is worked out here. */
+static uint32_t lua_slot_address(const LuaState *L, int32_t index)
+{
+    if (index < 0)
+        return L->top + (uint32_t)index * (uint32_t)sizeof(LuaSlot);
+    uint32_t slot = L->base + ((uint32_t)index - 1u) * (uint32_t)sizeof(LuaSlot);
+    return slot < L->top ? slot : 0u;
+}
+
+/* 0x001392C0: drop the top value of the stack (set the top to index -2). */
+static void lua_pop_one(uint32_t L)
+{
+    guest_call(LUA_SETTOP_VA, L, (uint32_t)-2, 0, NULL);
+}
+
+void objects_glue_lua_pop_one(void)
+{
+    lua_pop_one(g_ecx);          /* eax: what the callee leaves */
+    guest_return(0);
+}
+
+int objects_writes_lua_pop_one(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + offsetof(LuaState, top), sizeof(uint32_t));
+}
+
+/* 0x001392D0: drop the top `count` values (set the top to index -1 - count). */
+static void lua_pop(uint32_t L, uint32_t count)
+{
+    guest_call(LUA_SETTOP_VA, L, ~count, 0, NULL);
+}
+
+void objects_glue_lua_pop(void)
+{
+    lua_pop(g_ecx, guest_arg(0));   /* eax: what the callee leaves */
+    guest_return(4);
+}
+
+/* A negative count makes the call grow the stack instead (nil-filled slots from the top);
+ * that is bounded only while the stack has room, and past it the interpreter reallocates
+ * (unbounded): such a call is -1. */
+int objects_writes_lua_pop(GuestRange *out, int max)
+{
+    const LuaState *L = GUEST(const LuaState, g_ecx);
+    int32_t count = (int32_t)guest_arg(0);
+    int n = add_write_range(out, max, 0, g_ecx + offsetof(LuaState, top), sizeof(uint32_t));
+    if (count >= 0)
+        return n;
+    uint32_t wanted = ~(uint32_t)count;            /* the new depth */
+    uint32_t depth = (L->top - L->base) / (uint32_t)sizeof(LuaSlot);
+    if (wanted <= depth)
+        return n;
+    uint32_t grow = wanted - depth;
+    if (grow >= (L->end - L->top) / (uint32_t)sizeof(LuaSlot))
+        return -1;
+    return add_write_range(out, max, n, L->top, grow * (uint32_t)sizeof(LuaSlot));
+}
+
+/* 0x00139430: whether the value at `index` is a number, or a string that converts to
+ * one (the conversion rewrites the slot as a number). */
+static bool lua_is_number(uint32_t L, int32_t index)
+{
+    return guest_call(LUA_TONUMBER_VA, L, (uint32_t)index, 0, NULL) != 0;
+}
+
+void objects_glue_lua_is_number(void)
+{
+    g_eax = lua_is_number(g_ecx, (int32_t)guest_arg(0)) ? 1u : 0u;
+    guest_return(4);
+}
+
+int objects_writes_lua_is_number(GuestRange *out, int max)
+{
+    uint32_t slot = lua_slot_address(GUEST(const LuaState, g_ecx), (int32_t)guest_arg(0));
+    return slot ? add_write_range(out, max, 0, slot, sizeof(LuaSlot)) : 0;
+}
+
+/* ---------------------------------------------------------------- script numbers
+ * Numbers a script hands to the native code, read from the Lua stack. The checked read
+ * (0x00139510) is the interpreter's tonumber that raises a script error when the value is
+ * not a number; the number comes back on the x87 stack. */
+#define LUA_CHECK_NUMBER_VA 0x00139510u   /* thiscall (state), one argument (index): the number, in ST0 */
+#define GUI_SCRIPT_STATE_VA 0x00285DA4u   /* the GUI's Lua state (what 0x000FBCB0 returns) */
+#define SCRIPT_ANGLE_SCALE_VA 0x002342B4u /* the factor script angles are multiplied by */
+
+static double lua_check_number(uint32_t L, int32_t index)
+{
+    uint32_t arg = (uint32_t)index;
+    guest_thiscall(LUA_CHECK_NUMBER_VA, L, 1, &arg);
+    return guest_pop_st0();
+}
+
+/* The slots the checked read of `count` consecutive indexes may rewrite (a string that
+ * converts is made a number in place). An error raised on a non-number is not covered:
+ * it is a script mistake and leaves the title's own write set. */
+static int lua_number_slot_ranges(GuestRange *out, int max, int n, uint32_t L, int32_t index, unsigned count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        uint32_t slot = lua_slot_address(GUEST(const LuaState, L), index + (int32_t)i);
+        if (slot)
+            n = add_write_range(out, max, n, slot, sizeof(LuaSlot));
+    }
+    return n;
+}
+
+/* 0x000F86F0: the number at `index` of the GUI script's stack. */
+static double gui_script_number(int32_t index)
+{
+    return lua_check_number(GUEST_U32(GUI_SCRIPT_STATE_VA), index);
+}
+
+/* thiscall-less, one argument (index); ret 4; the number is the result on the x87 stack */
+void objects_glue_gui_script_number(void)
+{
+    guest_return_st0(gui_script_number((int32_t)guest_arg(0)));
+    guest_return(4);
+}
+
+int objects_writes_gui_script_number(GuestRange *out, int max)
+{
+    return lua_number_slot_ranges(out, max, 0, GUEST_U32(GUI_SCRIPT_STATE_VA), (int32_t)guest_arg(0), 1);
+}
+
+/* 0x000F87A0: three consecutive numbers from `index`, each multiplied by the script angle
+ * factor (x87, rounded) and stored as floats to the destination. */
+static void gui_script_vector(int32_t index, float out[3])
+{
+    const double scale = *GUEST(const float, SCRIPT_ANGLE_SCALE_VA);
+    for (unsigned i = 0; i < 3; i++)
+        out[i] = (float)x87_mul(gui_script_number(index + (int32_t)i), scale);
+}
+
+/* two arguments (the destination, index); ret 8 */
+void objects_glue_gui_script_vector(void)
+{
+    gui_script_vector((int32_t)guest_arg(1), GUEST(float, guest_arg(0)));
+    guest_return(8);
+}
+
+int objects_writes_gui_script_vector(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(0), 3u * sizeof(float));
+    return lua_number_slot_ranges(out, max, n, GUEST_U32(GUI_SCRIPT_STATE_VA), (int32_t)guest_arg(1), 3);
+}
+
+/* 0x0006DCB0: set a property from the script: the one name this class knows (0xEF56903C)
+ * takes the number at `index` of the object's own script state; any other name is -1,
+ * success 0. */
+typedef struct {
+    uint8_t  unknown_0x00[0x50];
+    uint32_t script_state;       /* +0x50 */
+    float    number;             /* +0x54 */
+} ScriptNumberHolder;
+_Static_assert(offsetof(ScriptNumberHolder, number) == 0x54, "ScriptNumberHolder layout");
+#define HOLDER_NUMBER_NAME 0xEF56903Cu
+
+static int32_t holder_set_property(uint32_t self, uint32_t name, int32_t index)
+{
+    if (name != HOLDER_NUMBER_NAME)
+        return -1;
+    uint32_t state = GUEST(const ScriptNumberHolder, self)->script_state;
+    GUEST(ScriptNumberHolder, self)->number = (float)lua_check_number(state, index);
+    return 0;
+}
+
+/* thiscall, two arguments (name, index); ret 8; eax = -1 or 0 */
+void objects_glue_holder_set_property(void)
+{
+    g_eax = (uint32_t)holder_set_property(g_ecx, guest_arg(0), (int32_t)guest_arg(1));
+    guest_return(8);
+}
+
+int objects_writes_holder_set_property(GuestRange *out, int max)
+{
+    const ScriptNumberHolder *h = GUEST(const ScriptNumberHolder, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + offsetof(ScriptNumberHolder, number), sizeof h->number);
+    return lua_number_slot_ranges(out, max, n, h->script_state, (int32_t)guest_arg(1), 1);
+}
+
+/* ---------------------------------------------------------------- a set of variants
+ * An object tagged 0x07066922 holds a table of weighted variants (+0x70); the first time
+ * it is asked, a random draw from the shared generator picks one and it is kept (+0x74).
+ * Any other object stands for itself. */
+#define VARIANT_SET_MAGIC 0x07066922u
+#define VARIANT_PICK_VA   0x00119400u   /* thiscall: draws and stores the pick at +0x74 */
+#define SHARED_RNG_STATE_VA 0x00278A58u
+
+typedef struct {
+    uint32_t magic;              /* +0x00 */
+    uint8_t  unknown_0x04[0x6C];
+    uint32_t variants;           /* +0x70 */
+    uint32_t picked;             /* +0x74 */
+} VariantSet;
+_Static_assert(offsetof(VariantSet, picked) == 0x74, "VariantSet layout");
+
+static uint32_t variant_set_pick(uint32_t self)
+{
+    if (GUEST(const VariantSet, self)->magic != VARIANT_SET_MAGIC)
+        return self;
+    if (GUEST(const VariantSet, self)->picked == 0)
+        guest_thiscall(VARIANT_PICK_VA, self, 0, NULL);
+    return GUEST(const VariantSet, self)->picked;
+}
+
+/* thiscall, plain ret; eax = the pick, or the object itself when it is not a variant set */
+void objects_glue_variant_set_pick(void)
+{
+    g_eax = variant_set_pick(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_variant_set_pick(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + offsetof(VariantSet, picked), sizeof(uint32_t));
+    return add_write_range(out, max, n, SHARED_RNG_STATE_VA, sizeof(uint32_t));
 }
 
 /* ---------------------------------------------------------------- Spring */
@@ -974,6 +1460,27 @@ void objects_glue_quad_buffer_add_1colour(void)
     guest_return(0x10);
 }
 
+/* 0x000B0DB0: set the global alpha scale that quad_buffer_add multiplies each
+ * vertex alpha by (the float at QUAD_ALPHA_SCALE). */
+static void quad_alpha_scale_set(float scale) { *GUEST(float, QUAD_ALPHA_SCALE) = scale; }
+
+/* Stdcall, ret 4: one stack argument, the float's bits. eax on return is that
+ * argument (the original's `mov eax, [esp + 4]`), kept. */
+void objects_glue_quad_alpha_scale_set(void)
+{
+    uint32_t bits = guest_arg(0);
+    float scale;
+    memcpy(&scale, &bits, 4);
+    quad_alpha_scale_set(scale);
+    g_eax = bits;
+    guest_return(4);
+}
+
+int objects_writes_quad_alpha_scale(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, QUAD_ALPHA_SCALE, 4);
+}
+
 /* ------------------------------------------- batch 20: keyframe curves */
 
 /* A curve: 8-byte keys {int16 time, pad, float value} (+0x00 pointer,
@@ -1054,3 +1561,4314 @@ void objects_glue_velocity_step(void)
 }
 
 int objects_writes_arg1_vec3(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(1); out[0].len = 12; return 1; }
+
+/* 0x000CFB60: destructor of the 0x00232A14 class: the vtable is reset, the object is
+ * released from the manager (global 0x002789A8; the routine at 0x000D2260, not readable
+ * yet, clears the manager's slots that hold it), and the object it points at (+4) is
+ * detached: its link (+0x3C) cleared, its flags (+0x46) get 0x0004 set and 0x0100
+ * cleared, and this class forgets it. */
+#define OBJECT_MANAGER_GLOBAL_VA 0x002789A8u
+#define MANAGER_RELEASE_VA 0x000D2260u
+#define DETACH_FLAG_SET 0x0004u
+#define DETACH_FLAG_CLEARED 0x0100u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t link;              /* +0x3C */
+    uint8_t  unknown_0x40[6];
+    uint16_t flags;             /* +0x46 */
+} LinkedObject;
+_Static_assert(offsetof(LinkedObject, link) == 0x3C, "LinkedObject layout");
+_Static_assert(offsetof(LinkedObject, flags) == 0x46, "LinkedObject layout");
+
+/* returns the object that was linked (0 if none) */
+static uint32_t destroy_232a14(Object232A14 *o, uint32_t self)
+{
+    uint32_t linked;
+    o->vtable = OBJECT_232A14_VTABLE;
+    guest_thiscall(MANAGER_RELEASE_VA, GUEST_U32(OBJECT_MANAGER_GLOBAL_VA), 1, &self);
+    linked = o->field_0x04;
+    if (linked) {
+        LinkedObject *l = GUEST(LinkedObject, linked);
+        l->link = 0;
+        l->flags = (uint16_t)((l->flags & ~DETACH_FLAG_CLEARED) | DETACH_FLAG_SET);
+        o->field_0x04 = 0;
+    }
+    return linked;
+}
+
+/* thiscall, no arguments; eax ends as the object that was linked (0 if none) */
+void objects_glue_destroy_232a14(void)
+{
+    uint32_t self = g_ecx;
+    g_eax = destroy_232a14(GUEST(Object232A14, self), self);
+    guest_return(0);
+}
+
+int objects_writes_destroy_232a14(GuestRange *out, int max)
+{
+    uint32_t manager = GUEST_U32(OBJECT_MANAGER_GLOBAL_VA);
+    uint32_t linked = GUEST(const Object232A14, g_ecx)->field_0x04;
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(Object232A14));
+    n = add_write_range(out, max, n, manager, 3 * sizeof(uint32_t));
+    if (linked)
+        n = add_write_range(out, max, n, linked + (uint32_t)offsetof(LinkedObject, link),
+                            (uint32_t)(sizeof(LinkedObject) - offsetof(LinkedObject, link)));
+    return n;
+}
+
+/* 0x00107E80: look up a value held by an object: its own helper (+0x28) says it at +0x80;
+ * without a helper the object's first field (an owner) is asked for its sub-object
+ * (0x000E2850, not readable yet; asked for 0) and that one's value (+0x38) is used. The
+ * value is stored through the argument pointer and the answer is whether it is non-zero;
+ * when nothing could be asked, nothing is stored and the answer is false. */
+#define OWNER_SUB_OBJECT_VA 0x000E2850u
+
+typedef struct { uint8_t unknown_0x00[0x80]; uint32_t value; } HelperWithValue;        /* +0x80 */
+typedef struct { uint8_t unknown_0x00[0x38]; uint32_t value; } SubObjectWithValue;     /* +0x38 */
+typedef struct {
+    uint32_t owner;             /* +0x00 */
+    uint8_t  unknown_0x04[0x24];
+    uint32_t helper;            /* +0x28 */
+} ObjectWithHelper;
+_Static_assert(offsetof(HelperWithValue, value) == 0x80, "HelperWithValue layout");
+_Static_assert(offsetof(SubObjectWithValue, value) == 0x38, "SubObjectWithValue layout");
+_Static_assert(offsetof(ObjectWithHelper, helper) == 0x28, "ObjectWithHelper layout");
+
+/* returns whether a value was found; the value goes to *value_out */
+static bool helper_value(const ObjectWithHelper *o, uint32_t *value_out)
+{
+    if (o->helper) {
+        *value_out = GUEST(const HelperWithValue, o->helper)->value;
+    } else {
+        const uint32_t zero = 0;
+        uint32_t sub_object = guest_thiscall(OWNER_SUB_OBJECT_VA, o->owner, 1, &zero);
+        if (!sub_object)
+            return false;
+        *value_out = GUEST(const SubObjectWithValue, sub_object)->value;
+    }
+    return true;
+}
+
+/* thiscall, one argument (where to store the value); eax = the value with its low byte
+ * replaced by the answer (non-zero), or 0 when nothing could be asked */
+void objects_glue_helper_value(void)
+{
+    uint32_t out = guest_arg(0), value;
+    bool found = helper_value(GUEST(const ObjectWithHelper, g_ecx), &value);
+    if (found)
+        *GUEST(uint32_t, out) = value;
+    g_eax = found ? ((value & ~0xFFu) | (value != 0 ? 1u : 0u)) : 0u;
+    guest_return(4);
+}
+
+int objects_writes_helper_value(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+}
+
+/* 0x001083F0: a total over three dword fields of the object's helper (+0x28):
+ * +0x7C + +0x74 + +0x6C; without a helper, the same kind of total over the
+ * sub-object the owner (+0x00) gives (asked for 0, as in helper_value):
+ * +0x34 + +0x2C + +0x24; 0 when there is none. Wrapping 32-bit sums, added in
+ * that order. What the fields count is not known. */
+typedef struct {
+    uint8_t  unknown_0x00[0x6C];
+    uint32_t term_0x6C;
+    uint8_t  unknown_0x70[4];
+    uint32_t term_0x74;
+    uint8_t  unknown_0x78[4];
+    uint32_t term_0x7C;
+} HelperTerms;
+typedef struct {
+    uint8_t  unknown_0x00[0x24];
+    uint32_t term_0x24;
+    uint8_t  unknown_0x28[4];
+    uint32_t term_0x2C;
+    uint8_t  unknown_0x30[4];
+    uint32_t term_0x34;
+} SubObjectTerms;
+_Static_assert(offsetof(HelperTerms, term_0x7C) == 0x7C, "HelperTerms layout");
+_Static_assert(offsetof(SubObjectTerms, term_0x34) == 0x34, "SubObjectTerms layout");
+
+static uint32_t helper_terms_total(const ObjectWithHelper *o)
+{
+    if (o->helper) {
+        const HelperTerms *h = GUEST(const HelperTerms, o->helper);
+        return (h->term_0x7C + h->term_0x74) + h->term_0x6C;
+    } else {
+        const uint32_t zero = 0;
+        uint32_t sub_object = guest_thiscall(OWNER_SUB_OBJECT_VA, o->owner, 1, &zero);
+        const SubObjectTerms *s = GUEST(const SubObjectTerms, sub_object);
+        return sub_object ? (s->term_0x34 + s->term_0x2C) + s->term_0x24 : 0u;
+    }
+}
+
+void objects_glue_helper_terms_total(void)
+{
+    g_eax = helper_terms_total(GUEST(const ObjectWithHelper, g_ecx));
+    guest_return(0);
+}
+
+/* 0x00104760: pass a two-argument call on to the object this one holds (+0x00),
+ * if it holds one (0x0011BC60, not readable yet: it sets that object's +0x9C and
+ * +0xB4 from the arguments and passes them on to its part at +0xA0, which
+ * records them, and on some paths uses the argument slots themselves as
+ * scratch). The original tail-jumps, so the glue does too: the callee must work
+ * on the caller's own argument slots and pop them. Without a held object it
+ * only pops them. */
+#define HELD_OBJECT_CALL_VA 0x0011BC60u
+
+typedef struct { uint32_t held_va; } HoldsObject;
+
+static uint32_t held_object(const HoldsObject *o) { return o->held_va; }
+
+void objects_glue_forward_to_held_object(void)
+{
+    uint32_t held = held_object(GUEST(const HoldsObject, g_ecx));
+    if (!held) {
+        guest_return(8);
+        return;
+    }
+    /* the callee uses its argument slots as scratch: a real tail jump, its `ret 8` pops */
+    guest_tail_jump(HELD_OBJECT_CALL_VA, held);
+}
+
+/* What the held object's call (0x0011BC60 and the part routine 0x0011AEC0 it
+ * goes on to) may write: the held object's two fields, its part's source
+ * pointer and 0x44-byte current entry, one byte in each of the part's items
+ * (as many as it counts), and both argument slots. */
+typedef struct {
+    uint8_t  unknown_0x00[0x9C];
+    uint32_t value_0x9C;
+    uint32_t part_va;            /* +0xA0 */
+    uint8_t  unknown_0xA4[0x10];
+    uint32_t value_0xB4;
+} HeldObject;
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t source_va;          /* +0x14 */
+    uint8_t  unknown_0x18[0x58];
+    uint8_t  entry[0x44];        /* +0x70 */
+    uint8_t  unknown_0xB4[0x14];
+    int32_t  item_count;         /* +0xC8 */
+    uint32_t unknown_0xCC;
+    uint32_t items_va;           /* +0xD0  uint32_t[item_count], each an object with a flag byte at +0x40 */
+} HeldPart;
+_Static_assert(offsetof(HeldObject, value_0xB4) == 0xB4, "HeldObject layout");
+_Static_assert(offsetof(HeldPart, entry) == 0x70, "HeldPart layout");
+_Static_assert(offsetof(HeldPart, items_va) == 0xD0, "HeldPart layout");
+#define PART_ITEM_FLAG_OFFSET 0x40u
+
+int objects_writes_forward_to_held_object(GuestRange *out, int max)
+{
+    uint32_t held = GUEST(const HoldsObject, g_ecx)->held_va, part_va;
+    const HeldPart *part;
+    int n;
+    if (!held)
+        return 0;
+    n = add_write_range(out, max, 0, held + offsetof(HeldObject, value_0x9C), sizeof(uint32_t));
+    n = add_write_range(out, max, n, held + offsetof(HeldObject, value_0xB4), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_esp + 4u, 8);
+    part_va = GUEST(const HeldObject, held)->part_va;
+    if (!part_va)
+        return n;
+    part = GUEST(const HeldPart, part_va);
+    n = add_write_range(out, max, n, part_va + offsetof(HeldPart, source_va), sizeof(uint32_t));
+    n = add_write_range(out, max, n, part_va + offsetof(HeldPart, entry), sizeof(part->entry));
+    for (int32_t i = 0; i < part->item_count && n >= 0; i++)
+        n = add_write_range(out, max, n, GUEST_U32(part->items_va + 4u * (uint32_t)i) + PART_ITEM_FLAG_OFFSET, 1);
+    return n;
+}
+
+/* 0x000E2850: an object's part (+0x18) of a given kind: the part itself when its kind
+ * is `kind`; when it is a wrapper (kind 7), the part it wraps (+0x20) if that one is of
+ * `kind`; otherwise none (0). Called as the "ask the owner for its sub-object" of
+ * helper_value and its neighbours. */
+#define PART_KIND_WRAPPER 7u
+
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t kind; uint8_t unknown_0x14[0x0C]; uint32_t wrapped; } KindedPart;   /* +0x10, +0x20 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t part; } ObjectWithPart;                                          /* +0x18 */
+_Static_assert(offsetof(KindedPart, wrapped) == 0x20, "KindedPart layout");
+_Static_assert(offsetof(ObjectWithPart, part) == 0x18, "ObjectWithPart layout");
+
+static uint32_t part_of_kind(const ObjectWithPart *o, uint32_t kind)
+{
+    const KindedPart *part;
+    if (!o->part)
+        return 0;
+    part = GUEST(const KindedPart, o->part);
+    if (part->kind == kind)
+        return o->part;
+    if (part->kind != PART_KIND_WRAPPER)
+        return 0;
+    return GUEST(const KindedPart, part->wrapped)->kind == kind ? part->wrapped : 0;
+}
+
+/* thiscall, one argument (the kind); eax = the matching part or 0 */
+void objects_glue_part_of_kind(void)
+{
+    g_eax = part_of_kind(GUEST(const ObjectWithPart, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x00086540: colour the parts of a source's objects from one of its elements. The object's
+ * holder (+0x168) has a source (+0x28), a list of elements; the first element tagged
+ * ELEMENT_TAG_TINT supplies a position (+0x5C). The position, times 7 and limited to 0..1 per
+ * component (SSE, single precision), is written to the colour (+0x1C) of the tint part
+ * (kind 6, see part_of_kind) of every object in the source's chain -- except in a part tagged
+ * PART_TAG_RAW, which gets the position's own bits. Nothing when no element is tagged. */
+#define ELEMENT_COUNT_VA   0x00108070u   /* thiscall: how many elements the source has */
+#define ELEMENT_AT_VA      0x001080D0u   /* thiscall (index): the element */
+#define ELEMENT_TAG_TINT   0x838035C8u
+#define PART_TAG_RAW       0x68B8FF48u
+#define PART_KIND_TINT     6u
+#define TINT_SCALE         7.0f
+#define TINT_MIN           0.0f
+#define TINT_MAX           1.0f
+#define VEC3_COMPONENTS    3
+
+typedef struct { uint8_t unknown_0x00[0x168]; uint32_t holder; } HasHolder;               /* +0x168 */
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t source; } HasSource;                /* +0x28 */
+typedef struct { uint32_t owner; } TintSource;                                             /* +0x00 */
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t first; } ChainOwner;                /* +0x0C */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t next; } ChainLink;                  /* +0x10 */
+typedef struct { uint8_t unknown_0x00[4]; uint32_t tag; uint8_t unknown_0x08[0x5C - 8]; float position[VEC3_COMPONENTS]; } TintElement;
+typedef struct { uint8_t unknown_0x00[4]; uint32_t tag; uint8_t unknown_0x08[0x1C - 8]; uint32_t colour[VEC3_COMPONENTS]; } TintPart;
+_Static_assert(offsetof(HasHolder, holder) == 0x168, "HasHolder layout");
+_Static_assert(offsetof(HasSource, source) == 0x28, "HasSource layout");
+_Static_assert(offsetof(ChainOwner, first) == 0x0C, "ChainOwner layout");
+_Static_assert(offsetof(ChainLink, next) == 0x10, "ChainLink layout");
+_Static_assert(offsetof(TintElement, position) == 0x5C, "TintElement layout");
+_Static_assert(offsetof(TintPart, colour) == 0x1C, "TintPart layout");
+
+static uint32_t tint_chain_first(uint32_t source_va)
+{
+    return GUEST(const ChainOwner, GUEST(const TintSource, source_va)->owner)->first;
+}
+
+static uint32_t tint_source(uint32_t self)
+{
+    return GUEST(const HasSource, GUEST(const HasHolder, self)->holder)->source;
+}
+
+static void tint_parts_from_element(uint32_t self)
+{
+    uint32_t source = tint_source(self);
+    const TintElement *element;
+    float tint[VEC3_COMPONENTS];
+    int32_t i = 0, count = (int32_t)guest_thiscall(ELEMENT_COUNT_VA, source, 0, NULL);
+
+    if (count <= 0)
+        return;
+    for (;;) {
+        uint32_t index = (uint32_t)i;
+        element = GUEST(const TintElement, guest_thiscall(ELEMENT_AT_VA, source, 1, &index));
+        if (element->tag == ELEMENT_TAG_TINT)
+            break;
+        i++;
+        count = (int32_t)guest_thiscall(ELEMENT_COUNT_VA, source, 0, NULL);
+        if (!(i < count))
+            return;
+    }
+    for (int c = 0; c < VEC3_COMPONENTS; c++) {
+        float v = element->position[c] * TINT_SCALE;
+        v = v > TINT_MIN ? v : TINT_MIN;
+        tint[c] = v > TINT_MAX ? TINT_MAX : v;
+    }
+    for (uint32_t node = tint_chain_first(source); node; node = GUEST(const ChainLink, node)->next) {
+        uint32_t part_va = part_of_kind(GUEST(const ObjectWithPart, node), PART_KIND_TINT);
+        TintPart *part = GUEST(TintPart, part_va);
+        if (!part_va)
+            continue;
+        for (int c = 0; c < VEC3_COMPONENTS; c++)
+            memcpy(&part->colour[c], part->tag == PART_TAG_RAW ? &element->position[c] : &tint[c],
+                   sizeof part->colour[c]);
+    }
+}
+
+/* thiscall, no arguments; ret. The result register is residue (the caller ignores it): left. */
+void objects_glue_tint_parts_from_element(void)
+{
+    tint_parts_from_element(g_ecx);
+    guest_return(0);
+}
+
+/* the colour of the tint part of every object in the source's chain (read-only walk) */
+int objects_writes_tint_parts_from_element(GuestRange *out, int max)
+{
+    int n = 0;
+    for (uint32_t node = tint_chain_first(tint_source(g_ecx)); node && n >= 0;
+         node = GUEST(const ChainLink, node)->next) {
+        uint32_t part_va = part_of_kind(GUEST(const ObjectWithPart, node), PART_KIND_TINT);
+        if (part_va)
+            n = add_write_range(out, max, n, part_va + (uint32_t)offsetof(TintPart, colour), sizeof(((TintPart *)0)->colour));
+    }
+    return n;
+}
+
+/* 0x000D0A90: the object manager (the global at 0x002789A8). */
+static uint32_t object_manager(void) { return GUEST_U32(OBJECT_MANAGER_GLOBAL_VA); }
+
+void objects_glue_object_manager(void) { g_eax = object_manager(); guest_return(0); }
+
+/* 0x000CB260: copy a value from the object at +0x1C4 into +0x1C0. That object's part
+ * (+0x18, see part_of_kind) decides: for a part of kind 1 or 10 the value is the object's
+ * own +0x1C field; for a wrapper (kind 7) whose wrapped part is of kind 1 or 10 it is the
+ * +0x40 field of the object that +0x1C field points to; otherwise 0. Always true. */
+#define PART_KIND_FIRST   1u
+#define PART_KIND_SECOND  10u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t part;               /* +0x18  KindedPart * */
+    uint32_t link;               /* +0x1C */
+} ObjectWithPartAndLink;
+typedef struct { uint8_t unknown_0x00[0x40]; uint32_t value; } LinkedValue;   /* +0x40 */
+typedef struct {
+    uint8_t  unknown_0x00[0x1C0];
+    uint32_t value;              /* +0x1C0 */
+    uint32_t source;             /* +0x1C4  ObjectWithPartAndLink * */
+} ObjectWithSource;
+_Static_assert(offsetof(ObjectWithPartAndLink, link) == 0x1C, "ObjectWithPartAndLink layout");
+_Static_assert(offsetof(LinkedValue, value) == 0x40, "LinkedValue layout");
+_Static_assert(offsetof(ObjectWithSource, source) == 0x1C4, "ObjectWithSource layout");
+
+static bool part_kind_is_handled(uint32_t kind) { return kind == PART_KIND_FIRST || kind == PART_KIND_SECOND; }
+
+static void take_value_from_source(ObjectWithSource *o)
+{
+    const ObjectWithPartAndLink *src = GUEST(const ObjectWithPartAndLink, o->source);
+    const KindedPart *part = GUEST(const KindedPart, src->part);
+
+    if (part->kind == PART_KIND_WRAPPER)
+        o->value = part_kind_is_handled(GUEST(const KindedPart, part->wrapped)->kind)
+                       ? GUEST(const LinkedValue, src->link)->value : 0;
+    else
+        o->value = part_kind_is_handled(part->kind) ? src->link : 0;
+}
+
+/* thiscall, no arguments; al = 1 (the rest of eax is whatever the original left, unread) */
+void objects_glue_take_value_from_source(void)
+{
+    take_value_from_source(GUEST(ObjectWithSource, g_ecx));
+    g_eax = (g_eax & ~0xFFu) | 1u;
+    guest_return(0);
+}
+
+int objects_writes_take_value_from_source(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ObjectWithSource, value), sizeof(uint32_t));
+}
+
+/* 0x00080E50: which of an object's clip names to use (the values are the type record's
+ * +0x2D8 and +0x2DC, a plain one and one for when the linked object has its +0x2C set).
+ *   - when the object has its +0x2FC set: the plain one;
+ *   - otherwise, if its state's entry (+0x58) names a key (+0x3C) that the record's table
+ *     (+0x3B8: a count, then 20-byte entries keyed by their first dword) has: that entry's
+ *     +0x08 when the linked object is active (linked_flag_2c's two conditions) and +0x08
+ *     is set; else, when linked_flag_2c is false, the entry's +0x04 if set;
+ *   - otherwise the +0x2DC one when the state's linked object (+0x4C) has +0x2C set, else
+ *     the plain one. */
+typedef struct { uint32_t key; uint32_t field_0x04; uint32_t field_0x08; uint8_t unknown_0x0C[8]; } ClipEntry;
+typedef struct { int32_t count; ClipEntry entry[]; } ClipEntryTable;
+typedef struct {
+    uint8_t  unknown_0x00[0x2D8];
+    uint32_t clip_plain;         /* +0x2D8 */
+    uint32_t clip_linked;        /* +0x2DC */
+    uint8_t  unknown_0x2E0[0x3B8 - 0x2E0];
+    uint32_t entries;            /* +0x3B8  ClipEntryTable * */
+} ClipRecord;
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t key; } ClipKeyRef;                       /* +0x3C */
+typedef struct {
+    uint8_t  unknown_0x00[0x4C];
+    uint32_t linked;             /* +0x4C  Linked4C * */
+    uint8_t  unknown_0x50[8];
+    uint32_t key_ref;            /* +0x58  ClipKeyRef * */
+} ClipState;
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t record;             /* +0x1C  ClipRecord * */
+    uint8_t  unknown_0x20[0x138 - 0x20];
+    uint32_t state;              /* +0x138  ClipState * */
+    uint8_t  unknown_0x13C[0x2FC - 0x13C];
+    uint32_t field_0x2FC;        /* +0x2FC */
+} ClipOwner;
+_Static_assert(offsetof(ClipEntry, field_0x08) == 0x08 && sizeof(ClipEntry) == 0x14, "ClipEntry layout");
+_Static_assert(offsetof(ClipRecord, entries) == 0x3B8, "ClipRecord layout");
+_Static_assert(offsetof(ClipKeyRef, key) == 0x3C, "ClipKeyRef layout");
+_Static_assert(offsetof(ClipState, key_ref) == 0x58, "ClipState layout");
+_Static_assert(offsetof(ClipOwner, field_0x2FC) == 0x2FC, "ClipOwner layout");
+
+static bool linked_is_active(const ClipState *s)
+{
+    return s->linked && GUEST(const Linked4C, s->linked)->field_0x2C != 0;
+}
+
+static uint32_t clip_for_state(const ClipOwner *o, uint32_t self_va)
+{
+    const ClipRecord *record = GUEST(const ClipRecord, o->record);
+    const ClipState *state = GUEST(const ClipState, o->state);
+
+    if (o->field_0x2FC)
+        return record->clip_plain;
+    if (state->key_ref) {
+        const ClipEntryTable *table = GUEST(const ClipEntryTable, record->entries);
+        uint32_t key = GUEST(const ClipKeyRef, state->key_ref)->key;
+        for (int32_t i = 0; i < table->count; i++) {
+            if (table->entry[i].key != key)
+                continue;
+            if (linked_is_active(state) && table->entry[i].field_0x08)
+                return table->entry[i].field_0x08;
+            if (!linked_flag_2c(GUEST(const HasLink138, self_va)) && table->entry[i].field_0x04)
+                return table->entry[i].field_0x04;
+            break;
+        }
+    }
+    return linked_is_active(state) ? record->clip_linked : record->clip_plain;
+}
+
+/* thiscall, no arguments; eax = the clip name */
+void objects_glue_clip_for_state(void)
+{
+    g_eax = clip_for_state(GUEST(const ClipOwner, g_ecx), g_ecx);
+    guest_return(0);
+}
+
+/* 0x00111AF0: copies the object's optional record (at +0x20) into the caller's, when the
+ * object has one (a flag byte at +0x18). Returns whether it copied. */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint8_t  has_record;
+    uint8_t  unknown_0x19[7];
+    Record38 record;
+} OptionalRecordOwner;
+_Static_assert(offsetof(OptionalRecordOwner, record) == 0x20, "OptionalRecordOwner layout");
+
+static bool optional_record_copy(const OptionalRecordOwner *o, Record38 *dst)
+{
+    if (!o->has_record)
+        return false;
+    record38_copy(dst, &o->record);
+    return true;
+}
+
+/* thiscall, (destination record); al = whether it copied (callers read al only) */
+void objects_glue_optional_record_copy(void)
+{
+    bool copied = optional_record_copy(GUEST(const OptionalRecordOwner, g_ecx),
+                                       GUEST(Record38, guest_arg(0)));
+    g_eax = (g_eax & ~0xFFu) | (copied ? 1u : 0u);
+    guest_return(4);
+}
+
+/* the destination record, when the object has one to copy */
+int objects_writes_optional_record_copy(GuestRange *out, int max)
+{
+    if (!GUEST(const OptionalRecordOwner, g_ecx)->has_record)
+        return 0;
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(Record38));
+}
+
+/* 0x0003BF50: either copies the pending value (+0x18) into the current one (+0x10),
+ * when the object is not flagged (bit 0 of the byte at +0x28) and the argument is 0; or
+ * clears the byte at +4 and, if the object points at a target (+0x0C), marks the
+ * target (clear flag bit 8, set bit 2: flags_46_update). Returns the pending value in
+ * the first case, the target (0 for none) in the second. */
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint8_t  field_0x04;
+    uint8_t  unknown_0x05[3];
+    Handle4  target_ref;             /* +0x08, the target at +0x0C */
+    uint32_t current;                /* +0x10 */
+    uint8_t  unknown_0x14[4];
+    uint32_t pending;                /* +0x18 */
+    uint8_t  unknown_0x1C[0x0C];
+    uint8_t  flags;                  /* +0x28 */
+} TargetedValueOwner;
+_Static_assert(offsetof(TargetedValueOwner, target_ref) == 0x08, "TargetedValueOwner layout");
+_Static_assert(offsetof(TargetedValueOwner, flags) == 0x28, "TargetedValueOwner layout");
+
+static uint32_t value_commit_or_release(TargetedValueOwner *o, bool argument)
+{
+    if (!(o->flags & 1u) && !argument) {
+        o->current = o->pending;
+        return o->pending;
+    }
+    o->field_0x04 = 0;
+    if (o->target_ref.target)
+        flags_46_update(&o->target_ref);
+    return o->target_ref.target;
+}
+
+/* thiscall, (flag byte); eax = the value returned above */
+void objects_glue_value_commit_or_release(void)
+{
+    g_eax = value_commit_or_release(GUEST(TargetedValueOwner, g_ecx), (uint8_t)guest_arg(0) != 0);
+    guest_return(4);
+}
+
+int objects_writes_value_commit_or_release(GuestRange *out, int max)
+{
+    const TargetedValueOwner *o = GUEST(const TargetedValueOwner, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(TargetedValueOwner));
+    if (o->target_ref.target)
+        n = add_write_range(out, max, n, o->target_ref.target + (uint32_t)offsetof(HandleTarget, flags),
+                            sizeof(uint16_t));
+    return n;
+}
+
+/* 0x00021E10: a group of nodes: the group's own node takes the 0x20 flag off (when the
+ * argument is nonzero and the node has it) or puts it on (when the argument is zero and it
+ * does not), noting the change in the group's flags (+0x4C, bit 3). Then, whatever the
+ * argument, every member node gets the 0x20 flag (kept). Returns how many members it
+ * visited: the member count, or 0 when it is not above zero. */
+#define NODE_FLAG_20          0x20u
+#define GROUP_FLAG_CHANGED    0x08u
+
+typedef struct {
+    uint32_t node;               /* +0x00  TreeNode * */
+    uint8_t  unknown_0x04[0x14];
+    int32_t  member_count;       /* +0x18 */
+    uint8_t  unknown_0x1C[0x04];
+    uint32_t members;            /* +0x20  TreeNode *[member_count] */
+    uint8_t  unknown_0x24[0x28];
+    uint32_t flags;              /* +0x4C */
+} NodeGroup;
+_Static_assert(offsetof(NodeGroup, member_count) == 0x18, "NodeGroup layout");
+_Static_assert(offsetof(NodeGroup, members) == 0x20, "NodeGroup layout");
+_Static_assert(offsetof(NodeGroup, flags) == 0x4C, "NodeGroup layout");
+
+static int32_t node_group_set_flag20(NodeGroup *g, bool clear)
+{
+    TreeNode *node = GUEST(TreeNode, g->node);
+    int32_t i;
+    if (clear ? (node->flags & NODE_FLAG_20) : !(node->flags & NODE_FLAG_20)) {
+        node->flags = clear ? node->flags & ~NODE_FLAG_20 : node->flags | NODE_FLAG_20;
+        g->flags |= GROUP_FLAG_CHANGED;
+    }
+    for (i = 0; i < g->member_count; i++)
+        GUEST(TreeNode, GUEST(const uint32_t, g->members)[i])->flags |= NODE_FLAG_20;
+    return i;
+}
+
+/* thiscall, (byte: nonzero clears the flag); ret 4; eax = members visited */
+void objects_glue_node_group_set_flag20(void)
+{
+    g_eax = (uint32_t)node_group_set_flag20(GUEST(NodeGroup, g_ecx), (guest_arg(0) & 0xFFu) != 0);
+    guest_return(4);
+}
+
+int objects_writes_node_group_set_flag20(GuestRange *out, int max)
+{
+    const NodeGroup *g = GUEST(const NodeGroup, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(NodeGroup, flags), sizeof g->flags);
+    n = add_write_range(out, max, n, g->node + (uint32_t)offsetof(TreeNode, flags), sizeof(uint32_t));
+    for (int32_t i = 0; i < g->member_count && n >= 0; i++)
+        n = add_write_range(out, max, n, GUEST(const uint32_t, g->members)[i] + (uint32_t)offsetof(TreeNode, flags),
+                            sizeof(uint32_t));
+    return n;
+}
+
+/* 0x000CB2C0: is the object backed by something in the big sink object (the global at
+ * 0x002745B4, see animation.c)? Objects of kind 1 or 10 are looked up by their key (+0x04)
+ * among the sink's 256 keys (find_in_table_2c04), and answer whether the sink's slot for
+ * that index (the table at +0x3404) is set. A kind 7 object does the same when the object
+ * at +0x20 is of kind 1 or 10, but when its key is not found answers from its own +0x58.
+ * Any other kind says no. For kinds 1 and 10 a key that is not found is not checked: the
+ * slot before the table is read (kept). */
+#define SINK_GLOBAL_VA        0x002745B4u
+#define KIND_PLAIN_A          1u
+#define KIND_PLAIN_B          10u
+#define KIND_WRAPPED          7u
+
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t key;                /* +0x04 */
+    uint8_t  unknown_0x08[8];
+    uint32_t kind;               /* +0x10 */
+    uint8_t  unknown_0x14[0x0C];
+    uint32_t inner;              /* +0x20  KindedObject * */
+    uint8_t  unknown_0x24[0x34];
+    uint32_t backing;            /* +0x58 */
+} KindedObject;
+_Static_assert(offsetof(KindedObject, key) == 0x04, "KindedObject layout");
+_Static_assert(offsetof(KindedObject, kind) == 0x10, "KindedObject layout");
+_Static_assert(offsetof(KindedObject, inner) == 0x20, "KindedObject layout");
+_Static_assert(offsetof(KindedObject, backing) == 0x58, "KindedObject layout");
+
+/* the sink's slot table, with the dword before it (reached by an index of -1) */
+typedef struct {
+    uint8_t  unknown_0x00[0x3400];
+    uint32_t slot_with_minus_one[1 + 256];   /* [0] is the dword before slot 0 */
+} SinkSlots;
+_Static_assert(offsetof(SinkSlots, slot_with_minus_one) == 0x3400, "SinkSlots layout");
+
+static bool kind_is_plain(uint32_t kind) { return kind == KIND_PLAIN_A || kind == KIND_PLAIN_B; }
+
+static bool object_has_sink_slot(const KindedObject *o)
+{
+    const Table2C04 *sink = GUEST(const Table2C04, GUEST_U32(SINK_GLOBAL_VA));
+    bool wrapped = o->kind == KIND_WRAPPED;
+    int32_t index;
+
+    if (wrapped ? !kind_is_plain(GUEST(const KindedObject, o->inner)->kind) : !kind_is_plain(o->kind))
+        return false;
+    index = find_in_table_2c04(sink, o->key);
+    if (wrapped && index == -1)
+        return o->backing != 0;
+    return GUEST(const SinkSlots, GUEST_U32(SINK_GLOBAL_VA))->slot_with_minus_one[index + 1] != 0;
+}
+
+/* thiscall, no arguments; al = the answer (callers test al only; the rest of eax is the table
+ * index or the kind the original leaves behind) */
+void objects_glue_object_has_sink_slot(void)
+{
+    bool has = object_has_sink_slot(GUEST(const KindedObject, g_ecx));
+    g_eax = (g_eax & ~0xFFu) | (has ? 1u : 0u);
+    guest_return(0);
+}
+
+/* 0x000F2C30: collect the objects in a rectangle of a grid. The grid has a cell array (16-bit
+ * indices, row by row, 0xFFFF for an empty cell) and, per cell, a chain of links that hold
+ * an object each. The rectangle is [x0, x1) by [y0, y1) (cell coordinates at +0x24..+0x30).
+ * Every object met that does not yet carry flag 8 is appended to the output array, up to a
+ * capacity, and flagged, so each is collected once. The count is stored through the second
+ * argument; the walk stops where the output is full. The original keeps its column counter
+ * in that argument's stack slot (kept: the glue leaves the last one there). Returns whether
+ * the rectangle had any rows (and so used the counter). */
+#define OBJECT_COLLECTED_FLAG  0x08u
+#define GRID_CELL_EMPTY        0xFFFFu
+
+typedef struct {
+    uint16_t next;               /* +0x00  index of the next link in the cell, or 0xFFFF */
+    uint8_t  unknown_0x02[6];
+    uint32_t object;             /* +0x08  TreeNode * */
+} GridLink;
+_Static_assert(sizeof(GridLink) == 12, "GridLink size");
+_Static_assert(offsetof(GridLink, object) == 0x08, "GridLink layout");
+
+typedef struct {
+    uint32_t links;              /* +0x00  GridLink[] */
+    uint32_t cells;              /* +0x04  uint16_t[] */
+    int32_t  width;              /* +0x08  cells per row */
+    uint8_t  unknown_0x0C[0x18];
+    int32_t  x0;                 /* +0x24 */
+    int32_t  y0;                 /* +0x28 */
+    int32_t  x1;                 /* +0x2C */
+    int32_t  y1;                 /* +0x30 */
+} ObjectGrid;
+_Static_assert(offsetof(ObjectGrid, width) == 0x08, "ObjectGrid layout");
+_Static_assert(offsetof(ObjectGrid, x0) == 0x24, "ObjectGrid layout");
+_Static_assert(offsetof(ObjectGrid, y1) == 0x30, "ObjectGrid layout");
+
+/* false: the collection stopped because the output was full */
+static bool grid_cell_collect(const ObjectGrid *g, uint16_t first, uint32_t *objects, int32_t *count, int32_t capacity)
+{
+    uint16_t link_index = first;
+    do {
+        const GridLink *link = GUEST(const GridLink, g->links) + link_index;
+        TreeNode *object = GUEST(TreeNode, link->object);
+        link_index = link->next;
+        if (!(object->flags & OBJECT_COLLECTED_FLAG)) {
+            if (*count >= capacity)
+                return false;
+            objects[*count] = link->object;
+            object->flags |= OBJECT_COLLECTED_FLAG;
+            ++*count;
+        }
+    } while (link_index != GRID_CELL_EMPTY);
+    return true;
+}
+
+static bool grid_collect_objects(const ObjectGrid *g, uint32_t *objects, int32_t *count, int32_t capacity,
+                                 int32_t *column)
+{
+    *count = 0;
+    if (!(g->y0 < g->y1))
+        return false;
+    for (int32_t y = g->y0; y < g->y1; y++) {
+        int32_t x = g->x0;
+        *column = x;
+        while (x < g->x1) {
+            uint16_t cell = GUEST(const uint16_t, g->cells)[g->width * y + x];
+            if (cell != GRID_CELL_EMPTY && !grid_cell_collect(g, cell, objects, count, capacity))
+                return true;
+            x++;
+            *column = x;
+        }
+    }
+    return true;
+}
+
+/* thiscall, (output array, pointer to the count, capacity); ret 12. The result register is
+ * whatever the walk leaves in it and no caller reads it: not compared (the row is RET_VOID). */
+void objects_glue_grid_collect_objects(void)
+{
+    int32_t column = 0;
+    bool ran = grid_collect_objects(GUEST(const ObjectGrid, g_ecx), GUEST(uint32_t, guest_arg(0)),
+                                    GUEST(int32_t, guest_arg(1)), (int32_t)guest_arg(2), &column);
+    if (ran)
+        GUEST_U32(g_esp + 8u) = (uint32_t)column;
+    guest_return(12);
+}
+
+int objects_writes_grid_collect_objects(GuestRange *out, int max)
+{
+    const ObjectGrid *g = GUEST(const ObjectGrid, g_ecx);
+    uint32_t seen[READABLE_MAX_RANGES];
+    int found = 0, n = add_write_range(out, max, 0, guest_arg(1), sizeof(int32_t));
+    n = add_write_range(out, max, n, g_esp + 8u, sizeof(uint32_t));       /* the column counter's slot */
+    for (int32_t y = g->y0; y < g->y1 && n >= 0; y++)
+        for (int32_t x = g->x0; x < g->x1 && n >= 0; x++) {
+            uint16_t link_index = GUEST(const uint16_t, g->cells)[g->width * y + x];
+            while (link_index != GRID_CELL_EMPTY && found < (int32_t)guest_arg(2)) {
+                const GridLink *link = GUEST(const GridLink, g->links) + link_index;
+                bool known = (GUEST(const TreeNode, link->object)->flags & OBJECT_COLLECTED_FLAG) != 0;
+                for (int i = 0; i < found; i++)
+                    known = known || seen[i] == link->object;
+                if (!known) {
+                    if (found >= (int)(sizeof seen / sizeof seen[0]))
+                        return -1;
+                    seen[found++] = link->object;
+                }
+                link_index = link->next;
+            }
+        }
+    n = add_write_range(out, max, n, guest_arg(0), (uint32_t)found * (uint32_t)sizeof(uint32_t));
+    for (int i = 0; i < found && n >= 0; i++)
+        n = add_write_range(out, max, n, seen[i] + (uint32_t)offsetof(TreeNode, flags), sizeof(uint32_t));
+    return n;
+}
+
+/* 0x0012C630: is the flag byte of the object this one's source has attached set? (0x000BAF50's
+ * byte for the source at +0x20, tested for non-zero.) */
+static bool source_flag_set(const VectorUser *o)
+{
+    return attached_byte_29(GUEST(const HasAttachment, o->source)) != 0;
+}
+
+/* thiscall, no arguments; al = the answer. The original asks 0x000BAF50 to store the byte in a
+ * one-byte local of its own frame (the byte just below the return address) and that routine
+ * returns the local's address, which the rest of eax keeps: the glue sets it the same way. */
+void objects_glue_source_flag_set(void)
+{
+    uint32_t local_va = g_esp - 1u;
+    g_eax = (local_va & ~0xFFu) | (source_flag_set(GUEST(const VectorUser, g_ecx)) ? 1u : 0u);
+    guest_return(0);
+}
+
+/* 0x00106040: find an id in the two tables of this object's setup record. The first table
+ * holds big entries (0xF0 bytes) keyed by id; the second, small entries (0x44 bytes)
+ * keyed by id, each naming an entry of the first table by index. Writes the entry found in
+ * the first table to *wide_out and the entry found in the second to *narrow_out (both zero
+ * first), and says whether the id was found. A null id finds nothing. An id found in the
+ * first table leaves *narrow_out zero; one found in the second also gives *wide_out the
+ * entry its index names, when the index is not negative and the first table exists. */
+typedef struct { uint8_t unknown_0x00[4]; uint32_t id; uint8_t unknown_0x08[0xE8]; } WideEntry;
+typedef struct { uint32_t id; uint16_t unknown_0x04; int16_t wide_index; uint8_t unknown_0x08[0x3C]; } NarrowEntry;
+typedef struct { uint8_t unknown_0x00[0x48]; uint16_t count; uint8_t unknown_0x4A[2]; uint32_t entries_va; } WideTable;
+typedef struct { uint32_t entries_va; int32_t count; } NarrowTable;
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t narrow_table_va; uint32_t wide_table_va; } SetupRecord;
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t setup_va; } HasSetupRecord;
+_Static_assert(sizeof(WideEntry) == 0xF0, "WideEntry size");
+_Static_assert(sizeof(NarrowEntry) == 0x44, "NarrowEntry size");
+_Static_assert(offsetof(WideTable, entries_va) == 0x4C, "WideTable layout");
+_Static_assert(offsetof(SetupRecord, wide_table_va) == 0x28, "SetupRecord layout");
+_Static_assert(offsetof(HasSetupRecord, setup_va) == 0x28, "HasSetupRecord layout");
+
+static bool setup_find_id(const HasSetupRecord *o, uint32_t id, uint32_t *wide_out, uint32_t *narrow_out)
+{
+    const SetupRecord *setup = GUEST(const SetupRecord, o->setup_va);
+    const WideTable *wide = setup->wide_table_va ? GUEST(const WideTable, setup->wide_table_va) : NULL;
+    const NarrowTable *narrow = setup->narrow_table_va ? GUEST(const NarrowTable, setup->narrow_table_va) : NULL;
+
+    *wide_out = 0;
+    *narrow_out = 0;
+    if (id == 0)
+        return false;
+    for (int i = 0; wide && i < wide->count; i++) {
+        if (GUEST(const WideEntry, wide->entries_va)[i].id == id) {
+            *wide_out = wide->entries_va + (uint32_t)i * (uint32_t)sizeof(WideEntry);
+            return true;
+        }
+    }
+    for (int i = 0; narrow && i < narrow->count; i++) {
+        const NarrowEntry *e = &GUEST(const NarrowEntry, narrow->entries_va)[i];
+        if (e->id != id)
+            continue;
+        *narrow_out = narrow->entries_va + (uint32_t)i * (uint32_t)sizeof(NarrowEntry);
+        if (e->wide_index >= 0 && wide)
+            *wide_out = wide->entries_va + (uint32_t)(int32_t)e->wide_index * (uint32_t)sizeof(WideEntry);
+        return true;
+    }
+    return false;
+}
+
+/* thiscall, (id, wide_out, narrow_out); ret 12; al = found. The caller reads only al, so the
+ * result kind is RET_AL (the rest of eax is path-dependent residue of the table walk). */
+void objects_glue_setup_find_id(void)
+{
+    bool found = setup_find_id(GUEST(const HasSetupRecord, g_ecx), guest_arg(0),
+                               GUEST(uint32_t, guest_arg(1)), GUEST(uint32_t, guest_arg(2)));
+    g_eax = (g_eax & ~0xFFu) | (found ? 1u : 0u);
+    guest_return(12);
+}
+
+int objects_writes_setup_find_id(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(1), sizeof(uint32_t));
+    return add_write_range(out, max, n, guest_arg(2), sizeof(uint32_t));
+}
+
+/* ---------------------------------------------------------------- element lists of a source */
+
+/* 0x00108070 / 0x001080D0: how many elements a source has, and element `index` (the same
+ * lookup the tint routine above calls). A source (ecx) keeps its owner at +0 and a fallback
+ * store at +0x28. The owner has a selector (+0x18) and a store (+0x1C). When the selector
+ * (or the one it wraps, kind 7, at +0x20) is of kind 0, the elements are the owner store's:
+ * its list, or for a wrapped selector the list of the store it points to (+0x40). The list
+ * keeps the element array at +0x40 and the count at +0x44. Otherwise the fallback store's
+ * array (+0x84) and count (+0x88) are used; with no fallback the answer is 0. (The original
+ * tests the selector's kind a second time; it cannot differ.) */
+#define SELECTOR_KIND_WRAPPER 7u
+
+typedef struct { uint32_t owner; uint8_t unknown_0x04[0x24]; uint32_t fallback; } ElementSource;   /* +0x28 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t selector; uint32_t store; } ElementOwner;     /* +0x18 */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t kind; uint8_t unknown_0x14[0xC]; uint32_t wrapped; } ElementSelector;
+typedef struct { uint8_t unknown_0x00[0x40]; uint32_t elements; uint32_t count; } ElementList;       /* +0x40 */
+typedef struct { uint8_t unknown_0x00[0x84]; uint32_t elements; uint32_t count; } FallbackElements;   /* +0x84 */
+_Static_assert(offsetof(ElementSource, fallback) == 0x28, "ElementSource layout");
+_Static_assert(offsetof(ElementOwner, store) == 0x1C, "ElementOwner layout");
+_Static_assert(offsetof(ElementSelector, wrapped) == 0x20, "ElementSelector layout");
+_Static_assert(offsetof(ElementList, count) == 0x44, "ElementList layout");
+_Static_assert(offsetof(FallbackElements, count) == 0x88, "FallbackElements layout");
+
+/* Where the source's element array pointer and count live, as guest addresses; false when
+ * it has none. */
+static bool source_element_fields(uint32_t source_va, uint32_t *elements_slot, uint32_t *count_slot)
+{
+    const ElementSource *source = GUEST(const ElementSource, source_va);
+    const ElementOwner *owner = GUEST(const ElementOwner, source->owner);
+
+    if (owner->selector) {
+        const ElementSelector *selector = GUEST(const ElementSelector, owner->selector);
+        const ElementSelector *inner = selector;
+        if (selector->kind == SELECTOR_KIND_WRAPPER)
+            inner = GUEST(const ElementSelector, selector->wrapped);
+        if (inner && inner->kind == 0) {
+            uint32_t list_va = owner->store;
+            if (selector->kind == SELECTOR_KIND_WRAPPER)
+                list_va = GUEST(const ElementList, owner->store)->elements;
+            *elements_slot = list_va + (uint32_t)offsetof(ElementList, elements);
+            *count_slot = list_va + (uint32_t)offsetof(ElementList, count);
+            return true;
+        }
+    }
+    if (!source->fallback)
+        return false;
+    *elements_slot = source->fallback + (uint32_t)offsetof(FallbackElements, elements);
+    *count_slot = source->fallback + (uint32_t)offsetof(FallbackElements, count);
+    return true;
+}
+
+static uint32_t source_element_count(uint32_t source_va)
+{
+    uint32_t elements_slot, count_slot;
+    if (!source_element_fields(source_va, &elements_slot, &count_slot))
+        return 0;
+    return GUEST_U32(count_slot);
+}
+
+static uint32_t source_element_at(uint32_t source_va, uint32_t index)
+{
+    uint32_t elements_slot, count_slot;
+    if (!source_element_fields(source_va, &elements_slot, &count_slot))
+        return 0;
+    return GUEST_U32(GUEST_U32(elements_slot) + index * (uint32_t)sizeof(uint32_t));
+}
+
+/* thiscall, no arguments; eax = the count */
+void objects_glue_source_element_count(void)
+{
+    g_eax = source_element_count(g_ecx);
+    guest_return(0);
+}
+
+/* thiscall, (index); ret 4; eax = the element */
+void objects_glue_source_element_at(void)
+{
+    g_eax = source_element_at(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* ---------------------------------------------------------------- moving a group */
+
+/* 0x0011AB50: place a group of objects: store a position (3 words, argument 0) at +0xE0 and
+ * an orientation (4 words, argument 1) at +0xEC, mark the group changed (flags +0x110 |= 3),
+ * and give the same position (+0x40) and orientation (+0x60) to every object of every list
+ * of the group. The group keeps its lists as an array (+0xD0, count at +0xC8); a list keeps
+ * the head of its nodes (+0x1C) and a walk cursor (+0x20) that ends at 0. A node is {object,
+ * next}; an object that is 0 is skipped. Returns the number of lists. */
+typedef struct { float x, y, z, w; } Orientation4;
+typedef struct { uint32_t object; uint32_t next; } ObjectNode;
+
+typedef struct {
+    uint8_t      unknown_0x00[0x40];
+    Vec3         position;       /* +0x40 */
+    uint8_t      unknown_0x4C[0x14];
+    Orientation4 orientation;    /* +0x60 */
+} PlacedObject;
+_Static_assert(offsetof(PlacedObject, orientation) == 0x60, "PlacedObject layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t head;               /* +0x1C */
+    uint32_t cursor;             /* +0x20 */
+} ObjectList;
+_Static_assert(offsetof(ObjectList, cursor) == 0x20, "ObjectList layout");
+
+typedef struct {
+    uint8_t      unknown_0x00[0xC8];
+    int32_t      list_count;     /* +0xC8 */
+    uint8_t      unknown_0xCC[4];
+    uint32_t     lists;          /* +0xD0  -> uint32_t[list_count], each an ObjectList */
+    uint8_t      unknown_0xD4[0xC];
+    Vec3         position;       /* +0xE0 */
+    Orientation4 orientation;    /* +0xEC */
+    uint8_t      unknown_0xFC[0x14];
+    uint32_t     flags;          /* +0x110 */
+} ObjectGroup;
+_Static_assert(offsetof(ObjectGroup, lists) == 0xD0, "ObjectGroup layout");
+_Static_assert(offsetof(ObjectGroup, orientation) == 0xEC, "ObjectGroup layout");
+_Static_assert(offsetof(ObjectGroup, flags) == 0x110, "ObjectGroup layout");
+
+#define GROUP_PLACED_FLAGS 3u
+
+static uint32_t object_group_place(ObjectGroup *group, const Vec3 *position, const Orientation4 *orientation)
+{
+    group->position = *position;
+    group->orientation = *orientation;
+    group->flags |= GROUP_PLACED_FLAGS;
+    for (int32_t i = 0; i < group->list_count; i++) {
+        ObjectList *list = GUEST(ObjectList, GUEST(const uint32_t, group->lists)[i]);
+        list->cursor = list->head;
+        while (list->cursor) {
+            const ObjectNode *node = GUEST(const ObjectNode, list->cursor);
+            if (node->object) {
+                PlacedObject *object = GUEST(PlacedObject, node->object);
+                object->position = *position;
+                object->orientation = *orientation;
+            }
+            list->cursor = GUEST(const ObjectNode, list->cursor)->next;
+        }
+    }
+    return (uint32_t)group->list_count;
+}
+
+/* thiscall, (position, orientation); ret 8; eax = the list count */
+void objects_glue_object_group_place(void)
+{
+    g_eax = object_group_place(GUEST(ObjectGroup, g_ecx), GUEST(const Vec3, guest_arg(0)),
+                               GUEST(const Orientation4, guest_arg(1)));
+    guest_return(8);
+}
+
+int objects_writes_object_group_place(GuestRange *out, int max)
+{
+    const ObjectGroup *group = GUEST(const ObjectGroup, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ObjectGroup, position),
+                            sizeof group->position + sizeof group->orientation);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ObjectGroup, flags), sizeof group->flags);
+    for (int32_t i = 0; i < group->list_count && n >= 0; i++) {
+        uint32_t list_va = GUEST(const uint32_t, group->lists)[i];
+        const ObjectList *list = GUEST(const ObjectList, list_va);
+        uint32_t node_va = list->head;
+        n = add_write_range(out, max, n, list_va + (uint32_t)offsetof(ObjectList, cursor), sizeof(uint32_t));
+        while (node_va && n >= 0) {
+            const ObjectNode *node = GUEST(const ObjectNode, node_va);
+            if (node->object) {
+                n = add_write_range(out, max, n, node->object + (uint32_t)offsetof(PlacedObject, position),
+                                    sizeof(Vec3));
+                n = add_write_range(out, max, n, node->object + (uint32_t)offsetof(PlacedObject, orientation),
+                                    sizeof(Orientation4));
+            }
+            node_va = node->next;
+        }
+    }
+    return n;
+}
+
+/* 0x001047C0: place the object a handle holds (0x0011BDC0, not readable yet): the object
+ * keeps the position at +0x68, the orientation at +0x58 and a flag word (the third
+ * argument) at +0xB0, marks itself changed (+0xA8 bit 6) and, when it belongs to a group
+ * (+0xA0), places the whole group there (object_group_place). A handle holding nothing
+ * does nothing. */
+#define PLACE_OBJECT_VA 0x0011BDC0u   /* thiscall (position, orientation, flag) */
+
+typedef struct { uint32_t object; } ObjectHandle;
+typedef struct {
+    uint8_t      unknown_0x00[0x58];
+    Orientation4 orientation;    /* +0x58 */
+    Vec3         position;       /* +0x68 */
+    uint8_t      unknown_0x74[0x2C];
+    uint32_t     group;          /* +0xA0 */
+    uint32_t     unknown_0xA4;
+    uint32_t     flags;          /* +0xA8 */
+    uint32_t     unknown_0xAC;
+    uint32_t     flag;           /* +0xB0 */
+} HandledObject;
+_Static_assert(offsetof(HandledObject, orientation) == 0x58, "HandledObject layout");
+_Static_assert(offsetof(HandledObject, group) == 0xA0, "HandledObject layout");
+_Static_assert(offsetof(HandledObject, flag) == 0xB0, "HandledObject layout");
+
+static void handle_place_object(uint32_t handle, uint32_t position, uint32_t orientation, uint32_t flag)
+{
+    const uint32_t object = GUEST(const ObjectHandle, handle)->object;
+    const uint32_t args[3] = { position, orientation, flag };
+    if (object)
+        guest_thiscall(PLACE_OBJECT_VA, object, 3, args);
+}
+
+/* thiscall, (position, orientation, flag); ret 12; eax is what the callee leaves */
+void objects_glue_handle_place_object(void)
+{
+    handle_place_object(g_ecx, guest_arg(0), guest_arg(1), guest_arg(2));
+    guest_return(12);
+}
+
+/* what object_group_place changes, as ranges: the group's placement and flags, each list's
+ * cursor and every listed object's position and orientation (walked from the entry state) */
+static int group_place_ranges(GuestRange *out, int max, int n, uint32_t group_va)
+{
+    const ObjectGroup *group = GUEST(const ObjectGroup, group_va);
+    n = add_write_range(out, max, n, group_va + (uint32_t)offsetof(ObjectGroup, position),
+                        sizeof group->position + sizeof group->orientation);
+    n = add_write_range(out, max, n, group_va + (uint32_t)offsetof(ObjectGroup, flags), sizeof group->flags);
+    for (int32_t i = 0; i < group->list_count && n >= 0; i++) {
+        uint32_t list_va = GUEST(const uint32_t, group->lists)[i];
+        n = add_write_range(out, max, n, list_va + (uint32_t)offsetof(ObjectList, cursor), sizeof(uint32_t));
+        for (uint32_t node_va = GUEST(const ObjectList, list_va)->head; node_va && n >= 0;
+             node_va = GUEST(const ObjectNode, node_va)->next) {
+            uint32_t object = GUEST(const ObjectNode, node_va)->object;
+            if (object) {
+                n = add_write_range(out, max, n, object + (uint32_t)offsetof(PlacedObject, position), sizeof(Vec3));
+                n = add_write_range(out, max, n, object + (uint32_t)offsetof(PlacedObject, orientation),
+                                    sizeof(Orientation4));
+            }
+        }
+    }
+    return n;
+}
+
+int objects_writes_handle_place_object(GuestRange *out, int max)
+{
+    const uint32_t object_va = GUEST(const ObjectHandle, g_ecx)->object;
+    if (!object_va)
+        return 0;
+    const HandledObject *object = GUEST(const HandledObject, object_va);
+    int n = add_write_range(out, max, 0, object_va + (uint32_t)offsetof(HandledObject, orientation),
+                            sizeof object->orientation + sizeof object->position);
+    n = add_write_range(out, max, n, object_va + (uint32_t)offsetof(HandledObject, flags), sizeof(uint32_t));
+    n = add_write_range(out, max, n, object_va + (uint32_t)offsetof(HandledObject, flag), sizeof(uint32_t));
+    return object->group ? group_place_ranges(out, max, n, object->group) : n;
+}
+
+/* 0x00102FE0: squeeze an interval against the active objects in a list. The interval
+ * starts as [start, start + length) of this object; each active object whose span overlaps
+ * the query range (arguments 0 and 1, floats) pulls the end in that faces it: below its
+ * midpoint the top edge comes down to the object's start less a margin; otherwise the
+ * bottom edge goes up past the object's far end plus a margin. The two edges are written
+ * through arguments 2 (bottom) and 3 (top). */
+typedef struct {
+    uint8_t  unknown_0x00[0x44];
+    uint32_t links;              /* +0x44  list head: the first link's address */
+    uint8_t  unknown_0x48[0x20];
+    float    length;             /* +0x68 */
+    uint8_t  unknown_0x6C[0x0C];
+    float    start;              /* +0x78 */
+    uint8_t  unknown_0x7C[0x68];
+    float    margin_low;         /* +0xE4 */
+    float    margin_high;        /* +0xE8 */
+} IntervalSubject;
+typedef struct { uint32_t next; uint32_t unknown_0x04; uint32_t object; } IntervalLink;
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint8_t  active;             /* +0x04 */
+    uint8_t  unknown_0x05[0x63];
+    float    length;             /* +0x68 */
+    float    reach;              /* +0x6C */
+    uint8_t  unknown_0x70[8];
+    float    start;              /* +0x78 */
+    float    bound;              /* +0x7C */
+} IntervalTarget;
+_Static_assert(offsetof(IntervalSubject, links) == 0x44, "IntervalSubject layout");
+_Static_assert(offsetof(IntervalSubject, length) == 0x68, "IntervalSubject layout");
+_Static_assert(offsetof(IntervalSubject, start) == 0x78, "IntervalSubject layout");
+_Static_assert(offsetof(IntervalSubject, margin_low) == 0xE4, "IntervalSubject layout");
+_Static_assert(offsetof(IntervalSubject, margin_high) == 0xE8, "IntervalSubject layout");
+_Static_assert(offsetof(IntervalTarget, active) == 0x04, "IntervalTarget layout");
+_Static_assert(offsetof(IntervalTarget, length) == 0x68, "IntervalTarget layout");
+_Static_assert(offsetof(IntervalTarget, start) == 0x78, "IntervalTarget layout");
+_Static_assert(offsetof(IntervalTarget, bound) == 0x7C, "IntervalTarget layout");
+
+/* Returns whether the list had any link, and the last link's object in *last_object. */
+static bool interval_squeeze(uint32_t self, float range_low, float range_high,
+                             float *bottom, float *top, uint32_t *last_object)
+{
+    const IntervalSubject *s = GUEST(const IntervalSubject, self);
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    uint32_t head = self + (uint32_t)offsetof(IntervalSubject, links);
+    uint32_t link = GUEST(const IntervalLink, head)->next;
+    bool any = false;
+
+    *bottom = s->start;
+    *top = s->start + s->length;
+    for (; link != head; link = GUEST(const IntervalLink, link)->next) {
+        const IntervalTarget *t = GUEST(const IntervalTarget, GUEST(const IntervalLink, link)->object);
+        float target_mid, subject_mid;
+
+        *last_object = GUEST(const IntervalLink, link)->object;
+        any = true;
+        if (!t->active)
+            continue;
+        if (!(t->reach + s->margin_high + t->bound > range_low))      /* NaN skips */
+            continue;
+        if (!(range_high > t->bound - s->margin_high))
+            continue;
+        target_mid = t->length * half + t->start;
+        subject_mid = s->length * half + s->start;
+        if (target_mid >= subject_mid) {
+            if (*top > t->start)
+                *top = t->start - s->margin_low;
+        } else {
+            if (t->length + t->start > *bottom)
+                *bottom = s->margin_low + t->length + t->start;
+        }
+    }
+    return any;
+}
+
+/* thiscall, (float, float, float *bottom, float *top); ret 16. eax is the last link's
+ * object when the list had one, else what the caller had. */
+void objects_glue_interval_squeeze(void)
+{
+    uint32_t last_object = 0;
+    float range_low, range_high;
+    uint32_t bits_low = guest_arg(0), bits_high = guest_arg(1);
+
+    memcpy(&range_low, &bits_low, sizeof range_low);
+    memcpy(&range_high, &bits_high, sizeof range_high);
+    if (interval_squeeze(g_ecx, range_low, range_high, GUEST(float, guest_arg(2)),
+                         GUEST(float, guest_arg(3)), &last_object))
+        g_eax = last_object;
+    guest_return(16);
+}
+
+int objects_writes_interval_squeeze(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(2), sizeof(float));
+    return add_write_range(out, max, n, guest_arg(3), sizeof(float));
+}
+
+/* 0x000D03C0: take a free object out of the pool the manager keeps -- the one for
+ * messages flagged in bit 1 of the byte at +0x0A of the argument, else the plain one --
+ * and construct it (0x000D23E0) over the argument. A pool with nothing in it hands out
+ * nothing. Returns the constructed object, or 0. */
+#define POOL_PLAIN_MAX   0x200
+#define POOL_FLAGGED_MAX 0x20
+#define POOL_OBJECT_SIZE 0x64   /* what 0x000D23E0 (and the base constructor under it) writes */
+#define POOL_OBJECT_CONSTRUCT_VA 0x000D23E0u
+
+typedef struct { uint8_t unknown_0x00[0x0A]; uint8_t flags; } PoolRequest;
+_Static_assert(offsetof(PoolRequest, flags) == 0x0A, "PoolRequest layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x54];
+    uint32_t plain[POOL_PLAIN_MAX];       /* +0x054  free objects, last one on top */
+    uint16_t plain_count;                 /* +0x854 */
+    uint8_t  unknown_0x856[2];
+    uint32_t flagged[POOL_FLAGGED_MAX];   /* +0x858 */
+    uint16_t flagged_count;               /* +0x8D8 */
+} ObjectPool;
+_Static_assert(offsetof(ObjectPool, plain_count) == 0x854, "ObjectPool layout");
+_Static_assert(offsetof(ObjectPool, flagged) == 0x858, "ObjectPool layout");
+_Static_assert(offsetof(ObjectPool, flagged_count) == 0x8D8, "ObjectPool layout");
+
+/* The free object the pool gives for this request, popping it; 0 when none. The
+ * index is read as a signed 16-bit value (kept). */
+static uint32_t object_pool_take(ObjectPool *pool, const PoolRequest *request)
+{
+    uint16_t *count;
+    uint32_t *objects;
+    if ((request->flags >> 1) & 1) {
+        count = &pool->flagged_count;
+        objects = pool->flagged;
+    } else {
+        count = &pool->plain_count;
+        objects = pool->plain;
+    }
+    if (*count == 0)
+        return 0;
+    (*count)--;
+    return objects[(int16_t)*count];
+}
+
+void objects_glue_object_pool_construct(void)
+{
+    uint32_t pool = g_ecx;
+    uint32_t request = guest_arg(0);
+    uint32_t object = object_pool_take(GUEST(ObjectPool, pool), GUEST(const PoolRequest, request));
+    if (object) {
+        uint32_t args[1] = { request };
+        g_eax = guest_thiscall(POOL_OBJECT_CONSTRUCT_VA, object, 1, args);
+    } else {
+        g_eax = 0;
+    }
+    guest_return(4);
+}
+
+/* What taking an object from the pool for `request` writes: the pool's count and the
+ * object, from n on. */
+static int object_pool_construct_ranges(GuestRange *out, int max, int n, uint32_t pool_va,
+                                        uint32_t request_va)
+{
+    const ObjectPool *pool = GUEST(const ObjectPool, pool_va);
+    const PoolRequest *request = GUEST(const PoolRequest, request_va);
+    bool flagged = (request->flags >> 1) & 1;
+    uint16_t count = flagged ? pool->flagged_count : pool->plain_count;
+    uint32_t object = flagged ? pool->flagged[(int16_t)(count - 1)] : pool->plain[(int16_t)(count - 1)];
+
+    n = add_write_range(out, max, n, pool_va + (flagged ? offsetof(ObjectPool, flagged_count)
+                                                        : offsetof(ObjectPool, plain_count)),
+                        sizeof(uint16_t));
+    if (count != 0 && object)
+        n = add_write_range(out, max, n, object, POOL_OBJECT_SIZE);
+    return n;
+}
+
+int objects_writes_object_pool_construct(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));   /* the argument slot */
+    return object_pool_construct_ranges(out, max, n, g_ecx, guest_arg(0));
+}
+
+/* 0x000CFC00: make sure the slot holds an object for `request`, and set it up.
+ * A held object is let go first when `replace` is set or the request's key differs from
+ * its definition's (a held object already flagged in bit 9 is kept); a let-go object is
+ * marked released (flags bit 2, bit 8 cleared) when `replace` is set or its definition
+ * says so (bit 0 of the definition's flags). With no object held, one is taken from the
+ * pool (0x000D03C0) and starts in mode 1; no object to be had returns false. The object is
+ * then given to the slot (0x000CFE50), flagged when the request's bit 3 is set, which
+ * also tells the object manager's current object about the request (0x000D2200).
+ * Returns whether the slot holds an object. */
+#define POOL_CONSTRUCT_VA       0x000D03C0u   /* thiscall (request): see object_pool_construct */
+#define OBJECT_POOL_GLOBAL_VA   0x0024B87Cu   /* the global holding the pool manager */
+#define SLOT_GIVE_OBJECT_VA     0x000CFE50u   /* thiscall (slot, flagged) */
+#define MANAGER_NOTE_REQUEST_VA 0x000D2200u   /* thiscall (request, slot) */
+#define HELD_FLAG_PINNED        0x0200u
+#define HELD_FLAGS_RELEASED_SET 0x0004u
+#define HELD_FLAGS_RELEASED_CLEAR 0x0100u
+
+typedef struct { uint8_t unknown_0x00[0x0A]; uint8_t flags; uint8_t unknown_0x0B[5]; uint32_t key; } SlotRequest;
+typedef struct { uint32_t unknown_0x00; uint32_t object; } ActiveSlot;
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    float    unknown_0x1C;       /* +0x1C  a caller-supplied value; meaning unknown */
+    uint8_t  unknown_0x20[0x1C];
+    uint32_t slot;               /* +0x3C */
+    uint32_t definition;         /* +0x40  a SlotRequest-shaped record */
+    uint16_t mode;               /* +0x44 */
+    uint16_t flags;              /* +0x46 */
+} SlotObject;
+_Static_assert(offsetof(SlotRequest, key) == 0x10, "SlotRequest layout");
+_Static_assert(offsetof(SlotObject, unknown_0x1C) == 0x1C, "SlotObject layout");
+_Static_assert(offsetof(SlotObject, slot) == 0x3C, "SlotObject layout");
+_Static_assert(offsetof(SlotObject, flags) == 0x46, "SlotObject layout");
+
+#define OBJECT_MANAGER_CALL_VA 0x000D0A90u   /* object_manager: mov eax, [0x2789A8] */
+
+static bool active_slot_claim(uint32_t slot_va, uint32_t request_va, bool replace)
+{
+    ActiveSlot *slot = GUEST(ActiveSlot, slot_va);
+    const SlotRequest *request = GUEST(const SlotRequest, request_va);
+
+    if (slot->object) {
+        SlotObject *held = GUEST(SlotObject, slot->object);
+        const SlotRequest *definition = GUEST(const SlotRequest, held->definition);
+        if (!(held->flags & HELD_FLAG_PINNED) && (replace || request->key != definition->key)) {
+            if (replace || (definition->flags & 1))
+                held->flags = (held->flags & ~HELD_FLAGS_RELEASED_CLEAR) | HELD_FLAGS_RELEASED_SET;
+            held->slot = 0;
+            slot->object = 0;
+        }
+    }
+    if (!slot->object) {
+        slot->object = guest_thiscall(POOL_CONSTRUCT_VA, GUEST_U32(OBJECT_POOL_GLOBAL_VA), 1, &request_va);
+        if (!slot->object)
+            return false;
+        GUEST(SlotObject, slot->object)->mode = 1;
+    }
+    const bool flagged = (request->flags >> 3) & 1;
+    const uint32_t give[2] = { slot_va, flagged };
+    guest_thiscall(SLOT_GIVE_OBJECT_VA, slot->object, 2, give);
+    if (flagged) {
+        const uint32_t note[2] = { request_va, slot_va };
+        /* through the guest, not object_manager(): its eax (the manager) is what the
+         * caller sees above al when the note returns without changing eax */
+        const uint32_t manager = guest_thiscall(OBJECT_MANAGER_CALL_VA, 0, 0, NULL);   /* reads no ecx */
+        guest_thiscall(MANAGER_NOTE_REQUEST_VA, manager, 2, note);
+    }
+    return true;
+}
+
+/* thiscall, two arguments (request, replace byte); ret 8; al = success, the rest of eax
+ * as the last call left it */
+void objects_glue_active_slot_claim(void)
+{
+    const uint32_t slot = g_ecx, request = guest_arg(0);
+    const bool replace = (guest_arg(1) & 0xFFu) != 0;
+    const bool ok = active_slot_claim(slot, request, replace);
+    g_eax = (g_eax & ~0xFFu) | (ok ? 1u : 0u);
+    guest_return(8);
+}
+
+int objects_writes_active_slot_claim(GuestRange *out, int max)
+{
+    const ActiveSlot *slot = GUEST(const ActiveSlot, g_ecx);
+    const SlotRequest *request = GUEST(const SlotRequest, guest_arg(0));
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ActiveSlot, object), sizeof(uint32_t));
+
+    if (slot->object)           /* let go, or kept and given to the slot again */
+        n = add_write_range(out, max, n, slot->object + (uint32_t)offsetof(SlotObject, slot),
+                            0x18u);
+    n = object_pool_construct_ranges(out, max, n, GUEST_U32(OBJECT_POOL_GLOBAL_VA), guest_arg(0));
+    if ((request->flags >> 3) & 1) {
+        const uint32_t manager = object_manager();
+        const uint32_t current = GUEST_U32(manager);
+        n = add_write_range(out, max, n, manager, 0x10u);   /* current, +8 slot, +0xC request */
+        if (current && GUEST_U32(current + 4u))
+            n = add_write_range(out, max, n, GUEST_U32(current + 4u) + (uint32_t)offsetof(SlotObject, flags),
+                                sizeof(uint16_t));
+    }
+    return n;
+}
+
+/* 0x000D3AA0: start the waiting request once its delay is over. While the current slot
+ * holds no object and there is a request, the waited time grows by dt; when it reaches the
+ * delay the slot claims an object for the request (0x000CFC00, replacing) and the waited
+ * time goes back to 0. A NaN never reaches the delay. */
+typedef struct {
+    uint8_t    unknown_0x000[0x9DC];
+    uint32_t   request;          /* +0x9DC  SlotRequest *, may be 0 */
+    float      waited;           /* +0x9E0  seconds */
+    float      delay;            /* +0x9E4 */
+    uint8_t    current;          /* +0x9E8  index of the slot in use */
+    uint8_t    unknown_0x9E9[3];
+    ActiveSlot slots[];          /* +0x9EC */
+} DelayedRequest;
+_Static_assert(offsetof(DelayedRequest, request) == 0x9DC, "DelayedRequest layout");
+_Static_assert(offsetof(DelayedRequest, current) == 0x9E8, "DelayedRequest layout");
+_Static_assert(offsetof(DelayedRequest, slots) == 0x9EC, "DelayedRequest layout");
+
+/* the guest address of the slot in use */
+static uint32_t delayed_request_slot(uint32_t self)
+{
+    return self + (uint32_t)offsetof(DelayedRequest, slots)
+           + GUEST(const DelayedRequest, self)->current * (uint32_t)sizeof(ActiveSlot);
+}
+
+static void delayed_request_update(uint32_t self, float dt)
+{
+    DelayedRequest *d = GUEST(DelayedRequest, self);
+    const uint32_t slot = delayed_request_slot(self);
+
+    if (GUEST(const ActiveSlot, slot)->object || !d->request)
+        return;
+    d->waited = d->waited + dt;
+    if (!(d->waited >= d->delay))
+        return;
+    active_slot_claim(slot, d->request, true);
+    d->waited = 0.0f;
+}
+
+/* thiscall, one argument (a float passed as its bits); ret 4; the caller ignores eax */
+void objects_glue_delayed_request_update(void)
+{
+    delayed_request_update(g_ecx, *GUEST(const float, g_esp + 4u));
+    guest_return(4);
+}
+
+/* What active_slot_claim writes for a slot that holds no object: the slot, the pool's count
+ * and the object taken from it, and for a flagged request the object manager and the flags
+ * of its current slot's object. */
+static int empty_slot_claim_ranges(GuestRange *out, int max, int n, uint32_t slot, uint32_t request)
+{
+    n = add_write_range(out, max, n, slot + (uint32_t)offsetof(ActiveSlot, object), sizeof(uint32_t));
+    n = object_pool_construct_ranges(out, max, n, GUEST_U32(OBJECT_POOL_GLOBAL_VA), request);
+    if ((GUEST(const SlotRequest, request)->flags >> 3) & 1) {
+        const uint32_t manager = object_manager();
+        const uint32_t current = GUEST_U32(manager);
+        const uint32_t object = current ? GUEST(const ActiveSlot, current)->object : 0;
+        n = add_write_range(out, max, n, manager, 0x10u);
+        if (object)
+            n = add_write_range(out, max, n, object + (uint32_t)offsetof(SlotObject, flags), sizeof(uint16_t));
+    }
+    return n;
+}
+
+int objects_writes_delayed_request_update(GuestRange *out, int max)
+{
+    const DelayedRequest *d = GUEST(const DelayedRequest, g_ecx);
+    const uint32_t slot = delayed_request_slot(g_ecx);
+    const float dt = *GUEST(const float, g_esp + 4u);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(DelayedRequest, waited), sizeof(float));
+
+    if (!GUEST(const ActiveSlot, slot)->object && d->request && d->waited + dt >= d->delay)
+        n = empty_slot_claim_ranges(out, max, n, slot, d->request);
+    return n;
+}
+
+/* 0x000D2280: let the waiting slot take over when the object manager's current slot has
+ * nothing to show. While the current slot holds an object nothing changes. Otherwise the
+ * waiting slot (if any) becomes the current one, takes its own object again (0x000CFCD0)
+ * when it holds one, and its request becomes the current request. */
+#define SLOT_CLAIM_OBJECT_VA 0x000CFCD0u   /* thiscall (request, 1); both arguments unused */
+
+typedef struct {
+    uint32_t current;            /* +0x00  ActiveSlot *, may be 0 */
+    uint32_t current_request;    /* +0x04 */
+    uint32_t waiting;            /* +0x08  ActiveSlot *, may be 0 */
+    uint32_t waiting_request;    /* +0x0C */
+} SlotHandover;
+_Static_assert(sizeof(SlotHandover) == 0x10, "SlotHandover layout");
+
+static void slot_handover_update(SlotHandover *h)
+{
+    if (h->current && GUEST(const ActiveSlot, h->current)->object)
+        return;
+    const uint32_t next = h->waiting;
+    h->current = next;
+    if (!next)
+        return;
+    if (GUEST(const ActiveSlot, next)->object) {
+        const uint32_t args[2] = { h->waiting_request, 1u };
+        guest_thiscall(SLOT_CLAIM_OBJECT_VA, next, 2, args);
+    }
+    h->current_request = h->waiting_request;
+    h->waiting = 0;
+}
+
+/* thiscall, one argument (not read); ret 4; the caller ignores eax */
+void objects_glue_slot_handover_update(void)
+{
+    slot_handover_update(GUEST(SlotHandover, g_ecx));
+    guest_return(4);
+}
+
+int objects_writes_slot_handover_update(GuestRange *out, int max)
+{
+    const SlotHandover *h = GUEST(const SlotHandover, g_ecx);
+    const bool busy = h->current && GUEST(const ActiveSlot, h->current)->object;
+    const uint32_t object = !busy && h->waiting ? GUEST(const ActiveSlot, h->waiting)->object : 0;
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(SlotHandover));
+    if (object)                  /* its slot, flags and the float at +0x50 */
+        n = add_write_range(out, max, n, object + (uint32_t)offsetof(SlotObject, slot), 0x18u);
+    return n;
+}
+
+/* 0x000D19D0: take an object for `request` from the pool and start it up: mode 1,
+ * given to no slot and not held (0x000CFE50 with a null slot), flag bit 2 set, and
+ * the caller's float kept at +0x1C. The callers all pass the global pool; an empty
+ * pool yields no object and nothing else happens. */
+static uint32_t pool_object_spawn(uint32_t pool_va, uint32_t request_va, float value)
+{
+    const uint32_t take[1] = { request_va };
+    const uint32_t obj = guest_thiscall(POOL_CONSTRUCT_VA, pool_va, 1, take);
+    if (!obj)
+        return 0;                       /* the pool's own zero */
+    SlotObject *o = GUEST(SlotObject, obj);
+    o->mode = 1;
+    const uint32_t give[2] = { 0, 0 };
+    const uint32_t given = guest_thiscall(SLOT_GIVE_OBJECT_VA, obj, 2, give);
+    o->flags = (uint16_t)((o->flags & 0xFF00u) | ((o->flags | 2u) & 0xFFu));  /* byte-wide or (kept) */
+    o->unknown_0x1C = value;
+    return given;
+}
+
+/* thiscall (pool), two stack arguments (request, float by value); ret 8; eax */
+void objects_glue_pool_object_spawn(void)
+{
+    const uint32_t pool = g_ecx;        /* the calls out clobber ecx */
+    const uint32_t request = guest_arg(0);
+    uint32_t bits = guest_arg(1);
+    float value;
+    memcpy(&value, &bits, sizeof value);
+    g_eax = pool_object_spawn(pool, request, value);
+    guest_return(8);
+}
+
+int objects_writes_pool_object_spawn(GuestRange *out, int max)
+{
+    /* the pool's counters and, when one is to be had, the whole new object: every
+     * byte this routine and its callees touch sits inside those */
+    return object_pool_construct_ranges(out, max, 0, g_ecx, guest_arg(0));
+}
+
+/* 0x000DBCE0: constructor of the large system object whose vtable is 0x233BC4
+ * (three base vtables at +0x00/+0x04/+0x08; the class is not identified yet).
+ * It keeps the constructor's request (+0x0C), option byte (+0x18) and third
+ * argument (+0x1C), clears its counters, points four embedded list heads at
+ * their own storage, and starts several sentinels at -1 / -2. The flags byte
+ * at +0x19 is read from the memory being overwritten: its top five bits
+ * survive (kept). The first writes of the original to +0x04/+0x08 are
+ * overwritten before anything reads them and are not reproduced. */
+typedef struct {
+    uint32_t vtable;             /* +0x00 := 0x233BC4 */
+    uint32_t base_vtable_0x04;   /* +0x04 := 0x233BC0 */
+    uint32_t base_vtable_0x08;   /* +0x08 := 0x233BBC */
+    uint32_t request;            /* +0x0C  first argument */
+    uint32_t zero_0x10;          /* +0x10 := 0 */
+    uint32_t minus1_0x14;        /* +0x14 := -1 */
+    uint8_t  option;             /* +0x18  second argument (byte) */
+    uint8_t  flags_0x19;         /* +0x19 := (old & 0xF9) | 1 (kept) */
+    uint8_t  unknown_0x1A[2];
+    uint32_t third;              /* +0x1C  third argument */
+    uint32_t zero_0x20[16];      /* +0x20..0x5C := 0 */
+    uint32_t minus1_0x60[3];     /* +0x60..0x68 := -1 */
+    uint8_t  list_0x6C[0x9C];    /* head storage listed at +0x108 */
+    uint32_t list_head_0x108;    /* +0x108 := &list_0x6C */
+    uint8_t  list_0x10C[0x248];  /* head storage listed at +0x354 */
+    uint32_t list_head_0x354;    /* +0x354 := &list_0x10C */
+    uint32_t zero_0x358;         /* +0x358 := 0 */
+    uint8_t  list_0x35C[0x94];   /* head storage listed at +0x3F0 */
+    uint32_t list_head_0x3F0;    /* +0x3F0 := &list_0x35C */
+    uint32_t zero_0x3F4;         /* +0x3F4 := 0 */
+    uint8_t  list_0x3F8[0xBC];   /* head storage listed at +0x4B4 */
+    uint32_t list_head_0x4B4;    /* +0x4B4 := &list_0x3F8 */
+    uint32_t zero_0x4B8[8];      /* +0x4B8..0x4D4 := 0 */
+    uint8_t  zero_0x4D8;         /* +0x4D8 := 0 */
+    uint8_t  unknown_0x4D9[0x1F];
+    uint32_t zero_0x4F8[5];      /* +0x4F8..0x508 := 0 */
+    uint8_t  unknown_0x50C[0x690];
+    uint32_t zero_0xB9C[3];      /* +0xB9C..0xBA4 := 0 */
+    uint32_t minus1_0xBA8[8];    /* +0xBA8..0xBC4 := -1 */
+    uint32_t minus1_0xBC8[8];    /* +0xBC8..0xBE4 := -1 */
+    uint32_t minus1_0xBE8[4];    /* +0xBE8..0xBF4 := -1 */
+    uint32_t zero_0xBF8;         /* +0xBF8 := 0 */
+    uint32_t minus2_0xBFC;       /* +0xBFC := -2 */
+    uint32_t minus2_0xC00;       /* +0xC00 := -2 */
+} Obj233BC4;
+_Static_assert(offsetof(Obj233BC4, request) == 0x0C, "Obj233BC4 layout");
+_Static_assert(offsetof(Obj233BC4, list_head_0x108) == 0x108, "Obj233BC4 layout");
+_Static_assert(offsetof(Obj233BC4, list_head_0x354) == 0x354, "Obj233BC4 layout");
+_Static_assert(offsetof(Obj233BC4, list_head_0x3F0) == 0x3F0, "Obj233BC4 layout");
+_Static_assert(offsetof(Obj233BC4, list_head_0x4B4) == 0x4B4, "Obj233BC4 layout");
+_Static_assert(offsetof(Obj233BC4, minus2_0xC00) == 0xC00, "Obj233BC4 layout");
+
+static uint32_t init_233bc4(uint32_t self_va, uint32_t request, uint8_t option, uint32_t third)
+{
+    Obj233BC4 *o = GUEST(Obj233BC4, self_va);
+    o->vtable = 0x00233BC4u;
+    o->base_vtable_0x04 = 0x00233BC0u;
+    o->base_vtable_0x08 = 0x00233BBCu;
+    o->request = request;
+    o->zero_0x10 = 0;
+    o->minus1_0x14 = 0xFFFFFFFFu;
+    o->option = option;
+    o->flags_0x19 = (uint8_t)((o->flags_0x19 & 0xF9u) | 1u);   /* top bits of the old byte survive (kept) */
+    o->third = third;
+    memset(o->zero_0x20, 0, sizeof o->zero_0x20);
+    memset(o->minus1_0x60, 0xFF, sizeof o->minus1_0x60);
+    o->list_head_0x108 = self_va + (uint32_t)offsetof(Obj233BC4, list_0x6C);
+    o->list_head_0x354 = self_va + (uint32_t)offsetof(Obj233BC4, list_0x10C);
+    o->zero_0x358 = 0;
+    o->list_head_0x3F0 = self_va + (uint32_t)offsetof(Obj233BC4, list_0x35C);
+    o->zero_0x3F4 = 0;
+    o->list_head_0x4B4 = self_va + (uint32_t)offsetof(Obj233BC4, list_0x3F8);
+    memset(o->zero_0x4B8, 0, sizeof o->zero_0x4B8);
+    o->zero_0x4D8 = 0;
+    memset(o->zero_0x4F8, 0, sizeof o->zero_0x4F8);
+    memset(o->zero_0xB9C, 0, sizeof o->zero_0xB9C);
+    memset(o->minus1_0xBA8, 0xFF, sizeof o->minus1_0xBA8);
+    memset(o->minus1_0xBC8, 0xFF, sizeof o->minus1_0xBC8);
+    memset(o->minus1_0xBE8, 0xFF, sizeof o->minus1_0xBE8);
+    o->zero_0xBF8 = 0;
+    o->minus2_0xBFC = 0xFFFFFFFEu;
+    o->minus2_0xC00 = 0xFFFFFFFEu;
+    return self_va;
+}
+
+/* thiscall, three stack arguments (request, option byte, third); ret 0xC; eax = the object */
+void objects_glue_init_233bc4(void)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t request = guest_arg(0);
+    const uint8_t option = (uint8_t)guest_arg(1);
+    const uint32_t third = guest_arg(2);
+    g_eax = init_233bc4(self, request, option, third);
+    guest_return(0xC);
+}
+
+int objects_writes_init_233bc4(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Obj233BC4));
+}
+
+/* 0x000DBEA0: its deleting destructor: put the three vtables back, clear the word at
+ * +0x10, and free the object if asked. Returns the object. */
+static uint32_t delete_233bc4(uint32_t self_va, uint32_t flags)
+{
+    Obj233BC4 *o = GUEST(Obj233BC4, self_va);
+    o->vtable = 0x00233BC4u;
+    o->base_vtable_0x04 = 0x00233BC0u;
+    o->base_vtable_0x08 = 0x00233BBCu;
+    o->zero_0x10 = 0;
+    return memory_finish_delete(self_va, flags);
+}
+
+/* thiscall, one stack argument (the delete flags); ret 4; the object */
+void objects_glue_delete_233bc4(void)
+{
+    g_eax = delete_233bc4(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int objects_writes_delete_233bc4(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)offsetof(Obj233BC4, minus1_0x14));
+    return memory_finish_delete_writes(out, max, n, g_ecx, guest_arg(0));
+}
+
+/* 0x000E2970: hang `child` under this node as its first child, and mark this node's
+ * ancestors as changed. With `keep_world` the child's own placement is rewritten so that
+ * it keeps its world position under the new parent: the child's world matrix times this
+ * node's inverse world matrix (refreshed first when this node's flag 0x10 says it is
+ * stale) gives its new rotation (as a quaternion scaled by 1 / scale), position (the
+ * matrix's translation row) and scale (its world scale times this node's inverse world
+ * scale). The child is flagged with bit 1 either way. */
+#define MAT4_INVERSE_RIGID_VA  0x000D69B0u   /* ecx = out, edx = source */
+#define MAT4_MULTIPLY_VA       0x000D6480u   /* ecx = out, edx = a, (b): out = a x b */
+#define MAT3_TO_QUAT_VA        0x000D5710u   /* ecx = the quaternion, edx = the matrix */
+#define QUAT_SCALE_BY_VA       0x000D5E90u   /* thiscall (float): every lane times the float */
+#define LINKED_NODE_STALE      0x10u
+#define LINKED_NODE_CHANGED    0x02u
+#define LINKED_NODE_CHILD_CHANGED 0x01u
+
+typedef struct { float m[4][4]; } LinkedMat4;
+typedef struct { float x, y, z, w; } LinkedQuat;
+typedef struct {
+    uint8_t    unknown_0x00[8];
+    uint32_t   parent;               /* +0x08 */
+    uint32_t   first_child;          /* +0x0C */
+    uint32_t   next_sibling;         /* +0x10 */
+    uint32_t   previous_sibling;     /* +0x14 */
+    uint8_t    unknown_0x18[8];
+    float      position[3];          /* +0x20 */
+    uint32_t   flags;                /* +0x2C */
+    float      scale;                /* +0x30 */
+    float      world_scale;          /* +0x34 */
+    float      inverse_world_scale;  /* +0x38 */
+    uint32_t   unknown_0x3C;
+    LinkedQuat orientation;          /* +0x40 */
+    LinkedMat4 world;                /* +0x50 */
+    LinkedMat4 inverse_world;        /* +0x90 */
+} LinkedNode;
+_Static_assert(offsetof(LinkedNode, first_child) == 0x0C, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, flags) == 0x2C, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, previous_sibling) == 0x14, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, position) == 0x20, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, inverse_world_scale) == 0x38, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, orientation) == 0x40, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, world) == 0x50, "LinkedNode layout");
+_Static_assert(offsetof(LinkedNode, inverse_world) == 0x90, "LinkedNode layout");
+
+/* The original's frame under its aligned stack pointer: what the matrix work is built in. */
+typedef struct {
+    float      scale;                /* the child's new scale */
+    LinkedQuat orientation;
+    LinkedMat4 first_product;        /* computed and not used again (kept) */
+    LinkedMat4 second_product;
+} LinkedNodeFrame;
+_Static_assert(sizeof(LinkedNodeFrame) == 0x94, "LinkedNodeFrame size");
+
+static void linked_node_refresh_inverse(uint32_t node_va)
+{
+    LinkedNode *node = GUEST(LinkedNode, node_va);
+    if (node->flags & LINKED_NODE_STALE) {
+        guest_call(MAT4_INVERSE_RIGID_VA, node_va + (uint32_t)offsetof(LinkedNode, inverse_world),
+                   node_va + (uint32_t)offsetof(LinkedNode, world), 0, NULL);
+        node->flags &= ~LINKED_NODE_STALE;
+    }
+}
+
+static void linked_node_keep_world(uint32_t parent_va, uint32_t child_va, uint32_t frame_va)
+{
+    LinkedNode *parent = GUEST(LinkedNode, parent_va);
+    LinkedNode *child = GUEST(LinkedNode, child_va);
+    LinkedNodeFrame *frame = GUEST(LinkedNodeFrame, frame_va);
+    const uint32_t inverse = parent_va + (uint32_t)offsetof(LinkedNode, inverse_world);
+    const uint32_t child_world = child_va + (uint32_t)offsetof(LinkedNode, world);
+    uint32_t scale_bits;
+    float inverse_scale;
+
+    linked_node_refresh_inverse(parent_va);
+    guest_call(MAT4_MULTIPLY_VA, frame_va + (uint32_t)offsetof(LinkedNodeFrame, first_product),
+               child_world, 1, &inverse);
+    frame->scale = child->world_scale * parent->inverse_world_scale;
+    linked_node_refresh_inverse(parent_va);
+    guest_call(MAT4_MULTIPLY_VA, frame_va + (uint32_t)offsetof(LinkedNodeFrame, second_product),
+               child_world, 1, &inverse);
+    guest_call(MAT3_TO_QUAT_VA, frame_va + (uint32_t)offsetof(LinkedNodeFrame, orientation),
+               frame_va + (uint32_t)offsetof(LinkedNodeFrame, second_product), 0, NULL);
+    inverse_scale = *GUEST(const float, GAME_FLOAT_1_VA) / frame->scale;
+    memcpy(&scale_bits, &inverse_scale, sizeof scale_bits);
+    guest_thiscall(QUAT_SCALE_BY_VA, frame_va + (uint32_t)offsetof(LinkedNodeFrame, orientation), 1,
+                   &scale_bits);
+    child->orientation = frame->orientation;
+    child->scale = frame->scale;
+    for (int axis = 0; axis < 3; axis++)
+        child->position[axis] = frame->second_product.m[3][axis];
+}
+
+static void linked_node_attach(uint32_t parent_va, uint32_t child_va, bool keep_world, uint32_t frame_va)
+{
+    LinkedNode *parent = GUEST(LinkedNode, parent_va);
+    LinkedNode *child = GUEST(LinkedNode, child_va);
+
+    child->parent = parent_va;
+    child->next_sibling = parent->first_child;
+    child->previous_sibling = 0;
+    if (parent->first_child)
+        GUEST(LinkedNode, parent->first_child)->previous_sibling = child_va;
+    parent->first_child = child_va;
+    if (keep_world)
+        linked_node_keep_world(parent_va, child_va, frame_va);
+    child->flags |= LINKED_NODE_CHANGED;
+    if (child->parent && !(GUEST(LinkedNode, child->parent)->flags & LINKED_NODE_CHILD_CHANGED))
+        mark_up_tree(GUEST(TreeNode, child->parent), LINKED_NODE_CHILD_CHANGED);
+}
+
+/* thiscall, two arguments (child, keep_world byte); ret 8. The original aligns its frame to
+ * 16 bytes and keeps the matrix work in 0x94 bytes under it; the calls are made from 0xA0
+ * below. */
+void objects_glue_linked_node_attach(void)
+{
+    const uint32_t parent = g_ecx, child = guest_arg(0), entry_esp = g_esp;
+    const bool keep_world = (guest_arg(1) & 0xFFu) != 0;
+    const uint32_t aligned = (entry_esp - 4u) & ~15u;
+    g_esp = aligned - 0xA0u;
+    linked_node_attach(parent, child, keep_world, aligned - (uint32_t)sizeof(LinkedNodeFrame));
+    g_esp = entry_esp;
+    guest_return(8);
+}
+
+/* the ancestors that get marked: this node up to the first that is already marked */
+#define LINKED_NODE_CHAIN_MAX 64
+
+int objects_writes_linked_node_attach(GuestRange *out, int max)
+{
+    const LinkedNode *parent = GUEST(const LinkedNode, g_ecx);
+    const uint32_t child = guest_arg(0);
+    int n = add_write_range(out, max, 0, child + (uint32_t)offsetof(LinkedNode, parent),
+                            (uint32_t)(offsetof(LinkedNode, inverse_world) - offsetof(LinkedNode, parent)));
+    uint32_t node = g_ecx;
+    int links = 0;
+
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(LinkedNode, first_child), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(LinkedNode, flags), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(LinkedNode, inverse_world), sizeof(LinkedMat4));
+    if (parent->first_child)
+        n = add_write_range(out, max, n, parent->first_child + (uint32_t)offsetof(LinkedNode, previous_sibling),
+                            sizeof(uint32_t));
+    while (node && !(GUEST(const LinkedNode, node)->flags & LINKED_NODE_CHILD_CHANGED)) {
+        if (++links > LINKED_NODE_CHAIN_MAX)
+            return -1;
+        n = add_write_range(out, max, n, node + (uint32_t)offsetof(LinkedNode, flags), sizeof(uint32_t));
+        node = GUEST(const LinkedNode, node)->parent;
+    }
+    return n;
+}
+
+/* 0x000E2910: find a node of a tree by its key. Walks the tree below `root` in pre-order
+ * (the root itself is stepped off first, not compared) and returns the first node whose
+ * key (+0x04) is the one asked for, or 0. The walk's iterator and depth are locals. */
+typedef struct { uint32_t unknown_0x00; uint32_t key; } KeyedTreeNode;   /* +0x04 */
+
+static uint32_t tree_find_by_key(uint32_t root, uint32_t key)
+{
+    uint32_t iterator = root;
+    int32_t depth = 0;
+    tree_preorder_next(root, &iterator, &depth);
+    while (iterator != 0) {
+        if (GUEST(const KeyedTreeNode, iterator)->key == key)
+            return iterator;
+        tree_preorder_next(root, &iterator, &depth);
+    }
+    return 0;
+}
+
+/* thiscall, one argument (the key); ret 4; eax = the node or 0. Writes only its own locals. */
+void objects_glue_tree_find_by_key(void)
+{
+    uint32_t root = g_ecx;
+    g_eax = tree_find_by_key(root, guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x000E50F0: the node with this key in the tree the object holds at +0x08. The root
+ * itself answers for key 0 and for its own key; any other key is looked for below it
+ * (tree_find_by_key), 0 when it is not there. */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t root; } TreeHolder08;   /* +0x08: KeyedTreeNode * */
+_Static_assert(offsetof(TreeHolder08, root) == 0x08, "TreeHolder08 layout");
+
+static uint32_t tree_find_or_root(const TreeHolder08 *holder, uint32_t key)
+{
+    if (key == 0 || GUEST(const KeyedTreeNode, holder->root)->key == key)
+        return holder->root;
+    return tree_find_by_key(holder->root, key);
+}
+
+/* thiscall, one argument (the key); ret 4 (the search is a tail jump); eax = the node or 0 */
+void objects_glue_tree_find_or_root(void)
+{
+    g_eax = tree_find_or_root(GUEST(const TreeHolder08, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x0003BF90: construct an object from one argument (its first word); a zero byte at +0x04,
+ * a sub-object at +0x08 (0x000CFB50), zeroes in the fields after it except two counters
+ * at +0x30 and +0x34 that start at 1. Returns the object. */
+typedef struct {
+    uint32_t first;              /* +0x00 */
+    uint8_t  flag_0x04;
+    uint8_t  unknown_0x05[3];
+    Object232A14 sub;            /* +0x08 */
+    uint32_t zero_0x10[8];       /* +0x10 .. +0x2C */
+    uint32_t count_0x30, count_0x34;
+    uint32_t zero_0x38[8];       /* +0x38 .. +0x54 */
+} CountedObject;
+_Static_assert(offsetof(CountedObject, sub) == 0x08, "CountedObject layout");
+_Static_assert(offsetof(CountedObject, count_0x30) == 0x30, "CountedObject layout");
+_Static_assert(sizeof(CountedObject) == 0x58, "CountedObject layout");
+
+static void construct_counted_object(CountedObject *o, uint32_t first)
+{
+    o->first = first;
+    o->flag_0x04 = 0;
+    construct_232a14(&o->sub);
+    memset(o->zero_0x10, 0, sizeof o->zero_0x10);
+    o->count_0x30 = 1;
+    o->count_0x34 = 1;
+    memset(o->zero_0x38, 0, sizeof o->zero_0x38);
+}
+
+/* thiscall, one argument; ret 4; eax = the object */
+void objects_glue_construct_counted_object(void)
+{
+    uint32_t self = g_ecx;
+    construct_counted_object(GUEST(CountedObject, self), guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int objects_writes_construct_counted_object(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(CountedObject));
+}
+
+/* 0x0005A4F0: may this object's check go ahead? Only while the 0x002867F4 flag
+ * allows it (0x00122720) and the object pool is back at its starting fill (0x100
+ * plain objects and 0x10 flagged ones free); then the object itself answers
+ * (0x000DB3A0). Otherwise the answer is no. */
+#define FLAG_ALLOWS_CHECK_VA 0x00122720u   /* thiscall, no arguments; al = the flag is clear */
+#define OBJECT_CHECK_VA      0x000DB3A0u   /* thiscall, no arguments: not readable yet */
+#define POOL_STARTING_PLAIN   0x100u
+#define POOL_STARTING_FLAGGED 0x10u
+
+typedef enum { CHECK_FLAG_SET, CHECK_POOL_IN_USE, CHECK_ASK_OBJECT } CheckGate;
+
+static CheckGate object_check_gate(uint32_t self, uint32_t *pool_va)
+{
+    const ObjectPool *pool;
+    if ((guest_thiscall(FLAG_ALLOWS_CHECK_VA, self, 0, NULL) & 0xFFu) == 0)
+        return CHECK_FLAG_SET;
+    *pool_va = GUEST_U32(OBJECT_POOL_GLOBAL_VA);
+    pool = GUEST(const ObjectPool, *pool_va);
+    if (pool->plain_count != POOL_STARTING_PLAIN || pool->flagged_count != POOL_STARTING_FLAGGED)
+        return CHECK_POOL_IN_USE;
+    return CHECK_ASK_OBJECT;
+}
+
+/* thiscall, no arguments, no static callers (a vtable): all of eax is the result.
+ * A "no" leaves the rest of eax as it was (the flag routine's, or the pool's
+ * address); the object's answer is returned as it leaves it. */
+void objects_glue_object_check_gate(void)
+{
+    uint32_t self = g_ecx, pool_va = 0;
+    switch (object_check_gate(self, &pool_va)) {
+    case CHECK_FLAG_SET:
+        g_eax &= ~0xFFu;
+        break;
+    case CHECK_POOL_IN_USE:
+        g_eax = pool_va & ~0xFFu;
+        break;
+    case CHECK_ASK_OBJECT:
+        guest_thiscall(OBJECT_CHECK_VA, self, 0, NULL);
+        break;
+    }
+    guest_return(0);
+}
+
+/* ---------------------------------------------------------------- tracked position */
+
+/* 0x00135A10 (loads this's +0x18 and jumps to 0x0012D050): the world position of the body
+ * an object tracks. When that body has its attached byte set the position is the
+ * translation row of its transform; otherwise the zero vector (0x00278BEC, filled in at
+ * run time). Written to *out. Returns out. */
+#define ZERO_VECTOR_VA 0x00278BECu
+
+typedef struct { float x, y, z; } PositionOut;
+typedef struct {
+    uint8_t unknown_0x00[0x40];
+    PositionOut translation;     /* +0x40 */
+} PlacedTransform;
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t transform;          /* +0x3C  PlacedTransform * */
+    uint32_t unknown_0x40;
+    uint32_t attached;           /* +0x44 */
+} TrackedBody;
+typedef struct {
+    uint8_t  unknown_0x00[0x20];
+    uint32_t body;               /* +0x20  TrackedBody * */
+} BodyTracker;
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t tracker;            /* +0x18  BodyTracker * */
+} HasBodyTracker;
+_Static_assert(offsetof(TrackedBody, transform) == 0x3C, "TrackedBody layout");
+_Static_assert(offsetof(TrackedBody, attached) == 0x44, "TrackedBody layout");
+_Static_assert(offsetof(PlacedTransform, translation) == 0x40, "PlacedTransform layout");
+_Static_assert(offsetof(BodyTracker, body) == 0x20, "BodyTracker layout");
+_Static_assert(offsetof(HasBodyTracker, tracker) == 0x18, "HasBodyTracker layout");
+
+static void tracker_position(const BodyTracker *tracker, PositionOut *out)
+{
+    const TrackedBody *body = GUEST(const TrackedBody, tracker->body);
+    if (attached_byte_29((const HasAttachment *)body))
+        *out = GUEST(const PlacedTransform, body->transform)->translation;
+    else
+        *out = *GUEST(const PositionOut, ZERO_VECTOR_VA);
+}
+
+static uint32_t has_tracker_position(const HasBodyTracker *self, uint32_t out)
+{
+    tracker_position(GUEST(const BodyTracker, self->tracker), GUEST(PositionOut, out));
+    return out;
+}
+
+/* thiscall, the output vector as the argument; ret 4; eax = out */
+void objects_glue_has_tracker_position(void)
+{
+    uint32_t self = g_ecx;
+    g_eax = has_tracker_position(GUEST(const HasBodyTracker, self), guest_arg(0));
+    guest_return(4);
+}
+
+int objects_writes_arg0_vec3_position(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(PositionOut));
+}
+
+/* ------------------------------------------------- easy batch (issue: easy 13) */
+
+#define MEM_COPY_VA          0x000D5200u   /* thiscall(dst), src in edx, n on stack */
+#define VARIANT_SET_PICK_VA  0x00111540u   /* thiscall: the set's current pick */
+#define CONSTRUCT_232A14_VA  0x000CFB50u   /* thiscall: base sub-object init */
+
+/* 0x000AAD90: a value reached through the object's variant set. When +0x44 is
+ * already set it is the answer; otherwise the variant set at +0x3C is asked to
+ * pick (0x00111540) and the pick's +0x18 object's +0x04 is returned. */
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t variant_set;        /* +0x3C  VariantSet * */
+    uint32_t unknown_0x40;
+    uint32_t field_0x44;         /* +0x44 */
+} VariantHolder;
+_Static_assert(offsetof(VariantHolder, variant_set) == 0x3C, "VariantHolder layout");
+_Static_assert(offsetof(VariantHolder, field_0x44) == 0x44, "VariantHolder layout");
+
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t field_0x18; } Has18;
+typedef struct { uint32_t unknown_0x00; uint32_t field_0x04; } Has04;
+_Static_assert(offsetof(Has18, field_0x18) == 0x18, "Has18 layout");
+_Static_assert(offsetof(Has04, field_0x04) == 0x04, "Has04 layout");
+
+static uint32_t variant_pick_field(const VariantHolder *o)
+{
+    uint32_t picked, inner;
+    if (o->field_0x44)
+        return o->field_0x44;
+    picked = guest_thiscall(VARIANT_SET_PICK_VA, o->variant_set, 0, NULL);
+    inner = GUEST(const Has18, picked)->field_0x18;
+    return GUEST(const Has04, inner)->field_0x04;
+}
+
+void objects_glue_variant_pick_field(void)
+{
+    uint32_t self = g_ecx;        /* the pick call clobbers ecx */
+    g_eax = variant_pick_field(GUEST(VariantHolder, self));
+    guest_return(0);
+}
+
+int objects_writes_variant_pick_field(GuestRange *out, int max)
+{
+    uint32_t inner = GUEST(const VariantHolder, g_ecx)->variant_set;
+    int n = add_write_range(out, max, 0, inner + offsetof(VariantSet, picked), sizeof(uint32_t));
+    return add_write_range(out, max, n, SHARED_RNG_STATE_VA, sizeof(uint32_t));
+}
+
+/* 0x000D39A0: construct an object of class 0x233594: base init (0x000CFB50),
+ * then its own vtable and three words. Returns the object. */
+typedef struct {
+    uint32_t vtable;             /* +0x00 := 0x233594 */
+    uint32_t field_0x04;         /* +0x04 := 0 (base init) */
+    uint32_t field_0x08;         /* +0x08 := -1 */
+    uint32_t field_0x0C;         /* +0x0C := -2 */
+    uint32_t field_0x10;         /* +0x10 := 0 */
+} Init233594;
+_Static_assert(offsetof(Init233594, field_0x10) == 0x10, "Init233594 layout");
+
+static void init_233594(Init233594 *o)
+{
+    o->vtable     = 0x00233594u;
+    o->field_0x04 = 0;
+    o->field_0x08 = 0xFFFFFFFFu;
+    o->field_0x0C = 0xFFFFFFFEu;
+    o->field_0x10 = 0;
+}
+
+void objects_glue_init_233594(void)
+{
+    uint32_t self = g_ecx;
+    init_233594(GUEST(Init233594, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+int objects_writes_init_233594(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Init233594));
+}
+
+/* 0x000D0160: construct an object whose sub-object (0x000CFB50) sits at +0x0C,
+ * with the first three words and a few fields cleared. Returns the object. */
+typedef struct {
+    uint32_t       zero_0x00, zero_0x04, zero_0x08;   /* +0x00, +0x04, +0x08 := 0 */
+    Object232A14   sub;              /* +0x0C  base sub-object */
+    uint32_t       field_0x14;       /* +0x14 := -1 */
+    float          field_0x18;       /* +0x18 := 0.0f */
+    uint8_t        byte_0x1C;        /* +0x1C := 0 */
+} InitD0160;
+_Static_assert(offsetof(InitD0160, sub) == 0x0C, "InitD0160 layout");
+_Static_assert(offsetof(InitD0160, field_0x14) == 0x14, "InitD0160 layout");
+_Static_assert(offsetof(InitD0160, field_0x18) == 0x18, "InitD0160 layout");
+_Static_assert(offsetof(InitD0160, byte_0x1C) == 0x1C, "InitD0160 layout");
+
+static void init_d0160(InitD0160 *o)
+{
+    o->zero_0x00 = 0;
+    o->zero_0x04 = 0;
+    o->zero_0x08 = 0;
+    construct_232a14(&o->sub);
+    o->field_0x14 = 0xFFFFFFFFu;
+    o->field_0x18 = 0.0f;
+    o->byte_0x1C = 0;
+}
+
+void objects_glue_init_d0160(void)
+{
+    uint32_t self = g_ecx;
+    init_d0160(GUEST(InitD0160, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+int objects_writes_init_d0160(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(InitD0160));
+}
+
+/* 0x0008C0D0: append n bytes (read from the pointer arg0) to the object's
+ * fixed buffer at +0x10, growing the used count at +0x2240. Refuses (and
+ * leaves the count alone) when the buffer would pass its 0x2230 capacity. The
+ * result is the usual al flag; the rest of eax is the path's residue (the old
+ * count on the refused path, the copy destination on the accepted one). */
+#define BUFFER_CAPACITY 0x2230u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint8_t  buffer[BUFFER_CAPACITY];   /* +0x10 */
+    uint32_t used;                      /* +0x2240 */
+} Buffer2240;
+_Static_assert(offsetof(Buffer2240, buffer) == 0x10, "Buffer2240 layout");
+_Static_assert(offsetof(Buffer2240, used) == 0x2240, "Buffer2240 layout");
+
+static uint32_t buffer_grow(uint32_t self, Buffer2240 *o, uint32_t src, uint32_t n)
+{
+    uint32_t old = o->used, next = old + n, dst;
+    uint32_t args[1];
+    if (next > BUFFER_CAPACITY)
+        return old & ~0xFFu;            /* refused: al cleared, upper bits are the old count */
+    dst = self + (uint32_t)offsetof(Buffer2240, buffer) + old;
+    args[0] = n;
+    guest_call(MEM_COPY_VA, dst, src, 1, args);
+    o->used = next;
+    return (dst & ~0xFFu) | 1u;         /* accepted: al set, upper bits are the destination */
+}
+
+void objects_glue_buffer_grow(void)
+{
+    uint32_t self = g_ecx;
+    g_eax = buffer_grow(self, GUEST(Buffer2240, self), guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int objects_writes_buffer_grow(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Buffer2240, buffer), BUFFER_CAPACITY);
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(Buffer2240, used), sizeof(uint32_t));
+}
+
+/* 0x0008C110: empty the object's fixed buffer: the used count goes back to 0, the bytes
+ * stay as they are. */
+static void buffer_empty(Buffer2240 *o) { o->used = 0; }
+
+/* thiscall, no arguments, no result (the caller's eax passes through) */
+void objects_glue_buffer_empty(void)
+{
+    buffer_empty(GUEST(Buffer2240, g_ecx));
+    guest_return(0);
+}
+
+int objects_writes_buffer_empty(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Buffer2240, used), sizeof(uint32_t));
+}
+
+/* 0x000D3D70: hand this setup's request to a slot object. The request and the
+ * caller's three floats are kept (+0x24..+0x30) and the flags byte gains bit 2;
+ * without bit 1 nothing else happens and the answer is false. With it, a held
+ * object whose definition key differs from the request's is let go (slot
+ * cleared, flags bit 8 cleared and bit 2 set) and a fresh one is taken from
+ * the pool (0x000D03C0); no object to be had answers false. The object gets
+ * mode 1, or 2/3 by the request's kind when the flags' bit 0 is set, the three
+ * dwords at +0x34, the setup as its slot (0x000CFE50), flag bit 1, and the
+ * floats at +0x1C/+0x48/+0x4C. al says whether an object was set up. */
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t object;             /* +0x04  the slot object held */
+    uint8_t  unknown_0x08[0x1C];
+    uint32_t request;            /* +0x24  the request record */
+    float    arg_0x28;           /* +0x28  -> object +0x48 */
+    float    arg_0x2C;           /* +0x2C  -> object +0x4C */
+    float    arg_0x30;           /* +0x30  -> object +0x1C */
+    uint32_t at_0x34;            /* +0x34..0x3C copied to the object's +4..+0xC */
+    uint32_t at_0x38;
+    uint32_t at_0x3C;
+    uint8_t  unknown_0x40[0x40];
+    uint8_t  flags;              /* +0x80  bit 1 runs the body, bit 0 selects the mode */
+} SlotSetup;
+typedef struct {
+    uint8_t  unknown_0x00[0x0B];
+    int8_t   kind;               /* +0x0B */
+    uint8_t  unknown_0x0C[0x10];
+    uint32_t holder;             /* +0x1C */
+} SetupRequest;
+typedef struct { uint8_t unknown_0x00[2]; uint16_t word; } SetupHolderWord;  /* +0x02 of the request's holder */
+typedef struct { uint8_t unknown_0x00[4]; uint32_t at_0x04[3]; } SetupObjectHead;   /* object +4..+0xC */
+typedef struct { uint8_t unknown_0x00[0x48]; float at_0x48; float at_0x4C; } SetupObjectTail;
+_Static_assert(offsetof(SetupRequest, kind) == 0x0B, "SetupRequest layout");
+_Static_assert(offsetof(SetupRequest, holder) == 0x1C, "SetupRequest layout");
+_Static_assert(offsetof(SlotSetup, flags) == 0x80, "SlotSetup layout");
+_Static_assert(offsetof(SlotSetup, request) == 0x24, "SlotSetup layout");
+
+static uint8_t slot_object_setup(uint32_t self_va, uint32_t request_va, float a28, float a2c, float a30)
+{
+    SlotSetup *s = GUEST(SlotSetup, self_va);
+    s->arg_0x30 = a30;
+    s->arg_0x28 = a28;
+    s->request = request_va;
+    s->arg_0x2C = a2c;
+    s->flags = (uint8_t)(s->flags | 4u);
+    if (!(s->flags & 2u))
+        return 0;
+
+    if (s->object) {
+        SlotObject *held = GUEST(SlotObject, s->object);
+        if (GUEST(const SlotRequest, request_va)->key !=
+            GUEST(const SlotRequest, held->definition)->key) {
+            held->slot = 0;
+            held->flags = (uint16_t)((held->flags & 0xFEFFu) | 4u);   /* word-wide (kept) */
+            s->object = 0;
+        }
+    }
+    if (!s->object) {
+        const uint32_t take[1] = { request_va };
+        s->object = guest_thiscall(POOL_CONSTRUCT_VA, GUEST_U32(OBJECT_POOL_GLOBAL_VA), 1, take);
+        if (!s->object)
+            return 0;
+    }
+
+    SlotObject *o = GUEST(SlotObject, s->object);
+    const SetupRequest *rq = GUEST(const SetupRequest, request_va);
+    if (s->flags & 1u) {
+        if (rq->kind > 1)
+            o->mode = 2;
+        else if (GUEST(const SetupHolderWord, rq->holder)->word == 1u)
+            o->mode = 3;
+        else
+            o->mode = 2;
+    } else {
+        o->mode = 1;
+    }
+    SetupObjectHead *head = GUEST(SetupObjectHead, s->object);
+    head->at_0x04[0] = s->at_0x34;
+    head->at_0x04[1] = s->at_0x38;
+    head->at_0x04[2] = s->at_0x3C;
+    const uint32_t give[2] = { self_va, 0 };
+    guest_thiscall(SLOT_GIVE_OBJECT_VA, s->object, 2, give);
+    o->flags = (uint16_t)((o->flags & 0xFF00u) | ((o->flags | 2u) & 0xFFu));  /* byte-wide or (kept) */
+    o->unknown_0x1C = a30;
+    SetupObjectTail *tail = GUEST(SetupObjectTail, s->object);
+    tail->at_0x48 = a28;
+    tail->at_0x4C = a2c;
+    return 1;                              /* the original's ebx := 1 on this path */
+}
+
+/* thiscall, (request, float, float, float); ret 0x10; al = 1 when an object was set up, else 0 */
+void objects_glue_slot_object_setup(void)
+{
+    const uint32_t self = g_ecx;            /* the pool and slot calls clobber ecx */
+    const uint32_t request = guest_arg(0);
+    uint32_t b28 = guest_arg(1), b2c = guest_arg(2), b30 = guest_arg(3);
+    float a28, a2c, a30;
+    memcpy(&a28, &b28, sizeof a28);
+    memcpy(&a2c, &b2c, sizeof a2c);
+    memcpy(&a30, &b30, sizeof a30);
+    const uint8_t result = slot_object_setup(self, request, a28, a2c, a30);
+    g_eax = (g_eax & ~0xFFu) | result;
+    guest_return(0x10);
+}
+
+int objects_writes_slot_object_setup(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint8_t flags = *GUEST(const uint8_t, self + 0x80u);
+    const uint32_t held = GUEST_U32(self + 4u);
+    int n = add_write_range(out, max, 0, self + 4u, 4);
+    n = add_write_range(out, max, n, self + 0x24u, 0x10);
+    n = add_write_range(out, max, n, self + 0x80u, 1);
+    if (!(flags & 2u))
+        return n;
+    const uint32_t request = guest_arg(0);
+    uint32_t obj = held;
+    if (obj && GUEST(const SlotRequest, request)->key !=
+               GUEST(const SlotRequest, GUEST(const SlotObject, obj)->definition)->key) {
+        n = add_write_range(out, max, n, obj + 0x3Cu, 4);
+        n = add_write_range(out, max, n, obj + 0x46u, 2);
+        obj = 0;
+    }
+    if (obj) {                             /* the held object survives and is set up */
+        n = add_write_range(out, max, n, obj + 4u, 0x48u);
+        n = add_write_range(out, max, n, obj + 0x4Cu, 8u);
+    } else {
+        n = object_pool_construct_ranges(out, max, n, GUEST_U32(OBJECT_POOL_GLOBAL_VA), request);
+    }
+    return n;
+}
+
+/* 0x0007B9C0: when the global byte at 0x258B48 is set, mark the tree node at
+ * +0x10 with the child-changed mask (0x000E27D0) and hand the object to the
+ * holder stored at +0x304C of the object the global at 0x286768 points at
+ * (0x00112E90 keeps it in the holder's +0x14). */
+#define GLOBAL_258B48_VA 0x00258B48u
+#define GLOBAL_286768_VA 0x00286768u
+#define MARK_UP_TREE_VA 0x000E27D0u
+#define SET_14_IF_CHANGED_VA 0x00112E90u
+#define TREE_CHILD_CHANGED_MASK 2u
+
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t tree_node; } NotifySubject;   /* +0x10 */
+typedef struct { uint8_t unknown_0x00[0x304C]; uint32_t holder_0x304C; } Global286768; /* +0x304C */
+_Static_assert(offsetof(NotifySubject, tree_node) == 0x10, "NotifySubject layout");
+_Static_assert(offsetof(Global286768, holder_0x304C) == 0x304C, "Global286768 layout");
+
+static void flagged_tree_notify(uint32_t self_va)
+{
+    if (*GUEST(const uint8_t, GLOBAL_258B48_VA) == 0)
+        return;
+    const uint32_t mask[1] = { TREE_CHILD_CHANGED_MASK };
+    guest_thiscall(MARK_UP_TREE_VA, GUEST(const NotifySubject, self_va)->tree_node, 1, mask);
+    const uint32_t holder =
+        GUEST(const Global286768, GUEST_U32(GLOBAL_286768_VA))->holder_0x304C;
+    const uint32_t arg[1] = { self_va };
+    guest_thiscall(SET_14_IF_CHANGED_VA, holder, 1, arg);
+}
+
+void objects_glue_flagged_tree_notify(void)
+{
+    flagged_tree_notify(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_flagged_tree_notify(GuestRange *out, int max)
+{
+    if (*GUEST(const uint8_t, GLOBAL_258B48_VA) == 0)
+        return 0;
+    int n = 0;
+    uint32_t node = GUEST_U32(g_ecx + 0x10u);
+    while (node && n < max) {                /* mark_up_tree, over-declared: the whole chain */
+        out[n].va = node + 0x2Cu; out[n].len = 4; n++;
+        node = GUEST(TreeNode, node)->parent;
+    }
+    const uint32_t holder = GUEST_U32(GUEST_U32(GLOBAL_286768_VA) + 0x304Cu);
+    return add_write_range(out, max, n, holder + 0x14u, 4);
+}
+
+/* 0x0008C0B0: zero the 0x2230-byte block starting at +0x10 with the byte fill
+ * (0x000D51D0), then clear the dword just past it at +0x2240. */
+#define MEM_FILL_VA 0x000D51D0u
+#define BLOCK_ZERO_SIZE 0x2230u
+
+typedef struct { uint8_t unknown_0x00[0x10]; uint8_t block[]; } ZeroBlock;      /* +0x10 */
+typedef struct { uint8_t unknown_0x00[0x2240]; uint32_t at_0x2240; } ZeroTail;  /* +0x2240 */
+_Static_assert(offsetof(ZeroBlock, block) == 0x10, "ZeroBlock layout");
+_Static_assert(offsetof(ZeroTail, at_0x2240) == 0x2240, "ZeroTail layout");
+
+static void block_zero_init(uint32_t self_va)
+{
+    const uint32_t size[1] = { BLOCK_ZERO_SIZE };
+    guest_call(MEM_FILL_VA, self_va + (uint32_t)offsetof(ZeroBlock, block), 0, 1, size);
+    *GUEST(uint32_t, self_va + (uint32_t)offsetof(ZeroTail, at_0x2240)) = 0;
+}
+
+void objects_glue_block_zero_init(void)
+{
+    block_zero_init(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_block_zero_init(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + 0x10u, BLOCK_ZERO_SIZE);
+    return add_write_range(out, max, n, g_ecx + 0x2240u, 4);
+}
+
+/* 0x0008C120: read the next `size` bytes of a saved block: copy them from the read position
+ * to `dst` (0x000D5200) and move the position past them. Returns false, with nothing read,
+ * when that would run past the block's end (an unsigned test: kept). */
+#define SAVED_BLOCK_COPY_VA 0x000D5200u   /* thiscall-like (dst; the source; n on the stack) */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint8_t  data[BLOCK_ZERO_SIZE];   /* +0x10 */
+    uint32_t position;                /* +0x2240  bytes read so far */
+} SavedBlock;
+_Static_assert(offsetof(SavedBlock, data) == 0x10, "SavedBlock layout");
+_Static_assert(offsetof(SavedBlock, position) == 0x2240, "SavedBlock layout");
+
+static bool saved_block_read(uint32_t self, uint32_t dst, uint32_t size)
+{
+    SavedBlock *block = GUEST(SavedBlock, self);
+    const uint32_t position = block->position;
+    const uint32_t source = self + (uint32_t)offsetof(SavedBlock, data) + position;
+
+    if (position + size > sizeof block->data)
+        return false;
+    guest_call(SAVED_BLOCK_COPY_VA, dst, source, 1, &size);
+    block->position = position + size;
+    return true;
+}
+
+/* thiscall, two arguments (destination, byte count); ret 8; the callers read al only */
+void objects_glue_saved_block_read(void)
+{
+    const bool ok = saved_block_read(g_ecx, guest_arg(0), guest_arg(1));
+    g_eax = (g_eax & ~0xFFu) | (ok ? 1u : 0u);
+    guest_return(8);
+}
+
+int objects_writes_saved_block_read(GuestRange *out, int max)
+{
+    const uint32_t position_at = g_ecx + (uint32_t)offsetof(SavedBlock, position);
+    const uint32_t size = guest_arg(1);
+    int n = add_write_range(out, max, 0, position_at, sizeof(uint32_t));
+    if (GUEST_U32(position_at) + size <= BLOCK_ZERO_SIZE)
+        n = add_write_range(out, max, n, guest_arg(0), size);
+    return n;
+}
+
+/* 0x000C79D0: forward a request to the handler at 0x00174850: the fields at
+ * +0x34, +0x38 and +0x90, the inline block at +0x50, and the caller's two
+ * arguments; the handler's result is the result. */
+#define RANGE_HANDLER_VA 0x00174850u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x34];
+    uint32_t field_0x34;
+    uint32_t field_0x38;
+    uint8_t  unknown_0x3c[0x14];
+    uint8_t  block_0x50[0x3c];
+    uint8_t  unknown_0x8c[4];
+    uint32_t field_0x90;
+} RangeForwarder;
+_Static_assert(offsetof(RangeForwarder, field_0x34) == 0x34, "RangeForwarder layout");
+_Static_assert(offsetof(RangeForwarder, field_0x38) == 0x38, "RangeForwarder layout");
+_Static_assert(offsetof(RangeForwarder, block_0x50) == 0x50, "RangeForwarder layout");
+_Static_assert(offsetof(RangeForwarder, field_0x90) == 0x90, "RangeForwarder layout");
+
+static uint32_t forward_range_request(uint32_t self_va, uint32_t a0, uint32_t a1)
+{
+    const RangeForwarder *s = GUEST(const RangeForwarder, self_va);
+    const uint32_t args[6] = { s->field_0x34, s->field_0x38, s->field_0x90,
+                               self_va + (uint32_t)offsetof(RangeForwarder, block_0x50), a0, a1 };
+    return guest_thiscall(RANGE_HANDLER_VA, s->field_0x34, 6, args);
+}
+
+/* thiscall 2p (ret 8); eax = the handler's result */
+void objects_glue_forward_range_request(void)
+{
+    g_eax = forward_range_request(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int objects_writes_forward_range_request(GuestRange *out, int max)
+{
+    const RangeForwarder *s = GUEST(const RangeForwarder, g_ecx);
+    const uint32_t a1 = guest_arg(1);                       /* the caller's request record */
+    int n = add_write_range(out, max, 0, g_ecx, 0x400);     /* the handler works on the object */
+    n = add_write_range(out, max, n, s->field_0x34, 0x1000u);
+    n = add_write_range(out, max, n, a1, 0x40u);            /* the record on the caller's stack */
+    n = add_write_range(out, max, n, GUEST_U32(a1 + 4u), 0x1000u);  /* the block it points at */
+    n = add_write_range(out, max, n, GUEST_U32(guest_arg(0) + 4u), 0x1000u);  /* a0's block */
+    n = add_write_range(out, max, n, 0x00740000u, 0x1000u);
+    return add_write_range(out, max, n, 0x0020A000u, 0x1000u);      /* the counter page */
+}
+
+/* 0x0005D8F0: run the constructor step at 0x00134650 on the object, then
+ * install its three vtables and return the object. */
+#define CONSTRUCT_134650_VA 0x00134650u
+#define VTABLE_22A814 0x0022A814u
+#define VTABLE_22A804 0x0022A804u
+#define VTABLE_22A7D4 0x0022A7D4u
+
+typedef struct { uint32_t vtable_0x00; uint32_t vtable_0x04; uint32_t vtable_0x08; } TripleVtableHead;
+
+static uint32_t construct_vtables_22a7d4(uint32_t self_va)
+{
+    guest_thiscall(CONSTRUCT_134650_VA, self_va, 0, NULL);
+    TripleVtableHead *o = GUEST(TripleVtableHead, self_va);
+    o->vtable_0x00 = VTABLE_22A814;
+    o->vtable_0x04 = VTABLE_22A804;
+    o->vtable_0x08 = VTABLE_22A7D4;
+    return self_va;
+}
+
+void objects_glue_construct_vtables_22a7d4(void)
+{
+    g_eax = construct_vtables_22a7d4(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_construct_vtables_22a7d4(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x4000);   /* the callee works on the object */
+}
+
+/* 0x000D9400: register the object against the record address 0x000D91F0
+ * (0x000B3EE2), then store 0x000D9370 as the value at +0x44 of the object
+ * *0x00250A5C (0x000D7610) and return the object. */
+#define REGISTER_B3EE2_VA 0x000B3EE2u
+#define REGISTER_RECORD_D91F0 0x000D91F0u
+#define HOLDER_250A5C_VA 0x00250A5Cu
+#define EXCHANGE_D7610_VA 0x000D7610u
+#define VALUE_D9370 0x000D9370u
+
+static uint32_t register_object_d91f0(uint32_t self_va)
+{
+    const uint32_t arg[1] = { REGISTER_RECORD_D91F0 };
+    guest_thiscall(REGISTER_B3EE2_VA, self_va, 1, arg);
+    guest_thiscall(EXCHANGE_D7610_VA, VALUE_D9370, 0, NULL);
+    return self_va;
+}
+
+void objects_glue_register_object_d91f0(void)
+{
+    g_eax = register_object_d91f0(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_register_object_d91f0(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, GUEST_U32(HOLDER_250A5C_VA) + 0x44u, 4);
+    return add_write_range(out, max, n, 0x00287998u, 4);   /* the callee's registry word */
+}
+
+/* 0x000D3250: walk the 64 slots of 0x90 bytes and, for each slot in use --
+ * flag bit 4 at +0x80 set, or a non-null object at +4 -- run 0x000D3CC0 and
+ * 0x000D3EA0 on it. */
+#define SLOT_ARRAY_COUNT 0x40u
+#define SLOT_ARRAY_STRIDE 0x90u
+#define SLOT_UPDATE_D3CC0_VA 0x000D3CC0u
+#define SLOT_UPDATE_D3EA0_VA 0x000D3EA0u
+
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t object_0x04;
+    uint8_t  unknown_0x08[0x78];
+    uint8_t  flags_0x80;
+} UpdateSlot;
+_Static_assert(offsetof(UpdateSlot, object_0x04) == 4, "UpdateSlot layout");
+_Static_assert(offsetof(UpdateSlot, flags_0x80) == 0x80, "UpdateSlot layout");
+
+static void update_used_slots(uint32_t self_va)
+{
+    for (unsigned i = 0; i < SLOT_ARRAY_COUNT; i++) {
+        const uint32_t slot = self_va + i * SLOT_ARRAY_STRIDE;
+        const UpdateSlot *s = GUEST(const UpdateSlot, slot);
+        if (!(s->flags_0x80 & 4u) && !s->object_0x04)
+            continue;
+        guest_thiscall(SLOT_UPDATE_D3CC0_VA, slot, 0, NULL);
+        guest_thiscall(SLOT_UPDATE_D3EA0_VA, slot, 0, NULL);
+    }
+}
+
+void objects_glue_update_used_slots(void)
+{
+    update_used_slots(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_update_used_slots(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, SLOT_ARRAY_COUNT * SLOT_ARRAY_STRIDE);
+    for (uint32_t i = 0; i < SLOT_ARRAY_COUNT && n >= 0; i++) {
+        const uint32_t obj = GUEST_U32(g_ecx + i * SLOT_ARRAY_STRIDE + 4u);
+        if (obj != 0u)                       /* both callees update its word at +0x46 */
+            n = add_write_range(out, max, n, obj + 0x46u, 2u);
+    }
+    return n;
+}
+
+/* 0x0005FF10: refresh the selection cache of a big object. cfg = [self+0xB0],
+ * mode = [cfg+0x28]; the flag [mode+0x18] is copied to self+0x56C and, when
+ * set, is a kind object: 0x5FE50 (this=0xEA3461B, edx=mode, out pointers
+ * self+0x500/+0x504) returns a byte stored at self+0x534. The kind
+ * [[mode+0x18]+0x10] picks the list: [mode+0x1C] when it is 10 or 1, null
+ * otherwise. 0xE1B10 (this=list, edx=[self+0x568], one stack arg) returns an
+ * index; negative leaves self+0x570 zero, otherwise it gets [list+0x84][index]. */
+#define SELECTOR_5FE50_VA 0x0005FE50u
+#define SELECTOR_E1B10_VA 0x000E1B10u
+#define SELECTOR_THIS_EA3461B 0x0EA3461Bu
+
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t mode_0x28; } SelConfig;      /* +0x28 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t flag_0x18;
+                 uint32_t list_0x1C; } SelMode;                                    /* +0x18, +0x1C */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t kind_0x10; } SelKind;        /* +0x10 */
+typedef struct { uint8_t unknown_0x00[0x84]; uint32_t items_0x84; } SelList;       /* +0x84 */
+typedef struct { uint32_t item_0x00[]; } SelItems;                                 /* the array at +0x84 */
+
+typedef struct { uint8_t unknown_0x00[0xB0];
+                 uint32_t config_0x0B0;
+                 uint8_t unknown_0x0B4[0x500 - 0xB4];
+                 uint32_t out_0x500;
+                 uint32_t out_0x504;
+                 uint8_t unknown_0x508[0x534 - 0x508];
+                 uint8_t byte_0x534;
+                 uint8_t unknown_0x535[0x568 - 0x535];
+                 uint32_t arg_0x568;
+                 uint32_t flag_0x56C;
+                 uint32_t sel_0x570; } SelObject;
+_Static_assert(offsetof(SelConfig, mode_0x28) == 0x28, "SelConfig mode");
+_Static_assert(offsetof(SelMode, flag_0x18) == 0x18, "SelMode flag");
+_Static_assert(offsetof(SelMode, list_0x1C) == 0x1C, "SelMode list");
+_Static_assert(offsetof(SelKind, kind_0x10) == 0x10, "SelKind kind");
+_Static_assert(offsetof(SelList, items_0x84) == 0x84, "SelList items");
+_Static_assert(offsetof(SelObject, config_0x0B0) == 0xB0, "SelObject config");
+_Static_assert(offsetof(SelObject, out_0x500) == 0x500, "SelObject out_0x500");
+_Static_assert(offsetof(SelObject, byte_0x534) == 0x534, "SelObject byte_0x534");
+_Static_assert(offsetof(SelObject, arg_0x568) == 0x568, "SelObject arg_0x568");
+_Static_assert(offsetof(SelObject, flag_0x56C) == 0x56C, "SelObject flag_0x56C");
+_Static_assert(offsetof(SelObject, sel_0x570) == 0x570, "SelObject sel_0x570");
+
+static uint32_t refresh_selection(uint32_t self_va)
+{
+    SelObject *o = GUEST(SelObject, self_va);
+    const uint32_t mode = GUEST(const SelConfig, o->config_0x0B0)->mode_0x28;
+    const uint32_t flag = GUEST(const SelMode, mode)->flag_0x18;
+    uint32_t list, probe;
+    int32_t index;
+    o->flag_0x56C = flag;
+    if (flag == 0)
+        return flag;
+    {
+        uint32_t outs[2] = { self_va + offsetof(SelObject, out_0x500),
+                             self_va + offsetof(SelObject, out_0x504) };
+        o->byte_0x534 = (uint8_t)guest_call_raw(SELECTOR_5FE50_VA, SELECTOR_THIS_EA3461B,
+                                                mode, 2, outs);
+    }
+    {
+        const uint32_t kind = GUEST(const SelKind, flag)->kind_0x10;
+        list = (kind == 10u || kind == 1u) ? GUEST(const SelMode, mode)->list_0x1C : 0u;
+    }
+    probe = o->arg_0x568;
+    index = (int32_t)guest_call_raw(SELECTOR_E1B10_VA, list, probe, 1, &probe);
+    if (index < 0) {
+        o->sel_0x570 = 0u;
+        return 0u;
+    }
+    o->sel_0x570 = GUEST(const SelItems, GUEST(const SelList, list)->items_0x84)
+                   ->item_0x00[(uint32_t)index];
+    return o->sel_0x570;
+}
+
+void objects_glue_refresh_selection(void)
+{
+    g_eax = refresh_selection(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_refresh_selection(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SelObject, out_0x500), 8u);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SelObject, byte_0x534), 1u);
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SelObject, flag_0x56C), 8u);
+}
+
+
+/* 0x0009BF40: record the caller's byte at self + 0x117 and, when there is a group at
+ * [self + 0x10], tail-jump node_group_set_flag20 on it. The byte passed on, in the
+ * argument slot, is 1 only when the caller's byte and the one at +0x116 are both set.
+ * The callee's ret 4 pops the slot; without a group the routine returns self itself. */
+#define NODE_GROUP_SET_9BF40_VA 0x00021E10u
+
+typedef struct { uint8_t unknown_0x00[0x116]; uint8_t gate_0x116, flag_byte_0x117; } ObjectFlag117;
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t group_0x10; } ObjectGroup10;
+_Static_assert(offsetof(ObjectFlag117, flag_byte_0x117) == 0x117, "ObjectFlag117");
+_Static_assert(offsetof(ObjectGroup10, group_0x10) == 0x10, "ObjectGroup10");
+
+/* `slot` is the caller's argument byte; false when there is no group to pass it to. */
+static bool forward_flag(uint32_t self, uint8_t *slot)
+{
+    ObjectFlag117 *o = GUEST(ObjectFlag117, self);
+    const uint32_t group = GUEST(const ObjectGroup10, self)->group_0x10;
+    o->flag_byte_0x117 = *slot;
+    if (!group)
+        return false;
+    *slot = *slot && o->gate_0x116;
+    guest_tail_jump(NODE_GROUP_SET_9BF40_VA, group);
+    return true;
+}
+
+void objects_glue_forward_flag(void)
+{
+    const uint32_t self = g_ecx;
+    if (!forward_flag(self, GUEST(uint8_t, g_esp + 4u))) {
+        g_eax = self;
+        guest_return(4);
+    }
+}
+
+int objects_writes_forward_flag(GuestRange *out, int max)
+{
+    const uint32_t grp = GUEST(const ObjectGroup10, g_ecx)->group_0x10;
+    const NodeGroup *g = GUEST(const NodeGroup, grp);
+    int n = add_write_range(out, max, 0, g_ecx + 0x117u, 1u);
+    if (!grp)
+        return n;
+    n = add_write_range(out, max, n, grp + (uint32_t)offsetof(NodeGroup, flags), sizeof g->flags);
+    n = add_write_range(out, max, n, g->node + (uint32_t)offsetof(TreeNode, flags), sizeof(uint32_t));
+    for (int32_t i = 0; i < g->member_count && n >= 0; i++)
+        n = add_write_range(out, max, n, GUEST(const uint32_t, g->members)[i] + (uint32_t)offsetof(TreeNode, flags),
+                            sizeof(uint32_t));
+    return n;
+}
+
+/* 0x00125040: read a float triple out of the object attached at self + 0x18.
+ * With the attachment's word at +4 zero, write nothing and return 0. Else ask
+ * attached_byte_29 (result parked in a frame byte nobody reads): with that
+ * byte zero the triple comes from the globals 0x278BEC..0x278BF4; else from
+ * the object at [[self+0x18]+0x20]'s +0x3C entry, floats +0x50..0x58.
+ * thiscall, 1 stack arg (out triple); ret 4; eax = out, or 0. */
+#define ATTACHED_BYTE_125040_VA 0x000BAF50u
+
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t attachment_0x18; } SelfAttach18;
+typedef struct { uint32_t unknown_0x00; uint32_t ready_0x04; uint8_t unknown_0x08[0x18]; uint32_t object_0x20; } AttachHolder;
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t entry_0x3C; } ObjectEntry3C;
+typedef struct { uint8_t unknown_0x00[0x50]; float vec_0x50[3]; } EntryVec3;
+_Static_assert(offsetof(SelfAttach18, attachment_0x18) == 0x18, "SelfAttach18");
+_Static_assert(offsetof(AttachHolder, ready_0x04) == 4, "AttachHolder");
+_Static_assert(offsetof(AttachHolder, object_0x20) == 0x20, "AttachHolder");
+_Static_assert(offsetof(ObjectEntry3C, entry_0x3C) == 0x3C, "ObjectEntry3C");
+_Static_assert(offsetof(EntryVec3, vec_0x50) == 0x50, "EntryVec3");
+
+static void copy_float_triple(uint32_t dst, const float *src)
+{
+    float *d = GUEST(float, dst);
+    d[0] = src[0];
+    d[1] = src[1];
+    d[2] = src[2];
+}
+
+static uint32_t attachment_vec3(uint32_t self, uint32_t out, uint32_t byte_slot)
+{
+    const uint32_t att = GUEST(const SelfAttach18, self)->attachment_0x18;
+    if (GUEST(const AttachHolder, att)->ready_0x04 == 0u)
+        return 0u;
+    const uint32_t obj = GUEST(const AttachHolder, att)->object_0x20;
+    const uint32_t args[1] = { byte_slot };
+    guest_call(ATTACHED_BYTE_125040_VA, obj, 0, 1, args);
+    if (*GUEST(const uint8_t, byte_slot) == 0u)
+        copy_float_triple(out, GUEST(const float, 0x00278BECu));
+    else
+        copy_float_triple(out, GUEST(const EntryVec3,
+            GUEST(const ObjectEntry3C, obj)->entry_0x3C)->vec_0x50);
+    return out;
+}
+
+void objects_glue_attachment_vec3(void)
+{
+    g_eax = attachment_vec3(g_ecx, guest_arg(0), g_esp - 4u);
+    guest_return(4);
+}
+
+int objects_writes_attachment_vec3(GuestRange *out, int max)
+{
+    const uint32_t att = GUEST(const SelfAttach18, g_ecx)->attachment_0x18;
+    if (GUEST(const AttachHolder, att)->ready_0x04 == 0u)
+        return 0;
+    return add_write_range(out, max, 0, guest_arg(0), 12u);
+}
+
+/* 0x000D1C80: walk the two object tables of self (256 slots at +0x454,
+ * 16 at +0x898); for every object whose u16 state at +0x44 is nonzero and
+ * whose mode byte at [[obj+0x40]+9] selects a bit present in the caller's
+ * mask byte, set bit 0x10 of its flag byte at +0x46.
+ * thiscall, 1 stack arg; ret 4. */
+typedef struct { uint8_t unknown_0x00[0x40]; uint32_t mode_0x40; } ObjMode40;
+typedef struct { uint8_t unknown_0x00[0x44]; uint16_t state_0x44; uint8_t flag_0x46; } ObjFlag46;
+typedef struct { uint8_t unknown_0x00[9]; uint8_t shift_0x09; } ModeShift09;
+_Static_assert(offsetof(ObjMode40, mode_0x40) == 0x40, "ObjMode40");
+_Static_assert(offsetof(ObjFlag46, state_0x44) == 0x44, "ObjFlag46");
+_Static_assert(offsetof(ObjFlag46, flag_0x46) == 0x46, "ObjFlag46");
+_Static_assert(offsetof(ModeShift09, shift_0x09) == 9, "ModeShift09");
+
+#define FLAG_TABLE1_454 0x454u
+#define FLAG_TABLE2_898 0x898u
+
+static void flag_objects_table(uint32_t table, uint32_t count, uint32_t mask)
+{
+    const uint32_t *slots = GUEST(const uint32_t, table);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t obj = slots[i];      /* no null test in the original either */
+        if (GUEST(const ObjFlag46, obj)->state_0x44 == 0u)
+            continue;
+        const uint32_t mode = GUEST(const ObjMode40, obj)->mode_0x40;
+        const uint32_t shift = GUEST(const ModeShift09, mode)->shift_0x09 & 31u;
+        if (((mask & 0xFFu) & ((1u << shift) & 0xFFu)) != 0u) {
+            ObjFlag46 *o = GUEST(ObjFlag46, obj);
+            o->flag_0x46 = (uint8_t)(o->flag_0x46 | 0x10u);
+        }
+    }
+}
+
+static void flag_objects(uint32_t self, uint32_t mask)
+{
+    flag_objects_table(self + FLAG_TABLE1_454, 0x100u, mask);
+    flag_objects_table(self + FLAG_TABLE2_898, 0x10u, mask);
+}
+
+void objects_glue_flag_objects(void)
+{
+    flag_objects(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int objects_writes_flag_objects(GuestRange *out, int max)
+{
+    int n = 0;
+    for (uint32_t t = 0; t < 2u; t++) {
+        const uint32_t table = g_ecx + (t == 0u ? FLAG_TABLE1_454 : FLAG_TABLE2_898);
+        const uint32_t count = t == 0u ? 0x100u : 0x10u;
+        const uint32_t *slots = GUEST(const uint32_t, table);
+        for (uint32_t i = 0; i < count; i++) {
+            n = add_write_range(out, max, n, slots[i] + 0x46u, 1u);
+            if (n < 0) return n;
+        }
+    }
+    return n;
+}
+
+/* 0x00050F30: after a no-op call, copy self's float at +0x18 into five
+ * slots (+0x1E0..+0x200), zero a run of dwords, and stamp two float bit
+ * patterns at +0x78/+0x7C. thiscall, no stack args; ret; eax = 0. */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    float    src_0x18;
+    uint8_t  unknown_0x1C[0x5C];
+    uint32_t magic_0x78;
+    uint32_t magic_0x7C;
+    uint8_t  unknown_0x80[0x160];
+    float    a_1E0;
+    float    b_1E4;
+    float    c_1E8;
+    uint32_t zero_1EC;
+    uint8_t  unknown_1F0[0xC];
+    float    d_1FC;
+    float    e_200;
+    uint32_t zero_204;
+    uint8_t  unknown_208[0xC];
+    uint32_t zero_214;
+    uint32_t zero_218;
+    uint32_t zero_21C;
+    uint8_t  unknown_220[0xC];
+    uint32_t zero_22C;
+    uint32_t zero_230;
+    uint32_t zero_234;
+    uint8_t  unknown_238[0xC];
+    uint32_t zero_244;
+    uint32_t zero_248;
+    uint32_t zero_24C;
+} Obj50F30;
+_Static_assert(offsetof(Obj50F30, src_0x18) == 0x18, "Obj50F30");
+_Static_assert(offsetof(Obj50F30, magic_0x78) == 0x78, "Obj50F30");
+_Static_assert(offsetof(Obj50F30, a_1E0) == 0x1E0, "Obj50F30");
+_Static_assert(offsetof(Obj50F30, zero_204) == 0x204, "Obj50F30");
+_Static_assert(offsetof(Obj50F30, zero_24C) == 0x24C, "Obj50F30");
+
+static void reset_state_50f30(uint32_t self)
+{
+    Obj50F30 *o = GUEST(Obj50F30, self);
+    guest_call_raw(0x00029B30u, self, 0u, 0u, NULL);
+    const float v = o->src_0x18;
+    o->a_1E0 = v;
+    o->c_1E8 = v;
+    o->zero_1EC = 0u;
+    o->b_1E4 = v;
+    o->zero_204 = 0u;
+    o->e_200 = v;
+    o->d_1FC = v;
+    o->zero_214 = o->zero_218 = o->zero_21C = 0u;
+    o->zero_22C = o->zero_230 = o->zero_234 = 0u;
+    o->zero_244 = o->zero_248 = o->zero_24C = 0u;
+    o->magic_0x78 = 0x7F7FFFFFu;
+    o->magic_0x7C = 0x9A3F1252u;
+}
+
+void objects_glue_reset_state(void)
+{
+    reset_state_50f30(g_ecx);
+    g_eax = 0u;
+    guest_return(0);
+}
+
+int objects_writes_reset_state(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + 0x78u, 8u);
+    n = add_write_range(out, max, n, g_ecx + 0x1E0u, 0x10u);
+    n = add_write_range(out, max, n, g_ecx + 0x1FCu, 0xCu);
+    n = add_write_range(out, max, n, g_ecx + 0x214u, 0xCu);
+    n = add_write_range(out, max, n, g_ecx + 0x22Cu, 0xCu);
+    return add_write_range(out, max, n, g_ecx + 0x244u, 0xCu);
+}
+
+/* 0x0007B9F0: scatter-copy from self into the object three links away
+ * (dst = [[[self+0x54]+0x34]+0x134]): float pairs and dword pairs from
+ * self's 0x1DC..0x25C window land in dst's 0x8C..0x10C window. thiscall,
+ * no stack args; ret; eax = dst. */
+typedef struct {
+    uint8_t  unknown_0x00[0x34];
+    uint32_t link_0x34;
+} Link7B9F0;
+
+typedef struct {
+    uint8_t  unknown_0x00[0x134];
+    uint32_t dst_0x134;
+} Mid7B9F0;
+_Static_assert(offsetof(Mid7B9F0, dst_0x134) == 0x134, "Mid7B9F0");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x54];
+    uint32_t ref_0x54;
+    uint8_t  unknown_0x58[0x184];
+    float    f_1DC;
+    uint8_t  unknown_1E0[4];
+    float    f_1E4;
+    uint8_t  unknown_1E8[0xC];
+    float    f_1F4;
+    uint8_t  unknown_1F8[4];
+    float    f_1FC;
+    uint8_t  unknown_200[0xC];
+    uint32_t d_20C;
+    uint8_t  unknown_210[4];
+    uint32_t d_214;
+    uint8_t  unknown_218[0xC];
+    float    f_224;
+    uint8_t  unknown_228[4];
+    float    f_22C;
+    uint8_t  unknown_230[0xC];
+    float    f_23C;
+    uint8_t  unknown_240[4];
+    float    f_244;
+    uint8_t  unknown_248[0xC];
+    uint32_t d_254;
+    uint8_t  unknown_258[4];
+    uint32_t d_25C;
+} Self7B9F0;
+_Static_assert(offsetof(Self7B9F0, ref_0x54) == 0x54, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, f_1DC) == 0x1DC, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, d_20C) == 0x20C, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, d_214) == 0x214, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, f_224) == 0x224, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, f_22C) == 0x22C, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, f_23C) == 0x23C, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, f_244) == 0x244, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, d_254) == 0x254, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, d_25C) == 0x25C, "Self7B9F0");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x8C];
+    float    a_8C;
+    float    b_90;
+    float    c_94;
+    uint8_t  unknown_98[0xC];
+    float    d_A4;
+    float    e_A8;
+    float    f_AC;
+    uint8_t  unknown_B0[0xC];
+    uint32_t g_BC;
+    uint32_t h_C0;
+    uint32_t i_C4;
+    uint8_t  unknown_C8[0xC];
+    float    j_D4;
+    float    k_D8;
+    float    l_DC;
+    uint8_t  unknown_E0[0xC];
+    float    m_EC;
+    float    n_F0;
+    float    o_F4;
+    uint8_t  unknown_F8[0xC];
+    uint32_t p_104;
+    uint32_t q_108;
+    uint32_t r_10C;
+} Dst7B9F0;
+_Static_assert(offsetof(Dst7B9F0, a_8C) == 0x8C, "Dst7B9F0");
+_Static_assert(offsetof(Dst7B9F0, r_10C) == 0x10C, "Dst7B9F0");
+
+static uint32_t scatter_copy_7b9f0(uint32_t self)
+{
+    const Self7B9F0 *s = GUEST(const Self7B9F0, self);
+    const uint32_t mid = GUEST(const Link7B9F0, s->ref_0x54)->link_0x34;
+    const uint32_t dst = GUEST(const Mid7B9F0, mid)->dst_0x134;
+    Dst7B9F0 *d = GUEST(Dst7B9F0, dst);
+    d->a_8C = d->b_90 = x87_float_copy(s->f_1DC);
+    d->c_94 = x87_float_copy(s->f_1E4);
+    d->d_A4 = d->e_A8 = x87_float_copy(s->f_1F4);
+    d->f_AC = x87_float_copy(s->f_1FC);
+    d->g_BC = d->h_C0 = s->d_20C;
+    d->i_C4 = s->d_214;
+    d->j_D4 = d->k_D8 = x87_float_copy(s->f_224);
+    d->l_DC = x87_float_copy(s->f_22C);
+    d->m_EC = d->n_F0 = x87_float_copy(s->f_23C);
+    d->o_F4 = x87_float_copy(s->f_244);
+    d->p_104 = d->q_108 = s->d_254;
+    d->r_10C = s->d_25C;
+    return dst;
+}
+
+void objects_glue_scatter_copy(void)
+{
+    g_eax = scatter_copy_7b9f0(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_scatter_copy(GuestRange *out, int max)
+{
+    const Self7B9F0 *s = GUEST(const Self7B9F0, g_ecx);
+    const uint32_t mid = GUEST(const Link7B9F0, s->ref_0x54)->link_0x34;
+    const uint32_t dst = GUEST(const Mid7B9F0, mid)->dst_0x134;
+    int n = add_write_range(out, max, 0, dst + 0x8Cu, 0xCu);
+    n = add_write_range(out, max, n, dst + 0xA4u, 0xCu);
+    n = add_write_range(out, max, n, dst + 0xBCu, 0xCu);
+    n = add_write_range(out, max, n, dst + 0xD4u, 0xCu);
+    n = add_write_range(out, max, n, dst + 0xECu, 0xCu);
+    return add_write_range(out, max, n, dst + 0x104u, 0xCu);
+}
+
+/* 0x00089A20: construct a 0x3C-byte object: the base constructor runs
+ * first, then the class word 0x22EB5C overwrites +0, the fields at
+ * +8..+0x18 clear, and the embedded block at +0x1C gets its back-pointer
+ * (+0x38 := &block) and a count of 1 with six zero dwords. */
+typedef struct {
+    uint32_t class_0x00;
+    uint32_t link_0x04;
+    uint32_t z_0x08;
+    uint32_t z_0x0C;
+    uint32_t z_0x10;
+    uint8_t  b_0x14;
+    uint8_t  pad_0x15[3];
+    uint32_t z_0x18;
+    uint32_t blk_0x1C[7];
+    uint32_t back_0x38;
+} Obj89A20;
+_Static_assert(offsetof(Obj89A20, blk_0x1C) == 0x1C, "Obj89A20");
+_Static_assert(offsetof(Obj89A20, back_0x38) == 0x38, "Obj89A20");
+
+static void construct_record_object(uint32_t self)
+{
+    Obj89A20 *p = GUEST(Obj89A20, self);
+    int i;
+    p->class_0x00 = 0x0022EB5Cu;
+    p->z_0x08 = 0u;
+    p->z_0x0C = 0u;
+    p->z_0x10 = 0u;
+    p->b_0x14 = 0u;
+    p->z_0x18 = 0u;
+    p->back_0x38 = self + offsetof(Obj89A20, blk_0x1C);
+    p->blk_0x1C[0] = 1u;
+    for (i = 1; i <= 6; i++)
+        p->blk_0x1C[i] = 0u;
+}
+void objects_glue_construct_record_object(void)
+{
+    const uint32_t self = g_ecx;   /* the callee may clobber ecx */
+    guest_call_raw(0x000899E0u, self, 0u, 0u, 0);
+    construct_record_object(self);
+    g_eax = self;
+    guest_return(0);
+}
+int objects_writes_construct_record_object(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x3Cu);
+}
+
+/* 0x000D36C0: build a 64-entry array: run the pending constructor on each
+ * 0x90-byte slot, then the stride-0x50 fill (fill float before each zero
+ * dword from +0x2440), then -1 marks at +0x3804/+0x3808 and a zero byte
+ * at +0x3800. eax = self. */
+typedef struct {
+    float    fill_0x00;
+    uint32_t zero_0x04;
+    uint8_t  unknown_0x08[0x48];
+} SlotD36C0;
+_Static_assert(sizeof(SlotD36C0) == 0x50, "SlotD36C0");
+
+typedef struct {
+    uint8_t   unknown_0x00[0x2440];
+    SlotD36C0 slots_0x2440[64];
+} BodyD36C0;
+_Static_assert(offsetof(BodyD36C0, slots_0x2440) == 0x2440, "BodyD36C0");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x3800];
+    uint8_t  flag_0x3800;
+    uint8_t  unknown_3801[3];
+    uint32_t mark_0x3804;
+    uint32_t mark_0x3808;
+} TailD36C0;
+_Static_assert(offsetof(TailD36C0, mark_0x3804) == 0x3804, "TailD36C0");
+
+static void fill_pending_array_tail(uint32_t self)
+{
+    const float fill = *GUEST(const float, 0x002262E8u);
+    BodyD36C0 *b = GUEST(BodyD36C0, self);
+    TailD36C0 *t = GUEST(TailD36C0, self);
+    int i;
+    for (i = 0; i < 0x40; i++) {
+        b->slots_0x2440[i].fill_0x00 = fill;
+        b->slots_0x2440[i].zero_0x04 = 0u;
+    }
+    t->flag_0x3800 = 0u;
+    t->mark_0x3804 = 0xFFFFFFFFu;
+    t->mark_0x3808 = 0xFFFFFFFFu;
+}
+void objects_glue_construct_pending_array(void)
+{
+    const uint32_t self = g_ecx;
+    int i;
+    for (i = 0; i < 0x40; i++)
+        guest_call_raw(0x000D3C80u, self + (uint32_t)i * 0x90u, 0u, 0u, 0);
+    fill_pending_array_tail(self);
+    g_eax = self;
+    guest_return(0);
+}
+int objects_writes_construct_pending_array(GuestRange *out, int max)
+{
+    int n = 0;
+    int i;
+    for (i = 0; i < 0x40; i++)
+        n = add_write_range(out, max, n, g_ecx + (uint32_t)i * 0x90u, 0x81u);
+    n = add_write_range(out, max, n, g_ecx + 0x2440u, 0x1404u);
+    return add_write_range(out, max, n, g_ecx + 0x3800u, 1u);
+}
+
+/* 0x000E9DD0: construct a 0x27C-byte object: class word 0x234BF0, a
+ * zeroed field set, the sub-block at +0x200 handed to the range
+ * initialiser, and two floats from the global block. eax = self. */
+typedef struct {
+    uint8_t  unknown_0x00[0xD4];
+    uint32_t z_0xD4;
+    uint8_t  b_0xD8;
+    uint8_t  b_0xD9;
+    uint8_t  unknown_0xDA[0x12];
+    uint32_t z_0xEC;
+    uint32_t z_0xF0;
+    uint8_t  unknown_0xF4[0xF8];
+    float    f_0x1EC;
+    float    f_0x1F0;
+    uint32_t z_0x1F4;
+    uint8_t  unknown_0x1F8[0x28];
+    uint8_t  b_0x220;
+    uint8_t  unknown_0x221[0x57];
+    uint32_t z_0x278;
+} TailE9DD0;
+_Static_assert(offsetof(TailE9DD0, z_0x278) == 0x278, "TailE9DD0");
+
+static void construct_range_object_tail(uint32_t self)
+{
+    const float k = *GUEST(const float, 0x00229940u);
+    TailE9DD0 *t = GUEST(TailE9DD0, self);
+    t->b_0x220 = 0u;
+    t->z_0x278 = 0u;
+    t->z_0xD4 = 0u;
+    t->z_0x1F4 = 0u;
+    t->z_0xF0 = 0u;
+    t->z_0xEC = 0u;
+    t->b_0xD8 = 0u;
+    t->b_0xD9 = 0u;
+    t->f_0x1EC = k;
+    t->f_0x1F0 = k;
+}
+void objects_glue_construct_range_object(void)
+{
+    const uint32_t self = g_ecx;
+    *GUEST(uint32_t, self) = 0x00234BF0u;
+    *GUEST(uint32_t, self + 0xD0u) = 0u;
+    guest_call_raw(0x000D8380u, self + 0x200u, 0u, 0u, 0);
+    construct_range_object_tail(self);
+    g_eax = self;
+    guest_return(0);
+}
+int objects_writes_construct_range_object(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 4u);
+    n = add_write_range(out, max, n, g_ecx + 0xD0u, 0xAu);
+    n = add_write_range(out, max, n, g_ecx + 0xECu, 8u);
+    n = add_write_range(out, max, n, g_ecx + 0x1ECu, 0xCu);
+    n = add_write_range(out, max, n, g_ecx + 0x200u, 0x18u);
+    n = add_write_range(out, max, n, g_ecx + 0x220u, 1u);
+    return add_write_range(out, max, n, g_ecx + 0x278u, 4u);
+}
+
+/* 0x000AF5B0: build a 40-entry array of 0x110-byte elements from +0x10:
+ * run the constructor on each, then write each element's address into
+ * the pointer table at +0x2A80, and 0x28 at +0x2B20. Returns self. */
+typedef struct {
+    uint8_t  unknown_0x00[0x2A80];
+    uint32_t tbl_0x2A80[40];
+    uint32_t count_0x2B20;
+} TableAF5B0;
+_Static_assert(offsetof(TableAF5B0, count_0x2B20) == 0x2B20, "TableAF5B0");
+
+static void fill_ptr_table(uint32_t self)
+{
+    TableAF5B0 *t = GUEST(TableAF5B0, self);
+    int i;
+    for (i = 0; i < 0x28; i++)
+        t->tbl_0x2A80[i] = self + (uint32_t)i * 0x110u;
+    t->count_0x2B20 = 0x28u;
+}
+void objects_glue_construct_ptr_array_af5b0(void)
+{
+    const uint32_t self = g_ecx;
+    int i;
+    for (i = 0; i < 0x28; i++)
+        guest_call_raw(0x000E2300u, self + 0x10u + (uint32_t)i * 0x110u, 0u, 0u, 0);
+    fill_ptr_table(self);
+    g_eax = self;
+    guest_return(0);
+}
+int objects_writes_construct_ptr_array_af5b0(GuestRange *out, int max)
+{
+    int n = 0;
+    int i;
+    for (i = 0; i < 0x28; i++) {
+        n = add_write_range(out, max, n, g_ecx + 0x10u + (uint32_t)i * 0x110u, 0x50u);
+        n = add_write_range(out, max, n, g_ecx + 0xE0u + (uint32_t)i * 0x110u, 0x14u);
+    }
+    n = add_write_range(out, max, n, g_ecx + 0x2A80u, 0xA0u);
+    return add_write_range(out, max, n, g_ecx + 0x2B20u, 4u);
+}
+
+/* 0x000D2200: hand a slot over to a new owner, or release it.
+
+ * self holds a node at +0x00, the current owner at +0x08 and a tag at +0x0C.
+ * The node's object (node+0x04) carries a record at +0x40 whose unsigned byte at
+ * +8 is the slot's priority.
+
+ * With a priority, and the slot's own priority not above the record's, the
+ * owner is released (flags_46_update) unless the slot already belongs to the
+ * new owner, in which case the slot is emptied instead. Either way the new
+ * owner and the tag land in the slot. Without a priority the slot is simply
+ * taken over.
+
+ * The return value is the low byte written over whatever the last load or
+ * callee left in the return register, so three of the five paths return
+ * register residue: the entry
+ * value on the no-node path, the released object on the release paths, and the
+ * record pointer on the emptying path. */
+typedef struct {
+    uint8_t unknown_0x00[4];
+    uint32_t object_0x04;            /* +0x04 the object carrying the record */
+} NodeD2200;
+typedef struct {
+    uint8_t unknown_0x00[0x40];
+    uint32_t record_0x40;            /* +0x40 */
+} ObjectD2200;
+typedef struct {
+    uint8_t unknown_0x00[8];
+    uint8_t priority_0x08;           /* +0x08 */
+} RecordD2200;
+typedef struct {
+    uint32_t node_0x00;              /* +0x00 */
+    uint8_t unknown_0x04[4];
+    uint32_t owner_0x08;             /* +0x08 */
+    uint32_t tag_0x0C;               /* +0x0C */
+} SlotD2200;
+_Static_assert(offsetof(NodeD2200, object_0x04) == 0x04, "NodeD2200 layout");
+_Static_assert(offsetof(ObjectD2200, record_0x40) == 0x40, "ObjectD2200 layout");
+_Static_assert(offsetof(RecordD2200, priority_0x08) == 0x08, "RecordD2200 layout");
+_Static_assert(offsetof(SlotD2200, owner_0x08) == 0x08, "SlotD2200 layout");
+_Static_assert(offsetof(SlotD2200, tag_0x0C) == 0x0C, "SlotD2200 layout");
+
+/* the record the priority is read from lives at object+0x40 of the node's
+ * object; the two null guards and their return-register consequences live at
+ * the call site, since the original zeroes the register only on the second
+ * one */
+
+static uint32_t slot_take_or_release(uint32_t self, uint32_t want_rec, uint32_t owner,
+                                     uint32_t entry_return)
+{
+    SlotD2200 *slot = GUEST(SlotD2200, self);
+    const uint32_t node = slot->node_0x00;
+    if (node == 0) {
+        /* no node at all: the return register is still the caller's */
+        slot->owner_0x08 = owner;
+        slot->tag_0x0C = want_rec;
+        return (entry_return & ~0xFFu) | 1u;
+    }
+    const uint32_t object_va = GUEST(const NodeD2200, node)->object_0x04;
+    if (object_va == 0) {
+        /* the load of the object zeroed the return register before the branch */
+        slot->owner_0x08 = owner;
+        slot->tag_0x0C = want_rec;
+        return 1u;
+    }
+    const uint32_t record = GUEST(const ObjectD2200, object_va)->record_0x40;
+    const uint32_t rec_va = record;
+    const uint8_t want = GUEST(const RecordD2200, want_rec)->priority_0x08;
+    const uint8_t have = GUEST(const RecordD2200, rec_va)->priority_0x08;
+    if (want > have) {
+        /* the would-be owner is released and the slot left alone */
+        const uint32_t released = guest_call(0x000CFCE0u, owner, 0u, 0u, NULL);
+        return released & ~0xFFu;
+    }
+    if (node != owner) {
+        const uint32_t released = guest_call(0x000CFCE0u, node, 0u, 0u, NULL);
+        slot->owner_0x08 = owner;
+        slot->tag_0x0C = want_rec;
+        return (released & ~0xFFu) | 1u;
+    }
+    /* already ours: empty the slot, and the return register keeps the record pointer */
+    slot->owner_0x08 = owner;
+    slot->tag_0x0C = want_rec;
+    slot->node_0x00 = 0;
+    return (record & ~0xFFu) | 1u;
+}
+
+void objects_glue_slot_take_or_release(void)
+{
+    const uint32_t eax_in = g_eax;
+    g_eax = slot_take_or_release(g_ecx, guest_arg(0), guest_arg(1), eax_in);
+    guest_return(8);
+}
+
+int objects_writes_slot_take_or_release(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t want_rec = guest_arg(0);
+    const uint32_t owner = guest_arg(1);
+    const uint32_t node = GUEST_U32(self);
+    int n = add_write_range(out, max, 0, self + 0x08u, 4u);
+    n = add_write_range(out, max, n, self + 0x0Cu, 4u);
+    n = add_write_range(out, max, n, self, 4u);
+    /* flags_46_update on whichever handle is released */
+    const uint32_t own_obj = GUEST_U32(owner + 4u);
+    n = add_write_range(out, max, n, own_obj + 0x46u, 2u);
+    if (node != 0) {
+        const uint32_t node_obj = GUEST_U32(node + 4u);
+        n = add_write_range(out, max, n, node_obj + 0x46u, 2u);
+    }
+    (void)want_rec;
+    return n;
+}
+
+/* 0x00181490: construct a buffered object.
+
+ * Registers an SEH frame (handler 0x001AD1F8) around the construction, sets
+ * state to 1, zeroes the buffer pair and the field at +0x14, stores the
+ * vtable, and hands the inline buffer — self aligned up past +0x2F — with its
+ * size 0x4000 to set_8_c, which lands them at +0x08/+0x0C. The SEH frame
+ * lives entirely in the frame below entry esp and restores the chain before
+ * returning, so its only visible trace is the chain value passing through.
+ * Returns self. */
+typedef struct {
+    uint32_t vtable_0x00;
+    uint32_t state_0x04;
+    uint32_t buf_0x08;
+    uint32_t size_0x0C;
+    uint32_t field_0x10;
+    int32_t field_0x14;
+} Buffered181490;
+_Static_assert(sizeof(Buffered181490) == 0x18, "Buffered181490 size");
+
+#define BUFFERED_VTABLE_181490 0x0023D7B8u
+#define BUFFERED_HANDLER_181490 0x001AD1F8u
+#define BUFFERED_SIZE_181490 0x4000u
+
+static uint32_t construct_buffered_object(uint32_t self)
+{
+    Buffered181490 *o = GUEST(Buffered181490, self);
+    o->state_0x04 = 1;
+    o->buf_0x08 = 0;
+    o->size_0x0C = 0;
+    o->field_0x10 = 0;
+    o->field_0x14 = -1;
+    const uint32_t buf = (self + 0x2Fu) & ~0xFu;
+    o->vtable_0x00 = BUFFERED_VTABLE_181490;
+    const uint32_t args[2] = { buf, BUFFERED_SIZE_181490 };
+    guest_call(0x000B8CE0u, self, 0u, 2, args);
+    return self;
+}
+
+extern __thread uint32_t g_fs_base;   /* the guest SEH chain head (recomp runtime) */
+
+void objects_glue_construct_buffered_object(void)
+{
+    const uint32_t esp0 = g_esp;
+    const uint32_t self = g_ecx;
+    /* the SEH registration, slot for slot, exactly where the original put it */
+    GUEST_U32(esp0 - 0x04u) = 0xFFFFFFFFu;
+    GUEST_U32(esp0 - 0x08u) = BUFFERED_HANDLER_181490;
+    GUEST_U32(esp0 - 0x0Cu) = g_fs_base;
+    g_fs_base = esp0 - 0x0Cu;
+    GUEST_U32(esp0 - 0x10u) = self;
+    GUEST_U32(esp0 - 0x14u) = self;
+    GUEST_U32(esp0 - 0x04u) = 0u;
+
+    /* the callee's args go below the SEH frame, as the original's pushes put
+     * them: guest_call_raw writes at g_esp, and at entry esp it would land on
+     * the saved chain slot */
+    g_esp = esp0 - 0x18u;
+    g_eax = construct_buffered_object(self);
+    g_esp = esp0;
+
+    /* the callee's ret 8 leaves the saved chain at [esp+8] of the epilogue */
+    g_fs_base = GUEST_U32(esp0 - 0x0Cu);
+    guest_return(0);
+}
+
+int objects_writes_construct_buffered_object(GuestRange *out, int max)
+{
+    if (max < 1) return 0;
+    out[0].va = g_ecx;
+    out[0].len = 0x18;
+    return 1;
+}
+
+/* ---------------------------------------------------------------------
+ * Batch 42: the boot-time subsystem constructors reached from the title
+ * init chain. Each is a thiscall `ret` whose only result is self.
+ * ------------------------------------------------------------------- */
+
+/* 0x000CE570: construct the 0x3004-byte record table at self: 0x100
+ * entries of 0x2C bytes { -1, 0, 0, 0, 0, 0 } at the head, a zero word
+ * at +0x2C00 and a -1-filled block of 0x100 dwords at +0x2C04. */
+typedef struct {
+    uint32_t mark_0x00;
+    uint32_t zero_0x04[4];
+    uint8_t unknown_0x14[0x10];
+    uint16_t half_0x24;
+    uint16_t half_0x26;
+    uint8_t unknown_0x28[4];
+} Rec2C_570;
+_Static_assert(sizeof(Rec2C_570) == 0x2Cu, "record size");
+static uint32_t construct_record_table(uint32_t self)
+{
+    Rec2C_570 *recs = GUEST(Rec2C_570, self);
+    const uint32_t fill_addr = self + 0x2C04u;
+    uint32_t *fill = GUEST(uint32_t, fill_addr);
+    const uint32_t mark = self + 0x2C00u;
+    uint32_t i, j;
+    for (i = 0; i < 0x100u; i++) {
+        recs[i].mark_0x00 = 0xFFFFFFFFu;
+        for (j = 0; j < 4u; j++)
+            recs[i].zero_0x04[j] = 0u;
+        recs[i].half_0x24 = 0u;
+        recs[i].half_0x26 = 0u;
+    }
+    for (i = 0; i < 0x100u; i++)
+        fill[i] = 0xFFFFFFFFu;
+    *GUEST(uint32_t, mark) = 0u;
+    return self;
+}
+void objects_glue_construct_record_table(void)
+{
+    g_eax = construct_record_table(g_ecx);
+    guest_return(0);
+}
+int objects_writes_construct_record_table(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 0x2C04u);
+    return add_write_range(out, max, n, g_ecx + 0x2C04u, 0x400u);
+}
+
+/* 0x00134650: construct the 0x3A7C-byte system object at self: vtable
+ * words in the header, 0x100 zeroed 0x38-byte slots from +0x30 and
+ * three zero words further in. */
+typedef struct {
+    uint32_t vtable_0x00;
+    uint32_t vtable_0x04;
+    uint32_t vtable_0x08;
+    uint8_t unknown_0x0C[2];
+    uint16_t flag_0x0E;
+    uint32_t zero_0x10;
+    uint32_t unknown_0x14;
+} SysHdr_650;
+_Static_assert(offsetof(SysHdr_650, flag_0x0E) == 0xEu, "sys hdr flag");
+_Static_assert(sizeof(SysHdr_650) == 0x18u, "sys hdr size");
+typedef struct {
+    float f_0x00;
+    uint32_t w_0x04;
+    uint32_t w_0x08;
+    uint16_t h_0x0C;
+    uint16_t pad_0x0E;
+    uint32_t w_0x10;
+    uint32_t w_0x14;
+    float f_0x18;
+    float f_0x1C;
+    uint8_t unknown_0x20[0x18u];
+} Slot38_650;
+_Static_assert(sizeof(Slot38_650) == 0x38u, "slot size");
+static uint32_t construct_system_object(uint32_t self)
+{
+    SysHdr_650 *h = GUEST(SysHdr_650, self);
+    const uint32_t slots_addr = self + 0x30u;
+    Slot38_650 *slots = GUEST(Slot38_650, slots_addr);
+    const uint32_t w3818 = self + 0x3818u;
+    const uint32_t w38E4 = self + 0x38E4u;
+    const uint32_t w3A78 = self + 0x3A78u;
+    uint32_t i;
+    h->vtable_0x04 = 0x00230588u;
+    h->flag_0x0E = 1u;
+    h->zero_0x10 = 0u;
+    h->vtable_0x08 = 0x00230CDCu;
+    h->vtable_0x00 = 0x00237D4Cu;
+    h->vtable_0x04 = 0x00237D3Cu;
+    h->vtable_0x08 = 0x00237D0Cu;
+    h->unknown_0x14 = 0u;
+    for (i = 0; i < 0x100u; i++) {
+        slots[i].f_0x00 = 0.0f;
+        slots[i].w_0x04 = 0u;
+        slots[i].w_0x08 = 0u;
+        slots[i].h_0x0C = 0u;
+        slots[i].w_0x10 = 0u;
+        slots[i].w_0x14 = 0u;
+        slots[i].f_0x18 = 0.0f;
+        slots[i].f_0x1C = 0.0f;
+    }
+    *GUEST(uint32_t, w3818) = 0u;
+    *GUEST(uint32_t, w38E4) = 0u;
+    *GUEST(uint32_t, w3A78) = 0u;
+    return self;
+}
+void objects_glue_construct_system_object(void)
+{
+    g_eax = construct_system_object(g_ecx);
+    guest_return(0);
+}
+int objects_writes_construct_system_object(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 0x18u);
+    n = add_write_range(out, max, n, g_ecx + 0x30u, 0x3800u);
+    n = add_write_range(out, max, n, g_ecx + 0x38E4u, 4u);
+    return add_write_range(out, max, n, g_ecx + 0x3A78u, 4u);
+}
+
+/* 0x000DB2D0: construct the 0x4A3C-byte manager at self: reset the head
+ * object, store the vtable and the two buffer pointers, init four
+ * embedded 0xC04-byte system objects, then clear the tail flags block. */
+#define SYS_OBJ_INIT_DB2D0_VA 0x000DBCE0u
+#define HEAD_RESET_DB2D0_VA 0x000DAB00u
+static const uint32_t k_sys_args_db2d0[3] = { 0x00000000u, 1u, 0x1000u };
+static uint32_t construct_manager(uint32_t self)
+{
+    const uint32_t vt_slot = self;
+    const uint32_t f1c = self + 0x1Cu;
+    const uint32_t f20 = self + 0x20u;
+    const uint32_t buf = self + 0x24u;
+    const uint32_t bufptr_slot = self + 0x1A14u;
+    const uint32_t obj0 = self + 0x1A18u;
+    const uint32_t obj1 = self + 0x261Cu;
+    const uint32_t obj2 = self + 0x3220u;
+    const uint32_t obj3 = self + 0x3E24u;
+    const uint32_t flags_slot = self + 0x4A30u;
+    uint32_t a0;
+    guest_call(HEAD_RESET_DB2D0_VA, self, 0u, 0u, 0);
+    *GUEST(uint32_t, vt_slot) = 0x00233B18u;
+    *GUEST(uint32_t, f1c) = 0u;
+    *GUEST(uint32_t, f20) = 0u;
+    *GUEST(uint32_t, bufptr_slot) = buf;
+    a0 = buf;
+    guest_call(SYS_OBJ_INIT_DB2D0_VA, obj0, 0u, 3u, (const uint32_t[]){ a0, 1u, 0x1000u });
+    a0 = *GUEST(const uint32_t, bufptr_slot);
+    guest_call(SYS_OBJ_INIT_DB2D0_VA, obj1, 0u, 3u, (const uint32_t[]){ a0, 1u, 0x1000u });
+    a0 = *GUEST(const uint32_t, bufptr_slot);
+    guest_call(SYS_OBJ_INIT_DB2D0_VA, obj2, 0u, 3u, (const uint32_t[]){ a0, 1u, 0x1000u });
+    a0 = *GUEST(const uint32_t, bufptr_slot);
+    guest_call(SYS_OBJ_INIT_DB2D0_VA, obj3, 0u, 3u, (const uint32_t[]){ a0, 1u, 0x1000u });
+    {
+        const uint32_t cleared = (*GUEST(const uint32_t, flags_slot) & 0xFFFFFFC9u) | 1u;
+        const uint32_t f28 = self + 0x4A28u, f2c = self + 0x4A2Cu;
+        const uint32_t f34 = self + 0x4A34u, f38 = self + 0x4A38u;
+        *GUEST(uint32_t, f28) = 0u;
+        *GUEST(uint32_t, f2c) = 0u;
+        *GUEST(uint32_t, flags_slot) = cleared;
+        *GUEST(uint32_t, f34) = 0u;
+        *GUEST(uint8_t, f38) = 0u;
+    }
+    return self;
+}
+void objects_glue_construct_manager(void)
+{
+    g_eax = construct_manager(g_ecx);
+    guest_return(0);
+}
+int objects_writes_construct_manager(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 0x24u);
+    n = add_write_range(out, max, n, g_ecx + 0x1A14u, 4u);
+    n = add_write_range(out, max, n, g_ecx + 0x1A18u, 0xC04u);
+    n = add_write_range(out, max, n, g_ecx + 0x261Cu, 0xC04u);
+    n = add_write_range(out, max, n, g_ecx + 0x3220u, 0xC04u);
+    n = add_write_range(out, max, n, g_ecx + 0x3E24u, 0xC04u);
+    return add_write_range(out, max, n, g_ecx + 0x4A28u, 0x14u);
+}
+
+/* 0x00097950: construct the 0x104-byte tuning block at self: a table of
+ * small integer constants, a memset-filled tail and three magic words
+ * over the filled part. */
+#define TAIL_FILL_97950_VA 0x000D51D0u
+static const uint32_t k_tune_97950[50] = {
+    0x104u, 0xCu, 0x1Au, 0x42u, 0x93u, 7u, 9u, 5u, 6u, 0x30u,
+    4u, 0x18u, 0x79u, 0u, 0x54u, 0x40u, 0x54u, 0x5Cu, 8u, 0x70u,
+    0x190u, 0x4D8u, 0x280u, 0x48Cu, 0xC0u, 0x48u, 0x4Cu, 0x60u, 0x64u, 0xCu,
+    0x14u, 0x1A0u, 0x1E8u, 0x490u, 0x67Cu, 0x7Cu, 0xC8u, 0x11Cu, 0xB8u, 0x1E0u,
+    0x20u, 0x124u, 0x124u, 0x150u, 0x150u, 8u, 0x1Cu, 0x50u, 0x50u, 0x54u
+};
+static uint32_t construct_tuning_block(uint32_t self)
+{
+    uint32_t *w = GUEST(uint32_t, self);
+    const uint32_t tail = self + 0xC8u;
+    uint32_t i;
+    for (i = 0; i < 50u; i++)
+        w[i] = k_tune_97950[i];
+    {
+        const uint32_t args[1] = { 0x3Cu };
+        const uint32_t t4 = tail + 4u, t38 = tail + 0x38u;
+        guest_call(TAIL_FILL_97950_VA, tail, 0u, 1u, args);
+        *GUEST(uint32_t, tail) = 0x3A921669u;
+        *GUEST(uint32_t, t4) = 0x88B2EE0Au;
+        *GUEST(uint32_t, t38) = 0xA141094Du;
+    }
+    return self;
+}
+void objects_glue_construct_tuning_block(void)
+{
+    g_eax = construct_tuning_block(g_ecx);
+    guest_return(0);
+}
+int objects_writes_construct_tuning_block(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 0xC8u);
+    return add_write_range(out, max, n, g_ecx + 0xC8u, 0x3Cu);
+}
+
+/* 0x000D1E30: construct the 0xA34-byte camera-like controller at self:
+ * vtable, zeroed float fields, two embedded sub-objects at +0x9EC, a
+ * block of float constants and sentinels at +0xA00, three runs of
+ * 1.0f/0.0f floats around +0x900, and a final field-0x50 setup call. */
+#define SUBOBJ_CTOR_D1E30_VA 0x000CFB50u
+#define FIELD50_SETUP_D1E30_VA 0x000D0430u
+#define FLT_ONE_D1E30 0x00225C28u
+#define FLT_A_D1E30 0x00225C3Cu
+#define FLT_B_D1E30 0x00229F90u
+#define FLT_C_D1E30 0x00233368u
+#define FLT_D_D1E30 0x00229C44u
+#define FLT_E_D1E30 0x00225C84u
+typedef struct {
+    uint32_t w_0x00;
+    uint32_t w_0x04;
+    float f_0x08;
+    float f_0x0C;
+    float f_0x10;
+    uint32_t w_0x14;
+    float f_0x18;
+    uint32_t w_0x1C;
+    float f_0x20;
+    float f_0x24;
+    float f_0x28;
+    float f_0x2C;
+    uint32_t w_0x30;
+} CtrlBlk_1E30;
+_Static_assert(sizeof(CtrlBlk_1E30) == 0x34u, "ctrl block");
+static uint32_t construct_controller(uint32_t self)
+{
+    const uint32_t vt_slot = self;
+    const uint32_t f4 = self + 4u;
+    const uint32_t f40 = self + 0x40u;
+    const uint32_t f9dc = self + 0x9DCu;
+    const uint32_t b9e8 = self + 0x9E8u, b9e9 = self + 0x9E9u;
+    const uint32_t sub0 = self + 0x9ECu, sub1 = self + 0x9ECu + 8u;
+    const uint32_t blk_addr = self + 0xA00u;
+    const uint32_t h854 = self + 0x854u, h8d8 = self + 0x8D8u;
+    const uint32_t runs_addr = self + 0x8DCu;
+    float *runs = GUEST(float, runs_addr);
+    const float one = *GUEST(const float, FLT_ONE_D1E30);
+    float *hf = GUEST(float, f4);
+    CtrlBlk_1E30 *blk = GUEST(CtrlBlk_1E30, blk_addr);
+    uint32_t i;
+    *GUEST(uint32_t, vt_slot) = 0x00233370u;
+    for (i = 0; i < 7u; i++)
+        hf[i] = 0.0f;
+    { float *f40f = GUEST(float, f40);
+      f40f[0] = 0.0f; f40f[1] = one; f40f[2] = 0.0f; f40f[3] = one; }
+    *GUEST(uint32_t, f9dc) = 0u;
+    *GUEST(uint8_t, b9e8) = 0u;
+    *GUEST(uint8_t, b9e9) = 0u;
+    guest_call(SUBOBJ_CTOR_D1E30_VA, sub0, 0u, 0u, 0);
+    guest_call(SUBOBJ_CTOR_D1E30_VA, sub1, 0u, 0u, 0);
+    blk->f_0x10 = *GUEST(const float, FLT_A_D1E30);
+    blk->f_0x18 = *GUEST(const float, FLT_B_D1E30);
+    blk->f_0x20 = *GUEST(const float, FLT_C_D1E30);
+    blk->f_0x24 = *GUEST(const float, FLT_D_D1E30);
+    blk->f_0x28 = *GUEST(const float, FLT_D_D1E30);
+    blk->f_0x2C = *GUEST(const float, FLT_E_D1E30);
+    blk->w_0x00 = 0xFFFFD8F0u;
+    blk->w_0x14 = 0xFFFFD8F0u;
+    blk->w_0x1C = 0xFFFFD8F0u;
+    blk->w_0x04 = 0u;
+    blk->f_0x08 = 0.0f;
+    blk->f_0x0C = one;
+    blk->w_0x30 = 0xFFFFFFFFu;
+    *GUEST(uint16_t, h854) = 0x100u;
+    *GUEST(uint16_t, h8d8) = 0x10u;
+    for (i = 0; i < 48u; i++)
+        runs[i] = one;
+    for (i = 48u; i < 64u; i++)
+        runs[i] = 0.0f;
+    {
+        const uint32_t args[1] = { 1u };
+        guest_call(FIELD50_SETUP_D1E30_VA, self, 0u, 1u, args);
+    }
+    return self;
+}
+void objects_glue_construct_controller(void)
+{
+    g_eax = construct_controller(g_ecx);
+    guest_return(0);
+}
+int objects_writes_construct_controller(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 0x20u);
+    n = add_write_range(out, max, n, g_ecx + 0x40u, 0x10u);
+    n = add_write_range(out, max, n, g_ecx + 0x9DCu, 0x10u);
+    n = add_write_range(out, max, n, g_ecx + 0x9ECu, 0x10u);
+    n = add_write_range(out, max, n, g_ecx + 0xA00u, 0x34u);
+    n = add_write_range(out, max, n, g_ecx + 0x854u, 2u);
+    n = add_write_range(out, max, n, g_ecx + 0x8D8u, 2u);
+    n = add_write_range(out, max, n, g_ecx + 0x8DCu, 0x100u);
+    return add_write_range(out, max, n, g_ecx, 0x54u);
+}
+
+/* 0x000677B0: construct the 0x144-byte physics descriptor at self: a
+ * zeroed header and a lattice of 0x40-byte cells, each cell zero except
+ * for a 0.1f and a 0.5f next to each other (+0x24 / +0x28 in the first),
+ * with the cells' outer holes left untouched. */
+static uint32_t construct_physics_descriptor(uint32_t self)
+{
+    static const uint32_t zero_offs[61] = {
+        0x00u, 0x04u, 0x08u, 0x0Cu, 0x10u, 0x14u, 0x18u, 0x1Cu, 0x20u,
+        0x30u, 0x34u, 0x3Cu, 0x40u, 0x44u, 0x48u, 0x4Cu, 0x50u, 0x54u,
+        0x58u, 0x5Cu, 0x60u, 0x70u, 0x74u, 0x7Cu, 0x80u, 0x84u, 0x88u,
+        0x8Cu, 0x90u, 0x94u, 0x98u, 0x9Cu, 0xA0u, 0xB0u, 0xB4u, 0xBCu,
+        0xC0u, 0xC4u, 0xC8u, 0xCCu, 0xD0u, 0xD4u, 0xD8u, 0xDCu, 0xE0u,
+        0xF0u, 0xF4u, 0xFCu, 0x100u, 0x104u, 0x108u, 0x10Cu, 0x110u,
+        0x114u, 0x118u, 0x11Cu, 0x120u, 0x130u, 0x134u, 0x13Cu, 0x140u
+    };
+    static const uint32_t half_offs[5] = { 0x28u, 0x68u, 0xA8u, 0xE8u, 0x128u };
+    static const uint32_t tenth_offs[5] = { 0x24u, 0x64u, 0xA4u, 0xE4u, 0x124u };
+    uint32_t i;
+    for (i = 0; i < 61u; i++) {
+        const uint32_t slot = self + zero_offs[i];
+        *GUEST(uint32_t, slot) = 0u;
+    }
+    for (i = 0; i < 5u; i++) {
+        const uint32_t slot = self + half_offs[i];
+        *GUEST(float, slot) = 0.5f;
+    }
+    for (i = 0; i < 5u; i++) {
+        const uint32_t slot = self + tenth_offs[i];
+        *GUEST(float, slot) = 0.1f;
+    }
+    return self;
+}
+void objects_glue_construct_physics_descriptor(void)
+{
+    g_eax = construct_physics_descriptor(g_ecx);
+    guest_return(0);
+}
+int objects_writes_construct_physics_descriptor(GuestRange *out, int max)
+{
+    static const uint32_t starts[8] = {
+        0x00u, 0x30u, 0x70u, 0x7Cu, 0xB0u, 0xBCu, 0xF0u, 0xFCu
+    };
+    static const uint32_t lens[8] = {
+        0x2Cu, 0x3Cu, 8u, 0x30u, 8u, 0x30u, 8u, 0x48u
+    };
+    int i, n = 0;
+    for (i = 0; i < 8; i++)
+        n = add_write_range(out, max, n, g_ecx + starts[i], lens[i]);
+    return n;
+}
+/* 0x00114AD0 constructs the base part of the object (and through it the handle
+ * slot allocation); it stays lifted. */
+#define HANDLE_OBJECT_BASE_CTOR_VA  0x00114AD0u
+#define HANDLE_OBJECT_MGR_GLOBAL_VA 0x0028676Cu
+
+/* 0x00097F40: construct a handle-registered object. The base constructor
+ * 0x00114AD0 (lifted) reserves a slot in the global handle manager and fills
+ * the first 0x1C bytes with its own argument; this routine then installs the
+ * two vtable words, copies the source link at arg1+0x12C, zeroes the state
+ * bytes and stores the remaining arguments. Returns self. */
+static uint32_t handle_object_construct(uint32_t self, uint32_t ctor_arg,
+                                        uint32_t arg1, uint32_t arg2,
+                                        uint32_t arg3)
+{
+    const uint32_t a00 = self;
+    const uint32_t a1c = self + 0x1Cu, a20 = self + 0x20u, a24 = self + 0x24u;
+    const uint32_t a28 = self + 0x28u, a2c = self + 0x2Cu, a30 = self + 0x30u;
+    const uint32_t a34 = self + 0x34u, a35 = self + 0x35u, a36 = self + 0x36u;
+    const uint32_t a37 = self + 0x37u, a38 = self + 0x38u, a3c = self + 0x3Cu;
+    const uint32_t a40 = self + 0x40u;
+    const uint32_t src_at = arg1 + 0x12Cu;
+    uint32_t pushed = ctor_arg;
+    uint32_t link;
+    guest_call_raw(HANDLE_OBJECT_BASE_CTOR_VA, self, 0u, 1u, &pushed);
+    *GUEST(uint32_t, a1c) = 0x002297B8u;
+    *GUEST(uint32_t, a20) = arg1;
+    *GUEST(uint32_t, a00) = 0x0022F1D0u;
+    *GUEST(uint32_t, a1c) = 0x0022FDF8u;
+    link = GUEST_U32(src_at);
+    *GUEST(uint8_t, a28) = 0u;
+    *GUEST(uint32_t, a2c) = 0u;
+    *GUEST(uint32_t, a30) = 0u;
+    *GUEST(uint8_t, a34) = 0u;
+    *GUEST(uint8_t, a35) = 0u;
+    *GUEST(uint8_t, a36) = 0u;
+    *GUEST(uint8_t, a37) = 0u;
+    *GUEST(uint32_t, a40) = arg3;
+    *GUEST(uint32_t, a24) = link;
+    *GUEST(uint32_t, a38) = 0xFFFFFFFFu;
+    *GUEST(uint32_t, a3c) = arg2;
+    return self;
+}
+
+/* thiscall, three stack arguments; ret 16. */
+void objects_glue_handle_object_construct(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t self = g_ecx;
+    const uint32_t a0 = guest_arg(0), a1 = guest_arg(1);
+    const uint32_t a2 = guest_arg(2), a3 = guest_arg(3);
+    g_esp = entry - 0x10u;
+    g_eax = handle_object_construct(self, a0, a1, a2, a3);
+    g_esp = entry;
+    guest_return(16);
+}
+
+/* The base constructor's chain writes self[0..0x44), five manager words and
+ * the four bytes of the popped slot object. The two refill paths (free list
+ * empty) carve fresh blocks and are declined. */
+int objects_writes_handle_object_construct(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t mgr = GUEST_U32(HANDLE_OBJECT_MGR_GLOBAL_VA);
+    const uint32_t mgr_free_at = mgr + 0x44u;
+    uint32_t free_count, slots_at, slot_at;
+    int n;
+    if (mgr == 0u)
+        return -1;
+    free_count = GUEST_U32(mgr_free_at);
+    if (free_count == 0u)
+        return -1;   /* 0x000D8700 / the block scan: unbounded */
+    slots_at = GUEST_U32(mgr + 0x40u);
+    slot_at = slots_at + (free_count - 1u) * 4u;
+    n = add_write_range(out, max, 0, self, 0x44u);
+    n = add_write_range(out, max, n, mgr + 0x28u, 4u);
+    n = add_write_range(out, max, n, mgr_free_at, 4u);
+    n = add_write_range(out, max, n, mgr + 0x48u, 8u);   /* the 0x48 and 0x4C words */
+    n = add_write_range(out, max, n, mgr + 0x50u, 4u);
+    return add_write_range(out, max, n, GUEST_U32(slot_at), 4u);
+}
+
+/* 0x00099040: construct the class with the vtable at 0x0022F328 on top of the
+ * handle-registered object (0x00097F40, given the same four arguments): its two vtables,
+ * an index of -1 and two rows of four flags cleared. Returns the object. */
+#define HANDLE_OBJECT_CONSTRUCT_VA 0x00097F40u
+#define VTABLE_22F328 0x0022F328u
+#define VTABLE_22FDF8 0x0022FDF8u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint8_t  unknown_0x04[0x18];
+    uint32_t second_vtable;      /* +0x1C */
+    uint8_t  unknown_0x20[0x24];
+    int32_t  index;              /* +0x44  -1: none */
+    uint8_t  flags_0x48[4];      /* +0x48 */
+    uint8_t  flags_0x4C[4];      /* +0x4C */
+} HandleObject22F328;
+_Static_assert(offsetof(HandleObject22F328, second_vtable) == 0x1C, "HandleObject22F328 layout");
+_Static_assert(offsetof(HandleObject22F328, index) == 0x44, "HandleObject22F328 layout");
+_Static_assert(sizeof(HandleObject22F328) == 0x50, "HandleObject22F328 layout");
+
+static void construct_22f328(HandleObject22F328 *o, uint32_t self, const uint32_t base_args[4])
+{
+    guest_thiscall(HANDLE_OBJECT_CONSTRUCT_VA, self, 4, base_args);
+    o->vtable = VTABLE_22F328;
+    o->second_vtable = VTABLE_22FDF8;
+    o->index = -1;
+    for (int i = 0; i < 4; i++) {
+        o->flags_0x48[i] = 0;
+        o->flags_0x4C[i] = 0;
+    }
+}
+
+/* thiscall, four arguments; ret 16; eax = this. The original calls the base constructor
+ * with one register saved below its return address. */
+void objects_glue_construct_22f328(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const uint32_t args[4] = { guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3) };
+    g_esp = entry - 4u;
+    construct_22f328(GUEST(HandleObject22F328, self), self, args);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(16);
+}
+
+/* the base's ranges (-1 when the handle pool has to grow), then this class's own fields */
+int objects_writes_construct_22f328(GuestRange *out, int max)
+{
+    const int n = objects_writes_handle_object_construct(out, max);
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(HandleObject22F328, index),
+                           (uint32_t)(sizeof(HandleObject22F328) - offsetof(HandleObject22F328, index)));
+}
+
+/* 0x000DA910: signal the event object stored at self+0x00 through the XAPI
+ * SetEvent thunk (lifted; it jumps to the kernel bridge). The bridge writes
+ * guest memory only for an allowlisted title-built event, where it sets the
+ * signal-state word at event+0x04 to 1; every other handle goes through a
+ * host shadow and leaves guest memory alone. The thunk always returns
+ * success, so the routine returns 1. */
+#define SET_EVENT_THUNK_VA 0x000B4143u
+
+static uint32_t object_signal_event(uint32_t ev)
+{
+    return guest_call_raw(SET_EVENT_THUNK_VA, 0u, 0u, 1u, &ev);
+}
+
+/* thiscall, no stack arguments. */
+void objects_glue_object_signal_event(void)
+{
+    const uint32_t ev = GUEST_U32(g_ecx);
+    g_eax = object_signal_event(ev);
+    guest_return(0);
+}
+
+/* The bridge treats a word as a title-built KEVENT when the type byte is 0
+ * or 1 and the size byte is 4, in RAM or the contiguous window. Declaring
+ * the signal word for every such object over-declares the host-shadow cases
+ * (a KeInitializeEvent shadow or an NtCreateEvent handle writes nothing),
+ * which is safe; a token-shaped handle is rejected before any read. */
+int objects_writes_object_signal_event(GuestRange *out, int max)
+{
+    const uint32_t ev = GUEST_U32(g_ecx);
+    if (ev >= 0x10000u && (ev & 3u) == 0u &&
+        (ev < 0x04000000u || (ev >= 0x80000000u && ev < 0x84000000u))) {
+        const uint32_t hdr = GUEST_U32(ev);
+        if ((hdr & 0xFFu) <= 1u && ((hdr >> 16) & 0xFFu) == 4u)
+            return add_write_range(out, max, 0, ev + 4u, 4u);
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- 0x0020C8F0
+ * Conditional state update on an object (in the return register) with a
+ * value (in the argument register). When field_28C is nonzero the object is
+ * updated: field_28C is cleared, and depending on unsigned comparisons
+ * among (value - field_28C), field_290 and field_298, either fields 290/
+ * 294/298/29C are rewritten as a block or just 298/29C. Returns the object.
+ * Plain return, no stack args. */
+static uint32_t state_update(uint32_t obj, uint32_t value)
+{
+    uint32_t d_at = obj + 0x28Cu;
+    uint32_t e_at = obj + 0x290u;
+    uint32_t f_at = obj + 0x294u;
+    uint32_t g_at = obj + 0x298u;
+    uint32_t h_at = obj + 0x29Cu;
+    uint32_t c_at = obj + 0xCu;
+    uint32_t d = GUEST_U32(d_at);
+    if (d == 0u)
+        return obj;
+    uint32_t e = GUEST_U32(e_at);
+    uint32_t c = value - d;
+    *GUEST(uint32_t, d_at) = 0u;
+    if (c > e) {
+        uint32_t f = GUEST_U32(f_at);
+        uint32_t g = GUEST_U32(c_at);
+        *GUEST(uint32_t, g_at) = e;
+        *GUEST(uint32_t, e_at) = c;
+        *GUEST(uint32_t, f_at) = g;
+        *GUEST(uint32_t, h_at) = f;
+    } else if (c > GUEST_U32(g_at)) {
+        uint32_t g = GUEST_U32(c_at);
+        *GUEST(uint32_t, g_at) = c;
+        *GUEST(uint32_t, h_at) = g;
+    }
+    return obj;
+}
+
+void objects_glue_state_update(void)
+{
+    g_eax = state_update(g_eax, g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_state_update(GuestRange *out, int max)
+{
+    uint32_t obj = g_eax;
+    uint32_t value = g_ecx;
+    uint32_t d_at = obj + 0x28Cu;
+    uint32_t e_at = obj + 0x290u;
+    uint32_t f_at = obj + 0x294u;
+    uint32_t g_at = obj + 0x298u;
+    uint32_t h_at = obj + 0x29Cu;
+    uint32_t c_at = obj + 0xCu;
+    uint32_t d = GUEST_U32(d_at);
+    int n = 0;
+    if (d == 0u)
+        return 0;
+    n = add_write_range(out, max, n, d_at, 4u);
+    if (n < 0)
+        return -1;
+    if (value - d > GUEST_U32(e_at)) {
+        n = add_write_range(out, max, n, g_at, 4u);
+        if (n < 0)
+            return -1;
+        n = add_write_range(out, max, n, e_at, 4u);
+        if (n < 0)
+            return -1;
+        n = add_write_range(out, max, n, f_at, 4u);
+        if (n < 0)
+            return -1;
+        n = add_write_range(out, max, n, h_at, 4u);
+        if (n < 0)
+            return -1;
+    } else if (value - d > GUEST_U32(g_at)) {
+        n = add_write_range(out, max, n, g_at, 4u);
+        if (n < 0)
+            return -1;
+        n = add_write_range(out, max, n, h_at, 4u);
+        if (n < 0)
+            return -1;
+    }
+    return n;
+}
+
+/* ---------------------------------------------------------------- 0x001083B0
+ * In the 0x70-byte record array at this->+0x08, record `index` (arg 2): when
+ * the record's first dword (an object pointer) is non-zero, store
+ * arg1 * *(float*)(that object + 0x30) into the record's +8. Then tick the
+ * array's owner (0x000CCD90, animator_tick) with dt 0; when its al is non-zero
+ * and this->+0x28 is non-zero, set bit 0x10 in this->+0x4C. eax is left as the
+ * last load or the or result -- no meaningful return. */
+#define ANIMATOR_TICK_VA 0x000CCD90u
+
+typedef struct {
+    uint32_t obj;                /* +0x00 */
+    uint8_t  unknown_0x04[4];
+    float    field_0x08;         /* +0x08 arg1 * obj->+0x30 */
+    uint8_t  unknown_0x0C[0x64];
+} ScaleRecord70;
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t records;            /* +0x08 the 0x70-byte record array */
+    uint8_t  unknown_0x0C[0x1C];
+    uint32_t flag_holder;        /* +0x28 */
+    uint8_t  unknown_0x2C[0x20];
+    uint32_t flags_0x4C;         /* +0x4C */
+} ScaleOwner;
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    float    scale;              /* +0x30 the record's object scales arg1 by */
+} ScaleSource;
+_Static_assert(sizeof(ScaleRecord70) == 0x70, "ScaleRecord70 size");
+_Static_assert(offsetof(ScaleOwner, flags_0x4C) == 0x4C, "ScaleOwner layout");
+_Static_assert(offsetof(ScaleSource, scale) == 0x30, "ScaleSource layout");
+
+/* animation.c: animator_tick's write predictor with explicit arguments, so
+ * this routine can compose it at its own call site. */
+int animator_tick_writes(GuestRange *out, int max, uint32_t animator, uint32_t dt);
+
+static void scale_record_tick(ScaleOwner *o, float arg1, uint32_t index)
+{
+    if (!o->records)
+        return;
+    ScaleRecord70 *r = &GUEST(ScaleRecord70, o->records)[index];
+    if (r->obj) {
+        const ScaleSource *src = GUEST(const ScaleSource, r->obj);
+        r->field_0x08 = (float)x87_mul(arg1, src->scale);
+    }
+    uint32_t dt = 0;
+    uint32_t ticked = guest_thiscall(ANIMATOR_TICK_VA, o->records, 1, &dt);
+    if ((ticked & 0xFFu) && o->flag_holder)
+        o->flags_0x4C |= 0x10u;
+}
+
+void objects_glue_scale_record_tick(void)
+{
+    uint32_t arg1_bits = guest_arg(0);
+    float arg1;
+    memcpy(&arg1, &arg1_bits, 4);
+    scale_record_tick(GUEST(ScaleOwner, g_ecx), arg1, guest_arg(1));
+    guest_return(8);
+}
+
+int objects_writes_scale_record_tick(GuestRange *out, int max)
+{
+    const ScaleOwner *o = GUEST(const ScaleOwner, g_ecx);
+    if (!o->records)
+        return 0;                       /* the early return writes nothing */
+    int n = 0;
+    uint32_t rec_va = o->records + guest_arg(1) * 0x70u;
+    if (GUEST_U32(rec_va))
+        n = add_write_range(out, max, n, rec_va + 8u, 4u);
+    /* The tick runs with dt 0; compose its predictor. The +0x4C write depends
+     * on the tick's return, which a predictor cannot know: over-declare it
+     * whenever the guard field is non-zero (safe; under-declaring is not). */
+    const int ticked = n < 0 ? -1 : animator_tick_writes(out + n, max - n, o->records, 0u);
+    if (ticked < 0)
+        return -1;
+    n += ticked;
+    if (o->flag_holder)
+        n = add_write_range(out, max, n, g_ecx + 0x4Cu, 4u);
+    return n;
+}
+
+/* ---------------------------------------------------------------- 0x00108EA0
+ * Registers the sub-object at this->+0x08: arg2 goes to this->+0x0C, the
+ * vtable 0x00108B90 to the sub-object's +0x1C8 and `this` to its +0x1CC.
+ * Then looks `want` (the dword at [[this]->vtable+0x18]+4) up in the search
+ * table at [0x2745B4]+0x2C04 (0x000CE640, read-only), probes the table number
+ * [0x2745B4] with that index (0x000CE830), and starts the clip (0x000CC780) on
+ * the sub-object with (probed, arg1, arg3, arg4, arg5). Sets bit 0x10 in
+ * this->+0x4C when this->+0x28 is non-zero. Returns al = (probed != 0); the
+ * rest of eax is the last load or the or result. */
+#define PROBE_GLOBAL_VA     0x002745B4u
+#define REG_SUB_VTABLE_VAL  0x00108B90u
+#define REG_FLAGS_SET       0x10u
+
+typedef struct {
+    uint32_t vtable;              /* +0x00 */
+    uint8_t  unknown_0x04[4];
+    uint32_t child;               /* +0x08 the sub-object */
+    uint32_t arg2_slot;           /* +0x0C arg2 is stored here */
+    uint8_t  unknown_0x10[0x18];
+    uint32_t flag_holder;         /* +0x28 guards the flags write */
+    uint8_t  unknown_0x2C[0x20];
+    uint32_t flags;               /* +0x4C bit REG_FLAGS_SET is set */
+} RegisterOwner;
+typedef struct {
+    uint8_t  unknown_0x00[0x1C8];
+    uint32_t vtable_0x1C8;        /* +0x1C8 = REG_SUB_VTABLE_VAL */
+    uint32_t owner_0x1CC;         /* +0x1CC = the owner */
+} RegisterSub;
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t link_0x18;           /* +0x18 */
+} RegisterVtable;
+typedef struct {
+    uint8_t  unknown_0x00[4];
+    uint32_t want_0x04;           /* +0x04 the value looked up */
+} RegisterLink;
+_Static_assert(offsetof(RegisterOwner, flags) == 0x4C, "RegisterOwner layout");
+_Static_assert(offsetof(RegisterSub, owner_0x1CC) == 0x1CC, "RegisterSub layout");
+
+/* animation.c: the explicit-argument write predictor, so this routine can
+ * compose its callee at its own call site. */
+int clip_start_writes(GuestRange *out, int max, int n, uint32_t animator,
+                      uint32_t idx, uint32_t arg_slots_va);
+
+#define FIND_IN_TABLE_2C04_VA 0x000CE640u
+#define PROBE_TABLE_VALUE_VA  0x000CE830u
+#define CLIP_START_VA         0x000CC780u
+
+static uint32_t register_child_object(uint32_t self_va, uint32_t entry_eax, uint32_t edx,
+                                    RegisterOwner *o, uint32_t arg1, uint32_t arg2,
+                                    uint32_t arg3, uint32_t arg4, uint32_t arg5)
+{
+    RegisterSub *s;
+    if (!o->child)
+        return entry_eax & ~0xFFu;          /* al was cleared at entry */
+    s = GUEST(RegisterSub, o->child);
+    o->arg2_slot = arg2;
+    s->vtable_0x1C8 = REG_SUB_VTABLE_VAL;
+    s->owner_0x1CC = self_va;
+    {
+        const RegisterLink *link =
+            GUEST(const RegisterLink, GUEST(const RegisterVtable, o->vtable)->link_0x18);
+        uint32_t want = link->want_0x04;
+        uint32_t global = GUEST_U32(PROBE_GLOBAL_VA);
+        uint32_t found = guest_thiscall(FIND_IN_TABLE_2C04_VA, global, 1, &want);
+        uint32_t probe_args[2] = { found, arg1 };
+        uint32_t probed = guest_call(PROBE_TABLE_VALUE_VA, global, edx, 2, probe_args);
+        uint32_t clip_args[5] = { probed, arg1, arg3, arg4, arg5 };
+        uint32_t prev;
+        guest_thiscall(CLIP_START_VA, o->child, 5, clip_args);
+        if (o->flag_holder) {
+            o->flags |= REG_FLAGS_SET;
+            prev = o->flags;
+        } else {
+            prev = 0;
+        }
+        return (prev & ~0xFFu) | (probed != 0 ? 1u : 0u);
+    }
+}
+
+void objects_glue_register_child_object(void)
+{
+    uint32_t self = g_ecx;
+    g_eax = register_child_object(self, g_eax, g_edx, GUEST(RegisterOwner, self),
+                                guest_arg(0), guest_arg(1), guest_arg(2),
+                                guest_arg(3), guest_arg(4));
+    guest_return(0x14);
+}
+
+int objects_writes_register_child_object(GuestRange *out, int max)
+{
+    const RegisterOwner *o = GUEST(const RegisterOwner, g_ecx);
+    uint32_t E0 = g_esp;
+    int n = 0;
+    if (!o->child)
+        return 0;                       /* the early return writes nothing */
+    n = add_write_range(out, max, n, g_ecx + offsetof(RegisterOwner, arg2_slot), 4u);
+    n = add_write_range(out, max, n, o->child + offsetof(RegisterSub, vtable_0x1C8), 4u);
+    n = add_write_range(out, max, n, o->child + offsetof(RegisterSub, owner_0x1CC), 4u);
+    if (n < 0)
+        return -1;
+    /* 0xCE830's only write is its arg0 slot (0x0019E6E0 stores the found hash
+     * entry or the not-found marker through the pointer in that slot), and
+     * 0xCC780's arg-slot scratch likewise: both are this routine's own
+     * outgoing-argument frame, dead on return — the harness never compares
+     * them, so they are not declared. What outlives the call is the channel
+     * and the animator fields, composed with the index from arg3. */
+    n = clip_start_writes(out, max, n, o->child, GUEST_U32(E0 + offsetof(RegisterOwner, arg2_slot)), 0);
+    if (n < 0)
+        return -1;
+    if (o->flag_holder)                 /* not guarded by a call result */
+        n = add_write_range(out, max, n, g_ecx + offsetof(RegisterOwner, flags), 4u);
+    return n;
+}
+
+/* 0x000D1970: take an object from the pool for a request (0x000D03C0) and start it at a
+ * position, with a level it is at right away: kind 3, no mode value (0x000CFE50), flag 2,
+ * a float of the caller's at +0x1C, and the level's target set with no time to ease over
+ * (0x000CFE90). Does nothing more when the pool is empty. */
+#define OBJECT_POOL_CONSTRUCT_VA 0x000D03C0u
+#define MODE_OBJECT_SET_VA       0x000CFE50u    /* (value, held) */
+#define RETARGET_VA              0x000CFE90u    /* (target, time, heading for zero) */
+#define POSITIONED_KIND          3u
+#define POSITIONED_FLAG          0x02u
+
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t position[3];        /* +0x04  floats, copied as bits */
+    uint8_t  unknown_0x10[0x0C];
+    uint32_t value_0x1C;         /* a float, copied as bits */
+    uint8_t  unknown_0x20[0x24];
+    uint16_t kind;               /* +0x44 */
+    uint8_t  flags;              /* +0x46 */
+} PositionedObject;
+_Static_assert(offsetof(PositionedObject, value_0x1C) == 0x1C, "PositionedObject layout");
+_Static_assert(offsetof(PositionedObject, kind) == 0x44, "PositionedObject layout");
+_Static_assert(offsetof(PositionedObject, flags) == 0x46, "PositionedObject layout");
+_Static_assert(sizeof(PositionedObject) <= POOL_OBJECT_SIZE, "PositionedObject inside the pool object");
+
+/* Returns the object, or 0. `level` and `value` are floats as bits. */
+static uint32_t positioned_object_start(uint32_t pool_va, uint32_t request_va, const uint32_t position[3],
+                                        uint32_t level, uint32_t value)
+{
+    const uint32_t no_mode[2] = { 0, 0 };
+    const uint32_t at_once[3] = { level, 0, 0 };
+    uint32_t object_va = guest_thiscall(OBJECT_POOL_CONSTRUCT_VA, pool_va, 1, &request_va);
+    PositionedObject *o = GUEST(PositionedObject, object_va);
+
+    if (object_va == 0)
+        return 0;
+    o->kind = POSITIONED_KIND;
+    guest_thiscall(MODE_OBJECT_SET_VA, object_va, 2, no_mode);
+    o->flags |= POSITIONED_FLAG;
+    o->value_0x1C = value;
+    for (int i = 0; i < 3; i++)
+        o->position[i] = position[i];
+    guest_thiscall(RETARGET_VA, object_va, 3, at_once);
+    return object_va;
+}
+
+/* thiscall, (request, position, level, value); ret 16. eax is 0 without an object, else
+ * the position's third word: the retarget leaves eax alone when it does not ease, and a
+ * time of 0 never does (its threshold is the constant 1e-7). */
+void objects_glue_positioned_object_start(void)
+{
+    const uint32_t *position = GUEST(const uint32_t, guest_arg(1));
+    g_eax = positioned_object_start(g_ecx, guest_arg(0), position, guest_arg(2), guest_arg(3))
+          ? position[2] : 0;
+    guest_return(16);
+}
+
+/* the pool's count and the object, which holds every field set afterwards */
+int objects_writes_positioned_object_start(GuestRange *out, int max)
+{
+    return object_pool_construct_ranges(out, max, 0, g_ecx, guest_arg(0));
+}

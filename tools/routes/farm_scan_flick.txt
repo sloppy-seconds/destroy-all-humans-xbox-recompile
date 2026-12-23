@@ -1,0 +1,53 @@
+# farm_pk_cows.txt's set-up (abilities unlocked, the player beside the cows, tutorial
+# dismissed), then the target lock (left trigger) held while the right stick is flicked left and right: the flick between targets (0xA0800).
+200  -
+8    START
+300  -
+8    START
+300  -
+8    START
+300  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+400  -
+700  -
+8    A
+92   -
+8    A
+92   -
+8    A
+120  LT
+6    LT  0 0 30000 0     # flick right
+60   LT
+6    LT  0 0 30000 0
+60   LT
+6    LT  0 0 -30000 0    # flick left
+60   LT
+6    LT  0 0 -30000 0
+60   LT
+6    LT  0 0 -30000 0
+60   LT
+6    LT  0 0 0 30000     # up
+60   LT
+6    LT  0 0 0 -30000    # down
+60   LT
+6    LT  0 0 30000 0
+60   LT
+6    LT  0 0 30000 0
+60   LT
+200  LT  0 0 30000 0     # held: one flick, then the rearm
+60   LT
+300  -

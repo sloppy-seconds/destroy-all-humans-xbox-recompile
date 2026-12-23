@@ -20,6 +20,7 @@
  * Evidence: src/recomp/gen/recomp_0026.c, sub_0010E290.
  */
 #include "readable.h"
+#include <stdbool.h>
 
 enum { SLOT_IN_USE = 0, SLOT_DELETED = 1, SLOT_NEVER_USED = 2 };
 #define HASH_NOT_FOUND 0xA00FA00Fu
@@ -101,4 +102,899 @@ void global_table_get_value_glue(void)
     guest_return(0);
 }
 
+/* 0x00110230: the value stored under the key, in the hash table that sits at +0x10
+ * of an object (its class is not known yet), or 0 when the key is absent. */
+typedef struct {
+    uint8_t   unknown_0x00[0x10];
+    HashTable table;             /* +0x10 */
+} TableOwner;
+_Static_assert(offsetof(TableOwner, table) == 0x10, "TableOwner layout");
+
+static uint32_t table_owner_get_value(uint32_t self, uint32_t key)
+{
+    return hash_get_value(&GUEST(const TableOwner, self)->table, key);
+}
+
+/* Thiscall, ret 4: ecx = the object; the one stack argument is a pointer to the key.
+ * The original reads the key through that pointer and then stores the key over the
+ * argument slot itself (its scratch for the key-by-reference call into hash_find):
+ * the store is kept here, so the caller's argument area matches. */
+void table_owner_glue_get_value(void)
+{
+    uint32_t key = GUEST_U32(guest_arg(0));
+    GUEST_U32(g_esp + 4u) = key;
+    g_eax = table_owner_get_value(g_ecx, key);
+    guest_return(4);
+}
+
+int table_owner_writes_get_value(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, 4);
+}
+
 int hash_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
+
+/* 0x001A99A0: the slot of a string in an open-addressing table keyed by strings. The
+ * string's hash is h = h * 31 + c over its signed bytes, kept to 31 bits; the table (the
+ * object's first dword) holds, for mask + 1 slots (mask is the third dword), the stored
+ * hash of each slot (-1 = empty) followed by a pointer to its string. Probing starts at
+ * hash & mask and steps by one, wrapping; a slot matches when its stored hash and its
+ * string (strcmp 0x000B9AA0, not readable here) both equal. Returns the slot's index, or
+ * mask + 1 when an empty slot is reached first. A full table without a match never ends
+ * (kept). */
+#define STRCMP_VA        0x000B9AA0u
+#define EMPTY_SLOT_HASH  0xFFFFFFFFu
+#define HASH_MULTIPLIER  31u
+#define HASH_MASK_31     0x7FFFFFFFu
+
+typedef struct {
+    uint32_t slots;              /* +0x00  uint32_t hashes[mask + 1], then char *names[mask + 1] */
+    uint32_t unknown_0x04;
+    uint32_t mask;               /* +0x08 */
+} StringKeyedTable;
+_Static_assert(offsetof(StringKeyedTable, mask) == 8, "StringKeyedTable layout");
+
+static uint32_t string_hash31(const char *s)
+{
+    uint32_t h = 0;
+    for (; *s; s++)
+        h = h * HASH_MULTIPLIER + (uint32_t)(int32_t)*s;
+    return h & HASH_MASK_31;
+}
+
+static uint32_t string_table_find(const StringKeyedTable *t, uint32_t name_va)
+{
+    uint32_t hash = string_hash31(GUEST(const char, name_va));
+    uint32_t slot = hash & t->mask;
+
+    while (GUEST(const uint32_t, t->slots)[slot] != EMPTY_SLOT_HASH) {
+        const uint32_t *hashes = GUEST(const uint32_t, t->slots);
+        if (hashes[slot] == hash) {
+            uint32_t args[2] = { name_va, hashes[t->mask + slot + 1u] };
+            if (guest_call(STRCMP_VA, 0, 0, 2, args) == 0)
+                return slot;
+        }
+        slot = (slot + 1u) & t->mask;
+    }
+    return t->mask + 1u;
+}
+
+/* thiscall, (string pointer); eax = the slot or mask + 1 */
+void string_table_glue_find(void)
+{
+    g_eax = string_table_find(GUEST(const StringKeyedTable, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x001A98A0: the third per-slot array of the string-keyed table (after the hashes and
+ * the names; what it holds is unknown), entry `slot`. */
+enum { ARRAYS_BEFORE_THIRD = 2 };
+
+static uint32_t string_table_third_array_entry(const StringKeyedTable *t, uint32_t slot)
+{
+    uint32_t entries_per_array = t->mask + 1u;
+    return GUEST(const uint32_t, t->slots)[ARRAYS_BEFORE_THIRD * entries_per_array + slot];
+}
+
+/* thiscall, (slot); eax = the entry */
+void string_table_glue_third_array_entry(void)
+{
+    g_eax = string_table_third_array_entry(GUEST(const StringKeyedTable, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x001A98C0: the first slot after `slot` that is in use (its hash is not the empty
+ * marker). Returns mask + 1 when there is none; when slot + 1 is already past the mask
+ * it is returned as it is (kept). Signed compares, as the original. */
+static int32_t string_table_next_used_slot(const StringKeyedTable *t, int32_t slot)
+{
+    const uint32_t *hashes = GUEST(const uint32_t, t->slots);
+    int32_t next = slot + 1;
+
+    while (next <= (int32_t)t->mask) {
+        if (hashes[next] != EMPTY_SLOT_HASH)
+            break;
+        next++;
+    }
+    return next;
+}
+
+/* thiscall, (slot); eax = the slot found */
+void string_table_glue_next_used_slot(void)
+{
+    g_eax = (uint32_t)string_table_next_used_slot(GUEST(const StringKeyedTable, g_ecx),
+                                                  (int32_t)guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x000E31B0: is the key in the hash table (hash_find does not say "not found")?
+ * The iterator hash_find returns is kept in the routine's own frame. */
+static bool hash_contains(const HashTable *table, uint32_t key)
+{
+    return hash_find(table, key) != HASH_NOT_FOUND;
+}
+
+/* thiscall, (key); al = the answer, the rest of eax is the address of the frame slot the
+ * original gave hash_find (compared by al only) */
+void hash_glue_contains(void)
+{
+    bool found = hash_contains(GUEST(const HashTable, g_ecx), guest_arg(0));
+    g_eax = (g_eax & ~0xFFu) | (found ? 1u : 0u);
+    guest_return(4);
+}
+
+/* 0x001139E0: remove a key from the hash table that sits at +0x0C of an object (its class
+ * is not known yet): find the key's entry, and release the slot it is in (0x000909C0, in
+ * containers.c). The slot is the entry's index, counted in 8-byte entries from the start of
+ * the entries array. Returns what the release returns. A key that is absent makes hash_find
+ * answer its end marker, and the slot index then comes out of that: not guarded (kept). */
+#define SLOT_TABLE_RELEASE_VA 0x000909C0u
+
+typedef struct {
+    int32_t  mask;
+    uint32_t entries;           /* -> HashEntry[mask + 1] */
+    uint32_t states;            /* -> uint32_t[mask + 1] */
+    uint32_t used;              /* +0x0C  how many slots are in use */
+} CountedHashTable;
+
+typedef struct {
+    uint8_t          unknown_0x00[0x0C];
+    CountedHashTable table;     /* +0x0C */
+} CountedTableOwner;
+_Static_assert(offsetof(CountedTableOwner, table) == 0x0C, "CountedTableOwner layout");
+
+static int32_t counted_table_slot_of(const CountedHashTable *t, uint32_t key)
+{
+    return (int32_t)(hash_find((const HashTable *)t, key) - t->entries) >> 3;   /* signed: sar */
+}
+
+static uint32_t counted_table_erase(uint32_t self, uint32_t key)
+{
+    uint32_t table_va = self + (uint32_t)offsetof(CountedTableOwner, table);
+    uint32_t slot = (uint32_t)counted_table_slot_of(GUEST(const CountedHashTable, table_va), key);
+    return guest_thiscall(SLOT_TABLE_RELEASE_VA, table_va, 1, &slot);
+}
+
+/* thiscall, (key by value); ret 4; eax = the release's result */
+void hash_glue_counted_table_erase(void)
+{
+    g_eax = counted_table_erase(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int hash_writes_counted_table_erase(GuestRange *out, int max)
+{
+    const CountedHashTable *t = &GUEST(const CountedTableOwner, g_ecx)->table;
+    uint32_t used_va = g_ecx + (uint32_t)(offsetof(CountedTableOwner, table) + offsetof(CountedHashTable, used));
+    int32_t slot = counted_table_slot_of(t, guest_arg(0));
+    int n = add_write_range(out, max, 0, used_va, sizeof t->used);
+    if (slot < 0 || slot > t->mask)
+        return -1;                       /* an absent key: the release goes off the table */
+    /* the release clears this slot and the deleted run before it: any of the states */
+    return add_write_range(out, max, n, t->states, sizeof(uint32_t) * ((uint32_t)t->mask + 1u));
+}
+
+/* 0x00115D00: the value stored under a key in a hash table (the same layout as hash_find's),
+ * or 0 when there is none. Unlike hash_find it does not stop at a never-used slot: it looks
+ * at every slot of the probe run (kept), and only an in-use slot with the key counts. */
+static uint32_t hash_value_full_probe(const HashTable *table, uint32_t key)
+{
+    const uint32_t *states = GUEST(const uint32_t, table->states);
+    const HashEntry *entries = GUEST(const HashEntry, table->entries);
+    uint32_t slot = key & (uint32_t)table->mask;
+
+    for (int32_t probes = 0; table->mask >= 0 && probes <= table->mask; probes++) {
+        if (states[slot] == SLOT_IN_USE && entries[slot].key == key)
+            return entries[slot].value;
+        slot = (slot + 1) & (uint32_t)table->mask;
+    }
+    return 0;
+}
+
+/* thiscall, (pointer to the key); ret 4; eax = the value or 0 */
+void hash_glue_value_full_probe(void)
+{
+    g_eax = hash_value_full_probe(GUEST(const HashTable, g_ecx), GUEST_U32(guest_arg(0)));
+    guest_return(4);
+}
+
+/* 0x00113970: hand out the next key in [first, last] that the hash table at +0x0C does not
+ * hold, searching from the cursor (+0x08) with wrap-around from last to first. The cursor is
+ * first clamped into the range, and is left one past the key handed out. Never returns when
+ * every key of the range is taken (kept). */
+typedef struct {
+    int32_t   first;            /* +0x00 */
+    int32_t   last;             /* +0x04 */
+    int32_t   cursor;           /* +0x08 */
+    HashTable taken;            /* +0x0C */
+} KeyAllocator;
+_Static_assert(offsetof(KeyAllocator, cursor) == 0x08, "KeyAllocator layout");
+_Static_assert(offsetof(KeyAllocator, taken) == 0x0C, "KeyAllocator layout");
+
+static int32_t key_allocator_next(KeyAllocator *a)
+{
+    const int32_t first = a->first, last = a->last;
+    int32_t key = first < a->cursor ? a->cursor : first;
+    bool found = false;
+    int32_t result = -1;
+
+    if (key > last)
+        key = last;
+    a->cursor = key;
+    while (!found) {
+        if (hash_find(&a->taken, (uint32_t)a->cursor) == HASH_NOT_FOUND) {
+            result = a->cursor;
+            found = true;
+        }
+        a->cursor = a->cursor == last ? first : a->cursor + 1;
+    }
+    return result;
+}
+
+/* thiscall, no arguments; eax = the key */
+void hash_glue_key_allocator_next(void)
+{
+    g_eax = (uint32_t)key_allocator_next(GUEST(KeyAllocator, g_ecx));
+    guest_return(0);
+}
+
+int hash_writes_key_allocator_next(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(KeyAllocator, cursor), sizeof(int32_t));
+}
+
+/* 0x000FD1D0: the value stored under a key in the hash table that sits at +0xB0 of an object
+ * (its class is not known yet), or 0 when the key is absent. */
+typedef struct {
+    uint8_t   unknown_0x00[0xB0];
+    HashTable table;             /* +0xB0 */
+} TableOwnerB0;
+_Static_assert(offsetof(TableOwnerB0, table) == 0xB0, "TableOwnerB0 layout");
+
+static uint32_t table_owner_b0_get_value(uint32_t self, uint32_t key)
+{
+    return hash_get_value(&GUEST(const TableOwnerB0, self)->table, key);
+}
+
+/* thiscall, (key by value); ret 4. The original passes the key to hash_find by the address
+ * of its own argument slot and does not store to it. */
+void hash_glue_table_owner_b0_get_value(void)
+{
+    g_eax = table_owner_b0_get_value(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* ---------------------------------------------------------------- counted records by key */
+
+/* A record a hash table holds under its key; only its use count is known. */
+typedef struct { uint8_t unknown_0x00[6]; uint16_t use_count; } CountedRecord;
+_Static_assert(offsetof(CountedRecord, use_count) == 6, "CountedRecord layout");
+
+#define RECORD_TABLE_A_VA 0x002867B0u   /* each holds the guest address of a HashTable */
+#define RECORD_TABLE_B_VA 0x002867B4u
+
+/* 0x00115D50 and 0x00115DB0: look the key up in the hash table a global holds (hash_find says
+ * whether it is there); when it is, count one more use of the record stored under it
+ * (looked up again, by the full probe) and return that record, looked up a last time with
+ * the global read afresh. 0 when the key is absent. The two routines differ in the global. */
+static uint32_t record_acquire(uint32_t table_global_va, uint32_t key)
+{
+    const HashTable *table = GUEST(const HashTable, GUEST_U32(table_global_va));
+
+    if (hash_find(table, key) == HASH_NOT_FOUND)
+        return 0;
+    GUEST(CountedRecord, hash_value_full_probe(table, key))->use_count++;
+    return hash_value_full_probe(GUEST(const HashTable, GUEST_U32(table_global_va)), key);
+}
+
+/* the use count of the record, when the key is there */
+static int record_acquire_writes(GuestRange *out, int max, uint32_t table_global_va, uint32_t key)
+{
+    const HashTable *table = GUEST(const HashTable, GUEST_U32(table_global_va));
+
+    if (hash_find(table, key) == HASH_NOT_FOUND)
+        return 0;
+    return add_write_range(out, max, 0, hash_value_full_probe(table, key) + (uint32_t)offsetof(CountedRecord, use_count),
+                           sizeof(uint16_t));
+}
+
+/* thiscall with the key in ecx; no stack arguments; eax = the record or 0 */
+void hash_glue_record_acquire_a(void)
+{
+    g_eax = record_acquire(RECORD_TABLE_A_VA, g_ecx);
+    guest_return(0);
+}
+
+int hash_writes_record_acquire_a(GuestRange *out, int max)
+{
+    return record_acquire_writes(out, max, RECORD_TABLE_A_VA, g_ecx);
+}
+
+void hash_glue_record_acquire_b(void)
+{
+    g_eax = record_acquire(RECORD_TABLE_B_VA, g_ecx);
+    guest_return(0);
+}
+
+int hash_writes_record_acquire_b(GuestRange *out, int max)
+{
+    return record_acquire_writes(out, max, RECORD_TABLE_B_VA, g_ecx);
+}
+
+/* ---------------------------------------------------------------- set a value under a key */
+
+/* 0x000E3590: store a value under a key. A key already in the table has its value
+ * replaced and the old value is returned; otherwise the pair is inserted (0x000E33D0,
+ * arrays.c, which takes key and value by reference: the caller's own argument slots)
+ * and 0 is returned. */
+#define HASH_INSERT_VA 0x000E33D0u
+
+typedef struct { uint32_t key, value; } KeyValueArgs;
+
+static uint32_t hash_set_value(uint32_t table_va, uint32_t args_va, uint32_t iterator_va)
+{
+    const KeyValueArgs *args = GUEST(const KeyValueArgs, args_va);
+    uint32_t entry = hash_find(GUEST(const HashTable, table_va), args->key);
+
+    if (entry != HASH_NOT_FOUND) {
+        HashEntry *found = GUEST(HashEntry, entry);
+        uint32_t old = found->value;
+        found->value = args->value;
+        return old;
+    }
+    uint32_t insert_args[3] = { iterator_va, args_va + (uint32_t)offsetof(KeyValueArgs, key),
+                                args_va + (uint32_t)offsetof(KeyValueArgs, value) };
+    guest_thiscall(HASH_INSERT_VA, table_va, 3, insert_args);
+    return 0;
+}
+
+/* thiscall (key, value by value); ret 8; eax = the old value or 0. The original's one
+ * local, the iterator the lookup and the insert write, sits just below the entry esp. */
+void hash_glue_set_value(void)
+{
+    uint32_t entry = g_esp, table = g_ecx;
+    g_esp = entry - 8u;                  /* the saved ecx (the iterator's slot) and esi */
+    g_eax = hash_set_value(table, entry + 4u, entry - 4u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* the replaced value, or what the insert changes: the count, the slot's state, the entry */
+int hash_writes_set_value(GuestRange *out, int max)
+{
+    const CountedHashTable *table = GUEST(const CountedHashTable, g_ecx);
+    uint32_t key = guest_arg(0);
+    uint32_t entry = hash_find((const HashTable *)table, key);
+
+    if (entry != HASH_NOT_FOUND)
+        return add_write_range(out, max, 0, entry + (uint32_t)offsetof(HashEntry, value), sizeof(uint32_t));
+    uint32_t slot = key & (uint32_t)table->mask;
+    while (GUEST(const uint32_t, table->states)[slot] == SLOT_IN_USE)
+        slot = (slot + 1) & (uint32_t)table->mask;
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(CountedHashTable, used), sizeof(uint32_t));
+    n = add_write_range(out, max, n, table->states + slot * (uint32_t)sizeof(uint32_t), sizeof(uint32_t));
+    return add_write_range(out, max, n, table->entries + slot * (uint32_t)sizeof(HashEntry), sizeof(HashEntry));
+}
+
+/* ---------------------------------------------------------------- a table of tables */
+
+/* 0x000E2FE0: the value stored under a second key in the table that a first key's entry points
+ * at (the nested table sits at +0x08 of the object the entry's value points at), or 0 when
+ * either key is absent. The original stores the second lookup's iterator over its own first
+ * argument slot (scratch), which is kept: `iterator_slot` receives it, and only when the first
+ * key was found. */
+typedef struct {
+    uint8_t   unknown_0x00[8];
+    HashTable table;             /* +0x08 */
+} NestedTableHolder;
+_Static_assert(offsetof(NestedTableHolder, table) == 8, "NestedTableHolder layout");
+
+static uint32_t hash_get_nested_value(const HashTable *outer, uint32_t outer_key, uint32_t inner_key,
+                                      uint32_t *iterator_slot)
+{
+    uint32_t outer_entry = hash_find(outer, outer_key);
+    if (outer_entry == HASH_NOT_FOUND)
+        return 0;
+    const NestedTableHolder *holder = GUEST(const NestedTableHolder, GUEST(const HashEntry, outer_entry)->value);
+    uint32_t inner_entry = hash_find(&holder->table, inner_key);
+    *iterator_slot = inner_entry;
+    if (inner_entry == HASH_NOT_FOUND)
+        return 0;
+    return GUEST(const HashEntry, inner_entry)->value;
+}
+
+/* thiscall (outer key, inner key by value); ret 8; eax = the value or 0. The first key's
+ * stack slot is the original's scratch for the second lookup's iterator. */
+void hash_glue_get_nested_value(void)
+{
+    g_eax = hash_get_nested_value(GUEST(const HashTable, g_ecx), guest_arg(0), guest_arg(1),
+                                  GUEST(uint32_t, g_esp + 4u));
+    guest_return(8);
+}
+
+int hash_writes_get_nested_value(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}
+
+/* ---- the object table: handles (TargetRef) to live objects ---- */
+#define OBJECT_TABLE_VA 0x00286778u   /* the title's table of live objects, keyed by id */
+
+/* A reference to an object: where it was when taken, and the object's id. */
+typedef struct {
+    float    x, y, z;
+    float    radius;
+    uint32_t id;                 /* +0x10 */
+} TargetRef;
+_Static_assert(offsetof(TargetRef, id) == 0x10, "TargetRef layout");
+
+/* 0x0010BC40: the object that the id at `id_ptr` names in the title's object table,
+ * or 0 when it is gone. */
+static uint32_t object_by_id(uint32_t id_ptr)
+{
+    return table_owner_get_value(GUEST_U32(OBJECT_TABLE_VA), GUEST_U32(id_ptr));
+}
+
+/* Thiscall, plain ret: ecx = a pointer to the id; eax = the object or 0. */
+void hash_glue_object_by_id(void)
+{
+    g_eax = object_by_id(g_ecx);
+    guest_return(0);
+}
+
+/* 0x000A6F60: the object a TargetRef names, or 0 when it no longer exists. */
+static uint32_t target_ref_resolve(uint32_t ref)
+{
+    return object_by_id(ref + offsetof(TargetRef, id));
+}
+
+/* Thiscall, plain ret: ecx = the TargetRef; eax = the object or 0. */
+void hash_glue_target_ref_resolve(void)
+{
+    g_eax = target_ref_resolve(g_ecx);
+    guest_return(0);
+}
+
+/* 0x000A6F50: whether a TargetRef still names a live object. */
+static bool target_ref_is_live(uint32_t ref)
+{
+    return target_ref_resolve(ref) != 0;
+}
+
+/* Thiscall, plain ret: ecx = the TargetRef; eax = 1 when live, else 0 (all of eax). */
+void hash_glue_target_ref_is_live(void)
+{
+    g_eax = target_ref_is_live(g_ecx) ? 1u : 0u;
+    guest_return(0);
+}
+
+/* 0x000221A0: the address of whichever of an object's two TargetRefs (at +0x108 and
+ * +0x130) to use: the first while it still names a live object, else the second. */
+typedef struct {
+    uint8_t   unknown_0x00[0x108];
+    TargetRef primary;           /* +0x108 */
+    uint8_t   unknown_0x11C[0x14];
+    TargetRef fallback;          /* +0x130 */
+} TwoTargetRefs;
+_Static_assert(offsetof(TwoTargetRefs, fallback) == 0x130, "TwoTargetRefs layout");
+
+static uint32_t live_target_ref(uint32_t self)
+{
+    uint32_t primary = self + offsetof(TwoTargetRefs, primary);
+    return target_ref_is_live(primary) ? primary : self + offsetof(TwoTargetRefs, fallback);
+}
+
+/* thiscall, plain ret; eax = the address of the chosen ref */
+void hash_glue_live_target_ref(void)
+{
+    g_eax = live_target_ref(g_ecx);
+    guest_return(0);
+}
+
+/* ---- removing a slot from an open-addressing table that is closed up behind it ----
+ *
+ * A table of power-of-two capacity (the mask is capacity - 1): a key array, then one value
+ * array per kind of value, each capacity long, in one block. An empty slot holds the
+ * table's own empty marker. Probing is linear (back to the previous slot). After a slot
+ * is emptied, the cluster of entries behind it is walked: each entry whose home slot
+ * (hash of its key & mask) does not lie cyclically after the hole moves back into it. */
+typedef struct {
+    uint32_t slots;              /* +0x00  the key array (the value arrays follow it) */
+    int32_t  used;               /* +0x04  entries in use */
+    uint32_t mask;               /* +0x08 */
+} ProbeTable;
+_Static_assert(offsetof(ProbeTable, used) == 0x04, "ProbeTable layout");
+_Static_assert(offsetof(ProbeTable, mask) == 0x08, "ProbeTable layout");
+
+#define PROBE_HASH_MULTIPLIER 0x9E3779B1u   /* 2^32 / golden ratio */
+#define HASH_KEY_SHIFT  4
+
+/* the first slot of the cluster slot i is in: step back until an empty slot, then forward one */
+static uint32_t cluster_start(const uint32_t *keys, uint32_t mask, uint32_t i, uint32_t empty)
+{
+    uint32_t p = (i + mask) & mask;
+    while (keys[p] != empty)
+        p = (p + mask) & mask;
+    return (p + 1u) & mask;
+}
+
+/* does the entry at slot j, with the home slot given, move back into the hole? (the
+ * cyclic range test, written as the original compares, unsigned) */
+static bool entry_moves_back(uint32_t j, uint32_t hole, uint32_t start, uint32_t home)
+{
+    if (j >= start && home > hole)
+        return false;
+    if (j < hole && (home > hole || home <= j))
+        return false;
+    return home <= hole || home >= start;
+}
+
+/* 0x000B9840: empty slot i of a table whose empty marker is 0 and whose home slot is
+ * ((key >> 4) * 0x9E3779B1) & mask; one value array. The cluster start is left in the
+ * argument's slot (kept). Returns the slot where the walk stopped, an empty one. */
+static uint32_t probe_table_remove_shifted(ProbeTable *t, uint32_t i, uint32_t *arg_slot)
+{
+    uint32_t *keys = GUEST(uint32_t, t->slots);
+    uint32_t *values = keys + (t->mask + 1u);
+    uint32_t start, hole = i, j;
+    t->used--;
+    keys[i] = 0;
+    start = cluster_start(keys, t->mask, i, 0);
+    *arg_slot = start;
+    for (j = (i + 1u) & t->mask; keys[j] != 0; j = (j + 1u) & t->mask) {
+        uint32_t home = ((keys[j] >> HASH_KEY_SHIFT) * PROBE_HASH_MULTIPLIER) & t->mask;
+        if (entry_moves_back(j, hole, start, home)) {
+            keys[hole] = keys[j];
+            values[hole] = values[j];
+            keys[j] = 0;
+            hole = j;
+        }
+    }
+    return j;
+}
+
+/* thiscall, one argument (the slot; its slot is scratch); ret 4; eax = where the walk stopped */
+void hash_glue_probe_table_remove_shifted(void)
+{
+    uint32_t arg = g_esp + 4u;
+    g_eax = probe_table_remove_shifted(GUEST(ProbeTable, g_ecx), guest_arg(0), GUEST(uint32_t, arg));
+    guest_return(4);
+}
+
+/* the argument's slot, the count, and the key array and the value array */
+static int probe_table_ranges(GuestRange *out, int max, uint32_t table_va, uint32_t arrays)
+{
+    const ProbeTable *t = GUEST(const ProbeTable, table_va);
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+    n = add_write_range(out, max, n, table_va + (uint32_t)offsetof(ProbeTable, used), sizeof t->used);
+    return add_write_range(out, max, n, t->slots, arrays * (t->mask + 1u) * (uint32_t)sizeof(uint32_t));
+}
+
+int hash_writes_probe_table_remove_shifted(GuestRange *out, int max)
+{
+    return probe_table_ranges(out, max, g_ecx, 2);
+}
+
+/* 0x000B9900: take a key out of the table of probe_table_remove_shifted: find its
+ * slot (home slot, then linear probing to the first empty one) and empty it, closing
+ * the gap. Returns false when the key is not in the table. The slot is compared
+ * as a signed number against the mask, as the original does (kept). */
+static uint32_t probe_table_slot_of_key(const ProbeTable *t, uint32_t key)
+{
+    const uint32_t *keys = GUEST(const uint32_t, t->slots);
+    uint32_t i = ((key >> HASH_KEY_SHIFT) * PROBE_HASH_MULTIPLIER) & t->mask;
+    while (keys[i] != 0) {
+        if (keys[i] == key)
+            return i;
+        i = (i + 1u) & t->mask;
+    }
+    return t->mask + 1u;
+}
+
+static bool probe_table_erase_key(ProbeTable *t, uint32_t key)
+{
+    uint32_t slot = probe_table_slot_of_key(t, key), scratch;
+    if ((int32_t)slot > (int32_t)t->mask)
+        return false;
+    probe_table_remove_shifted(t, slot, &scratch);
+    return true;
+}
+
+/* thiscall, one argument (the key); ret 4; eax = 0 when the key was taken out, else 1 */
+void hash_glue_probe_table_erase_key(void)
+{
+    g_eax = probe_table_erase_key(GUEST(ProbeTable, g_ecx), guest_arg(0)) ? 0u : 1u;
+    guest_return(4);
+}
+
+/* the count, and the key array and the value array, when the key is in the table */
+int hash_writes_probe_table_erase_key(GuestRange *out, int max)
+{
+    const ProbeTable *t = GUEST(const ProbeTable, g_ecx);
+    int n;
+    if ((int32_t)probe_table_slot_of_key(t, guest_arg(0)) > (int32_t)t->mask)
+        return 0;
+    n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ProbeTable, used), sizeof t->used);
+    return add_write_range(out, max, n, t->slots, 2u * (t->mask + 1u) * (uint32_t)sizeof(uint32_t));
+}
+
+/* 0x001A9A60: the same for a table whose empty marker is 0xFFFFFFFF and whose home slot is
+ * the key & mask; two value arrays. */
+#define PROBE_EMPTY_ALL_ONES 0xFFFFFFFFu
+
+static uint32_t probe_table_remove_masked(ProbeTable *t, uint32_t i, uint32_t *arg_slot)
+{
+    uint32_t *keys = GUEST(uint32_t, t->slots);
+    uint32_t *values_a = keys + (t->mask + 1u);
+    uint32_t *values_b = values_a + (t->mask + 1u);
+    uint32_t start, hole = i, j;
+    t->used--;
+    keys[i] = PROBE_EMPTY_ALL_ONES;
+    start = cluster_start(keys, t->mask, i, PROBE_EMPTY_ALL_ONES);
+    *arg_slot = start;
+    for (j = (i + 1u) & t->mask; keys[j] != PROBE_EMPTY_ALL_ONES; j = (j + 1u) & t->mask) {
+        uint32_t home = keys[j] & t->mask;
+        if (entry_moves_back(j, hole, start, home)) {
+            keys[hole] = keys[j];
+            values_a[hole] = values_a[j];
+            values_b[hole] = values_b[j];
+            keys[j] = PROBE_EMPTY_ALL_ONES;
+            hole = j;
+        }
+    }
+    return j;
+}
+
+/* thiscall, one argument (the slot; its slot is scratch); ret 4; eax = where the walk stopped */
+void hash_glue_probe_table_remove_masked(void)
+{
+    uint32_t arg = g_esp + 4u;
+    g_eax = probe_table_remove_masked(GUEST(ProbeTable, g_ecx), guest_arg(0), GUEST(uint32_t, arg));
+    guest_return(4);
+}
+
+int hash_writes_probe_table_remove_masked(GuestRange *out, int max)
+{
+    return probe_table_ranges(out, max, g_ecx, 3);
+}
+
+/* 0x001A9A20: look a string up in the string-keyed table: the entry its slot has in the
+ * third per-slot array goes to *entry. Returns false, *entry untouched, when the string is
+ * not there. The slot is compared with the mask as a signed number (kept). */
+static bool string_table_lookup(const StringKeyedTable *t, uint32_t name_va, uint32_t *entry)
+{
+    uint32_t slot = string_table_find(t, name_va);
+    if ((int32_t)slot > (int32_t)t->mask)
+        return false;
+    *entry = string_table_third_array_entry(t, slot);
+    return true;
+}
+
+/* thiscall, (string pointer, where the entry goes); ret 8; eax = 0 when found, else 1 */
+void string_table_glue_lookup(void)
+{
+    uint32_t name_va = guest_arg(0), entry_va = guest_arg(1);
+    g_eax = string_table_lookup(GUEST(const StringKeyedTable, g_ecx), name_va, GUEST(uint32_t, entry_va)) ? 0u : 1u;
+    guest_return(8);
+}
+
+int string_table_writes_lookup(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(1), sizeof(uint32_t));
+}
+
+/* 0x001A9B30: take a string out of the string-keyed table: find its slot, empty it and
+ * close the gap behind it. Returns false when the string is not there. The string-keyed
+ * table and the probe table are the same object (hashes for keys, two value arrays). */
+_Static_assert(offsetof(StringKeyedTable, mask) == offsetof(ProbeTable, mask), "one table, two views");
+
+static bool string_table_remove(uint32_t table_va, uint32_t name_va)
+{
+    ProbeTable *t = GUEST(ProbeTable, table_va);
+    uint32_t slot = string_table_find(GUEST(const StringKeyedTable, table_va), name_va), scratch;
+    if ((int32_t)slot > (int32_t)t->mask)
+        return false;
+    probe_table_remove_masked(t, slot, &scratch);
+    return true;
+}
+
+/* thiscall, (string pointer); ret 4; eax = 0 when the string was taken out, else 1 */
+void string_table_glue_remove(void)
+{
+    g_eax = string_table_remove(g_ecx, guest_arg(0)) ? 0u : 1u;
+    guest_return(4);
+}
+
+/* The count and all three arrays, whether or not the string is there: finding out would
+ * mean calling the guest's string compare from here. */
+int string_table_writes_remove(GuestRange *out, int max)
+{
+    const ProbeTable *t = GUEST(const ProbeTable, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ProbeTable, used), sizeof t->used);
+    return add_write_range(out, max, n, t->slots, 3u * (t->mask + 1u) * (uint32_t)sizeof(uint32_t));
+}
+
+/* ---------------------------------------------------------------- erase through a (table, key) pair */
+
+/* 0x0011CC90: a small record holds a counted table's owner and a key; erase that key from
+ * that table (counted_table_erase). Returns what the erase returns. */
+typedef struct {
+    uint32_t table_owner;       /* +0x00  CountedTableOwner * */
+    uint32_t key;               /* +0x04 */
+} TableKeyPair;
+_Static_assert(offsetof(TableKeyPair, key) == 0x04, "TableKeyPair layout");
+
+static uint32_t table_key_pair_erase(const TableKeyPair *pair)
+{
+    return counted_table_erase(pair->table_owner, pair->key);
+}
+
+/* thiscall, no arguments; plain ret; eax = the erase's result. The pair is read before
+ * anything is called out. */
+void hash_glue_table_key_pair_erase(void)
+{
+    g_eax = table_key_pair_erase(GUEST(const TableKeyPair, g_ecx));
+    guest_return(0);
+}
+
+/* what counted_table_erase writes (see hash_writes_counted_table_erase), for this pair */
+int hash_writes_table_key_pair_erase(GuestRange *out, int max)
+{
+    const TableKeyPair *pair = GUEST(const TableKeyPair, g_ecx);
+    const CountedHashTable *t = &GUEST(const CountedTableOwner, pair->table_owner)->table;
+    uint32_t used_va = pair->table_owner
+                       + (uint32_t)(offsetof(CountedTableOwner, table) + offsetof(CountedHashTable, used));
+    int32_t slot = counted_table_slot_of(t, pair->key);
+    int n = add_write_range(out, max, 0, used_va, sizeof t->used);
+    if (slot < 0 || slot > t->mask)
+        return -1;                       /* an absent key: the release goes off the table */
+    return add_write_range(out, max, n, t->states, sizeof(uint32_t) * ((uint32_t)t->mask + 1u));
+}
+
+/* ---------------------------------------------------------------- is a keyed object gone */
+
+/* The world's record of the objects it places, keyed by object id. A record speaks for an
+ * object that may not be loaded; the class has a "used up" question in its method table. */
+typedef struct {
+    uint8_t   unknown_0x00[0x2C];
+    HashTable placements;        /* +0x2C  id -> PlacementRecord */
+} PlacementManager;
+_Static_assert(offsetof(PlacementManager, placements) == 0x2C, "PlacementManager layout");
+
+typedef struct {
+    uint32_t methods;            /* +0x00  uint32_t[]: the class's method table */
+} PlacementRecord;
+
+/* A loaded object, as far as this question needs it: its own class, and the condition
+ * (health) part it carries when it is of the destructible family. */
+typedef struct {
+    uint32_t methods;            /* +0x00 */
+    uint8_t  unknown_0x04[0xB8];
+    uint32_t condition_methods;  /* +0xBC  the condition part starts with its own table */
+} KeyedObject;
+_Static_assert(offsetof(KeyedObject, condition_methods) == 0xBC, "KeyedObject layout");
+
+/* 0x00063E30: the placement record of an object id, or 0 when there is none. `*entry`
+ * receives what the search of the table found (its "not found" marker included). */
+static uint32_t placement_record_of(const PlacementManager *m, uint32_t id, uint32_t *entry)
+{
+    *entry = hash_find(&m->placements, id);
+    if (*entry == HASH_NOT_FOUND)
+        return 0;
+    return GUEST(const HashEntry, *entry)->value;
+}
+
+/* thiscall, (pointer to the id); ret 4; eax = the record. The search result goes over the
+ * argument's own slot, as in the original. */
+void hash_glue_placement_record_of(void)
+{
+    uint32_t id = GUEST_U32(guest_arg(0));
+    g_eax = placement_record_of(GUEST(const PlacementManager, g_ecx), id, GUEST(uint32_t, g_esp + 4u));
+    guest_return(4);
+}
+
+int hash_writes_placement_record_of(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}
+
+#define PLACEMENT_MANAGER_PTR_VA 0x0025B164u  /* holds the PlacementManager's address */
+#define DESTRUCTIBLE_CLASS_ID    0x883240FCu
+enum { METHOD_OBJECT_IS_A = 7, METHOD_PLACEMENT_USED_UP = 12, METHOD_CONDITION_EMPTY = 18 };
+
+/* 0x00063E60: is the object with this id gone? Its placement record answers when there is
+ * one (used up: no copies left, for a group every member). Otherwise the loaded object
+ * does: gone when it is not loaded at all, or when it is destructible and its health is
+ * empty (|health| < 0.00001). `*entry` receives what the search of the records found.
+ *
+ * The key is taken by address because the loaded-object lookup reads it afresh. */
+static bool keyed_object_is_gone(uint32_t manager, uint32_t key_va, uint32_t *entry)
+{
+    *entry = hash_find(&GUEST(const PlacementManager, manager)->placements, GUEST_U32(key_va));
+    if (*entry != HASH_NOT_FOUND) {
+        uint32_t record = GUEST(const HashEntry, *entry)->value;
+        if (record) {
+            uint32_t methods = GUEST(const PlacementRecord, record)->methods;
+            return (guest_thiscall(GUEST(const uint32_t, methods)[METHOD_PLACEMENT_USED_UP], record, 0, NULL)
+                    & 0xFFu) != 0;
+        }
+    }
+
+    uint32_t object = hash_get_value(GUEST(const HashTable, GUEST_U32(GLOBAL_TABLE_PTR_VA)), GUEST_U32(key_va));
+    if (!object)
+        return true;
+    const KeyedObject *o = GUEST(const KeyedObject, object);
+    const uint32_t class_id = DESTRUCTIBLE_CLASS_ID;
+    if (!(guest_thiscall(GUEST(const uint32_t, o->methods)[METHOD_OBJECT_IS_A], object, 1, &class_id) & 0xFFu))
+        return false;
+    return (guest_thiscall(GUEST(const uint32_t, o->condition_methods)[METHOD_CONDITION_EMPTY],
+                           object + (uint32_t)offsetof(KeyedObject, condition_methods), 0, NULL) & 0xFFu) != 0;
+}
+
+/* thiscall, (pointer to the key); ret 4; al = the answer (every caller tests al only). The
+ * original gives hash_find its own argument slot for the result, so the entry's address
+ * (or the end marker) replaces the key pointer there. */
+void hash_glue_keyed_object_is_gone(void)
+{
+    uint32_t entry, slot_va = g_esp + 4u;
+    bool gone = keyed_object_is_gone(g_ecx, guest_arg(0), &entry);
+    GUEST_U32(slot_va) = entry;
+    g_eax = (g_eax & ~0xFFu) | (gone ? 1u : 0u);
+    guest_return(4);
+}
+
+/* The argument slot only: no method that can be reached here stores outside its frame.
+ *   used up:         0x00066830 (reads one word) or the group's 0x000AA1C0 (asks each member
+ *                    the same question). The records' table 0x00063970 builds has just
+ *                    these three classes (0x0022AF08, 0x00230340, 0x002302D0).
+ *   is a:            compares the id with constants, in every class of the object family.
+ *   condition empty: in every table a constructor stores at +0xBC it is 0x000120B0 (reads
+ *                    the health through 0x00012070 or 0x00042B70, both plain reads) or
+ *                    0x00043610 (a plain read); the abstract base's has the pure-call trap. */
+int hash_writes_keyed_object_is_gone(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}
+
+/* 0x00074000: the loaded object with this id, or 0 when it is gone (see above) or not
+ * loaded. The game asks this before it uses an object it remembers by id. */
+static uint32_t live_object_by_key(uint32_t key_va)
+{
+    uint32_t entry;
+    if (keyed_object_is_gone(GUEST_U32(PLACEMENT_MANAGER_PTR_VA), key_va, &entry))
+        return 0;
+    return hash_get_value(GUEST(const HashTable, GUEST_U32(GLOBAL_TABLE_PTR_VA)), GUEST_U32(key_va));
+}
+
+/* fastcall: ecx = the key itself; plain ret; eax = the object or 0. The original pushes the
+ * key and hands on that local's address: the same place is used here, with the stack
+ * pointer lowered over it for the calls. Nothing outside the frame is written. */
+void hash_glue_live_object_by_key(void)
+{
+    uint32_t entry_esp = g_esp, key_va = entry_esp - 4u;
+    GUEST_U32(key_va) = g_ecx;
+    g_esp = key_va;
+    g_eax = live_object_by_key(key_va);
+    g_esp = entry_esp;
+    guest_return(0);
+}

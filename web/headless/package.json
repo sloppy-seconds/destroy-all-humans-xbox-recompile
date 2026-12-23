@@ -1,0 +1,17 @@
+{
+  "name": "dah-headless",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Headless engine for Destroy All Humans!' Lua 4.0 scripts: the engine bindings in TypeScript, no rendering (docs/lua-engine-plan.md, Phase 3)",
+  "type": "module",
+  "scripts": {
+    "gen": "node tools/gen-bindings.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node --test test/*.test.ts",
+    "verify": "node tools/verify.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

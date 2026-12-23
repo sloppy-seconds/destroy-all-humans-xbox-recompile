@@ -89,8 +89,31 @@ static uint32_t g_dah_input_trace;
 static uint32_t g_dah_input_calls;
 static uint32_t g_dah_input_packet;
 static uint32_t g_dah_input_prev;
+static XBOX_GAMEPAD g_dah_input_prev_full;
 
 int dah_route_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4]);
+void dah_route_record(uint16_t buttons, const uint8_t analog[8], const int16_t sticks[4]);
+
+/* Whether a pad state shows any input. The SDL3 backend rests the Y thumbs at
+ * -1 (it inverts the axis with -1 - v), so a resting pad is not all-zero. */
+static int dah_pad_active(const XBOX_INPUT_STATE *s)
+{
+    const XBOX_GAMEPAD *g = &s->Gamepad;
+    if (g->wButtons) return 1;
+    for (int i = 0; i < 8; i++)
+        if (g->bAnalogButtons[i]) return 1;
+    if (g->sThumbLX || g->sThumbRX) return 1;
+    if (g->sThumbLY && g->sThumbLY != -1) return 1;
+    if (g->sThumbRY && g->sThumbRY != -1) return 1;
+    return 0;
+}
+
+/* Port the live pad was last seen on. A Sunshine host exposes one virtual pad
+ * per session and SDL assigns port 0 to whichever enumerated first, which is
+ * not necessarily the one the player's client feeds -- reading port 0 alone
+ * then plays a silent pad while the keyboard (merged onto port 0) keeps
+ * working. Sticky so a lull between presses does not flip the port mid-move. */
+static int g_dah_pad_sel;
 
 static void dah_XInputGetState(void)
 {
@@ -111,7 +134,9 @@ static void dah_XInputGetState(void)
     XBOX_INPUT_STATE st;
     memset(&st, 0, sizeof st);
     int16_t route_sticks[4];
-    if (dah_route_pad(&st.Gamepad.wButtons, st.Gamepad.bAnalogButtons, route_sticks)) {
+    int from_route = dah_route_pad(&st.Gamepad.wButtons, st.Gamepad.bAnalogButtons,
+                                   route_sticks);
+    if (from_route) {
         st.Gamepad.sThumbLX = route_sticks[0];
         st.Gamepad.sThumbLY = route_sticks[1];
         st.Gamepad.sThumbRX = route_sticks[2];
@@ -124,22 +149,59 @@ static void dah_XInputGetState(void)
             g_dah_input_packet++;
         }
         g_dah_input_prev = st.Gamepad.wButtons;
-    } else if (!xbox_InputKeyboardPoll(&st)) {
-        g_eax = 0x48F;                    /* ERROR_DEVICE_NOT_CONNECTED */
-        return;
+        g_dah_input_prev_full = st.Gamepad;
+    } else {
+        /* The toolkit's own reader: a real SDL gamepad when one is open, falling back to
+         * the keyboard for port 0. xbox_InputKeyboardPoll alone never sets the thumbsticks
+         * (keyboard.c has no stick code at all), so live play could not move the character
+         * - and stick magnitude is exactly what distinguishes walk from run.
+         *
+         * Read both ports and follow the one that moves. Keyboard arrives through
+         * port 0's merge, so a key press keeps port 0 selected even when a second,
+         * idle pad is open. */
+        XBOX_INPUT_STATE st1;
+        memset(&st1, 0, sizeof st1);
+        int ok0 = xbox_InputGetState(0, &st) == 0;
+        int ok1 = xbox_InputGetState(1, &st1) == 0;
+        if (ok0 && ok1) {
+            int a0 = dah_pad_active(&st), a1 = dah_pad_active(&st1);
+            if (a1 && !a0) g_dah_pad_sel = 1;
+            else if (a0 && !a1) g_dah_pad_sel = 0;
+        } else if (ok1 && !ok0) g_dah_pad_sel = 1;
+        else if (ok0 && !ok1) g_dah_pad_sel = 0;
+        if (g_dah_pad_sel == 1 && ok1)
+            st = st1;
+        else if (!ok0) {
+            g_eax = 0x48F;                /* ERROR_DEVICE_NOT_CONNECTED */
+            return;
+        }
     }
 
     /* A packet number that never changes reads as "no new input" to a title
-     * that diffs it, which is the usual XInput idiom. Bump it whenever the
-     * digital mask moves.
+     * that diffs it, which is the usual XInput idiom. Bump it on any change
+     * to the pad struct: the SDL3 backend carries face buttons and triggers
+     * in bAnalogButtons and stick motion in the thumbs, none of which move
+     * wButtons, so a wButtons-only diff silently drops them. Real XInput
+     * bumps the packet for any change.
      */
-    if (st.Gamepad.wButtons != g_dah_input_prev) {
+    if (memcmp(&g_dah_input_prev_full, &st.Gamepad, sizeof st.Gamepad) != 0) {
+        g_dah_input_prev_full = st.Gamepad;
         g_dah_input_prev = st.Gamepad.wButtons;
         g_dah_input_packet++;
         if (g_dah_input_trace == 1)
-            fprintf(stderr, "[INPUT] pad -> buttons=0x%04X packet=%u size=%u\n",
-                    st.Gamepad.wButtons, g_dah_input_packet,
-                    (unsigned)sizeof st.Gamepad);
+            fprintf(stderr, "[INPUT] pad -> buttons=0x%04X a=%u b=%u lx=%d ly=%d packet=%u\n",
+                    st.Gamepad.wButtons, st.Gamepad.bAnalogButtons[0],
+                    st.Gamepad.bAnalogButtons[1],
+                    st.Gamepad.sThumbLX, st.Gamepad.sThumbLY,
+                    g_dah_input_packet);
+    }
+    /* DAH_ROUTE_RECORD: capture the live pad as a route file, so a human session can
+     * be replayed deterministically against a trace. Only when the route is not already
+     * driving - recording a replay would just re-emit the replay. */
+    if (!from_route) {
+        const int16_t th[4] = { (int16_t)st.Gamepad.sThumbLX, (int16_t)st.Gamepad.sThumbLY,
+                                (int16_t)st.Gamepad.sThumbRX, (int16_t)st.Gamepad.sThumbRY };
+        dah_route_record(st.Gamepad.wButtons, st.Gamepad.bAnalogButtons, th);
     }
     st.dwPacketNumber = g_dah_input_packet;
 
@@ -234,14 +296,44 @@ static void dah_XInputOpen(void)
  *   }
  */
 recomp_func_t dah_readable_lookup(uint32_t va);   /* src/readable/registry.c */
+recomp_func_t dah_capture_lookup(uint32_t va);    /* src/dah_capture.c: DAH_CAPTURE */
 int dah_lua_selftest_armed(void);                 /* src/dah_lua_selftest.c */
 void dah_lua_selftest_open(void);
+int dah_lua_eval_armed(void);                     /* src/dah_lua_eval.c */
+void dah_lua_eval_ccall(void);
+void dah_lua_eval_frame(void);
+int dah_lua_trace_armed(void);                    /* src/dah_lua_trace.c */
+void dah_lua_trace_ccall(void);
+void dah_lua_trace_call(void);
+void dah_lua_trace_objcall(void);
+void dah_lua_trace_guievent(void);
+void dah_lua_trace_inputcall(void);
+void dah_lua_trace_guicall(void);
+void dah_lua_trace_frame(void);
+void dah_lua_trace_group(void);
+int dah_scene_trace_armed(void);                  /* src/dah_scene_trace.c */
+void dah_scene_trace_draw(void);
+void dah_scene_trace_lod(void);
+void dah_scene_trace_mesh(void);
+void dah_scene_trace_matload(void);
+void dah_scene_trace_object(void);
+void dah_scene_trace_clip(void);
+void dah_scene_trace_play(void);
+void dah_scene_trace_ctl(void);
+void dah_scene_trace_anim(void);
+void dah_scene_trace_pair(void);
+void dah_scene_trace_vis(void);
+void dah_scene_trace_layer(void);
 
 void dah_coverage_hit(uint32_t va);
 
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     dah_coverage_hit(xbox_va);   /* DAH_COVERAGE=<file>; one branch when off */
+    {
+        recomp_func_t c = dah_capture_lookup(xbox_va);   /* DAH_CAPTURE; off: NULL */
+        if (c) return c;
+    }
     /* Readable C versions of routines (DAH_READABLE=shadow|on); off by default. */
     {
         recomp_func_t r = dah_readable_lookup(xbox_va);
@@ -256,6 +348,39 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     /* Debug only: DAH_LUA_SELFTEST=<dir> runs Lua test chunks through the lifted
      * VM at the game's first lua_open (docs/lua-vm-validation.md). */
     if (xbox_va == 0x00192480u && dah_lua_selftest_armed()) return dah_lua_selftest_open;
+    /* Debug only: DAH_LUA_EVAL=<loop>:<file>;... runs Lua chunks in the game's
+     * script state at route loops (src/dah_lua_eval.c). Takes the two routines
+     * DAH_LUA_TRACE also hooks; with both set it chains to the trace's hooks. */
+    if ((xbox_va == 0x00192850u || xbox_va == 0x000DB450u) && dah_lua_eval_armed())
+        return xbox_va == 0x00192850u ? dah_lua_eval_ccall : dah_lua_eval_frame;
+    /* Debug only: DAH_LUA_TRACE=<file> logs every binding call from Lua. */
+    if ((xbox_va == 0x00192850u || xbox_va == 0x000DB450u || xbox_va == 0x000DC160u
+         || xbox_va == 0x00139210u || xbox_va == 0x0006DD60u || xbox_va == 0x000F8E50u
+         || xbox_va == 0x000FDFD0u || xbox_va == 0x000FD8F0u)
+        && dah_lua_trace_armed())
+        return xbox_va == 0x00192850u ? dah_lua_trace_ccall
+             : xbox_va == 0x0006DD60u ? dah_lua_trace_objcall
+             : xbox_va == 0x000FDFD0u ? dah_lua_trace_guievent
+             : xbox_va == 0x000FD8F0u ? dah_lua_trace_inputcall
+             : xbox_va == 0x000F8E50u ? dah_lua_trace_guicall
+             : xbox_va == 0x00139210u ? dah_lua_trace_call
+             : xbox_va == 0x000DB450u ? dah_lua_trace_frame : dah_lua_trace_group;
+    /* Debug only: DAH_SCENE_TRACE=<file> logs what the mesh draw method is given. */
+    if ((xbox_va == 0x000E6E20u || xbox_va == 0x000F6F70u || xbox_va == 0x000EFF80u
+         || xbox_va == 0x000E01B0u || xbox_va == 0x000AAE80u || xbox_va == 0x000CC780u
+         || xbox_va == 0x000FAF70u || xbox_va == 0x00108EA0u || xbox_va == 0x000AAFF0u
+         || xbox_va == 0x00065630u || xbox_va == 0x0007DDE0u || xbox_va == 0x00057C10u) && dah_scene_trace_armed())
+        return xbox_va == 0x000E6E20u ? dah_scene_trace_draw
+             : xbox_va == 0x000F6F70u ? dah_scene_trace_lod
+             : xbox_va == 0x000EFF80u ? dah_scene_trace_mesh
+             : xbox_va == 0x000E01B0u ? dah_scene_trace_matload
+             : xbox_va == 0x000CC780u ? dah_scene_trace_clip
+             : xbox_va == 0x000FAF70u ? dah_scene_trace_play
+             : xbox_va == 0x00108EA0u ? dah_scene_trace_ctl
+             : xbox_va == 0x0007DDE0u ? dah_scene_trace_anim
+             : xbox_va == 0x00057C10u ? dah_scene_trace_pair
+             : xbox_va == 0x000AAFF0u ? dah_scene_trace_vis
+             : xbox_va == 0x00065630u ? dah_scene_trace_layer : dah_scene_trace_object;
     /*
      * TODO: Add your overrides here. Examples:
      *

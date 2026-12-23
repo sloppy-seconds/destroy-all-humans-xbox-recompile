@@ -135,14 +135,40 @@ set(GAME_SOURCES
     src/dah_paths.c
     src/dah_settings.c
     src/readable/registry.c
+    src/readable/replay.c
     src/readable/strcrc.c
     src/readable/rng.c
     src/readable/hashtable.c
+    src/readable/fft.c
+    src/readable/hooks.c
     src/readable/vecmath.c
     src/readable/small.c
+    src/readable/health.c
+    src/readable/resources.c
+    src/readable/weapons.c
+    src/readable/damage.c
+    src/readable/view.c
+    src/readable/anim.c
+    src/readable/animation.c
+    src/readable/locomotion.c
+    src/readable/attach.c
+    src/readable/anim_channels.c
+    src/readable/emitters.c
+    src/readable/abilities.c
+    src/readable/movie.c
+    src/readable/progression.c
+    src/readable/targeting.c
+    src/readable/sounds.c
+    src/readable/lockon.c
+    src/readable/movement.c
+    src/readable/movement_states.c
+    src/readable/movement_owner.c
+    src/readable/powers.c
     src/readable/x87.c
     src/readable/memstr.c
     src/readable/matrix.c
+    src/readable/lod.c
+    src/readable/clipping.c
     src/readable/objects.c
     src/readable/containers.c
     src/readable/lists.c
@@ -158,11 +184,18 @@ set(GAME_SOURCES
     src/readable/globals.c
     src/readable/classes.c
     src/readable/leaves.c
+    src/readable/hull.c
+    src/readable/contact.c
     src/dah_gpu_sdl3.c
     src/dah_gpu_draw.c
+    src/dah_rc_glsl.c
     src/dah_intro.c
     src/dah_fb_stub.c
     src/dah_lua_selftest.c
+    src/dah_lua_eval.c
+    src/dah_lua_trace.c
+    src/dah_scene_trace.c
+    src/dah_capture.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
     # src/custom_renderer.c

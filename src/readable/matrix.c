@@ -13,6 +13,9 @@
  */
 #include "readable.h"
 #include "types/objects.h"
+#include "types/arrays.h"
+#include <stdbool.h>
+#include <string.h>
 
 typedef struct { float x, y, z; } Vec3;
 typedef struct { float x, y, z, w; } Quat;
@@ -152,8 +155,85 @@ void matrix_glue_multiply_transposed(void)
     guest_return(4);
 }
 
+/* 0x000D5FD0: M = the rotation of q with each row i scaled by scale[i], and the
+ * translation row set to pos. quat_to_mat4 first, then the stores one float at a
+ * time in the original's order (column 0, then 1, then 2): scale and pos are read
+ * through their pointers as it goes, so an overlap with M gives the same result. */
+static void mat4_from_quat_scale_pos(Mat4 *M, const Quat *q, const Vec3 *scale, const Vec3 *pos)
+{
+    quat_to_mat4(M, q);
+    M->m[0][0] *= scale->x;
+    M->m[1][0] *= scale->y;
+    M->m[2][0] *= scale->z;
+    M->m[3][0] = pos->x;
+    M->m[0][1] *= scale->x;
+    M->m[1][1] *= scale->y;
+    M->m[2][1] *= scale->z;
+    M->m[3][1] = pos->y;
+    M->m[0][2] *= scale->x;
+    M->m[1][2] *= scale->y;
+    M->m[2][2] *= scale->z;
+    M->m[3][2] = pos->z;
+    M->m[0][3] = 0.0f;
+    M->m[1][3] = 0.0f;
+    M->m[2][3] = 0.0f;
+    M->m[3][3] = 1.0f;
+}
+
+/* Thiscall, ret 12: ecx = M; stack args: pos, q, scale. eax on return is the z word
+ * of pos, which the original loads on its way to m[3][2] -- kept as residue. */
+void matrix_glue_from_quat_scale_pos(void)
+{
+    uint32_t pos = guest_arg(0);
+    mat4_from_quat_scale_pos(GUEST(Mat4, g_ecx), GUEST(Quat, guest_arg(1)),
+                             GUEST(Vec3, guest_arg(2)), GUEST(Vec3, pos));
+    g_eax = GUEST_U32(pos + offsetof(Vec3, z));
+    guest_return(12);
+}
+
 int matrix_writes_vec3(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 12; return 1; }
 int matrix_writes_mat4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 64; return 1; }
+
+/* 0x0011A920: an object's world matrix. When the object is marked as moved by its own
+ * position and rotation, the matrix is rebuilt from them first, at scale 1 (the mark is
+ * not cleared here). Returns the matrix's address. */
+#define FLAG_OWN_PLACEMENT 2u
+
+typedef struct {
+    uint8_t unknown_0x00[0x20];
+    Mat4    world;               /* +0x20 */
+    uint8_t unknown_0x60[0x80];
+    Vec3    position;            /* +0xE0 */
+    Quat    rotation;            /* +0xEC */
+    uint8_t unknown_0xFC[0x14];
+    uint8_t flags;               /* +0x110 */
+} WorldPlaced;
+_Static_assert(offsetof(WorldPlaced, world) == 0x20, "WorldPlaced layout");
+_Static_assert(offsetof(WorldPlaced, position) == 0xE0, "WorldPlaced layout");
+_Static_assert(offsetof(WorldPlaced, rotation) == 0xEC, "WorldPlaced layout");
+_Static_assert(offsetof(WorldPlaced, flags) == 0x110, "WorldPlaced layout");
+
+static uint32_t world_matrix_refresh(uint32_t self)
+{
+    static const Vec3 unit_scale = { 1.0f, 1.0f, 1.0f };
+    WorldPlaced *o = GUEST(WorldPlaced, self);
+
+    if (o->flags & FLAG_OWN_PLACEMENT)
+        mat4_from_quat_scale_pos(&o->world, &o->rotation, &unit_scale, &o->position);
+    return self + (uint32_t)offsetof(WorldPlaced, world);
+}
+
+/* thiscall, no arguments; eax = the matrix */
+void matrix_glue_world_matrix_refresh(void)
+{
+    g_eax = world_matrix_refresh(g_ecx);
+    guest_return(0);
+}
+
+int matrix_writes_world_matrix_refresh(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(WorldPlaced, world), sizeof(Mat4));
+}
 
 /* 0x000D69B0: the inverse of a rigid transform (orthonormal rotation plus
  * translation): the 3x3 part transposed, the translation -(t . column),
@@ -255,6 +335,45 @@ void matrix_glue_multiply_affine_sse(void)
     mat4_multiply_affine_sse(GUEST(Mat4, g_ecx), GUEST(Mat4, guest_arg(0)), GUEST(Mat4, b));
     g_eax = b + 64;
     guest_return(8);
+}
+
+/* 0x001DF9B0: full 4x4 matrix product, out = a x b.  Each output row is
+ * ((a[r][0] * b[0] + a[r][1] * b[1]) + a[r][2] * b[2]) + a[r][3] * b[3],
+ * with four separate SSE addition passes.  All rows are formed before any
+ * output store, so an overlapping output and input has the same behavior. */
+static void mat4_multiply_full(Mat4 *out, const Mat4 *a, const Mat4 *b)
+{
+    Mat4 result;
+    for (int r = 0; r < 4; r++) {
+        float term[4][4], sum[4];
+        for (int k = 0; k < 4; k++)
+            for (int c = 0; c < 4; c++)
+                term[k][c] = a->m[r][k] * b->m[k][c];
+        for (int c = 0; c < 4; c++)
+            sum[c] = term[0][c] + term[1][c];
+        for (int c = 0; c < 4; c++)
+            sum[c] = sum[c] + term[2][c];
+        for (int c = 0; c < 4; c++)
+            sum[c] = sum[c] + term[3][c];
+        for (int c = 0; c < 4; c++)
+            result.m[r][c] = sum[c];
+    }
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            out->m[r][c] = result.m[r][c];
+}
+
+void matrix_glue_multiply_full(void)
+{
+    const uint32_t out = guest_arg(0), a = guest_arg(1), b = guest_arg(2);
+    mat4_multiply_full(GUEST(Mat4, out), GUEST(const Mat4, a), GUEST(const Mat4, b));
+    g_eax = a;
+    guest_return(12);
+}
+
+int matrix_writes_multiply_full(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(Mat4));
 }
 
 /* 0x000B8690: the 3x4 rotation part of unit quaternion q (x87). The same
@@ -569,6 +688,36 @@ void matrix_glue_capsule_world_bounds(void)
     guest_return(12);
 }
 
+/* 0x001A65D0: the same capsule's world bounds, by the variant helper
+ * 0x001A6380 (not readable yet): it gets the matrix, the two end points and
+ * the margin and fills the 32-byte result. Arguments M, extra, out; returns
+ * what the helper returns.
+ *   margin = extra + cap->radius   (x87 add, stored as a float) */
+static uint32_t capsule_world_bounds_variant(uint32_t cap_va, uint32_t matrix_va, float extra,
+                                             uint32_t out_va)
+{
+    const Capsule *cap = GUEST(const Capsule, cap_va);
+    float margin = (float)x87_add(extra, cap->radius);
+    uint32_t margin_bits;
+    uint32_t args[5];
+    memcpy(&margin_bits, &margin, sizeof margin_bits);
+    args[0] = matrix_va;
+    args[1] = cap_va + offsetof(Capsule, end[0]);
+    args[2] = cap_va + offsetof(Capsule, end[1]);
+    args[3] = margin_bits;
+    args[4] = out_va;
+    return guest_call(0x001A6380u, args[1], args[2], 5, args);
+}
+
+void matrix_glue_capsule_world_bounds_variant(void)
+{
+    uint32_t extra_bits = guest_arg(1);
+    float extra;
+    memcpy(&extra, &extra_bits, sizeof extra);
+    g_eax = capsule_world_bounds_variant(g_ecx, guest_arg(0), extra, guest_arg(2));
+    guest_return(12);
+}
+
 int matrix_writes_arg2_box(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = guest_arg(2); out[0].len = 32; return 1; }
 
 /* 0x000B70E0: a box's support vertex in direction v: the half extents
@@ -577,9 +726,11 @@ int matrix_writes_arg2_box(GuestRange *out, int max) { if (max < 1) return 0; ou
  * x, y, z -- or-ed with 0x3F000000. out first receives the plain half
  * extents. Arguments v, out; returns out. */
 typedef struct {
-    uint8_t  unknown_0x00[0x10];
+    uint8_t  unknown_0x00[0x0C];
+    float    margin;             /* +0x0C  added to the bounds' radius */
     uint32_t half_extents[4];    /* +0x10  floats, handled as bits here */
 } Box;
+_Static_assert(offsetof(Box, margin) == 0x0C, "Box layout");
 _Static_assert(offsetof(Box, half_extents) == 0x10, "Box layout");
 
 static void box_support_vertex(const Box *box, const uint32_t *v, uint32_t *out)
@@ -603,6 +754,121 @@ void matrix_glue_box_support_vertex(void)
     guest_return(8);
 }
 
+/* 0x000B6FF0: oriented-box bounds from one extents vector and four matrix
+ * rows.  Each product has its sign bit cleared; the margin is added to the
+ * third product.  The first result half is sign-flipped and stored before
+ * the translation row is added to both halves.  The later loads are
+ * deliberate: an output overlapping an input observes those stores. */
+typedef struct { float v[4]; } BoundsVector;
+typedef struct { BoundsVector row[4]; } BoundsMatrix;
+typedef struct { BoundsVector low, high; } BoundsOutput;
+_Static_assert(offsetof(BoundsMatrix, row[2]) == 0x20, "BoundsMatrix layout");
+_Static_assert(offsetof(BoundsOutput, high) == 0x10, "BoundsOutput layout");
+#define BOUNDS_ABS_MASK_VA 0x00230E40u
+#define BOUNDS_SIGN_MASK_VA 0x00230E30u
+
+static void bounds_mul_abs(BoundsVector *out, float scalar,
+                           const BoundsVector *value, const Vec4Bits *mask)
+{
+    for (int i = 0; i < 4; i++) {
+        float product = scalar * value->v[i];
+        uint32_t bits;
+        memcpy(&bits, &product, sizeof bits);
+        bits &= mask->v[i];
+        memcpy(&out->v[i], &bits, sizeof bits);
+    }
+}
+
+static void bounds_add_scalar(BoundsVector *v, float value)
+{
+    for (int i = 0; i < 4; i++) v->v[i] = v->v[i] + value;
+}
+
+static void bounds_sum(BoundsVector *out, const BoundsVector *x,
+                       const BoundsVector *y, const BoundsVector *z)
+{
+    for (int i = 0; i < 4; i++) out->v[i] = (x->v[i] + y->v[i]) + z->v[i];
+}
+
+static void bounds_add(BoundsVector *out, const BoundsVector *a,
+                       const BoundsVector *b)
+{
+    BoundsVector result;
+    for (int i = 0; i < 4; i++) result.v[i] = a->v[i] + b->v[i];
+    *out = result;
+}
+
+static void box_bounds_vectors(BoundsOutput *out, const BoundsMatrix *matrix,
+                               const BoundsVector *extents, float margin)
+{
+    BoundsVector a = *extents, x, y, z, sum;
+    const Vec4Bits *abs_mask = GUEST(const Vec4Bits, BOUNDS_ABS_MASK_VA);
+    bounds_mul_abs(&z, a.v[2], &matrix->row[2], abs_mask);
+    bounds_add_scalar(&z, margin);
+    bounds_mul_abs(&y, a.v[1], &matrix->row[1], abs_mask);
+    bounds_mul_abs(&x, a.v[0], &matrix->row[0], abs_mask);
+    bounds_sum(&sum, &x, &y, &z);
+
+    memcpy(&out->high, &sum, sizeof sum);
+    const Vec4Bits *sign_mask = GUEST(const Vec4Bits, BOUNDS_SIGN_MASK_VA);
+    Vec4Bits bits;
+    memcpy(&bits, &sum, sizeof bits);
+    for (int i = 0; i < 4; i++) bits.v[i] ^= sign_mask->v[i];
+    memcpy(&out->low, &bits, sizeof bits);
+
+    BoundsVector d = matrix->row[3];
+    bounds_add(&sum, &out->high, &d);
+    memcpy(&out->high, &sum, sizeof sum);
+    d = matrix->row[3];
+    bounds_add(&sum, &out->low, &d);
+    memcpy(&out->low, &sum, sizeof sum);
+}
+
+void matrix_glue_box_bounds_vectors(void)
+{
+    uint32_t matrix = guest_arg(0), vectors = guest_arg(1);
+    uint32_t margin_bits = guest_arg(2), out = guest_arg(3);
+    float margin;
+    memcpy(&margin, &margin_bits, sizeof margin);
+    box_bounds_vectors(GUEST(BoundsOutput, out), GUEST(const BoundsMatrix, matrix),
+                       GUEST(const BoundsVector, vectors), margin);
+    g_eax = out;
+    guest_return(0);
+}
+
+int matrix_writes_box_bounds_vectors(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(3), sizeof(BoundsOutput));
+}
+
+/* 0x000B70B0: a box's bounds in world space for the transform `matrix`: the
+ * box's half extents and a margin (the caller's extra + the box's own margin)
+ * go to the oriented-box bounds routine 0x000B6FF0, which fills the 32-byte
+ * result `out`. Arguments matrix, extra, out; returns out (from the callee).
+ *   margin = extra + box->margin   (x87 add, stored as a float) */
+static uint32_t box_world_bounds(uint32_t box_va, uint32_t matrix_va, float extra, uint32_t out_va)
+{
+    const Box *box = GUEST(const Box, box_va);
+    float margin = (float)x87_add(extra, box->margin);
+    uint32_t margin_bits;
+    uint32_t args[4];
+    memcpy(&margin_bits, &margin, sizeof margin_bits);
+    args[0] = matrix_va;
+    args[1] = box_va + offsetof(Box, half_extents);
+    args[2] = margin_bits;
+    args[3] = out_va;
+    return guest_thiscall(0x000B6FF0u, matrix_va, 4, args);
+}
+
+void matrix_glue_box_world_bounds(void)
+{
+    uint32_t extra_bits = guest_arg(1);
+    float extra;
+    memcpy(&extra, &extra_bits, sizeof extra);
+    g_eax = box_world_bounds(g_ecx, guest_arg(0), extra, guest_arg(2));
+    guest_return(12);
+}
+
 /* 0x00093310: a bounding sphere {centre, radius} through matrix M: the
  * centre with vec3_transform_point, the radius times the length of M's
  * first row, sqrt((m00^2 + m01^2) + m02^2) on the x87 (the scale of a
@@ -624,4 +890,2794 @@ void matrix_glue_sphere_transform(void)
     sphere_transform(GUEST(float, g_ecx), GUEST(float, g_edx), GUEST(Mat4, guest_arg(0)));
     g_eax = g_ecx;
     guest_return(4);
+}
+
+/* 0x00167EA0: a 4x4 transform from a triangle and a vector (SSE, four lanes at a
+ * time; lane 3 is carried along too). With the corners P0, P1, P2:
+ *   e0 = P2 - P1, e1 = P0 - P2, e2 = P1 - P0
+ *   n  = scale * (e0 x e1)                               stored to `normal_out`
+ *   rows 0..2 of the result = (b.x * e0) x n, (b.y * e1) x n, (b.z * e2) x n,
+ *   the 3x3 block then transposed, the translation column set from n.xyz, row 3 zero,
+ *   and m[3][0] = -(b.k * b.x) (x87, rounded) -- the rest of row 3 stays zero.
+ * (a x b)[i] = a[i+1] b[i+2] - a[i+2] b[i+1], the lane 3 term a.w b.w - a.w b.w.
+ * The original reads the vector again after it has stored n (kept). Returns the
+ * matrix. */
+typedef struct { float v[4]; } Lanes4;
+typedef struct { Lanes4 corner[3]; } TriangleCorners;
+typedef struct { float dir[3]; float scale; float k; } TriangleVector;
+typedef struct { Lanes4 row[4]; } Lanes4x4;
+
+static Lanes4 lanes4_sub(Lanes4 a, Lanes4 b)
+{
+    Lanes4 r;
+    for (int i = 0; i < 4; i++)
+        r.v[i] = a.v[i] - b.v[i];
+    return r;
+}
+
+static Lanes4 lanes4_scale(float s, Lanes4 a)
+{
+    Lanes4 r;
+    for (int i = 0; i < 4; i++)
+        r.v[i] = s * a.v[i];
+    return r;
+}
+
+static Lanes4 lanes4_cross(Lanes4 a, Lanes4 b)
+{
+    Lanes4 r;
+    for (int i = 0; i < 3; i++)
+        r.v[i] = a.v[(i + 1) % 3] * b.v[(i + 2) % 3] - a.v[(i + 2) % 3] * b.v[(i + 1) % 3];
+    r.v[3] = a.v[3] * b.v[3] - a.v[3] * b.v[3];
+    return r;
+}
+
+static void triangle_basis_matrix(const TriangleCorners *tri, const TriangleVector *b,
+                                  Lanes4x4 *m, Lanes4 *normal_out)
+{
+    Lanes4 e[3], t[3], n;
+    float scale = b->scale;
+    e[0] = lanes4_sub(tri->corner[2], tri->corner[1]);
+    e[1] = lanes4_sub(tri->corner[0], tri->corner[2]);
+    e[2] = lanes4_sub(tri->corner[1], tri->corner[0]);
+    n = lanes4_scale(scale, lanes4_cross(e[0], e[1]));
+    *normal_out = n;
+    for (int i = 0; i < 3; i++) {
+        t[i] = lanes4_scale(b->dir[i], e[i]);
+        m->row[i] = lanes4_cross(t[i], n);
+    }
+    for (int r = 0; r < 3; r++)            /* transpose the 3x3 block through the x87 (exact) */
+        for (int c = r + 1; c < 3; c++) {
+            float upper = m->row[r].v[c], lower = m->row[c].v[r];
+            m->row[r].v[c] = x87_float_copy(lower);
+            m->row[c].v[r] = upper;
+        }
+    for (int r = 0; r < 3; r++)
+        m->row[r].v[3] = normal_out->v[r];
+    for (int i = 0; i < 4; i++)
+        m->row[3].v[i] = 0.0f;
+    m->row[3].v[0] = (float)-x87_mul(b->k, b->dir[0]);
+}
+
+void matrix_glue_triangle_basis_matrix(void)
+{
+    uint32_t out = guest_arg(2);
+    triangle_basis_matrix(GUEST(const TriangleCorners, guest_arg(0)), GUEST(const TriangleVector, guest_arg(1)),
+                          GUEST(Lanes4x4, out), GUEST(Lanes4, guest_arg(3)));
+    g_eax = out;
+    guest_return(0);
+}
+
+int matrix_writes_triangle_basis_matrix(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(2), sizeof(Lanes4x4));
+    return add_write_range(out, max, n, guest_arg(3), sizeof(Lanes4));
+}
+
+/* 0x00167AB0: the closest point to p on the segment from q to r (SSE, four lanes;
+ * the x87 does the compares and the division). With d = r - q:
+ *   a = -(d . (q - p)),  b = d . d,   dot = d.z e.z + (d.y e.y + d.x e.x)
+ * a at or below the threshold at 0x00225C20 (ordered): the point is q, answer 8;
+ * else a >= b (not a < b, and not unordered): the point is q + d, answer 4;
+ * else q + (a / b) * d, answer 0. */
+#define SEGMENT_START_THRESHOLD_VA 0x00225C20u
+enum { SEGMENT_AT_INTERIOR = 0, SEGMENT_AT_END = 4, SEGMENT_AT_START = 8 };
+
+static float lanes4_dot3(Lanes4 a, Lanes4 b)
+{
+    float p[3];
+    for (int i = 0; i < 3; i++)
+        p[i] = a.v[i] * b.v[i];
+    return p[2] + (p[1] + p[0]);
+}
+
+static int segment_closest_point(const Lanes4 *p, const Lanes4 *q, const Lanes4 *r, Lanes4 *out)
+{
+    Lanes4 d = lanes4_sub(*r, *q), e = lanes4_sub(*q, *p), result;
+    float a = -lanes4_dot3(d, e), b = lanes4_dot3(d, d);
+    uint16_t cc = x87_compare(a, *GUEST(const float, SEGMENT_START_THRESHOLD_VA));
+    int where = SEGMENT_AT_INTERIOR;
+
+    if (((cc & X87_C0) != 0) != ((cc & X87_C3) != 0)) {         /* a <= threshold, ordered */
+        *out = *q;
+        return SEGMENT_AT_START;
+    }
+    if (!(x87_compare(a, b) & X87_C0)) {                         /* a >= b */
+        for (int i = 0; i < 4; i++)
+            result.v[i] = q->v[i] + d.v[i];
+        where = SEGMENT_AT_END;
+    } else {
+        Lanes4 along = lanes4_scale((float)x87_div(a, b), d);
+        for (int i = 0; i < 4; i++)
+            result.v[i] = q->v[i] + along.v[i];
+    }
+    *out = result;
+    return where;
+}
+
+void matrix_glue_segment_closest_point(void)
+{
+    g_eax = (uint32_t)segment_closest_point(GUEST(const Lanes4, guest_arg(0)), GUEST(const Lanes4, guest_arg(1)),
+                                            GUEST(const Lanes4, guest_arg(2)), GUEST(Lanes4, guest_arg(3)));
+    guest_return(0);
+}
+
+int matrix_writes_segment_closest_point(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(3), sizeof(Lanes4));
+}
+
+/* 0x00171E80: narrow a parameter interval [lo, hi] by a plane. d = the plane's
+ * direction . (V - origin), summed z, y, x in SSE. The checks are x87 compares:
+ *   d <= lo, or unordered: lo = d + epsilon (0x0023A998) when that is above lo; code 2
+ *   otherwise:             hi = d when d is below hi;                          code 1
+ * Returns 4 when the interval has closed (not lo < hi), else the code. */
+#define PLANE_EPSILON_VA 0x0023A998u
+enum { INTERVAL_HI_CUT = 1, INTERVAL_LO_RAISED = 2, INTERVAL_CLOSED = 4 };
+
+typedef struct {
+    Lanes4   direction;          /* +0x00 */
+    uint8_t  unknown_0x10[4];
+    uint32_t origin;             /* +0x14 guest address of a Lanes4 */
+} IntervalPlane;
+_Static_assert(offsetof(IntervalPlane, origin) == 0x14, "IntervalPlane layout");
+
+static int plane_narrow_interval(const IntervalPlane *pl, const Lanes4 *v, float *lo, float *hi)
+{
+    float d = lanes4_dot3(pl->direction, lanes4_sub(*v, *GUEST(const Lanes4, pl->origin)));
+    int code;
+
+    if (x87_compare(d, *lo) & (X87_C0 | X87_C3)) {
+        double raised = x87_add(d, *GUEST(const float, PLANE_EPSILON_VA));
+        if (!(x87_compare(raised, *lo) & (X87_C0 | X87_C3)))
+            *lo = (float)raised;
+        code = INTERVAL_LO_RAISED;
+    } else {
+        if ((x87_compare(d, *hi) & (X87_C0 | X87_C2)) == X87_C0)
+            *hi = d;
+        code = INTERVAL_HI_CUT;
+    }
+    return (x87_compare(*lo, *hi) & X87_C0) ? code : INTERVAL_CLOSED;
+}
+
+void matrix_glue_plane_narrow_interval(void)
+{
+    g_eax = (uint32_t)plane_narrow_interval(GUEST(const IntervalPlane, g_ecx), GUEST(const Lanes4, guest_arg(0)),
+                                            GUEST(float, guest_arg(1)), GUEST(float, guest_arg(2)));
+    guest_return(12);
+}
+
+int matrix_writes_plane_narrow_interval(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(1), sizeof(float));
+    return add_write_range(out, max, n, guest_arg(2), sizeof(float));
+}
+
+/* 0x001A8760: is a point behind a plane? Sets the flag byte to 1 when
+ * normal . (V - point) (summed z, y, x in SSE) is below the threshold at
+ * 0x00240458, or is a NaN; else 0. The plane (normal, point on it) arrives in eax
+ * and V on the stack; the flag byte is in ecx. Returns the flag's address. */
+#define BEHIND_PLANE_LIMIT_VA 0x00240458u
+
+typedef struct { Lanes4 normal; Lanes4 point; } PlanePoint;
+
+static void point_behind_plane(uint8_t *flag, const PlanePoint *plane, const Lanes4 *v)
+{
+    float d = lanes4_dot3(lanes4_sub(*v, plane->point), plane->normal);
+    *flag = (x87_compare(d, *GUEST(const float, BEHIND_PLANE_LIMIT_VA)) & X87_C0) ? 1 : 0;
+}
+
+void matrix_glue_point_behind_plane(void)
+{
+    point_behind_plane(GUEST(uint8_t, g_ecx), GUEST(const PlanePoint, g_eax), GUEST(const Lanes4, guest_arg(0)));
+    g_eax = g_ecx;
+    guest_return(0);
+}
+
+int matrix_writes_point_behind_plane(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 1); }
+
+/* 0x000B8870 (x87, single precision): the unit quaternion of a rotation matrix.
+ * Positive trace: s = sqrt(trace + 1), r = 0.5 / s, w = s * 0.5 and the vector
+ * part is the antisymmetric differences times r. Otherwise the largest diagonal
+ * element i is picked (j, k the next two, cyclic):
+ *   s = sqrt(m[i][i] - (m[k][k] + m[j][j]) + 1), r = 0.5 / s
+ *   q[i] = s * 0.5, w = (m[j][k] - m[k][j]) * r,
+ *   q[j] = (m[j][i] + m[i][j]) * r, q[k] = (m[k][i] + m[i][k]) * r
+ * Every x87 operation is rounded to single precision. */
+#define QUAT_ZERO_VA 0x00225C20u     /* 0.0f */
+#define QUAT_ONE_VA  0x00225C28u     /* 1.0f */
+#define QUAT_HALF_VA 0x00225C3Cu     /* 0.5f */
+
+static void quat_from_rotation_matrix(float q[4], const Mat4 *M)
+{
+    const float (*m)[4] = M->m;
+    const double one = *GUEST(const float, QUAT_ONE_VA), half = *GUEST(const float, QUAT_HALF_VA);
+    double trace = x87_add(x87_add(m[1][1], m[0][0]), m[2][2]);
+
+    if (trace > *GUEST(const float, QUAT_ZERO_VA)) {
+        double s = x87_round(sqrt(x87_add(trace, one)));
+        double r = x87_div(half, s);
+        q[0] = (float)x87_mul(x87_sub(m[1][2], m[2][1]), r);
+        q[1] = (float)x87_mul(x87_sub(m[2][0], m[0][2]), r);
+        q[2] = (float)x87_mul(x87_sub(m[0][1], m[1][0]), r);
+        q[3] = (float)x87_mul(s, half);
+        return;
+    }
+    static const int next_axis[3] = { 1, 2, 0 };
+    int i = 0;
+    if (m[1][1] > m[0][0]) i = 1;
+    if (m[2][2] > m[i][i]) i = 2;
+    int j = next_axis[i], k = next_axis[j];
+    double s = x87_round(sqrt(x87_add(x87_sub(m[i][i], x87_add(m[k][k], m[j][j])), one)));
+    double r = x87_div(half, s);
+    q[i] = (float)x87_mul(s, half);
+    q[3] = (float)x87_mul(x87_sub(m[j][k], m[k][j]), r);
+    q[j] = (float)x87_mul(x87_add(m[j][i], m[i][j]), r);
+    q[k] = (float)x87_mul(x87_add(m[k][i], m[i][k]), r);
+}
+
+/* the quaternion goes to ecx, the matrix is the argument (callee pops it) */
+void matrix_glue_quat_from_rotation_matrix(void)
+{
+    quat_from_rotation_matrix(GUEST(float, g_ecx), GUEST(const Mat4, guest_arg(0)));
+    guest_return(4);
+}
+
+int matrix_writes_quat_from_rotation_matrix(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Quat));
+}
+
+/* 0x00119470: is the point, put through the matrix, inside the cube from -1 to
+ * +1 on every axis? Returns 1 when all three coordinates are within it (the
+ * bounds included), 0 when one is outside or a NaN. */
+#define CUBE_MIN_VA 0x002262E8u      /* -1.0f */
+#define CUBE_MAX_VA 0x00225C28u      /*  1.0f */
+
+static bool point_in_matrix_cube(const Mat4 *M, const Vec3 *point)
+{
+    Vec3 p;
+    const float lo = *GUEST(const float, CUBE_MIN_VA), hi = *GUEST(const float, CUBE_MAX_VA);
+    vec3_transform_point(&p, point, M);
+    return p.x >= lo && p.x <= hi && p.y >= lo && p.y <= hi && p.z >= lo && p.z <= hi;
+}
+
+/* the matrix is in ecx, the point is the argument (callee pops it) */
+void matrix_glue_point_in_matrix_cube(void)
+{
+    g_eax = point_in_matrix_cube(GUEST(const Mat4, g_ecx), GUEST(const Vec3, guest_arg(0)));
+    guest_return(4);
+}
+
+/* 0x00065E70: is a point outside all of up to eight box volumes? Each volume is a matrix
+ * that takes the box to the cube from -1 to +1 (point_in_matrix_cube); the list ends at the
+ * first null pointer. An empty list leaves every point outside. */
+enum { VOLUME_LIST_MAX = 8 };
+
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t volumes[VOLUME_LIST_MAX];   /* +0x04  Mat4 *, ended by a 0 */
+} VolumeList;
+_Static_assert(offsetof(VolumeList, volumes) == 4, "VolumeList layout");
+
+static bool point_outside_volumes(const VolumeList *list, const Vec3 *point)
+{
+    for (int i = 0; i < VOLUME_LIST_MAX && list->volumes[i]; i++)
+        if (point_in_matrix_cube(GUEST(const Mat4, list->volumes[i]), point))
+            return false;
+    return true;
+}
+
+/* thiscall, one argument (the point); ret 4; the caller reads al only */
+void matrix_glue_point_outside_volumes(void)
+{
+    const bool outside = point_outside_volumes(GUEST(const VolumeList, g_ecx), GUEST(const Vec3, guest_arg(0)));
+    g_eax = (g_eax & ~0xFFu) | (outside ? 1u : 0u);
+    guest_return(4);
+}
+
+/* 0x0018D070: scale a 4-vector by the reciprocal length of its x, y, z part
+ * (w is not in the length; SSE, the rsqrtss estimate and one Newton step):
+ *   s = z^2 + (y^2 + x^2), r = rsqrt(s), k = (0.5 r)(3 - (s r) r)
+ * and negate all four lanes when the original's w is below zero (a NaN w
+ * leaves it). The sign flips by xor with the mask at 0x00230E30. */
+#define QUAT_SIGN_MASK_VA 0x00230E30u
+
+static void quat_scale_to_unit_xyz(Quat *out, const Quat *q)
+{
+    float s = q->z * q->z + (q->y * q->y + q->x * q->x);
+    float r = sse_rsqrtss(s);
+    float k = (0.5f * r) * (3.0f - (s * r) * r);
+    out->x = k * q->x;
+    out->y = k * q->y;
+    out->z = k * q->z;
+    out->w = k * q->w;
+    if (q->w < *GUEST(const float, QUAT_ZERO_VA)) {      /* read after the stores (kept) */
+        const uint32_t *mask = GUEST(const uint32_t, QUAT_SIGN_MASK_VA);
+        uint32_t bits[4];
+        memcpy(bits, out, sizeof bits);
+        for (int i = 0; i < 4; i++)
+            bits[i] ^= mask[i];
+        memcpy(out, bits, sizeof bits);
+    }
+}
+
+/* the source is in ecx, the destination the argument (callee pops it); the
+ * original leaves the x87 compare's status in eax (not compared: RET_VOID) */
+void matrix_glue_quat_scale_to_unit_xyz(void)
+{
+    quat_scale_to_unit_xyz(GUEST(Quat, guest_arg(0)), GUEST(const Quat, g_ecx));
+    guest_return(4);
+}
+
+int matrix_writes_arg0_vec4(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(Quat));
+}
+
+/* 0x000C85E0: add the inertia tensor of a point mass at v (mass t) into the 3x3
+ * part of m, which is accumulated across the body's points:
+ *   m[0][0] += (y*y + z*z) * t     m[0][1] -= t*x*y   (also written to m[1][0])
+ *   m[1][1] += (x*x + z*z) * t     m[1][2] -= t*z*y   (also written to m[2][1])
+ *   m[2][2] += (x*x + y*y) * t     m[2][0] -= t*x*z   (also written to m[0][2])
+ * Every product and sum is rounded to float by the x87 as it goes. */
+static void inertia_add_point_mass(const Vec3 *v, float mass, Mat4 *m)
+{
+    double x = v->x, y = v->y, z = v->z, t = mass;
+    m->m[0][0] = (float)x87_add(x87_mul(x87_add(x87_mul(y, y), x87_mul(z, z)), t), m->m[0][0]);
+    m->m[1][1] = (float)x87_add(x87_mul(x87_add(x87_mul(x, x), x87_mul(z, z)), t), m->m[1][1]);
+    m->m[2][2] = (float)x87_add(x87_mul(x87_add(x87_mul(x, x), x87_mul(y, y)), t), m->m[2][2]);
+    m->m[0][1] = m->m[1][0] = (float)x87_sub(m->m[0][1], x87_mul(x87_mul(t, x), y));
+    m->m[1][2] = m->m[2][1] = (float)x87_sub(m->m[1][2], x87_mul(x87_mul(t, z), y));
+    m->m[2][0] = m->m[0][2] = (float)x87_sub(m->m[2][0], x87_mul(x87_mul(t, x), z));
+}
+
+/* cdecl (v, mass, m); the caller pops. eax ends as m. */
+void matrix_glue_inertia_add_point_mass(void)
+{
+    uint32_t m = guest_arg(2);
+    uint32_t mass_bits = guest_arg(1);
+    float mass;
+    memcpy(&mass, &mass_bits, sizeof mass);
+    inertia_add_point_mass(GUEST(const Vec3, guest_arg(0)), mass, GUEST(Mat4, m));
+    g_eax = m;
+    guest_return(0);
+}
+
+int matrix_writes_inertia_add_point_mass(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(2), sizeof(Mat4));
+}
+
+/* 0x000C85E0's inverse, 0x000C8540: take a point mass t at v back out of the
+ * inertia tensor in the 3x3 part of m (the parallel-axis shift undone):
+ *   m[0][0] -= (y*y + z*z) * t     m[0][1] += t*x*y   (also written to m[1][0])
+ *   m[1][1] -= (x*x + z*z) * t     m[1][2] += t*z*y   (also written to m[2][1])
+ *   m[2][2] -= (x*x + y*y) * t     m[2][0] += t*x*z   (also written to m[0][2])
+ * Every product and sum is rounded by the x87 as it goes; v is read at each
+ * use, in the original's order (kept: it matters when v lies inside m). */
+static void inertia_remove_point_mass(const Vec3 *v, float mass, Mat4 *m)
+{
+    double t = mass;
+    m->m[0][0] = (float)x87_sub(m->m[0][0], x87_mul(x87_add(x87_mul(v->y, v->y), x87_mul(v->z, v->z)), t));
+    m->m[1][1] = (float)x87_sub(m->m[1][1], x87_mul(x87_add(x87_mul(v->x, v->x), x87_mul(v->z, v->z)), t));
+    m->m[2][2] = (float)x87_sub(m->m[2][2], x87_mul(x87_add(x87_mul(v->x, v->x), x87_mul(v->y, v->y)), t));
+    m->m[0][1] = m->m[1][0] = (float)x87_add(x87_mul(x87_mul(t, v->x), v->y), m->m[0][1]);
+    m->m[1][2] = m->m[2][1] = (float)x87_add(x87_mul(x87_mul(t, v->z), v->y), m->m[1][2]);
+    m->m[2][0] = m->m[0][2] = (float)x87_add(x87_mul(x87_mul(t, v->x), v->z), m->m[2][0]);
+}
+
+/* cdecl (v, mass, m); the caller pops. eax ends as m. */
+void matrix_glue_inertia_remove_point_mass(void)
+{
+    uint32_t m = guest_arg(2);
+    uint32_t mass_bits = guest_arg(1);
+    float mass;
+    memcpy(&mass, &mass_bits, sizeof mass);
+    inertia_remove_point_mass(GUEST(const Vec3, guest_arg(0)), mass, GUEST(Mat4, m));
+    g_eax = m;
+    guest_return(0);
+}
+
+/* 0x000C81D0: add another 3x4 block of floats (an inertia tensor: three rows 16 bytes apart)
+ * into this one, component by component, all four lanes of each row. */
+typedef struct { float row[3][4]; } InertiaRows;
+
+static void inertia_rows_add(InertiaRows *sum, const InertiaRows *other)
+{
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 4; c++)
+            sum->row[r][c] += other->row[r][c];
+}
+
+/* thiscall, (the block to add); ret 4; eax ends as that block's address */
+void matrix_glue_inertia_rows_add(void)
+{
+    inertia_rows_add(GUEST(InertiaRows, g_ecx), GUEST(const InertiaRows, guest_arg(0)));
+    g_eax = guest_arg(0);
+    guest_return(4);
+}
+
+int matrix_writes_inertia_rows_add(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(InertiaRows));
+}
+
+/* 0x000C8400: mass properties of a solid sphere of radius r and mass m:
+ *   volume = r r r (4 pi / 3)       inertia = m r r 0.4 on the diagonal
+ * written to `out` (zero centre of mass and off-diagonal terms). Returns
+ * true, writing nothing, when the radius or the mass is not above zero (a NaN
+ * is accepted and goes through). */
+#define SPHERE_INERTIA_FACTOR_VA 0x002279D4u   /* 0.4f */
+#define SPHERE_VOLUME_FACTOR_VA  0x00232954u   /* 4 pi / 3 */
+
+typedef struct {
+    float volume;                /* +0x00 */
+    float mass;                  /* +0x04 */
+    uint32_t unknown_0x08[2];    /* not written */
+    float centre_of_mass[4];     /* +0x10  zero */
+    float inertia[3][4];         /* +0x20  rows 16 bytes apart */
+} SolidProperties;
+_Static_assert(offsetof(SolidProperties, centre_of_mass) == 0x10, "SolidProperties layout");
+_Static_assert(offsetof(SolidProperties, inertia) == 0x20, "SolidProperties layout");
+_Static_assert(sizeof(SolidProperties) == 0x50, "SolidProperties layout");
+
+static bool sphere_mass_properties(float radius, float mass, SolidProperties *out)
+{
+    double r2, inertia;
+    if (mass <= 0.0f || radius <= 0.0f)      /* false for a NaN: it goes through (kept) */
+        return true;
+    r2 = x87_mul(radius, radius);
+    inertia = x87_mul(x87_mul(mass, r2), *GUEST(const float, SPHERE_INERTIA_FACTOR_VA));
+    memset(out->centre_of_mass, 0, sizeof out->centre_of_mass);
+    memset(out->inertia, 0, sizeof out->inertia);
+    out->inertia[0][0] = out->inertia[1][1] = out->inertia[2][2] = (float)inertia;
+    out->mass = mass;
+    out->volume = (float)x87_mul(x87_mul(r2, radius), *GUEST(const float, SPHERE_VOLUME_FACTOR_VA));
+    return false;
+}
+
+/* cdecl (radius, mass, out); the caller pops. eax = 1 when refused, else 0. */
+void matrix_glue_sphere_mass_properties(void)
+{
+    uint32_t radius_bits = guest_arg(0), mass_bits = guest_arg(1);
+    float radius, mass;
+    memcpy(&radius, &radius_bits, sizeof radius);
+    memcpy(&mass, &mass_bits, sizeof mass);
+    g_eax = sphere_mass_properties(radius, mass, GUEST(SolidProperties, guest_arg(2))) ? 1u : 0u;
+    guest_return(0);
+}
+
+int matrix_writes_sphere_mass_properties(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(2), sizeof(SolidProperties));
+}
+
+/* 0x000D7AA0: the unit quaternion of a rotation matrix, the SSE sibling of
+ * quat_from_rotation_matrix: the matrix arithmetic is single precision, only the
+ * square root and the half of it go through the x87.
+ * Positive trace: s = sqrt(trace + 1), k = 0.5 / s, w = s * 0.5, and the vector
+ * part is the antisymmetric differences times k. Otherwise the largest diagonal
+ * element i is picked, with j and k the next two axes from the game's table:
+ *   s = sqrt(m[i][i] - m[j][j] - m[k][k] + 1), k = 0.5 / s (0 when s is 0)
+ *   q[i] = s * 0.5, w = (m[j][k] - m[k][j]) * k,
+ *   q[j] = (m[j][i] + m[i][j]) * k, q[k] = (m[k][i] + m[i][k]) * k */
+#define QUAT_NEXT_AXIS_VA 0x00250A60u   /* uint32_t[3]: 1, 2, 0 */
+
+static void quat_from_rotation_matrix_sse(float q[4], const Mat4 *M)
+{
+    const float (*m)[4] = M->m;
+    const float zero = *GUEST(const float, QUAT_ZERO_VA), one = *GUEST(const float, QUAT_ONE_VA);
+    const float half = *GUEST(const float, QUAT_HALF_VA);
+    const uint32_t *next_axis = GUEST(const uint32_t, QUAT_NEXT_AXIS_VA);
+    float trace = (m[1][1] + m[0][0]) + m[2][2];
+    double root;
+    float root_f, k;
+
+    if (trace > zero) {
+        root = x87_round(sqrt((double)(trace + one)));
+        root_f = (float)root;
+        k = half / root_f;
+        q[0] = (m[1][2] - m[2][1]) * k;
+        q[1] = (m[2][0] - m[0][2]) * k;
+        q[2] = (m[0][1] - m[1][0]) * k;
+        q[3] = (float)x87_mul(root, half);
+        return;
+    }
+    uint32_t i = 0;
+    if (m[1][1] > m[0][0]) i = 1;
+    if (m[2][2] > m[i][i]) i = 2;
+    uint32_t j = next_axis[i], a = next_axis[j];
+    root = x87_round(sqrt((double)(((m[i][i] - m[j][j]) - m[a][a]) + one)));
+    root_f = (float)root;
+    q[i] = (float)x87_mul(root, half);
+    k = (root_f == zero) ? root_f : half / root_f;
+    q[j] = (m[j][i] + m[i][j]) * k;
+    q[a] = (m[a][i] + m[i][a]) * k;
+    q[3] = (m[j][a] - m[a][j]) * k;
+}
+
+/* the quaternion goes to ecx, the matrix is in edx; eax is whatever the
+ * original's index arithmetic left (callers ignore it: RET_VOID) */
+void matrix_glue_quat_from_rotation_matrix_sse(void)
+{
+    quat_from_rotation_matrix_sse(GUEST(float, g_ecx), GUEST(const Mat4, g_edx));
+    guest_return(0);
+}
+
+/* 0x000D6B80: the unit quaternion of this rotation matrix, written to the destination
+ * the one argument names. */
+static void rotation_matrix_to_quat(const Mat4 *matrix, uint32_t out)
+{
+    quat_from_rotation_matrix_sse(GUEST(float, out), matrix);
+}
+
+/* thiscall, one argument (the destination quaternion), pops 4; eax is the conversion's
+ * residue, which callers overwrite (RET_VOID) */
+void matrix_glue_rotation_matrix_to_quat(void)
+{
+    rotation_matrix_to_quat(GUEST(const Mat4, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+int matrix_writes_rotation_matrix_to_quat(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(Quat));
+}
+
+/* 0x000B80F0: the box around a sphere (this: radius at +0xC; the centre is the
+ * vec4 at +0x30 of an object): r = margin + radius (x87, rounded to single),
+ * bounds.min = centre - r and bounds.max = centre + r in all four lanes. The
+ * centre is read again for the max, after min is written (kept: bounds may
+ * alias the object). */
+typedef struct { uint8_t unknown_0x00[0x0C]; float radius; } SphereRadius;       /* +0x0C */
+typedef struct { uint8_t unknown_0x00[0x30]; Quat position; } PositionedObject;  /* +0x30 */
+_Static_assert(offsetof(SphereRadius, radius) == 0x0C, "SphereRadius layout");
+_Static_assert(offsetof(PositionedObject, position) == 0x30, "PositionedObject layout");
+
+static void sphere_bounds(const SphereRadius *sphere, const PositionedObject *object, float margin,
+                          Bounds4 *bounds)
+{
+    float r = (float)x87_add(margin, sphere->radius);
+    const Quat *p = &object->position;
+    bounds->min = (Quat){ p->x - r, p->y - r, p->z - r, p->w - r };
+    bounds->max = (Quat){ p->x + r, p->y + r, p->z + r, p->w + r };
+}
+
+/* thiscall, three arguments (object, margin, bounds); eax ends as the object */
+void matrix_glue_sphere_bounds(void)
+{
+    uint32_t object = guest_arg(0);
+    uint32_t margin_bits = guest_arg(1);
+    float margin;
+    memcpy(&margin, &margin_bits, sizeof margin);
+    sphere_bounds(GUEST(const SphereRadius, g_ecx), GUEST(const PositionedObject, object), margin,
+                  GUEST(Bounds4, guest_arg(2)));
+    g_eax = object;
+    guest_return(12);
+}
+
+int matrix_writes_sphere_bounds(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(2), sizeof(Bounds4));
+}
+
+/* A body's placement block: its position (+0x20), orientation quaternion (+0x30),
+ * a measure of how far it moved (+0x6C), the position carried through the orientation
+ * matrix (+0x70) and that matrix, a 3x4 rotation with a translation row (+0x80).
+ * The rest of the object is not understood yet. */
+typedef struct {
+    uint8_t unknown_0x00[0x0C];
+    float   radius;             /* +0x0C */
+    uint8_t unknown_0x10[0x10];
+    Quat    position;           /* +0x20 */
+    Quat    orientation;        /* +0x30 */
+    Quat    velocity;           /* +0x40 */
+    Quat    angular_velocity;   /* +0x50 */
+    float   previous_carried[3]; /* +0x60  the carried position before the last step */
+    float   motion;             /* +0x6C  how far the body moved last step; a placement change adds 1,000,000 */
+    Quat    carried_position;   /* +0x70 */
+    Mat4    matrix;             /* +0x80 */
+} PlacedBody;
+_Static_assert(offsetof(PlacedBody, position) == 0x20, "PlacedBody layout");
+_Static_assert(offsetof(PlacedBody, orientation) == 0x30, "PlacedBody layout");
+_Static_assert(offsetof(PlacedBody, motion) == 0x6C, "PlacedBody layout");
+_Static_assert(offsetof(PlacedBody, carried_position) == 0x70, "PlacedBody layout");
+_Static_assert(offsetof(PlacedBody, matrix) == 0x80, "PlacedBody layout");
+
+#define BODY_MOTION_JUMP_VA 0x00231B90u   /* 1000000.0f */
+
+static void body_bump_motion(PlacedBody *body)
+{
+    body->motion = (float)x87_add(body->motion, *GUEST(const float, BODY_MOTION_JUMP_VA));
+}
+
+/* 0x000C0900: move the body to a new position: motion jumped, position set (x, y, z; the
+ * fourth lane keeps its old value) and the carried position (+0x70) recomputed through
+ * the matrix. The carried position's fourth lane keeps its old value too (the transform
+ * writes it, the original puts it back; kept), and the original holds that old value in
+ * its own argument slot. */
+static void body_set_position(PlacedBody *body, const Quat *position, uint32_t *slot)
+{
+    Quat position_in = *position;
+    float old_lane = body->carried_position.w, old_position_w = body->position.w;
+    body_bump_motion(body);
+    body->position = position_in;
+    body->position.w = old_position_w;      /* the fourth lane is not taken (kept) */
+    memcpy(slot, &old_lane, sizeof old_lane);
+    vec4_transform_point_sse(&body->carried_position, &body->matrix, &body->position);
+    body->carried_position.w = old_lane;
+}
+
+/* thiscall, one argument (the position); eax ends as the matrix's address */
+void matrix_glue_body_set_position(void)
+{
+    uint32_t body = g_ecx;
+    body_set_position(GUEST(PlacedBody, body), GUEST(const Quat, guest_arg(0)), GUEST(uint32_t, g_esp + 4u));
+    g_eax = body + (uint32_t)offsetof(PlacedBody, matrix);
+    guest_return(4);
+}
+
+int matrix_writes_body_set_position(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacedBody, position), sizeof(Quat));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, motion), sizeof(float));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, carried_position), sizeof(Quat));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+}
+
+/* 0x000C09A0: turn the body to a new orientation: motion jumped, quaternion set, the
+ * matrix rebuilt from it (the fourth column zeroed, the translation row left),
+ * and the carried position recomputed through the new matrix with its fourth lane
+ * set to zero. */
+static void body_set_orientation(PlacedBody *body, const Quat *orientation)
+{
+    Quat orientation_in = *orientation;
+    float scratch;
+    body_bump_motion(body);
+    body->orientation = orientation_in;
+    quat_to_mat3x4(&body->matrix.m[0][0], &body->orientation, &scratch);
+    vec4_transform_point_sse(&body->carried_position, &body->matrix, &body->position);
+    body->carried_position.w = 0.0f;
+}
+
+/* thiscall, one argument (the orientation); eax ends as the matrix's address */
+void matrix_glue_body_set_orientation(void)
+{
+    uint32_t body = g_ecx;
+    body_set_orientation(GUEST(PlacedBody, body), GUEST(const Quat, guest_arg(0)));
+    g_eax = body + (uint32_t)offsetof(PlacedBody, matrix);
+    guest_return(4);
+}
+
+int matrix_writes_body_set_orientation(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacedBody, orientation), sizeof(Quat));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, motion), sizeof(float));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, carried_position), sizeof(Quat));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, matrix), sizeof(Mat4));
+}
+
+/* 0x000C0950: move the body's frame: the matrix's translation row is set, the carried
+ * position is recomputed through the matrix, and the old carried position (with the old
+ * lane that follows it) becomes the "previous" one. Motion jumped on top of that lane
+ * (the lane is the fourth one of the old carried position, not the old motion; kept),
+ * and the carried position's fourth lane is zeroed. */
+static void body_set_translation(PlacedBody *body, const Quat *translation)
+{
+    Quat row = *translation;
+    memcpy(body->matrix.m[3], &row, sizeof row);
+    vec4_transform_point_sse(&body->carried_position, &body->matrix, &body->position);
+    body->previous_carried[0] = body->carried_position.x;
+    body->previous_carried[1] = body->carried_position.y;
+    body->previous_carried[2] = body->carried_position.z;
+    body->motion = body->carried_position.w;
+    body_bump_motion(body);
+    body->carried_position.w = 0.0f;
+}
+
+/* thiscall, one argument (the translation row); eax ends as the matrix's address */
+void matrix_glue_body_set_translation(void)
+{
+    uint32_t body = g_ecx;
+    body_set_translation(GUEST(PlacedBody, body), GUEST(const Quat, guest_arg(0)));
+    g_eax = body + (uint32_t)offsetof(PlacedBody, matrix);
+    guest_return(4);
+}
+
+int matrix_writes_body_set_translation(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacedBody, previous_carried),
+                            offsetof(PlacedBody, carried_position) + sizeof(Quat) - offsetof(PlacedBody, previous_carried));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, matrix) + offsetof(Mat4, m[3]), sizeof(Quat));
+}
+
+/* 0x00165B50: the corner of a triangle furthest along a direction (a support
+ * point). The triangle's three corners are the vec4s at +0x10, +0x20 and +0x30;
+ * each corner's projection is (x*dx + y*dy) + z*dz in single precision. The corner
+ * with the largest projection wins; a later corner has to beat the best so far
+ * strictly (the third beats the second, the first beats both), and a NaN never wins.
+ * The corner is copied to out, with its fourth lane replaced by the float whose bits
+ * are 0x3F000000 | (16 * index), which tells the caller which corner it was. */
+#define SUPPORT_TAG_BITS 0x3F000000u
+typedef struct { uint8_t unknown_0x00[0x10]; Quat corner[3]; } SupportTriangle;   /* +0x10 */
+_Static_assert(offsetof(SupportTriangle, corner) == 0x10, "SupportTriangle layout");
+
+static void triangle_support_point(const SupportTriangle *tri, const Quat *direction, Quat *out)
+{
+    float along[3];
+    unsigned best = 1;
+    uint32_t tag;
+    Quat corner;
+    for (int i = 0; i < 3; i++)
+        along[i] = (tri->corner[i].x * direction->x + tri->corner[i].y * direction->y) +
+                   tri->corner[i].z * direction->z;
+    if (along[2] > along[1])
+        best = 2;
+    if (along[0] > along[best])
+        best = 0;
+    corner = tri->corner[best];
+    tag = SUPPORT_TAG_BITS | (uint32_t)(best * sizeof(Quat));
+    memcpy(&corner.w, &tag, sizeof tag);
+    *out = corner;
+}
+
+/* thiscall, arguments (direction, out); eax ends as out */
+void matrix_glue_triangle_support_point(void)
+{
+    uint32_t out = guest_arg(1);
+    triangle_support_point(GUEST(const SupportTriangle, g_ecx), GUEST(const Quat, guest_arg(0)), GUEST(Quat, out));
+    g_eax = out;
+    guest_return(8);
+}
+
+int matrix_writes_triangle_support_point(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(1), sizeof(Quat));
+}
+
+/* Two cached placements of a body (position, orientation), each with a radius for the
+ * position and a radius for the orientation, kept to tell when the body has moved
+ * enough to need work. The cache for a body is compared against the body's current
+ * translation (the matrix's fourth row, +0xB0) and orientation (+0x30). */
+typedef struct {
+    uint8_t unknown_0x00[0x08];
+    float   tolerance;          /* +0x08 */
+    uint8_t unknown_0x0C[0x04];
+    Quat    cached[4];          /* +0x10: position, orientation, position, orientation */
+    float   radius[4];          /* +0x50: the radius of each cached value */
+} PlacementCache;
+_Static_assert(offsetof(PlacementCache, tolerance) == 0x08, "PlacementCache layout");
+_Static_assert(offsetof(PlacementCache, cached) == 0x10, "PlacementCache layout");
+_Static_assert(offsetof(PlacementCache, radius) == 0x50, "PlacementCache layout");
+
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t body; } HasPlacedBody;     /* +0x3C */
+_Static_assert(offsetof(HasPlacedBody, body) == 0x3C, "HasPlacedBody layout");
+
+/* 0x000C1190 and 0x000C1260: is the cached placement (first = 0: the pair at +0x10 and
+ * +0x20; first = 2: the pair at +0x30 and +0x40) still good for the body?
+ *   position:    d2 = (z-diff)^2 + ((y-diff)^2 + (x-diff)^2) in single precision,
+ *                good while d2 < position radius^2
+ *   orientation: q2 = ((x^2 + z^2) + (y^2 + w^2)) of the four-lane difference,
+ *                good while orientation radius^2 > q2 * tolerance
+ * The radii are squared on the x87 (rounded to single). When either test fails the
+ * cache takes the body's current orientation and translation. Returns whether the
+ * cache was kept. */
+static bool placement_cache_check(PlacementCache *cache, unsigned first, const PlacedBody *body)
+{
+    Quat *cached_position = &cache->cached[first], *cached_orientation = &cache->cached[first + 1];
+    const Quat *translation = (const Quat *)body->matrix.m[3];
+    float dx = cached_position->x - translation->x, dy = cached_position->y - translation->y;
+    float dz = cached_position->z - translation->z;
+    float d2 = (dz * dz) + ((dy * dy) + (dx * dx));
+    double position_limit = x87_mul(cache->radius[first], cache->radius[first]);
+    float ox = cached_orientation->x - body->orientation.x, oy = cached_orientation->y - body->orientation.y;
+    float oz = cached_orientation->z - body->orientation.z, ow = cached_orientation->w - body->orientation.w;
+    float q2 = ((ox * ox + oz * oz) + (oy * oy + ow * ow));
+    double orientation_limit = x87_mul(cache->radius[first + 1], cache->radius[first + 1]);
+
+    if ((double)d2 < position_limit && orientation_limit > x87_mul(q2, cache->tolerance))
+        return true;
+    *cached_orientation = body->orientation;
+    *cached_position = *translation;
+    return false;
+}
+
+/* thiscall, arguments (result byte, the object holding the body); eax ends as the
+ * result byte's address. The result byte is 1 when the cache was kept. */
+void matrix_glue_placement_cache_first(void)
+{
+    uint32_t result = guest_arg(0);
+    uint32_t body = GUEST(const HasPlacedBody, guest_arg(1))->body;
+    *GUEST(uint8_t, result) = placement_cache_check(GUEST(PlacementCache, g_ecx), 0, GUEST(const PlacedBody, body));
+    g_eax = result;
+    guest_return(8);
+}
+
+void matrix_glue_placement_cache_second(void)
+{
+    uint32_t result = guest_arg(0);
+    uint32_t body = GUEST(const HasPlacedBody, guest_arg(1))->body;
+    *GUEST(uint8_t, result) = placement_cache_check(GUEST(PlacementCache, g_ecx), 2, GUEST(const PlacedBody, body));
+    g_eax = result;
+    guest_return(8);
+}
+
+static int placement_cache_writes(GuestRange *out, int max, unsigned first)
+{
+    int n = add_write_range(out, max, 0, guest_arg(0), 1);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacementCache, cached) + first * (uint32_t)sizeof(Quat),
+                        2 * (uint32_t)sizeof(Quat));
+    return n;
+}
+
+int matrix_writes_placement_cache_first(GuestRange *out, int max) { return placement_cache_writes(out, max, 0); }
+int matrix_writes_placement_cache_second(GuestRange *out, int max) { return placement_cache_writes(out, max, 2); }
+
+/* 0x000C1000: advance a body by one step of dt seconds.
+ *   the carried position (+0x70) is kept as the previous one, then moves by
+ *   velocity * dt (all four lanes);
+ *   motion = (radius * dt) * |angular velocity| (a length summed z + (y + x));
+ *   the orientation turns: q += dt * ((0.5 * angular velocity, w zeroed) (x) q),
+ *   and is renormalised (the fast estimate);
+ *   the matrix is rebuilt from it, and its translation row is the carried position
+ *   minus the body's position rotated by the new orientation;
+ *   the carried position's fourth lane is set to 1. */
+#define BODY_AXIS_MASK_VA 0x00231BC0u   /* four dwords: all ones for x, y, z; zero for w */
+
+/* the carried position moves by velocity * dt, all four lanes, the old one kept */
+static void body_move(PlacedBody *body, float dt)
+{
+    const Quat *c = &body->carried_position, *v = &body->velocity;
+    float moved[4] = { c->x + dt * v->x, c->y + dt * v->y, c->z + dt * v->z, c->w + dt * v->w };
+    body->previous_carried[0] = c->x;
+    body->previous_carried[1] = c->y;
+    body->previous_carried[2] = c->z;
+    store4(&body->carried_position, moved);
+}
+
+/* the orientation turns by half the angular velocity (w lane masked off) times it */
+static void body_turn(PlacedBody *body, float dt)
+{
+    const uint32_t *mask = GUEST(const uint32_t, BODY_AXIS_MASK_VA);
+    const Quat *rate = &body->angular_velocity;
+    float half_rate[4] = { 0.5f * rate->x, 0.5f * rate->y, 0.5f * rate->z, 0.5f * rate->w };
+    Quat extent, spin;
+    float turned[4];
+    for (int i = 0; i < 4; i++) {
+        uint32_t bits;
+        memcpy(&bits, &half_rate[i], sizeof bits);
+        bits &= mask[i];
+        memcpy(&half_rate[i], &bits, sizeof bits);
+    }
+    store4(&extent, half_rate);
+    quat_multiply_sse(&spin, &extent, &body->orientation);
+    turned[0] = body->orientation.x + dt * spin.x;
+    turned[1] = body->orientation.y + dt * spin.y;
+    turned[2] = body->orientation.z + dt * spin.z;
+    turned[3] = body->orientation.w + dt * spin.w;
+    store4(&body->orientation, turned);
+    vec4_normalize_fast(&body->orientation);
+}
+
+static void body_step(PlacedBody *body, float dt)
+{
+    const Quat *rate = &body->angular_velocity;
+    float rate_squares[3] = { rate->x * rate->x, rate->y * rate->y, rate->z * rate->z };
+    Quat rotated, *translation = (Quat *)body->matrix.m[3];
+    float scratch, lanes[4];
+
+    body_move(body, dt);
+    body->motion = (float)x87_mul(x87_mul(body->radius, dt),
+                                  sqrtf(rate_squares[2] + (rate_squares[1] + rate_squares[0])));
+    body_turn(body, dt);
+    quat_to_mat3x4(&body->matrix.m[0][0], &body->orientation, &scratch);
+    vec3_rotate_by_quat_sse(&rotated, &body->orientation, &body->position);
+    lanes[0] = body->carried_position.x - rotated.x;
+    lanes[1] = body->carried_position.y - rotated.y;
+    lanes[2] = body->carried_position.z - rotated.z;
+    lanes[3] = body->carried_position.w - rotated.w;
+    store4(translation, lanes);
+    body->carried_position.w = 1.0f;
+}
+
+/* thiscall, one argument (dt, by pointer); eax ends as the orientation's address */
+void matrix_glue_body_step(void)
+{
+    uint32_t body = g_ecx;
+    body_step(GUEST(PlacedBody, body), *GUEST(const float, guest_arg(0)));
+    g_eax = body + (uint32_t)offsetof(PlacedBody, orientation);
+    guest_return(4);
+}
+
+int matrix_writes_body_step(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacedBody, orientation), sizeof(Quat));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedBody, previous_carried),
+                           (uint32_t)(sizeof(PlacedBody) - offsetof(PlacedBody, previous_carried)));
+}
+
+/* 0x000C0EC0: the same step as 0x000C1000 (advance a body by dt seconds), reached through
+ * a three-argument entry: the dt pointer, an argument it does not use, and a third whose
+ * value plus the matrix offset comes back as the result. */
+/* thiscall, three arguments (dt by pointer, unused, a base address); eax ends as that
+ * base address plus the matrix's offset in a body */
+void matrix_glue_body_step_wide(void)
+{
+    uint32_t base = guest_arg(2);
+    body_step(GUEST(PlacedBody, g_ecx), *GUEST(const float, guest_arg(0)));
+    g_eax = base + (uint32_t)offsetof(PlacedBody, matrix);
+    guest_return(12);
+}
+
+/* 0x0014358B (not readable yet): out = a x b for 4x4 matrices, three arguments, which
+ * writes all 64 bytes at out. */
+#define MAT4_MULTIPLY_SSE_VA 0x0014358Bu
+
+static uint32_t mat4_multiply_sse(uint32_t out, uint32_t a, uint32_t b)
+{
+    const uint32_t args[3] = { out, a, b };
+    return guest_thiscall(MAT4_MULTIPLY_SSE_VA, out, 3, args);
+}
+
+/* 0x000D6480: this = a x b, the matrices being (this, edx, argument) */
+/* thiscall, one argument with a second matrix in edx; eax ends as this */
+void matrix_glue_multiply_to_this(void)
+{
+    g_eax = mat4_multiply_sse(g_ecx, g_edx, guest_arg(0));
+    guest_return(4);
+}
+
+int matrix_writes_mat4_this(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Mat4));
+}
+
+/* 0x000D6490: this = this x edx, through the same multiply */
+void matrix_glue_multiply_in_place(void)
+{
+    g_eax = mat4_multiply_sse(g_ecx, g_ecx, g_edx);
+    guest_return(0);
+}
+
+/* 0x000BA090: constructor of an object that carries an orientation. The first argument is
+ * a 4-float vector copied into three places (+0x60, +0x70, +0xB0; the +0x60 copy has its
+ * fourth lane zeroed, the +0x70 copy too, after the matrix is built); the second is the
+ * orientation quaternion, kept at +0x30, whose rotation matrix (quat_to_mat3x4) goes to
+ * +0x80. A 1.0 sits at +0x0C, the rest is zero. Returns the object. */
+#define VTABLE_231460 0x00231460u
+
+typedef struct { float lane[4]; } Float4;
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t field_0x08;         /* +0x08  0 */
+    float    one;                /* +0x0C */
+    uint32_t unknown_0x10;
+    uint32_t field_0x14;         /* +0x14  0 */
+    uint32_t field_0x18;         /* +0x18  0 */
+    uint32_t unknown_0x1C;
+    Float4   zero_0x20;
+    Quat     orientation;        /* +0x30 */
+    Float4   zero_0x40;
+    Float4   zero_0x50;
+    Float4   vector_0x60;
+    Float4   vector_0x70;
+    float    rotation[12];       /* +0x80  3x4, quat_to_mat3x4 */
+    Float4   vector_0xB0;
+} OrientedObject;
+_Static_assert(offsetof(OrientedObject, one) == 0x0C, "OrientedObject layout");
+_Static_assert(offsetof(OrientedObject, orientation) == 0x30, "OrientedObject layout");
+_Static_assert(offsetof(OrientedObject, vector_0x60) == 0x60, "OrientedObject layout");
+_Static_assert(offsetof(OrientedObject, rotation) == 0x80, "OrientedObject layout");
+_Static_assert(offsetof(OrientedObject, vector_0xB0) == 0xB0, "OrientedObject layout");
+_Static_assert(sizeof(OrientedObject) == 0xC0, "OrientedObject layout");
+
+static void oriented_object_construct(OrientedObject *o, const Float4 *vector, const Quat *orientation)
+{
+    static const Float4 zero;
+    float scratch;                       /* quat_to_mat3x4's scratch slot */
+
+    o->field_0x08 = 0;
+    o->vtable = VTABLE_231460;
+    o->zero_0x40 = zero;
+    o->zero_0x50 = zero;
+    o->one = 1.0f;
+    o->field_0x14 = 0;
+    o->field_0x18 = 0;
+    o->zero_0x20 = zero;
+    o->vector_0x60 = *vector;
+    o->vector_0x60.lane[3] = 0.0f;
+    o->vector_0x70 = *vector;
+    o->vector_0xB0 = *vector;
+    o->orientation = *orientation;
+    quat_to_mat3x4(o->rotation, orientation, &scratch);
+    o->vector_0x70.lane[3] = 0.0f;
+}
+
+/* thiscall, (vector, orientation) both by pointer; eax = the object */
+void matrix_glue_oriented_object_construct(void)
+{
+    uint32_t self = g_ecx;
+    oriented_object_construct(GUEST(OrientedObject, self), GUEST(const Float4, guest_arg(0)),
+                              GUEST(const Quat, guest_arg(1)));
+    g_eax = self;
+    guest_return(8);
+}
+
+int matrix_writes_oriented_object_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(OrientedObject));
+}
+
+/* 0x000D7990: the rotation matrix of unit quaternion q (SSE, as quat_to_mat4 but into the
+ * first three rows of a 3x4 matrix; the fourth column is left alone). Doubled products
+ * first, every input read before the first output is written:
+ *     x2 = 2x, y2 = 2y, z2 = 2z; xx = x2 x, yy = y2 y, zz = z2 z, xy = y2 x, xz = z2 x,
+ *     yz = z2 y, wx = x2 w, wy = y2 w, wz = z2 w
+ *     row 0 = (1 - (zz + yy),  xy + wz,  xz - wy)
+ *     row 1 = (xy - wz,  1 - (zz + xx),  yz + wx)
+ *     row 2 = (xz + wy,  yz - wx,  1 - (yy + xx)) */
+typedef struct { float m[3][4]; } RotationRows;
+
+static void quat_to_rotation_rows(RotationRows *out, const Quat *q)
+{
+    float x2 = q->x * 2.0f, y2 = q->y * 2.0f, z2 = q->z * 2.0f;
+    float xx = x2 * q->x, yy = y2 * q->y, zz = z2 * q->z;
+    float xy = y2 * q->x, xz = z2 * q->x, yz = z2 * q->y;
+    float wx = x2 * q->w, wy = y2 * q->w, wz = z2 * q->w;
+
+    out->m[0][0] = 1.0f - (zz + yy);
+    out->m[0][1] = xy + wz;
+    out->m[0][2] = xz - wy;
+    out->m[1][0] = xy - wz;
+    out->m[1][1] = 1.0f - (zz + xx);
+    out->m[1][2] = yz + wx;
+    out->m[2][0] = xz + wy;
+    out->m[2][1] = yz - wx;
+    out->m[2][2] = 1.0f - (yy + xx);
+}
+
+/* thiscall-like: ecx = the matrix, edx = the quaternion; the result register is untouched */
+void matrix_glue_quat_to_rotation_rows(void)
+{
+    quat_to_rotation_rows(GUEST(RotationRows, g_ecx), GUEST(const Quat, g_edx));
+    guest_return(0);
+}
+
+int matrix_writes_quat_to_rotation_rows(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(RotationRows));
+}
+
+/* 0x000D6AE0: set up a placement from an orientation, a position and an extent: the
+ * orientation's rotation rows (quat_to_rotation_rows), the position stored in the fourth
+ * column of the three rows, and half the extent in the three floats after the rows:
+ *     half extent = extent * 0.5     (each axis)
+ * Returns the position's last dword (what the original leaves in its result register). */
+typedef struct {
+    RotationRows rotation;       /* +0x00  the fourth column of each row is the position */
+    float half_extent[3];        /* +0x30 */
+} Placement;
+_Static_assert(offsetof(Placement, half_extent) == 0x30, "Placement layout");
+_Static_assert(sizeof(Placement) == 0x3C, "Placement size");
+
+static uint32_t placement_set(Placement *p, const Quat *orientation, const uint32_t position[3],
+                              const Vec3 *extent)
+{
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    quat_to_rotation_rows(&p->rotation, orientation);
+    p->half_extent[0] = extent->x * half;
+    p->half_extent[1] = extent->y * half;
+    p->half_extent[2] = extent->z * half;
+    memcpy(&p->rotation.m[0][3], &position[0], sizeof(uint32_t));
+    memcpy(&p->rotation.m[1][3], &position[1], sizeof(uint32_t));
+    memcpy(&p->rotation.m[2][3], &position[2], sizeof(uint32_t));
+    return position[2];
+}
+
+/* thiscall, (orientation, position, extent) all by pointer; ret 0xC */
+void matrix_glue_placement_set(void)
+{
+    g_eax = placement_set(GUEST(Placement, g_ecx), GUEST(const Quat, guest_arg(0)),
+                          GUEST(const uint32_t, guest_arg(1)), GUEST(const Vec3, guest_arg(2)));
+    guest_return(12);
+}
+
+int matrix_writes_placement_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Placement));
+}
+
+/* 0x000C83B0: reset a mass-properties block to "empty": the solid's volume, mass, centre
+ * of mass and inertia all zero, and the second 3x3 matrix after it (rows 16 bytes apart,
+ * a fourth row of zeros) set to the identity. The two words at +0x08 are not touched. */
+typedef struct {
+    SolidProperties solid;       /* +0x00 */
+    float second_inertia[4][4];  /* +0x50  identity in the top-left 3x3 */
+} SolidPropertiesBlock;
+_Static_assert(offsetof(SolidPropertiesBlock, second_inertia) == 0x50, "SolidPropertiesBlock layout");
+_Static_assert(sizeof(SolidPropertiesBlock) == 0x90, "SolidPropertiesBlock layout");
+
+static void solid_properties_block_reset(SolidPropertiesBlock *b)
+{
+    b->solid.volume = 0.0f;
+    b->solid.mass = 0.0f;
+    memset(b->solid.centre_of_mass, 0, sizeof b->solid.centre_of_mass);
+    memset(b->solid.inertia, 0, sizeof b->solid.inertia);
+    memset(b->second_inertia, 0, sizeof b->second_inertia);
+    b->second_inertia[0][0] = b->second_inertia[1][1] = b->second_inertia[2][2] = 1.0f;
+}
+
+/* thiscall, no arguments; returns this */
+void matrix_glue_solid_properties_block_reset(void)
+{
+    solid_properties_block_reset(GUEST(SolidPropertiesBlock, g_ecx));
+    g_eax = g_ecx;
+    guest_return(0);
+}
+
+int matrix_writes_solid_properties_block_reset(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(SolidPropertiesBlock));
+}
+
+/* 0x000C2A70: add to the body's accumulator (a vector) the effect of a vector v through its
+ * three rows A, B, C (a 3x4 block of floats) and its per-axis scale D:
+ *   t = (A.v, B.v, C.v, C.v)        each dot is (r.x v.x + r.y v.y) + r.z v.z
+ *   w = D * t                        lane by lane
+ *   accumulator += (A w.x + B w.y) + C w.z       all four lanes
+ * All plain float (SSE) arithmetic, in the original's order. */
+typedef struct {
+    uint8_t unknown_0x00[0x50];
+    float   accumulator[4];      /* +0x50 */
+    uint8_t unknown_0x60[0x20];
+    float   rows[3][4];          /* +0x80  A, B, C */
+    uint8_t unknown_0xB0[0x30];
+    float   scale[4];            /* +0xE0  D */
+} RotatedBody;
+_Static_assert(offsetof(RotatedBody, accumulator) == 0x50, "RotatedBody layout");
+_Static_assert(offsetof(RotatedBody, rows) == 0x80, "RotatedBody layout");
+_Static_assert(offsetof(RotatedBody, scale) == 0xE0, "RotatedBody layout");
+
+static void rotated_body_accumulate(RotatedBody *b, const float v[4])
+{
+    float t[4], w[4], sum[4];
+    for (int lane = 0; lane < 3; lane++)
+        t[lane] = (b->rows[lane][0] * v[0] + b->rows[lane][1] * v[1]) + b->rows[lane][2] * v[2];
+    t[3] = t[2];
+    for (int lane = 0; lane < 4; lane++)
+        w[lane] = b->scale[lane] * t[lane];
+    for (int lane = 0; lane < 4; lane++) {
+        sum[lane] = b->rows[0][lane] * w[0];
+        sum[lane] = sum[lane] + b->rows[1][lane] * w[1];
+        sum[lane] = sum[lane] + b->rows[2][lane] * w[2];
+        b->accumulator[lane] = b->accumulator[lane] + sum[lane];
+    }
+}
+
+/* thiscall, (pointer to the vector); ret 4; eax = that pointer */
+void matrix_glue_rotated_body_accumulate(void)
+{
+    uint32_t v = guest_arg(0);
+    rotated_body_accumulate(GUEST(RotatedBody, g_ecx), GUEST(const float, v));
+    g_eax = v;
+    guest_return(4);
+}
+
+int matrix_writes_rotated_body_accumulate(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(RotatedBody, accumulator),
+                           sizeof(((RotatedBody *)0)->accumulator));
+}
+
+/* 0x001720E0: the plane through three points A, B, C (aligned 4-vectors the object points to):
+ *   a = A - B, b = B - C, n = a x b          (lane 3 is a3 b3 - a3 b3)
+ *   s = n.z^2 + (n.y^2 + n.x^2), r = rsqrt(s), k = (0.5 r)(3 - (s r) r)    (estimate + Newton step)
+ *   normal = k n (all four lanes),  d = (normal.z A.z) + ((normal.y A.y) + (normal.x A.x))
+ * SSE throughout; the rsqrtss estimate is the toolkit's model, as the generated code uses. */
+typedef struct {
+    float    normal[4];          /* +0x00 */
+    float    d;                  /* +0x10 */
+    uint32_t point_a;            /* +0x14  Quat * */
+    uint8_t  unknown_0x18[0x0C];
+    uint32_t point_b;            /* +0x24  Quat * */
+    uint8_t  unknown_0x28[0x0C];
+    uint32_t point_c;            /* +0x34  Quat * */
+} PointPlane;
+_Static_assert(offsetof(PointPlane, d) == 0x10, "PointPlane layout");
+_Static_assert(offsetof(PointPlane, point_a) == 0x14, "PointPlane layout");
+_Static_assert(offsetof(PointPlane, point_b) == 0x24, "PointPlane layout");
+_Static_assert(offsetof(PointPlane, point_c) == 0x34, "PointPlane layout");
+
+static void point_plane_from_points(PointPlane *p)
+{
+    const Quat *pb = GUEST(const Quat, p->point_b), *pa = GUEST(const Quat, p->point_a), *pc = GUEST(const Quat, p->point_c);
+    float a[4] = { pa->x - pb->x, pa->y - pb->y, pa->z - pb->z, pa->w - pb->w };
+    float b[4] = { pb->x - pc->x, pb->y - pc->y, pb->z - pc->z, pb->w - pc->w };
+    float n[4] = { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0], a[3] * b[3] - a[3] * b[3] };
+    float s = n[2] * n[2] + (n[1] * n[1] + n[0] * n[0]);
+    float r = sse_rsqrtss(s);
+    float k = (0.5f * r) * (3.0f - (s * r) * r);
+    float m[4];
+
+    for (int i = 0; i < 4; i++)
+        p->normal[i] = k * n[i];
+    pa = GUEST(const Quat, p->point_a);          /* read again after the store, as the original does */
+    m[0] = p->normal[0] * pa->x;
+    m[1] = p->normal[1] * pa->y;
+    m[2] = p->normal[2] * pa->z;
+    p->d = m[2] + (m[1] + m[0]);
+}
+
+/* thiscall, no arguments. The result register is the address of a local, which no caller reads:
+ * not compared (the row is RET_VOID) and left alone. */
+void matrix_glue_point_plane_from_points(void)
+{
+    point_plane_from_points(GUEST(PointPlane, g_ecx));
+    guest_return(0);
+}
+
+int matrix_writes_point_plane_from_points(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, offsetof(PointPlane, point_a));
+}
+
+/* 0x00172430: (re)build the four planes of an object from its points. The object keeps an
+ * array of four 0x50-byte plane records (+0x1B0) and a points array (+0x2100); its count
+ * (+0x1B4) is set to four. Each record is made a ring of three corners (point, next corner,
+ * a second reference, the record), the points and references coming from the 12-dword table
+ * per corner at 0x0023A9A8 (point = table[0] + points; reference = table[1] + table[2] +
+ * records + the corners' offset). The fourth plane is then computed (0x001720E0) and
+ *   side = (P0 - P2).normal      (lane products, then z + (y + x), single precision)
+ * and when side > 0 (not for 0, negative or NaN) the corner points are re-pointed: P2 for
+ * the first corner of planes 0, 1, 2; P0 for the first of plane 3, the second of plane 1
+ * and the third of plane 0. Finally all four planes are computed. */
+#define PLANE_COUNT       4
+#define PLANE_CORNERS     3
+#define CORNER_TABLE_VA   0x0023A9A8u
+
+typedef struct { uint32_t point, next, reference, record; } PlaneCorner;
+typedef struct {
+    float       normal[4];                   /* +0x00 */
+    float       d;                           /* +0x10 */
+    PlaneCorner corners[PLANE_CORNERS];      /* +0x14 */
+    uint8_t     flag;                        /* +0x44 */
+    uint8_t     unknown_0x45[0x50 - 0x45];
+} PlaneRecord;
+typedef struct { uint32_t point_offset, reference_base, reference_extra; } CornerInit;
+typedef struct {
+    uint8_t  unknown_0x00[0x1B0];
+    uint32_t planes;                         /* +0x1B0  PlaneRecord[] */
+    uint32_t plane_count;                    /* +0x1B4 */
+    uint8_t  unknown_0x1B8[0x2100 - 0x1B8];
+    uint32_t points;                         /* +0x2100  Quat[] */
+} PlaneSet;
+_Static_assert(sizeof(PlaneRecord) == 0x50, "PlaneRecord layout");
+_Static_assert(offsetof(PlaneRecord, corners) == 0x14, "PlaneRecord layout");
+_Static_assert(offsetof(PlaneRecord, flag) == 0x44, "PlaneRecord layout");
+_Static_assert(offsetof(PointPlane, point_a) == offsetof(PlaneRecord, corners[0].point), "corner 0 is point_a");
+_Static_assert(offsetof(PointPlane, point_b) == offsetof(PlaneRecord, corners[1].point), "corner 1 is point_b");
+_Static_assert(offsetof(PointPlane, point_c) == offsetof(PlaneRecord, corners[2].point), "corner 2 is point_c");
+_Static_assert(offsetof(PlaneSet, planes) == 0x1B0 && offsetof(PlaneSet, points) == 0x2100, "PlaneSet layout");
+
+static uint32_t plane_va(uint32_t planes, int i)
+{
+    return planes + (uint32_t)i * (uint32_t)sizeof(PlaneRecord);
+}
+
+enum { LAST_PLANE = PLANE_COUNT - 1 };
+
+/* one record: its corners linked in a ring, each pointing back at it and at its points */
+static const CornerInit *plane_init(uint32_t planes, uint32_t points, int k, const CornerInit *init)
+{
+    uint32_t va = plane_va(planes, k);
+    PlaneRecord *r = GUEST(PlaneRecord, va);
+
+    r->corners[0].next = va + (uint32_t)offsetof(PlaneRecord, corners[1]);
+    r->corners[1].next = va + (uint32_t)offsetof(PlaneRecord, corners[2]);
+    r->flag = 0;
+    r->corners[2].next = va + (uint32_t)offsetof(PlaneRecord, corners[0]);
+    for (int c = 0; c < PLANE_CORNERS; c++, init++) {
+        r->corners[c].record = va;
+        r->corners[c].point = init->point_offset + points;
+        r->corners[c].reference = init->reference_extra + init->reference_base + planes
+                                  + (uint32_t)offsetof(PlaneRecord, corners);
+    }
+    return init;
+}
+
+/* which side of the last plane the first point is on, relative to the third */
+static float plane_side(uint32_t planes, const Quat *p)
+{
+    const PlaneRecord *last = GUEST(const PlaneRecord, plane_va(planes, LAST_PLANE));
+    float m[4];
+
+    m[0] = (p[0].x - p[2].x) * last->normal[0];
+    m[1] = (p[0].y - p[2].y) * last->normal[1];
+    m[2] = (p[0].z - p[2].z) * last->normal[2];
+    return m[2] + (m[1] + m[0]);
+}
+
+static void plane_reroute(uint32_t planes, uint32_t points)
+{
+    uint32_t p2 = points + 2u * (uint32_t)sizeof(Quat);
+
+    GUEST(PlaneRecord, plane_va(planes, 0))->corners[0].point = p2;
+    GUEST(PlaneRecord, plane_va(planes, 1))->corners[0].point = p2;
+    GUEST(PlaneRecord, plane_va(planes, 2))->corners[0].point = p2;
+    GUEST(PlaneRecord, plane_va(planes, 3))->corners[0].point = points;
+    GUEST(PlaneRecord, plane_va(planes, 1))->corners[1].point = points;
+    GUEST(PlaneRecord, plane_va(planes, 0))->corners[2].point = points;
+}
+
+static void plane_set_rebuild(PlaneSet *o)
+{
+    const CornerInit *init = GUEST(const CornerInit, CORNER_TABLE_VA);
+    uint32_t planes = o->planes, points = o->points;
+
+    o->plane_count = PLANE_COUNT;
+    for (int k = 0; k < PLANE_COUNT; k++)
+        init = plane_init(planes, points, k, init);
+    point_plane_from_points(GUEST(PointPlane, plane_va(planes, LAST_PLANE)));
+    if (plane_side(planes, GUEST(const Quat, points)) > 0.0f)
+        plane_reroute(planes, points);
+    for (int k = 0; k < PLANE_COUNT; k++)
+        point_plane_from_points(GUEST(PointPlane, plane_va(planes, k)));
+}
+
+/* thiscall, no arguments; ret. The result register is residue of the last plane (a stack
+ * address in the callee's frame) and the caller ignores it: left alone, the row is RET_VOID. */
+void matrix_glue_plane_set_rebuild(void)
+{
+    plane_set_rebuild(GUEST(PlaneSet, g_ecx));
+    guest_return(0);
+}
+
+int matrix_writes_plane_set_rebuild(GuestRange *out, int max)
+{
+    const PlaneSet *o = GUEST(const PlaneSet, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlaneSet, plane_count), sizeof(uint32_t));
+    return add_write_range(out, max, n, o->planes, PLANE_COUNT * (uint32_t)sizeof(PlaneRecord));
+}
+
+/* 0x000E1730: copy a 4x4 matrix, scaling its upper-left 3x3 by a factor (rows 0-2, columns
+ * 0-2: dst = src * scale, single precision); every other element is copied as it is. ecx =
+ * the destination, edx = the source, one argument: the scale. Returns the last word the
+ * routine reads from the source's fourth row before the final one (src[3][2], as bits). */
+enum { SCALED_ROWS = 3, SCALED_COLUMNS = 3, MATRIX_SIDE = 4 };
+
+static uint32_t matrix_copy_scaling_3x3(Mat4 *dst, const Mat4 *src, float scale)
+{
+    uint32_t last_word = 0;
+    for (int r = 0; r < MATRIX_SIDE; r++) {
+        for (int c = 0; c < MATRIX_SIDE; c++) {
+            if (r < SCALED_ROWS && c < SCALED_COLUMNS)
+                dst->m[r][c] = src->m[r][c] * scale;
+            else
+                memcpy(&dst->m[r][c], &src->m[r][c], sizeof(float));
+        }
+    }
+    memcpy(&last_word, &src->m[MATRIX_SIDE - 1][MATRIX_SIDE - 2], sizeof last_word);
+    return last_word;
+}
+
+/* custom convention: ecx = destination, edx = source, one stack argument (the scale, a float
+ * by value); ret 4 */
+void matrix_glue_copy_scaling_3x3(void)
+{
+    uint32_t dst = g_ecx, src = g_edx, scale_bits = guest_arg(0);
+    float scale;
+    memcpy(&scale, &scale_bits, sizeof scale);
+    g_eax = matrix_copy_scaling_3x3(GUEST(Mat4, dst), GUEST(const Mat4, src), scale);
+    guest_return(4);
+}
+
+int matrix_writes_copy_scaling_3x3(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Mat4));
+}
+
+/* 0x001A6380: the world box of a point with an extent. The half size of each lane is
+ *   (|row0 * extent.x| + |row1 * extent.y|) + (|row2 * extent.z| + margin)
+ * (the rows of the matrix, lane by lane), the centre is the point through the matrix,
+ *   (row0 * x + row1 * y) + (row2 * z + row3),
+ * and the box is {centre - half, centre + half}. The half size is stored first (min as its
+ * negation, max), then the centre is read and added (kept: a point inside the output would
+ * see the half size). */
+static void world_box_of_extent_and_point(const Mat4 *M, const Quat *extent, const Quat *point,
+                                          float margin, Bounds4 *out)
+{
+    float half[4], neg_half[4], centre[4], lo[4], hi[4];
+    for (int c = 0; c < 4; c++) {
+        half[c] = (fabsf(M->m[0][c] * extent->x) + fabsf(M->m[1][c] * extent->y))
+                  + (fabsf(M->m[2][c] * extent->z) + margin);
+        neg_half[c] = -half[c];
+    }
+    store4(&out->max, half);
+    store4(&out->min, neg_half);
+    for (int c = 0; c < 4; c++)
+        centre[c] = (M->m[0][c] * point->x + M->m[1][c] * point->y) + (M->m[2][c] * point->z + M->m[3][c]);
+    hi[0] = out->max.x + centre[0]; hi[1] = out->max.y + centre[1];
+    hi[2] = out->max.z + centre[2]; hi[3] = out->max.w + centre[3];
+    store4(&out->max, hi);
+    lo[0] = out->min.x + centre[0]; lo[1] = out->min.y + centre[1];
+    lo[2] = out->min.z + centre[2]; lo[3] = out->min.w + centre[3];
+    store4(&out->min, lo);
+}
+
+/* cdecl, (matrix, extent, point, margin as a float by value, out); ret. eax is the matrix
+ * pointer (the first argument, loaded and never replaced). */
+void matrix_glue_world_box_of_extent_and_point(void)
+{
+    uint32_t margin_bits = guest_arg(3);
+    float margin;
+    memcpy(&margin, &margin_bits, sizeof margin);
+    g_eax = guest_arg(0);
+    world_box_of_extent_and_point(GUEST(const Mat4, guest_arg(0)), GUEST(const Quat, guest_arg(1)),
+                                  GUEST(const Quat, guest_arg(2)), margin, GUEST(Bounds4, guest_arg(4)));
+    guest_return(0);
+}
+
+int matrix_writes_world_box_of_extent_and_point(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(4), sizeof(Bounds4));
+}
+
+/* 0x000E4D50: the object's local z axis in world space: the unit vector (0, 0, 1)
+ * turned by the quaternion argument, stored as the object's direction. The turn is
+ * vec3_rotate_by_quat (0x000D5D30), reached by a guest call: it works through guest
+ * addresses, so the vectors live in the frame passed in. */
+typedef struct { uint8_t unknown_0x00[0x28]; Vec3 z_axis; } ZAxisObject;   /* +0x28 */
+_Static_assert(offsetof(ZAxisObject, z_axis) == 0x28, "ZAxisObject layout");
+
+typedef struct { Vec3 unit_z; Vec3 turned; } ZAxisFrame;
+#define VEC3_ROTATE_BY_QUAT_VA 0x000D5D30u
+
+static void object_set_z_axis(uint32_t self, uint32_t q_va, uint32_t frame_va)
+{
+    ZAxisFrame *frame = GUEST(ZAxisFrame, frame_va);
+    frame->unit_z.x = 0.0f;
+    frame->unit_z.y = 0.0f;
+    frame->unit_z.z = *GUEST(const float, GAME_FLOAT_1_VA);
+    uint32_t args[1] = { q_va };
+    guest_call(VEC3_ROTATE_BY_QUAT_VA, frame_va + offsetof(ZAxisFrame, turned),
+               frame_va + offsetof(ZAxisFrame, unit_z), 1, args);
+    GUEST(ZAxisObject, self)->z_axis = frame->turned;
+}
+
+/* thiscall(q); ret 4. eax is the quaternion pointer, as the rotation leaves it. The
+ * original's locals sit 0x18 bytes below the entry esp. */
+void matrix_glue_object_set_z_axis(void)
+{
+    uint32_t entry = g_esp, self = g_ecx, q = guest_arg(0);
+    uint32_t frame = entry - sizeof(ZAxisFrame);
+    g_esp = frame - 4u;
+    object_set_z_axis(self, q, frame);
+    g_esp = entry;
+    g_eax = q;
+    guest_return(4);
+}
+
+int matrix_writes_object_set_z_axis(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + offsetof(ZAxisObject, z_axis), sizeof(Vec3));
+}
+
+/* 0x00107A90: the matrix an object composes with another's. `out` receives the matrix at
+ * +0x50 of the object's base (the pointer in its first word); given another object that
+ * is not the base itself, it receives that object's matrix times the base's, built in a
+ * scratch matrix of the frame first (kept). Returns `out`. */
+#define MAT4_MULTIPLY_VA 0x000D6480u   /* ecx = out, edx = a, (b): out = a x b */
+#define MAT4_COPY_VA     0x000D6100u   /* ecx = dst, edx = src: 64 bytes */
+
+typedef struct { uint8_t unknown_0x00[0x50]; Mat4 matrix; } MatrixBase;
+typedef struct { uint32_t base; } MatrixOwner;
+_Static_assert(offsetof(MatrixBase, matrix) == 0x50, "MatrixBase layout");
+
+static void object_composed_matrix(uint32_t self, uint32_t out, uint32_t other, uint32_t scratch)
+{
+    const uint32_t base = GUEST(const MatrixOwner, self)->base;
+    const uint32_t base_matrix = base + (uint32_t)offsetof(MatrixBase, matrix);
+    uint32_t source = base_matrix;
+    if (other != 0 && other != base) {
+        const uint32_t other_matrix = other + (uint32_t)offsetof(MatrixBase, matrix);
+        guest_call(MAT4_MULTIPLY_VA, scratch, other_matrix, 1, &base_matrix);
+        source = scratch;
+    }
+    guest_call(MAT4_COPY_VA, out, source, 0, NULL);
+}
+
+/* thiscall, two arguments (out, other); ret 8; eax = out. The original aligns its frame to
+ * 16 bytes: the scratch matrix is the 0x40 bytes under it, and the calls are made from 0x10
+ * below that. */
+void matrix_glue_object_composed_matrix(void)
+{
+    const uint32_t self = g_ecx, out = guest_arg(0), other = guest_arg(1), entry_esp = g_esp;
+    const uint32_t frame = (entry_esp - 4u) & ~15u;
+    g_esp = frame - 0x50u;
+    object_composed_matrix(self, out, other, frame - 0x40u);
+    g_esp = entry_esp;
+    g_eax = out;
+    guest_return(8);
+}
+
+int matrix_writes_object_composed_matrix(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(Mat4));
+}
+
+/* 0x000F2850: refresh a placed node's world matrix and scale from its own placement: the
+ * rotation of its orientation quaternion with each rotation row scaled by the node's
+ * scale, then the node's position as the translation row. With a parent the world matrix
+ * is that matrix times the parent's (0x000D6480) and the world scale the parent's times
+ * its own; without one it is a copy (0x000D6100) and the node's own scale. The inverse
+ * of the world scale is stored beside it. The matrix is built in a scratch matrix of the
+ * frame. */
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t parent;             /* +0x08  the parent node, or 0 */
+    uint8_t  unknown_0x0C[0x14];
+    Vec3     position;           /* +0x20 */
+    uint32_t unknown_0x2C;
+    float    scale;              /* +0x30 */
+    float    world_scale;        /* +0x34 */
+    float    inverse_world_scale;/* +0x38 */
+    uint32_t unknown_0x3C;
+    Quat     orientation;        /* +0x40 */
+    Mat4     world;              /* +0x50 */
+} PlacedNode;
+_Static_assert(offsetof(PlacedNode, parent) == 0x08, "PlacedNode layout");
+_Static_assert(offsetof(PlacedNode, position) == 0x20, "PlacedNode layout");
+_Static_assert(offsetof(PlacedNode, scale) == 0x30, "PlacedNode layout");
+_Static_assert(offsetof(PlacedNode, orientation) == 0x40, "PlacedNode layout");
+_Static_assert(offsetof(PlacedNode, world) == 0x50, "PlacedNode layout");
+
+static void placed_node_update_world(uint32_t self, uint32_t scratch_va)
+{
+    PlacedNode *node = GUEST(PlacedNode, self);
+    Mat4 *local = GUEST(Mat4, scratch_va);
+    const uint32_t world_va = self + (uint32_t)offsetof(PlacedNode, world);
+    float scale;
+
+    quat_to_mat4(local, &node->orientation);
+    for (int row = 0; row < 3; row++)
+        for (int col = 0; col < 3; col++)
+            local->m[row][col] = node->scale * local->m[row][col];
+    local->m[3][0] = node->position.x;
+    local->m[3][1] = node->position.y;
+    local->m[3][2] = node->position.z;
+
+    if (node->parent) {
+        const uint32_t parent_world = node->parent + (uint32_t)offsetof(PlacedNode, world);
+        guest_call(MAT4_MULTIPLY_VA, world_va, scratch_va, 1, &parent_world);
+        scale = GUEST(const PlacedNode, node->parent)->scale * node->scale;
+    } else {
+        guest_call(MAT4_COPY_VA, world_va, scratch_va, 0, NULL);
+        scale = node->scale;
+    }
+    node->world_scale = scale;
+    node->inverse_world_scale = *GUEST(const float, GAME_FLOAT_1_VA) / scale;
+}
+
+/* thiscall, no arguments; plain ret. The original aligns its frame to 16 bytes; the scratch
+ * matrix is the 0x40 bytes under it, and the calls are made from 0x10 below that. */
+void matrix_glue_placed_node_update_world(void)
+{
+    const uint32_t self = g_ecx, entry_esp = g_esp;
+    const uint32_t frame = (entry_esp - 4u) & ~15u;
+    g_esp = frame - 0x50u;
+    placed_node_update_world(self, frame - 0x40u);
+    g_esp = entry_esp;
+    guest_return(0);
+}
+
+int matrix_writes_placed_node_update_world(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacedNode, world_scale),
+                            2u * sizeof(float));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacedNode, world), sizeof(Mat4));
+}
+
+/* 0x000F55E0: the plane a holder's target faces, in its node's frame, written to `out`.
+ * With a target that is active: the node's inverse world matrix is refreshed first when
+ * the node's flag 0x10 says it is stale (0x000D69B0, clearing the flag); the target's
+ * world matrix times it (0x000D6480) gives a matrix whose third row is the facing; the
+ * facing is scaled by 1 / |facing|^2 (kept: not 1 / |facing|) and is the plane's normal,
+ * and the plane's offset is minus the dot product of the matrix's translation row with it.
+ * `*target_out` receives the target's record address (target + 0x1C), or 0 with no
+ * target (then the plane is (0, 0, 0, 1)). */
+#define MAT4_INVERSE_RIGID_VA 0x000D69B0u   /* ecx = out, edx = source */
+#define VEC3_LENGTH_SQ_VA     0x000D4EA0u   /* ecx = vector; ST0 */
+#define VEC3_SCALE_BY_VA      0x000D4A90u   /* ecx = vector, (float) */
+#define VEC3_DOT_VA           0x000D4DD0u   /* ecx = a, edx = b; ST0 */
+#define NODE_INVERSE_STALE    0x10u
+
+typedef struct {
+    uint8_t unknown_0x00[0x2C];
+    uint32_t flags;              /* +0x2C */
+    uint8_t unknown_0x30[0x20];
+    Mat4 world;                  /* +0x50 */
+    Mat4 inverse_world;          /* +0x90 */
+} FacingNode;
+typedef struct {
+    uint8_t unknown_0x00[0x1C];
+    uint32_t record;             /* +0x1C  the record's first word; its address is handed back */
+    uint8_t unknown_0x20[0x30];
+    Mat4 world;                  /* +0x50 */
+    uint8_t unknown_0x90[4];
+    uint8_t active;              /* +0x94 */
+} FacingTarget;
+typedef struct {
+    uint8_t unknown_0x00[0x8C];
+    uint32_t node;               /* +0x8C */
+    uint32_t unknown_0x90;
+    uint32_t target;             /* +0x94 */
+} FacingHolder;
+_Static_assert(offsetof(FacingNode, flags) == 0x2C, "FacingNode layout");
+_Static_assert(offsetof(FacingNode, world) == 0x50, "FacingNode layout");
+_Static_assert(offsetof(FacingNode, inverse_world) == 0x90, "FacingNode layout");
+_Static_assert(offsetof(FacingTarget, record) == 0x1C, "FacingTarget layout");
+_Static_assert(offsetof(FacingTarget, world) == 0x50, "FacingTarget layout");
+_Static_assert(offsetof(FacingTarget, active) == 0x94, "FacingTarget layout");
+_Static_assert(offsetof(FacingHolder, node) == 0x8C, "FacingHolder layout");
+_Static_assert(offsetof(FacingHolder, target) == 0x94, "FacingHolder layout");
+
+/* 0x001A0090: replace a facing node's world matrix with the supplied matrix,
+ * then rebuild its rigid inverse beside it. The inverse is the result. */
+static uint32_t facing_node_set_world(uint32_t self, uint32_t source)
+{
+    const uint32_t world = self + (uint32_t)offsetof(FacingNode, world);
+    const uint32_t inverse = self + (uint32_t)offsetof(FacingNode, inverse_world);
+    guest_call(MAT4_COPY_VA, world, source, 0, NULL);
+    return guest_call(MAT4_INVERSE_RIGID_VA, inverse, world, 0, NULL);
+}
+
+void matrix_glue_facing_node_set_world(void)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t source = guest_arg(0);
+    g_eax = facing_node_set_world(self, source);
+    guest_return(4);
+}
+
+int matrix_writes_facing_node_set_world(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0,
+                            g_ecx + (uint32_t)offsetof(FacingNode, world), sizeof(Mat4));
+    return add_write_range(out, max, n,
+                           g_ecx + (uint32_t)offsetof(FacingNode, inverse_world), sizeof(Mat4));
+}
+
+static void holder_facing_plane(uint32_t holder_va, float plane[4], uint32_t *target_out,
+                                uint32_t local_va, uint32_t facing_va)
+{
+    const FacingHolder *holder = GUEST(const FacingHolder, holder_va);
+    FacingNode *node = GUEST(FacingNode, holder->node);
+    const Mat4 *local = GUEST(const Mat4, local_va);
+    float *facing = GUEST(float, facing_va);
+    uint32_t inverse_scale_bits;
+    float inverse_scale;
+
+    if (!holder->target || !GUEST(const FacingTarget, holder->target)->active) {
+        plane[0] = plane[1] = plane[2] = 0.0f;
+        plane[3] = *GUEST(const float, GAME_FLOAT_1_VA);
+        *target_out = 0;
+        return;
+    }
+    if (node->flags & NODE_INVERSE_STALE) {
+        guest_call(MAT4_INVERSE_RIGID_VA, holder->node + (uint32_t)offsetof(FacingNode, inverse_world),
+                   holder->node + (uint32_t)offsetof(FacingNode, world), 0, NULL);
+        node->flags &= ~NODE_INVERSE_STALE;
+    }
+    const uint32_t inverse_world = holder->node + (uint32_t)offsetof(FacingNode, inverse_world);
+    guest_call(MAT4_MULTIPLY_VA, local_va, holder->target + (uint32_t)offsetof(FacingTarget, world), 1,
+               &inverse_world);
+    facing[0] = local->m[2][0];
+    facing[1] = local->m[2][1];
+    facing[2] = local->m[2][2];
+    guest_thiscall(VEC3_LENGTH_SQ_VA, facing_va, 0, NULL);
+    inverse_scale = (float)x87_div((double)*GUEST(const float, GAME_FLOAT_1_VA), guest_pop_st0());
+    memcpy(&inverse_scale_bits, &inverse_scale, sizeof inverse_scale_bits);
+    guest_thiscall(VEC3_SCALE_BY_VA, facing_va, 1, &inverse_scale_bits);
+    plane[0] = facing[0];
+    plane[1] = facing[1];
+    plane[2] = facing[2];
+    guest_call(VEC3_DOT_VA, local_va + 3u * (uint32_t)sizeof local->m[0], facing_va, 0, NULL);
+    plane[3] = (float)-guest_pop_st0();
+    *target_out = holder->target + (uint32_t)offsetof(FacingTarget, record);
+}
+
+/* thiscall, one argument (where to put the target's record), edx = the plane; ret 4. The
+ * original aligns its frame to 16 bytes: the matrix built is the 0x40 bytes under it, the
+ * facing vector 0x0C bytes below that (at 0x4C), and the calls are made from 0x60 below. */
+void matrix_glue_holder_facing_plane(void)
+{
+    const uint32_t holder = g_ecx, plane = g_edx, target_slot = guest_arg(0), entry_esp = g_esp;
+    const uint32_t frame = (entry_esp - 4u) & ~15u;
+    uint32_t target;
+    g_esp = frame - 0x60u;
+    holder_facing_plane(holder, GUEST(float, plane), &target, frame - 0x40u, frame - 0x4Cu);
+    g_esp = entry_esp;
+    GUEST_U32(target_slot) = target;
+    guest_return(4);
+}
+
+int matrix_writes_holder_facing_plane(GuestRange *out, int max)
+{
+    const FacingHolder *holder = GUEST(const FacingHolder, g_ecx);
+    int n = add_write_range(out, max, 0, g_edx, 4u * sizeof(float));
+    n = add_write_range(out, max, n, guest_arg(0), sizeof(uint32_t));
+    if (holder->target && GUEST(const FacingTarget, holder->target)->active) {
+        n = add_write_range(out, max, n, holder->node + (uint32_t)offsetof(FacingNode, flags), sizeof(uint32_t));
+        n = add_write_range(out, max, n, holder->node + (uint32_t)offsetof(FacingNode, inverse_world), sizeof(Mat4));
+    }
+    return n;
+}
+
+/* 0x00167810: the closest points between two lines given as a point and a direction each
+ * (P1 + s d1, P2 + t d2; four floats per vector, the fourth lane carried along). With
+ *   A1 = d1.d1, A2 = d2.d2, B = d1.d2, C = d1.r, E = d2.r   (r = P2 - P1)
+ * s = (A2 C - E B) / |A2 A1 - B^2| is clamped to [0, 1] and t = (B s - E) / A2 follows it,
+ * clamped too; a clamped t gives s again, s = (B t + C) / A1, clamped. A (nearly)
+ * parallel pair takes s = 1. Writes the two points, their difference and its squared
+ * length, and returns which ends were hit: 1 s at 1, 2 s at 0, 4 t at 1, 8 t at 0 (the
+ * s bits of the last s computed). The sums are SSE, the products and quotients x87. */
+#define CLOSEST_PARALLEL_EPS_VA 0x00230ED8u   /* 2^-20 */
+#define CLOSEST_S_AT_ONE  1u
+#define CLOSEST_S_AT_ZERO 2u
+#define CLOSEST_T_AT_ONE  4u
+#define CLOSEST_T_AT_ZERO 8u
+
+typedef struct { Lanes4 on_first; Lanes4 offset; float distance_sq; } LinePairClosest;
+_Static_assert(sizeof(LinePairClosest) == 0x24, "LinePairClosest size");
+
+/* x.y over lanes 0-2, summed lane 2 + (lane 1 + lane 0) */
+static float lanes_dot(const Lanes4 *a, const Lanes4 *b)
+{
+    return a->v[2] * b->v[2] + (a->v[1] * b->v[1] + a->v[0] * b->v[0]);
+}
+
+/* t for a given s (clamped to [0, 1]); *flags gets the clamp bit */
+static float line_pair_t(double s, float b, float a2, float e, uint32_t *flags)
+{
+    double t_numerator = x87_sub(x87_mul(b, s), e);
+    float t = (float)t_numerator;
+    if (t_numerator >= (double)a2) {
+        *flags = CLOSEST_T_AT_ONE;
+        return 1.0f;
+    }
+    if (t <= 0.0f) {
+        *flags = CLOSEST_T_AT_ZERO;
+        return 0.0f;
+    }
+    return (float)x87_div(t, a2);
+}
+
+/* s from the numerator and the length of the cross term; *flags gets the clamp bit */
+static double line_pair_s(float a1, float a2, float b, float c, float e, uint32_t *flags)
+{
+    float product_a = (float)x87_mul(a2, a1);
+    float product_b = (float)x87_mul(b, b);
+    float denom = (float)fabs(x87_sub(product_a, product_b));
+    double product = x87_sub(x87_mul(a2, c), x87_mul(e, b));
+    float numerator = (float)product;
+
+    if (x87_mul(denom, denom) <= x87_mul(product, denom)) {
+        *flags = CLOSEST_S_AT_ONE;                          /* s past the far end */
+        return 1.0;
+    }
+    if (numerator <= 0.0f) {
+        *flags = CLOSEST_S_AT_ZERO;
+        return 0.0;
+    }
+    if (!(x87_mul(x87_add(product_b, product_a), *GUEST(const float, CLOSEST_PARALLEL_EPS_VA)) < denom)) {
+        *flags = CLOSEST_S_AT_ONE;                          /* parallel: s = 1 (kept) */
+        return 1.0;
+    }
+    return x87_div(numerator, denom);
+}
+
+static uint32_t line_pair_closest(LinePairClosest *out, const Lanes4 *p1, const Lanes4 *d1,
+                                  const Lanes4 *p2, const Lanes4 *d2)
+{
+    Lanes4 offset, point1, point2, diff;
+    float a1, a2, b, c, e, t;
+    double s;
+    uint32_t flags = 0;
+
+    for (int i = 0; i < 4; i++)
+        offset.v[i] = p2->v[i] - p1->v[i];
+    b = lanes_dot(d1, d2);
+    c = lanes_dot(d1, &offset);
+    e = lanes_dot(d2, &offset);
+    a1 = lanes_dot(d1, d1);
+    a2 = lanes_dot(d2, d2);
+    s = line_pair_s(a1, a2, b, c, e, &flags);
+    t = line_pair_t(s, b, a2, e, &flags);
+    if (flags & (CLOSEST_T_AT_ONE | CLOSEST_T_AT_ZERO)) {   /* t clamped: s follows it */
+        float s_next = (float)x87_add(x87_mul(b, t), c);
+        if (s_next <= 0.0f) {
+            s = 0.0;
+            flags |= CLOSEST_S_AT_ZERO;
+        } else if (s_next >= a1) {
+            s = 1.0;
+            flags |= CLOSEST_S_AT_ONE;
+        } else {
+            s = x87_div(s_next, a1);
+        }
+    }
+    for (int i = 0; i < 4; i++)
+        point1.v[i] = p1->v[i] + (float)s * d1->v[i];
+    out->on_first = point1;
+    for (int i = 0; i < 4; i++) {
+        point2.v[i] = p2->v[i] + t * d2->v[i];
+        diff.v[i] = point1.v[i] - point2.v[i];
+    }
+    out->offset = diff;
+    out->distance_sq = lanes_dot(&diff, &diff);
+    return flags;
+}
+
+/* cdecl, five pointers (P1, d1, P2, d2, out); eax = the flags */
+void matrix_glue_line_pair_closest(void)
+{
+    g_eax = line_pair_closest(GUEST(LinePairClosest, guest_arg(4)), GUEST(const Lanes4, guest_arg(0)),
+                              GUEST(const Lanes4, guest_arg(1)), GUEST(const Lanes4, guest_arg(2)),
+                              GUEST(const Lanes4, guest_arg(3)));
+    guest_return(0);
+}
+
+int matrix_writes_line_pair_closest(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(4), sizeof(LinePairClosest));
+}
+
+/* 0x00128C80: quaternion from self's rotation matrix (quat_from_rotation_matrix
+ * on the matrix at [self + 0x24] + 0x80), stored at self + 0x38..0x44.
+ * thiscall; ret 0; eax = self + 0x38. */
+#define QUAT_FROM_MATRIX_128C80_VA 0x000B8870u
+
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t matrix_0x24; } SelfMatrix24;
+typedef struct { uint8_t unknown_0x00[0x38]; float quat_0x38[4]; } SelfQuat38;
+_Static_assert(offsetof(SelfMatrix24, matrix_0x24) == 0x24, "SelfMatrix24");
+_Static_assert(offsetof(SelfQuat38, quat_0x38) == 0x38, "SelfQuat38");
+
+static uint32_t quat_self_from_matrix(uint32_t self, uint32_t quat_slot)
+{
+    SelfQuat38 *d = GUEST(SelfQuat38, self);
+    const uint32_t mat = GUEST(const SelfMatrix24, self)->matrix_0x24;
+    if (mat != 0u) {
+        const uint32_t args[1] = { mat + 0x80u };
+        const float *q = GUEST(const float, quat_slot);
+        guest_call(QUAT_FROM_MATRIX_128C80_VA, quat_slot, 0, 1, args);
+        for (int i = 0; i < 4; i++)
+            d->quat_0x38[i] = q[i];
+    }
+    return self + (uint32_t)offsetof(SelfQuat38, quat_0x38);
+}
+
+void matrix_glue_quat_self_from_matrix(void)
+{
+    const uint32_t entry = g_esp, quat_slot = ((entry - 4u) & ~0xFu) - 0x10u;
+    g_esp = quat_slot - 0x10u;           /* the original's frame: the call goes below it */
+    g_eax = quat_self_from_matrix(g_ecx, quat_slot);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int matrix_writes_quat_self_from_matrix(GuestRange *out, int max)
+{
+    if (GUEST(const SelfMatrix24, g_ecx)->matrix_0x24 == 0u)
+        return 0;
+    return add_write_range(out, max, 0, g_ecx + 0x38u, 16u);
+}
+
+/* 0x000D6110 — invert an affine 4x4 transform. The source is a row-major 3x3
+ * block at +0x00..+0x28 with a translation column at +0x30..+0x38; the
+ * destination is the same layout. The determinant is scaled by the global at
+ * 0x00225C28 before the reciprocal, so a zero determinant yields infinities
+ * exactly as the original does. The bottom row is the scale constant and the
+ * three skipped columns are zero. The original forms every negative output as
+ * a subtraction from a zeroed register, not a negation: 0 - (+0) is +0 while
+ * -(+0) is -0, so the readable version keeps the 0.0f - x shape. thiscall;
+ * ret 0; eax untouched. */
+#define AFFINE_SCALE_6110_VA 0x00225C28u
+
+static void matrix_inverse_affine(uint32_t dst, uint32_t src)
+{
+    const float *m = GUEST(const float, src);
+    float *o = GUEST(float, dst);
+    const float a = m[0], b = m[1], c = m[2];
+    const float d = m[4], e = m[5], f = m[6];
+    const float g = m[8], h = m[9], i = m[10];
+    const float s = *GUEST(const float, AFFINE_SCALE_6110_VA);
+    float det = h * d * c;
+    det += e * i * a;
+    det += f * b * g;
+    det -= e * c * g;
+    det -= b * d * i;
+    det -= h * f * a;
+    const float inv = s / det;
+    o[0] = (e * i - h * f) * inv;
+    o[1] = 0.0f - ((b * i - h * c) * inv);
+    o[2] = (f * b - e * c) * inv;
+    o[4] = 0.0f - ((d * i - f * g) * inv);
+    o[5] = (a * i - c * g) * inv;
+    o[6] = 0.0f - ((f * a - d * c) * inv);
+    o[8] = (h * d - e * g) * inv;
+    o[9] = 0.0f - ((h * a - b * g) * inv);
+    o[10] = (e * a - d * b) * inv;
+    o[12] = 0.0f - (m[12] * o[0] + m[13] * o[4] + m[14] * o[8]);
+    o[13] = 0.0f - (m[13] * o[5] + m[12] * o[1] + m[14] * o[9]);
+    o[14] = 0.0f - (m[13] * o[6] + m[14] * o[10] + o[2] * m[12]);
+    o[3] = 0.0f;
+    o[7] = 0.0f;
+    o[11] = 0.0f;
+    o[15] = s;
+}
+
+void matrix_glue_inverse_affine(void)
+{
+    matrix_inverse_affine(g_ecx, g_edx);
+    guest_return(0);
+}
+
+int matrix_writes_inverse_affine(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x40u);
+}
+
+/* 0x0016B3F0 — Moller-Trumbore sign test of a point against a triangle. The
+ * triangle is three vertices at arg1 +0x00/+0x10/+0x20, the point is [arg0].
+ * The lifted shufps/mulps dance is the standard cross-product expansion and
+ * the 0xEE/0x88/0x44 triple is three dot products against the normal, packed
+ * one per lane: lane 0 = u, lane 1 = v, lane 2 = w, lane 3 = 0 (every cross
+ * product's lane 3 is x.w*y.w - x.w*y.w = 0). The sign bits of u, v, w are
+ * the answer (all set = inside); the packed vector is stored at self + 0x160
+ * and the normal at self + 0x120 either way.
+ * With the third argument nonzero and the point inside, the routine then
+ * tests dot(normal, [self+0xA0] - [self+0x20]) and, when that is not
+ * negative, flips the stored normal's sign with the mask at 0x00230E30,
+ * swaps the triangle's first two vertices and the two 16-byte fields at
+ * arg1 + 0x40/+0x50, and swaps the two floats at self + 0x160/+0x164.
+ * thiscall 3p; ret 12; eax = the sign bits. */
+#define TRI_SIGN_MASK_3F0_VA 0x00230E30u
+
+static Lanes4 lanes4_mul(Lanes4 a, Lanes4 b)
+{
+    Lanes4 r;
+    for (int i = 0; i < 4; i++)
+        r.v[i] = a.v[i] * b.v[i];
+    return r;
+}
+
+static Lanes4 lanes4_add(Lanes4 a, Lanes4 b)
+{
+    Lanes4 r;
+    for (int i = 0; i < 4; i++)
+        r.v[i] = a.v[i] + b.v[i];
+    return r;
+}
+
+static uint32_t lanes4_sign_bits(Lanes4 a)
+{
+    uint32_t m = 0;
+    for (int i = 0; i < 4; i++) {
+        uint32_t u;
+        memcpy(&u, &a.v[i], 4);
+        m |= ((u >> 31) << i);
+    }
+    return m;
+}
+
+/* The three packed dot products, in the lift's (x + y) + z order. */
+static float dot3_xyz(Lanes4 a, Lanes4 b)
+{
+    return (a.v[0] * b.v[0] + a.v[1] * b.v[1]) + a.v[2] * b.v[2];
+}
+
+static int sign_bit_of(float x)
+{
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    return (int)(u >> 31);
+}
+
+static uint32_t ray_tri_signs(uint32_t self, uint32_t point_at, uint32_t tri_at,
+                              uint32_t flag)
+{
+    const uint32_t vb = tri_at + 0x10u, vc = tri_at + 0x20u;
+    const uint32_t out_at = self + 0x160u, normal_at = self + 0x120u;
+    const Lanes4 a = *GUEST(const Lanes4, tri_at);
+    const Lanes4 b = *GUEST(const Lanes4, vb);
+    const Lanes4 c = *GUEST(const Lanes4, vc);
+    const Lanes4 p = *GUEST(const Lanes4, point_at);
+    const Lanes4 e0 = lanes4_sub(a, c), e1 = lanes4_sub(c, b), e2 = lanes4_sub(b, a);
+    const Lanes4 n = lanes4_cross(e1, e0);
+    Lanes4 res;
+    res.v[0] = dot3_xyz(lanes4_cross(lanes4_sub(p, b), e1), n);
+    res.v[1] = dot3_xyz(lanes4_cross(lanes4_sub(p, c), e0), n);
+    res.v[2] = dot3_xyz(lanes4_cross(lanes4_sub(p, a), e2), n);
+    res.v[3] = res.v[2];   /* the packed dot dance repeats lane 2 in lane 3 */
+    const uint32_t signs = lanes4_sign_bits(res) & 7u;
+    *GUEST(Lanes4, out_at) = res;
+    if (flag == 0u)
+        return signs;
+    *GUEST(Lanes4, normal_at) = n;
+    if ((signs & 7u) != 7u)
+        return signs;
+    const uint32_t far_at = self + 0xA0u, near_at = self + 0x20u;
+    const Lanes4 back = lanes4_sub(*GUEST(const Lanes4, far_at),
+                                   *GUEST(const Lanes4, near_at));
+    if (!sign_bit_of(dot3_xyz(n, back)))
+        return signs;                       /* horizontal dot non-negative: leave as is */
+    const Lanes4 flip = *GUEST(const Lanes4, TRI_SIGN_MASK_3F0_VA);
+    Lanes4 neg;
+    for (int i = 0; i < 4; i++) {
+        uint32_t u, k, r;
+        memcpy(&u, &n.v[i], 4);
+        memcpy(&k, &flip.v[i], 4);
+        r = u ^ k;
+        memcpy(&neg.v[i], &r, 4);
+    }
+    *GUEST(Lanes4, normal_at) = neg;
+    const uint32_t s40_at = tri_at + 0x40u, s50_at = tri_at + 0x50u;
+    const Lanes4 t0 = *GUEST(const Lanes4, tri_at);
+    *GUEST(Lanes4, tri_at) = *GUEST(const Lanes4, vb);
+    *GUEST(Lanes4, vb) = t0;
+    const Lanes4 t40 = *GUEST(const Lanes4, s40_at);
+    *GUEST(Lanes4, s40_at) = *GUEST(const Lanes4, s50_at);
+    *GUEST(Lanes4, s50_at) = t40;
+    float *f0 = GUEST(float, out_at);
+    const float keep = f0[0];
+    f0[0] = f0[1];
+    f0[1] = keep;
+    return signs;
+}
+
+void matrix_glue_ray_tri_signs(void)
+{
+    const uint32_t point_at = guest_arg(0), tri_at = guest_arg(1), flag = guest_arg(2);
+    g_eax = ray_tri_signs(g_ecx, point_at, tri_at, flag);
+    guest_return(12);
+}
+
+int matrix_writes_ray_tri_signs(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t point_at = guest_arg(0), tri_at = guest_arg(1), flag = guest_arg(2);
+    const uint32_t vb = tri_at + 0x10u, vc = tri_at + 0x20u;
+    const uint32_t s40_at = tri_at + 0x40u;
+    int n = add_write_range(out, max, 0, self + 0x160u, 16u);
+    if (flag == 0u)
+        return n;
+    n = add_write_range(out, max, n, self + 0x120u, 16u);
+    const Lanes4 a = *GUEST(const Lanes4, tri_at);
+    const Lanes4 b = *GUEST(const Lanes4, vb);
+    const Lanes4 c = *GUEST(const Lanes4, vc);
+    const Lanes4 p = *GUEST(const Lanes4, point_at);
+    const Lanes4 e0 = lanes4_sub(a, c), e1 = lanes4_sub(c, b), e2 = lanes4_sub(b, a);
+    const Lanes4 nrm = lanes4_cross(e1, e0);
+    Lanes4 res;
+    res.v[0] = dot3_xyz(lanes4_cross(lanes4_sub(p, b), e1), nrm);
+    res.v[1] = dot3_xyz(lanes4_cross(lanes4_sub(p, c), e0), nrm);
+    res.v[2] = dot3_xyz(lanes4_cross(lanes4_sub(p, a), e2), nrm);
+    res.v[3] = res.v[2];
+    if ((lanes4_sign_bits(res) & 7u) != 7u)
+        return n;
+    const uint32_t far_at = self + 0xA0u, near_at = self + 0x20u;
+    const Lanes4 back = lanes4_sub(*GUEST(const Lanes4, far_at),
+                                   *GUEST(const Lanes4, near_at));
+    if (!sign_bit_of(dot3_xyz(nrm, back)))
+        return n;
+    n = add_write_range(out, max, n, tri_at, 32u);
+    return add_write_range(out, max, n, s40_at, 32u);
+}
+
+/* 0x0017E540 — in-place 32-float butterfly network. The caller at
+ * 0x0017F9D0 passes four stride-0x80 buffers and a parameter block; each
+ * pass reads all 32 floats, runs radix-2 add/sub stages interleaved with
+ * complex-multiply twiddles, and writes all 32 back. The original is 435
+ * straight-line x87 instructions with intermediates in its frame slots; the
+ * locals below are those slots (f<slot offset>) and its stack results
+ * (t<n>), one statement per lifted operation, produced by a symbolic
+ * simulation of the x87 stack and checked word-for-word by replay.
+ * thiscall, buffer in the register arg; the routine returns nothing. */
+static void butterfly32_inplace(uint32_t prm_at, uint32_t mat_at)
+{
+    const float *prm = GUEST(const float, prm_at);
+    float *mat = GUEST(float, mat_at);
+    const double p1 = prm[1], p2 = prm[2];
+    /* frame slots of the original, as locals */
+    double f00, f04, f08, f0c, f10, f14, f18, f1c, f20, f24, f28, f2c, f30, f34, f38, f3c, f40, f44, f48, f4c, f50, f54, f58, f5c, f60, f64, f68, f6c, f70, f74, f78, f7c, f80, f84, f88, f8c;
+    /* the 32 input floats; the original reads them all before its first store */
+    const double m00 = mat[0];
+    const double m04 = mat[1];
+    const double m08 = mat[2];
+    const double m0c = mat[3];
+    const double m10 = mat[4];
+    const double m14 = mat[5];
+    const double m18 = mat[6];
+    const double m1c = mat[7];
+    const double m20 = mat[8];
+    const double m24 = mat[9];
+    const double m28 = mat[10];
+    const double m2c = mat[11];
+    const double m30 = mat[12];
+    const double m34 = mat[13];
+    const double m38 = mat[14];
+    const double m3c = mat[15];
+    const double m40 = mat[16];
+    const double m44 = mat[17];
+    const double m48 = mat[18];
+    const double m4c = mat[19];
+    const double m50 = mat[20];
+    const double m54 = mat[21];
+    const double m58 = mat[22];
+    const double m5c = mat[23];
+    const double m60 = mat[24];
+    const double m64 = mat[25];
+    const double m68 = mat[26];
+    const double m6c = mat[27];
+    const double m70 = mat[28];
+    const double m74 = mat[29];
+    const double m78 = mat[30];
+    const double m7c = mat[31];
+    const double t1 = x87_mul(p1, p2);
+    const double t2 = x87_add(t1, p2);
+    const double t3 = x87_add(m00, m40);
+    const double t4 = x87_add(m04, m44);
+    f08 = x87_sub(m00, m40);
+    f04 = x87_sub(m04, m44);
+    const double t7 = x87_add(m60, m20);
+    f10 = x87_add(m24, m64);
+    f00 = x87_sub(m20, m60);
+    f0c = x87_sub(m24, m64);
+    f54 = x87_add(t7, t3);
+    f64 = x87_add(f10, t4);
+    f3c = x87_sub(t3, t7);
+    f44 = x87_sub(t4, f10);
+    f60 = x87_sub(f08, f0c);
+    f78 = x87_add(f00, f04);
+    f50 = x87_add(f0c, f08);
+    f28 = x87_sub(f04, f00);
+    const double t19 = x87_add(m48, m08);
+    const double t20 = x87_add(m0c, m4c);
+    f08 = x87_sub(m08, m48);
+    f04 = x87_sub(m0c, m4c);
+    const double t23 = x87_add(m68, m28);
+    f10 = x87_add(m2c, m6c);
+    f00 = x87_sub(m28, m68);
+    f0c = x87_sub(m2c, m6c);
+    f74 = x87_add(t23, t19);
+    f84 = x87_add(f10, t20);
+    f20 = x87_sub(t19, t23);
+    f24 = x87_sub(t20, f10);
+    const double t31 = x87_sub(f08, f0c);
+    const double t32 = x87_add(f00, f04);
+    const double t33 = x87_mul(t31, t2);
+    const double t35 = x87_sub(t33, x87_mul(t32, t1));
+    f68 = t35;
+    const double t36 = x87_mul(t32, t2);
+    const double t38 = x87_add(t36, x87_mul(t31, t1));
+    f88 = t38;
+    const double t39 = x87_add(f0c, f08);
+    const double t40 = x87_sub(f04, f00);
+    const double t41 = x87_mul(t39, t1);
+    const double t43 = x87_sub(t41, x87_mul(t40, t2));
+    f80 = t43;
+    const double t44 = x87_mul(t39, t2);
+    const double t46 = x87_add(t44, x87_mul(t40, t1));
+    f30 = t46;
+    const double t47 = x87_add(m50, m10);
+    const double t48 = x87_add(m14, m54);
+    f08 = x87_sub(m10, m50);
+    f04 = x87_sub(m14, m54);
+    const double t51 = x87_add(m70, m30);
+    f10 = x87_add(m34, m74);
+    f00 = x87_sub(m30, m70);
+    f0c = x87_sub(m34, m74);
+    f5c = x87_add(t51, t47);
+    f6c = x87_add(f10, t48);
+    f4c = x87_sub(t47, t51);
+    f34 = x87_sub(t48, f10);
+    const double t59 = x87_sub(f08, f0c);
+    const double t60 = x87_add(f00, f04);
+    const double t62 = x87_mul(x87_sub(t59, t60), p1);
+    f38 = t62;
+    const double t64 = x87_mul(x87_add(t60, t59), p1);
+    f40 = t64;
+    const double t65 = x87_add(f0c, f08);
+    const double t66 = x87_sub(f04, f00);
+    const double t68 = x87_mul(x87_add(t66, t65), p1);
+    f48 = t68;
+    const double t70 = x87_mul(x87_sub(t66, t65), p1);
+    f58 = t70;
+    const double t71 = x87_add(m18, m58);
+    const double t72 = x87_add(m5c, m1c);
+    f08 = x87_sub(m18, m58);
+    f04 = x87_sub(m1c, m5c);
+    const double t75 = x87_add(m38, m78);
+    f10 = x87_add(m7c, m3c);
+    f00 = x87_sub(m38, m78);
+    f0c = x87_sub(m3c, m7c);
+    f7c = x87_add(t75, t71);
+    f8c = x87_add(f10, t72);
+    f2c = x87_sub(t71, t75);
+    f70 = x87_sub(t72, f10);
+    const double t83 = x87_sub(f08, f0c);
+    const double t84 = x87_add(f00, f04);
+    const double t85 = x87_mul(t83, t1);
+    const double t87 = x87_sub(t85, x87_mul(t84, t2));
+    f1c = t87;
+    const double t88 = x87_mul(t83, t2);
+    const double t90 = x87_add(t88, x87_mul(t84, t1));
+    f14 = t90;
+    const double t91 = x87_add(f0c, f08);
+    const double t92 = x87_sub(f04, f00);
+    const double t93 = x87_mul(t91, t2);
+    const double t95 = x87_sub(t93, x87_mul(t92, t1));
+    f00 = t95;
+    const double t96 = x87_mul(t92, t2);
+    const double t98 = x87_add(t96, x87_mul(t91, t1));
+    const double t99 = x87_sub(f50, f48);
+    f18 = x87_sub(f28, f58);
+    f08 = x87_add(f48, f50);
+    f04 = x87_add(f58, f28);
+    const double t103 = x87_sub(f80, f00);
+    f10 = x87_sub(f30, t98);
+    f00 = x87_add(f00, f80);
+    f0c = x87_add(t98, f30);
+    mat[24] = (float)(x87_add(t103, t99));
+    mat[25] = (float)(x87_add(f10, f18));
+    mat[26] = (float)(x87_sub(t99, t103));
+    mat[27] = (float)(x87_sub(f18, f10));
+    mat[28] = (float)(x87_sub(f08, f0c));
+    mat[29] = (float)(x87_add(f00, f04));
+    mat[30] = (float)(x87_add(f0c, f08));
+    mat[31] = (float)(x87_sub(f04, f00));
+    const double t115 = x87_add(f38, f60);
+    const double t116 = x87_add(f40, f78);
+    f08 = x87_sub(f60, f38);
+    f04 = x87_sub(f78, f40);
+    const double t119 = x87_add(f1c, f68);
+    f10 = x87_add(f14, f88);
+    f00 = x87_sub(f68, f1c);
+    f0c = x87_sub(f88, f14);
+    mat[16] = (float)(x87_add(t119, t115));
+    mat[17] = (float)(x87_add(f10, t116));
+    mat[18] = (float)(x87_sub(t115, t119));
+    mat[19] = (float)(x87_sub(t116, f10));
+    mat[20] = (float)(x87_sub(f08, f0c));
+    mat[21] = (float)(x87_add(f00, f04));
+    mat[22] = (float)(x87_add(f0c, f08));
+    mat[23] = (float)(x87_sub(f04, f00));
+    const double t131 = x87_sub(f20, f70);
+    const double t132 = x87_add(f2c, f24);
+    const double t134 = x87_mul(x87_sub(t131, t132), p1);
+    f14 = t134;
+    const double t136 = x87_mul(x87_add(t131, t132), p1);
+    const double t137 = x87_add(f70, f20);
+    const double t138 = x87_sub(f24, f2c);
+    const double t140 = x87_mul(x87_sub(t137, t138), p1);
+    f00 = t140;
+    const double t142 = x87_mul(x87_add(t138, t137), p1);
+    f0c = t142;
+    const double t143 = x87_sub(f3c, f34);
+    f18 = x87_add(f4c, f44);
+    f08 = x87_add(f34, f3c);
+    f04 = x87_sub(f44, f4c);
+    mat[8] = (float)(x87_add(f14, t143));
+    mat[9] = (float)(x87_add(t136, f18));
+    mat[10] = (float)(x87_sub(t143, f14));
+    mat[11] = (float)(x87_sub(f18, t136));
+    mat[12] = (float)(x87_sub(f08, f0c));
+    mat[13] = (float)(x87_add(f00, f04));
+    mat[14] = (float)(x87_add(f0c, f08));
+    mat[15] = (float)(x87_sub(f04, f00));
+    const double t155 = x87_add(f5c, f54);
+    const double t156 = x87_add(f6c, f64);
+    f08 = x87_sub(f54, f5c);
+    f04 = x87_sub(f64, f6c);
+    const double t159 = x87_add(f7c, f74);
+    f10 = x87_add(f8c, f84);
+    f00 = x87_sub(f74, f7c);
+    f0c = x87_sub(f84, f8c);
+    mat[0] = (float)(x87_add(t159, t155));
+    mat[1] = (float)(x87_add(f10, t156));
+    mat[2] = (float)(x87_sub(t155, t159));
+    mat[3] = (float)(x87_sub(t156, f10));
+    mat[4] = (float)(x87_sub(f08, f0c));
+    mat[5] = (float)(x87_add(f00, f04));
+    mat[6] = (float)(x87_add(f0c, f08));
+    mat[7] = (float)(x87_sub(f04, f00));
+}
+
+void matrix_glue_butterfly32_inplace(void)
+{
+    butterfly32_inplace(g_ecx, g_eax);
+    guest_return(0);
+}
+
+int matrix_writes_butterfly32_inplace(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_eax, 0x80u);
+}
+
+/* 0x000F2420: refresh a placed-object group. ecx is the group:
+ *   +0x40 ring write index, +0x44 ring capacity, +0x48 item count (u16),
+ *   +0x4C source item array, +0x50 root node, +0x54.. ring output-matrix
+ *   table (indexed by the ring index), +0x5C table selector.
+ * First pass: walk the node hierarchy rooted at [[group+0x50]+0xC] — for
+ * every node call 0x000F2850 (update its world matrix), pushing each node's
+ * first child and popping back into them when a sibling list ends; the
+ * original keeps that pending list in frame slots, here it is a local array.
+ * Second pass, only when the ring has capacity: advance the ring index
+ * ((idx + 1) & (cap - 1)); take the item block at [0x002745B4][sel].block
+ * (+0x3004 + sel*4); for each of the count items at [block+0x4C] + i*0xF0,
+ * refresh its inverse world matrix (0x000D69B0, clearing flag 0x10) when
+ * stale, then for item i write transpose(item.inverse x source.world)
+ * (0x000D64A0) to [group + 0x54 + ring*4] + i*0x40, where source.world is
+ * [group+0x4C] + i*0xF0 + 0x50 (the original keeps that i*0x40 in a frame
+ * slot it bumps after each call, read back through the pushed esp). Returns
+ * 0 with no capacity, the table base with an empty count, else the ring slot
+ * address the last multiply wrote. */
+#define HIER_NODE_UPDATE_VA   0x000F2850u
+#define HIER_MUL_TRANSPOSED_VA 0x000D64A0u
+#define HIER_TABLE_VA         0x002745B4u
+#define HIER_ITEM_STRIDE      0xF0u
+#define HIER_MAX_PENDING      64
+
+/* Collect the nodes the hierarchy walk visits, in visit order. Returns the
+ * count, or -1 if the hierarchy is wider than the original's frame stack
+ * could hold (the original would have corrupted its own frame there). */
+static int hierarchy_nodes(uint32_t group, uint32_t *out, int max)
+{
+    const uint32_t root_at = group + 0x50u;
+    const uint32_t root = GUEST_U32(root_at);
+    const uint32_t first_at = root + 0xCu;
+    uint32_t cur = GUEST_U32(first_at);
+    uint32_t pending[HIER_MAX_PENDING];
+    int n = 0, depth = 0;
+    while (cur != 0u) {
+        if (n >= max)
+            return -1;
+        out[n++] = cur;
+        const uint32_t child_at = cur + 0xCu;
+        const uint32_t sib_at = cur + 0x10u;
+        const uint32_t child = GUEST_U32(child_at);
+        if (child != 0u) {
+            if (depth >= HIER_MAX_PENDING)
+                return -1;
+            pending[depth++] = child;
+        }
+        cur = GUEST_U32(sib_at);
+        if (cur == 0u) {
+            if (depth == 0)
+                break;
+            cur = pending[--depth];
+        }
+    }
+    return n;
+}
+
+static uint32_t hierarchy_update_ring(uint32_t group)
+{
+    uint32_t nodes[HIER_MAX_PENDING];
+    const int n = hierarchy_nodes(group, nodes, HIER_MAX_PENDING);
+    for (int i = 0; i < n; i++)
+        guest_call_raw(HIER_NODE_UPDATE_VA, nodes[i], 0, 0, NULL);
+
+    const uint32_t cap_at = group + 0x44u;
+    const uint32_t cap = GUEST_U32(cap_at);
+    if (cap == 0u)
+        return 0u;
+
+    const uint32_t ring_at = group + 0x40u;
+    const uint32_t ring = (GUEST_U32(ring_at) + 1u) & (cap - 1u);
+    GUEST_U32(ring_at) = ring;
+
+    const uint32_t table = GUEST_U32(HIER_TABLE_VA);
+    const uint32_t sel_at = group + 0x5Cu;
+    const uint32_t block_at = table + GUEST_U32(sel_at) * 4u + 0x3004u;
+    const uint32_t block = GUEST_U32(block_at);
+    const uint32_t count_at = group + 0x48u;
+    const uint32_t count = *GUEST(volatile uint16_t, count_at);
+    if (count == 0u)
+        return table;
+
+    const uint32_t slot_at = group + 0x54u + ring * 4u;
+    const uint32_t slot = GUEST_U32(slot_at);
+    const uint32_t src_base_at = group + 0x4Cu;
+    const uint32_t items_at = block + 0x4Cu;
+    uint32_t eax_out = block;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t item = GUEST_U32(items_at) + i * HIER_ITEM_STRIDE;
+        const uint32_t flags_at = item + 0x2Cu;
+        if (*GUEST(volatile uint8_t, flags_at) & 0x10u) {
+            const uint32_t inv_at = item + 0x90u;
+            const uint32_t world_at = item + 0x50u;
+            guest_call_raw(MAT4_INVERSE_RIGID_VA, inv_at, world_at, 0, NULL);
+            GUEST_U32(flags_at) = GUEST_U32(flags_at) & ~0x10u;
+        }
+        const uint32_t src_at = GUEST_U32(src_base_at) + i * HIER_ITEM_STRIDE + 0x50u;
+        const uint32_t out_at = slot + i * 0x40u;
+        eax_out = guest_call_raw(HIER_MUL_TRANSPOSED_VA, out_at, item + 0x90u, 1, &src_at);
+    }
+    return eax_out;
+}
+
+void matrix_glue_hierarchy_update_ring(void)
+{
+    g_eax = hierarchy_update_ring(g_ecx);
+    guest_return(0);
+}
+
+int matrix_writes_hierarchy_update_ring(GuestRange *out, int max)
+{
+    const uint32_t group = g_ecx;
+    uint32_t nodes[HIER_MAX_PENDING];
+    const int n = hierarchy_nodes(group, nodes, HIER_MAX_PENDING);
+    if (n < 0)
+        return -1;
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        k = add_write_range(out, max, k, nodes[i] + 0x34u, 8u);
+        k = add_write_range(out, max, k, nodes[i] + 0x50u, 64u);
+        if (k < 0)
+            return -1;
+    }
+    const uint32_t cap_at = group + 0x44u;
+    if (GUEST_U32(cap_at) == 0u)
+        return k;
+    k = add_write_range(out, max, k, group + 0x40u, 4u);
+    if (k < 0)
+        return -1;
+    const uint32_t table = GUEST_U32(HIER_TABLE_VA);
+    const uint32_t sel_at = group + 0x5Cu;
+    const uint32_t block_at = table + GUEST_U32(sel_at) * 4u + 0x3004u;
+    const uint32_t block = GUEST_U32(block_at);
+    const uint32_t count_at = group + 0x48u;
+    const uint32_t count = *GUEST(volatile uint16_t, count_at);
+    if (count == 0u)
+        return k;
+    const uint32_t ring_at = group + 0x40u;
+    const uint32_t ring = (GUEST_U32(ring_at) + 1u) & (GUEST_U32(cap_at) - 1u);
+    const uint32_t slot_at = group + 0x54u + ring * 4u;
+    const uint32_t slot = GUEST_U32(slot_at);
+    const uint32_t items_at = block + 0x4Cu;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t item = GUEST_U32(items_at) + i * HIER_ITEM_STRIDE;
+        const uint32_t flags_at = item + 0x2Cu;
+        k = add_write_range(out, max, k, slot + i * 0x40u, 64u);
+        if (*GUEST(volatile uint8_t, flags_at) & 0x10u) {
+            k = add_write_range(out, max, k, flags_at, 4u);
+            k = add_write_range(out, max, k, item + 0x90u, 64u);
+        }
+        if (k < 0)
+            return -1;
+    }
+    return k;
+}
+
+/* 0x000D6DA0 composes a 60-byte block (a 3x4 matrix plus three floats) from
+ * the block at src and the position vector at self+0x00; 0x000D78B0 copies 48
+ * bytes. Both are called lifted. */
+#define BLOCK60_COMPOSE_VA 0x000D6DA0u
+#define BLOCK60_COPY48_VA  0x000D78B0u
+
+/* 0x000D7490: build the 60-byte block at dst from the block at src and the
+ * position vector at self+0x00. 0x000D6DA0 composes the whole block into a
+ * frame scratch, 0x000D78B0 copies the first 48 bytes to dst, and the last
+ * three floats are stored one at a time. Returns dst. */
+static uint32_t matrix_block_build60(uint32_t self, uint32_t dst,
+                                     uint32_t src, uint32_t scratch)
+{
+    guest_call_raw(BLOCK60_COMPOSE_VA, scratch, self, 1u, &src);
+    guest_call_raw(BLOCK60_COPY48_VA, dst, scratch, 0u, NULL);
+    const uint32_t src_a = scratch + 0x30u, dst_a = dst + 0x30u;
+    const uint32_t src_b = scratch + 0x34u, dst_b = dst + 0x34u;
+    const uint32_t src_c = scratch + 0x38u, dst_c = dst + 0x38u;
+    *GUEST(volatile float, dst_a) = *GUEST(const volatile float, src_a);
+    *GUEST(volatile float, dst_b) = *GUEST(const volatile float, src_b);
+    *GUEST(volatile float, dst_c) = *GUEST(const volatile float, src_c);
+    return dst;
+}
+
+/* thiscall, (dst, src); ret 8; eax = dst */
+void matrix_glue_block60_build(void)
+{
+    const uint32_t entry_esp = g_esp;
+    const uint32_t self = g_ecx;
+    const uint32_t dst = guest_arg(0), src = guest_arg(1);
+    const uint32_t scratch = entry_esp - 0x3Cu;
+    g_esp = scratch - 4u;
+    g_eax = matrix_block_build60(self, dst, src, scratch);
+    g_esp = entry_esp;
+    guest_return(8);
+}
+
+int matrix_writes_block60_build(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), 0x3Cu);
+}
+
+/* ------------------------------------------------------------ a placed tree and what hangs on it */
+
+/* A node of the scene tree: a PlacedNode with its links and the two objects hung on it. */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t first_child;        /* +0x0C */
+    uint32_t next_sibling;       /* +0x10 */
+    uint32_t unknown_0x14;
+    uint32_t attachment;         /* +0x18  what is drawn or lit there (a model, a light), or 0 */
+    uint32_t instance;           /* +0x1C  the attachment's state for this node, or 0 */
+    uint8_t  unknown_0x20[0x14];
+    float    world_scale[2];     /* +0x34  the world scale and its inverse */
+    uint8_t  unknown_0x3C[0x14];
+    Mat4     world;              /* +0x50 */
+    Mat4     inverse_world;      /* +0x90 */
+} SceneTreeNode;
+_Static_assert(offsetof(SceneTreeNode, first_child) == 0x0C, "SceneTreeNode layout");
+_Static_assert(offsetof(SceneTreeNode, attachment) == 0x18, "SceneTreeNode layout");
+_Static_assert(offsetof(SceneTreeNode, world_scale) == 0x34, "SceneTreeNode layout");
+_Static_assert(offsetof(SceneTreeNode, world) == 0x50, "SceneTreeNode layout");
+_Static_assert(offsetof(SceneTreeNode, inverse_world) == 0x90, "SceneTreeNode layout");
+
+/* Any object with a method table; both hooks take the node that moved. */
+typedef struct { uint32_t methods; } NodeHook;   /* +0x00  uint32_t[] */
+enum { METHOD_INSTANCE_NODE_MOVED = 4, METHOD_ATTACHMENT_NODE_MOVED = 7 };
+#define PLACED_NODE_UPDATE_VA 0x000F2850u        /* ecx = node (placed_node_update_world) */
+
+static uint32_t node_hook_method(uint32_t hook, int method)
+{
+    return GUEST(const uint32_t, GUEST(const NodeHook, hook)->methods)[method];
+}
+
+/* 0x000E2630: bring a node and everything below it up to date after a move: its world
+ * matrix and scale, the inverse of that matrix, then the children (depth first), and last
+ * tell the node's attachment and its instance that the node has moved. */
+static void placed_tree_update(uint32_t self)
+{
+    const SceneTreeNode *node = GUEST(const SceneTreeNode, self);
+
+    guest_thiscall(PLACED_NODE_UPDATE_VA, self, 0, NULL);
+    guest_call(MAT4_INVERSE_RIGID_VA, self + (uint32_t)offsetof(SceneTreeNode, inverse_world),
+               self + (uint32_t)offsetof(SceneTreeNode, world), 0, NULL);
+    for (uint32_t child = node->first_child; child; child = GUEST(const SceneTreeNode, child)->next_sibling)
+        placed_tree_update(child);
+    if (node->attachment)
+        guest_thiscall(node_hook_method(node->attachment, METHOD_ATTACHMENT_NODE_MOVED), node->attachment, 1, &self);
+    if (node->instance)
+        guest_thiscall(node_hook_method(node->instance, METHOD_INSTANCE_NODE_MOVED), node->instance, 1, &self);
+}
+
+/* thiscall, no arguments; plain ret; nothing returned (eax is whatever the last call left,
+ * and no caller reads it) */
+void matrix_glue_placed_tree_update(void)
+{
+    placed_tree_update(g_ecx);
+    guest_return(0);
+}
+
+/* The hooks' handlers. These are all there are: the tables of the classes the scene
+ * factory can make (registered in 0x000E1300, 0x000E9800 and 0x000E36F0) and of those built
+ * directly hold no other address in the two method slots. */
+#define HOOK_NOTHING_VA            0x000C7E80u   /* ret 4 */
+#define ATTACHMENT_AXIS_VA         0x000E4E50u   /* takes the node's scaled forward axis */
+#define ATTACHMENT_OWN_MATRIX_VA   0x000F3710u   /* composes its own matrix with the node's */
+#define ATTACHMENT_FACE_TARGET_VA  0x000F5790u   /* turns the node's world matrix to a target */
+#define INSTANCE_BOUNDS_VA         0x000E7BD0u   /* rebuilds its bounding sphere and matrix */
+#define INSTANCE_PARTS_VA          0x000F32E0u   /* tells each of its parts */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x28];
+    uint32_t axis[3];            /* +0x28 */
+} AxisAttachment;
+typedef struct {
+    uint8_t unknown_0x00[0x50];
+    Mat4    composed;            /* +0x50 */
+} OwnMatrixAttachment;
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t target_position[3]; /* +0x1C  copied from the target node */
+    uint8_t  unknown_0x28[0x1C];
+    uint32_t target;             /* +0x44  SceneTreeNode, or 0 */
+} FaceTargetAttachment;
+typedef struct {
+    uint8_t  unknown_0x00[0x44];
+    uint32_t sphere[4];          /* +0x44 */
+    uint32_t placed_matrix[15];  /* +0x54  a 3x4 matrix and three scales */
+} BoundsInstance;
+typedef struct {
+    uint8_t  unknown_0x00[0x40];
+    uint32_t parts[6];           /* +0x40  other instances; equal neighbours are one */
+    int16_t  part_count;         /* +0x58 */
+} PartsInstance;
+_Static_assert(offsetof(AxisAttachment, axis) == 0x28, "AxisAttachment layout");
+_Static_assert(offsetof(OwnMatrixAttachment, composed) == 0x50, "OwnMatrixAttachment layout");
+_Static_assert(offsetof(FaceTargetAttachment, target) == 0x44, "FaceTargetAttachment layout");
+_Static_assert(offsetof(BoundsInstance, placed_matrix) == 0x54, "BoundsInstance layout");
+_Static_assert(offsetof(PartsInstance, part_count) == 0x58, "PartsInstance layout");
+
+/* the two things 0x000F2850 writes in a node */
+static int scene_node_world_ranges(GuestRange *out, int max, int n, uint32_t node)
+{
+    n = add_write_range(out, max, n, node + (uint32_t)offsetof(SceneTreeNode, world_scale), 2u * sizeof(float));
+    return add_write_range(out, max, n, node + (uint32_t)offsetof(SceneTreeNode, world), sizeof(Mat4));
+}
+
+static int attachment_moved_ranges(GuestRange *out, int max, int n, uint32_t attachment)
+{
+    switch (node_hook_method(attachment, METHOD_ATTACHMENT_NODE_MOVED)) {
+    case HOOK_NOTHING_VA:
+        return n;
+    case ATTACHMENT_AXIS_VA:
+        return add_write_range(out, max, n, attachment + (uint32_t)offsetof(AxisAttachment, axis),
+                               sizeof(uint32_t[3]));
+    case ATTACHMENT_OWN_MATRIX_VA:
+        return add_write_range(out, max, n, attachment + (uint32_t)offsetof(OwnMatrixAttachment, composed),
+                               sizeof(Mat4));
+    case ATTACHMENT_FACE_TARGET_VA: {   /* and the node's world matrix, declared with the node */
+        uint32_t target = GUEST(const FaceTargetAttachment, attachment)->target;
+        n = add_write_range(out, max, n, attachment + (uint32_t)offsetof(FaceTargetAttachment, target_position),
+                            sizeof(uint32_t[3]));
+        return target ? scene_node_world_ranges(out, max, n, target) : n;
+    }
+    default:
+        return -1;                      /* no class of the image has another */
+    }
+}
+
+static int instance_moved_ranges(GuestRange *out, int max, int n, uint32_t instance)
+{
+    const PartsInstance *whole = GUEST(const PartsInstance, instance);
+
+    switch (node_hook_method(instance, METHOD_INSTANCE_NODE_MOVED)) {
+    case HOOK_NOTHING_VA:
+        return n;
+    case INSTANCE_BOUNDS_VA:
+        return add_write_range(out, max, n, instance + (uint32_t)offsetof(BoundsInstance, sphere),
+                               sizeof(BoundsInstance) - (uint32_t)offsetof(BoundsInstance, sphere));
+    case INSTANCE_PARTS_VA:
+        if (whole->part_count == 0 || whole->parts[0] == 0)
+            return n;
+        n = instance_moved_ranges(out, max, n, whole->parts[0]);
+        for (int i = 1; i < whole->part_count && n >= 0; i++)
+            if (whole->parts[i] != whole->parts[i - 1])
+                n = instance_moved_ranges(out, max, n, whole->parts[i]);
+        return n;
+    default:
+        return -1;                      /* no class of the image has another */
+    }
+}
+
+/* Every node of the tree, from the links at entry (nothing here changes a link). More nodes
+ * than the harness has ranges for (about 170) gives -1. */
+static int placed_tree_ranges(GuestRange *out, int max, int n, uint32_t self)
+{
+    const SceneTreeNode *node = GUEST(const SceneTreeNode, self);
+
+    n = scene_node_world_ranges(out, max, n, self);
+    n = add_write_range(out, max, n, self + (uint32_t)offsetof(SceneTreeNode, inverse_world), sizeof(Mat4));
+    for (uint32_t child = node->first_child; child && n >= 0; child = GUEST(const SceneTreeNode, child)->next_sibling)
+        n = placed_tree_ranges(out, max, n, child);
+    if (node->attachment && n >= 0)
+        n = attachment_moved_ranges(out, max, n, node->attachment);
+    if (node->instance && n >= 0)
+        n = instance_moved_ranges(out, max, n, node->instance);
+    return n;
+}
+
+int matrix_writes_placed_tree_update(GuestRange *out, int max)
+{
+    return placed_tree_ranges(out, max, 0, g_ecx);
+}
+
+/* 0x000C2860 and 0x000C0CB0: two classes built on the oriented object of 0x000BA090.
+ * Each runs that constructor on (vector, orientation), puts its own vtable in place and
+ * starts its own fields. What the fields mean is not known yet. */
+#define VTABLE_231D90 0x00231D90u
+#define VTABLE_231BD0 0x00231BD0u
+
+typedef struct {
+    OrientedObject base;         /* +0x000 */
+    Float4 zero_0xC0;
+    Float4 zero_0xD0;
+    Float4 ones_0xE0;
+    Float4 zero_0xF0;
+    Float4 zero_0x100;
+} OrientedObjectWithUnits;
+_Static_assert(offsetof(OrientedObjectWithUnits, ones_0xE0) == 0xE0, "OrientedObjectWithUnits layout");
+_Static_assert(sizeof(OrientedObjectWithUnits) == 0x110, "OrientedObjectWithUnits layout");
+
+typedef struct {
+    OrientedObject base;         /* +0x00 */
+    uint32_t zero_0xC0;
+} OrientedObjectPlain;
+_Static_assert(offsetof(OrientedObjectPlain, zero_0xC0) == 0xC0, "OrientedObjectPlain layout");
+
+/* 0x000C2860: the variant with four unit values, four zero vectors and -1 at +0x10. The
+ * game allocates 0x110 bytes for it (0x000BA4F0), which is what is laid out here. */
+static void oriented_object_with_units_construct(OrientedObjectWithUnits *o, const Float4 *vector,
+                                                 const Quat *orientation)
+{
+    static const Float4 zero;
+    static const Float4 ones = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+    const float minus_one = -1.0f;
+
+    oriented_object_construct(&o->base, vector, orientation);
+    o->base.vtable = VTABLE_231D90;
+    o->ones_0xE0 = ones;
+    o->zero_0xF0 = zero;
+    o->zero_0x100 = zero;
+    o->zero_0xC0 = zero;
+    o->zero_0xD0 = zero;
+    memcpy(&o->base.unknown_0x10, &minus_one, sizeof minus_one);
+}
+
+/* thiscall, (vector, orientation) both by pointer; eax = the object */
+void matrix_glue_oriented_object_with_units_construct(void)
+{
+    uint32_t self = g_ecx;
+    oriented_object_with_units_construct(GUEST(OrientedObjectWithUnits, self),
+                                         GUEST(const Float4, guest_arg(0)), GUEST(const Quat, guest_arg(1)));
+    g_eax = self;
+    guest_return(8);
+}
+
+int matrix_writes_oriented_object_with_units_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(OrientedObjectWithUnits));
+}
+
+/* 0x000C0CB0: the variant whose own word, the value at +0x10 and the one at +0x2C start
+ * at zero, and whose second vector copy has 1.0 in its fourth lane. (The original clears
+ * +0x2C through the setter 0x000C08F0, and registers an exception frame it takes down
+ * again.) */
+static void oriented_object_plain_construct(OrientedObjectPlain *o, const Float4 *vector,
+                                            const Quat *orientation)
+{
+    oriented_object_construct(&o->base, vector, orientation);
+    o->base.vtable = VTABLE_231BD0;
+    o->zero_0xC0 = 0;
+    o->base.unknown_0x10 = 0;
+    o->base.zero_0x20.lane[3] = 0.0f;
+    o->base.vector_0x70.lane[3] = 1.0f;
+}
+
+/* thiscall, (vector, orientation) both by pointer; eax = the object */
+void matrix_glue_oriented_object_plain_construct(void)
+{
+    uint32_t self = g_ecx;
+    oriented_object_plain_construct(GUEST(OrientedObjectPlain, self), GUEST(const Float4, guest_arg(0)),
+                                    GUEST(const Quat, guest_arg(1)));
+    g_eax = self;
+    guest_return(8);
+}
+
+int matrix_writes_oriented_object_plain_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(OrientedObjectPlain));
 }

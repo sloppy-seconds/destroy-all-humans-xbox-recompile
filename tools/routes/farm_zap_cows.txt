@@ -1,0 +1,44 @@
+# farm_pk_cows.txt's set-up (abilities and weapons unlocked, the player beside the cows,
+# tutorial dismissed); the alien weapon equipped by DAH_LUA_EVAL; then the target lock
+# (left trigger) on a cow while the weapon fires (right trigger), three times.
+200  -
+8    START
+300  -
+8    START
+300  -
+8    START
+300  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+400  -
+700  -
+8    A
+92   -
+8    A
+92   -
+8    A
+200  LT
+400  LT+RT
+200  LT
+600  -
+200  LT
+400  LT+RT
+200  LT
+600  -
+200  LT
+400  LT+RT
+200  LT
+600  -

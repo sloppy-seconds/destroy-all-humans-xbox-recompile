@@ -1,0 +1,2 @@
+# farm_zap_cows' set-up: farm_pk_cows' plus the alien weapon equipped (zapomatic)
+3400:/var/tmp/dah-eval/unlock_all.lua;3600:/var/tmp/dah-eval/pk_place.lua;3700:/var/tmp/dah-eval/alien_weapon_1.lua

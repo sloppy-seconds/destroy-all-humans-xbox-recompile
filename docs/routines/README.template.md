@@ -299,14 +299,51 @@ grep -c 'Warning:' $OUT/log
   to that directory.
 - `DAH_COVERAGE` writes `VA<TAB>calls` for every routine the run called; feed it to
   `tools/routine_plan.py --coverage <file>` to refresh the `route calls` column.
+- `DAH_LUA_EVAL=<loop>:<file>;...` (src/dah_lua_eval.c) runs a Lua chunk in the level's
+  script state when the route clock reaches `<loop>`: the way to reach a routine that only a
+  script call triggers (e.g. `tools/routes/lua/health_*.lua`, scheduled by
+  `tools/routes/farm_jetpack_health.eval`). Chunks are inputs like the route: commit them,
+  and use only engine binding names in them. A chunk that leaves a string or number in
+  the global `OUT` gets it printed as `[LUA-EVAL] OUT ...` (read game state back).
 - `DAH_READABLE_ONLY=0xA,0xB` restricts the harness to those routines (the others run the
   generated code).
 - Always state the window with the result ("0 mismatches, 1.2 M calls, 300 s farm route").
 
+## Capture and replay: checking in seconds (`tools/readable_check.py`)
+
+A live shadow run costs minutes and a build per attempt. For the write-check-fix loop,
+calls of the game are recorded once and replayed without it (`src/readable/replay.c`):
+
+- `DAH_READABLE=capture` on any route stores, for each enabled routine, calls 1, 2, 4, 8,
+  ... (up to `DAH_CAPTURE_CALLS`, default 24): guest RAM and the contiguous window at
+  0x80000000 (the heap; a separate mapping, not a RAM mirror) as 4 KB pages stored once
+  by content, every per-thread register, and what the live call produced.
+  `DAH_CAPTURE_VAS=0xA,...` adds up to 256 routines that have no readable version yet,
+  so a corpus can be recorded before anyone writes them.
+- `DAH_READABLE=replay` (no game: `main.c` hands over once memory and the kernel are up)
+  runs each stored call in forked processes: lifted, lifted again (must agree), readable
+  (must equal lifted), and readable with its result corrupted (must differ: the negative
+  control, always on). A call whose replay does not do what the live call did (it reads
+  host-side state: kernel objects, devices) is counted unfaithful and not used. The
+  runtime's kernel-data page (region base + 0x40000, `KeTickCount`) is never compared.
+- `tools/readable_check.py 0xA 0xB ...` wraps both and the rest of the procedure: scope
+  (only routine files changed), build, registry row, grade (R1 fails, R2 warns), replay.
+  `--capture` records first; `--live` is the gate instead: shadow, break and on runs of
+  the whole batch, and no `Warning:` line the reference run does not print.
+
+Measured (2026-12-19, `farm_from_title`, 200 s capture): six routines (void, int, x87,
+SSE), 15-21 calls each, every call usable, 0 mismatches, every control caught, ~6 s a
+routine; 298 MB of pages. A doubled size in `lod_index` failed 4 of 20 calls. A change
+inside a band no captured call reached (the cap compared at 0.999x) passed: replay sees
+only the sampled calls, so **state stays `written` until `--live` passes**.
+
+The skill for agents doing this work: `.agents/skills/readable-c/SKILL.md`.
+
 ## What the harness compares, and what it cannot see
 
 Compared on every call: esp after return, the callee-saved registers (ebx, esi, edi, ebp),
-eax for an integer result, ST0 and the x87 stack depth for a float result, every byte of the
+eax for an integer result (only al for RET_AL, a bool whose upper bits are callee leftovers),
+ST0 and the x87 stack depth for a float result, every byte of the
 declared write ranges, and the caller's argument area on the stack. ecx, edx and the flags
 are scratch in every convention the title uses and are not compared.
 

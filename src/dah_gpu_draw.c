@@ -1250,293 +1250,7 @@ static uint32_t ddg_rc_hash(const Nv2aCombiner *rc)
     return h ? h : 1u;
 }
 
-/* snprintf that gives up rather than writing past the end; the caller checks
- * the pointer came back NULL. */
-static char *ddg_emit(char *p, char *end, const char *fmt, ...)
-    __attribute__((format(printf, 3, 4)));
-
-static char *ddg_emit(char *p, char *end, const char *fmt, ...)
-{
-    va_list ap;
-    int n;
-    if (!p || p >= end)
-        return NULL;
-    va_start(ap, fmt);
-    n = vsnprintf(p, (size_t)(end - p), fmt, ap);
-    va_end(ap);
-    if (n < 0 || p + n >= end)
-        return NULL;
-    return p + n;
-}
-
-static char *ddg_rc_const(char *p, char *end, const char *lhs, uint32_t c)
-{
-    /* nv2a_rc_unpack: alpha is the top byte, then r, g, b. */
-    return ddg_emit(p, end, "%s = vec4(%u, %u, %u, %u) / 255.0;\n", lhs,
-                    (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, c >> 24);
-}
-
-/* Emitted-expression builders. Each writes one GLSL expression; the indices
- * match the switch in map_in() / map_out() so the two stay comparable. */
-static void rc_rgb_expr(char *b, size_t cap, uint32_t byte)
-{
-    snprintf(b, cap, "m%u(R[%u].%s)", (byte >> 5) & 7, byte & 0xF,
-             (byte & 0x10) ? "www" : "xyz");
-}
-
-static void rc_alpha_expr(char *b, size_t cap, uint32_t byte)
-{
-    snprintf(b, cap, "a%u(R[%u].%s)", (byte >> 5) & 7, byte & 0xF,
-             (byte & 0x10) ? "a" : "b");
-}
-
-static void rc_mapout_expr(char *b, size_t cap, const char *e, uint32_t m)
-{
-    switch (m) {
-    case 0x08: snprintf(b, cap, "((%s) - 0.5)", e); break;
-    case 0x10: snprintf(b, cap, "((%s) * 2.0)", e); break;
-    case 0x18: snprintf(b, cap, "(((%s) - 0.5) * 2.0)", e); break;
-    case 0x20: snprintf(b, cap, "((%s) * 4.0)", e); break;
-    case 0x30: snprintf(b, cap, "((%s) * 0.5)", e); break;
-    default:   snprintf(b, cap, "(%s)", e); break;
-    }
-}
-
-/* The final combiner's v1 + r0 sum, one component at a time. */
-static void rc_sum_expr(char *b, size_t cap, uint32_t ff, const char *c)
-{
-    char a[64], d[64];
-    snprintf(a, sizeof a, (ff & 0x40) ? "(1.0 - R[5].%s)" : "R[5].%s", c);
-    snprintf(d, sizeof d, (ff & 0x20) ? "(1.0 - R[12].%s)" : "R[12].%s", c);
-    if (ff & 0x80)
-        snprintf(b, cap, "clamp(%s + %s, 0.0, 1.0)", a, d);
-    else
-        snprintf(b, cap, "(%s + %s)", a, d);
-}
-
-static int ddg_atest_emit(char **pp, char *end);
-static uint32_t ddg_stage_mode_seen;
-
-static int ddg_rc_emit(const Nv2aCombiner *rc, int ntex, char *out, size_t cap)
-{
-    char *p = out, *end = out + cap;
-    uint32_t n = rc->control & 0xFF, flags = rc->control >> 8, s;
-    char rv[4][80], av[4][80], PAB[160], PCD[160], SUM[224], MO[288];
-    int k, i;
-    static const char *const comp[3] = { "x", "y", "z" };
-
-    if (!(p = ddg_emit(p, end,
-            "#version 450\n"
-            "layout(location = 0) in vec4 vCol;\n"
-            "layout(location = 1) in vec2 vUV;\n"
-            "layout(location = 2) in vec4 vSpec;\n"
-            "layout(location = 3) in vec4 vFog;\n"
-            "layout(location = 4) in vec4 vT0;\n"
-            "layout(location = 5) in vec4 vT1;\n"
-            "layout(location = 6) in vec4 vT2;\n"
-            "layout(location = 7) in vec4 vT3;\n")))
-        return 0;
-    for (k = 0; k < ntex && k < 4; k++)
-        if (!(p = ddg_emit(p, end,
-                "layout(set = 2, binding = %d) uniform sampler2D s%d;\n", k, k)))
-            return 0;
-    if (!(p = ddg_emit(p, end,
-            "layout(location = 0) out vec4 oCol;\n"
-            "vec3 m0(vec3 x){return max(x,vec3(0.0));}\n"
-            "vec3 m1(vec3 x){return 1.0-clamp(x,vec3(0.0),vec3(1.0));}\n"
-            "vec3 m2(vec3 x){return 2.0*max(x,vec3(0.0))-1.0;}\n"
-            "vec3 m3(vec3 x){return -2.0*max(x,vec3(0.0))+1.0;}\n"
-            "vec3 m4(vec3 x){return max(x,vec3(0.0))-0.5;}\n"
-            "vec3 m5(vec3 x){return -max(x,vec3(0.0))+0.5;}\n"
-            "vec3 m6(vec3 x){return x;}\n"
-            "vec3 m7(vec3 x){return -x;}\n"
-            "float a0(float x){return max(x,0.0);}\n"
-            "float a1(float x){return 1.0-clamp(x,0.0,1.0);}\n"
-            "float a2(float x){return 2.0*max(x,0.0)-1.0;}\n"
-            "float a3(float x){return -2.0*max(x,0.0)+1.0;}\n"
-            "float a4(float x){return max(x,0.0)-0.5;}\n"
-            "float a5(float x){return -max(x,0.0)+0.5;}\n"
-            "float a6(float x){return x;}\n"
-            "float a7(float x){return -x;}\n"
-            "void main(void){\n"
-            "vec4 R[16];\n"
-            "for (int i = 0; i < 16; i++) R[i] = vec4(0.0);\n"
-            "R[3] = vFog;\n"
-            "R[4] = %s;\n"
-            "R[5] = %s;\n", ddg_v0_white ? "vec4(1.0)" : "vCol",
-            ddg_v1_alias ? "vCol" : "vSpec")));
-    if (!p)
-        return 0;
-    /* Each stage by its SHADER_STAGE_PROGRAM mode, with its OWN coordinates
-     * (xemu psh.c; the CPU path's rc_stage_fetch). Until 12-04 every bound
-     * stage sampled with stage 0's UV and a disabled stage still sampled its
-     * stale texture (docs/gpu-audit.md finding 5). Modes not handled here
-     * (cube map, dot-product, bump-env, clip plane) keep projective 2D. */
-    for (k = 0; k < 4; k++) {
-        uint32_t mode = (rc->stage_program >> (k * 5)) & 0x1F;
-        if (mode == 0 || k >= ntex) {
-            if (!(p = ddg_emit(p, end, "R[%d] = vec4(0.0, 0.0, 0.0, 1.0);\n", 8 + k)))
-                return 0;
-        } else if (mode == 4) {
-            if (!(p = ddg_emit(p, end, "R[%d] = clamp(vT%d, 0.0, 1.0);\n", 8 + k, k)))
-                return 0;
-        } else {
-            if (mode != 1 && mode != 2 && ddg_stage_mode_seen != mode) {
-                ddg_stage_mode_seen = mode;
-                DDG_LOG("stage %d mode %u drawn as projective 2D\n", k, mode);
-            }
-            if (!(p = ddg_emit(p, end,
-                    "R[%d] = texture(s%d, vT%d.xy / (vT%d.w != 0.0 ? vT%d.w : 1.0));\n",
-                    8 + k, k, k, k, k)))
-                return 0;
-        }
-    }
-    if (!(p = ddg_emit(p, end, "R[12].w = %s;\n",
-            (rc->stage_program & 0x1F) ? "R[8].w" : "1.0")))
-        return 0;
-
-    if (n > 8)
-        n = 8;
-    for (s = 0; s < n; s++) {
-        uint32_t icw = rc->color_icw[s], ocw = rc->color_ocw[s];
-        uint32_t aicw = rc->alpha_icw[s], aocw = rc->alpha_ocw[s];
-        uint32_t fl = ocw >> 12, afl = aocw >> 12;
-
-        if (!(p = ddg_rc_const(p, end, "R[1]",
-                               rc->factor0[(flags & 0x010) ? s : 0])) ||
-            !(p = ddg_rc_const(p, end, "R[2]",
-                               rc->factor1[(flags & 0x100) ? s : 0])) ||
-            !(p = ddg_emit(p, end, "bool mux%u = %s;\n", s,
-                  (flags & 1) ? "(R[12].w >= 0.5)"
-                              : "((int(R[12].w * 255.0) & 1) != 0)")))
-            return 0;
-
-        for (i = 0; i < 4; i++) {
-            rc_rgb_expr(rv[i], sizeof rv[i], icw >> (24 - 8 * i));
-            rc_alpha_expr(av[i], sizeof av[i], aicw >> (24 - 8 * i));
-        }
-        if (!(p = ddg_emit(p, end,
-                "vec3 A%u = %s;\nvec3 B%u = %s;\nvec3 C%u = %s;\nvec3 D%u = %s;\n"
-                "float aA%u = %s;\nfloat aB%u = %s;\nfloat aC%u = %s;\n"
-                "float aD%u = %s;\n",
-                s, rv[0], s, rv[1], s, rv[2], s, rv[3],
-                s, av[0], s, av[1], s, av[2], s, av[3])))
-            return 0;
-
-        if (fl & 2)
-            snprintf(PAB, sizeof PAB, "vec3(dot(A%u,B%u))", s, s);
-        else
-            snprintf(PAB, sizeof PAB, "(A%u*B%u)", s, s);
-        if (fl & 1)
-            snprintf(PCD, sizeof PCD, "vec3(dot(C%u,D%u))", s, s);
-        else
-            snprintf(PCD, sizeof PCD, "(C%u*D%u)", s, s);
-        if (fl & 4)
-            snprintf(SUM, sizeof SUM, "(mux%u ? %s : %s)", s, PCD, PAB);
-        else
-            snprintf(SUM, sizeof SUM, "(%s + %s)", PAB, PCD);
-
-        rc_mapout_expr(MO, sizeof MO, PAB, fl & 0x38);
-        if (!(p = ddg_emit(p, end, "vec3 ab%u = clamp(%s, vec3(-1.0), vec3(1.0));\n", s, MO)))
-            return 0;
-        rc_mapout_expr(MO, sizeof MO, PCD, fl & 0x38);
-        if (!(p = ddg_emit(p, end, "vec3 cd%u = clamp(%s, vec3(-1.0), vec3(1.0));\n", s, MO)))
-            return 0;
-        rc_mapout_expr(MO, sizeof MO, SUM, fl & 0x38);
-        if (!(p = ddg_emit(p, end, "vec3 ms%u = clamp(%s, vec3(-1.0), vec3(1.0));\n", s, MO)))
-            return 0;
-
-        snprintf(PAB, sizeof PAB, "(aA%u*aB%u)", s, s);
-        snprintf(PCD, sizeof PCD, "(aC%u*aD%u)", s, s);
-        if (afl & 4)
-            snprintf(SUM, sizeof SUM, "(mux%u ? %s : %s)", s, PCD, PAB);
-        else
-            snprintf(SUM, sizeof SUM, "(%s + %s)", PAB, PCD);
-
-        rc_mapout_expr(MO, sizeof MO, PAB, afl & 0x38);
-        if (!(p = ddg_emit(p, end, "float aab%u = clamp(%s, -1.0, 1.0);\n", s, MO)))
-            return 0;
-        rc_mapout_expr(MO, sizeof MO, PCD, afl & 0x38);
-        if (!(p = ddg_emit(p, end, "float acd%u = clamp(%s, -1.0, 1.0);\n", s, MO)))
-            return 0;
-        rc_mapout_expr(MO, sizeof MO, SUM, afl & 0x38);
-        if (!(p = ddg_emit(p, end, "float ams%u = clamp(%s, -1.0, 1.0);\n", s, MO)))
-            return 0;
-
-        /* Destinations, in the interpreter's order: ab, cd, ms, then alpha.
-         * Blue-to-alpha also writes the destination's alpha. */
-        if ((ocw >> 4) & 0xF) {
-            uint32_t d = (ocw >> 4) & 0xF;
-            if (!(p = ddg_emit(p, end, "R[%u].xyz = ab%u;\n", d, s)) ||
-                ((fl & 0x80) && !(p = ddg_emit(p, end, "R[%u].w = ab%u.z;\n", d, s))))
-                return 0;
-        }
-        if (ocw & 0xF) {
-            uint32_t d = ocw & 0xF;
-            if (!(p = ddg_emit(p, end, "R[%u].xyz = cd%u;\n", d, s)) ||
-                ((fl & 0x40) && !(p = ddg_emit(p, end, "R[%u].w = cd%u.z;\n", d, s))))
-                return 0;
-        }
-        if ((ocw >> 8) & 0xF) {
-            if (!(p = ddg_emit(p, end, "R[%u].xyz = ms%u;\n",
-                               (ocw >> 8) & 0xF, s)))
-                return 0;
-        }
-        if ((aocw >> 4) & 0xF &&
-            !(p = ddg_emit(p, end, "R[%u].w = aab%u;\n", (aocw >> 4) & 0xF, s)))
-            return 0;
-        if ((aocw & 0xF) &&
-            !(p = ddg_emit(p, end, "R[%u].w = acd%u;\n", aocw & 0xF, s)))
-            return 0;
-        if (((aocw >> 8) & 0xF) &&
-            !(p = ddg_emit(p, end, "R[%u].w = ams%u;\n", (aocw >> 8) & 0xF, s)))
-            return 0;
-        /* Register 0 is zero whatever was written to it. */
-        if (!(p = ddg_emit(p, end, "R[0] = vec4(0.0);\n")))
-            return 0;
-    }
-
-    if (rc->final0 || rc->final1) {
-        uint32_t f0 = rc->final0, f1 = rc->final1, ff = f1 & 0xFF;
-
-        if (!(p = ddg_rc_const(p, end, "R[1]", rc->final_c0)) ||
-            !(p = ddg_rc_const(p, end, "R[2]", rc->final_c1)))
-            return 0;
-        for (i = 0; i < 3; i++) {
-            rc_sum_expr(MO, sizeof MO, ff, comp[i]);
-            if (!(p = ddg_emit(p, end, "R[14].%s = %s;\n", comp[i], MO)))
-                return 0;
-        }
-        rc_rgb_expr(rv[0], sizeof rv[0], f1 >> 24);
-        rc_rgb_expr(rv[1], sizeof rv[1], f1 >> 16);
-        if (!(p = ddg_emit(p, end, "R[15].xyz = (%s) * (%s);\nR[15].w = 0.0;\n",
-                           rv[0], rv[1])))
-            return 0;
-        for (i = 0; i < 4; i++)
-            rc_rgb_expr(rv[i], sizeof rv[i], f0 >> (24 - 8 * i));
-        rc_alpha_expr(av[0], sizeof av[0], f1 >> 8);
-        /* D + mix(C, B, A), alpha from G. */
-        if (!(p = ddg_emit(p, end,
-                "vec4 O = vec4(%s + %s * (vec3(1.0) - %s) + %s * %s, %s);\n"
-                "vec4 FC = clamp(O, vec4(0.0), vec4(1.0));\n",
-                rv[3], rv[2], rv[0], rv[1], rv[0], av[0])))
-            return 0;
-        if (!ddg_atest_emit(&p, end))
-            return 0;
-        if (!(p = ddg_emit(p, end, "oCol = FC;\n")))
-            return 0;
-    } else {
-        if (!(p = ddg_emit(p, end,
-                       "vec4 FC = clamp(R[12], vec4(0.0), vec4(1.0));\n")))
-            return 0;
-        if (!ddg_atest_emit(&p, end))
-            return 0;
-        if (!(p = ddg_emit(p, end, "oCol = FC;\n")))
-            return 0;
-    }
-
-    return p && ddg_emit(p, end, "}\n") ? 1 : 0;
-}
+#include "dah_rc_glsl.h"
 
 /* The title's depth function arrives as a GL enum and was only ever logged --
  * compare_op was hardcoded to LESS_OR_EQUAL, which happens to be what this title
@@ -1552,43 +1266,6 @@ static int ddg_atest_enable = 1, ddg_atest_on = 1;
 static uint32_t ddg_atest_func = 0x207, ddg_atest_ref = 0;
 static uint32_t ddg_force_ref, ddg_force_func;
 
-static int ddg_atest_emit(char **pp, char *end)
-{
-    char *p = *pp;
-    const char *op;
-    if (!ddg_atest_enable || !ddg_atest_on || ddg_atest_func == 0x207)
-        return 1;                       /* ALWAYS: nothing to test */
-    switch (ddg_atest_func) {
-    case 0x200: return ddg_emit(p, end, "discard;\n") ? 1 : 0;
-    case 0x201: op = "<";  break;
-    case 0x202: op = "eq"; break;
-    case 0x203: op = "le"; break;
-    case 0x204: op = ">";  break;
-    case 0x205: op = "ne"; break;
-    case 0x206: op = "ge"; break;
-    default:    return 1;
-    }
-    if (op[0] == 'e')
-        p = ddg_emit(p, end,
-                     "if (!(abs(FC.a * 255.0 - %u.0) < 0.5)) discard;\n",
-                     ddg_atest_ref);
-    else if (op[0] == 'n')
-        p = ddg_emit(p, end,
-                     "if ((abs(FC.a * 255.0 - %u.0) < 0.5)) discard;\n",
-                     ddg_atest_ref);
-    else if (op[0] == 'l')
-        p = ddg_emit(p, end,
-                     "if (!(FC.a * 255.0 <= %u.0)) discard;\n", ddg_atest_ref);
-    else if (op[0] == 'g')
-        p = ddg_emit(p, end,
-                     "if (!(FC.a * 255.0 >= %u.0)) discard;\n", ddg_atest_ref);
-    else
-        p = ddg_emit(p, end,
-                     "if (!(FC.a * 255.0 %s %u.0)) discard;\n",
-                     op, ddg_atest_ref);
-    *pp = p;
-    return p != NULL;
-}
 
 /* NV2A cull_face is GL_FRONT_AND_BACK 0x0408, GL_FRONT 0x0404, GL_BACK 0x0405. */
 /* Measured on the title screen, one switch at a time against the HEAD baseline
@@ -1847,7 +1524,9 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
             if (hit >= 0 && ddg_rc_pipes[hit].pipe)
                 return ddg_rc_pipes[hit].pipe;
         }
-        if (!ddg_rc_emit(rc, tex < 4 ? tex : 4, rc_src, sizeof rc_src)) {
+        DahRcGlsl ro = { 0, ddg_v0_white, ddg_v1_alias, ddg_atest_enable && ddg_atest_on,
+                         ddg_atest_func, ddg_atest_ref };
+        if (!dah_rc_glsl(rc, tex < 4 ? tex : 4, &ro, rc_src, sizeof rc_src)) {
             if (ddg_rc_log > 0) {
                 ddg_rc_log--;
                 DDG_LOG("rc: emit failed or too big (control=0x%08X)\n", rc->control);
@@ -2572,6 +2251,16 @@ static SDL_GPUShader *ddg_prog_shader(const Nv2aProgramBatch *pb)
         return NULL;
     }
     snprintf(src, sizeof src, "%s%s%s", ddg_prog_head, body, ddg_prog_tail);
+    {   /* Debug only: DAH_GPU_VSH_DUMP=<dir> saves each translated program's body. */
+        const char *dd = getenv("DAH_GPU_VSH_DUMP");
+        if (dd && *dd) {
+            char path[512];
+            FILE *f;
+            snprintf(path, sizeof path, "%s/%016llx.glsl", dd,
+                     (unsigned long long)pb->program_hash);
+            if ((f = fopen(path, "w"))) { fputs(body, f); fclose(f); }
+        }
+    }
     ubos = ddg_compile_ubos;
     ddg_compile_ubos = 1;
     if (ddg_compile(SDL_GPU_SHADERSTAGE_VERTEX, src, 0, &ddg_vsh[k].vs) && ddg_vsh[k].vs)
@@ -2679,9 +2368,158 @@ static int ddg_prog_upload(SDL_GPUCommandBuffer *cmd, const Nv2aProgramBatch *pb
     return 1;
 }
 
+/* Debug only: DAH_GPU_INPUT_LOG=<file> records each distinct vertex-program
+ * batch (by its first vertex's inputs) once: program hash, counts, the texture
+ * stages (format, size, levels, first bytes), all 192 vertex program constant registers, and
+ * the first vertices' sixteen inputs as the executor fetched them. With
+ * DAH_GPU_INPUT_ALL set it logs every batch instead, in draw order, in a short form
+ * (frame, registers 28-39, first vertex position). With DAH_GPU_INPUT_FRAMES=<f> or
+ * <a>-<b> (comma separated) it also logs every batch drawn on those flips, dedupe off,
+ * in the full form - the only way to see a batch at a frame of your choosing, since a
+ * batch is otherwise recorded at its first draw and nowhere else. The ground truth for
+ * the disc's vertex and texture formats (docs/formats/assets.md): a decoded buffer is
+ * right when its vertices reproduce these inputs. */
+extern unsigned long dah_gpu_flips;      /* dah_gpu_sdl3.c */
+static FILE *ddg_input_log;
+static int ddg_input_log_state;          /* 0 unknown, 1 on, 2 off */
+static int ddg_input_all;                /* DAH_GPU_INPUT_ALL: every batch, short form */
+#define DDG_INPUT_SEEN 65536u
+static uint64_t ddg_input_seen[DDG_INPUT_SEEN];
+/* DAH_GPU_INPUT_FRAMES=<f>[,<f>|<a>-<b>]...: log every batch drawn on those flips,
+ * dedupe off. The dedupe records a batch once, at its first draw, so without this the
+ * frame a batch is captured at is whatever the first draw happened to be - and a bone
+ * palette is only interpretable at a frame whose animation phase is known. */
+#define DDG_INPUT_FRAMES 64
+static unsigned long ddg_input_f0[DDG_INPUT_FRAMES], ddg_input_f1[DDG_INPUT_FRAMES];
+static int ddg_input_nframes;
+
+static int ddg_input_frame_wanted(unsigned long f)
+{
+    int i;
+    for (i = 0; i < ddg_input_nframes; i++)
+        if (f >= ddg_input_f0[i] && f <= ddg_input_f1[i])
+            return 1;
+    return 0;
+}
+
+static void ddg_input_frames_parse(const char *spec)
+{
+    while (*spec && ddg_input_nframes < DDG_INPUT_FRAMES) {
+        char *end;
+        unsigned long a = strtoul(spec, &end, 10);
+        if (end == spec)
+            break;
+        spec = end;
+        if (*spec == '-') {
+            unsigned long b;
+            spec++;
+            b = strtoul(spec, &end, 10);
+            if (end == spec)
+                break;
+            spec = end;
+            ddg_input_f0[ddg_input_nframes] = a;
+            ddg_input_f1[ddg_input_nframes] = b;
+        } else {
+            ddg_input_f0[ddg_input_nframes] = a;
+            ddg_input_f1[ddg_input_nframes] = a;
+        }
+        ddg_input_nframes++;
+        if (*spec == ',')
+            spec++;
+    }
+}
+
+
+static void ddg_input_tex(const char *tag, const Nv2aTexture *t)
+{
+    const uint8_t *p;
+    unsigned k;
+    if (!t || !t->offset)
+        return;
+    p = (const uint8_t *)GUEST_PTR(t->offset);
+    fprintf(ddg_input_log, "T %s fmt=0x%02X %ux%u levels=%u pitch=%u first=", tag,
+            t->color, t->width, t->height, t->levels, t->pitch);
+    for (k = 0; k < 32; k++)
+        fprintf(ddg_input_log, "%02x", p[k]);
+    fputc('\n', ddg_input_log);
+}
+
+static void ddg_input_record(const Nv2aProgramBatch *pb)
+{
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t *v0 = (const uint8_t *)pb->inputs[0];
+    uint32_t i, k, slot, nv;
+
+    if (!ddg_input_log_state) {
+        const char *f = getenv("DAH_GPU_INPUT_LOG");
+        ddg_input_log_state = 2;
+        if (f && f[0] && (ddg_input_log = fopen(f, "w")))
+            ddg_input_log_state = 1;
+        ddg_input_all = getenv("DAH_GPU_INPUT_ALL") != NULL;
+        {
+            const char *fr = getenv("DAH_GPU_INPUT_FRAMES");
+            if (fr && fr[0])
+                ddg_input_frames_parse(fr);
+        }
+    }
+    if (ddg_input_log_state != 1)
+        return;
+    if (ddg_input_all) {
+        if (ddg_input_nframes && !ddg_input_frame_wanted(dah_gpu_flips))
+            return;
+        /* every batch, in draw order: frame, registers 28-39, first vertex position.
+         * With DAH_GPU_INPUT_FRAMES also set this is restricted to those flips - a
+         * full run at every flip is ~90 MB and buries the batches worth reading. */
+        fprintf(ddg_input_log, "A %lu %016llx", dah_gpu_flips, (unsigned long long)pb->program_hash);
+        for (i = 28; pb->constants && i < 40; i++)
+            fprintf(ddg_input_log, " %.9g,%.9g,%.9g,%.9g", pb->constants[i][0], pb->constants[i][1],
+                    pb->constants[i][2], pb->constants[i][3]);
+        fprintf(ddg_input_log, " v %a,%a,%a\n", pb->inputs[0][0][0], pb->inputs[0][0][1], pb->inputs[0][0][2]);
+        return;
+    }
+    if (!ddg_input_frame_wanted(dah_gpu_flips)) {
+        /* Not a frame we asked for: record the batch only the first time it appears. */
+        for (i = 0; i < sizeof(float) * 16 * 4; i++)
+            h = (h ^ v0[i]) * 1099511628211ull;
+        h |= 1;
+        for (slot = (uint32_t)h & (DDG_INPUT_SEEN - 1);;
+             slot = (slot + 1) & (DDG_INPUT_SEEN - 1)) {
+            if (ddg_input_seen[slot] == h)
+                return;
+            if (!ddg_input_seen[slot])
+                break;
+        }
+        ddg_input_seen[slot] = h;
+    }
+    fprintf(ddg_input_log, "B prog=%016llx inputs=%u indices=%u frame=%lu\n",
+            (unsigned long long)pb->program_hash, pb->input_count, pb->index_count, dah_gpu_flips);
+    ddg_input_tex("0", pb->base.texture);
+    ddg_input_tex("1", pb->base.texture1);
+    ddg_input_tex("2", pb->base.texture2);
+    ddg_input_tex("3", pb->base.texture3);
+    if (pb->constants) {
+        fprintf(ddg_input_log, "C");
+        for (i = 0; i < 192; i++)
+            fprintf(ddg_input_log, " %.9g,%.9g,%.9g,%.9g", pb->constants[i][0], pb->constants[i][1],
+                    pb->constants[i][2], pb->constants[i][3]);
+        fputc('\n', ddg_input_log);
+    }
+    nv = pb->input_count < 4 ? pb->input_count : 4;
+    for (i = 0; i < nv; i++) {
+        fprintf(ddg_input_log, "V %u", i);
+        for (k = 0; k < 16; k++)
+            fprintf(ddg_input_log, " %a,%a,%a,%a", pb->inputs[i][k][0], pb->inputs[i][k][1],
+                    pb->inputs[i][k][2], pb->inputs[i][k][3]);
+        fputc('\n', ddg_input_log);
+    }
+}
+
 int dah_gpu_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
 {
     SDL_GPUShader *vs;
+
+    if (ddg_input_log_state != 2 && pb->input_count)
+        ddg_input_record(pb);
 
     if (ddg_vsh_on < 0) {
         const char *e = getenv("DAH_GPU_VSH");
@@ -3038,9 +2876,19 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
     size_t bytes;
     DdgTex *slot = NULL;
     int i, fr, decode;
+    Nv2aTexture lin;
 
     if (!t || !t->width || !t->height)
         return NULL;
+    /* CONTROL1's pitch is a row pitch for linear formats only; a swizzled or
+     * compressed texture carries whatever the last linear one set (seen as 256, 512
+     * and 2560 for one texture). Taken at its word it discarded the title's own mip
+     * chain (ddg_mip_levels) and cached one copy per stale pitch. */
+    if (t->pitch && (d3d8_format_is_swizzled(t->color) || d3d8_format_dxt_block_bytes(t->color))) {
+        lin = *t;
+        lin.pitch = 0;
+        t = &lin;
+    }
     /* Surface feedback. The game renders the 3D scene into an offscreen surface
      * and then composites that surface as a texture -- measured, a 320x240
      * surface is stage 0 for more than half of all batches, and a 640x480 one is

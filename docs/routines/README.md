@@ -17,7 +17,7 @@ Any agent or person can pick a routine, claim it, do it, verify it and mark it d
 coordinating beyond the claim. This file is the procedure; the checklist files are the
 inventory.
 
-12676 routines lifted · readable C: 571 verified (readability: R1 1, R2 372, R3? 198, R3 1, from `tools/routine_grade.py --write`), 1 written, 0 claimed · game-side tiers (.text and other non-library sections): T1 3299, T2 995, T3 7028, T4 104 (generated 2026-12-09)
+12679 routines lifted · readable C: 640 verified (readability: R1 50, R2 382, R3? 234, from `tools/routine_grade.py --write`), 26 written, 8 claimed · game-side tiers (.text and other non-library sections): T1 3302, T2 995, T3 7028, T4 104 (generated 2026-12-15)
 
 ## The procedure for one routine
 
@@ -57,7 +57,8 @@ box is ticked.
         (`guest_return(bytes)`).
       - `xxx_writes(GuestRange *, int)`, declaring every guest range the routine may write
         (the harness compares and restores exactly these; return 0 if it writes nothing).
-        At most 7 ranges of 512 bytes each: return **-1** when a call would write more,
+        At most `READABLE_MAX_RANGES` (512) ranges of up to 512 bytes, 32 KB together
+        (`READABLE_SNAP_BYTES`): return **-1** when a call would write more,
         and the harness runs only the original for that call. Never declare less than
         is written for a routine that moves data in place -- it would run twice over
         the undeclared part.
@@ -88,8 +89,12 @@ box is ticked.
 - [ ] **8. Build clean.** `cmake --build build -j16` with no new warnings.
 - [ ] **9. Shadow-verify.** A headless run of a route that calls it, with
       `DAH_READABLE=shadow` (optionally `DAH_READABLE_ONLY=0xVA`), at least **300 s**
-      (see "Running a verification"). Pass: `calls` > 0 and `mismatches=0` in the last
-      `[READABLE] summary` line, and no `Warning:` lines that were not there before.
+      (see "Running a verification"). Pass: `calls` > 0 and `mismatches=0` in the
+      `[READABLE] final` line, no `[READABLE] MISMATCH` line for it, and no `Warning:`
+      lines that were not there before. Not the last `summary` line: it prints at most
+      every 30 s and only when a compared routine runs, so it can stop short of a
+      routine's last calls (a burst during a load read as 0 calls, and a mismatch after
+      it was not counted, until 2026-12-20). `timeout`'s SIGTERM prints the `final` line.
       `skipped=N` counts calls run as the original only (nested too deep, or `writes`
       returned -1); they are not in `calls`. Report it when it is not 0.
 - [ ] **10. Negative control.** Same run with `DAH_READABLE_BREAK=0xVA` for ~60 s: every
@@ -299,21 +304,139 @@ grep -c 'Warning:' $OUT/log
   to that directory.
 - `DAH_COVERAGE` writes `VA<TAB>calls` for every routine the run called; feed it to
   `tools/routine_plan.py --coverage <file>` to refresh the `route calls` column.
+- `DAH_LUA_EVAL=<loop>:<file>;...` (src/dah_lua_eval.c) runs a Lua chunk in the level's
+  script state when the route clock reaches `<loop>`: the way to reach a routine that only a
+  script call triggers (e.g. `tools/routes/lua/health_*.lua`, scheduled by
+  `tools/routes/farm_jetpack_health.eval`). Chunks are inputs like the route: commit them,
+  and use only engine binding names in them. A chunk that leaves a string or number in
+  the global `OUT` gets it printed as `[LUA-EVAL] OUT ...` (read game state back).
 - `DAH_READABLE_ONLY=0xA,0xB` restricts the harness to those routines (the others run the
   generated code).
 - Always state the window with the result ("0 mismatches, 1.2 M calls, 300 s farm route").
 
+## Capture and replay: checking in seconds (`tools/readable_check.py`)
+
+A live shadow run costs minutes and a build per attempt. For the write-check-fix loop,
+calls of the game are recorded once and replayed without it (`src/readable/replay.c`):
+
+- `DAH_READABLE=capture` on any route stores, for each enabled routine, calls 1, 2, 4, 8,
+  ... (up to `DAH_CAPTURE_CALLS`, default 24): guest RAM and the contiguous window at
+  0x80000000 (the heap; a separate mapping, not a RAM mirror) as 4 KB pages stored once
+  by content, every per-thread register, and what the live call produced.
+  `DAH_CAPTURE_VAS=0xA,...` adds up to 256 routines that have no readable version yet,
+  so a corpus can be recorded before anyone writes them.
+- `DAH_READABLE=replay` (no game: `main.c` hands over once memory and the kernel are up)
+  runs each stored call in forked processes: lifted, lifted again (must agree), readable
+  (must equal lifted), and readable with its result corrupted (must differ: the negative
+  control, always on). A call whose replay does not do what the live call did (it reads
+  host-side state: kernel objects, devices) is counted unfaithful and not used. The
+  runtime's kernel-data page (region base + 0x40000, `KeTickCount`) is never compared.
+  Replay also finds what the live shadow cannot: every word the original changes outside
+  the declared ranges, the argument area and its own frame (a callee's global, the middle
+  of a partly declared array), and a declared range inside the frame. Shadow restores
+  only declared ranges, so either one passes replay's comparison and fails live; replay
+  reports it as `VERDICT=UNDECLARED` with the address. Guest memory is a shared mapping
+  (the RAM mirrors alias it), so a child's writes show in the parent: the parent reloads
+  the entry pages before asking `writes()`.
+- `tools/readable_check.py 0xA 0xB ...` wraps both and the rest of the procedure: scope
+  (only routine files changed), build, registry row, grade (R1 fails, R2 warns), replay.
+  `--capture` records first; `--live` is the gate instead: shadow, break and on runs of
+  the whole batch, and no `Warning:` line the reference run does not print.
+
+Measured (2026-12-19, `farm_from_title`, 200 s capture): six routines (void, int, x87,
+SSE), 15-21 calls each, every call usable, 0 mismatches, every control caught, ~6 s a
+routine; 298 MB of pages. A doubled size in `lod_index` failed 4 of 20 calls. A change
+inside a band no captured call reached (the cap compared at 0.999x) passed: replay sees
+only the sampled calls, so **state stays `written` until `--live` passes**.
+
+The skill for agents doing this work: `.agents/skills/readable-c/SKILL.md`.
+
 ## What the harness compares, and what it cannot see
 
 Compared on every call: esp after return, the callee-saved registers (ebx, esi, edi, ebp),
-eax for an integer result, ST0 and the x87 stack depth for a float result, every byte of the
+eax for an integer result (only al for RET_AL, a bool whose upper bits are callee leftovers),
+ST0 and the x87 stack depth for a float result, every byte of the
 declared write ranges, and the caller's argument area on the stack. ecx, edx and the flags
 are scratch in every convention the title uses and are not compared.
 
 Not seen: a write outside the declared ranges (declare generously -- a whole struct, not the
 one field you think changes), and side effects through callees that touch memory you did not
 declare. A routine with callees must declare what its callees write too, or be verified
-after its callees are readable.
+after its callees are readable. `g_fs_base` is saved per replay case but never compared: an
+SEH-touching port (one that registers a chain frame) passes replay while corrupting the
+chain, and only the live gate shows it. And `guest_call_raw` writes its arguments at the
+current `g_esp` — a glue that builds a frame below entry esp must move `g_esp` below that
+frame before calling, or the call lands on the frame's slots (181490's saved chain read
+back the return mark).
+
+## `DAH_READABLE=trace`: routines with unported callees
+
+`shadow` cannot check a routine whose callees are not ported (it would run them twice) and
+`shadow-all` cannot isolate its copy (`g_xbox_mem_offset` is process-wide; see
+`docs/HANDOFF.md`). `trace` runs the lifted routine once while recording every **depth-1**
+call it makes (target, ecx, 8 stack args, eax, an x87 push, and the before/after bytes of
+the watched ranges), restores the ranges and the argument area, then runs the readable
+routine with `guest_call` answered from that recording: each call must match in order,
+target, ecx (skipped when the readable passes 0, a cdecl callee) and arguments, and gets
+the callee's recorded byte changes applied. At the end the watched ranges, the argument
+area, esp, the callee-saved registers and the result are compared. The game keeps the
+lifted results.
+
+```bash
+DAH_READABLE=trace DAH_READABLE_ONLY=0x50120 \
+DAH_READABLE_TRACE_SPAN="0x114,0x28:0x58,0x28/0x8:0x1E0,0xC0:0x400" \
+DAH_READABLE_TRACE_FRAME=0x40 DAH_READABLE_TRACE_DUMP=0xD8,0xE4,0x10C ...
+```
+
+- `TRACE_SPAN`: comma-separated ranges from ecx. `len` alone = ecx..ecx+len; `path:len`
+  follows pointers (`0x28/0x8:0x1E0` = `[[ecx+0x28]+0x8]`, 0x1E0 bytes). At most 24 ranges,
+  0x2000 bytes in all (frame included); anything over that, or past 24 ranges, is left out with a `Warning:`. `@ADDR` starts from an absolute address instead of ecx
+  (`@0x286768/0:0x14` = the world's first 0x14 bytes) and a final `+off` adds without
+  following (`@0x286768/0+0x303C:1`). `$N` starts from the value of stack argument N
+  (`$0:0x10` = the message a handler was given). **Declare the whole object**, not the fields you expect: the
+  movement struct was 4 bytes off for every field past +0xCC and a shadow comparing only
+  the declared (wrong) offsets passed it; the trace over the whole 0x114 caught it at once.
+- `TRACE_FRAME=n`: also replay the n bytes below esp, and the return address and 0x40
+  bytes of arguments above it (callees writing into the caller's locals or argument
+  slots through pointers: out-parameters, vectors scaled in place, `0x54680`'s `&a3`).
+  Replayed, never compared as a range; the argument area has its own comparison. The readable routine must then reproduce the original's frame layout (locals
+  at the same `esp_at_entry - k`), as `movement_thrust_step` does.
+- `TRACE_DUMP=off,...`: on a mismatch, print those dwords of range 0 at entry / lifted /
+  readable.
+- Calls the routine makes while already inside a traced routine are not traced (no
+  nesting): trace a callee on its own (`DAH_READABLE_ONLY` = just it) to count it.
+- Negative control as always: `DAH_READABLE_BREAK` flips one byte of the readable result.
+- What it found on its first day (2026-12-16): a struct 4 bytes off, two AND-for-OR
+  slips, a direct C call where the original went through the guest (not replayable), an
+  argument slot the original reuses as a local, a wrong float literal and three
+  strictness errors. Every one had passed `shadow` or `on`.
+
+## Compiled, not ported: the lifted C in wasm
+
+Since 2026-12-17 (issue 047, the user's decision) the web side can also run the lifted
+code itself: `src/recomp/gen` compiled unchanged to wasm. That is the game's code, not a
+translation, so it takes no readable C; it is checked by `tools/wasm_build.sh` and a
+capture of the live game instead (`docs/physics-step-plan.md` § "wasm"). Everything
+written by hand in TypeScript still follows this file.
+
+## Checking a TypeScript port against the game
+
+`DAH_READABLE_TRACE_LOG=<file>` (with `trace`) writes every traced call as the original
+ran it: its arguments, the watched ranges before, each depth-1 call with its result and
+byte changes, the ranges after. `web/headless/tools/jetpack-replay.ts <log>` runs the TS
+port of each routine over that, with its calls answered from the log, and holds it to the
+same comparison the C passed (`--break` is the negative control). Reads outside the logged
+ranges fall back to the XBE's read-only sections; anything else is reported, so a missing
+range shows up as an error naming the address, never as a guess.
+
+`DAH_READABLE=on` with `DAH_READABLE_LEAFLOG=<file>` records a whole cluster at its edges
+instead (the knobs are in the comment above `leaflog_init` in `registry.c`): each entry
+from the game, the ranges and a stack window, and only the calls out of the cluster.
+`jetpack-replay.ts --composed` runs the cluster composed - its routines call each other
+in TS - and reports which movement-object bytes something outside the cluster changed
+between entries. `tools/jetpack-session.ts <leaf.log> <out.json>` (all of it: `tools/record_jetpack_session.sh`) turns the same log into
+a session for a page: the bytes the cluster read and did not write, and the leaves'
+answers, checked by running the session runner (`src/jetpackSession.ts`) over it.
 
 ## Tiers
 
@@ -357,88 +480,88 @@ in `analysis/` and names we invent are fine.
 ## Starter picks
 
 Unclaimed T1/T2 routines in `.text` without a library name, that the coverage route calls,
-most direct callers first. Coverage from: `/var/tmp/dah-d24/coverage.tsv`, `/var/tmp/dah-d32/coverage.tsv`
+most direct callers first. No coverage file given: 'route calls' columns are absent.
 
 | VA | tier | insns | callers | route calls | generated |
 |---|---|---:|---:|---:|---|
-| 0x000D6480 | T2 | 6 | 66 | 14,251,365 | [recomp_0020.c:12317](../../src/recomp/gen/recomp_0020.c#L12317) |
-| 0x00139AF0 | T1 | 37 | 65 | 85,875,171 | [recomp_0031.c:10212](../../src/recomp/gen/recomp_0031.c#L10212) |
-| 0x00018A40 | T1 | 2 | 63 | 1,024 | [recomp_0001.c:5235](../../src/recomp/gen/recomp_0001.c#L5235) |
-| 0x001390A0 | T1 | 1 | 53 | 303,760 | [recomp_0031.c:7676](../../src/recomp/gen/recomp_0031.c#L7676) |
-| 0x00104710 | T1 | 5 | 53 | 241,436 | [recomp_0025.c:9750](../../src/recomp/gen/recomp_0025.c#L9750) |
-| 0x001390F0 | T1 | 1 | 51 | 73,073 | [recomp_0031.c:7782](../../src/recomp/gen/recomp_0031.c#L7782) |
-| 0x001392C0 | T1 | 2 | 42 | 55,734 | [recomp_0031.c:8321](../../src/recomp/gen/recomp_0031.c#L8321) |
-| 0x00139120 | T1 | 1 | 41 | 158,857 | [recomp_0031.c:7826](../../src/recomp/gen/recomp_0031.c#L7826) |
-| 0x0001AFD0 | T2 | 26 | 40 | 402 | [recomp_0001.c:13326](../../src/recomp/gen/recomp_0001.c#L13326) |
-| 0x000CFB60 | T2 | 20 | 33 | 248 | [recomp_0019.c:25234](../../src/recomp/gen/recomp_0019.c#L25234) |
-| 0x00190BD0 | T1 | 15 | 27 | 954,228 | [recomp_0038.c:4600](../../src/recomp/gen/recomp_0038.c#L4600) |
-| 0x000A6F60 | T1 | 2 | 25 | 49,916 | [recomp_0015.c:24968](../../src/recomp/gen/recomp_0015.c#L24968) |
-| 0x001047C0 | T1 | 5 | 23 | 138,569 | [recomp_0025.c:10113](../../src/recomp/gen/recomp_0025.c#L10113) |
-| 0x00139D50 | T1 | 27 | 19 | 101,722 | [recomp_0031.c:10928](../../src/recomp/gen/recomp_0031.c#L10928) |
-| 0x000D83E0 | T2 | 12 | 14 | 103,190 | [recomp_0020.c:16379](../../src/recomp/gen/recomp_0020.c#L16379) |
-| 0x00190AD0 | T1 | 4 | 13 | 18,426 | [recomp_0038.c:4312](../../src/recomp/gen/recomp_0038.c#L4312) |
-| 0x00104720 | T1 | 5 | 13 | 30,658 | [recomp_0025.c:9783](../../src/recomp/gen/recomp_0025.c#L9783) |
-| 0x001391D0 | T1 | 1 | 12 | 84 | [recomp_0031.c:8006](../../src/recomp/gen/recomp_0031.c#L8006) |
-| 0x00035040 | T1 | 2 | 12 | 2 | [recomp_0004.c:5605](../../src/recomp/gen/recomp_0004.c#L5605) |
-| 0x000F86E0 | T1 | 2 | 12 | 1,052 | [recomp_0024.c:3990](../../src/recomp/gen/recomp_0024.c#L3990) |
-| 0x00081800 | T1 | 3 | 12 | 45,924 | [recomp_0011.c:25376](../../src/recomp/gen/recomp_0011.c#L25376) |
-| 0x0003A3A0 | T1 | 4 | 12 | 2 | [recomp_0004.c:21742](../../src/recomp/gen/recomp_0004.c#L21742) |
-| 0x00123CC0 | T2 | 52 | 12 | 68 | [recomp_0028.c:20840](../../src/recomp/gen/recomp_0028.c#L20840) |
-| 0x0008AD10 | T2 | 24 | 11 | 47,121 | [recomp_0012.c:29571](../../src/recomp/gen/recomp_0012.c#L29571) |
-| 0x00094D00 | T2 | 29 | 11 | 204 | [recomp_0013.c:27826](../../src/recomp/gen/recomp_0013.c#L27826) |
-| 0x001342B0 | T2 | 61 | 11 | 199,523 | [recomp_0030.c:18937](../../src/recomp/gen/recomp_0030.c#L18937) |
-| 0x00136220 | T2 | 66 | 10 | 140 | [recomp_0030.c:25019](../../src/recomp/gen/recomp_0030.c#L25019) |
-| 0x0012C4D0 | T1 | 2 | 9 | 90,332 | [recomp_0029.c:22011](../../src/recomp/gen/recomp_0029.c#L22011) |
-| 0x00181040 | T1 | 2 | 9 | 200 | [recomp_0036.c:22079](../../src/recomp/gen/recomp_0036.c#L22079) |
-| 0x00111540 | T1 | 5 | 9 | 2,719,228 | [recomp_0026.c:19590](../../src/recomp/gen/recomp_0026.c#L19590) |
-| 0x000BB0A0 | T1 | 26 | 9 | 122,320 | [recomp_0017.c:22272](../../src/recomp/gen/recomp_0017.c#L22272) |
-| 0x00139470 | T2 | 6 | 9 | 166,767 | [recomp_0031.c:8763](../../src/recomp/gen/recomp_0031.c#L8763) |
-| 0x001393F0 | T2 | 7 | 9 | 37,374 | [recomp_0031.c:8611](../../src/recomp/gen/recomp_0031.c#L8611) |
-| 0x0005BDE0 | T2 | 29 | 9 | 105,940 | [recomp_0007.c:34148](../../src/recomp/gen/recomp_0007.c#L34148) |
-| 0x000809D0 | T2 | 41 | 9 | 1,208 | [recomp_0011.c:22271](../../src/recomp/gen/recomp_0011.c#L22271) |
-| 0x0001E3A0 | T1 | 6 | 8 | 412 | [recomp_0001.c:23611](../../src/recomp/gen/recomp_0001.c#L23611) |
-| 0x00197470 | T1 | 11 | 8 | 993,244 | [recomp_0039.c:4198](../../src/recomp/gen/recomp_0039.c#L4198) |
-| 0x001046E0 | T2 | 12 | 8 | 1,507 | [recomp_0025.c:9661](../../src/recomp/gen/recomp_0025.c#L9661) |
-| 0x000D0190 | T2 | 20 | 8 | 68 | [recomp_0019.c:26428](../../src/recomp/gen/recomp_0019.c#L26428) |
-| 0x000E2800 | T2 | 21 | 8 | 456 | [recomp_0022.c:5981](../../src/recomp/gen/recomp_0022.c#L5981) |
+| 0x000D6480 | T2 | 6 | 66 | ? | [recomp_0020.c:12317](../../src/recomp/gen/recomp_0020.c#L12317) |
+| 0x00139AF0 | T1 | 37 | 65 | ? | [recomp_0031.c:10212](../../src/recomp/gen/recomp_0031.c#L10212) |
+| 0x00018A40 | T1 | 2 | 63 | ? | [recomp_0001.c:5235](../../src/recomp/gen/recomp_0001.c#L5235) |
+| 0x001390A0 | T1 | 1 | 53 | ? | [recomp_0031.c:7676](../../src/recomp/gen/recomp_0031.c#L7676) |
+| 0x00104710 | T1 | 5 | 53 | ? | [recomp_0025.c:9750](../../src/recomp/gen/recomp_0025.c#L9750) |
+| 0x001390F0 | T1 | 1 | 51 | ? | [recomp_0031.c:7782](../../src/recomp/gen/recomp_0031.c#L7782) |
+| 0x001392C0 | T1 | 2 | 42 | ? | [recomp_0031.c:8321](../../src/recomp/gen/recomp_0031.c#L8321) |
+| 0x00139120 | T1 | 1 | 41 | ? | [recomp_0031.c:7826](../../src/recomp/gen/recomp_0031.c#L7826) |
+| 0x0001AFD0 | T2 | 26 | 40 | ? | [recomp_0001.c:13326](../../src/recomp/gen/recomp_0001.c#L13326) |
+| 0x000CFB60 | T2 | 20 | 33 | ? | [recomp_0019.c:25234](../../src/recomp/gen/recomp_0019.c#L25234) |
+| 0x00190BD0 | T1 | 15 | 27 | ? | [recomp_0038.c:4711](../../src/recomp/gen/recomp_0038.c#L4711) |
+| 0x000A6F60 | T1 | 2 | 25 | ? | [recomp_0015.c:24968](../../src/recomp/gen/recomp_0015.c#L24968) |
+| 0x001047C0 | T1 | 5 | 23 | ? | [recomp_0025.c:10113](../../src/recomp/gen/recomp_0025.c#L10113) |
+| 0x00139D50 | T1 | 27 | 19 | ? | [recomp_0031.c:10928](../../src/recomp/gen/recomp_0031.c#L10928) |
+| 0x000417C0 | T1 | 6 | 16 | ? | [recomp_0005.c:15013](../../src/recomp/gen/recomp_0005.c#L15013) |
+| 0x0013F82A | T1 | 10 | 15 | ? | [recomp_0032.c:15629](../../src/recomp/gen/recomp_0032.c#L15629) |
+| 0x000D83E0 | T2 | 12 | 14 | ? | [recomp_0020.c:16379](../../src/recomp/gen/recomp_0020.c#L16379) |
+| 0x00190AD0 | T1 | 4 | 13 | ? | [recomp_0038.c:4423](../../src/recomp/gen/recomp_0038.c#L4423) |
+| 0x00104720 | T1 | 5 | 13 | ? | [recomp_0025.c:9783](../../src/recomp/gen/recomp_0025.c#L9783) |
+| 0x001391D0 | T1 | 1 | 12 | ? | [recomp_0031.c:8006](../../src/recomp/gen/recomp_0031.c#L8006) |
+| 0x00035040 | T1 | 2 | 12 | ? | [recomp_0004.c:5605](../../src/recomp/gen/recomp_0004.c#L5605) |
+| 0x000F86E0 | T1 | 2 | 12 | ? | [recomp_0024.c:3990](../../src/recomp/gen/recomp_0024.c#L3990) |
+| 0x00081800 | T1 | 3 | 12 | ? | [recomp_0011.c:25376](../../src/recomp/gen/recomp_0011.c#L25376) |
+| 0x0003A3A0 | T1 | 4 | 12 | ? | [recomp_0004.c:21742](../../src/recomp/gen/recomp_0004.c#L21742) |
+| 0x000380F0 | T2 | 13 | 12 | ? | [recomp_0004.c:14715](../../src/recomp/gen/recomp_0004.c#L14715) |
+| 0x00123CC0 | T2 | 52 | 12 | ? | [recomp_0028.c:20840](../../src/recomp/gen/recomp_0028.c#L20840) |
+| 0x00097B80 | T1 | 3 | 11 | ? | [recomp_0014.c:5796](../../src/recomp/gen/recomp_0014.c#L5796) |
+| 0x00041780 | T1 | 6 | 11 | ? | [recomp_0005.c:14924](../../src/recomp/gen/recomp_0005.c#L14924) |
+| 0x0008AD10 | T2 | 24 | 11 | ? | [recomp_0012.c:29571](../../src/recomp/gen/recomp_0012.c#L29571) |
+| 0x00094D00 | T2 | 29 | 11 | ? | [recomp_0013.c:27826](../../src/recomp/gen/recomp_0013.c#L27826) |
+| 0x0009BDB0 | T2 | 40 | 11 | ? | [recomp_0014.c:18526](../../src/recomp/gen/recomp_0014.c#L18526) |
+| 0x001342B0 | T2 | 61 | 11 | ? | [recomp_0030.c:18937](../../src/recomp/gen/recomp_0030.c#L18937) |
+| 0x00136220 | T2 | 66 | 10 | ? | [recomp_0030.c:25019](../../src/recomp/gen/recomp_0030.c#L25019) |
+| 0x0012C4D0 | T1 | 2 | 9 | ? | [recomp_0029.c:22011](../../src/recomp/gen/recomp_0029.c#L22011) |
+| 0x00181040 | T1 | 2 | 9 | ? | [recomp_0036.c:22877](../../src/recomp/gen/recomp_0036.c#L22877) |
+| 0x0001AF40 | T1 | 3 | 9 | ? | [recomp_0001.c:13159](../../src/recomp/gen/recomp_0001.c#L13159) |
+| 0x00111540 | T1 | 5 | 9 | ? | [recomp_0026.c:19590](../../src/recomp/gen/recomp_0026.c#L19590) |
+| 0x000BB0A0 | T1 | 26 | 9 | ? | [recomp_0017.c:22272](../../src/recomp/gen/recomp_0017.c#L22272) |
+| 0x00139470 | T2 | 6 | 9 | ? | [recomp_0031.c:8763](../../src/recomp/gen/recomp_0031.c#L8763) |
+| 0x001393F0 | T2 | 7 | 9 | ? | [recomp_0031.c:8611](../../src/recomp/gen/recomp_0031.c#L8611) |
 
 ## Checklist files
 
-| file | range | routines | T1 | T2 | T3 | T4 | verified | route-called |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| [text-010000](text-010000.md) | .text 0x010000-0x01FFFF | 504 | 168 | 27 | 306 | 3 | 35 | 161 |
-| [text-020000](text-020000.md) | .text 0x020000-0x02FFFF | 420 | 39 | 22 | 358 | 1 | 6 | 61 |
-| [text-030000](text-030000.md) | .text 0x030000-0x03FFFF | 438 | 112 | 35 | 289 | 2 | 12 | 122 |
-| [text-040000](text-040000.md) | .text 0x040000-0x04FFFF | 378 | 130 | 17 | 231 | 0 | 22 | 119 |
-| [text-050000](text-050000.md) | .text 0x050000-0x05FFFF | 319 | 65 | 34 | 218 | 2 | 18 | 169 |
-| [text-060000](text-060000.md) | .text 0x060000-0x06FFFF | 439 | 70 | 34 | 333 | 2 | 17 | 247 |
-| [text-070000](text-070000.md) | .text 0x070000-0x07FFFF | 440 | 107 | 21 | 309 | 3 | 7 | 104 |
-| [text-080000](text-080000.md) | .text 0x080000-0x08FFFF | 414 | 116 | 32 | 263 | 3 | 21 | 209 |
-| [text-090000](text-090000.md) | .text 0x090000-0x09FFFF | 429 | 82 | 37 | 307 | 3 | 15 | 144 |
-| [text-0A0000](text-0A0000.md) | .text 0x0A0000-0x0AFFFF | 353 | 76 | 16 | 258 | 3 | 13 | 131 |
-| [text-0B0000](text-0B0000.md) | .text 0x0B0000-0x0BFFFF | 457 | 128 | 35 | 289 | 5 | 40 | 261 |
-| [text-0C0000](text-0C0000.md) | .text 0x0C0000-0x0CFFFF | 360 | 107 | 63 | 186 | 4 | 47 | 235 |
-| [text-0D0000](text-0D0000.md) | .text 0x0D0000-0x0DFFFF | 525 | 160 | 89 | 273 | 3 | 125 | 374 |
-| [text-0E0000](text-0E0000.md) | .text 0x0E0000-0x0EFFFF | 395 | 75 | 31 | 285 | 4 | 28 | 253 |
-| [text-0F0000](text-0F0000.md) | .text 0x0F0000-0x0FFFFF | 358 | 75 | 31 | 246 | 6 | 41 | 270 |
-| [text-100000](text-100000.md) | .text 0x100000-0x10FFFF | 408 | 81 | 52 | 271 | 4 | 23 | 245 |
-| [text-110000](text-110000.md) | .text 0x110000-0x11FFFF | 469 | 116 | 39 | 311 | 3 | 37 | 294 |
-| [text-120000](text-120000.md) | .text 0x120000-0x12FFFF | 448 | 132 | 49 | 266 | 1 | 22 | 167 |
-| [text-130000](text-130000.md) | .text 0x130000-0x13FFFF | 586 | 189 | 62 | 333 | 2 | 20 | 263 |
-| [text-140000](text-140000.md) | .text 0x140000-0x14FFFF | 333 | 47 | 47 | 228 | 11 | 1 | 97 |
-| [text-150000](text-150000.md) | .text 0x150000-0x15FFFF | 220 | 7 | 3 | 201 | 9 | 0 | 56 |
-| [text-160000](text-160000.md) | .text 0x160000-0x16FFFF | 250 | 43 | 37 | 161 | 9 | 12 | 73 |
-| [text-170000](text-170000.md) | .text 0x170000-0x17FFFF | 118 | 15 | 22 | 69 | 12 | 3 | 44 |
-| [text-180000](text-180000.md) | .text 0x180000-0x18FFFF | 471 | 88 | 41 | 337 | 5 | 5 | 156 |
-| [text-190000](text-190000.md) | .text 0x190000-0x19FFFF | 462 | 67 | 32 | 361 | 2 | 1 | 286 |
-| [text-1A0000](text-1A0000.md) | .text 0x1A0000-0x1AFFFF | 1423 | 995 | 87 | 339 | 2 | 0 | 219 |
-| [text-1B0000](text-1B0000.md) | .text 0x1B0000-0x1BFFFF | 9 | 9 | 0 | 0 | 0 | 0 | 0 |
-| [lib-bink](lib-bink.md) (deferred) | Bink sections (BINKYUY2 ...) | 225 | 42 | 68 | 105 | 10 | 0 | 92 |
-| [lib-d3d](lib-d3d.md) (deferred) | D3D section | 268 | 56 | 40 | 168 | 4 | 0 | 201 |
-| [lib-dsound](lib-dsound.md) (deferred) | DSOUND section | 461 | 70 | 33 | 358 | 0 | 0 | 349 |
-| [lib-xgrph](lib-xgrph.md) (deferred) | XGRPH section | 24 | 5 | 9 | 9 | 1 | 0 | 8 |
-| [lib-xmv](lib-xmv.md) (deferred) | XMV section | 71 | 13 | 15 | 36 | 7 | 0 | 0 |
-| [lib-xpp](lib-xpp.md) (deferred) | XPP section | 201 | 49 | 13 | 139 | 0 | 0 | 33 |
+| file | range | routines | T1 | T2 | T3 | T4 | verified |
+|---|---|---:|---:|---:|---:|---:|---:|
+| [text-010000](text-010000.md) | .text 0x010000-0x01FFFF | 504 | 168 | 27 | 306 | 3 | 41 |
+| [text-020000](text-020000.md) | .text 0x020000-0x02FFFF | 420 | 39 | 22 | 358 | 1 | 6 |
+| [text-030000](text-030000.md) | .text 0x030000-0x03FFFF | 438 | 112 | 35 | 289 | 2 | 13 |
+| [text-040000](text-040000.md) | .text 0x040000-0x04FFFF | 378 | 130 | 17 | 231 | 0 | 25 |
+| [text-050000](text-050000.md) | .text 0x050000-0x05FFFF | 319 | 65 | 34 | 218 | 2 | 19 |
+| [text-060000](text-060000.md) | .text 0x060000-0x06FFFF | 439 | 70 | 34 | 333 | 2 | 19 |
+| [text-070000](text-070000.md) | .text 0x070000-0x07FFFF | 440 | 107 | 21 | 309 | 3 | 7 |
+| [text-080000](text-080000.md) | .text 0x080000-0x08FFFF | 414 | 116 | 32 | 263 | 3 | 22 |
+| [text-090000](text-090000.md) | .text 0x090000-0x09FFFF | 429 | 82 | 37 | 307 | 3 | 31 |
+| [text-0A0000](text-0A0000.md) | .text 0x0A0000-0x0AFFFF | 353 | 76 | 16 | 258 | 3 | 24 |
+| [text-0B0000](text-0B0000.md) | .text 0x0B0000-0x0BFFFF | 457 | 128 | 35 | 289 | 5 | 40 |
+| [text-0C0000](text-0C0000.md) | .text 0x0C0000-0x0CFFFF | 360 | 107 | 63 | 186 | 4 | 54 |
+| [text-0D0000](text-0D0000.md) | .text 0x0D0000-0x0DFFFF | 525 | 160 | 89 | 273 | 3 | 137 |
+| [text-0E0000](text-0E0000.md) | .text 0x0E0000-0x0EFFFF | 395 | 75 | 31 | 285 | 4 | 30 |
+| [text-0F0000](text-0F0000.md) | .text 0x0F0000-0x0FFFFF | 358 | 75 | 31 | 246 | 6 | 41 |
+| [text-100000](text-100000.md) | .text 0x100000-0x10FFFF | 408 | 81 | 52 | 271 | 4 | 28 |
+| [text-110000](text-110000.md) | .text 0x110000-0x11FFFF | 469 | 116 | 39 | 311 | 3 | 37 |
+| [text-120000](text-120000.md) | .text 0x120000-0x12FFFF | 448 | 132 | 49 | 266 | 1 | 24 |
+| [text-130000](text-130000.md) | .text 0x130000-0x13FFFF | 589 | 192 | 62 | 333 | 2 | 20 |
+| [text-140000](text-140000.md) | .text 0x140000-0x14FFFF | 333 | 47 | 47 | 228 | 11 | 1 |
+| [text-150000](text-150000.md) | .text 0x150000-0x15FFFF | 220 | 7 | 3 | 201 | 9 | 0 |
+| [text-160000](text-160000.md) | .text 0x160000-0x16FFFF | 250 | 43 | 37 | 161 | 9 | 12 |
+| [text-170000](text-170000.md) | .text 0x170000-0x17FFFF | 118 | 15 | 22 | 69 | 12 | 3 |
+| [text-180000](text-180000.md) | .text 0x180000-0x18FFFF | 471 | 88 | 41 | 337 | 5 | 5 |
+| [text-190000](text-190000.md) | .text 0x190000-0x19FFFF | 462 | 67 | 32 | 361 | 2 | 1 |
+| [text-1A0000](text-1A0000.md) | .text 0x1A0000-0x1AFFFF | 1423 | 995 | 87 | 339 | 2 | 0 |
+| [text-1B0000](text-1B0000.md) | .text 0x1B0000-0x1BFFFF | 9 | 9 | 0 | 0 | 0 | 0 |
+| [lib-bink](lib-bink.md) (deferred) | Bink sections (BINKYUY2 ...) | 225 | 42 | 68 | 105 | 10 | 0 |
+| [lib-d3d](lib-d3d.md) (deferred) | D3D section | 268 | 56 | 40 | 168 | 4 | 0 |
+| [lib-dsound](lib-dsound.md) (deferred) | DSOUND section | 461 | 70 | 33 | 358 | 0 | 0 |
+| [lib-xgrph](lib-xgrph.md) (deferred) | XGRPH section | 24 | 5 | 9 | 9 | 1 | 0 |
+| [lib-xmv](lib-xmv.md) (deferred) | XMV section | 71 | 13 | 15 | 36 | 7 | 0 |
+| [lib-xpp](lib-xpp.md) (deferred) | XPP section | 201 | 49 | 13 | 139 | 0 | 0 |
 
 ## Tools
 

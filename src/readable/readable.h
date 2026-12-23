@@ -105,8 +105,20 @@ extern void (*recomp_lookup_manual(uint32_t))(void);
 
 #define GUEST_CALL_RETURN_MARK 0xCA11BAC0u   /* stands in for the return address */
 
-static inline uint32_t guest_call(uint32_t va, uint32_t ecx, uint32_t edx,
-                                  unsigned nargs, const uint32_t *args)
+/* DAH_READABLE=trace (registry.c): while a readable routine is being checked
+ * against a recording of the lifted one, its calls are answered from the recording
+ * instead of executed. Zero otherwise: one thread-local load per call. */
+extern __thread int g_readable_replay;
+uint32_t readable_replay_call(uint32_t va, uint32_t ecx, unsigned nargs, const uint32_t *args);
+/* DAH_READABLE_LEAFLOG (registry.c): while a cluster of readable routines runs, its
+ * calls out of the cluster are recorded (with their effect) for a composed replay. */
+extern __thread int g_readable_leaflog;
+uint32_t readable_leaflog_call(uint32_t va, uint32_t ecx, uint32_t edx, unsigned nargs,
+                               const uint32_t *args);
+
+/* the call itself, with no hooks */
+static inline uint32_t guest_call_raw(uint32_t va, uint32_t ecx, uint32_t edx,
+                                      unsigned nargs, const uint32_t *args)
 {
     uint32_t esp0 = g_esp;
     void (*fn)(void);
@@ -124,6 +136,51 @@ static inline uint32_t guest_call(uint32_t va, uint32_t ecx, uint32_t edx,
     fn();
     g_esp = esp0;
     return g_eax;
+}
+
+/* A true tail jump (`jmp va` with the caller's stack as it stands): the callee sees the
+ * original's own return address and argument slots, so stores it makes into those slots
+ * (scratch) land where the original's do, and its `ret N` pops for the glue, which
+ * therefore does not call guest_return. Use it only when guest_thiscall + guest_return
+ * would differ, i.e. the callee writes its argument slots. Not seen by
+ * DAH_READABLE=trace or the leaf log: a routine using it is checked by shadow and
+ * replay only. */
+static inline void guest_tail_jump(uint32_t va, uint32_t ecx)
+{
+    void (*fn)(void) = recomp_lookup_manual(va);
+    if (!fn)
+        fn = recomp_lookup(va);
+    g_ecx = ecx;
+    fn();
+}
+
+static inline uint32_t guest_call(uint32_t va, uint32_t ecx, uint32_t edx,
+                                  unsigned nargs, const uint32_t *args)
+{
+    if (g_readable_replay)
+        return readable_replay_call(va, ecx, nargs, args);
+    if (g_readable_leaflog)
+        return readable_leaflog_call(va, ecx, edx, nargs, args);
+    return guest_call_raw(va, ecx, edx, nargs, args);
+}
+
+/* A thiscall: ecx = the object and edx left exactly as the caller left it. The
+ * title's code does not set edx for a thiscall, so whatever it happens to hold is
+ * an input to the callee; this says so once instead of every readable file
+ * reaching for the register global. */
+static inline uint32_t guest_thiscall(uint32_t va, uint32_t ecx, unsigned nargs,
+                                      const uint32_t *args)
+{
+    return guest_call(va, ecx, g_edx, nargs, args);
+}
+
+/* A float moved through the x87 (fld then fstp): bit-exact, except that a
+ * signalling NaN comes out quiet. The volatile keeps the compiler from
+ * folding the round trip away. */
+static inline float x87_float_copy(float f)
+{
+    volatile double d = f;
+    return (float)d;
 }
 
 static inline double guest_pop_st0(void)
@@ -179,6 +236,32 @@ uint32_t highest_bit(uint32_t v);   /* small.c, 0x000DA190 */
 
 typedef struct { uint32_t va, len; } GuestRange;
 
+/* The most ranges a writes() function may declare for one call, and the most bytes
+ * they may cover together (shadow snapshots them into one pool: many small ranges, a
+ * word in each of 300 list members, fit as well as 64 whole 512-byte blocks). A call
+ * declaring more ranges returns -1, more bytes is refused by the harness: either way
+ * it is not compared (counted as skipped). */
+#define READABLE_MAX_RANGES 512
+#define READABLE_SNAP_BYTES (192u * 512u)   /* 96 KB: a pool free-list build
+                                              * (0x00075470's callee) covers
+                                              * 60 KB in one range */
+
+/* The bytes a set of ranges covers (what READABLE_SNAP_BYTES bounds). */
+static inline uint32_t guest_ranges_bytes(const GuestRange *r, int n)
+{
+    uint32_t total = 0;
+    for (int k = 0; k < n; k++)
+        total += r[k].len;
+    return total;
+}
+
+/* The title's shared float constants in .rdata (tools/read_va.py shows them):
+ * read them from the image, as the original does, rather than writing the literal. */
+#define GAME_FLOAT_0_VA        0x00225C20u   /* 0.0f */
+#define GAME_FLOAT_1_VA        0x00225C28u   /* 1.0f */
+#define GAME_FLOAT_HALF_VA     0x00225C3Cu   /* 0.5f */
+#define GAME_FLOAT_MINUS_1_VA  0x002262E8u   /* -1.0f */
+
 /* Declare [va, va + len) in ranges of at most 512 bytes, from out[n] on.
  * Returns the new count, or -1 when that would take more than `max`
  * ranges (or n is already -1), so calls chain. */
@@ -197,7 +280,9 @@ static inline int add_write_range(GuestRange *out, int max, int n, uint32_t va, 
     return n;
 }
 
-typedef enum { RET_INT, RET_ST0, RET_VOID } ReturnKind;
+/* RET_AL: a bool in al ("mov al, 1" / "xor al, al"); the rest of eax is
+ * whatever the callees left there, so only the low byte is compared. */
+typedef enum { RET_INT, RET_ST0, RET_VOID, RET_AL } ReturnKind;
 
 typedef struct {
     uint32_t va;                /* retail address */

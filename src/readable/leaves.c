@@ -2767,3 +2767,38 @@ int leaves_writes_broadcast_to_children(GuestRange *out, int max)
     }
     return n;
 }
+
+/* 0x001320B0: send self's float triple plus a zero as a vec4 to the object
+ * behind the global at 0x00286884 (set_vec4_e0). The original stages the four
+ * floats in its aligned frame, and the call goes below it. thiscall; ret 0; eax = the scratch address. */
+#define SET_VEC4_1320B0_VA 0x000BB6E0u
+#define VEC4_TARGET_GLOBAL 0x00286884u
+
+static uint32_t vec4_send_zero(uint32_t self, uint32_t scratch)
+{
+    const float *v = GUEST(const float, self);
+    float *s = GUEST(float, scratch);
+    const uint32_t args[1] = { scratch };
+    s[0] = v[0];
+    s[1] = v[1];
+    s[2] = v[2];
+    s[3] = 0.0f;
+    return guest_call(SET_VEC4_1320B0_VA,
+                      *GUEST(const uint32_t, *GUEST(const uint32_t, VEC4_TARGET_GLOBAL)),
+                      0, 1, args);
+}
+
+void leaves_glue_vec4_send_zero(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = ((entry - 4u) & ~0xFu) - 0x10u;
+    g_eax = vec4_send_zero(g_ecx, g_esp);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int leaves_writes_vec4_send_zero(GuestRange *out, int max)
+{
+    const uint32_t obj = *GUEST(const uint32_t, *GUEST(const uint32_t, VEC4_TARGET_GLOBAL));
+    return add_write_range(out, max, 0, obj + 0xE0u, 16u);
+}

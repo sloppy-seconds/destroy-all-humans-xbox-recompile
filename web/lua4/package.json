@@ -1,0 +1,23 @@
+{
+  "name": "lua4",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lua 4.0 (float numbers) compiled to wasm, configured and patched to behave as Destroy All Humans!' VM, behind the VM contract of docs/lua-engine-plan.md",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build:wasm": "../../tools/build_lua4_wasm.sh",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

@@ -71,6 +71,50 @@ one run each, MSAA 4 + aniso 16 + trilinear:
 At 4× the executor thread is CPU-busy ~60% of the samples; the rest is not yet
 accounted for (a wait on the GPU is the first thing to check).
 
+## Browser (WebGL2 back end, 2026-12-18)
+
+`src/dah_gpu_webgl.c` (issue 055) takes the same switches with the same meanings, read
+from the worker's environment; the page (`tools/wasm/web_pre.js`) sets `play.sh`'s
+values and `?enhance=0` leaves them all off. Query values: `?scale= ?msaa= ?aniso=
+?trilinear=`.
+
+| switch | browser |
+|---|---|
+| `DAH_GPU_RES_SCALE` | targets `w*N x h*N`; viewport and scissor scaled; positions already normalised by the guest size |
+| `DAH_GPU_MSAA` | a multisampled renderbuffer twin per target, resolved (blit) before the target is sampled or presented; capped by `GL_SAMPLES` |
+| `DAH_GPU_MIPS` | the title's chain, decoded level by level; sampler objects from the filter word (xemu's mapping) |
+| `DAH_GPU_TRILINEAR` | `glGenerateMipmap` for packed power-of-two textures, as the desktop |
+| `DAH_GPU_ANISO` | `EXT_texture_filter_anisotropic` on the sampler |
+| gamma ramp | the present pass, as the desktop (`DAH_GAMMA=0` off) |
+
+Differences, from WebGL2: no LOD bias on a sampler (the filter word's bias is
+ignored); a multisampled framebuffer cannot be blitted into, so a target that grows
+under MSAA keeps its colour (drawn in) and loses depth and stencil (logged).
+
+**Distant shimmer, fixed 2026-12-19.** The executor passes CONTROL1's pitch with every
+texture, but it is a row pitch for linear formats only: swizzled and DXT textures carry
+whatever the last linear texture set (one farm texture was seen with 256, 512 and 2560).
+The WebGL back end took a non-zero pitch to mean "linear" and made no mip chain, so with
+`DAH_GPU_TRILINEAR` on, nearly every world texture still had one level and distant
+fields crawled (reported by the user). Both back ends now drop the pitch of a swizzled
+or compressed texture at their entry (`tex_for`, `ddg_texture`); the desktop's generated
+chains were already decided by format, but its title-chain test and cache key used the
+stale pitch. After, `DAH_WEBGL_CHECK=1` logs a texture left with one level: on
+`farm_loco` to 110 s only linear formats remain (0x12, 0x1D, 0x1E: screen-sized and HUD
+images). High-frequency energy in the distant band of one farm frame, 2x: 69 -> 46
+(`?trilinear=0` -> on); the farm still at 30. Not yet seen in motion by the user;
+desktop rebuilt, not rerun.
+
+Past `play.sh` (2026-12-18): **alpha to coverage** (`DAH_GPU_A2C`, `?a2c=`, on when
+enhanced): under MSAA, an alpha-tested draw (GREATER/GEQUAL, no blending: foliage,
+fences) turns its alpha into coverage, `(a*255 - ref) / fwidth + 0.5`, so a cut-out edge
+is antialiased instead of stair-stepped; the discard at zero coverage keeps depth as the
+test left it. **FXAA and CAS** are in the present pass, ported from `dah_gpu_draw.c`:
+`?fxaa=` (0/1, off), `?cas=` (0-1, 0.4 when enhanced). Cost with all of it, the farm:
+30 flips/s, 2-8 ms drawing a flip. The frame leaves as an ImageBitmap at the target's size, so
+present needs no readback. Cost (`farm_loco`, headless Chromium on the RTX): 30.0
+flips/s, drawing ~9.6 ms a flip, against ~5 ms at 1x with the readback.
+
 ## Where the renderer was (before this plan)
 
 | fact | where |
@@ -207,10 +251,15 @@ Changes inside the game's code, which the readable C makes possible.
   render extra frames between two game steps, interpolating object transforms. That
   needs the transforms identified in the game's data first. Investigate before
   promising anything.
-- **Texture replacement packs.** Each texture already passes through our decoder on
-  upload: hash it, look for `<hash>.png` in a packs folder, and add a dump mode that
-  writes the originals for artists or upscalers. The code is simple; distributing packs
-  made from the game's art is a legal question for whoever makes them.
+- **Texture replacement packs: built for the browser (2026-12-18, issue 024).** A
+  texture's name is a hash of level 0's guest bytes with its format and size, 16 hex
+  digits. `?texdump=1` keeps every decoded texture; F4 downloads them as
+  `<name>.png` in a zip (618 by the farm). The static page's picker takes a folder of
+  `<name>.png` as a pack: decoded on the page, used instead of the game's texture at its
+  own size with a generated chain. Checked: 20 magenta test PNGs named for the farm's
+  largest textures turned sky, ground and hills magenta, the farm at 30. Not in the
+  desktop back ends yet. Packs carry art made from the player's disc; none is shipped,
+  and distributing one is a legal question for whoever makes it.
 - **Higher-resolution shadow and reflection targets** follow from Phase 2 if those
   targets are scaled with the rest. Check which targets the game sizes itself.
 

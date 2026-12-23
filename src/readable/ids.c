@@ -37,6 +37,48 @@ void ids_glue_is_one_of_five_ids(void)
     guest_return(4);
 }
 
+/* Is the id a class's own, or one of the three ids of the classes it shares with 0x0009A230's
+ * (0x1DE7E3DA, 0x3BE6820C, 0xA75FFAEB)? A method of four classes, reached through their
+ * tables; they differ in the class's own id only. */
+static bool is_own_or_shared_id(uint32_t id, uint32_t own_id)
+{
+    return id == own_id || id == 0x1DE7E3DAu || id == 0x3BE6820Cu || id == 0xA75FFAEBu;
+}
+
+static bool class_d995479a_is(uint32_t id) { return is_own_or_shared_id(id, 0xD995479Au); }   /* 0x0009A8C0 */
+static bool class_b0011e79_is(uint32_t id) { return is_own_or_shared_id(id, 0xB0011E79u); }   /* 0x000A2140 */
+static bool class_e05ff757_is(uint32_t id) { return is_own_or_shared_id(id, 0xE05FF757u); }   /* 0x000A4E60 */
+static bool class_448598fe_is(uint32_t id) { return is_own_or_shared_id(id, 0x448598FEu); }   /* 0x000A8540 */
+
+/* one argument (the id); ret 4; the answer is in al, over the id */
+void ids_glue_class_d995479a_is(void)
+{
+    uint32_t id = guest_arg(0);
+    g_eax = (id & ~0xFFu) | class_d995479a_is(id);
+    guest_return(4);
+}
+
+void ids_glue_class_b0011e79_is(void)
+{
+    uint32_t id = guest_arg(0);
+    g_eax = (id & ~0xFFu) | class_b0011e79_is(id);
+    guest_return(4);
+}
+
+void ids_glue_class_e05ff757_is(void)
+{
+    uint32_t id = guest_arg(0);
+    g_eax = (id & ~0xFFu) | class_e05ff757_is(id);
+    guest_return(4);
+}
+
+void ids_glue_class_448598fe_is(void)
+{
+    uint32_t id = guest_arg(0);
+    g_eax = (id & ~0xFFu) | class_448598fe_is(id);
+    guest_return(4);
+}
+
 /* Objects whose kind is the id of the object at +0xD8. */
 typedef struct { uint8_t unknown_0x00[0xD8]; uint32_t kind; } KindD8;     /* +0xD8: IdObject * */
 _Static_assert(offsetof(KindD8, kind) == 0xD8, "KindD8 layout");
@@ -61,6 +103,16 @@ void ids_glue_kind_d8_is_not_f1be7e52(void)
     bool ne = kind_d8_is_not_f1be7e52(o);
     g_eax = (o->kind & ~0xFFu) | ne;     /* answer in al over the object pointer */
     g_ecx = ne;                          /* residue */
+    guest_return(0);
+}
+
+/* 0x0009C330 (an ability's vtable +0xA4): the id of the state its state machine is in
+ * (the record at +0xD8). */
+static uint32_t current_state_id(const KindD8 *o) { return kind_d8(o); }
+
+void ids_glue_current_state_id(void)
+{
+    g_eax = current_state_id(GUEST(const KindD8, g_ecx));
     guest_return(0);
 }
 

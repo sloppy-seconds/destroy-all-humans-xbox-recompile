@@ -10,6 +10,9 @@
 #include "types/globals.h"
 #include "types/nodes.h"
 #include "types/objects.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <float.h>
 #include <stdbool.h>
 #include <string.h>
@@ -576,6 +579,120 @@ void geometry_glue_set_scale_2d(void)
 
 int geometry_writes_ecx_20_20(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x20u, 0x20); }
 
+/* 0x000E52C0: set the 2D scale of every render element this object draws.
+ * Its list holder (+0x08, first node at +0x0C of that) chains nodes through
+ * +0x10; each node's attached record (+0x18) is either one element array
+ * (kind 0xC) or a group of element arrays (kind 7, gated on the first group
+ * being kind 0xC — only the first is checked, kept). Every element gets
+ * set_scale_2d with the caller's scale pair. Returns 0. */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t holder; } Scale2dOwner;       /* +0x08 */
+typedef struct { uint8_t unknown_0x00[0xC]; uint32_t first; } Scale2dListHead;   /* +0x0C */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t next;               /* +0x10 */
+    uint8_t  unknown_0x14[4];
+    uint32_t attached;           /* +0x18  Scale2dAttached * */
+} Scale2dNode;
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t kind;               /* +0x10  7 = groups, 0xC = one element array */
+    uint8_t  unknown_0x14[0xC];
+    uint32_t groups;             /* +0x20  kind 7: inline Scale2dGroup *[group_count] array */
+    uint32_t elements;           /* +0x24  kind 0xC: Scale2D *[count] */
+    uint32_t count;              /* +0x28  kind 0xC */
+    uint8_t  unknown_0x2C[0xC];
+    uint32_t group_count;        /* +0x38  kind 7 */
+} Scale2dAttached;
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t kind;               /* +0x10 */
+    uint8_t  unknown_0x14[0x10];
+    uint32_t elements;           /* +0x24  Scale2D *[count] */
+    uint32_t count;              /* +0x28 */
+} Scale2dGroup;
+_Static_assert(offsetof(Scale2dNode, attached) == 0x18, "Scale2dNode layout");
+_Static_assert(offsetof(Scale2dAttached, group_count) == 0x38, "Scale2dAttached layout");
+_Static_assert(offsetof(Scale2dGroup, elements) == 0x24, "Scale2dGroup layout");
+
+static void scale_2d_walk(uint32_t self_va, uint32_t scale_va,
+                          void (*each)(uint32_t element_va, const uint32_t *scale))
+{
+    const uint32_t *scale = GUEST(const uint32_t, scale_va);
+    uint32_t node_va = GUEST(const Scale2dListHead,
+                             GUEST(const Scale2dOwner, self_va)->holder)->first;
+    while (node_va) {
+        const Scale2dNode *node = GUEST(const Scale2dNode, node_va);
+        const uint32_t att_va = node->attached;
+        if (att_va) {
+            const Scale2dAttached *a = GUEST(const Scale2dAttached, att_va);
+            if (a->kind == 7u) {
+                const uint32_t *group_vas = GUEST(const uint32_t, att_va + (uint32_t)offsetof(Scale2dAttached, groups));
+                if (GUEST(const Scale2dGroup, group_vas[0])->kind == 0xCu) {
+                    for (uint32_t i = 0; i < a->group_count; i++) {
+                        const Scale2dGroup *g = GUEST(const Scale2dGroup, group_vas[i]);
+                        const uint32_t *els = GUEST(const uint32_t, g->elements);
+                        for (uint32_t j = 0; j < g->count; j++)
+                            each(els[j], scale);
+                    }
+                }
+            } else if (a->kind == 0xCu) {
+                const uint32_t *els = GUEST(const uint32_t, a->elements);
+                for (uint32_t j = 0; j < a->count; j++)
+                    each(els[j], scale);
+            }
+        }
+        node_va = node->next;
+    }
+}
+
+static void scale_2d_set_each(uint32_t element_va, const uint32_t *scale)
+{
+    set_scale_2d(GUEST(Scale2D, element_va), scale);
+}
+
+void geometry_glue_scale_2d_apply(void)
+{
+    const uint32_t self = g_ecx;
+    scale_2d_walk(self, guest_arg(0), scale_2d_set_each);
+    g_eax = 0;                    /* both exits leave the result zero */
+    guest_return(4);
+}
+
+int geometry_writes_scale_2d_apply(GuestRange *out, int max)
+{
+    /* every byte written is the 0x20 bytes at +0x20 of an element reached
+     * from the entry state; the walk is the routine's own */
+    int n = 0;
+    const uint32_t head_va = GUEST(const Scale2dOwner, g_ecx)->holder;
+    uint32_t node_va = GUEST(const Scale2dListHead, head_va)->first;
+    while (node_va) {
+        const Scale2dNode *node = GUEST(const Scale2dNode, node_va);
+        const uint32_t att_va = node->attached;
+        if (att_va) {
+            const Scale2dAttached *a = GUEST(const Scale2dAttached, att_va);
+            if (a->kind == 7u) {
+                const uint32_t *group_vas = GUEST(const uint32_t, att_va + (uint32_t)offsetof(Scale2dAttached, groups));
+                if (GUEST(const Scale2dGroup, group_vas[0])->kind == 0xCu) {
+                    for (uint32_t i = 0; i < a->group_count && n >= 0; i++) {
+                        const Scale2dGroup *g = GUEST(const Scale2dGroup, group_vas[i]);
+                        const uint32_t *els = GUEST(const uint32_t, g->elements);
+                        for (uint32_t j = 0; j < g->count && n >= 0; j++)
+                            n = add_write_range(out, max, n, els[j] + 0x20u, 0x20);
+                    }
+                }
+            } else if (a->kind == 0xCu) {
+                const uint32_t *els = GUEST(const uint32_t, a->elements);
+                for (uint32_t j = 0; j < a->count && n >= 0; j++)
+                    n = add_write_range(out, max, n, els[j] + 0x20u, 0x20);
+            }
+        }
+        node_va = node->next;
+    }
+    if (getenv("DAH_DEBUG_SCALER"))
+        fprintf(stderr, "[SCALER] writes: ranges=%d (~%u bytes)\n", n, (unsigned)n * 32u);
+    return n;
+}
+
 /* 0x000C8260: out[k] := m times v[k] for three vectors, each a combination
  * of m's rows as in mat3_combine_rows (all four lanes, SSE single), one
  * vector at a time. */
@@ -596,6 +713,55 @@ void geometry_glue_mat3_transform3(void)
 }
 
 int geometry_writes_ecx_48(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 48); }
+
+/* 0x000C82D0: mat3_transform3 of the TRANSPOSE of the source's 3x3 part (its
+ * fourth lane, w, stays). The three source rows are copied to a local frame;
+ * the three pairs across the diagonal are swapped, the ones read back through
+ * the x87 (bit-exact, but a signalling NaN comes out quiet). */
+typedef struct { float row[3][4]; } Mat3Rows;
+
+static void mat3_transform3_transposed(float *out, const Mat34F *m, const Mat3Rows *src)
+{
+    Mat3Rows t = *src;
+    float first;
+
+    first = t.row[0][1];  t.row[0][1] = x87_float_copy(t.row[1][0]);  t.row[1][0] = first;
+    first = t.row[0][2];  t.row[0][2] = x87_float_copy(t.row[2][0]);  t.row[2][0] = first;
+    first = t.row[1][2];  t.row[1][2] = x87_float_copy(t.row[2][1]);  t.row[2][1] = first;
+    mat3_transform3(out, m, &t.row[0][0]);
+}
+
+/* out in ecx; arguments m, then the source (callee pops both). The original
+ * returns what mat3_transform3 leaves in eax (an address in its own frame):
+ * callers do not read it, so eax is left alone and the row is RET_VOID. */
+void geometry_glue_mat3_transform3_transposed(void)
+{
+    mat3_transform3_transposed(GUEST(float, g_ecx), GUEST(const Mat34F, guest_arg(0)),
+                               GUEST(const Mat3Rows, guest_arg(1)));
+    guest_return(8);
+}
+
+/* 0x000C8380: turn a 3x3 matrix (an inertia, say) into another frame: self := the rows of
+ * (rotation transposed) put through self, put through the rotation:
+ *   tmp  = mat3_transform3_transposed(self, rotation)
+ *   self = mat3_transform3(rotation, tmp)
+ * The working matrix is a local; all four lanes are carried as those two do. */
+static void mat3_change_frame(Mat34F *self, const Mat34F *rotation)
+{
+    Mat3Rows tmp, basis;
+    memcpy(&basis, rotation, sizeof basis);
+    mat3_transform3_transposed(&tmp.row[0][0], self, &basis);
+    mat3_transform3(&self->m[0][0], rotation, &tmp.row[0][0]);
+}
+
+/* thiscall, one argument (the rotation); ret 4. One caller hands eax on, so it is kept: the
+ * end of the working matrix, which is the original's 16-byte aligned frame address. */
+void geometry_glue_mat3_change_frame(void)
+{
+    mat3_change_frame(GUEST(Mat34F, g_ecx), GUEST(const Mat34F, guest_arg(0)));
+    g_eax = (g_esp - 4u) & ~15u;
+    guest_return(4);
+}
 
 /* 0x000C28D0: the inverse scale := the reciprocals of the matrix's
  * diagonal, x87. The argument slot is overwritten by field_0xEC, which is
@@ -730,6 +896,61 @@ void geometry_glue_cubic_d7cb0(void)
     double r = cubic_d7cb0(GUEST(Cubic, g_ecx), *GUEST(float, g_esp + 4u));
     guest_return(4);
     guest_return_st0(r);
+}
+
+/* 0x0005BE40: advance a tween by one step, and set its value from the eased
+ * progress.
+ *     progress = step * rate + progress                  (x87, rounded each step)
+ * While progress < 1 (a NaN counts as short of 1, as the x87 compare has it):
+ *     value = (1 - e) * from + e * to,  e = the cubic ease at progress
+ * Once progress reaches 1 the tween has ended: progress = 1 and value = from =
+ * to. Returns the new progress, which the glue leaves in the step's slot. */
+typedef struct {
+    uint32_t ease_va;       /* +0x00 the Cubic that eases the progress (0xD7CB0's object) */
+    float from;             /* +0x04 the value at progress 0; set to `to` when the tween ends */
+    float value;            /* +0x08 the value the tween produces */
+    float to;               /* +0x0C the value at progress 1 */
+    float progress;         /* +0x10 0 to 1; the raw sum is stored here before the end test */
+    float rate;             /* +0x14 progress per unit of step */
+} Tween;
+_Static_assert(offsetof(Tween, rate) == 0x14, "Tween layout");
+
+static float tween_advance(Tween *t, float step)
+{
+    float progress = (float)x87_add(x87_mul(step, t->rate), t->progress);
+    t->progress = progress;
+    if (!(progress >= CONST_225C28_F)) {
+        double e = cubic_d7cb0(GUEST(Cubic, t->ease_va), progress);
+        double a = x87_mul(x87_sub(CONST_225C28_F, e), t->from);
+        double b = x87_mul(e, t->to);
+        t->value = (float)x87_add(a, b);
+    } else {
+        t->progress = CONST_225C28_F;
+        t->value = t->to;
+        t->from = t->to;
+    }
+    return progress;
+}
+
+/* The glue keeps two residues the lifted code leaves: the step's argument slot
+ * holds the new progress, and eax holds that float's bits in its high half and
+ * the status word of the compare with 1.0 in the low half. Nothing returns in
+ * ST0 or eax, and the callers reload what they need. */
+void geometry_glue_tween_advance(void)
+{
+    uint32_t bits;
+    float progress = tween_advance(GUEST(Tween, g_ecx), *GUEST(float, g_esp + 4u));
+    memcpy(&bits, &progress, sizeof bits);
+    *GUEST(float, g_esp + 4u) = progress;
+    x87_compare(progress, CONST_225C28_F);
+    g_eax = (bits & 0xFFFF0000u) | x87_status_word();
+    guest_return(4);
+}
+
+int geometry_writes_tween_advance(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(Tween));
+    return add_write_range(out, max, n, g_esp + 4u, 4);
 }
 
 /* 0x00021380: wrap x against a bound K by a period P (0x002276E0 and
@@ -890,8 +1111,7 @@ int geometry_writes_ecx_40(GuestRange *out, int max) { return add_write_range(ou
  *     table[0] = cos(h s)            table[h] = table[0] * half
  *     table[i] = cos(i s) * D        table[n - i] = sin(i s) * D   (0 < i < h)
  * K, half and D are the constants at 0x00225C8C, 0x00225C3C, 0x00238F40.
- * Returns the last loop count; *step = s. Never called on the farm route,
- * so the shadow harness has not checked it. */
+ * Returns the last loop count; *step = s. */
 #define TWIDDLE_ANGLE_VA 0x00225C8Cu
 #define TWIDDLE_HALF_VA  0x00225C3Cu
 #define TWIDDLE_GAIN_VA  0x00238F40u
@@ -927,7 +1147,7 @@ void geometry_glue_twiddle_table(void)
     last = twiddle_table(GUEST(TwiddleOwner, g_eax), GUEST(float, g_esi), n, &s);
     if (n > 1) {                         /* residue: loop registers and the stack temps */
         if (h > 1)
-            g_edx = g_esi + 4u * (uint32_t)(n - h) - 4u;
+            g_edx = g_esi + 4u * (uint32_t)(n - h);
         g_eax = (uint32_t)last;
         GUEST_U32(g_esp - 4u) = (uint32_t)last;
         *GUEST(float, g_esp - 8u) = s;
@@ -941,7 +1161,8 @@ int geometry_writes_twiddle_table(GuestRange *out, int max)
     int k = add_write_range(out, max, 0, g_eax + 4u, 4);
     if (n <= 1)
         return k;
-    if (n > 6 * 128)
+    /* The table is n floats at g_esi; the snapshot pool bounds n*4 + 4 bytes. */
+    if ((uint32_t)n > (READABLE_SNAP_BYTES - 4u) / 4u)
         return -1;
     return add_write_range(out, max, k, g_esi, (uint32_t)n * 4u);
 }
@@ -981,11 +1202,1464 @@ void geometry_glue_max_4_8(void)
 {
     double a = GUEST(const Float04, guest_arg(0))->value;
     float b = x87_float_copy(GUEST(const Float08, g_ecx)->value);
+    uint32_t other = guest_arg(0);
     uint16_t sw;
     double m;
     *GUEST(float, g_esp + 4u) = b;       /* b goes over the argument slot first */
     m = max_4_8(a, b, &sw);
-    g_eax = (g_eax & 0xFFFF0000u) | sw;  /* residue */
+    g_eax = (other & 0xFFFF0000u) | sw;  /* residue: the argument was in eax */
     guest_return(4);
     guest_return_st0(m);
+}
+
+/* 0x000D6B40: set a placed 3x4 matrix from a point and a scale: identity rotation,
+ * the point as the translation column, the point's fourth float as all three of the
+ * extra scale floats after the matrix. Returns the point's x (bits). */
+typedef struct {
+    Mat34Bits rot;               /* +0x00: rows of four, column 3 is the translation */
+    uint32_t  scale[3];          /* +0x30 */
+} PlacedMatrix;
+typedef struct { uint32_t pos[3]; uint32_t scale; } PointScale;
+
+static uint32_t placed_matrix_set(PlacedMatrix *pm, const PointScale *src)
+{
+    uint32_t s = src->scale;
+    for (int i = 0; i < 3; i++)
+        pm->scale[i] = s;
+    mat34_set_rotation_identity(&pm->rot);
+    for (int r = 0; r < 3; r++)
+        pm->rot.m[r][3] = src->pos[r];
+    return src->pos[0];
+}
+
+void geometry_glue_placed_matrix_set(void)
+{
+    g_eax = placed_matrix_set(GUEST(PlacedMatrix, g_ecx), GUEST(const PointScale, guest_arg(0)));
+    guest_return(4);
+}
+
+int geometry_writes_placed_matrix(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(PlacedMatrix)); }
+
+/* 0x0005BDE0: store a new value into a smoothed value. When asked to track change
+ * and the new value differs from the old by more than the threshold at 0x0022A628
+ * (x87: the difference rounded to a float, then its magnitude; a NaN counts as
+ * no change), the old second field becomes the first and the age restarts at 0.
+ * The value is stored in every case. */
+#define CHANGE_EPSILON_VA 0x0022A628u
+
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t earlier;       /* +0x04 */
+    uint32_t latest;        /* +0x08 */
+    float    value;         /* +0x0C */
+    uint32_t age;           /* +0x10 */
+} SmoothedValue;
+_Static_assert(offsetof(SmoothedValue, value) == 0x0C, "SmoothedValue layout");
+_Static_assert(offsetof(SmoothedValue, age) == 0x10, "SmoothedValue layout");
+
+typedef enum { VALUE_STORED, VALUE_STORED_SMALL_CHANGE, VALUE_STORED_BIG_CHANGE } ValueStore;
+
+static ValueStore smoothed_value_set(SmoothedValue *s, float new_value, bool track_change)
+{
+    ValueStore result = VALUE_STORED;
+    if (track_change) {
+        float diff = (float)x87_sub(s->value, new_value);
+        if (x87_compare(fabsf(diff), *GUEST(const float, CHANGE_EPSILON_VA)) & (X87_C0 | X87_C3)) {
+            result = VALUE_STORED_SMALL_CHANGE;
+        } else {
+            s->earlier = s->latest;
+            s->age = 0;
+            result = VALUE_STORED_BIG_CHANGE;
+        }
+    }
+    s->value = new_value;
+    return result;
+}
+
+void geometry_glue_smoothed_value_set(void)
+{
+    SmoothedValue *s = GUEST(SmoothedValue, g_ecx);
+    uint32_t value_bits = guest_arg(0);
+    switch (smoothed_value_set(s, *GUEST(float, g_esp + 4u), (uint8_t)guest_arg(1) != 0)) {
+    case VALUE_STORED:              g_eax &= ~0xFFu; break;          /* only al was loaded (0) */
+    case VALUE_STORED_SMALL_CHANGE: g_eax = value_bits; break;       /* the last load */
+    case VALUE_STORED_BIG_CHANGE:   g_eax = s->latest; break;
+    }
+    guest_return(8);
+}
+
+int geometry_writes_smoothed_value_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SmoothedValue, earlier),
+                           (uint32_t)(sizeof(SmoothedValue) - offsetof(SmoothedValue, earlier)));
+}
+
+/* 0x000D7430: set up an oriented box from an orientation, a centre and a size. The
+ * rotation (the matrix of the orientation, 0x000D7990, not readable yet) fills the
+ * first three floats of each of three rows; the centre's components are copied into
+ * each row's fourth word, and the half extents are the size times 0.5 (SSE single). */
+#define ROTATION_FROM_QUAT_VA 0x000D7990u
+
+typedef struct {
+    float    rotation[3];
+    uint32_t centre;            /* one component of the centre, as bits */
+} OrientedBoxRow;
+typedef struct {
+    OrientedBoxRow row[3];      /* +0x00 */
+    float    half_extent[3];    /* +0x30 */
+} OrientedBox;
+_Static_assert(offsetof(OrientedBox, half_extent) == 0x30, "OrientedBox layout");
+
+static void oriented_box_set(OrientedBox *box, uint32_t box_va, uint32_t orientation_va,
+                             const uint32_t centre[3], const float size[3])
+{
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    guest_call(ROTATION_FROM_QUAT_VA, box_va, orientation_va, 0, NULL);
+    for (int i = 0; i < 3; i++)
+        box->half_extent[i] = size[i] * half;
+    for (int i = 0; i < 3; i++)
+        box->row[i].centre = centre[i];
+}
+
+/* thiscall, arguments (orientation, centre, size); eax ends as this */
+void geometry_glue_oriented_box_set(void)
+{
+    uint32_t box = g_ecx;
+    oriented_box_set(GUEST(OrientedBox, box), box, guest_arg(0), GUEST(const uint32_t, guest_arg(1)),
+                     GUEST(const float, guest_arg(2)));
+    g_eax = box;
+    guest_return(12);
+}
+
+int geometry_writes_oriented_box_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(OrientedBox));
+}
+
+/* 0x0011CDD0: place every item of a list at a point: the holder keeps the point
+ * (a float4: position and scale) at +0x0C, and walks its list (head +0x1C, the
+ * walk's cursor kept at +0x20 as the original does, re-read after each item, so an
+ * item's call may move it). Each node is {item, next}; an item's target (+0x14) is
+ * given the point at +0x44 and then has its placed matrix at +0x54 set from it
+ * (0x0011EFB0, not readable yet, which goes on to placed_matrix_set). Items that
+ * are 0 are skipped. Ends with the cursor 0. */
+#define ITEM_PLACE_VA 0x0011EFB0u
+
+typedef struct { uint32_t item_va; uint32_t next_va; } ListNode;
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t point[4];           /* +0x0C  float4 as bits */
+    uint32_t list_head_va;       /* +0x1C */
+    uint32_t cursor_va;          /* +0x20 */
+} PlacementHolder;
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t target_va; } PlaceableItem;
+typedef struct { uint8_t unknown_0x00[0x44]; uint32_t point[4]; PlacedMatrix matrix; } PlaceableTarget;
+_Static_assert(offsetof(PlacementHolder, list_head_va) == 0x1C, "PlacementHolder layout");
+_Static_assert(offsetof(PlaceableItem, target_va) == 0x14, "PlaceableItem layout");
+_Static_assert(offsetof(PlaceableTarget, matrix) == 0x54, "PlaceableTarget layout");
+
+static void place_list_items(PlacementHolder *h, const uint32_t point[4], uint32_t point_va)
+{
+    uint32_t node_va;
+    memcpy(h->point, point, sizeof h->point);
+    node_va = h->list_head_va;
+    h->cursor_va = node_va;
+    while (node_va) {
+        uint32_t item_va = GUEST(const ListNode, node_va)->item_va;
+        if (item_va)
+            guest_thiscall(ITEM_PLACE_VA, item_va, 1, &point_va);
+        node_va = GUEST(const ListNode, h->cursor_va)->next_va;
+        h->cursor_va = node_va;
+    }
+}
+
+void geometry_glue_place_list_items(void)
+{
+    uint32_t point_va = guest_arg(0);
+    place_list_items(GUEST(PlacementHolder, g_ecx), GUEST(const uint32_t, point_va), point_va);
+    g_eax = 0;                           /* the last node's next pointer */
+    guest_return(4);
+}
+
+/* the holder's point and cursor, and each item's target from its point on */
+int geometry_writes_place_list_items(GuestRange *out, int max)
+{
+    const PlacementHolder *h = GUEST(const PlacementHolder, g_ecx);
+    uint32_t node_va = h->list_head_va;
+    int n = add_write_range(out, max, 0, g_ecx + offsetof(PlacementHolder, point),
+                            sizeof(PlacementHolder) - offsetof(PlacementHolder, point));
+    for (int steps = 0; node_va && n >= 0 && steps < READABLE_MAX_RANGES; steps++) {
+        uint32_t item_va = GUEST(const ListNode, node_va)->item_va;
+        if (item_va)
+            n = add_write_range(out, max, n,
+                                GUEST(const PlaceableItem, item_va)->target_va + offsetof(PlaceableTarget, point),
+                                sizeof(PlaceableTarget) - offsetof(PlaceableTarget, point));
+        node_va = GUEST(const ListNode, node_va)->next_va;
+    }
+    return node_va ? -1 : n;
+}
+
+/* 0x0011EFB0: place an item at a point (position and scale): its target keeps the point and
+ * has its placed matrix set from it. Returns the point's x (bits). */
+static uint32_t item_place(const PlaceableItem *item, const uint32_t point[4])
+{
+    PlaceableTarget *target = GUEST(PlaceableTarget, item->target_va);
+    for (int i = 0; i < 4; i++)
+        target->point[i] = point[i];
+    return placed_matrix_set(&target->matrix, (const PointScale *)point);
+}
+
+/* thiscall, (pointer to the point); ret 4 (placed_matrix_set's, reached by a tail jump with
+ * the same argument); eax = the point's x */
+void geometry_glue_item_place(void)
+{
+    g_eax = item_place(GUEST(const PlaceableItem, g_ecx), GUEST(const uint32_t, guest_arg(0)));
+    guest_return(4);
+}
+
+int geometry_writes_item_place(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0,
+                           GUEST(const PlaceableItem, g_ecx)->target_va + (uint32_t)offsetof(PlaceableTarget, point),
+                           sizeof(PlaceableTarget) - offsetof(PlaceableTarget, point));
+}
+
+/* 0x000E79F0: start a placeable target: store its byte setting (what it selects is not known)
+ * and place it at the origin with scale 2.0 (0x00226194). Returns the point's x (bits), 0. */
+#define START_SCALE_VA 0x00226194u   /* 2.0f */
+
+typedef struct {
+    PlaceableTarget target;
+    uint8_t unknown_0x90[0x0F];
+    uint8_t setting;             /* +0x9F */
+} PlaceableStart;
+_Static_assert(offsetof(PlaceableStart, setting) == 0x9F, "PlaceableStart layout");
+
+static uint32_t placeable_start(PlaceableStart *o, uint8_t setting)
+{
+    uint32_t *point = o->target.point;
+    o->setting = setting;
+    point[0] = 0;
+    point[1] = 0;
+    point[2] = 0;
+    point[3] = GUEST_U32(START_SCALE_VA);
+    return placed_matrix_set(&o->target.matrix, (const PointScale *)point);
+}
+
+/* thiscall, (the setting, a byte); ret 4; eax = 0. The original reuses the argument's slot for
+ * the point's address, the argument of its tail jump to placed_matrix_set. */
+void geometry_glue_placeable_start(void)
+{
+    uint32_t self = g_ecx;
+    uint8_t setting = (uint8_t)guest_arg(0);
+    g_eax = placeable_start(GUEST(PlaceableStart, self), setting);
+    GUEST_U32(g_esp + 4u) = self + (uint32_t)offsetof(PlaceableTarget, point);
+    guest_return(4);
+}
+
+int geometry_writes_placeable_start(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlaceableTarget, point),
+                            sizeof(PlaceableTarget) - offsetof(PlaceableTarget, point));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlaceableStart, setting), sizeof(uint8_t));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+}
+
+/* 0x000B7950: construct a bounds object (vtable 0x00230EE0): two 16-byte vectors
+ * copied from the first two arguments, and the third argument stored at +0x0C and
+ * over the fourth lane of both vectors (the copy comes first, so it wins). Returns
+ * the object. */
+#define BOUNDS_VTABLE_VA 0x00230EE0u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint8_t  unknown_0x04[2];
+    uint16_t field_0x06;         /* set to 1 */
+    uint32_t field_0x08;         /* cleared */
+    uint32_t extra;              /* +0x0C  the third argument */
+    Vec4Bits first;              /* +0x10  lane 3 = the third argument */
+    Vec4Bits second;             /* +0x20  lane 3 = the third argument */
+} BoundsObject;
+_Static_assert(offsetof(BoundsObject, extra) == 0x0C, "BoundsObject layout");
+_Static_assert(offsetof(BoundsObject, first) == 0x10, "BoundsObject layout");
+_Static_assert(offsetof(BoundsObject, second) == 0x20, "BoundsObject layout");
+_Static_assert(sizeof(BoundsObject) == 0x30, "BoundsObject size");
+
+static void bounds_object_init(BoundsObject *o, const Vec4Bits *first, const Vec4Bits *second, uint32_t extra)
+{
+    o->extra = extra;
+    o->field_0x06 = 1;
+    o->field_0x08 = 0;
+    o->vtable = BOUNDS_VTABLE_VA;
+    o->first = *first;
+    o->second = *second;
+    o->first.v[3] = extra;
+    o->second.v[3] = extra;
+}
+
+/* thiscall, (&first, &second, extra); eax = this */
+void geometry_glue_bounds_object_init(void)
+{
+    bounds_object_init(GUEST(BoundsObject, g_ecx), GUEST(const Vec4Bits, guest_arg(0)),
+                       GUEST(const Vec4Bits, guest_arg(1)), guest_arg(2));
+    g_eax = g_ecx;
+    guest_return(12);
+}
+
+int geometry_writes_bounds_object_init(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(BoundsObject));
+}
+
+/* 0x000D6BC0: the eight corners of an oriented box (the box oriented_box_set builds, seen
+ * here with its matrix as floats). The object is a 3x4 matrix (rotation
+ * and the centre in the fourth column) followed by the half extents (+0x30): corner i is
+ *     out[i] = M^T (sx hx, sy hy, sz hz) + centre
+ * with the signs in the order below (a negated extent is 0 - h, so a zero stays +0). The
+ * centre is read once at the start, the extents again for every corner (kept). */
+#define BOX_CORNERS 8
+
+typedef struct {
+    Mat34F matrix;               /* +0x00  rotation; column 3 is the centre */
+    float  half_extent[3];       /* +0x30 */
+} BoxWithMatrix;
+_Static_assert(offsetof(BoxWithMatrix, half_extent) == 0x30, "BoxWithMatrix layout");
+
+typedef struct { float v[3]; } BoxCorner;
+
+static void oriented_box_corners(const BoxWithMatrix *box, BoxCorner *out)
+{
+    static const int8_t signs[BOX_CORNERS][3] = {
+        {  1,  1,  1 }, {  1,  1, -1 }, { -1,  1, -1 }, { -1,  1,  1 },
+        {  1, -1,  1 }, {  1, -1, -1 }, { -1, -1, -1 }, { -1, -1,  1 },
+    };
+    const float centre[3] = { box->matrix.m[0][3], box->matrix.m[1][3], box->matrix.m[2][3] };
+
+    for (int i = 0; i < BOX_CORNERS; i++) {
+        float extent[3];
+        for (int k = 0; k < 3; k++)
+            extent[k] = signs[i][k] > 0 ? box->half_extent[k] : 0.0f - box->half_extent[k];
+        mat3_transpose_mul(out[i].v, &box->matrix, extent);
+    }
+    for (int i = 0; i < BOX_CORNERS; i++) {          /* vec3_add_to(corner, centre) */
+        out[i].v[0] = out[i].v[0] + centre[0];
+        out[i].v[1] = centre[1] + out[i].v[1];
+        out[i].v[2] = centre[2] + out[i].v[2];
+    }
+}
+
+/* thiscall, one argument (the 8 corners, 3 floats each); the result register is the box */
+void geometry_glue_oriented_box_corners(void)
+{
+    uint32_t self = g_ecx;
+    oriented_box_corners(GUEST(const BoxWithMatrix, self), GUEST(BoxCorner, guest_arg(0)));
+    g_eax = self;
+    guest_return(4);
+}
+
+int geometry_writes_oriented_box_corners(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), BOX_CORNERS * sizeof(BoxCorner));
+}
+
+/* 0x000F8040: pick the spheres of a source list that touch a region and keep the first three
+ * in `found`. Each source record is a sphere (centre, radius) and 8 more bytes; a record is
+ * kept when it is within reach of the query sphere --
+ *   reach = query.radius + record.radius (as a float, written to the caller's second
+ *           argument slot every time (kept))
+ *   |record.centre - query.centre|^2 < reach * reach      (x87, single precision)
+ * and its centre passes the region test (0x000D7040, on the region the caller passes).
+ * A kept record goes to the next free slot of `found`; once three are held each new one
+ * replaces the third. */
+#define SPHERE_REGION_TEST_VA 0x000D7040u    /* ecx = sphere, edx = region: al */
+#define VEC3_SUB_OP_VA        0x000D4820u    /* ecx = out, edx = a, (b): out = a - b */
+#define VEC3_LENGTH_SQ_OP_VA  0x000D4EA0u    /* ecx = vector: |v|^2 in ST0 */
+#define SPHERE_SOURCE_MAX 64
+
+typedef struct {
+    float    centre[3];          /* +0x00 */
+    float    radius;             /* +0x0C */
+    uint32_t unknown_0x10, unknown_0x14;
+} SphereRecord;
+typedef struct {
+    SphereRecord records[SPHERE_SOURCE_MAX];
+    int32_t      count;          /* +0x600 */
+} SphereSource;
+typedef struct {
+    SphereRecord records[3];
+    int32_t      count;          /* +0x48 */
+} SphereFound;
+_Static_assert(sizeof(SphereRecord) == 0x18, "SphereRecord layout");
+_Static_assert(offsetof(SphereSource, count) == 0x600, "SphereSource layout");
+_Static_assert(offsetof(SphereFound, count) == 0x48, "SphereFound layout");
+
+static void spheres_touching_region(uint32_t query_va, uint32_t region_va, uint32_t source_va,
+                                    SphereFound *found, uint32_t reach_slot_va, uint32_t offset_va)
+{
+    const SphereSource *source = GUEST(const SphereSource, source_va);
+    const float query_radius = GUEST(const SphereRecord, query_va)->radius;
+    uint32_t *reach_slot = GUEST(uint32_t, reach_slot_va);
+
+    for (int32_t i = 0; i < source->count; i++) {
+        uint32_t record_va = source_va + (uint32_t)i * (uint32_t)sizeof(SphereRecord);
+        const SphereRecord *record = &source->records[i];
+        float reach = (float)x87_add(query_radius, record->radius);
+        double distance_sq, reach_sq;
+        uint32_t arg = query_va;
+
+        memcpy(reach_slot, &reach, sizeof reach);
+        guest_call(VEC3_SUB_OP_VA, offset_va, record_va, 1, &arg);           /* record.centre - query.centre */
+        guest_call(VEC3_LENGTH_SQ_OP_VA, offset_va, record_va, 0, NULL);
+        distance_sq = guest_pop_st0();
+        memcpy(&reach, reach_slot, sizeof reach);
+        reach_sq = x87_mul(reach, reach);
+        if (!(reach_sq > distance_sq))
+            continue;
+        if ((guest_call(SPHERE_REGION_TEST_VA, record_va, region_va, 0, NULL) & 0xFFu) == 0)
+            continue;
+        if (found->count < 3)                    /* signed compare: the slot after the last held... */
+            found->records[found->count++] = *record;
+        else
+            found->records[found->count - 1] = *record;     /* ...else the last one (the third, at 3) */
+    }
+}
+
+/* custom convention: ecx = the query sphere, edx = the region, stack (source list, found);
+ * ret 8. The original's result register is residue (callers ignore it): left alone.
+ * The offset vector is a local of the original's frame, and its frame sits 0x24 below the
+ * entry stack pointer when it calls out. */
+void geometry_glue_spheres_touching_region(void)
+{
+    uint32_t entry = g_esp, query = g_ecx, region = g_edx;
+    uint32_t source = guest_arg(0), found = guest_arg(1);
+
+    g_esp = entry - 0x24u;
+    spheres_touching_region(query, region, source, GUEST(SphereFound, found), entry + 8u, entry - 0xCu);
+    g_esp = entry;
+    guest_return(8);
+}
+
+int geometry_writes_spheres_touching_region(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_esp + 8u, sizeof(uint32_t));
+    return add_write_range(out, max, n, guest_arg(1), sizeof(SphereFound));
+}
+
+/* 0x000D7040: does a sphere touch an oriented box (the box of oriented_box_set)? The sphere's
+ * centre, relative to the box centre, is taken onto the box's three axes (row k of the
+ * rotation dotted with it, summed z, then y, then x); on each axis the part of that distance
+ * beyond the half extent, if any, is squared and added up, and the sphere touches when the
+ * total never exceeds radius * radius (checked after every axis, so it stops at the first
+ * axis that goes over). All single precision. Returns true or false (al). */
+typedef struct { float centre[3]; float radius; } QuerySphere;
+
+enum { BOX_AXES = 3 };
+
+static float bits_as_float(uint32_t bits)
+{
+    float f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+static bool sphere_touches_oriented_box(const QuerySphere *sphere, const OrientedBox *box)
+{
+    float rel[BOX_AXES], local[BOX_AXES];
+    float radius_sq = sphere->radius * sphere->radius;
+    float excess_sq = 0.0f;
+
+    for (int i = 0; i < BOX_AXES; i++)
+        rel[i] = sphere->centre[i] - bits_as_float(box->row[i].centre);
+    for (int k = 0; k < BOX_AXES; k++)
+        local[k] = (box->row[k].rotation[2] * rel[2] + box->row[k].rotation[1] * rel[1])
+                   + box->row[k].rotation[0] * rel[0];
+    for (int k = 0; k < BOX_AXES; k++) {
+        float extent = box->half_extent[k];
+        if ((0.0f - extent) > local[k])
+            excess_sq = (local[k] + extent) * (local[k] + extent) + excess_sq;
+        else if (local[k] > extent)
+            excess_sq = (local[k] - extent) * (local[k] - extent) + excess_sq;
+        if (excess_sq > radius_sq)
+            return false;
+    }
+    return true;
+}
+
+/* custom convention: ecx = the sphere, edx = the box; ret; the result is in al (the rest of
+ * eax is the original's residue, not read by the caller) */
+void geometry_glue_sphere_touches_oriented_box(void)
+{
+    bool touches = sphere_touches_oriented_box(GUEST(const QuerySphere, g_ecx), GUEST(const OrientedBox, g_edx));
+    g_eax = (g_eax & ~0xFFu) | (touches ? 1u : 0u);
+    guest_return(0);
+}
+
+/* 0x000F4700: spread the two diagonals of a four-cornered shape (corners 0-2 and 1-3, x and y
+ * only) about their midpoints. With h = 0.5, t = argument + 1.0 and k = the constant at
+ * 0x002279D0 (single precision throughout):
+ *   first diagonal   d = (corner2 - corner0) * h,  m = corner0 + d
+ *     corner0 = (m.x - d.x * t - d.y * k,  m.y - d.y * t + d.x * k)
+ *     corner2 = (m.x + d.x * t - d.y * k,  d.x * k + m.y + d.y * t)
+ *   second diagonal  e = (corner3 - corner1) * h,  n = corner1 + e
+ *     corner1 = n - e * t,   corner3 = n + e * t
+ * Returns the shape (the pointer argument). */
+#define SPREAD_SPIN_VA 0x002279D0u
+
+typedef struct { float x, y, z, w; } SpreadCorner;
+typedef struct { SpreadCorner corner[4]; } SpreadShape;
+
+static void spread_diagonals(SpreadShape *shape, float t_arg)
+{
+    const float h = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    const float k = *GUEST(const float, SPREAD_SPIN_VA);
+    const float t = t_arg + one;
+    SpreadCorner *c = shape->corner;
+
+    float dx = (c[2].x - c[0].x) * h, dy = (c[2].y - c[0].y) * h;
+    float mx = c[0].x + dx, my = c[0].y + dy;
+    float dx_k = dx * k, dx_t = dx * t, dy_k = dy * k;
+    float dy_t = dy * t;
+    float ex = (c[3].x - c[1].x) * h, ey = (c[3].y - c[1].y) * h;
+    float nx = c[1].x + ex, ny = c[1].y + ey;
+    float ex_t = ex * t, ey_t = ey * t;
+
+    c[0].x = (mx - dx_t) - dy_k;
+    c[0].y = (my - dy_t) + dx_k;
+    c[2].x = (mx + dx_t) - dy_k;
+    c[2].y = (dx_k + my) + dy_t;
+    c[1].x = nx - ex_t;
+    c[3].x = nx + ex_t;
+    c[1].y = ny - ey_t;
+    c[3].y = ny + ey_t;
+}
+
+/* stdcall, (shape, t as a float by value); ret 8; eax = the shape */
+void geometry_glue_spread_diagonals(void)
+{
+    uint32_t shape = guest_arg(0), t_bits = guest_arg(1);
+    float t;
+    memcpy(&t, &t_bits, sizeof t);
+    spread_diagonals(GUEST(SpreadShape, shape), t);
+    g_eax = shape;
+    guest_return(8);
+}
+
+int geometry_writes_spread_diagonals(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(SpreadShape));
+}
+
+/* ---- the pivot: a control with a body that is swung to match its angle ---- */
+
+/* 0x001317E0: store the new angle and lay out the body's four-lane frame at +0x20 from it.
+ * With w = (0.01 * old angle) * 0.5 (the old angle, read before the store) and a = the new
+ * angle, by the kind byte:
+ *     kind 1:   (-w,  a * 0.5, -w)
+ *     kind 2:   (a * 0.5, -w, -w)
+ *     else:     (-w, -w, a)
+ * where -w is 0 - w. The fourth lane is the body's word at +0x0C, copied as it is. The
+ * original first stores another layout (w with a * -0.5, or w and 0) and overwrites it at
+ * once; only the last is written here. Returns the body (0 when there is no pivot body). */
+#define PIVOT_SPAN_SCALE_VA  0x002594F4u   /* 0.01f (a game global) */
+enum { PIVOT_KIND_1 = 1, PIVOT_KIND_2 = 2 };
+
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t word_0x0C;          /* +0x0C */
+    uint8_t  unknown_0x10[0x10];
+    float    frame[3];           /* +0x20 */
+    uint32_t frame_word;         /* +0x2C  a copy of word_0x0C */
+} PivotBody;
+_Static_assert(offsetof(PivotBody, frame) == 0x20 && offsetof(PivotBody, frame_word) == 0x2C, "PivotBody layout");
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t body; } PivotLink;   /* +0x0C */
+typedef struct {
+    uint8_t  unknown_0x00[0x24];
+    uint32_t link;               /* +0x24  a PivotLink, or 0 */
+    uint8_t  unknown_0x28[0x34];
+    float    body_angle;         /* +0x5C  (set by 0x00131540) */
+    float    angle;              /* +0x60 */
+    uint8_t  kind;               /* +0x64 */
+} Pivot;
+_Static_assert(offsetof(Pivot, link) == 0x24 && offsetof(Pivot, body_angle) == 0x5C && offsetof(Pivot, angle) == 0x60 && offsetof(Pivot, kind) == 0x64,
+               "Pivot layout");
+
+static uint32_t pivot_set_angle(Pivot *p, float angle)
+{
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    float w = (*GUEST(const float, PIVOT_SPAN_SCALE_VA) * p->angle) * half;
+    float neg_w = 0.0f - w;
+    PivotBody *body;
+
+    p->angle = angle;
+    if (!p->link)
+        return 0;
+    body = GUEST(PivotBody, GUEST(const PivotLink, p->link)->body);
+    if (p->kind == PIVOT_KIND_1) {
+        body->frame[0] = neg_w;  body->frame[1] = p->angle * half;  body->frame[2] = neg_w;
+    } else if (p->kind == PIVOT_KIND_2) {
+        body->frame[0] = p->angle * half;  body->frame[1] = neg_w;  body->frame[2] = neg_w;
+    } else {
+        body->frame[0] = neg_w;  body->frame[1] = neg_w;  body->frame[2] = p->angle;
+    }
+    body->frame_word = body->word_0x0C;
+    return GUEST(const PivotLink, p->link)->body;
+}
+
+/* thiscall, (angle as a float by value); ret 4; eax = the body, or 0 */
+void geometry_glue_pivot_set_angle(void)
+{
+    uint32_t bits = guest_arg(0);
+    float angle;
+    memcpy(&angle, &bits, sizeof angle);
+    g_eax = pivot_set_angle(GUEST(Pivot, g_ecx), angle);
+    guest_return(4);
+}
+
+static int pivot_ranges(GuestRange *out, int max, int n, uint32_t pivot, uint32_t body_from, uint32_t body_len)
+{
+    const Pivot *p = GUEST(const Pivot, pivot);
+    n = add_write_range(out, max, n, pivot + (uint32_t)offsetof(Pivot, angle), sizeof(float));
+    if (p->link)
+        n = add_write_range(out, max, n, GUEST(const PivotLink, p->link)->body + body_from, body_len);
+    return n;
+}
+
+int geometry_writes_pivot_set_angle(GuestRange *out, int max)
+{
+    return pivot_ranges(out, max, 0, g_ecx, (uint32_t)offsetof(PivotBody, frame), 16);
+}
+
+/* 0x0012B280: set a controller's targets: the angle at +0x70 and the pivot's body angle
+ * at +0x5C (0x00131540, not readable yet: it also copies it to the body's word at +0x0C),
+ * the pivot's swing (pivot_set_angle), and five more values, one each at +0x6C, +0x40,
+ * +0x44, +0x60 and +0x64. (The first angle is stored before the pivot is called.) */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t pivot;              /* +0x18  a Pivot */
+    uint8_t  unknown_0x1C[0x24];
+    float    value_0x40;         /* +0x40 */
+    float    value_0x44;         /* +0x44 */
+    uint8_t  unknown_0x48[0x18];
+    float    value_0x60;         /* +0x60 */
+    float    value_0x64;         /* +0x64 */
+    uint8_t  unknown_0x68[4];
+    float    value_0x6C;         /* +0x6C */
+    float    angle;              /* +0x70 */
+} PivotController;
+_Static_assert(offsetof(PivotController, value_0x40) == 0x40 && offsetof(PivotController, value_0x44) == 0x44,
+               "PivotController layout");
+_Static_assert(offsetof(PivotController, value_0x60) == 0x60 && offsetof(PivotController, value_0x64) == 0x64,
+               "PivotController layout");
+_Static_assert(offsetof(PivotController, value_0x6C) == 0x6C && offsetof(PivotController, angle) == 0x70,
+               "PivotController layout");
+
+#define PIVOT_SET_BODY_ANGLE_VA 0x00131540u
+
+static uint32_t pivot_controller_set(PivotController *c, const float v[7])
+{
+    uint32_t ret;
+    uint32_t angle_bits;
+    memcpy(&angle_bits, &v[0], sizeof angle_bits);
+    c->angle = v[0];
+    guest_thiscall(PIVOT_SET_BODY_ANGLE_VA, c->pivot, 1, &angle_bits);
+    ret = pivot_set_angle(GUEST(Pivot, c->pivot), v[1]);
+    c->value_0x6C = v[2];
+    c->value_0x40 = v[3];
+    c->value_0x44 = v[4];
+    c->value_0x60 = v[5];
+    c->value_0x64 = v[6];
+    return ret;
+}
+
+/* thiscall, seven floats by value; ret 0x1c; eax = what pivot_set_angle returns */
+void geometry_glue_pivot_controller_set(void)
+{
+    float v[7];
+    PivotController *c = GUEST(PivotController, g_ecx);
+    for (unsigned i = 0; i < 7; i++) {
+        uint32_t bits = guest_arg(i);
+        memcpy(&v[i], &bits, sizeof v[i]);
+    }
+    g_eax = pivot_controller_set(c, v);
+    guest_return(28);
+}
+
+int geometry_writes_pivot_controller_set(GuestRange *out, int max)
+{
+    const PivotController *c = GUEST(const PivotController, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PivotController, value_0x40),
+                            (uint32_t)(offsetof(PivotController, angle) + sizeof(float) - offsetof(PivotController, value_0x40)));
+    n = add_write_range(out, max, n, c->pivot + (uint32_t)offsetof(Pivot, body_angle), 2 * sizeof(float));
+    if (GUEST(const Pivot, c->pivot)->link)
+        n = add_write_range(out, max, n, GUEST(const PivotLink, GUEST(const Pivot, c->pivot)->link)->body
+                                          + (uint32_t)offsetof(PivotBody, word_0x0C), sizeof(uint32_t));
+    return pivot_ranges(out, max, n, c->pivot, (uint32_t)offsetof(PivotBody, frame), 16);
+}
+
+/* 0x0005BC90: move an angle toward a target by a step. The step times the rate is the
+ * progress, clamped to 0..1 (stored; NaN counts as 0). At 1 the value is the target as
+ * given. Otherwise value and target are brought into [0, 2 pi) (fmod, a negative remainder
+ * gets 2 pi added), the two arcs between them are measured -- forward (up from the value
+ * to the target, through 2 pi if need be) and back (the rest of the turn) -- and, going
+ * back by default or forward when `shortest` is set and back is not the shorter, the new
+ * value is the value moved along that arc by the progress:
+ *     forward:  value + forward * progress
+ *     back:     (1 - progress) * back + target     (the same point, kept as written)
+ * normalised into [0, 2 pi) again. The argument slots are the original's scratch (kept):
+ * the target ends holding the forward arc, the step the old value's bits and `shortest` the
+ * point before the last normalisation. */
+#define ANGLE_FMOD_VA 0x000D41B0u   /* stdcall (x, m): ST0 = x mod m */
+
+typedef struct { float value; float progress; float rate; } AngleTween;
+typedef struct { float target; float step; uint32_t shortest; } AngleTweenArgs;
+_Static_assert(offsetof(AngleTween, rate) == 8, "AngleTween layout");
+
+static uint32_t angle_bits(float f) { uint32_t u; memcpy(&u, &f, sizeof u); return u; }
+
+/* x mod 2 pi, a negative remainder brought up by 2 pi; *before = the remainder as fmod gave it */
+static double angle_wrap(uint32_t x_bits, uint32_t ecx, uint32_t edx, double *before)
+{
+    const uint32_t args[2] = { x_bits, angle_bits(*GUEST(const float, ANGLE_PERIOD_VA)) };
+    double r;
+    guest_call(ANGLE_FMOD_VA, ecx, edx, 2, args);
+    r = guest_pop_st0();
+    *before = r;
+    if ((x87_compare(r, (double)*GUEST(const float, CONST_225C20)) & (X87_C0 | X87_C2)) == X87_C0)
+        r = x87_add(r, (double)*GUEST(const float, ANGLE_PERIOD_VA));
+    return r;
+}
+
+/* The arcs from the value to the target: *forward (stored as a float) and the returned back. */
+static double angle_arcs(double target, float value, float *forward)
+{
+    const double period = (double)*GUEST(const float, ANGLE_PERIOD_VA);
+    if (target > (double)value) {
+        *forward = (float)x87_sub(target, value);
+        return x87_add(x87_sub(period, target), value);
+    }
+    *forward = (float)x87_add(x87_sub(period, value), target);
+    return x87_sub(value, target);
+}
+
+/* Returns true when the tween has arrived (progress 1); otherwise *status is the status
+ * word of the last compare. */
+static bool angle_tween_step(AngleTween *t, AngleTweenArgs *a, uint16_t *status)
+{
+    const float one = CONST_225C28_F;
+    float progress = (float)x87_mul(a->step, t->rate);
+    double target, back, remainder, moved;
+    float forward;
+    uint32_t old_bits, ecx, edx;
+
+    a->step = progress;
+    if (!(progress > *GUEST(const float, CONST_225C20)))
+        progress = *GUEST(const float, CONST_225C20);
+    else if (progress > one)
+        progress = one;
+    t->progress = progress;
+    if (progress == one) {
+        t->value = a->target;
+        return true;
+    }
+
+    old_bits = angle_bits(t->value);
+    a->step = t->value;
+    ecx = edx = old_bits;
+    t->value = (float)angle_wrap(old_bits, ecx, edx, &remainder);
+    target = angle_wrap(angle_bits(a->target), ecx, edx, &remainder);
+    back = angle_arcs(target, t->value, &forward);
+    a->target = forward;
+    if (a->shortest && back >= (double)forward) {
+        a->shortest = angle_bits((float)x87_add(x87_mul(forward, t->progress), t->value));
+        ecx = a->shortest;
+    } else {
+        a->shortest = angle_bits((float)x87_add(x87_mul(x87_sub(one, t->progress), back), target));
+        edx = a->shortest;
+    }
+    moved = angle_wrap(a->shortest, ecx, edx, &remainder);
+    x87_compare_pushed(remainder, remainder, (double)*GUEST(const float, CONST_225C20), status);
+    t->value = (float)moved;
+    return false;
+}
+
+void geometry_glue_angle_tween_step(void)
+{
+    uint16_t status = 0;
+    AngleTweenArgs *args = GUEST(AngleTweenArgs, g_esp + 4u);
+    if (angle_tween_step(GUEST(AngleTween, g_ecx), args, &status))
+        g_eax = angle_bits(args->target);
+    else
+        g_eax = (g_eax & 0xFFFF0000u) | status;
+    guest_return(12);
+}
+
+int geometry_writes_angle_tween_step(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 2u * sizeof(float));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(AngleTweenArgs));
+}
+
+/* 0x00035010 (a jump to 0x00032990): wrap an angle with wrap_21380 and keep the result
+ * as this object's angle. */
+#define WRAP_ANGLE_VA 0x00021380u
+
+typedef struct {
+    uint8_t unknown_0x00[0x28];
+    float   angle;              /* +0x28 */
+} AngleOwner;
+_Static_assert(offsetof(AngleOwner, angle) == 0x28, "AngleOwner layout");
+
+static void angle_owner_set_wrapped(uint32_t self, uint32_t angle_bits)
+{
+    guest_thiscall(WRAP_ANGLE_VA, self, 1, &angle_bits);
+    GUEST(AngleOwner, self)->angle = (float)guest_pop_st0();
+}
+
+/* thiscall, the angle's bits as the argument; ret 4. eax is what the wrap leaves (the
+ * argument's high half, the compare's status word below), so it is set to the argument
+ * as the original did before the wrap runs. */
+void geometry_glue_angle_owner_set_wrapped(void)
+{
+    uint32_t self = g_ecx, angle_bits = guest_arg(0);
+    g_eax = angle_bits;
+    angle_owner_set_wrapped(self, angle_bits);
+    guest_return(4);
+}
+
+int geometry_writes_angle_owner_set_wrapped(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(AngleOwner, angle), sizeof(float));
+}
+
+/* 0x0004C280: an angle offset: the value 0x0007B770 gives for this object (zero, or an
+ * arcsine-based angle of a value held by the object's +0x10 sub-object) minus the float
+ * kept at +0x1D4. x87, rounded. Returns it in ST0. */
+#define ANGLE_OF_OBJECT_VA 0x0007B770u
+
+typedef struct {
+    uint8_t unknown_0x00[0x1D4];
+    float   angle_base;         /* +0x1D4 */
+} HasAngleBase;
+_Static_assert(offsetof(HasAngleBase, angle_base) == 0x1D4, "HasAngleBase layout");
+
+static double angle_minus_base(uint32_t self)
+{
+    float base = GUEST(const HasAngleBase, self)->angle_base;
+    double angle;
+    guest_thiscall(ANGLE_OF_OBJECT_VA, self, 0, NULL);
+    angle = guest_pop_st0();
+    return x87_sub(angle, base);
+}
+
+void geometry_glue_angle_minus_base(void)
+{
+    uint32_t self = g_ecx;
+    double r = angle_minus_base(self);
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+/* 0x001A72F0: accumulate the component-wise min and max of count strided
+ * 3-float vectors into a 0x20-byte box: min at +0x00..0x08, max at
+ * +0x10..0x18, both zero-padded at +0x0C/+0x1C, both seeded with the first
+ * vector. Each component merge is an x87 compare that keeps the vector value
+ * when the box value loses or is unordered, and the original fst's the box
+ * value into the caller's first argument slot (slot_va) as scratch. The
+ * caller's eax keeps the last compare's fnstsw residue. */
+typedef struct { float min_0x00; float min_0x04; float min_0x08; uint32_t zero_0x0C;
+                 float max_0x10; float max_0x14; float max_0x18; uint32_t zero_0x1C; } MinMaxBox;
+_Static_assert(offsetof(MinMaxBox, max_0x10) == 0x10, "MinMaxBox max");
+_Static_assert(sizeof(MinMaxBox) == 0x20, "MinMaxBox size");
+
+typedef struct { float x_0x00; float y_0x04; float z_0x08; } Vec3;  /* +0x00, +0x04, +0x08 */
+_Static_assert(offsetof(Vec3, y_0x04) == 4, "Vec3 y");
+_Static_assert(offsetof(Vec3, z_0x08) == 8, "Vec3 z");
+
+/* max(x, a) by an x87 compare: a when x is below it or unordered */
+static double box_maxf(float x, float a, uint16_t *status)
+{
+    return (x87_compare_pushed(a, x, a, status) & (X87_C0 | X87_C3)) ? (double)a : (double)x;
+}
+
+/* min(x, a) by an x87 compare: x only when strictly below, a when equal or unordered */
+static double box_minf(float x, float a, uint16_t *status)
+{
+    return ((x87_compare_pushed(a, x, a, status) & (X87_C0 | X87_C2)) == X87_C0)
+               ? (double)x : (double)a;
+}
+
+static void vec3_minmax_accum(uint32_t a_va, int32_t count, uint32_t stride,
+                              uint32_t dst_va, uint32_t slot_va, uint16_t *status)
+{
+    MinMaxBox *d = GUEST(MinMaxBox, dst_va);
+    uint16_t sw = 0;
+    const Vec3 *first = GUEST(const Vec3, a_va);
+    d->min_0x00 = first->x_0x00;
+    d->min_0x04 = first->y_0x04;
+    d->min_0x08 = first->z_0x08;
+    d->zero_0x0C = 0;
+    d->max_0x10 = d->min_0x00;
+    d->max_0x14 = d->min_0x04;
+    d->max_0x18 = d->min_0x08;
+    d->zero_0x1C = d->zero_0x0C;
+    if (count <= 0)
+        return;
+    for (int32_t i = 0; i < count; i++, a_va += stride) {
+        const Vec3 *v = GUEST(const Vec3, a_va);
+        const float px = v->x_0x00;
+        const float py = v->y_0x04;
+        const float pz = v->z_0x08;
+        d->max_0x10 = (float)box_maxf(d->max_0x10, px, &sw);
+        d->max_0x14 = (float)box_maxf(d->max_0x14, py, &sw);
+        d->max_0x18 = (float)box_maxf(d->max_0x18, pz, &sw);
+        *GUEST(float, slot_va) = d->min_0x00;
+        d->min_0x00 = (float)box_minf(d->min_0x00, px, &sw);
+        *GUEST(float, slot_va) = d->min_0x04;
+        d->min_0x04 = (float)box_minf(d->min_0x04, py, &sw);
+        *GUEST(float, slot_va) = d->min_0x08;
+        d->min_0x08 = (float)box_minf(d->min_0x08, pz, &sw);
+    }
+    *status = sw;
+}
+
+void geometry_glue_vec3_minmax_accum(void)
+{
+    const uint32_t a = GUEST_U32(g_esp + 4u);
+    const int32_t count = (int32_t)GUEST_U32(g_esp + 8u);
+    const uint32_t stride = GUEST_U32(g_esp + 0xCu);
+    const uint32_t dst = GUEST_U32(g_esp + 0x10u);
+    uint16_t sw = 0;
+    vec3_minmax_accum(a, count, stride, dst, g_esp + 4u, &sw);
+    g_eax = count > 0 ? (((uint32_t)count & 0xFFFF0000u) | sw) : (uint32_t)count;
+    guest_return(0);
+}
+
+int geometry_writes_vec3_minmax(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(3), 0x20u);
+    return add_write_range(out, max, n, g_esp + 4u, 4u);  /* the fst scratch slot */
+}
+
+/* 0x001AA960: test self's three 3-vectors (floats at +0x30, +0x40 and +0x60): all of
+ * unit length, and the first two orthogonal, each strictly within an epsilon (a NaN
+ * fails). Store 1 into the caller's byte when they are, else 0. The fourth component of
+ * each vector is not summed. thiscall, 1 stack arg (byte out); ret 4; eax = the out pointer. */
+#define UO_EPS_VA   0x002287D4u
+#define UO_ONE_VA   0x00225C28u
+
+typedef struct {
+    uint8_t unknown_0x00[0x30];
+    float   a_0x30[4];
+    float   b_0x40[4];
+    uint8_t unknown_0x50[0x10];
+    float   c_0x60[4];
+} VecPair1AA960;
+_Static_assert(offsetof(VecPair1AA960, a_0x30) == 0x30, "VecPair1AA960");
+_Static_assert(offsetof(VecPair1AA960, b_0x40) == 0x40, "VecPair1AA960");
+_Static_assert(offsetof(VecPair1AA960, c_0x60) == 0x60, "VecPair1AA960");
+
+static uint32_t unit_orthogonal_check(uint32_t self, uint32_t out)
+{
+    const VecPair1AA960 *p = GUEST(const VecPair1AA960, self);
+    const float eps = *GUEST(const float, UO_EPS_VA);
+    const double one = (double)*GUEST(const float, UO_ONE_VA);
+    float dot = 0.0f, aa = 0.0f, bb = 0.0f, cc = 0.0f;
+    int i;
+    for (i = 0; i < 3; i++) {
+        const float pa = p->a_0x30[i], pb = p->b_0x40[i], pc = p->c_0x60[i];
+        dot = (pa * pb) + dot;
+        aa  = (pa * pa) + aa;
+        bb  = (pb * pb) + bb;
+        cc  = (pc * pc) + cc;
+    }
+    *GUEST(uint8_t, out) =
+        (fabs((double)dot) < (double)eps &&
+         fabs(x87_sub((double)aa, one)) < (double)eps &&
+         fabs(x87_sub((double)bb, one)) < (double)eps &&
+         fabs(x87_sub((double)cc, one)) < (double)eps) ? 1u : 0u;
+    return out;
+}
+
+void geometry_glue_unit_orthogonal_check(void)
+{
+    g_eax = unit_orthogonal_check(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int geometry_writes_unit_orthogonal_check(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), 1u);
+}
+
+/* 0x0007B900: build a 4x4 float matrix at self by gathering the four
+ * rows, each read from its own pointer argument. Returns self. */
+static uint32_t matrix_gather_rows(uint32_t self, uint32_t r0, uint32_t r1,
+                                   uint32_t r2, uint32_t r3)
+{
+    const uint32_t rows[4] = { r0, r1, r2, r3 };
+    uint32_t i, j;
+    for (i = 0; i < 4u; i++) {
+        const uint32_t src = rows[i];
+        const uint32_t dst = self + i * 0x10u;
+        for (j = 0; j < 4u; j++) {
+            const uint32_t d = dst + j * 4u, s = src + j * 4u;
+            *GUEST(uint32_t, d) = *GUEST(const uint32_t, s);
+        }
+    }
+    return self;
+}
+void geometry_glue_matrix_gather_rows(void)
+{
+    g_eax = matrix_gather_rows(g_ecx, guest_arg(0), guest_arg(1),
+                               guest_arg(2), guest_arg(3));
+    guest_return(16);
+}
+int geometry_writes_matrix_gather_rows(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, 0x40u);
+}
+
+/* 0x00034140: advance the object's facing angle by one tweened step toward a
+ * target. ecx is the object (+0x0C speed, +0x30 turn scale, +0x44 angle,
+ * +0x48 scale-out, +0x70 -> +0x1C -> +0x4D0 target angle source, +0x90 the
+ * angle tween, +0x9C..+0xB0 a per-axis offset table); the stack arg is an
+ * angle fed to the first difference call. It negates the absolute value of
+ * the target into the caller's arg slot, tweens the +0x90 angle toward it
+ * (0x0005BC90) with a rate from the difference of that target and +0x90
+ * divided by speed times a constant, then rebuilds the object's three
+ * slot vectors from sines and cosines of the old and new angles (0x000D44D0,
+ * 0x000D4420), normalizes the third (0x000D5010) and stores the planar angle
+ * of its first two components (0x000D4680) back as +0x44, with 1.0 at +0x48.
+ * Returns nothing (the lifted exit eax is residue from inside the angle
+ * call, and no caller reads it). thiscall + 1 stack arg; pops 4. */
+#define TWEEN_ANGLE_DIFF_VA   0x00013F60u   /* stack (a, b); ST0 */
+#define TWEEN_ABS_VA          0x000D41A0u   /* stack (x); ST0 */
+#define TWEEN_SIN_VA          0x000D44D0u   /* stack (x); ST0 */
+#define TWEEN_COS_VA          0x000D4420u   /* stack (x); ST0 */
+#define TWEEN_STEP_VA         0x0005BC90u   /* ecx = tween, stack (target, step, shortest) */
+#define TWEEN_NORMALIZE_VA    0x000D5010u   /* ecx = vec, in place */
+#define TWEEN_ANGLE2_VA       0x000D4680u   /* stack (x, y); ST0 */
+#define TWEEN_TWO_PI_VA       0x00225C20u   /* float */
+#define TWEEN_RATE1_VA        0x0022885Cu   /* float */
+#define TWEEN_RATE2_VA        0x002288F0u   /* float */
+
+static float call_st0_float(uint32_t va, uint32_t ecx, unsigned nargs, const uint32_t *args)
+{
+    guest_call_raw(va, ecx, 0u, nargs, args);
+    return (float)guest_pop_st0();
+}
+
+static void orient_tween_update(uint32_t self, uint32_t a0, uint32_t e4_at, uint32_t vec_at)
+{
+    const uint32_t a44_at = self + 0x44u;
+    const uint32_t a48_at = self + 0x48u;
+    const uint32_t a0c_at = self + 0x0Cu;
+    const uint32_t a30_at = self + 0x30u;
+    const uint32_t tw_at = self + 0x90u;
+    const uint32_t a9c_at = self + 0x9Cu;
+    const uint32_t aa0_at = self + 0xA0u;
+    const uint32_t aa4_at = self + 0xA4u;
+    const uint32_t aa8_at = self + 0xA8u;
+    const uint32_t aac_at = self + 0xACu;
+    const uint32_t ab0_at = self + 0xB0u;
+
+    const uint32_t p70_at = self + 0x70u;
+    const uint32_t p70 = GUEST_U32(p70_at);
+    const uint32_t first_in[2] = { a0, GUEST_U32(a44_at) };
+    const double d1 = call_st0_float(TWEEN_ANGLE_DIFF_VA, a0, 2, first_in);
+
+    const uint32_t p1c_at = p70 + 0x1Cu;
+    const uint32_t p1c = GUEST_U32(p1c_at);
+    const uint32_t v_at = p1c + 0x4D0u;
+    const uint32_t v_bits = GUEST_U32(v_at);
+    const double v = (double)(float)v_bits;
+    const double neg_v = -(double)(float)v_bits;
+    /* The original compares -v with d1 on the x87: jnp (exactly one of C0/C2,
+     * i.e. strict-less or unordered) keeps d1, otherwise -v; then compares that
+     * with v and jne (C0 or C3) stores the survivor into the caller's arg
+     * slot, leaving v when the survivor is strictly above v. */
+    const bool d1_below = !(neg_v >= d1);   /* less or unordered */
+    const double st0 = d1_below ? d1 : neg_v;
+    const uint32_t e4_bits = (st0 > v) ? v_bits : angle_bits((float)st0);
+    GUEST_U32(e4_at) = e4_bits;
+
+    const uint32_t diff_in[2] = { e4_bits, GUEST_U32(tw_at) };
+    const double d2 = call_st0_float(TWEEN_ANGLE_DIFF_VA, tw_at, 2, diff_in);
+    const float speed = *GUEST(const volatile float, a0c_at);
+    const float rate1 = *GUEST(const volatile float, TWEEN_RATE1_VA);
+    const float c0 = *GUEST(const volatile float, TWEEN_TWO_PI_VA);
+    const double a0abs = fabs(d2);
+    /* jnp after fucompp fires exactly when a0abs equals c0 (C3 alone); the
+     * original then pops the difference and runs no tween at all. */
+    if (!(a0abs == (double)c0)) {
+        const float step = (float)x87_div(x87_mul((double)speed, (double)rate1), a0abs);
+        const uint32_t tw_args[3] = { e4_bits, angle_bits(step), 1u };
+        guest_call_raw(TWEEN_STEP_VA, tw_at, 0u, 3, tw_args);
+    }
+
+    const float angle = *GUEST(const volatile float, a44_at);
+    const float scale = *GUEST(const volatile float, a30_at);
+    const float two_pi = *GUEST(const volatile float, TWEEN_TWO_PI_VA);
+    const float rate2 = *GUEST(const volatile float, TWEEN_RATE2_VA);
+    const uint32_t angle_in = GUEST_U32(a44_at);
+
+    const float sin1 = call_st0_float(TWEEN_SIN_VA, 0u, 1, &angle_in);
+    GUEST_U32(e4_at) = angle_bits(sin1);
+    const float cos1 = call_st0_float(TWEEN_COS_VA, 0u, 1, &angle_in);
+
+    const double p = x87_mul((double)speed, (double)scale);
+    const float f28 = (float)x87_mul((double)cos1, p);
+    const float f2c = (float)x87_mul((double)sin1, p);
+    const float f10 = (float)x87_add((double)f28, *GUEST(const volatile float, aa8_at));
+    const float f14 = (float)x87_add((double)f2c, *GUEST(const volatile float, aac_at));
+    const float f18 = (float)x87_add(x87_mul(p, (double)two_pi),
+                                     *GUEST(const volatile float, ab0_at));
+
+    const float tv = *GUEST(const volatile float, tw_at);
+    const uint32_t f38_in = angle_bits((float)x87_add((double)tv, (double)angle));
+    const float sin2 = call_st0_float(TWEEN_SIN_VA, 0u, 1, &f38_in);
+    GUEST_U32(e4_at) = angle_bits(sin2);
+    const float cos2 = call_st0_float(TWEEN_COS_VA, 0u, 1, &f38_in);
+
+    const double q = x87_mul(x87_mul((double)scale, (double)rate2), (double)speed);
+    const float g28 = (float)x87_mul((double)cos2, q);
+    const float g2c = (float)x87_mul((double)sin2, q);
+    const float g30 = (float)x87_add(x87_mul(q, (double)two_pi),
+                                     *GUEST(const volatile float, aa4_at));
+    const float f1c = (float)x87_sub(x87_add((double)g28,
+                                             *GUEST(const volatile float, a9c_at)),
+                                     (double)f10);
+    const float f20 = (float)x87_sub(x87_add((double)g2c,
+                                             *GUEST(const volatile float, aa0_at)),
+                                     (double)f14);
+    const float f24 = (float)x87_sub((double)g30, (double)f18);
+
+    volatile float *const vec = GUEST(volatile float, vec_at);
+    vec[0] = f1c; vec[1] = f20; vec[2] = f24;
+    guest_call_raw(TWEEN_NORMALIZE_VA, vec_at, 0u, 0u, NULL);
+    const uint32_t ang2_in[2] = { angle_bits(vec[0]), angle_bits(vec[1]) };
+    const float new_angle = call_st0_float(TWEEN_ANGLE2_VA, 0u, 2, ang2_in);
+    *GUEST(volatile float, a44_at) = new_angle;
+    *GUEST(volatile float, a48_at) = 1.0f;
+}
+
+void geometry_glue_orient_tween_update(void)
+{
+    const uint32_t entry_esp = g_esp;
+    const uint32_t a0 = guest_arg(0);
+    g_esp = entry_esp - 0x40u;
+    const uint32_t vec_at = g_esp + 0x20u;
+    orient_tween_update(g_ecx, a0, entry_esp + 4u, vec_at);
+    g_esp = entry_esp;
+    guest_return(4);
+}
+
+int geometry_writes_orient_tween_update(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_esp + 4u, 4u);
+    n = add_write_range(out, max, n, g_ecx + 0x44u, 8u);
+    return add_write_range(out, max, n, g_ecx + 0x90u, 8u);
+}
+
+/* 0x00092D10 builds the current view matrix at self+0x3C from the last element
+ * of the array at self+0x38; 0x00092DB0 tweens that array in place; 0x000D8C60
+ * writes one 48-byte matrix per element into the block at self+0x0C. All three
+ * are called lifted; outside their frames they only touch the three blocks
+ * named here. */
+#define CAM_MATRIX_BUILD_VA 0x00092D10u
+#define CAM_ARRAY_TWEEN_VA  0x00092DB0u
+#define CAM_VIEWS_WRITE_VA  0x000D8C60u
+
+/* 0x00092EC0: refresh the camera rig while it is live (self+0x18): build the
+ * current matrix (0x00092D10), tween the element array (0x00092DB0), then
+ * write one matrix per element (0x000D8C60). The lifted exit leaves the zero
+ * of the failed liveness test as the result, or the last callee's result. */
+static uint32_t camera_array_update(uint32_t self)
+{
+    const uint32_t live_at = self + 0x18u;
+    if (!GUEST_U32(live_at))
+        return 0u;
+    guest_call_raw(CAM_MATRIX_BUILD_VA, self, 0u, 0u, NULL);
+    guest_call_raw(CAM_ARRAY_TWEEN_VA, self, 0u, 0u, NULL);
+    const uint32_t arr_at = self + 0x38u;
+    const uint32_t arr = GUEST_U32(arr_at);
+    return guest_call_raw(CAM_VIEWS_WRITE_VA, self, 0u, 1u, &arr);
+}
+
+/* thiscall, no arguments; ret 0. */
+void geometry_glue_camera_array_update(void)
+{
+    const uint32_t entry_esp = g_esp;
+    const uint32_t self = g_ecx;
+    g_esp = entry_esp - 0x100u;          /* the three callees' frames */
+    g_eax = camera_array_update(self);
+    g_esp = entry_esp;
+    guest_return(0);
+}
+
+int geometry_writes_camera_array_update(GuestRange *out, int max)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t live_at = self + 0x18u, mat_at = self + 0x3Cu;
+    const uint32_t tween_gate_at = self + 0x20u, cnt30_at = self + 0x30u;
+    const uint32_t arr_at = self + 0x38u, cnt10_at = self + 0x10u, dst_at = self + 0xCu;
+    int n;
+
+    if (!GUEST_U32(live_at))
+        return 0;
+    n = add_write_range(out, max, 0, mat_at, 0x38u);
+    if (GUEST_U32(tween_gate_at)) {
+        const uint32_t cnt = GUEST_U32(cnt30_at);
+        if ((int32_t)(cnt - 3u) > 3) {
+            const uint32_t arr = GUEST_U32(arr_at);
+            const uint32_t span = 0x24u + (cnt - 3u) * 0xCu;
+            if (span > 0xC000u)
+                return -1;
+            n = add_write_range(out, max, n, arr, span);
+        }
+    }
+    {
+        const uint32_t cnt = GUEST_U32(cnt10_at);
+        if ((int32_t)cnt > 0) {
+            const uint32_t dst = GUEST_U32(dst_at);
+            const uint32_t span = cnt * 0x30u;
+            if (span > 0xC000u)
+                return -1;
+            n = add_write_range(out, max, n, dst, span);
+        }
+    }
+    return n;
+}
+
+/* 0x0009B740: rotate a local (1, 0, 0) vector, normalize it, then refresh
+ * the orientation ring and camera array belonging to the object at self+0x24.
+ * The local frame starts 0x18 bytes below the entry stack pointer; the saved
+ * register and outgoing argument slots are the original's stack layout. */
+typedef struct {
+    float source[3];
+    float output[3];
+} CameraRingLocals;
+_Static_assert(offsetof(CameraRingLocals, output) == 0x0Cu, "CameraRingLocals layout");
+
+/* Partial camera/orientation rig.  The two callees use disjoint parts of this
+ * layout: the camera matrix ends where the orientation vectors begin. */
+typedef struct {
+    uint8_t unknown_0x00[0x0C];
+    uint32_t destination_0x0C;
+    uint32_t count_0x10;
+    uint8_t unknown_0x14[0x04];
+    uint32_t live_0x18;
+    uint8_t unknown_0x1C[0x04];
+    uint32_t tween_gate_0x20;
+    uint8_t unknown_0x24[0x0C];
+    uint32_t count_0x30;
+    uint8_t unknown_0x34[0x04];
+    uint32_t array_0x38;
+    uint8_t matrix_0x3C[0x38];
+    float t74[3];
+    float t80[3];
+    float quat_0x8C[4];
+    float length_0x9C;
+} CameraRingRig;
+_Static_assert(offsetof(CameraRingRig, live_0x18) == 0x18, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, count_0x30) == 0x30, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, array_0x38) == 0x38, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, matrix_0x3C) == 0x3C, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, t74) == 0x74, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, t80) == 0x80, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, quat_0x8C) == 0x8C, "CameraRingRig layout");
+_Static_assert(offsetof(CameraRingRig, length_0x9C) == 0x9C, "CameraRingRig layout");
+
+typedef struct {
+    uint8_t unknown_0x00[0x24];
+    CameraRingRig rig_0x24;
+} CameraRingOwner;
+_Static_assert(offsetof(CameraRingOwner, rig_0x24) == 0x24, "CameraRingOwner layout");
+
+static uint32_t camera_ring_update(uint32_t self, uint32_t frame,
+                                   uint32_t arg0, uint32_t arg1, uint32_t arg2)
+{
+    CameraRingLocals *local = GUEST(CameraRingLocals, frame);
+    local->source[0] = CONST_225C28_F;
+    local->source[1] = 0.0f;
+    local->source[2] = 0.0f;
+    const uint32_t source = frame + offsetof(CameraRingLocals, source);
+    const uint32_t output = frame + offsetof(CameraRingLocals, output);
+    const uint32_t rig = self + offsetof(CameraRingOwner, rig_0x24);
+
+    (void)guest_call(0x000D5D30u, output, source, 1, &arg2);
+    (void)guest_thiscall(0x000D5010u, output, 0, NULL);
+    uint32_t args[3] = { arg0, output, arg1 };
+    (void)guest_call(0x00092B20u, rig, output, 3, args);
+    return guest_thiscall(0x00092EC0u, rig, 0, NULL);
+}
+
+void geometry_glue_camera_ring_update(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t self = g_ecx;
+    const uint32_t arg0 = guest_arg(0), arg1 = guest_arg(1), arg2 = guest_arg(2);
+    const uint32_t saved = g_esi;
+    const uint32_t frame = entry - 0x18u;
+    GUEST_U32(frame - 4u) = saved;
+    g_esp = frame - 4u;
+    g_eax = camera_ring_update(self, frame, arg0, arg1, arg2);
+    g_esp = entry;
+    g_esi = saved;
+    guest_return(12);
+}
+
+/* The orientation callee's external writes, with its object passed explicitly. */
+static int camera_ring_orient_writes(GuestRange *out, int max, int n, uint32_t self)
+{
+    const CameraRingRig *r = GUEST(const CameraRingRig, self);
+    if (!r->live_0x18)
+        return n;
+    n = add_write_range(out, max, n, self + offsetof(CameraRingRig, t74), sizeof(r->t74));
+    n = add_write_range(out, max, n, self + offsetof(CameraRingRig, t80), sizeof(r->t80));
+    n = add_write_range(out, max, n, self + offsetof(CameraRingRig, quat_0x8C), sizeof(r->quat_0x8C));
+    n = add_write_range(out, max, n, self + offsetof(CameraRingRig, length_0x9C), sizeof(r->length_0x9C));
+    const uint32_t ring = r->array_0x38 + (r->count_0x30 - 3u) * 12u;
+    return add_write_range(out, max, n, ring, 36u);
+}
+
+/* The camera callee's external writes, with the same explicit object. */
+static int camera_ring_camera_writes(GuestRange *out, int max, int n, uint32_t self)
+{
+    const CameraRingRig *r = GUEST(const CameraRingRig, self);
+    if (!r->live_0x18)
+        return n;
+    n = add_write_range(out, max, n, self + offsetof(CameraRingRig, matrix_0x3C),
+                        sizeof(r->matrix_0x3C));
+    if (r->tween_gate_0x20) {
+        const uint32_t cnt = r->count_0x30;
+        if ((int32_t)(cnt - 3u) > 3) {
+            const uint32_t span = 0x24u + (cnt - 3u) * 0xCu;
+            if (span > 0xC000u)
+                return -1;
+            n = add_write_range(out, max, n, r->array_0x38, span);
+        }
+    }
+    if ((int32_t)r->count_0x10 > 0) {
+        const uint32_t span = r->count_0x10 * 0x30u;
+        if (span > 0xC000u)
+            return -1;
+        n = add_write_range(out, max, n, r->destination_0x0C, span);
+    }
+    return n;
+}
+
+int geometry_writes_camera_ring_update(GuestRange *out, int max)
+{
+    const uint32_t rig = g_ecx + offsetof(CameraRingOwner, rig_0x24);
+    int n = camera_ring_orient_writes(out, max, 0, rig);
+    if (n < 0)
+        return -1;
+    return camera_ring_camera_writes(out, max, n, rig);
+}
+
+/* 0x0008DC30: rotate the two floats at self (the pair at +0x00 and +0x04) by
+ * the angle: new_x = c*x - s*r, new_r = s*x + c*r, with c the fast cosine
+ * (float-rounded, and also left in the caller's argument slot, kept) and s the
+ * fast sine (kept at register width). The callees stay lifted. */
+#define ROTATE_COS_VA 0x000D4420u
+#define ROTATE_SIN_VA 0x000D44D0u
+
+static void vector2_rotate(uint32_t self, uint32_t angle, uint32_t cos_slot)
+{
+    const uint32_t x_at = self, r_at = self + 4u;
+    float c;
+    double s, x, r;
+    guest_call_raw(ROTATE_COS_VA, 0u, 0u, 1u, &angle);
+    c = (float)guest_pop_st0();
+    GUEST_U32(cos_slot) = angle_bits(c);
+    guest_call_raw(ROTATE_SIN_VA, 0u, 0u, 1u, &angle);
+    s = guest_pop_st0();
+    x = (double)*GUEST(const float, x_at);
+    r = (double)*GUEST(const float, r_at);
+    *GUEST(float, x_at) = (float)x87_sub(x87_mul((double)c, x), x87_mul(s, r));
+    *GUEST(float, r_at) = (float)x87_add(x87_mul(s, x), x87_mul((double)c, r));
+}
+
+/* thiscall, one stack argument; ret 4. */
+void geometry_glue_vector2_rotate(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t self = g_ecx;
+    const uint32_t angle = guest_arg(0);
+    g_esp = entry - 0x10u;
+    vector2_rotate(self, angle, entry + 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int geometry_writes_vector2_rotate(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, 8u);
+    return add_write_range(out, max, n, g_esp + 4u, 4u);   /* the cosine slot */
+}
+
+/* 0x0011A9A0: move a group to a point: the group keeps the point (a float4: position and
+ * scale) at +0xB4 and passes it on to each holder it has, which places its own items
+ * there (place_list_items). The count and the array are re-read for each holder. */
+typedef struct {
+    uint8_t  unknown_0x00[0xB4];
+    uint32_t point[4];           /* +0xB4  float4 as bits */
+    uint8_t  unknown_0xC4[4];
+    int32_t  holder_count;       /* +0xC8 */
+    uint8_t  unknown_0xCC[4];
+    uint32_t holders;            /* +0xD0  guest address of PlacementHolder *[holder_count] */
+} PlacementGroup;
+_Static_assert(offsetof(PlacementGroup, point) == 0xB4, "PlacementGroup layout");
+_Static_assert(offsetof(PlacementGroup, holder_count) == 0xC8, "PlacementGroup layout");
+_Static_assert(offsetof(PlacementGroup, holders) == 0xD0, "PlacementGroup layout");
+
+/* Returns the number of holders. */
+static int32_t placement_group_move(PlacementGroup *g, uint32_t point_va)
+{
+    const uint32_t *point = GUEST(const uint32_t, point_va);
+    for (int i = 0; i < 4; i++)
+        g->point[i] = point[i];
+    for (int32_t i = 0; i < g->holder_count; i++) {
+        uint32_t holder_va = GUEST(const uint32_t, g->holders)[i];
+        place_list_items(GUEST(PlacementHolder, holder_va), point, point_va);
+    }
+    return g->holder_count;
+}
+
+/* thiscall, (point by pointer); eax = the holder count */
+void geometry_glue_placement_group_move(void)
+{
+    g_eax = (uint32_t)placement_group_move(GUEST(PlacementGroup, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* what placing one holder's items writes: its point and cursor, and each item's target
+ * from the target's point on */
+static int placement_holder_ranges(GuestRange *out, int max, int n, uint32_t holder_va)
+{
+    uint32_t node_va = GUEST(const PlacementHolder, holder_va)->list_head_va;
+    n = add_write_range(out, max, n, holder_va + (uint32_t)offsetof(PlacementHolder, point),
+                        sizeof(PlacementHolder) - offsetof(PlacementHolder, point));
+    while (node_va && n >= 0) {
+        const ListNode *node = GUEST(const ListNode, node_va);
+        if (node->item_va)
+            n = add_write_range(out, max, n,
+                                GUEST(const PlaceableItem, node->item_va)->target_va
+                                    + (uint32_t)offsetof(PlaceableTarget, point),
+                                sizeof(PlaceableTarget) - offsetof(PlaceableTarget, point));
+        node_va = node->next_va;
+    }
+    return n;
+}
+
+/* the group's point, and every holder's items; -1 past the harness's ranges */
+int geometry_writes_placement_group_move(GuestRange *out, int max)
+{
+    const PlacementGroup *g = GUEST(const PlacementGroup, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacementGroup, point), sizeof g->point);
+    for (int32_t i = 0; i < g->holder_count && n >= 0; i++)
+        n = placement_holder_ranges(out, max, n, GUEST(const uint32_t, g->holders)[i]);
+    return n;
 }

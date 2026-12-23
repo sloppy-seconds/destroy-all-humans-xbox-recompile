@@ -130,7 +130,7 @@ static void run_all(const char *dir, FILE *out)
     for (k = 0; k < n; k++) {
         uint32_t L = guest_call(LUA_OPEN_VA, 0, 0, 0, NULL);
         uint32_t top, s, len;
-        int st;
+        int st, pst;
         if (!L) {
             fprintf(stderr, "[lua-selftest] lua_open failed\n");
             break;
@@ -140,7 +140,9 @@ static void run_all(const char *dir, FILE *out)
         guest_call(LUA_MATHLIBOPEN_VA, L, 0, 0, NULL);
         dobuffer(L, dir, "00_prelude.lua");
         st = dobuffer(L, dir, list[k]->d_name);
-        dobuffer(L, dir, "99_postlude.lua");
+        pst = dobuffer(L, dir, "99_postlude.lua");
+        if (pst != 0)   /* e.g. 4, out of memory: OUT is then missing or stale */
+            fprintf(stderr, "[lua-selftest] %s: postlude status=%d\n", list[k]->d_name, pst);
         top = guest_call(LUA_GETTOP_VA, L, 0, 0, NULL);
         guest_call(LUA_GETGLOBAL_VA, L, put(0, "OUT", 3), 0, NULL);
         fprintf(out, "== %s status=%d\n", list[k]->d_name, st);

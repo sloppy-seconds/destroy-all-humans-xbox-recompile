@@ -116,7 +116,7 @@ static pthread_mutex_t s_snap_mu = PTHREAD_MUTEX_INITIALIZER;
  *   DAH_SHOT_LOOP=2988,3571   frame-counter loops since the first pad poll (the
  *       DAH_ROUTE / tools/xemu_lab.py clock): saved as <dir>/loop<n>.png
  *   F12 in the window saves <dir or "screenshots">/f12-<n>.png */
-#define SHOT_MAX 32
+#define SHOT_MAX 512
 static double s_shot_at[SHOT_MAX];
 static int s_nshots, s_shot_next;
 static long s_shot_loop[SHOT_MAX];
@@ -577,6 +577,8 @@ static void shot_save_locked(const char *name)
     }
 }
 
+extern unsigned long dah_gpu_flips;
+
 static void shot_maybe_locked(void)
 {
     double t = now_s() - s_t0;
@@ -584,6 +586,8 @@ static void shot_maybe_locked(void)
         char name[64];
         snprintf(name, sizeof name, "shot%g", s_shot_at[s_shot_next]);
         s_shot_next++;
+        /* the flip count ties the image to per-draw logs (DAH_GPU_INPUT_ALL) */
+        fprintf(stderr, "[SHOT] %s at flip %lu\n", name, dah_gpu_flips);
         shot_save_locked(name);
     }
     while (s_loop_next < s_nloops && dah_route_loop() >= s_shot_loop[s_loop_next]) {
@@ -1241,8 +1245,11 @@ static void gamma_apply_locked(void)
     }
 }
 
+unsigned long dah_gpu_flips;      /* flips the executor has reached (debug logs) */
+
 static void dah_flip(void)
 {
+    dah_gpu_flips++;
     /* The executor thread only raises a flag. Window, swapchain and event
      * pumping all live on one thread; presenting from the executor thread
      * stalled the title at 56 flips in D3D_BlockOnTime. But the pixel copy

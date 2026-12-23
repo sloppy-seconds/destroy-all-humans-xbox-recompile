@@ -39,6 +39,18 @@ showed about 20 fps while the character ran visibly fast.
 No hold timeouts, no `Warning:` lines. Observation window: 150-200 s (220 s for the
 minimise test).
 
+## Correction (2026-12-18): the DMA walk never fed the hold its vblank
+The 30.10 above is an average, and it hid a fault. The hold measures each flip from the
+vblank its walk began at (`nv2a_pb_exec_walk_begin`), and only the segment walk recorded
+it; the default DMA walk (`RECOMP_PB_WALK=dma`, `src/main.c`) did not, so every flip was
+measured from vblank 0. No flip was ever late, so none restarted the schedule from the
+count: each target was the last plus the interval. After any stall the title ran
+unheld until the targets caught the clock up -- a slowdown, then a burst, then 30. In
+the browser build the farm flipped at 34-35/s for a minute after the level load (the
+targets 750 vblanks behind). Fixed in the toolkit (`nv2a_pb_scan.c`, feat/wasm-runtime
+f7fee8f): farm 29.8-30.4/s. The native build runs the same walk, so it had the same
+bursts after a stall; not measured natively.
+
 ## The `RECOMP_VBLANK=paced` warning
 Flip pacing switches the toolkit to the paced 60 Hz vblank schedule (`kernel_vblank_mode`:
 `paced_wanted`), the mode the older notes say froze flips under Wayland occlusion

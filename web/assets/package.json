@@ -1,0 +1,17 @@
+{
+  "name": "dah-assets",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Reads Destroy All Humans!' disc formats from the player's own disc: packages, the group directory, textures and geometry (docs/formats/assets.md). Holds no game data.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node --test test/*.test.ts",
+    "inspect": "node tools/inspect.ts",
+    "verify-gpu": "node tools/verify-gpu.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

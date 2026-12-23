@@ -1,0 +1,23 @@
+{
+  "name": "dah-render",
+  "version": "0.1.0",
+  "private": true,
+  "description": "three.js view of Destroy All Humans!' levels, read from the player's own disc through web/assets (docs/lua-engine-plan.md, Phase 4). Holds no game data.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "three": "0.187.0",
+    "unbikit": "0.10.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/three": "0.187.0",
+    "typescript": "^7.0.2",
+    "vite": "8.4.2"
+  }
+}

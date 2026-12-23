@@ -456,6 +456,415 @@ int timing_writes_retarget(GuestRange *out, int max)
     return add_write_range(out, max, n, g_ecx + 0x46u, 1);
 }
 
+/* 0x000CFF00: put a looping object at a time: time in the loop := fmod(time, the length
+ * its definition gives), by the title's fmod (0x000D41B0). */
+#define FLOAT_FMOD_VA 0x000D41B0u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x40];
+    uint32_t definition;         /* +0x40  LoopDefinition * */
+    uint8_t  unknown_0x44[0x0C];
+    float    loop_time;          /* +0x50 */
+} LoopingObject;
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t length_bits; } LoopDefinition;   /* +0x0C, a float */
+_Static_assert(offsetof(LoopingObject, definition) == 0x40, "LoopingObject layout");
+_Static_assert(offsetof(LoopingObject, loop_time) == 0x50, "LoopingObject layout");
+_Static_assert(offsetof(LoopDefinition, length_bits) == 0x0C, "LoopDefinition layout");
+
+static void loop_time_set(LoopingObject *o, uint32_t time_bits)
+{
+    const uint32_t length_bits = GUEST(const LoopDefinition, o->definition)->length_bits;
+    const uint32_t args[2] = { time_bits, length_bits };
+    guest_call(FLOAT_FMOD_VA, length_bits, time_bits, 2, args);  /* both also in registers, as the original has them */
+    o->loop_time = (float)guest_pop_st0();
+}
+
+/* thiscall, one argument (a float); ret 4; one saved register below the call. No result:
+ * the only caller (0x000D3B00) overwrites eax at once. */
+void timing_glue_loop_time_set(void)
+{
+    uint32_t entry = g_esp, time_bits = guest_arg(0);
+    g_esp = entry - 4u;
+    loop_time_set(GUEST(LoopingObject, g_ecx), time_bits);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int timing_writes_loop_time_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(LoopingObject, loop_time), sizeof(float));
+}
+
+/* 0x00082340: how long a body has been in the condition it entered at `since`:
+ * now - since (x87, rounded) by the world's clock, while that is the later of its two
+ * time stamps; else, or with a NaN stamp, 0. Which condition: not yet known. */
+typedef struct {
+    uint8_t unknown_0x00[0x24];
+    float   ended;               /* +0x24 */
+    float   since;               /* +0x28 */
+} StampPair;
+_Static_assert(offsetof(StampPair, ended) == 0x24, "StampPair layout");
+_Static_assert(offsetof(StampPair, since) == 0x28, "StampPair layout");
+
+static double time_since_stamp(const StampPair *s)
+{
+    if (!(s->since > s->ended))
+        return *GUEST(const float, GAME_FLOAT_0_VA);
+    return x87_sub(world()->now, s->since);
+}
+
+/* thiscall, no arguments; the result is on the x87 stack */
+void timing_glue_time_since_stamp(void)
+{
+    double r = time_since_stamp(GUEST(const StampPair, g_ecx));
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+/* ---- the targets an object holds: channels easing toward a value ---- */
+
+/* An item of the object's target list: a key, a kind (low nibble 3 = a channel) and the
+ * channel, which is the Retarget block above (zero when it has none). */
+typedef struct {
+    uint8_t  unknown_0x00[0x40];
+    uint32_t key;                /* +0x40 */
+    uint32_t kind;               /* +0x44  low nibble 3: the item has a channel */
+    uint8_t  unknown_0x48[0x0C];
+    uint32_t source;             /* +0x54  a reference to the emitting object (see targets_emit) */
+    uint32_t unknown_0x58;
+    uint32_t channel;            /* +0x5C  guest address of a Retarget block, or 0 */
+} TargetItem;
+_Static_assert(offsetof(TargetItem, key) == 0x40, "TargetItem layout");
+_Static_assert(offsetof(TargetItem, source) == 0x54, "TargetItem layout");
+_Static_assert(offsetof(TargetItem, channel) == 0x5C, "TargetItem layout");
+
+/* The same channel seen with the bias float in front of its start (bias +0x1C). */
+typedef struct {
+    uint8_t unknown_0x00[0x1C];
+    float   bias;                /* +0x1C */
+    float   start;               /* +0x20 */
+    uint8_t unknown_0x24[0x22];
+    uint8_t flags;               /* +0x46 */
+} BiasedChannel;
+_Static_assert(offsetof(BiasedChannel, bias) == 0x1C, "BiasedChannel layout");
+_Static_assert(offsetof(BiasedChannel, flags) == 0x46, "BiasedChannel layout");
+enum { BIASED_CHANNEL_SET = 0x02, TARGET_KIND_MASK = 0xF, TARGET_KIND_CHANNEL = 3 };
+
+/* The object: its target list's sentinel sits at +4 (items chained by IntrusiveLink). */
+typedef struct {
+    uint32_t unknown_0x00;
+    IntrusiveLink targets;       /* +0x04  the sentinel */
+} TargetHolder;
+_Static_assert(offsetof(TargetHolder, targets) == 4, "TargetHolder layout");
+
+/* The channel of item `link` when it is keyed `key` and has one, else 0. */
+static uint32_t target_channel_for(uint32_t link, uint32_t key)
+{
+    const TargetItem *item = GUEST(const TargetItem, GUEST(const IntrusiveLink, link)->item);
+    if (item->key != key || (item->kind & TARGET_KIND_MASK) != TARGET_KIND_CHANNEL)
+        return 0;
+    return item->channel;
+}
+
+static uint32_t target_first_link(uint32_t holder)
+{
+    return GUEST(const TargetHolder, holder)->targets.next;
+}
+
+static uint32_t target_sentinel(uint32_t holder)
+{
+    return holder + (uint32_t)offsetof(TargetHolder, targets);
+}
+
+/* What a pass over the targets left for the glue: whether any matched, and the value the
+ * original leaves whole in its result register on some paths. */
+typedef struct {
+    bool     matched;
+    bool     has_value;
+    uint32_t value;
+} TargetPass;
+
+static uint32_t float_bits(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
+
+/* 0x0010BEB0: retarget every channel of the items keyed `key` to x at once (no easing),
+ * or, when add_start is set, to x plus the channel's own start. The value used is left in
+ * the slot of the fourth argument and copied to *out when out is not 0. */
+static void targets_retarget_now(uint32_t holder, uint32_t key, float x, bool add_start,
+                                 uint32_t out, uint32_t *value_slot, TargetPass *pass)
+{
+    uint32_t end = target_sentinel(holder);
+    uint32_t link;
+    pass->matched = pass->has_value = false;
+    for (link = target_first_link(holder); link != end; link = GUEST(const IntrusiveLink, link)->next) {
+        uint32_t channel = target_channel_for(link, key);
+        float target = x;
+        if (!channel)
+            continue;
+        if (add_start) {
+            target = (float)x87_add(GUEST(const BiasedChannel, channel)->start, x);
+            *value_slot = float_bits(target);       /* (the original's scratch) */
+        }
+        retarget(GUEST(Retarget, channel), target, 0.0f, false);
+        if (out)
+            GUEST_U32(out) = add_start ? *value_slot : float_bits(x);
+        if (add_start && out) {
+            pass->has_value = true;
+            pass->value = *value_slot;
+        }
+        pass->matched = true;
+    }
+}
+
+/* thiscall, (key, x, add_start byte, out pointer or 0); ret 0x10; al = any matched */
+void timing_glue_targets_retarget_now(void)
+{
+    TargetPass pass;
+    float x;
+    uint32_t bits = guest_arg(1);
+    memcpy(&x, &bits, 4);
+    targets_retarget_now(g_ecx, guest_arg(0), x, (guest_arg(2) & 0xFF) != 0, guest_arg(3),
+                         GUEST(uint32_t, g_esp + 16u), &pass);
+    if (pass.has_value)
+        g_eax = pass.value;
+    g_eax = (g_eax & ~0xFFu) | (pass.matched ? 1u : 0u);
+    guest_return(16);
+}
+
+/* 0x0010BF40: for every channel of the items keyed `key`: when `ease` is set, retarget it
+ * at once to x plus its bias; otherwise store x as its bias and set the BIASED_CHANNEL_SET
+ * flag. */
+static void targets_bias(uint32_t holder, uint32_t key, float x, bool ease, TargetPass *pass)
+{
+    uint32_t end = target_sentinel(holder);
+    uint32_t link;
+    pass->matched = pass->has_value = false;
+    for (link = target_first_link(holder); link != end; link = GUEST(const IntrusiveLink, link)->next) {
+        uint32_t channel = target_channel_for(link, key);
+        BiasedChannel *c = GUEST(BiasedChannel, channel);
+        if (!channel)
+            continue;
+        if (ease) {
+            retarget(GUEST(Retarget, channel), (float)x87_add(x, c->bias), 0.0f, false);
+        } else {
+            c->flags |= BIASED_CHANNEL_SET;
+            c->bias = x;
+            pass->has_value = true;
+            pass->value = float_bits(x);
+        }
+        pass->matched = true;
+    }
+}
+
+/* thiscall, (key, x, byte flag); ret 0xC; al = any matched */
+void timing_glue_targets_bias(void)
+{
+    TargetPass pass;
+    float x;
+    uint32_t bits = guest_arg(1);
+    memcpy(&x, &bits, 4);
+    targets_bias(g_ecx, guest_arg(0), x, (guest_arg(2) & 0xFF) != 0, &pass);
+    if (pass.has_value)
+        g_eax = pass.value;
+    g_eax = (g_eax & ~0xFFu) | (pass.matched ? 1u : 0u);
+    guest_return(12);
+}
+
+/* The ranges the channels of the items keyed `key` may change: from `from` for `len`
+ * bytes, and the flags byte. Walks the guest's own list; -1 past 256 items. */
+static int target_channel_ranges(GuestRange *out, int max, int n, uint32_t holder, uint32_t key,
+                                 uint32_t from, uint32_t len)
+{
+    uint32_t end = target_sentinel(holder);
+    uint32_t link;
+    int items = 0;
+    for (link = target_first_link(holder); link != end; link = GUEST(const IntrusiveLink, link)->next) {
+        uint32_t channel = target_channel_for(link, key);
+        if (++items > 256)
+            return -1;
+        if (!channel)
+            continue;
+        n = add_write_range(out, max, n, channel + from, len);
+        n = add_write_range(out, max, n, channel + (uint32_t)offsetof(BiasedChannel, flags), 1);
+    }
+    return n;
+}
+
+int timing_writes_targets_retarget_now(GuestRange *out, int max)
+{
+    uint32_t out_ptr = guest_arg(3);
+    int n = add_write_range(out, max, 0, g_esp + 16u, sizeof(uint32_t));
+    if (out_ptr)
+        n = add_write_range(out, max, n, out_ptr, sizeof(uint32_t));
+    return target_channel_ranges(out, max, n, g_ecx, guest_arg(0), (uint32_t)offsetof(Retarget, start), 12);
+}
+
+int timing_writes_targets_bias(GuestRange *out, int max)
+{
+    return target_channel_ranges(out, max, 0, g_ecx, guest_arg(0), (uint32_t)offsetof(BiasedChannel, bias), 16);
+}
+
+/* 0x0010C140: hand a new emission to every item keyed `key` whose kind is 1 (low nibble)
+ * and whose source resolves to an emitter with the entry `lookup` names (0 names the first):
+ * the entry's push (0x0011CE20: it fills the next free slot of its chain with two vectors
+ * and a quad) gets (vector_b, vector_a, quad). Returns whether any push was taken; *out,
+ * when not 0, receives the entry's fill count after each. vector_a and quad default to
+ * global blocks when 0. The fourth argument's slot is left holding the defaulted quad and
+ * the fifth's the list's end (both kept). */
+#define EMIT_DEFAULT_VECTOR_VA 0x00278BECu
+#define EMIT_DEFAULT_QUAD_VA   0x002509CCu
+#define SOURCE_EMITTER_VA      0x001046D0u   /* the object a source reference holds: its +0xA0 value */
+#define EMITTER_FIND_ENTRY_VA  0x0011ADD0u
+#define ENTRY_PUSH_VA          0x0011CE20u
+enum { TARGET_KIND_EMITTER = 1 };
+
+typedef struct {
+    uint32_t key, lookup, vector_b, vector_a, quad, out;   /* the six arguments, as given */
+} EmitArgs;
+
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t fill_count; } EmitterEntry;   /* +0x3C */
+_Static_assert(offsetof(EmitterEntry, fill_count) == 0x3C, "EmitterEntry layout");
+
+static uint8_t targets_emit(uint32_t holder, const EmitArgs *a, uint32_t *vector_a_slot, uint32_t *end_slot)
+{
+    uint32_t vector_a = a->vector_a ? a->vector_a : EMIT_DEFAULT_VECTOR_VA;
+    uint32_t quad = a->quad ? a->quad : EMIT_DEFAULT_QUAD_VA;
+    uint32_t end = target_sentinel(holder);
+    uint32_t link;
+    uint8_t pushed = 0;
+
+    *vector_a_slot = quad;
+    *end_slot = end;
+    for (link = target_first_link(holder); link != end; link = GUEST(const IntrusiveLink, link)->next) {
+        uint32_t item_va = GUEST(const IntrusiveLink, link)->item;
+        const TargetItem *item = GUEST(const TargetItem, item_va);
+        uint32_t emitter, entry;
+        uint32_t push_args[3];
+
+        if (item->key != a->key || (item->kind & TARGET_KIND_MASK) != TARGET_KIND_EMITTER)
+            continue;
+        emitter = guest_thiscall(SOURCE_EMITTER_VA, item_va + (uint32_t)offsetof(TargetItem, source), 0, NULL);
+        if (!emitter)
+            continue;
+        entry = guest_thiscall(EMITTER_FIND_ENTRY_VA, emitter, 1, &a->lookup);
+        if (!entry)
+            continue;
+        push_args[0] = a->vector_b;
+        push_args[1] = vector_a;
+        push_args[2] = quad;
+        pushed |= (uint8_t)guest_thiscall(ENTRY_PUSH_VA, entry, 3, push_args);
+        if (a->out)
+            GUEST_U32(a->out) = GUEST(const EmitterEntry, entry)->fill_count;
+    }
+    return pushed;
+}
+
+/* thiscall, (key, lookup, vector_b, vector_a, quad, out); ret 0x18; al = any push taken */
+void timing_glue_targets_emit(void)
+{
+    EmitArgs a;
+    uint32_t holder = g_ecx;
+    a.key = guest_arg(0);
+    a.lookup = guest_arg(1);
+    a.vector_b = guest_arg(2);
+    a.vector_a = guest_arg(3);
+    a.quad = guest_arg(4);
+    a.out = guest_arg(5);
+    g_eax = (g_eax & ~0xFFu) | targets_emit(holder, &a, GUEST(uint32_t, g_esp + 16u), GUEST(uint32_t, g_esp + 20u));
+    guest_return(24);
+}
+
+/* Entry `lookup` of the emitter a source reference holds, read as the lookup routines read
+ * it (nothing is written), or 0. */
+typedef struct { uint8_t unknown_0x00[0xA0]; uint32_t emitter; } SourceTarget;   /* +0xA0 */
+typedef struct { uint8_t unknown_0x00[0xC8]; int32_t entry_count; uint32_t unknown_0xCC; uint32_t entries; } Emitter;
+_Static_assert(offsetof(SourceTarget, emitter) == 0xA0, "SourceTarget layout");
+_Static_assert(offsetof(Emitter, entry_count) == 0xC8 && offsetof(Emitter, entries) == 0xD0, "Emitter layout");
+typedef struct { uint32_t unknown_0x00; uint32_t id; } EntryHandle;
+typedef struct { uint8_t unknown_0x00[8]; uint32_t handle; } EntryRef;
+
+static uint32_t emitter_of_source(uint32_t source_ref)
+{
+    uint32_t target = GUEST_U32(source_ref);
+    return target ? GUEST(const SourceTarget, target)->emitter : 0;
+}
+
+static uint32_t emitter_entry(uint32_t emitter_va, uint32_t lookup)
+{
+    const Emitter *e = GUEST(const Emitter, emitter_va);
+    const uint32_t *entries = GUEST(const uint32_t, e->entries);
+    int32_t i;
+    if (!lookup)
+        return e->entry_count ? entries[0] : 0;
+    for (i = 0; i < e->entry_count; i++) {
+        const EntryRef *ref = GUEST(const EntryRef, entries[i]);
+        if (GUEST(const EntryHandle, ref->handle)->id == lookup)
+            return entries[i];
+    }
+    return 0;
+}
+
+/* The words and chain slots the pushes of one entry may fill: the chain (links at +0x28,
+ * from the head at +0x2C) from the slot the fill count names, one per push. */
+typedef struct {
+    uint8_t  unknown_0x00[0x2C];
+    uint32_t head;               /* +0x2C */
+    uint32_t cursor;             /* +0x30 */
+    uint8_t  unknown_0x34[4];
+    int32_t  capacity;           /* +0x38 */
+    int32_t  fill_count;         /* +0x3C */
+} EmitChain;
+_Static_assert(offsetof(EmitChain, cursor) == 0x30 && offsetof(EmitChain, fill_count) == 0x3C, "EmitChain layout");
+typedef struct { uint8_t slot[0x28]; uint32_t next; } EmitSlot;
+_Static_assert(offsetof(EmitSlot, next) == 0x28, "EmitSlot layout");
+
+int timing_writes_targets_emit(GuestRange *out, int max)
+{
+    uint32_t end = target_sentinel(g_ecx), link;
+    uint32_t seen[16], uses[16];
+    int distinct = 0, n, k;
+
+    n = add_write_range(out, max, 0, g_esp + 16u, 2 * sizeof(uint32_t));
+    if (guest_arg(5))
+        n = add_write_range(out, max, n, guest_arg(5), sizeof(uint32_t));
+    for (link = target_first_link(g_ecx); link != end; link = GUEST(const IntrusiveLink, link)->next) {
+        uint32_t item_va = GUEST(const IntrusiveLink, link)->item, emitter, entry;
+        const TargetItem *item = GUEST(const TargetItem, item_va);
+        if (item->key != guest_arg(0) || (item->kind & TARGET_KIND_MASK) != TARGET_KIND_EMITTER)
+            continue;
+        emitter = emitter_of_source(item_va + (uint32_t)offsetof(TargetItem, source));
+        if (!emitter)
+            continue;
+        entry = emitter_entry(emitter, guest_arg(1));
+        if (!entry)
+            continue;
+        for (k = 0; k < distinct && seen[k] != entry; k++)
+            ;
+        if (k == distinct) {
+            if (distinct == 16)
+                return -1;
+            seen[distinct] = entry;
+            uses[distinct++] = 0;
+        }
+        uses[k]++;
+    }
+    for (k = 0; k < distinct; k++) {
+        const EmitChain *chain = GUEST(const EmitChain, seen[k]);
+        uint32_t slot = chain->head;
+        int32_t i;
+        n = add_write_range(out, max, n, seen[k] + (uint32_t)offsetof(EmitChain, cursor), sizeof(uint32_t));
+        n = add_write_range(out, max, n, seen[k] + (uint32_t)offsetof(EmitChain, fill_count), sizeof(uint32_t));
+        if (chain->fill_count >= chain->capacity)
+            continue;
+        for (i = 0; slot && i < chain->fill_count; i++)
+            slot = GUEST(const EmitSlot, slot)->next;
+        for (i = 0; slot && i < (int32_t)uses[k]; i++) {
+            n = add_write_range(out, max, n, slot, (uint32_t)offsetof(EmitSlot, next));
+            slot = GUEST(const EmitSlot, slot)->next;
+        }
+    }
+    return n;
+}
+
 /* 0x000D1D80: set value i to v for each bit i of the byte mask. The loop
  * runs over 16 bits but a byte reaches only the first 8. */
 /* A set of sixteen channels: a value each, and a current value easing
@@ -622,3 +1031,56 @@ void timing_glue_counter_28_next(void)
 }
 
 int timing_writes_ecx_28_1(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x28u, 1); }
+
+/* ------------------------------------------------------- an activity stamp */
+
+#define FN_ANY_ACTIVE 0x0009D6B0u    /* leaves.c: is anything active, for this */
+
+/* The object an activity stamp points at: its flag byte at +0x34. */
+typedef struct {
+    uint8_t  unknown_0x00[0x34];
+    uint8_t  flag;               /* +0x34 */
+} StampSource;
+_Static_assert(offsetof(StampSource, flag) == 0x34, "StampSource layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x58];
+    uint32_t attached;           /* +0x58  StampSource *, may be 0 */
+    uint8_t  unknown_0x5C[0x1C4 - 0x5C];
+    float    stamp;              /* +0x1C4 the world's now at the last stamp */
+} ActivityStamp;
+_Static_assert(offsetof(ActivityStamp, attached) == 0x58, "ActivityStamp layout");
+_Static_assert(offsetof(ActivityStamp, stamp) == 0x1C4, "ActivityStamp layout");
+
+/* 0x0009E0A0: the time of the last activity. The stamp is taken from the world's
+ * clock when anything is active (FN_ANY_ACTIVE) or the attached object's flag
+ * is set; otherwise the old stamp stands. Returns the stamp. *stamped says whether
+ * this call took it. */
+static float activity_stamp_get(uint32_t self, bool *stamped)
+{
+    ActivityStamp *s = GUEST(ActivityStamp, self);
+    bool take = (uint8_t)guest_thiscall(FN_ANY_ACTIVE, self, 0, NULL) != 0;
+    if (!take && s->attached)
+        take = GUEST(const StampSource, s->attached)->flag != 0;
+    if (take)
+        s->stamp = world()->now;
+    *stamped = take;
+    return s->stamp;
+}
+
+/* Thiscall, no arguments, ret 0. eax on return is the world pointer when the stamp
+ * was taken, else the attached pointer (the original's residue, kept). */
+void timing_glue_activity_stamp_get(void)
+{
+    uint32_t self = g_ecx;
+    bool stamped;
+    float t = activity_stamp_get(self, &stamped);
+    g_eax = stamped ? world_va() : GUEST_U32(self + 0x58u);
+    guest_return(0);
+    guest_return_st0((double)t);
+}
+
+int timing_writes_activity_stamp(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + 0x1C4u, 4);
+}
