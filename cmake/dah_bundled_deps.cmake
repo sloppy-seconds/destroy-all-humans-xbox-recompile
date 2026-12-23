@@ -31,12 +31,25 @@
 
 include(FetchContent)
 
-set(DAH_SDL3_VERSION 3.4.22)
+# The VR build (issue 061) needs SDL's OpenXR support in the GPU API. No SDL release
+# has it yet (checked 2026-12-23): it is on SDL's main branch for 3.6.0, and in the
+# tagged beta preview-3.5.2, which is what this option takes, pinned by hash. Off, the
+# game keeps the released 3.4.22. When 3.6.0 is out: one version for both, and drop this.
+option(DAH_SDL3_XR "Use the SDL 3.6 preview (3.5.2), whose GPU API has OpenXR" OFF)
+if(DAH_SDL3_XR)
+    set(DAH_SDL3_VERSION 3.5.2)
+    set(DAH_SDL3_TAG preview-${DAH_SDL3_VERSION})
+    set(DAH_SDL3_SHA256 344e93814dc2cb5b64af5f7e5c239e6e20330c088f921a1813bb863ac4c43350)
+else()
+    set(DAH_SDL3_VERSION 3.4.22)
+    set(DAH_SDL3_TAG release-${DAH_SDL3_VERSION})
+    set(DAH_SDL3_SHA256 60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427)
+endif()
 set(DAH_GLSLANG_VERSION 16.7.0)
 
 FetchContent_Declare(dah_sdl3
-    URL https://github.com/libsdl-org/SDL/releases/download/release-${DAH_SDL3_VERSION}/SDL3-${DAH_SDL3_VERSION}.tar.gz
-    URL_HASH SHA256=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
+    URL https://github.com/libsdl-org/SDL/releases/download/${DAH_SDL3_TAG}/SDL3-${DAH_SDL3_VERSION}.tar.gz
+    URL_HASH SHA256=${DAH_SDL3_SHA256}
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 # SPIRV-Cross translates our SPIR-V to MSL for SDL's Metal driver (macOS has no
 # SPIR-V driver; docs/macos-build-plan.md, phase 4). On by default only on

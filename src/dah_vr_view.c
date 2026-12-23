@@ -11,6 +11,12 @@
  *   DAH_VR_HUD=<distance>    stand the HUD on a virtual screen that far ahead, in game units
  *       (default 4 with a headset; in DAH_STEREO it stays flat on the picture)
  *
+ *   DAH_VR_LEVEL=0           keep the pitch of the game's camera. Otherwise, with a headset, the
+ *       horizon stays level under the cameras the player steers, and the HUD keeps the pitch,
+ *       so that the crosshair is still where the game aims
+ *   DAH_VR_FIRST_PERSON=1    on foot, see from the point the camera circles: Crypto's head
+ *   DAH_VR_SCENES=3d         scenes with a camera of their own (cutscenes, talks) around the player as
+ *       well; otherwise a headset shows them flat, on its panel
  *   DAH_VR_HEAD=<yaw>,<pitch>,<roll>,<separation>,<tan>   a pretend headset, held still: degrees
  *       right, up and tilted from the game's view, eyes that far apart, each seeing <tan> to
  *       every side (1 is 45 degrees); the pictures are shown side by side
@@ -35,11 +41,15 @@
 
 void sub_000E0A40(void);
 void sub_000DFED0(void);
+void sub_000E1660(void);
+void sub_000E9920(void);
 
 #define CAMERA_VA 0x00250E60u           /* pointer to the shared camera */
 enum {
     CAMERA_PROJECTION = 0x10,           /* 4x4 */
+    CAMERA_VIEW = 0x50,
     CAMERA_INVERSE_VIEW = 0x90,         /* 4x4, view space to world */
+    CAMERA_NODE = 0xEC,
     CAMERA_HALF_WIDTH = 0x100,          /* at depth 1 */
     CAMERA_HALF_HEIGHT = 0x104,
     CAMERA_NEAR = 0x108,
@@ -60,6 +70,10 @@ static uint32_t s_headset_pose;
 
 static float s_separation, s_convergence, s_widen;
 static float s_hud = -1.0f;
+static int s_level = 1, s_first_person, s_scenes_flat = 1;
+static int s_scene;                          /* the camera is not one the player steers; s_mu */
+/* The game's camera seen from the levelled one: rotation only. */
+static float s_tilt[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
 static int s_check;
 static int s_armed = -1;
 
@@ -123,6 +137,9 @@ int dah_vr_armed(void)
             s_widen = (float)atof(w);
         if (getenv("DAH_VR_HUD"))
             s_hud = (float)atof(getenv("DAH_VR_HUD"));
+        s_level = !(getenv("DAH_VR_LEVEL") && !atoi(getenv("DAH_VR_LEVEL")));
+        s_first_person = getenv("DAH_VR_FIRST_PERSON") && atoi(getenv("DAH_VR_FIRST_PERSON"));
+        s_scenes_flat = !(getenv("DAH_VR_SCENES") && !strcmp(getenv("DAH_VR_SCENES"), "3d"));
         s_check = getenv("DAH_VR_CHECK") && atoi(getenv("DAH_VR_CHECK"));
         s_armed = pretend_headset(getenv("DAH_VR_HEAD")) || (s && *s) || s_widen > 0.0f || (x && *x && *x != '0');
         if (s_armed)
@@ -162,6 +179,7 @@ void dah_vr_frame_end(void)
     s_flat_frame = !s_placed_in_frame;
     s_placed_in_frame = 0;
     pthread_mutex_lock(&s_mu);
+    s_flat_frame |= s_scene && s_scenes_flat;
     s_eyes_given = s_headset_on;
     s_pose = s_headset_pose;
     if (s_headset_on)
@@ -228,6 +246,21 @@ int dah_vr_place_batch(float c[4][4], int eye)
     return 1;
 }
 
+/* The screen stands in front of the game's own camera, pitch and all. */
+static void tilt_eye(DahVrEye *e)
+{
+    float turned[9];
+
+    pthread_mutex_lock(&s_mu);
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            turned[i * 3 + j] = s_tilt[i][0] * e->from_camera[j] + s_tilt[i][1] * e->from_camera[4 + j]
+                              + s_tilt[i][2] * e->from_camera[8 + j];
+    pthread_mutex_unlock(&s_mu);
+    for (int i = 0; i < 3; i++)
+        memcpy(&e->from_camera[i * 4], &turned[i * 3], 3 * sizeof(float));
+}
+
 int dah_vr_screen(int eye, float row[3][4])
 {
     const float distance = s_hud >= 0.0f ? s_hud : s_eyes_given ? 4.0f : 0.0f;
@@ -236,6 +269,7 @@ int dah_vr_screen(int eye, float row[3][4])
     if (!(distance > 0.0f) || !s_main_known || s_flat_frame || (s_check && eye))
         return 0;
     e = eye_now(eye);
+    tilt_eye(&e);
     dah_vr_screen_rows(&s_main, &e, distance, row);
     s_on_screen++;
     return 1;
@@ -247,6 +281,98 @@ int dah_vr_drawn_pose(uint32_t *pose_id)
 {
     *pose_id = s_drawn_pose;
     return s_drawn_eyes;
+}
+
+/* ---- the player's place in the world (game thread) ---- */
+
+#define CAMERA_MANAGER_VA   0x00286788u
+#define ON_FOOT_CAMERA_VTABLE 0x002298B0u
+#define SAUCER_CAMERA_VTABLE  0x0022EF48u
+enum { MANAGER_CURRENT = 0x14, NODE_LENS = 0x18, LENS_TARGET = 0x1C };
+
+static float s_aim_view[16];            /* the player's place, the game's direction */
+static int s_placed;                    /* this frame's view was changed */
+
+static void view_from_axes(const float axis[3][3], const float at[3], float view[16])
+{
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++)
+            view[i * 4 + j] = axis[j][i];
+        view[i * 4 + 3] = 0.0f;
+        view[12 + i] = -(at[0] * axis[i][0] + at[1] * axis[i][1] + at[2] * axis[i][2]);
+    }
+    view[15] = 1.0f;
+}
+
+/* 0x000E9920, the camera's view set-up. The world has z up; the view's axes, rows of its inverse,
+ * are left, up and ahead. Only cameras the player steers are changed: a scene's own camera keeps
+ * its framing. */
+void dah_vr_view_setup(void)
+{
+    const uint32_t camera = g_ecx;
+    uint32_t manager, current, kind = 0;
+    float game[3][3], level[3][3], at[3], tilt[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } }, size;
+    float *inverse;
+    int headset, steered;
+
+    sub_000E9920();
+    pthread_mutex_lock(&s_mu);
+    headset = s_headset_on;
+    pthread_mutex_unlock(&s_mu);
+    manager = GUEST_U32(CAMERA_MANAGER_VA);
+    if (manager && (current = GUEST_U32(manager + MANAGER_CURRENT)))
+        kind = GUEST_U32(current);
+    inverse = GUEST(float, camera + CAMERA_INVERSE_VIEW);
+    for (int i = 0; i < 3; i++) {
+        memcpy(game[i], &inverse[i * 4], sizeof game[i]);
+        at[i] = inverse[12 + i];
+    }
+    memcpy(level, game, sizeof level);
+    size = sqrtf(game[2][0] * game[2][0] + game[2][1] * game[2][1]);
+    steered = kind == ON_FOOT_CAMERA_VTABLE || kind == SAUCER_CAMERA_VTABLE;
+    s_placed = headset && steered;
+    if (s_placed && s_level && size > 1e-3f) {
+        const float up[3] = { 0, 0, 1 };
+        level[2][0] = game[2][0] / size; level[2][1] = game[2][1] / size; level[2][2] = 0.0f;
+        memcpy(level[1], up, sizeof up);
+        cross(level[1], level[2], level[0]);
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+                tilt[i][j] = game[i][0] * level[j][0] + game[i][1] * level[j][1] + game[i][2] * level[j][2];
+    }
+    if (s_placed) {
+        if (s_first_person && kind == ON_FOOT_CAMERA_VTABLE)
+            memcpy(at, GUEST(const float, GUEST_U32(GUEST_U32(camera + CAMERA_NODE) + NODE_LENS) + LENS_TARGET),
+                   sizeof at);
+        view_from_axes((const float (*)[3])level, at, GUEST(float, camera + CAMERA_VIEW));
+        view_from_axes((const float (*)[3])game, at, s_aim_view);
+        for (int i = 0; i < 3; i++) {
+            memcpy(&inverse[i * 4], level[i], sizeof level[i]);
+            inverse[12 + i] = at[i];
+        }
+    }
+    pthread_mutex_lock(&s_mu);
+    memcpy(s_tilt, tilt, sizeof tilt);
+    if (s_scene != !steered)
+        fprintf(stderr, "[VR] camera %08X: %s\n", kind, steered ? "the player's" : "a scene's");
+    s_scene = !steered;
+    pthread_mutex_unlock(&s_mu);
+}
+
+/* 0x000E1660 puts a world point on the picture, for marks and labels of the HUD. They end up on
+ * the virtual screen, which keeps the game's direction. */
+void dah_vr_project_point(void)
+{
+    float *view = GUEST(float, g_ecx + CAMERA_VIEW), was[16];
+
+    if (!s_placed || g_ecx != GUEST_U32(CAMERA_VA)) {
+        sub_000E1660();
+        return;
+    }
+    memcpy(was, view, sizeof was);
+    memcpy(view, s_aim_view, sizeof was);
+    sub_000E1660();
+    memcpy(view, was, sizeof was);
 }
 
 /* What will be seen, for the game's culling: the four corners of a view as rays in the camera's

@@ -8,12 +8,13 @@
 int dah_vr_present_start(SDL_GPUDevice *dev);
 int dah_vr_presenting(void);
 
-/* Of src/dah_gpu_draw.c, for the one thread that presents. begin holds the newest finished frame
- * until dah_gpu_draw_present_done; 0: there is none yet. */
+/* Of src/dah_gpu_draw.c, for a thread that presents: one at a time. begin holds the newest
+ * finished frame until dah_gpu_draw_present_done, which must always follow; 0: none yet. */
 typedef struct {
     int      eyes;              /* two pictures, drawn for pose_id */
     uint32_t pose_id;
     uint32_t w, h;              /* of one picture */
+    unsigned long serial;       /* another number for every frame */
 } DahPresentInfo;
 int  dah_gpu_draw_present_begin(DahPresentInfo *info);
 int  dah_gpu_draw_present_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target,

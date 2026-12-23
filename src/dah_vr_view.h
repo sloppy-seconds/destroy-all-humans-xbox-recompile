@@ -38,6 +38,8 @@ int dah_vr_screen(int eye, float row[3][4]);
 int dah_vr_armed(void);
 void dah_vr_begin_frame(void);
 void dah_vr_sphere_test(void);         /* 0x000DFED0 */
+void dah_vr_view_setup(void);          /* 0x000E9920 */
+void dah_vr_project_point(void);       /* 0x000E1660 */
 
 void dah_vr_stats(void);
 

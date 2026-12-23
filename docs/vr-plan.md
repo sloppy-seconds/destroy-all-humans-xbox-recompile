@@ -3,8 +3,9 @@
 Goal: a standalone Quest 3S app that shows the game in stereo 3D with head tracking.
 Third person first; first person is an option at the end. Written 2026-12-23.
 
-**Status: nothing here has been built or run.** "Read" below means read in the disassembly
-on that date; "expected" means it still has to be shown.
+**Status (2026-12-23): stereo, a headset session, head culling and the controls are written and tried
+on the PC. Nothing has run on a real headset.** What was run is under "Results" below. "Read"
+means read in the disassembly; "expected" means it still has to be shown.
 
 Issues: 059 (stereo on the PC), 060 (Android, flat), 061 (OpenXR), 062 (first person),
 063 (the routines to rewrite first), 064 (controls).
@@ -28,7 +29,7 @@ Issues: 059 (stereo on the PC), 060 (Android, flat), 061 (OpenXR), 062 (first pe
 |---|---|---|
 | 1 | `0x113750` | a camera's message handler; one message makes its node the current one, `cam+0xEC` |
 | 2 | `0xE9650` | draws the world: begin frame, scene (`0xF6420`), hooks at `cam+0x278`, end frame |
-| 3 | `0xE0A40` | begin frame: calls `0xE9920`, then builds the **projection** at `cam+0x10` |
+| 3 | `0xE0A40` | begin frame: calls `0xE9920`, then builds the **projection** at `cam+0x10` (its x scale is negative: view x points left) |
 | 4 | `0xE9920` | from the current camera node: the **view** matrix `cam+0x50`, its inverse `+0x90`, near/far `+0x108/+0x10C`, half-width and half-height at depth 1 `+0x100/+0x104`, the frustum's corners `+0x114` and side planes `+0x18C` |
 | 5 | `0xDFED0` (verified) | tests a sphere against those near/far limits and planes |
 | 6 | `0xEFF80`, `0xECA70`, `0xE86F0`, ... | each drawable multiplies its world-view matrix by `cam+0x10` (`0xD64A0`, verified) and stores the 64-byte result in the queue's array at `queue+0x58` |
@@ -49,16 +50,16 @@ and run it again with a new E.
 
 To be shown, not assumed:
 
-- [ ] Every world item takes its position from `0x24..0x27`. Skinned meshes and particles are the
-      ones to check first.
-- [ ] Which items must NOT get C. Known: the 3D windows inside the interface. `0x1A02D0` saves
-      `cam+0x10` and `cam+0x50`, puts its own projection in, and `0x1A0160` puts the camera's
-      back; about 8 a frame on the farm. Then the flat HUD (`0xE9090`), shadow maps and full-screen
-      passes. The queue's byte `+0x92` goes up at every such change and is copied into each
-      item, so it can mark them.
-- [ ] Lighting, fog and reflections use other constants computed for one eye. Decide per effect
-      whether the error is visible.
-- [ ] The back end keeps what a queue refers to alive long enough to run it again.
+- [x] Every world item takes its position from `0x24..0x27`: 18 of the 20 vertex programs captured on
+      the farm. The other two are given pixels already (HUD, the glow's blur).
+- [x] Which items must not get C: found by the matrix itself. A batch belongs to the main camera when
+      the columns of `0x24..0x27` fit its projection; the 3D windows have another one. Full-screen
+      passes, and batches whose texture stage 0 is a render target, stay where they are. Only stage 0
+      counts: the game leaves a target bound on later stages all the time.
+- [ ] Lighting, fog and reflections use other constants computed for one eye. Nothing wrong was seen
+      on the farm; not looked at anywhere else.
+- [x] Nothing has to be kept: each batch is drawn for both eyes at once. So the head's pose is the one
+      of the game's frame, and the runtime turns the last pair for the pictures in between.
 
 ## The hard parts
 
@@ -67,15 +68,17 @@ To be shown, not assumed:
    (`docs/gpu-vertex-shaders-plan.md`); vertex programs have since moved to the GPU. Measure on the
    Quest before building anything past phase 2. Running the second eye by replaying
    decoded batches in our back end, rather than running the queue twice, would avoid decoding twice.
-2. **Things missing at the edges.** The game culls to its own view. The widened limits belong in
-   `0xE9920`, whose planes every test uses. The level of detail also depends on the camera
-   (`0xE2C90`, `0xF34D0`).
+2. **Things missing at the edges.** Widening the planes in `0xE9920` is not enough: `0xF6420` picks
+   map cells from the frustum's corners (`+0x114`) and a triangle on the map (`+0x174`), and
+   `0xDFED0` also cuts at the near depth. `src/dah_vr_view.c` makes all of them from the head's
+   view. The level of detail (`0xE2C90`, `0xF34D0`) uses the scale `+0x280`, which is left alone;
+   `0xE5150` updates it only within 200 units.
 3. **30 steps, 72 or more pictures.** The head must be sampled for every picture. Moving things
    still step at 30; turning by the stick will judder unless we do it in the head transform.
 4. **The interface.** Drawn for a 640x480 screen. Put it on a panel in front of the player.
 5. **Cutscenes, movies and camera cuts.** Show them on the same kind of panel at first: a camera
    the player does not control is the usual cause of sickness.
-6. **Scale.** Units per metre must come from the game's data, not by eye.
+6. **Scale.** The farm's script sets gravity to 9.81 down: one unit is a metre.
 
 ## The player's disc
 
@@ -101,18 +104,18 @@ What the game reads (its own binding table in the disc's scripts, and `docs/lua-
 
 | Xbox pad | on foot | with the target lock held | elsewhere |
 |---|---|---|---|
-| left stick | move | move | menus |
-| right stick | camera | flick to the next target | |
+| left stick | move | move | menus; saucer: move |
+| right stick | camera | flick to the next target | saucer: left/right turns it, up/down nothing |
 | right stick click | camera behind Crypto | | |
 | left trigger | target lock | held | |
 | right trigger | fire | fire | saucer: fire |
-| A | jump, held: jetpack | read mind | menus: accept; saucer: take off, land |
+| A | jump, held: jetpack; start a mission, talk, or board the saucer where offered | read mind | menus: accept; saucer: land, start a mission |
 | B | | second ability; holding an object: move it away | menus: back |
-| X | next weapon | third ability; holding an object: pull it in | |
-| Y | secondary fire | psychokinesis; holding an object: throw | |
-| START, BACK | pause, select | | BACK also launches a mission |
-| d-pad | not known | not known | menus |
-| Black, White | only cheat codes and a debug menu | | |
+| X | next weapon | hypnotise; holding an object: pull it in | saucer: next weapon |
+| Y | nothing | psychokinesis; holding an object: throw | |
+| START, BACK | pause; BACK answers a waiting message | the same | menus: START accepts or closes, BACK goes back |
+| d-pad | nothing | only while hypnotising: left/right choose the thought | menus, the same as the left stick |
+| Black, White | nothing | nothing | only cheat codes, in two menus with the left trigger held |
 | left stick click | nothing | | |
 
 A pair of Touch controllers has two sticks with clicks, two triggers, two grips, A B X Y and one
@@ -124,23 +127,29 @@ d-pad, Black and White. First layout, third person:
 | sticks, stick clicks (right), triggers, A B X Y | the same as on the pad |
 | menu button | START |
 | left stick click | BACK (the game does not use this click) |
-| left grip held + left stick | d-pad |
+| left grip held + left stick | d-pad: the thought while hypnotising, and cheat codes |
 | left grip held + X, Y | White, Black (cheat codes) |
-| right grip | free: recentre, or later a hand gesture |
+| right grip + A, B (second layout) | X, Y, so the left thumb can stay on the stick |
+| both grips | recentre |
 
-- [ ] One more input source that fills the same Xbox pad state as the SDL gamepad, so the game sees
-      an ordinary controller and routes and replays keep working. OpenXR actions, with bindings
-      suggested for Touch; the player can rebind through the headset's or our own settings.
-- [ ] No extra dead zone: the game applies its own (0.25). It counts a trigger as pressed past half.
-- [ ] The jump and the mind reading are both A. The game decides by whether the lock was already
-      up, so the lock and A must reach it in the order they were pressed.
-- [ ] Vibration: the game's setting and calls to the controllers' haptics.
-- [ ] Find out what the d-pad does outside menus, and whether the left stick alone can drive every
-      menu. If so the grip shift is only for cheats.
+- [x] One more input source that fills the same Xbox pad state as the SDL gamepad (`src/dah_vr_input.c`,
+      `DAH_VR_INPUT=1`, on by itself with `DAH_XR=1`). `DAH_VR_TOUCH=<file>` plays a script of
+      controller states. Rebinding: through the headset's own settings.
+- [x] No extra dead zone: the game applies its own (0.25). It counts a trigger as pressed past half.
+- [x] The jump and the mind reading are both A. The lock must reach the game at least one poll before
+      A; in the same poll the game reads A first and jumps.
+- [ ] Vibration: the speeds the game sets reach the headset side. Not felt on a device. A PC pad does
+      not rumble today: the game's call never reaches SDL.
+- [x] The left stick alone drives the menus: the game sends the same events for it as for the d-pad.
+      Outside menus the d-pad does one thing, choosing the thought while hypnotising, so the grip
+      shift is needed in play and not only for cheats.
 - [ ] Button prompts on screen show Xbox buttons. A B X Y match by name but not by place: X and Y
-      are under the left thumb. Check that lock + X or Y and the left stick can be used together;
-      if not, offer a second layout.
-- [ ] Turning: smooth and snap. Whether the right stick may still tilt the camera is a comfort question.
+      are under the left thumb. Lock + X or Y and the left stick need the same thumb, so you cannot
+      walk while pulling an object in: `DAH_VR_LAYOUT=2` puts X and Y on right grip + A, B.
+- [ ] Turning: smooth is the stick as it is. Snap cannot be a pad input, because the game builds up a
+      turning speed; it is written to the on-foot camera's yaw (`DAH_VR_TURN=snap`,
+      `DAH_VR_SNAP_DEG`). Saucer: smooth only. `DAH_VR_TILT=0` stops the stick tilting the camera.
+      Which is comfortable: try on the headset.
 - [ ] A Bluetooth gamepad works too; phase 2 needs only that.
 - Pointing with a hand (aim, lock, throw) changes how the game picks targets: phase 4, after the
   lock-on code is understood, and as an option.
@@ -209,9 +218,8 @@ lists callees with no verified readable C.
 Rows 1, 4 and 5 are ready now and make a first batch. Rows 2, 6 and 8 call Direct3D: settle how
 such a routine is checked before starting them.
 
-Not found yet: the routine that moves the third-person camera (stick, following, collision).
-`0x113750` calls each camera's own update through its table; follow that. Needed for phase 4,
-useful for turning in phase 3.
+The third-person camera is the object with vtable `0x2298B0`; how it follows, turns and is held off
+walls is in `docs/vr-camera.md`.
 
 ## Sources
 

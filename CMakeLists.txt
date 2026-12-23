@@ -131,6 +131,8 @@ set(GAME_SOURCES
     src/main.c
     src/recomp_manual.c
     src/dah_route.c
+    src/dah_vr_input.c
+    src/dah_vr_input_source.c
     src/dah_coverage.c
     src/dah_paths.c
     src/dah_settings.c
@@ -190,9 +192,11 @@ set(GAME_SOURCES
     src/dah_gpu_draw.c
     src/dah_vr_math.c
     src/dah_vr_view.c
+    src/dah_vr_present.c
     src/dah_rc_glsl.c
     src/dah_intro.c
     src/dah_fb_stub.c
+    src/dah_xr.c
     src/dah_lua_selftest.c
     src/dah_lua_eval.c
     src/dah_lua_trace.c
@@ -263,6 +267,21 @@ else()
     message(WARNING "glslang not found - the GPU draw path cannot compile shaders")
 endif()
 endif()  # DAH_BUNDLED_DEPS
+
+# VR through OpenXR (src/dah_xr.c, issue 061): only with the SDL that has it. The headers
+# are SDL's own copy of Khronos's; the loader (libopenxr_loader) is opened at run time,
+# and only when DAH_XR=1. dah_xr_session_test drives dah_xr.c alone against a real runtime.
+if(DAH_BUNDLED_DEPS AND DAH_SDL3_XR)
+    FetchContent_GetProperties(dah_sdl3 SOURCE_DIR dah_sdl3_src)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE DAH_HAVE_XR=1)
+    set_source_files_properties(src/dah_xr.c PROPERTIES
+        INCLUDE_DIRECTORIES ${dah_sdl3_src}/src/video/khronos)
+    add_executable(dah_xr_session_test EXCLUDE_FROM_ALL tests/xr_session/main.c src/dah_xr.c)
+    target_compile_definitions(dah_xr_session_test PRIVATE DAH_HAVE_XR=1)
+    target_compile_options(dah_xr_session_test PRIVATE -Wall -Wextra)
+    target_include_directories(dah_xr_session_test PRIVATE src)
+    target_link_libraries(dah_xr_session_test PRIVATE SDL3::SDL3-static m)
+endif()
 
 # Vanity intro (src/dah_intro.c): assets/sloppy-seconds-intro.mp4 converted to
 # MPEG-1 video + MP2 audio, 720p, which pl_mpeg (third_party/pl_mpeg, MIT)

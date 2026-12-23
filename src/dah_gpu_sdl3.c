@@ -38,11 +38,9 @@
 
 #include "nv2a_backend.h"
 #include "keyboard.h"
-#ifdef DAH_HAVE_XR
 #include "dah_vr_present.h"
 #include "dah_xr.h"
 #include "dah_xr_gpu.h"
-#endif
 
 extern ptrdiff_t g_xbox_mem_offset;
 /* Scanout surface the title asked for, recorded by src/dah_fb_stub.c. */
@@ -107,9 +105,7 @@ static int s_writeback;   /* DAH_GPU_WRITEBACK: see the flip path */
  * a CPU snapshot. On with a window and the GPU draw path; DAH_GPU_PRESENT=0
  * restores the snapshot route. */
 static int s_gpu_present;
-#ifdef DAH_HAVE_XR
 static int s_xr;                 /* the device came from the headset's runtime */
-#endif
 static int window_wanted(void);   /* below: DAH_GPU_SDL3 on and no DAH_GPU_NOWIN */
 static volatile unsigned long s_published;   /* frames handed to the window */
 static size_t s_snap_sz;
@@ -167,14 +163,11 @@ static int gpu_init_inner(void)
      * the request against what it offers, and a clear-only back end compiles
      * no shaders at all. macOS has no SPIR-V driver; it keeps the all-formats
      * request (docs/macos-build-plan.md). */
-#ifdef DAH_HAVE_XR
     if (dah_xr_wanted())
-        s_dev = dah_xr_create_device();
-    s_xr = s_dev != NULL;
-    if (!s_dev)
-#endif
+        s_xr = (s_dev = dah_xr_create_device()) != NULL;
 #if !defined(__APPLE__)
-    s_dev = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV,
+    if (!s_dev)
+        s_dev = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV,
                                 env_u32("DAH_GPU_DEBUG", 0) ? true : false, NULL);
     if (!s_dev)
         fprintf(stderr, "[GPU] no SPIR-V (Vulkan) device (%s); trying any driver,"
@@ -1054,10 +1047,8 @@ static void present_fb(void)
     uint32_t w = s_snap_w ? s_snap_w : s_fb_w;
     uint32_t h = s_snap_h ? s_snap_h : s_fb_h;
 
-#ifdef DAH_HAVE_XR
     if (dah_vr_presenting())
-        return;     /* the headset has the picture */
-#endif
+        return;     /* the headset has the picture; the window keeps its last */
     if (!s_win) {
         return;     /* window thread has not made it yet; skip this frame */
     }
@@ -1079,6 +1070,8 @@ static void present_fb(void)
         }
         t1 = SDL_GetTicksNS();
         acq_ms += (double)(t1 - t0) / 1e6;
+        DahPresentInfo newest;
+        dah_gpu_draw_present_begin(&newest);
         dah_gpu_draw_present(cmd, sc, SDL_GetGPUSwapchainTextureFormat(s_dev, s_win),
                              sc_w ? sc_w : (uint32_t)s_win_w,
                              sc_h ? sc_h : (uint32_t)s_win_h);
@@ -1613,10 +1606,8 @@ void dah_gpu_sdl3_start(void)
     if (env_u32("DAH_GPU_DRAW", 0) && gpu_init() && dah_gpu_draw_init(s_dev)) {
         s_writeback = env_u32("DAH_GPU_WRITEBACK", 0);
         s_gpu_present = !env_u32("DAH_GPU_NOWIN", 0) && env_u32("DAH_GPU_PRESENT", 1);
-#ifdef DAH_HAVE_XR
         if (s_xr && dah_vr_present_start(s_dev))
             s_gpu_present = 1;
-#endif
         fprintf(stderr, "[GPU] window shows frames %s (DAH_GPU_PRESENT)\n",
                 s_gpu_present ? "straight from the GPU" : "from a CPU snapshot");
         nv2a_backend_register(&dah_backend_gpu);

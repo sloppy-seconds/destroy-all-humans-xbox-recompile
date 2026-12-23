@@ -4797,6 +4797,10 @@ static float ddg_p_lut[DDG_PRESENT_N][256][4];
 static int ddg_p_lut_on[DDG_PRESENT_N];
 static int ddg_p_eyes[DDG_PRESENT_N];           /* two pictures side by side, for this pose */
 static uint32_t ddg_p_pose[DDG_PRESENT_N];
+static unsigned long ddg_p_serial[DDG_PRESENT_N];
+/* One presents at a time: the window's thread or the headset's. Held from begin to done. */
+static pthread_mutex_t ddg_presenting = PTHREAD_MUTEX_INITIALIZER;
+static int ddg_presenting_held;
 static pthread_mutex_t ddg_p_mu = PTHREAD_MUTEX_INITIALIZER;
 static SDL_GPUShader *ddg_p_vs, *ddg_p_fs;
 static SDL_GPUGraphicsPipeline *ddg_p_pipe;
@@ -5008,6 +5012,10 @@ int dah_gpu_draw_publish(uint32_t va, const uint8_t *lut)
             ddg_p_lut[i][k][2] = lut[512 + k] / 255.0f;
             ddg_p_lut[i][k][3] = 1.0f;
         }
+    {
+        static unsigned long serial;
+        ddg_p_serial[i] = ++serial;
+    }
     ddg_p_eyes[i] = eyes;
     ddg_p_pose[i] = pose;
     pthread_mutex_lock(&ddg_p_mu);
@@ -5313,11 +5321,15 @@ int dah_gpu_draw_present_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target,
 int dah_gpu_draw_present_begin(DahPresentInfo *info)
 {
     int i;
+    pthread_mutex_lock(&ddg_presenting);
+    ddg_presenting_held = 1;
     pthread_mutex_lock(&ddg_p_mu);
     i = ddg_p_reading = ddg_p_latest;
     pthread_mutex_unlock(&ddg_p_mu);
+    memset(info, 0, sizeof *info);
     if (i < 0)
         return 0;
+    info->serial = ddg_p_serial[i];
     info->eyes = ddg_p_eyes[i];
     info->pose_id = ddg_p_pose[i];
     info->w = ddg_p_eyes[i] ? ddg_pw[i] / 2 : ddg_pw[i];
@@ -5330,6 +5342,10 @@ void dah_gpu_draw_present_done(void)
     pthread_mutex_lock(&ddg_p_mu);
     ddg_p_reading = -1;
     pthread_mutex_unlock(&ddg_p_mu);
+    if (ddg_presenting_held) {
+        ddg_presenting_held = 0;
+        pthread_mutex_unlock(&ddg_presenting);
+    }
 }
 
 int dah_gpu_draw_download(uint32_t va, uint8_t **buf, size_t *cap,

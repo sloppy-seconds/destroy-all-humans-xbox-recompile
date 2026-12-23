@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(xr_math C)
+add_executable(xr-math-test main.c)
+target_include_directories(xr-math-test PRIVATE ../../src)
+target_compile_options(xr-math-test PRIVATE -Wall -Wextra)
+target_link_libraries(xr-math-test PRIVATE m)
+enable_testing()
+add_test(NAME xr-math COMMAND xr-math-test)

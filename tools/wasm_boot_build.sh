@@ -45,7 +45,7 @@ RT="$TP/platform/host_time.c $TP/platform/win32_compat.c $TP/platform/recomp_exi
  $TP/usb/ohci.c $TP/usb/usb_gamepad.c
  $TP/video/video_player.c $TP/video/video_pump.c"
 # 3. ours: the native GAME_SOURCES minus the GPU draw path and the intro movie
-OURS="src/main.c src/recomp_manual.c src/dah_route.c src/dah_coverage.c tools/wasm/boot_paths.c
+OURS="src/main.c src/recomp_manual.c src/dah_route.c src/dah_vr_input.c src/dah_vr_input_source.c src/dah_vr_view.c src/dah_vr_math.c src/dah_coverage.c tools/wasm/boot_paths.c
  src/dah_settings.c $(ls src/readable/*.c) src/dah_lua_selftest.c src/dah_lua_eval.c
  src/dah_lua_trace.c src/dah_scene_trace.c src/dah_capture.c src/dah_fb_stub.c tools/wasm/boot_stubs.c
  src/dah_gpu_webgl.c src/dah_rc_glsl.c"

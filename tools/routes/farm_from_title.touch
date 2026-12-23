@@ -1,0 +1,25 @@
+# farm_from_title.txt on Touch controllers: DAH_VR_INPUT=1 DAH_VR_TOUCH=<this file>
+# (src/dah_vr_input_source.c). The menu button is START.
+200  -
+8    MENU
+300  -
+8    MENU
+300  -
+8    MENU
+300  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+200  -
+8    A
+400  -

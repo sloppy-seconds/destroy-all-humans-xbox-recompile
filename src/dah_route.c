@@ -130,7 +130,7 @@ static void rec_flush(void)
         if (rec_cur.analog[ana[i].a])
             n += (size_t)snprintf(b + n, sizeof b - n, "%s%s", n ? "+" : "", ana[i].n);
     if (n == 0)
-        b[n++] = '-';
+        snprintf(b, sizeof b, "-");
     fprintf(rec_out, "%u %s %d %d %d %d\n", rec_loops, b,
             rec_cur.sticks[0], rec_cur.sticks[1], rec_cur.sticks[2], rec_cur.sticks[3]);
     fflush(rec_out);
@@ -239,26 +239,34 @@ static void poslog(uint32_t rel)
             st[0], (int)st[1]);
 }
 
+/* Loops since the first pad poll; sets that origin at the first call. For a source that
+ * polls instead of a route (src/dah_vr_input_source.c), so both share one clock. */
+uint32_t dah_route_tick(void)
+{
+    uint32_t now = *(volatile uint32_t *)(g_xbox_mem_offset + LOOP_COUNTER_VA);
+
+    if (!have_origin) {
+        have_origin = 1;
+        origin = now;
+        fprintf(stderr, "[ROUTE] first pad poll at frame counter %u\n", now);
+    }
+    poslog(now - origin);
+    return now - origin;
+}
+
 /* Fill the XINPUT_GAMEPAD part (buttons, 8 analog, 4 sticks) for this poll.
  * Returns 0 when no route is active (use the real input). */
 int dah_route_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
 {
     static int last_step = -2;
-    uint32_t now, rel, at = 0;
+    uint32_t rel, at = 0;
     int i;
 
     if (step_count < 0)
         load_route();
     if (step_count == 0)
         return 0;
-    now = *(volatile uint32_t *)(g_xbox_mem_offset + LOOP_COUNTER_VA);
-    if (!have_origin) {
-        have_origin = 1;
-        origin = now;
-        fprintf(stderr, "[ROUTE] first pad poll at frame counter %u\n", now);
-    }
-    rel = now - origin;
-    poslog(rel);
+    rel = dah_route_tick();
     for (i = 0; i < step_count; i++) {
         if (rel < at + steps[i].loops)
             break;

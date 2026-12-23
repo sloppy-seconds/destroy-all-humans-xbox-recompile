@@ -93,6 +93,7 @@ static XBOX_GAMEPAD g_dah_input_prev_full;
 
 int dah_route_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4]);
 void dah_route_record(uint16_t buttons, const uint8_t analog[8], const int16_t sticks[4]);
+#include "dah_vr_input.h"   /* DAH_VR_INPUT: Touch controllers; off by default */
 
 /* Whether a pad state shows any input. The SDL3 backend rests the Y thumbs at
  * -1 (it inverts the axis with -1 - v), so a resting pad is not all-zero. */
@@ -136,7 +137,17 @@ static void dah_XInputGetState(void)
     int16_t route_sticks[4];
     int from_route = dah_route_pad(&st.Gamepad.wButtons, st.Gamepad.bAnalogButtons,
                                    route_sticks);
-    if (from_route) {
+    int from_vr = from_route ? 0 : dah_vr_input_pad(&st.Gamepad.wButtons,
+                                                    st.Gamepad.bAnalogButtons, route_sticks);
+    if (from_vr) {
+        /* Not connected (2): the player may have a gamepad in hand instead. */
+        if (from_vr == 1 || xbox_InputGetState(0, &st) != 0) {
+            st.Gamepad.sThumbLX = route_sticks[0];
+            st.Gamepad.sThumbLY = route_sticks[1];
+            st.Gamepad.sThumbRX = route_sticks[2];
+            st.Gamepad.sThumbRY = route_sticks[3];
+        }
+    } else if (from_route) {
         st.Gamepad.sThumbLX = route_sticks[0];
         st.Gamepad.sThumbLY = route_sticks[1];
         st.Gamepad.sThumbRX = route_sticks[2];
@@ -211,6 +222,29 @@ static void dah_XInputGetState(void)
            &st.Gamepad, sizeof st.Gamepad);
     g_eax = 0;                            /* ERROR_SUCCESS */
     g_esp += 12;   /* lift: `ret 8` -- 4 + 8 */
+}
+
+/* XInputSetState(handle, feedback) with DAH_VR_INPUT: keep the motor speeds for the headset
+ * side (dah_vr_get_motors). The feedback's status word is what 0xFF520 waits on (0x3E5,
+ * pending); the speeds are at +0x42 and +0x44, and it calls only when one was set. */
+static void dah_XInputSetState(void)
+{
+    uint32_t fb = DAH_MEM32(g_esp + 8);
+    uint16_t speed[2];
+
+    memcpy(speed, (const void *)((uintptr_t)(uint32_t)(fb + 0x42) + (uintptr_t)g_xbox_mem_offset),
+           sizeof speed);
+    if (g_dah_input_trace == 1) {
+        static uint16_t last[2];
+        if (memcmp(last, speed, sizeof last) != 0) {
+            memcpy(last, speed, sizeof last);
+            fprintf(stderr, "[INPUT] motors left=%u right=%u\n", speed[0], speed[1]);
+        }
+    }
+    dah_vr_set_motors(speed[0], speed[1]);
+    DAH_MEM32(fb) = 0;
+    g_eax = 0;                            /* ERROR_SUCCESS */
+    g_esp += 12;   /* lift: `ret 8` */
 }
 
 /* XGetDeviceChanges(ctx, pA, pB) -- the title only opens a port this reports as
@@ -329,6 +363,8 @@ void dah_coverage_hit(uint32_t va);
 int dah_vr_armed(void);                            /* src/dah_vr_view.c */
 void dah_vr_begin_frame(void);
 void dah_vr_sphere_test(void);
+void dah_vr_view_setup(void);
+void dah_vr_project_point(void);
 
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
@@ -351,6 +387,9 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     /* DAH_STEREO, DAH_VR_WIDEN, DAH_XR: note the camera as each frame begins. */
     if (xbox_va == 0x000E0A40u && dah_vr_armed()) return dah_vr_begin_frame;
     if (xbox_va == 0x000DFED0u && dah_vr_armed()) return dah_vr_sphere_test;
+    if (xbox_va == 0x000E9920u && dah_vr_armed()) return dah_vr_view_setup;
+    if (xbox_va == 0x000E1660u && dah_vr_armed()) return dah_vr_project_point;
+    if (xbox_va == 0x00221728u && dah_vr_input_on()) return dah_XInputSetState;
     /* Debug only: DAH_LUA_SELFTEST=<dir> runs Lua test chunks through the lifted
      * VM at the game's first lua_open (docs/lua-vm-validation.md). */
     if (xbox_va == 0x00192480u && dah_lua_selftest_armed()) return dah_lua_selftest_open;
