@@ -160,6 +160,7 @@ sequences**.
 | `docs/level-load.md` | where the front end hands a level over (`driver.Load` / `Switch`), and what the farm inherits |
 | `docs/physics-step-plan.md` | the player's position: Havok's character proxy and the world cast, sized and phased (issue 042) |
 | `docs/graphics-improvement-plan.md` | mipmaps, anisotropic filtering, internal resolution, MSAA, post, LOD: each a switch, off = today's output |
+| `docs/vr-plan.md`, `docs/vr-camera.md` | VR on the Quest 3S: decisions, results, switches; how the third-person camera moves |
 | `docs/lua-engine-plan.md` | stock Lua 4.0 check, Lua 4.0 to wasm, headless TypeScript engine: phases, contract, rules |
 | `docs/macos-build-plan.md` | Apple Silicon build: what already works, phases with checklists |
 | `docs/recording-a-session.md` | recording a live play session: one command, trace live not replay, input/trace/shot clocks |

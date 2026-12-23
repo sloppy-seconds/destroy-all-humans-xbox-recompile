@@ -154,18 +154,47 @@ d-pad, Black and White. First layout, third person:
 - Pointing with a hand (aim, lock, throw) changes how the game picks targets: phase 4, after the
   lock-on code is understood, and as an option.
 
+## Results, 2026-12-23/24
+
+All on the PC, on the farm, with the pictures read back from the GPU. The headset was Monado's
+simulated one (its compositor shows nothing), or `DAH_VR_HEAD`, a head held still.
+
+| what | how it was checked | result |
+|---|---|---|
+| the eye arithmetic | `DAH_STEREO=0 DAH_VR_CHECK=1`: the right half untouched, 8 pictures to loop 5000 | at most 0.02% of the values differ, by at most 13 of 255 |
+| seeing beside and below the game's own view | head turned 80 degrees; 20 degrees and 60 down | no holes |
+| the whole game in an OpenXR session | 130 s from the title to the farm | 71.9 frames a second at 72 Hz; panel for menus, eyes in the level |
+| the session code alone | 300 s, 21,600 frames; start and stop 20 times | every frame showed the layers asked for |
+| Touch controllers as a pad | 1,319 checks; a script of controller states reaches the farm | same loops and place as the pad route |
+| gathered drawing (`DAH_GPU_GATHER`) | left eye the old way, right eye gathered, one picture | at most 0.005% differ; about 350 draws a submit |
+
+**Not checked, because it needs the headset:** comfort, scale to the eye, real controllers and
+vibration, taking the headset off, the lopsided fields of view of real lenses (unit-tested only),
+and speed on its processor.
+
+The renderer used to give every batch its own command buffer, render pass and submit. On a tiled GPU
+that is a load and a store of the whole picture for each of hundreds of batches, so gathering them was
+needed for the flat game on the Quest as much as for stereo.
+
+Scale: 1 unit = 1 metre rests on the gravity of 9.81 the farm sets, and fits the 0.5 above his feet
+at which the targeting code takes Crypto's middle (`docs/targeting-plan.md`). Not measured on a model.
+
+Switches: top of `src/dah_vr_view.c` (view), `src/dah_vr_input.h` (controllers), `src/dah_xr.h` (session).
+The build for a headset: `-DDAH_BUNDLED_DEPS=ON -DDAH_SDL3_XR=ON`, then run with `DAH_XR=1`.
+
 ## Phases
 
 ### 1. Stereo on the PC, no headset (issue 059)
 
 Side by side in one window. The cheapest test of the riskiest idea.
 
-- [ ] `DAH_STEREO=<mm between the eyes>`, off by default. In our back end, multiply constants
-      `0x24..0x27` by C for the main camera's items.
-- [ ] A check that does not depend on looks: with E and P_eye set to the camera's own, the
+- [x] `DAH_STEREO=<units between the eyes>[,<depth where they agree>]`, off by default. In our back
+      end, constants `0x24..0x27` are multiplied by C for the main camera's items.
+- [x] A check that does not depend on looks: with E and P_eye set to the camera's own, the
       picture equals the normal one.
-- [ ] List every item drawn on the farm by whether it uses C, and why.
-- [ ] Widen the view in `0xE9920` and show that objects at the edge stay.
+- [x] What uses C and what does not, and why ("Why stereo should be one matrix"). The end-of-run
+      statistics count them.
+- [x] Widen the view and show that objects at the edge stay.
 - [ ] Frame time from `tools/bench_farm.sh`, before and after.
 
 ### 2. The flat game on the Quest (issue 060)
@@ -182,14 +211,18 @@ Side by side in one window. The cheapest test of the riskiest idea.
 - [x] SDL's OpenXR support is in no release yet (2026-12-23): it is on the way to 3.6.0 and in the
       preview 3.5.2, which `-DDAH_SDL3_XR=ON` takes. Off, the game keeps 3.4.22. One version for both
       when 3.6.0 is out.
-- [ ] A session, one image per eye, head pose -> E, the runtime's own projection -> P_eye.
-- [ ] Redraw the last queue at the headset's rate. Depth to the runtime if it takes it.
-- [ ] Interface, movies and cutscenes on a panel. Recentre, pause when the headset comes off.
-- [ ] The Touch controllers (issue 064, "Controls" above).
+- [x] A session, one image per eye, head pose -> E, the runtime's own projection -> P_eye.
+- [x] Pictures at the headset's rate: the last pair again, with the pose it was drawn for, which the
+      runtime turns. Not done: drawing again for each new pose, and depth for the runtime.
+- [x] Menus, movies and scenes with a camera of their own on a panel (`DAH_VR_SCENES=3d`: around the
+      player). The HUD stands on a virtual screen in the world. Recentre with both grips.
+- [ ] Pause the game when the headset comes off: today it goes on, flat, in the window.
+- [x] The Touch controllers (issue 064, "Controls" above).
 
 ### 4. First person, optional (issue 062)
 
-- [ ] The camera at Crypto's head; the head and what hangs on it not drawn.
+- [x] The camera at the point the game's camera circles, Crypto not drawn (`DAH_VR_FIRST_PERSON=1`).
+      On foot only. The point is on springs: see how that feels.
 - [ ] Aiming: the lock-on (`src/readable/lockon.c`) scores targets around the camera's direction.
       Decide whether head, hand or stick aims.
 - [ ] Jetpack, saucer and mind reading each move the camera: a comfort setting for each.
