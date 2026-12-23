@@ -1,6 +1,6 @@
 # Current state (2026-12-23)
 
-## Readable C: CF470 done, 171 new routines in, first audit fixed
+## Readable C: CF470 done, 171 new routines in, both audits fixed
 
 - **CF470 and 14 others are verified** on `farm_jetpack` (300 s a phase, 0 mismatches, every
   control call caught, route finished): CF470, CF390, CF080, CDDA0, CED40, and the new 63E60,
@@ -20,9 +20,20 @@
   with 3 or fewer calls found 20 with wrong behaviour. 27 fixes are in: 26 pass replay and the live
   gate (0 skipped), 675D0 is never called there and stays `written`. They still have 1 to 3 calls
   each, so the evidence is mainly the comparison with the disassembly.
-- **Next: issue 058.** A second audit (87 routines, 4 to 10 calls) confirmed 7 more bugs; those are
-  not fixed in this tree and the manifest still calls them verified. Its last section lists them.
-- Manifest: **1500 verified / 67 written / 1 claimed** (1568 total).
+- **Second audit (87 routines, 4 to 10 calls): 8 more bugs**, plus smaller differences and blind
+  checks. 15 fixes pass replay and the live gate with nothing skipped.
+- **`powers.c` is rewritten with named structs and checked by trace** (`DAH_READABLE=trace`; its shadow
+  check always skips): 11 routines, 4 to 1938 calls, 0 mismatches, every control caught; `state_request`
+  (0x4F6B0) by shadow: 140 calls, 0 mismatches, 0 skipped. A play-through
+  on it makes the same 36 state changes as one on the original. The scan route needs
+  `farm_pk_cows.eval` as its set-up and about 420 s. The rewrite also fixes 0x991A0, which read the
+  pending state before the exit message instead of after; so did `fsmTick` in
+  `web/headless/src/jetpackMovement.ts`. No recorded call has the case: only `test/fsm.test.ts` covers it.
+- **Skipped calls surveyed** for the 1298 older entries without a figure (`survey` in the manifest):
+  1256 clean, 16 with some calls skipped (back to `written`), 17 not called on the routes used, 4 lock-on routines that
+  shadow cannot check, 4 from `powers.c` (above), and 0xC79D0, whose check was wrong, not its C (now
+  by trace). Issue 058 lists them.
+- Manifest: **1492 verified / 75 written / 1 claimed** (1568 total).
 
 ## Previous current state
 
