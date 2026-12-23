@@ -4,7 +4,9 @@
  *   DAH_STEREO=<separation>[,<convergence>]   two eyes side by side, no headset: how far apart
  *       they are and the depth at which they agree, in game units
  *   DAH_VR_WIDEN=<factor>    the view the game culls against, that many times wider and higher
- *       than the one it draws, so that objects beyond its own screen edge exist
+ *       than what will be seen, so that objects beyond its own screen edge exist. With a
+ *       headset what is seen is the head's own view, and the factor (then 1.2 if not given)
+ *       allows for the head moving on before the frame is shown
  *
  *   DAH_VR_HUD=<distance>    stand the HUD on a virtual screen that far ahead, in game units
  *       (default 4 with a headset; in DAH_STEREO it stays flat on the picture)
@@ -32,15 +34,22 @@
 #include "readable/readable.h"
 
 void sub_000E0A40(void);
+void sub_000DFED0(void);
 
 #define CAMERA_VA 0x00250E60u           /* pointer to the shared camera */
 enum {
     CAMERA_PROJECTION = 0x10,           /* 4x4 */
+    CAMERA_INVERSE_VIEW = 0x90,         /* 4x4, view space to world */
     CAMERA_HALF_WIDTH = 0x100,          /* at depth 1 */
     CAMERA_HALF_HEIGHT = 0x104,
+    CAMERA_NEAR = 0x108,
+    CAMERA_FAR = 0x10C,
+    CAMERA_CORNERS = 0x114,             /* four near ones, four far ones, world space */
+    CAMERA_FOOTPRINT = 0x174,           /* three map points: the eye, far +x, far -x */
     CAMERA_SIDE_PLANES = 0x18C          /* four x, four y, four z: left, bottom, right, top */
 };
 
+#define MAP_BEHIND 20.0f                 /* metres: a cell's worth and to spare near the feet */
 #define NOTED 8
 static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
 static DahVrProjection s_noted[NOTED];      /* newest at s_newest */
@@ -49,7 +58,7 @@ static DahVrEye s_headset[2];
 static int s_headset_on;
 static uint32_t s_headset_pose;
 
-static float s_separation, s_convergence, s_widen = 1.0f;
+static float s_separation, s_convergence, s_widen;
 static float s_hud = -1.0f;
 static int s_check;
 static int s_armed = -1;
@@ -65,7 +74,7 @@ static int s_main_known, s_placed_in_frame;
  * headset, this frame is then drawn as one flat picture, for the panel; the first frame of the
  * world after it is too, because a frame's kind has to be known before it is drawn. */
 static int s_flat_frame = 1;
-static unsigned long s_on_screen, s_world, s_flat, s_other, s_widened, s_plane_doubt;
+static unsigned long s_on_screen, s_world, s_flat, s_other, s_widened;
 
 static void cross(const float a[3], const float b[3], float out[3])
 {
@@ -115,9 +124,9 @@ int dah_vr_armed(void)
         if (getenv("DAH_VR_HUD"))
             s_hud = (float)atof(getenv("DAH_VR_HUD"));
         s_check = getenv("DAH_VR_CHECK") && atoi(getenv("DAH_VR_CHECK"));
-        s_armed = pretend_headset(getenv("DAH_VR_HEAD")) || (s && *s) || s_widen > 1.0f || (x && *x && *x != '0');
+        s_armed = pretend_headset(getenv("DAH_VR_HEAD")) || (s && *s) || s_widen > 0.0f || (x && *x && *x != '0');
         if (s_armed)
-            fprintf(stderr, "[VR] separation %g, convergence %g, culling x%g\n",
+            fprintf(stderr, "[VR] separation %g, convergence %g, culling x%g (0: the game's own)\n",
                     s_separation, s_convergence, s_widen);
     }
     return s_armed;
@@ -240,33 +249,124 @@ int dah_vr_drawn_pose(uint32_t *pose_id)
     return s_drawn_eyes;
 }
 
-/* The game's side planes are the unit normals (1, 0, hw), (0, 1, hh), (-1, 0, hw), (0, -1, hh).
- * They are replaced only when they are what is expected, so that a frame set up some other way
- * keeps its own. */
-static void widen_culling(uint32_t camera)
+/* What will be seen, for the game's culling: the four corners of a view as rays in the camera's
+ * view space, at depth 1 along the direction looked in. Order as the camera keeps its corners:
+ * -x top, -x bottom, +x bottom, +x top. Game thread. */
+static int seen_view(uint32_t camera, float ray[4][3])
 {
-    const float hw = *GUEST(const float, camera + CAMERA_HALF_WIDTH);
-    const float hh = *GUEST(const float, camera + CAMERA_HALF_HEIGHT);
-    float *plane = GUEST(float, camera + CAMERA_SIDE_PLANES);
-    static const float side[4] = { 1, 0, -1, 0 }, up[4] = { 0, 1, 0, -1 };
+    static const float side[4] = { -1, -1, 1, 1 }, up[4] = { 1, -1, -1, 1 };
+    float wide = *GUEST(const float, camera + CAMERA_HALF_WIDTH);
+    float high = *GUEST(const float, camera + CAMERA_HALF_HEIGHT), more = s_widen;
+    DahVrEye eye[2];
+    int headset;
 
-    for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; i < 4; i++) {
-            const float reach = (i & 1 ? hh : hw) * (pass ? s_widen : 1.0f);
-            const float inverse = 1.0f / sqrtf(1.0f + reach * reach);
-            const float want[3] = { side[i] * inverse, up[i] * inverse, reach * inverse };
-            for (int k = 0; k < 3; k++) {
-                if (pass)
-                    plane[k * 4 + i] = want[k];
-                else if (!(fabsf(plane[k * 4 + i] - want[k]) < 1e-3f)) {
-                    if (s_plane_doubt++ < 4)
-                        fprintf(stderr, "[VR] side plane %d lane %d is %g, expected %g: left alone\n",
-                                i, k, plane[k * 4 + i], want[k]);
-                    return;
-                }
-            }
+    pthread_mutex_lock(&s_mu);
+    if ((headset = s_headset_on))
+        memcpy(eye, s_headset, sizeof eye);
+    pthread_mutex_unlock(&s_mu);
+    if (headset) {
+        wide = high = 0.0f;
+        for (int e = 0; e < 2; e++) {
+            wide = fmaxf(wide, fmaxf(eye[e].tan_right, -eye[e].tan_left));
+            high = fmaxf(high, fmaxf(eye[e].tan_up, -eye[e].tan_down));
         }
+        if (!(more > 0.0f))
+            more = 1.2f;
+    } else if (!(more > 0.0f)) {
+        return 0;
+    }
+    for (int i = 0; i < 4; i++) {
+        const float head[3] = { side[i] * wide * more, up[i] * high * more, 1.0f };
+        for (int k = 0; k < 3; k++)     /* back through the eye's rotation */
+            ray[i][k] = headset ? head[0] * eye[0].from_camera[k * 4] + head[1] * eye[0].from_camera[k * 4 + 1]
+                                      + head[2] * eye[0].from_camera[k * 4 + 2]
+                                : head[k];
+    }
+    return 1;
+}
+
+static int s_sees_more;                  /* this frame; game thread */
+
+static void to_world(uint32_t camera, const float v[3], float w, float out[3])
+{
+    const float *m = GUEST(const float, camera + CAMERA_INVERSE_VIEW);
+    for (int k = 0; k < 3; k++)
+        out[k] = v[0] * m[k] + v[1] * m[4 + k] + v[2] * m[8 + k] + w * m[12 + k];
+}
+
+/* 0xE9920 has worked out what the camera sees; put what the player sees in its place: the side
+ * planes, the corners (whose bounds choose the grid cells the scene looks through) and the
+ * triangle covered on the map. The projection and the view size stay the game's: they decide
+ * aiming, level of detail and where things land on the picture. */
+static void see_more(uint32_t camera)
+{
+    const float near_z = *GUEST(const float, camera + CAMERA_NEAR), far_z = *GUEST(const float, camera + CAMERA_FAR);
+    float *plane = GUEST(float, camera + CAMERA_SIDE_PLANES), *corner = GUEST(float, camera + CAMERA_CORNERS);
+    float *map = GUEST(float, camera + CAMERA_FOOTPRINT);
+    float ray[4][3], ahead[3] = { 0, 0, 0 }, eye[3], spread = 0.0f, size, dx, dy;
+    static const float origin[3] = { 0, 0, 0 };
+
+    if (!(s_sees_more = seen_view(camera, ray)))
+        return;
+    for (int i = 0; i < 4; i++) {
+        float n[3];
+        cross(ray[i], ray[(i + 1) & 3], n);
+        size = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        for (int k = 0; k < 3; k++) {
+            plane[k * 4 + i] = n[k] / size;
+            ahead[k] += ray[i][k];
+        }
+        for (int far_end = 0; far_end < 2; far_end++) {
+            const float depth = far_end ? far_z : near_z;
+            const float p[3] = { ray[i][0] * depth, ray[i][1] * depth, ray[i][2] * depth };
+            to_world(camera, p, 1.0f, &corner[(far_end * 4 + i) * 3]);
+        }
+    }
+    /* The map: a triangle from a little behind the eye, as wide as the corners spread seen from
+     * above. Looking steeply up or down they spread all round: then as wide as a triangle can
+     * usefully be. */
+    to_world(camera, origin, 1.0f, eye);
+    to_world(camera, ahead, 0.0f, ray[0]);
+    dx = ray[0][0]; dy = ray[0][1];
+    size = sqrtf(dx * dx + dy * dy);
+    if (size > 1e-3f) {
+        dx /= size; dy /= size;
+        for (int i = 0; i < 4; i++) {
+            const float *c = &corner[(4 + i) * 3];
+            spread = fmaxf(spread, fabsf(atan2f((c[1] - eye[1]) * dx - (c[0] - eye[0]) * dy,
+                                                (c[0] - eye[0]) * dx + (c[1] - eye[1]) * dy)));
+        }
+        if (!(spread < 1.4f))
+            spread = 1.4f;                  /* 80 degrees to each side */
+        map[0] = eye[0] - dx * MAP_BEHIND;
+        map[1] = eye[1] - dy * MAP_BEHIND;
+        for (int i = 0; i < 2; i++) {       /* +x is to the left, which is anticlockwise from above */
+            const float a = i ? -tanf(spread) : tanf(spread), reach = far_z + MAP_BEHIND;
+            map[2 + i * 2] = map[0] + (dx - dy * a) * reach;
+            map[3 + i * 2] = map[1] + (dy + dx * a) * reach;
+        }
+    }
     s_widened++;
+}
+
+/* 0x000DFED0, the sphere test of everything drawn, also cuts at the camera's near depth; a head
+ * turned far enough sees things beside and behind the camera. The side planes are the player's
+ * by now, so let them decide, and answer "crosses near" as the game would have. */
+void dah_vr_sphere_test(void)
+{
+    const uint32_t camera = g_ecx, out = GUEST_U32(g_esp + 12), flags = GUEST_U32(g_esp + 16);
+    float *near_z = GUEST(float, camera + CAMERA_NEAR);
+    const float was = *near_z;
+
+    if (!s_sees_more) {
+        sub_000DFED0();
+        return;
+    }
+    *near_z = -*GUEST(const float, camera + CAMERA_FAR);
+    sub_000DFED0();
+    *near_z = was;
+    if ((g_eax & 0xFFu) && was - GUEST(const float, out)[2] > -GUEST(const float, out)[3])
+        *GUEST(uint32_t, flags) |= 1u;
 }
 
 void dah_vr_begin_frame(void)
@@ -287,16 +387,15 @@ void dah_vr_begin_frame(void)
             s_count++;
     }
     pthread_mutex_unlock(&s_mu);
-    if (s_widen > 1.0f)
-        widen_culling(camera);
+    see_more(camera);
 }
 
 void dah_vr_stats(void)
 {
     if (dah_vr_armed())
-        fprintf(stderr, "[VR] batches placed %lu, on the virtual screen %lu, flat %lu, other cameras %lu; frames widened %lu, "
-                        "plane doubts %lu; projection %g %g %g %g\n",
-                s_world, s_on_screen, s_flat, s_other, s_widened, s_plane_doubt,
+        fprintf(stderr, "[VR] batches placed %lu, on the virtual screen %lu, flat %lu, other cameras %lu; frames widened %lu; "
+                        "projection %g %g %g %g\n",
+                s_world, s_on_screen, s_flat, s_other, s_widened,
                 s_count ? s_noted[s_newest].p00 : 0, s_count ? s_noted[s_newest].p11 : 0,
                 s_count ? s_noted[s_newest].p22 : 0, s_count ? s_noted[s_newest].p32 : 0);
     for (int i = 0; dah_vr_armed() && i < 16 && s_others[i].n; i++)

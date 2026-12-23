@@ -328,6 +328,7 @@ void dah_scene_trace_layer(void);
 void dah_coverage_hit(uint32_t va);
 int dah_vr_armed(void);                            /* src/dah_vr_view.c */
 void dah_vr_begin_frame(void);
+void dah_vr_sphere_test(void);
 
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
@@ -349,6 +350,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     if (xbox_va == DAH_XINPUT_GETSTATE_VA) return dah_XInputGetState;
     /* DAH_STEREO, DAH_VR_WIDEN, DAH_XR: note the camera as each frame begins. */
     if (xbox_va == 0x000E0A40u && dah_vr_armed()) return dah_vr_begin_frame;
+    if (xbox_va == 0x000DFED0u && dah_vr_armed()) return dah_vr_sphere_test;
     /* Debug only: DAH_LUA_SELFTEST=<dir> runs Lua test chunks through the lifted
      * VM at the game's first lua_open (docs/lua-vm-validation.md). */
     if (xbox_va == 0x00192480u && dah_lua_selftest_armed()) return dah_lua_selftest_open;

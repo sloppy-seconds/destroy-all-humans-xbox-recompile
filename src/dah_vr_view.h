@@ -37,6 +37,7 @@ int dah_vr_screen(int eye, float row[3][4]);
  * widened) after it. */
 int dah_vr_armed(void);
 void dah_vr_begin_frame(void);
+void dah_vr_sphere_test(void);         /* 0x000DFED0 */
 
 void dah_vr_stats(void);
 
