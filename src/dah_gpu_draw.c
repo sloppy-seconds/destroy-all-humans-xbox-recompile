@@ -25,6 +25,7 @@
  * away from the known-good path.
  */
 
+#include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -56,6 +57,10 @@ extern uintptr_t g_xbox_mem_offset;
 #define GUEST_PTR(va) ((void *)((uintptr_t)(uint32_t)(va) + g_xbox_mem_offset))
 
 /* Implemented in dah_gpu_sdl3.c; declared here for the callers below. */
+#include "dah_xr_gpu.h"
+#include "dah_vr_present.h"
+#include "dah_vr_view.h"
+
 int  dah_gpu_draw_enabled(void);
 void dah_gpu_draw_dump(void);
 void dah_gpu_draw_stats(void);
@@ -436,7 +441,8 @@ static SDL_GPUTexture *ddg_rt, *ddg_depth;
 static SDL_GPUFence *ddg_fence;   /* last frame's submit, waited by the window thread */
 /* Surface cache size. Eviction is least recently used (ddg_targets), so this is a
  * working-set size, not a hard ceiling on how many surfaces a title may use. */
-#define DDG_RT_MAX 32
+#define DDG_RT_MAX 64
+#define DDG_RT_USED (dah_vr_stereo() ? DDG_RT_MAX : 32)     /* two eyes: twice the targets */
 static struct { uint32_t va, w, h; int open; unsigned long draws, last_use;
                 SDL_GPUTexture *rt, *depth, *ms; }
     ddg_rts[DDG_RT_MAX];
@@ -473,6 +479,9 @@ static unsigned long ddg_n_rt_evict;
 static unsigned long ddg_fmt_reject[256];   /* slots recycled (LRU) */
 static int ddg_rt_n;
 static uint32_t ddg_rt_va;
+/* Two eyes (src/dah_vr_view.c): every surface the game draws into has a second target for the
+ * right eye, found by its address with the low bit set (surfaces are aligned). 0 or 1. */
+static uint32_t ddg_eye;
 /* The target a batch draws into has to carry its own "already cleared this
  * frame" flag. With one global flag, every switch between the two back buffers
  * re-ran the clear and wiped what the other pass had drawn. */
@@ -1717,6 +1726,7 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
  * last time. Distinct (address, size) pairs are few, so this stays bounded. */
 static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
 {
+    va |= ddg_eye;
     SDL_GPUTextureCreateInfo ti;
     int i;
 
@@ -1768,7 +1778,7 @@ static int ddg_targets(uint32_t va, uint32_t w, uint32_t h)
                 if (ddg_rts[i].h > h) h = ddg_rts[i].h;
                 break;
             }
-        if (slot < 0 && ddg_rt_n < DDG_RT_MAX)
+        if (slot < 0 && ddg_rt_n < DDG_RT_USED)
             slot = ddg_rt_n++;
         if (slot < 0) {
             slot = 0;
@@ -1876,6 +1886,30 @@ static float ddg_depth_norm(float z, const Nv2aBatch *b)
     return z < 0.0f ? 0.0f : (z > 1.0f ? 1.0f : z);
 }
 
+/* Whether a batch in pixels is part of the HUD, rather than a pass over the whole picture (a
+ * fade, the glow) or work on some smaller surface: the bounds decide. */
+static int ddg_sampled_target;          /* this batch's first texture was drawn here itself */
+static float ddg_screen[3][4];          /* where this batch goes on the virtual screen */
+static int ddg_on_screen;
+
+static int ddg_part_of_picture(const Nv2aSurface *s, const float lo[2], const float hi[2])
+{
+    return !ddg_sampled_target && s->width >= 640 && s->height >= 480
+        && (lo[0] > 1.0f || lo[1] > 1.0f
+            || hi[0] < (float)s->width - 1.0f || hi[1] < (float)s->height - 1.0f);
+}
+
+static int ddg_cpu_belongs_on_screen(const Nv2aBatch *b, const Nv2aSurface *s)
+{
+    float lo[2] = { 1e9f, 1e9f }, hi[2] = { -1e9f, -1e9f };
+    for (uint32_t i = 0; i < b->count; i++) {
+        const Nv2aVertex *v = &b->vertices[i];
+        lo[0] = fminf(lo[0], v->x); hi[0] = fmaxf(hi[0], v->x);
+        lo[1] = fminf(lo[1], v->y); hi[1] = fmaxf(hi[1], v->y);
+    }
+    return ddg_part_of_picture(s, lo, hi);
+}
+
 static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
                         const Nv2aSurface *s, const Nv2aTexture *tex)
 {
@@ -1914,6 +1948,8 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
         ddg_ring[ddg_ring_i].vtb_bytes = nb;
     }
 
+    ddg_on_screen = dah_vr_stereo() && ddg_cpu_belongs_on_screen(b, s)
+                    && dah_vr_screen((int)ddg_eye, ddg_screen);
     d = ddg_stage;
     /* Point-coverage probe: which batches actually draw at the chosen pixel? */
     if (ddg_probe_on && ddg_probe_hits < 60) {
@@ -2072,6 +2108,15 @@ static int ddg_vertices(SDL_GPUCommandBuffer *cmd, const Nv2aBatch *b,
             float w = 1.0f / v->rhw;
             f[0] *= w; f[1] *= w; f[2] *= w; f[3] = w;
         }
+        if (ddg_on_screen) {            /* as in ddg_prog_tail */
+            float (*vr)[4] = ddg_screen;
+            const float w = f[3], x = f[0] / w, y = f[1] / w, z = f[2] / w;
+            const float vw = vr[2][0] * x + vr[2][1] * y + vr[2][2];
+            f[0] = (vr[0][0] * x + vr[0][1] * y + vr[0][2]) * w;
+            f[1] = (vr[1][0] * x + vr[1][1] * y + vr[1][2]) * w;
+            f[2] = z * vw * w;
+            f[3] = vw * w;
+        }
         memcpy(&f[18], v->tc, sizeof v->tc);
         f[4] = ((c >> 16) & 0xFFu) / 255.0f;
         f[5] = ((c >> 8) & 0xFFu) / 255.0f;
@@ -2155,6 +2200,7 @@ typedef struct {
     float fogc[4];    /* rgb, debug mode */
     float tcs[2][4];  /* stage scales: s0.xy s1.xy | s2.xy s3.xy */
     float misc[4];    /* near-z plane on */
+    float vr[3][4];   /* rows of dah_vr_screen_rows; vr[0][3]: use them */
 } DdgProgUniforms;
 
 static const char *ddg_prog_head =
@@ -2171,7 +2217,7 @@ static const char *ddg_prog_head =
     "out float gl_ClipDistance[2];\n"
     "layout(std140, set = 1, binding = 0) uniform U {\n"
     "    vec4 c[192]; vec4 u_aa; vec4 u_surf; vec4 u_uv; vec4 u_fog; vec4 u_fogc;\n"
-    "    vec4 u_tcs[2]; vec4 u_misc;\n"
+    "    vec4 u_tcs[2]; vec4 u_misc; vec4 u_vr[3];\n"
     "};\n"
     "#define NV2A_C(i) c[i]\n";
 
@@ -2205,6 +2251,11 @@ static const char *ddg_prog_tail =
     "    float nx = (x / u_surf.x) * 2.0 - 1.0;\n"
     "    float ny = 1.0 - (y / u_surf.y) * 2.0;\n"
     "    float nz = clamp((p.z - u_surf.z) / (u_surf.w - u_surf.z), 0.0, 1.0);\n"
+    "    if (u_vr[0].w != 0.0) {\n"           /* on the virtual screen (dah_vr_view.h) */
+    "        vec3 q = vec3(nx, ny, 1.0);\n"
+    "        float vw = dot(u_vr[2].xyz, q);\n"
+    "        gl_Position = vec4(dot(u_vr[0].xyz, q), dot(u_vr[1].xyz, q), nz * vw, vw) * w;\n"
+    "    } else\n"
     "    gl_Position = vec4(nx * w, ny * w, nz * w, w);\n"
     /* backend_from_xf + ddg_vertices' unpacking */
     "    vCol = ddg_q8(d0);\n"
@@ -2221,8 +2272,9 @@ static const char *ddg_prog_tail =
     "}\n";
 
 #define DDG_VSH_SLOTS 1024            /* open-addressed by program hash */
-static struct { uint64_t hash; SDL_GPUShader *vs; int failed; } ddg_vsh[DDG_VSH_SLOTS];
+static struct { uint64_t hash; SDL_GPUShader *vs; int failed, placed; } ddg_vsh[DDG_VSH_SLOTS];
 static int ddg_vsh_n;
+static int ddg_prog_placed;             /* the program places its vertices with constants 36 to 39 */
 
 /* The vertex shader for a program, compiled on first sight. NULL: this program
  * cannot be run here (translation or compile failed, or the table is full);
@@ -2235,7 +2287,10 @@ static SDL_GPUShader *ddg_prog_shader(const Nv2aProgramBatch *pb)
 
     for (;; k = (k + 1) % DDG_VSH_SLOTS) {
         if (ddg_vsh[k].hash == pb->program_hash)
+        {
+            ddg_prog_placed = ddg_vsh[k].placed;
             return ddg_vsh[k].failed ? NULL : ddg_vsh[k].vs;
+        }
         if (!ddg_vsh[k].hash)
             break;
     }
@@ -2250,6 +2305,7 @@ static SDL_GPUShader *ddg_prog_shader(const Nv2aProgramBatch *pb)
                 (unsigned long long)pb->program_hash, len);
         return NULL;
     }
+    ddg_prog_placed = ddg_vsh[k].placed = strstr(body, "NV2A_C(39)") != NULL;
     snprintf(src, sizeof src, "%s%s%s", ddg_prog_head, body, ddg_prog_tail);
     {   /* Debug only: DAH_GPU_VSH_DUMP=<dir> saves each translated program's body. */
         const char *dd = getenv("DAH_GPU_VSH_DUMP");
@@ -2316,6 +2372,21 @@ static int ddg_upload(SDL_GPUCommandBuffer *cmd, SDL_GPUTransferBuffer *tb,
     return 1;
 }
 
+/* The same for a program batch that the main camera did not draw. */
+static int ddg_belongs_on_screen(const Nv2aProgramBatch *pb, const Nv2aSurface *s)
+{
+    float lo[2] = { 1e9f, 1e9f }, hi[2] = { -1e9f, -1e9f };
+
+    if (ddg_prog_placed)            /* an interface window: its own camera, on the picture */
+        return !ddg_sampled_target && s->width >= 640 && s->height >= 480;
+    for (uint32_t i = 0; i < pb->input_count; i++) {        /* already in pixels */
+        const float *v = pb->inputs[i][0];
+        lo[0] = fminf(lo[0], v[0]); hi[0] = fmaxf(hi[0], v[0]);
+        lo[1] = fminf(lo[1], v[1]); hi[1] = fmaxf(hi[1], v[1]);
+    }
+    return ddg_part_of_picture(s, lo, hi);
+}
+
 /* ddg_vertices' counterpart for a program batch: inputs into the slot's vertex
  * buffer, indices into its index buffer, constants and epilogue parameters
  * into the vertex uniform block. */
@@ -2342,6 +2413,14 @@ static int ddg_prog_upload(SDL_GPUCommandBuffer *cmd, const Nv2aProgramBatch *pb
         return 0;
 
     memcpy(u.c, pb->constants, sizeof u.c);
+    memset(u.vr, 0, sizeof u.vr);
+    ddg_on_screen = dah_vr_armed()
+                    && !(ddg_prog_placed && dah_vr_place_batch(u.c + 36, (int)ddg_eye))
+                    && ddg_belongs_on_screen(pb, s) && dah_vr_screen((int)ddg_eye, ddg_screen);
+    if (ddg_on_screen) {
+        memcpy(u.vr, ddg_screen, sizeof u.vr);
+        u.vr[0][3] = 1.0f;
+    }
     u.aa[0] = pb->aa_sx; u.aa[1] = pb->aa_sy;
     u.aa[2] = pb->clip_w; u.aa[3] = pb->clip_z;
     u.surf[0] = (float)s->width; u.surf[1] = (float)s->height;
@@ -2912,7 +2991,7 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
         for (i = 0; i < ddg_rt_n; i++) {
             if (!ddg_rts[i].rt)
                 continue;
-            if (ddg_rts[i].va != t->offset || ddg_rts[i].w != t->width ||
+            if (ddg_rts[i].va != (t->offset | ddg_eye) || ddg_rts[i].w != t->width ||
                 ddg_rts[i].h != t->height)
                 continue;
             /* Bisect: restrict feedback to one surface, so the darkening can be
@@ -2936,6 +3015,7 @@ static SDL_GPUTexture *ddg_texture(const Nv2aTexture *t, SDL_GPUCommandBuffer *c
                 ddg_download_ppm(ddg_rts[i].rt, ddg_rts[i].w * ddg_scale,
                                  ddg_rts[i].h * ddg_scale, 4, fl);
             }
+            ddg_sampled_target = 1;
             return ddg_rts[i].rt;
         }
     }
@@ -3880,6 +3960,7 @@ void dah_gpu_draw_frame_end(void)
      * reached. Ordering is done with a fence on the last submit instead, and
      * the window thread waits on that with a timeout.
      * One wait per frame, not per batch, still holds -- it just moved. */
+    dah_vr_frame_end();
     if (*ddg_open_cur) {
         ddg_frame_ready = 1;
         *ddg_open_cur = 0;
@@ -3975,8 +4056,39 @@ static SDL_GPUGraphicsPipeline *ddg_clear_pipe(int cmask, int cz, int cs)
     return ddg_clear_pipes[k];
 }
 
-void dah_gpu_draw_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs,
-                        uint32_t flags, uint32_t argb, uint32_t zstencil)
+/* The clip rectangle of a batch on the virtual screen: the bounds of where its corners go. With
+ * the head tilted the bounds are a little larger than the rectangle. */
+static void ddg_move_clip(const Nv2aSurface *s, int *x0, int *y0, int *x1, int *y1)
+{
+    float lo[2] = { 1e9f, 1e9f }, hi[2] = { -1e9f, -1e9f };
+    const float size[2] = { (float)s->width, (float)s->height };
+
+    for (int k = 0; k < 4; k++) {
+        const float x = (float)(k & 1 ? *x1 : *x0) / size[0] * 2.0f - 1.0f;
+        const float y = 1.0f - (float)(k & 2 ? *y1 : *y0) / size[1] * 2.0f;
+        float p[3];
+        for (int i = 0; i < 3; i++)
+            p[i] = ddg_screen[i][0] * x + ddg_screen[i][1] * y + ddg_screen[i][2];
+        if (!(p[2] > 1e-3f)) {          /* behind the eye: no useful bounds */
+            *x0 = *y0 = 0;
+            *x1 = (int)s->width; *y1 = (int)s->height;
+            return;
+        }
+        p[0] = (p[0] / p[2] + 1.0f) * 0.5f * size[0];
+        p[1] = (1.0f - p[1] / p[2]) * 0.5f * size[1];
+        for (int i = 0; i < 2; i++) {
+            lo[i] = fminf(lo[i], p[i]);
+            hi[i] = fmaxf(hi[i], p[i]);
+        }
+    }
+    *x0 = (int)floorf(fminf(fmaxf(lo[0], 0.0f), size[0]));
+    *y0 = (int)floorf(fminf(fmaxf(lo[1], 0.0f), size[1]));
+    *x1 = (int)ceilf(fminf(fmaxf(hi[0], 0.0f), size[0]));
+    *y1 = (int)ceilf(fminf(fmaxf(hi[1], 0.0f), size[1]));
+}
+
+static void ddg_clear_one(const Nv2aSurface *sc, const Nv2aRenderState *rs,
+                          uint32_t flags, uint32_t argb, uint32_t zstencil)
 {
     SDL_GPUCommandBuffer *cmd;
     SDL_GPURenderPass *rp;
@@ -4039,6 +4151,17 @@ void dah_gpu_draw_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs,
             uint32_t x0 = sc->clip_x, y0 = sc->clip_y;
             uint32_t x1 = reach_w < ddg_rt_w ? reach_w : ddg_rt_w;
             uint32_t y1 = reach_h < ddg_rt_h ? reach_h : ddg_rt_h;
+            /* An interface window clears the depth behind itself: that goes where the window
+             * goes (ddg_part_of_picture's rule). */
+            if (dah_vr_stereo() && ddg_rt_w >= 640 && ddg_rt_h >= 480
+                && (x0 > 1 || y0 > 1 || x1 + 1 < ddg_rt_w || y1 + 1 < ddg_rt_h)
+                && dah_vr_screen((int)ddg_eye, ddg_screen)) {
+                Nv2aSurface whole = *sc;
+                int r[4] = { (int)x0, (int)y0, (int)x1, (int)y1 };
+                whole.width = ddg_rt_w; whole.height = ddg_rt_h;
+                ddg_move_clip(&whole, &r[0], &r[1], &r[2], &r[3]);
+                x0 = (uint32_t)r[0]; y0 = (uint32_t)r[1]; x1 = (uint32_t)r[2]; y1 = (uint32_t)r[3];
+            }
             SDL_GPUColorTargetInfo ct = ddg_color_target(ld, (SDL_FColor){ 0, 0, 0, 0 });
             rp = SDL_BeginGPURenderPass(cmd, &ct,
                 1,
@@ -4105,7 +4228,18 @@ void dah_gpu_draw_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs,
                 sc->color_va, flags, cz ? zc : -1.0f, cs ? (zstencil & 0xFFu) : 0u, ccol);
 }
 
-void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
+void dah_gpu_draw_clear(const Nv2aSurface *sc, const Nv2aRenderState *rs,
+                        uint32_t flags, uint32_t argb, uint32_t zstencil)
+{
+    ddg_clear_one(sc, rs, flags, argb, zstencil);
+    if (!dah_vr_stereo())
+        return;
+    ddg_eye = 1;
+    ddg_clear_one(sc, rs, flags, argb, zstencil);
+    ddg_eye = 0;
+}
+
+static void ddg_draw_one(const Nv2aSurface *sc, const Nv2aBatch *b)
 {
     /* `sc` describes the CLIP rectangle (nv2a_backend.h); vertices are in
      * whole-buffer pixels. Everything below works on `s`, the same surface
@@ -4322,6 +4456,8 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
      * single-stage picture this used to draw, which is worse than untextured. */
     SDL_GPUTexture *texs[4];
     int ntex = 0;
+    int stage0_is_target = 0;
+    ddg_sampled_target = 0;
     if (!ddg_skip_tex) {
         const Nv2aTexture *stages[4] = { b->texture, b->texture1, b->texture2,
                                          b->texture3 };
@@ -4339,8 +4475,11 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
             if (!g)
                 break;
             texs[ntex++] = g;
+            if (i == 0)
+                stage0_is_target = ddg_sampled_target;      /* later stages stay bound unused */
         }
     }
+    ddg_sampled_target = stage0_is_target;
     tex = ntex ? texs[0] : NULL;
     /* Does a second binding poison the whole fragment-sampler set write, or is
      * it the second texture itself? Duplicating stage 0 into every slot keeps
@@ -4489,6 +4628,8 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
         int x1 = x0 + (int)sc->width, y1 = y0 + (int)sc->height;
         if (x1 > (int)s->width)  x1 = (int)s->width;
         if (y1 > (int)s->height) y1 = (int)s->height;
+        if (ddg_on_screen)
+            ddg_move_clip(s, &x0, &y0, &x1, &y1);
         if (x0 > x1) x0 = x1;
         if (y0 > y1) y0 = y1;
         SDL_SetGPUScissor(rp, &(SDL_Rect){ .x = x0 * (int)ddg_scale, .y = y0 * (int)ddg_scale,
@@ -4597,6 +4738,16 @@ void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
         dah_gpu_draw_stats();
 }
 
+void dah_gpu_draw(const Nv2aSurface *sc, const Nv2aBatch *b)
+{
+    ddg_draw_one(sc, b);
+    if (!dah_vr_stereo() || ddg_prog_refused)
+        return;                 /* a refused batch comes back through the CPU route, both eyes then */
+    ddg_eye = 1;
+    ddg_draw_one(sc, b);
+    ddg_eye = 0;
+}
+
 /* Blit the frame the GPU drew onto the swapchain image. Returns 1 if it did. */
 /* Presenting.
  *
@@ -4644,6 +4795,8 @@ static uint32_t ddg_pw[DDG_PRESENT_N], ddg_ph[DDG_PRESENT_N];
 static int ddg_p_latest = -1, ddg_p_reading = -1;
 static float ddg_p_lut[DDG_PRESENT_N][256][4];
 static int ddg_p_lut_on[DDG_PRESENT_N];
+static int ddg_p_eyes[DDG_PRESENT_N];           /* two pictures side by side, for this pose */
+static uint32_t ddg_p_pose[DDG_PRESENT_N];
 static pthread_mutex_t ddg_p_mu = PTHREAD_MUTEX_INITIALIZER;
 static SDL_GPUShader *ddg_p_vs, *ddg_p_fs;
 static SDL_GPUGraphicsPipeline *ddg_p_pipe;
@@ -4741,6 +4894,54 @@ static void ddg_p_aspect(uint32_t w, uint32_t h, uint32_t *aw, uint32_t *ah)
     *aw = ew ? ew : w; *ah = ew ? eh : h;
 }
 
+/* Two eyes: both targets for `va` side by side in one texture, left eye left. NULL when either
+ * is missing (then the caller shows the one it has). */
+static SDL_GPUTexture *ddg_side_by_side(uint32_t va, uint32_t *w, uint32_t *h)
+{
+    static SDL_GPUTexture *both;
+    static uint32_t bw, bh;
+    SDL_GPUTexture *eye[2] = { NULL, NULL };
+    SDL_GPUCommandBuffer *cmd;
+    SDL_GPUCopyPass *cp;
+    uint32_t ew = 0, eh = 0;
+    int i;
+
+    for (i = 0; i < ddg_rt_n; i++)
+        if (ddg_rts[i].rt && (ddg_rts[i].va & ~1u) == va) {
+            eye[ddg_rts[i].va & 1u] = ddg_rts[i].rt;
+            ew = ddg_rts[i].w; eh = ddg_rts[i].h;
+        }
+    if (!eye[0] || !eye[1])
+        return NULL;
+    if (!both || bw != ew || bh != eh) {
+        SDL_GPUTextureCreateInfo ti;
+        if (both)
+            ddg_retire_texture(both);
+        memset(&ti, 0, sizeof ti);
+        ti.type = SDL_GPU_TEXTURETYPE_2D;
+        ti.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+        ti.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        ti.width = 2 * ew * ddg_scale; ti.height = eh * ddg_scale;
+        ti.layer_count_or_depth = 1; ti.num_levels = 1;
+        if (!(both = SDL_CreateGPUTexture(ddg_dev, &ti)))
+            return NULL;
+        bw = ew; bh = eh;
+    }
+    if (!(cmd = SDL_AcquireGPUCommandBuffer(ddg_dev)))
+        return NULL;
+    cp = SDL_BeginGPUCopyPass(cmd);
+    for (i = 0; i < 2; i++)
+        SDL_CopyGPUTextureToTexture(cp,
+            &(SDL_GPUTextureLocation){ .texture = eye[i] },
+            &(SDL_GPUTextureLocation){ .texture = both, .x = (Uint32)i * ew * ddg_scale },
+            ew * ddg_scale, eh * ddg_scale, 1, false);
+    SDL_EndGPUCopyPass(cp);
+    if (!SDL_SubmitGPUCommandBuffer(cmd))
+        return NULL;
+    *w = 2 * ew; *h = eh;
+    return both;
+}
+
 /* Executor thread, at a flip: copy the target for `va` into a present slot.
  * lut: the title's ramp, 3 x 256 (R, G, B), or NULL for none. */
 int dah_gpu_draw_publish(uint32_t va, const uint8_t *lut)
@@ -4749,15 +4950,21 @@ int dah_gpu_draw_publish(uint32_t va, const uint8_t *lut)
     uint32_t sw = ddg_rt_w, sh = ddg_rt_h;
     SDL_GPUCommandBuffer *cmd;
     SDL_GPUCopyPass *cp;
-    int i, k;
+    int i, k, eyes;
+    uint32_t pose;
 
     if (!ddg_p_vs || !ddg_p_fs)
         return 0;
+    eyes = dah_vr_drawn_pose(&pose);
     for (k = 0; k < ddg_rt_n; k++)
         if (ddg_rts[k].va == va && ddg_rts[k].rt) {
             src = ddg_rts[k].rt; sw = ddg_rts[k].w; sh = ddg_rts[k].h;
             break;
         }
+    if (dah_vr_drawn_two()) {
+        SDL_GPUTexture *both = ddg_side_by_side(va, &sw, &sh);
+        if (both) src = both; else eyes = 0;
+    }
     if (!src || !sw || !sh)
         return 0;
     sw *= ddg_scale;                    /* the target's real size */
@@ -4801,6 +5008,8 @@ int dah_gpu_draw_publish(uint32_t va, const uint8_t *lut)
             ddg_p_lut[i][k][2] = lut[512 + k] / 255.0f;
             ddg_p_lut[i][k][3] = 1.0f;
         }
+    ddg_p_eyes[i] = eyes;
+    ddg_p_pose[i] = pose;
     pthread_mutex_lock(&ddg_p_mu);
     ddg_p_latest = i;
     pthread_mutex_unlock(&ddg_p_mu);
@@ -4987,6 +5196,9 @@ static void ddg_ov_draw(SDL_GPURenderPass *rp, uint32_t dw, uint32_t dh)
     SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
 }
 
+/* 0 or 1: only the left or right one of two pictures (dah_gpu_draw_present_eye). */
+static int ddg_p_part = -1;
+
 /* Window thread: draw the newest published frame into the swapchain image,
  * letterboxed to dw x dh. The caller submits `cmd` and then calls
  * dah_gpu_draw_present_done. Returns 0 if nothing was drawn (the pass still
@@ -5001,7 +5213,7 @@ int dah_gpu_draw_present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swap,
     int i;
 
     pthread_mutex_lock(&ddg_p_mu);
-    i = ddg_p_latest;
+    i = ddg_p_reading >= 0 ? ddg_p_reading : ddg_p_latest;     /* held by present_begin */
     ddg_p_reading = i;
     pthread_mutex_unlock(&ddg_p_mu);
     if (i >= 0 && (!ddg_p_pipe || ddg_p_fmt != fmt)) {
@@ -5062,14 +5274,18 @@ int dah_gpu_draw_present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swap,
         uint32_t aw, ah;
         w = ddg_pw[i]; h = ddg_ph[i];
         ddg_p_aspect(w, h, &aw, &ah);
-        if (aw && ah) {         /* 0:0 = fill the whole window */
+        if (dah_vr_stereo() && w >= 2 * h)
+            aw = w == aw ? aw : 2 * aw;     /* two pictures, each of the shape asked for */
+        if (ddg_p_part >= 0)
+            fw = 2 * dw;        /* one eye's half fills the target */
+        else if (aw && ah) {         /* 0:0 = fill the whole window */
             if ((uint64_t)dw * ah > (uint64_t)dh * aw)
                 fw = (uint32_t)((uint64_t)dh * aw / ah);
             else
                 fh = (uint32_t)((uint64_t)dw * ah / aw);
         }
         SDL_SetGPUViewport(rp, &(SDL_GPUViewport){
-            .x = (float)((dw - fw) / 2), .y = (float)((dh - fh) / 2),
+            .x = ddg_p_part >= 0 ? -(float)dw * (float)ddg_p_part : (float)((dw - fw) / 2), .y = (float)((dh - fh) / 2),
             .w = (float)fw, .h = (float)fh, .min_depth = 0.0f, .max_depth = 1.0f });
         SDL_BindGPUGraphicsPipeline(rp, ddg_p_pipe);
         SDL_BindGPUFragmentSamplers(rp, 0, &(SDL_GPUTextureSamplerBinding){
@@ -5082,6 +5298,31 @@ int dah_gpu_draw_present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swap,
         SDL_EndGPURenderPass(rp);
     }
     return i >= 0;
+}
+
+int dah_gpu_draw_present_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target,
+                             SDL_GPUTextureFormat fmt, uint32_t w, uint32_t h, int eye)
+{
+    int r;
+    ddg_p_part = eye;
+    r = dah_gpu_draw_present(cmd, target, fmt, w, h);
+    ddg_p_part = -1;
+    return r;
+}
+
+int dah_gpu_draw_present_begin(DahPresentInfo *info)
+{
+    int i;
+    pthread_mutex_lock(&ddg_p_mu);
+    i = ddg_p_reading = ddg_p_latest;
+    pthread_mutex_unlock(&ddg_p_mu);
+    if (i < 0)
+        return 0;
+    info->eyes = ddg_p_eyes[i];
+    info->pose_id = ddg_p_pose[i];
+    info->w = ddg_p_eyes[i] ? ddg_pw[i] / 2 : ddg_pw[i];
+    info->h = ddg_ph[i];
+    return 1;
 }
 
 void dah_gpu_draw_present_done(void)
@@ -5110,6 +5351,10 @@ int dah_gpu_draw_download(uint32_t va, uint8_t **buf, size_t *cap,
             src = ddg_rts[i].rt; sw = ddg_rts[i].w; sh = ddg_rts[i].h;
             break;
         }
+    if (dah_vr_drawn_two()) {
+        SDL_GPUTexture *both = ddg_side_by_side(va, &sw, &sh);
+        if (both) src = both;
+    }
     if (!src || !sw || !sh)
         return 0;
     {
@@ -5193,6 +5438,9 @@ void dah_gpu_draw_consume(void)
 
 void dah_gpu_draw_stats(void)
 {
+    static unsigned vr_calls;
+    if ((vr_calls++ & 255u) == 0)
+        dah_vr_stats();
     DDG_LOG("clears: %lu whole-target, %lu clip-rectangle\n", ddg_n_clear, ddg_n_clear_partial);
     /* Which surfaces we actually rasterise into. The Earth batches produce no
      * pixels in the front buffer, and the obvious explanation is that they draw

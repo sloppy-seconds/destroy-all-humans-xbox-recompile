@@ -188,6 +188,8 @@ set(GAME_SOURCES
     src/readable/contact.c
     src/dah_gpu_sdl3.c
     src/dah_gpu_draw.c
+    src/dah_vr_math.c
+    src/dah_vr_view.c
     src/dah_rc_glsl.c
     src/dah_intro.c
     src/dah_fb_stub.c
