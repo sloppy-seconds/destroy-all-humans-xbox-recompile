@@ -2074,3 +2074,94 @@ int memory_writes_node_run_release_c(GuestRange *out, int max)
  * object's class pointer is on the hot path, and its callee writes are not
  * nameable from the entry state. The refcount-hold path is modelled in the
  * history but never fires on a captured route. */
+
+/* ------------------------------------------------- frees through a vtable */
+
+/* 0x000B9CB0. Release a shared string's block: hand its header, the size it was
+ * allocated with (header + capacity + the terminating zero, as 0x000B9CD0 asked
+ * for) and the string tag to the memory manager's free slot. The callers do this
+ * when the last reference goes. Returns what the manager's free leaves. */
+#define SHARED_STRING_TAG 0x11u
+
+typedef struct {
+    uint32_t unknown_0x00[5];
+    uint32_t release;            /* +0x14  (block, size, tag) */
+} MemoryManagerVtable;
+_Static_assert(offsetof(MemoryManagerVtable, release) == 0x14, "MemoryManagerVtable layout");
+
+static uint32_t shared_string_free(uint32_t header_va)
+{
+    const SharedStringHeader *header = GUEST(const SharedStringHeader, header_va);
+    uint32_t manager = GUEST_U32(VECTOR_MGR_VA);
+    uint32_t vtable = GUEST_U32(manager);
+    uint32_t args[3] = { header_va, header->capacity + (uint32_t)sizeof *header + 1u, SHARED_STRING_TAG };
+    return guest_call(GUEST(const MemoryManagerVtable, vtable)->release, manager, vtable, 3, args);
+}
+
+/* thiscall (the header, not the text pointer); one saved register; plain ret */
+void memory_glue_shared_string_free(void)
+{
+    uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = shared_string_free(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The only manager class (vtable 0x0023D7B8, installed by 0x001827A0) frees with
+ * 0x00181540, which is the game's free() of the block and nothing else; the size
+ * and the tag are ignored. Every allocator class has heap_free in its slot. The
+ * two tests state those facts; neither is expected to fail. */
+int memory_writes_shared_string_free(GuestRange *out, int max)
+{
+    uint32_t vtable = GUEST_U32(GUEST_U32(VECTOR_MGR_VA));
+    if (GUEST(const MemoryManagerVtable, vtable)->release != VECTOR_FREE_VA
+        || heap_dealloc_target() != HEAP_FREE_VA)
+        return -1;
+    return memory_heap_free_writes(out, max, g_ecx);
+}
+
+/* 0x0010D950. Drop a vertex record's data: when the record owns it (the format
+ * word's top bit, set by the allocating routine 0x0010D980) and has any, free it
+ * through the current allocator and forget the pointer. The format word stays.
+ * Returns whether something was freed, with what the free left in *result_out. */
+typedef struct {
+    int32_t  format;             /* +0x00  vertex format bits; negative: owns the data */
+    uint32_t data;               /* +0x04 */
+} OwnedVertexData;
+_Static_assert(offsetof(OwnedVertexData, data) == 0x04, "OwnedVertexData layout");
+
+static bool vertex_data_release(OwnedVertexData *v, uint32_t *result_out)
+{
+    if (v->format >= 0 || v->data == 0)
+        return false;
+    uint32_t allocator = context_stack()->current;
+    *result_out = guest_call(heap_dealloc_target(), allocator, GUEST_U32(allocator), 1, &v->data);
+    v->data = 0;
+    return true;
+}
+
+/* thiscall; two saved registers; plain ret. When nothing is freed the result
+ * register keeps the caller's value. */
+void memory_glue_vertex_data_release(void)
+{
+    uint32_t entry = g_esp, result;
+    g_esp = entry - 8u;
+    if (vertex_data_release(GUEST(OwnedVertexData, g_ecx), &result))
+        g_eax = result;
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The record, and what heap_free writes: the vtables of both allocator classes
+ * (0x002338D8, 0x002339C0) hold heap_free at +8, which the test restates. */
+int memory_writes_vertex_data_release(GuestRange *out, int max)
+{
+    const OwnedVertexData *v = GUEST(const OwnedVertexData, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof *v);
+    if (v->format >= 0 || v->data == 0)
+        return n;
+    if (heap_dealloc_target() != HEAP_FREE_VA)
+        return -1;
+    return memory_heap_free_writes_at(out, max, n, v->data);
+}

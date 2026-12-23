@@ -814,3 +814,107 @@ int hash_writes_table_key_pair_erase(GuestRange *out, int max)
         return -1;                       /* an absent key: the release goes off the table */
     return add_write_range(out, max, n, t->states, sizeof(uint32_t) * ((uint32_t)t->mask + 1u));
 }
+
+/* ---------------------------------------------------------------- is a keyed object gone */
+
+/* The world's record of the objects it places, keyed by object id. A record speaks for an
+ * object that may not be loaded; the class has a "used up" question in its method table. */
+typedef struct {
+    uint8_t   unknown_0x00[0x2C];
+    HashTable placements;        /* +0x2C  id -> PlacementRecord */
+} PlacementManager;
+_Static_assert(offsetof(PlacementManager, placements) == 0x2C, "PlacementManager layout");
+
+typedef struct {
+    uint32_t methods;            /* +0x00  uint32_t[]: the class's method table */
+} PlacementRecord;
+
+/* A loaded object, as far as this question needs it: its own class, and the condition
+ * (health) part it carries when it is of the destructible family. */
+typedef struct {
+    uint32_t methods;            /* +0x00 */
+    uint8_t  unknown_0x04[0xB8];
+    uint32_t condition_methods;  /* +0xBC  the condition part starts with its own table */
+} KeyedObject;
+_Static_assert(offsetof(KeyedObject, condition_methods) == 0xBC, "KeyedObject layout");
+
+#define PLACEMENT_MANAGER_PTR_VA 0x0025B164u  /* holds the PlacementManager's address */
+#define DESTRUCTIBLE_CLASS_ID    0x883240FCu
+enum { METHOD_OBJECT_IS_A = 7, METHOD_PLACEMENT_USED_UP = 12, METHOD_CONDITION_EMPTY = 18 };
+
+/* 0x00063E60: is the object with this id gone? Its placement record answers when there is
+ * one (used up: no copies left, for a group every member). Otherwise the loaded object
+ * does: gone when it is not loaded at all, or when it is destructible and its health is
+ * empty (|health| < 0.00001). `*entry` receives what the search of the records found.
+ *
+ * The key is taken by address because the loaded-object lookup reads it afresh. */
+static bool keyed_object_is_gone(uint32_t manager, uint32_t key_va, uint32_t *entry)
+{
+    *entry = hash_find(&GUEST(const PlacementManager, manager)->placements, GUEST_U32(key_va));
+    if (*entry != HASH_NOT_FOUND) {
+        uint32_t record = GUEST(const HashEntry, *entry)->value;
+        if (record) {
+            uint32_t methods = GUEST(const PlacementRecord, record)->methods;
+            return (guest_thiscall(GUEST(const uint32_t, methods)[METHOD_PLACEMENT_USED_UP], record, 0, NULL)
+                    & 0xFFu) != 0;
+        }
+    }
+
+    uint32_t object = hash_get_value(GUEST(const HashTable, GUEST_U32(GLOBAL_TABLE_PTR_VA)), GUEST_U32(key_va));
+    if (!object)
+        return true;
+    const KeyedObject *o = GUEST(const KeyedObject, object);
+    const uint32_t class_id = DESTRUCTIBLE_CLASS_ID;
+    if (!(guest_thiscall(GUEST(const uint32_t, o->methods)[METHOD_OBJECT_IS_A], object, 1, &class_id) & 0xFFu))
+        return false;
+    return (guest_thiscall(GUEST(const uint32_t, o->condition_methods)[METHOD_CONDITION_EMPTY],
+                           object + (uint32_t)offsetof(KeyedObject, condition_methods), 0, NULL) & 0xFFu) != 0;
+}
+
+/* thiscall, (pointer to the key); ret 4; al = the answer (every caller tests al only). The
+ * original gives hash_find its own argument slot for the result, so the entry's address
+ * (or the end marker) replaces the key pointer there. */
+void hash_glue_keyed_object_is_gone(void)
+{
+    uint32_t entry, slot_va = g_esp + 4u;
+    bool gone = keyed_object_is_gone(g_ecx, guest_arg(0), &entry);
+    GUEST_U32(slot_va) = entry;
+    g_eax = (g_eax & ~0xFFu) | (gone ? 1u : 0u);
+    guest_return(4);
+}
+
+/* The argument slot only: no method that can be reached here stores outside its frame.
+ *   used up:         0x00066830 (reads one word) or the group's 0x000AA1C0 (asks each member
+ *                    the same question). The records' table 0x00063970 builds has just
+ *                    these three classes (0x0022AF08, 0x00230340, 0x002302D0).
+ *   is a:            compares the id with constants, in every class of the object family.
+ *   condition empty: in every table a constructor stores at +0xBC it is 0x000120B0 (reads
+ *                    the health through 0x00012070 or 0x00042B70, both plain reads) or
+ *                    0x00043610 (a plain read); the abstract base's has the pure-call trap. */
+int hash_writes_keyed_object_is_gone(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}
+
+/* 0x00074000: the loaded object with this id, or 0 when it is gone (see above) or not
+ * loaded. The game asks this before it uses an object it remembers by id. */
+static uint32_t live_object_by_key(uint32_t key_va)
+{
+    uint32_t entry;
+    if (keyed_object_is_gone(GUEST_U32(PLACEMENT_MANAGER_PTR_VA), key_va, &entry))
+        return 0;
+    return hash_get_value(GUEST(const HashTable, GUEST_U32(GLOBAL_TABLE_PTR_VA)), GUEST_U32(key_va));
+}
+
+/* fastcall: ecx = the key itself; plain ret; eax = the object or 0. The original pushes the
+ * key and hands on that local's address: the same place is used here, with the stack
+ * pointer lowered over it for the calls. Nothing outside the frame is written. */
+void hash_glue_live_object_by_key(void)
+{
+    uint32_t entry_esp = g_esp, key_va = entry_esp - 4u;
+    GUEST_U32(key_va) = g_ecx;
+    g_esp = key_va;
+    g_eax = live_object_by_key(key_va);
+    g_esp = entry_esp;
+    guest_return(0);
+}

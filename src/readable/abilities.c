@@ -247,6 +247,29 @@ void abilities_glue_sub_0x110_field_18(void)
     guest_return(0);
 }
 
+/* 0x000112F0: the value the character's behaviour is running with (a script value:
+ * type word, then the value), which sits in its behaviour holder. The holder is
+ * embedded in the character; the virtual getter returns its address. */
+typedef struct { uint32_t vtable; } BehavingCharacter;
+typedef struct { uint8_t unknown_0x00[0x110]; uint32_t behaviour_holder; } CharacterVtable110;   /* +0x110: () -> BehaviourHolder * */
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t value[2]; } BehaviourHolder;               /* +0x20: type, value */
+_Static_assert(offsetof(CharacterVtable110, behaviour_holder) == 0x110, "CharacterVtable110 layout");
+_Static_assert(offsetof(BehaviourHolder, value) == 0x20, "BehaviourHolder layout");
+
+static uint32_t behaviour_value(uint32_t character)
+{
+    uint32_t vtable = GUEST(const BehavingCharacter, character)->vtable;
+    uint32_t holder = guest_thiscall(GUEST(const CharacterVtable110, vtable)->behaviour_holder,
+                                     character, 0, NULL);
+    return holder + (uint32_t)offsetof(BehaviourHolder, value);
+}
+
+/* thiscall, plain ret. Writes nothing: the six getters in the slot (0x00012740,
+ * 0x00013D90, 0x00015440, 0x00015B00, 0x00016C10, 0x00017510) are each one `this +
+ * constant`. The classes that hold something else there (0x0022C9F8, 0x0022D498,
+ * 0x0022E5E0) have a method that pops an argument, which this call does not push. */
+void abilities_glue_behaviour_value(void) { g_eax = behaviour_value(g_ecx); guest_return(0); }
+
 /* 0x0007E570: ask this object's controller the question its method at vtable
  * +0x94 answers (this -> +0x130 -> +0x88 is the object asked). A tail jump: the
  * method's result is ours, and it takes no arguments. */

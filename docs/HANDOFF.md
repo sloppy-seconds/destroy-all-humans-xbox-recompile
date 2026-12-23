@@ -1,12 +1,29 @@
-# Current state (2026-12-18)
+# Current state (2026-12-23)
+
+## Readable C: CF470 done, batches by subagents under way
+
+- **CF470 and 16 others are verified** on `farm_jetpack` (300 s a phase, 0 mismatches, every
+  control call caught, route finished): CF470, CBB30, CF390, CF080, CDDA0, CED40, and the new
+  63E60, 74000, E2630, 954D0, D1870, 110570, 112F0, BA420, B9CB0, 10D950, 10DFE0.
+  `farm_jetpack` plays all of `farm_from_title` first, so one gate covers both routes.
+- **The earlier clean CF470 figures are void** (2,132,905 shadow calls and the replays before
+  it). Its writes function appended keys to guest memory before the snapshot, so both versions
+  started from the altered state. Fixed; the same slip was in CBB30's.
+- **Skipped calls are calls never compared**: CBB30 3, E2630 1 (issue 058).
+- **Set back to `written`**: 0xE6430 and 0xE5FF0, whose teardown path was always skipped.
+  0xE37E0 and 0xE35F0 stay unwritten for the same reason (Paul's decision).
+- `readable_check.py` refuses while this file is modified: set it aside for the scope check.
+- Manifest: **1371 verified / 25 written / 1 claimed** (1397 total). Open findings: issue 058.
+
+## Previous current state
 
 **Start with `issues/`.** That folder is the list of what is needed — one `.md` per
 issue, with epics, the format and the definition-of-done standard in
 `issues/README.md`. Pick something `status: ready` whose `depends` are closed.
 Finished handover snapshots live in `docs/HANDOFF-done.md` and are not current.
 
-Branch `feat/typescript`. Tree clean: no probe in `registry.c` or `CMakeLists.txt`,
-nothing from `/var/tmp` committed.
+Branch `feat/typescript`. At that earlier snapshot the tree was clean: no probe
+in `registry.c` or `CMakeLists.txt`, nothing from `/var/tmp` committed.
 
 ## Latest readable-C update (2026-12-23)
 

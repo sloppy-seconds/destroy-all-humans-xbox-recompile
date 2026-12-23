@@ -1936,6 +1936,39 @@ static uint32_t field_0xc0(const ObjectWithField0xC0 *o) { return o->field_0xC0;
 
 void small_glue_field_0xc0(void) { g_eax = field_0xc0(GUEST(const ObjectWithField0xC0, g_ecx)); guest_return(0); }
 
+/* 0x000BA420: the motion a rigid body goes back to when it is released: a body
+ * whose current motion is the keyframed kind (type 6) has the motion it replaced
+ * linked from it (field_0xc0, set by the type switch 0x000BAB10). 0 for a body in
+ * any other motion. */
+#define MOTION_TYPE_KEYFRAMED 6u
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t motion; } BodyWithMotion;      /* +0x3C */
+typedef struct { uint32_t vtable; } MotionObject;
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t type; } MotionVtable;          /* +0x18: () -> type */
+_Static_assert(offsetof(BodyWithMotion, motion) == 0x3C, "BodyWithMotion layout");
+_Static_assert(offsetof(MotionVtable, type) == 0x18, "MotionVtable layout");
+
+static uint32_t body_saved_motion(const BodyWithMotion *body)
+{
+    uint32_t vtable = GUEST(const MotionObject, body->motion)->vtable;
+    uint32_t type = guest_thiscall(GUEST(const MotionVtable, vtable)->type, body->motion, 0, NULL);
+    if (type != MOTION_TYPE_KEYFRAMED)
+        return 0;
+    return field_0xc0(GUEST(const ObjectWithField0xC0, body->motion));
+}
+
+/* thiscall, plain ret, one saved register. Writes nothing: the type method of every
+ * motion class the bodies are given (built in 0x000BA4F0, 0x000BA750, 0x000BAB10;
+ * vtables 0x002314F0, 0x00231570, 0x00231BD0, 0x00231C88, 0x00231D10, 0x00231D90)
+ * only returns a constant. */
+void small_glue_body_saved_motion(void)
+{
+    uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = body_saved_motion(GUEST(const BodyWithMotion, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
 /* 0x000E19B0: a virtual method that takes one argument and says no (0). */
 void small_glue_zero_1arg(void) { g_eax = 0; guest_return(4); }
 

@@ -78,7 +78,74 @@ static float damage_multiplier(uint32_t target, uint32_t source, uint32_t *table
     return t->values[t->columns * source + target];
 }
 
+/* ---- lookups of one resource type ---- */
+
+/* The resource (type, name) through the manager's virtual find. Every class of
+ * manager installs 0x000DB500 (resource_manager_find) in that slot. */
+static uint32_t find_by_type(uint32_t type, uint32_t name)
+{
+    uint32_t mgr = resource_manager_va();
+    uint32_t vtable = GUEST(const ResourceManager, mgr)->vtable;
+    uint32_t args[2] = { type, name };
+    return guest_call(GUEST(const ResourceManagerVtable, vtable)->find, mgr, vtable, 2, args);
+}
+
+#define RESOURCE_TYPE_C1927C00 0xC1927C00u             /* type CRCs; the words are not known */
+#define RESOURCE_TYPE_1520E7AF 0x1520E7AFu             /*   (one of the shared types above) */
+#define ID_TABLE_TYPE 0xD0894AB3u                      /* resource type and name CRCs of */
+#define ID_TABLE_NAME 0x59CE7BCBu                      /*   the table 0x00110570 reads */
+
+/* 0x000954D0. The resource of type 0xC1927C00 with this name, or 0. */
+static uint32_t find_resource_c1927c00(uint32_t name)
+{
+    return find_by_type(RESOURCE_TYPE_C1927C00, name);
+}
+
+/* 0x000D1870. The resource of type 0x1520E7AF with this name, or 0. */
+static uint32_t find_resource_1520e7af(uint32_t name)
+{
+    return find_by_type(RESOURCE_TYPE_1520E7AF, name);
+}
+
+/* 0x00110570. What the id table (a resource holding a probe table) maps `id`
+ * to; 0 when the id is not in it or the table is not loaded. */
+static uint32_t id_table_lookup(uint32_t id)
+{
+    uint32_t table = find_by_type(ID_TABLE_TYPE, ID_TABLE_NAME);
+    if (!table)
+        return 0;
+    uint32_t entry = probe_table_find(table, id);
+    return entry == PROBE_NOT_FOUND ? 0 : GUEST(const KeyValuePair, entry)->value;
+}
+
 /* ---- glue ---- */
+
+/* thiscall-like: the name in ecx; one saved register below the call; plain ret */
+void resources_glue_find_c1927c00(void)
+{
+    uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = find_resource_c1927c00(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ret 4; the caller's ecx is not used */
+void resources_glue_find_1520e7af(void)
+{
+    g_eax = find_resource_1520e7af(guest_arg(0));
+    guest_return(4);
+}
+
+/* ret 4; one local (the probe's result) below the call */
+void resources_glue_id_table_lookup(void)
+{
+    uint32_t entry = g_esp, id = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = id_table_lookup(id);
+    g_esp = entry;
+    guest_return(4);
+}
 
 void resources_glue_find(void)
 {
@@ -110,3 +177,10 @@ int resources_writes_arg_slots(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_esp + 4u, 8u);
 }
+
+/* The three lookups by type write nothing: the manager is the static object at
+ * 0x0025B1D0 (0x0006B790 hands it to 0x000DAA90, the only store to the holder),
+ * both manager vtables (0x0022B510, 0x00233B18) have resource_manager_find at
+ * +0x10, and that routine stores only into its own argument slots, which here lie
+ * below the caller's stack pointer. */
+int resources_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }

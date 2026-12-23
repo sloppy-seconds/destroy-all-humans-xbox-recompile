@@ -27,6 +27,7 @@
  */
 #include "readable.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -140,4 +141,117 @@ int attach_writes_follow_node(GuestRange *out, int max)
     if (GUEST_U32(transform + 0x10u) != instance)
         return -1;
     return add_write_range(out, max, 0, instance + INSTANCE_XFORM, INSTANCE_XFORM_BYTES);
+}
+
+/* ------------------------------------------------ the list's second switch */
+
+/* A character's or prop's attachment list (object +0x68, built by 0x0010E150):
+ * a ring of links to attachment sub-objects, and two switches that are passed on
+ * to all of them. */
+typedef struct {
+    uint32_t next;               /* +0x00  AttachmentLink * (the ring's head is itself a link) */
+    uint32_t prev;               /* +0x04 */
+    uint32_t node[2];            /* +0x08  the node it hangs from: name, record */
+    uint32_t attachment;         /* +0x10  AttachmentSub * */
+} AttachmentLink;
+typedef struct {
+    uint8_t  unknown_0x00[0x08];
+    uint32_t first;              /* +0x08  AttachmentLink *: the ring's head starts here */
+    uint8_t  unknown_0x0C[0x0C];
+    uint8_t  switch_0x18;        /* +0x18 */
+    uint8_t  shown;              /* +0x19 */
+} AttachmentList;
+typedef struct { uint32_t vtable; } AttachmentSub;
+typedef struct {
+    uint32_t set_switch_0x18;    /* +0x00 */
+    uint32_t set_shown;          /* +0x04 */
+} AttachmentVtable;
+_Static_assert(offsetof(AttachmentLink, attachment) == 0x10, "AttachmentLink layout");
+_Static_assert(offsetof(AttachmentList, first) == 0x08, "AttachmentList layout");
+_Static_assert(offsetof(AttachmentList, shown) == 0x19, "AttachmentList layout");
+_Static_assert(offsetof(AttachmentVtable, set_shown) == 0x04, "AttachmentVtable layout");
+
+/* 0x0010DFE0. Turn everything that hangs on this object on or off: nothing to do
+ * when the list already has that setting, else remember it and tell each
+ * attachment (which passes it to its own list and its node, 0x00109710). `shown`
+ * is handed on whole although only its low byte is the setting (kept). */
+static void attachments_set_shown(AttachmentList *list, uint32_t list_va, uint32_t shown)
+{
+    if (list->shown == (uint8_t)shown)
+        return;
+    list->shown = (uint8_t)shown;
+    uint32_t head = list_va + (uint32_t)offsetof(AttachmentList, first);
+    for (uint32_t link = list->first; link != head; link = GUEST(const AttachmentLink, link)->next) {
+        uint32_t sub = GUEST(const AttachmentLink, link)->attachment;
+        uint32_t vtable = GUEST(const AttachmentSub, sub)->vtable;
+        guest_thiscall(GUEST(const AttachmentVtable, vtable)->set_shown, sub, 1, &shown);
+    }
+}
+
+/* thiscall, one argument popped; three saved registers. No result: every caller
+ * overwrites the result register, which the original leaves path-dependent. */
+void attach_glue_attachments_set_shown(void)
+{
+    uint32_t entry = g_esp, shown = guest_arg(0);
+    g_esp = entry - 12u;
+    attachments_set_shown(GUEST(AttachmentList, g_ecx), g_ecx, shown);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The set_shown methods of the classes that are ever put on such a list (the
+ * arguments of 0x0010E1B0's eleven call sites, and the vtables their constructors
+ * store): */
+#define SHOWN_PROP_VA      0x00109710u   /* props and characters: own list, then own node */
+#define SHOWN_ACTOR_A_VA   0x00081790u   /* a flag byte, then as a prop */
+#define SHOWN_ACTOR_B_VA   0x00041540u   /* a flag byte, then as a prop */
+#define SHOWN_FORWARD_VA   0x0010EAC0u   /* hands it to the prop it belongs to */
+#define SHOWN_IGNORE_VA    0x000C7E80u   /* does nothing */
+#define ACTOR_A_FLAG       0x131u
+#define ACTOR_B_FLAG       0x122u
+#define SUB_TO_LIST        0x54u         /* attachment sub-object -> the prop's own list */
+#define SUB_TO_NODE_HOLDER 0x14u         /* attachment sub-object -> the prop's instance */
+#define NODE_FLAGS         0x2Cu         /* what 0x00108000 changes in the instance's node */
+#define FORWARD_TO_PROP    0x04u         /* forwarding sub-object -> its prop */
+
+static int list_shown_writes(GuestRange *out, int max, int n, uint32_t list_va);
+
+/* what one attachment's set_shown may write */
+static int sub_shown_writes(GuestRange *out, int max, int n, uint32_t sub)
+{
+    uint32_t method = vfunc(sub, (uint32_t)offsetof(AttachmentVtable, set_shown));
+    if (method == SHOWN_IGNORE_VA)
+        return n;
+    if (method == SHOWN_FORWARD_VA) {
+        sub = GUEST_U32(sub + FORWARD_TO_PROP) + SUB_TO_PROP;
+        method = vfunc(sub, (uint32_t)offsetof(AttachmentVtable, set_shown));
+    }
+    if (method == SHOWN_ACTOR_A_VA)
+        n = add_write_range(out, max, n, sub + ACTOR_A_FLAG, 1u);
+    else if (method == SHOWN_ACTOR_B_VA)
+        n = add_write_range(out, max, n, sub + ACTOR_B_FLAG, 1u);
+    else if (method != SHOWN_PROP_VA)
+        return -1;                       /* no class on these lists has another */
+    n = add_write_range(out, max, n, GUEST_U32(GUEST_U32(sub + SUB_TO_NODE_HOLDER)) + NODE_FLAGS, 4u);
+    return n < 0 ? -1 : list_shown_writes(out, max, n, sub + SUB_TO_LIST);
+}
+
+/* the list's switch and, link by link, whatever its attachments write. A list below
+ * the first is walked whatever its setting is, which can only declare too much.
+ * Each level adds a range, so the harness's limit ends the walk. */
+static int list_shown_writes(GuestRange *out, int max, int n, uint32_t list_va)
+{
+    const AttachmentList *list = GUEST(const AttachmentList, list_va);
+    uint32_t head = list_va + (uint32_t)offsetof(AttachmentList, first);
+    n = add_write_range(out, max, n, list_va + (uint32_t)offsetof(AttachmentList, shown), 1u);
+    for (uint32_t link = list->first; n >= 0 && link != head; link = GUEST(const AttachmentLink, link)->next)
+        n = sub_shown_writes(out, max, n, GUEST(const AttachmentLink, link)->attachment);
+    return n;
+}
+
+int attach_writes_attachments_set_shown(GuestRange *out, int max)
+{
+    if (GUEST(const AttachmentList, g_ecx)->shown == (uint8_t)guest_arg(0))
+        return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(AttachmentList, shown), 1u);
+    return list_shown_writes(out, max, 0, g_ecx);
 }

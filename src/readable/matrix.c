@@ -3356,3 +3356,175 @@ int matrix_writes_block60_build(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, guest_arg(0), 0x3Cu);
 }
+
+/* ------------------------------------------------------------ a placed tree and what hangs on it */
+
+/* A node of the scene tree: a PlacedNode with its links and the two objects hung on it. */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t first_child;        /* +0x0C */
+    uint32_t next_sibling;       /* +0x10 */
+    uint32_t unknown_0x14;
+    uint32_t attachment;         /* +0x18  what is drawn or lit there (a model, a light), or 0 */
+    uint32_t instance;           /* +0x1C  the attachment's state for this node, or 0 */
+    uint8_t  unknown_0x20[0x14];
+    float    world_scale[2];     /* +0x34  the world scale and its inverse */
+    uint8_t  unknown_0x3C[0x14];
+    Mat4     world;              /* +0x50 */
+    Mat4     inverse_world;      /* +0x90 */
+} SceneTreeNode;
+_Static_assert(offsetof(SceneTreeNode, first_child) == 0x0C, "SceneTreeNode layout");
+_Static_assert(offsetof(SceneTreeNode, attachment) == 0x18, "SceneTreeNode layout");
+_Static_assert(offsetof(SceneTreeNode, world_scale) == 0x34, "SceneTreeNode layout");
+_Static_assert(offsetof(SceneTreeNode, world) == 0x50, "SceneTreeNode layout");
+_Static_assert(offsetof(SceneTreeNode, inverse_world) == 0x90, "SceneTreeNode layout");
+
+/* Any object with a method table; both hooks take the node that moved. */
+typedef struct { uint32_t methods; } NodeHook;   /* +0x00  uint32_t[] */
+enum { METHOD_INSTANCE_NODE_MOVED = 4, METHOD_ATTACHMENT_NODE_MOVED = 7 };
+#define PLACED_NODE_UPDATE_VA 0x000F2850u        /* ecx = node (placed_node_update_world) */
+
+static uint32_t node_hook_method(uint32_t hook, int method)
+{
+    return GUEST(const uint32_t, GUEST(const NodeHook, hook)->methods)[method];
+}
+
+/* 0x000E2630: bring a node and everything below it up to date after a move: its world
+ * matrix and scale, the inverse of that matrix, then the children (depth first), and last
+ * tell the node's attachment and its instance that the node has moved. */
+static void placed_tree_update(uint32_t self)
+{
+    const SceneTreeNode *node = GUEST(const SceneTreeNode, self);
+
+    guest_thiscall(PLACED_NODE_UPDATE_VA, self, 0, NULL);
+    guest_call(MAT4_INVERSE_RIGID_VA, self + (uint32_t)offsetof(SceneTreeNode, inverse_world),
+               self + (uint32_t)offsetof(SceneTreeNode, world), 0, NULL);
+    for (uint32_t child = node->first_child; child; child = GUEST(const SceneTreeNode, child)->next_sibling)
+        placed_tree_update(child);
+    if (node->attachment)
+        guest_thiscall(node_hook_method(node->attachment, METHOD_ATTACHMENT_NODE_MOVED), node->attachment, 1, &self);
+    if (node->instance)
+        guest_thiscall(node_hook_method(node->instance, METHOD_INSTANCE_NODE_MOVED), node->instance, 1, &self);
+}
+
+/* thiscall, no arguments; plain ret; nothing returned (eax is whatever the last call left,
+ * and no caller reads it) */
+void matrix_glue_placed_tree_update(void)
+{
+    placed_tree_update(g_ecx);
+    guest_return(0);
+}
+
+/* The hooks' handlers. These are all there are: the tables of the classes the scene
+ * factory can make (registered in 0x000E1300, 0x000E9800 and 0x000E36F0) and of those built
+ * directly hold no other address in the two method slots. */
+#define HOOK_NOTHING_VA            0x000C7E80u   /* ret 4 */
+#define ATTACHMENT_AXIS_VA         0x000E4E50u   /* takes the node's scaled forward axis */
+#define ATTACHMENT_OWN_MATRIX_VA   0x000F3710u   /* composes its own matrix with the node's */
+#define ATTACHMENT_FACE_TARGET_VA  0x000F5790u   /* turns the node's world matrix to a target */
+#define INSTANCE_BOUNDS_VA         0x000E7BD0u   /* rebuilds its bounding sphere and matrix */
+#define INSTANCE_PARTS_VA          0x000F32E0u   /* tells each of its parts */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x28];
+    uint32_t axis[3];            /* +0x28 */
+} AxisAttachment;
+typedef struct {
+    uint8_t unknown_0x00[0x50];
+    Mat4    composed;            /* +0x50 */
+} OwnMatrixAttachment;
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t target_position[3]; /* +0x1C  copied from the target node */
+    uint8_t  unknown_0x28[0x1C];
+    uint32_t target;             /* +0x44  SceneTreeNode, or 0 */
+} FaceTargetAttachment;
+typedef struct {
+    uint8_t  unknown_0x00[0x44];
+    uint32_t sphere[4];          /* +0x44 */
+    uint32_t placed_matrix[15];  /* +0x54  a 3x4 matrix and three scales */
+} BoundsInstance;
+typedef struct {
+    uint8_t  unknown_0x00[0x40];
+    uint32_t parts[6];           /* +0x40  other instances; equal neighbours are one */
+    int16_t  part_count;         /* +0x58 */
+} PartsInstance;
+_Static_assert(offsetof(AxisAttachment, axis) == 0x28, "AxisAttachment layout");
+_Static_assert(offsetof(OwnMatrixAttachment, composed) == 0x50, "OwnMatrixAttachment layout");
+_Static_assert(offsetof(FaceTargetAttachment, target) == 0x44, "FaceTargetAttachment layout");
+_Static_assert(offsetof(BoundsInstance, placed_matrix) == 0x54, "BoundsInstance layout");
+_Static_assert(offsetof(PartsInstance, part_count) == 0x58, "PartsInstance layout");
+
+/* the two things 0x000F2850 writes in a node */
+static int scene_node_world_ranges(GuestRange *out, int max, int n, uint32_t node)
+{
+    n = add_write_range(out, max, n, node + (uint32_t)offsetof(SceneTreeNode, world_scale), 2u * sizeof(float));
+    return add_write_range(out, max, n, node + (uint32_t)offsetof(SceneTreeNode, world), sizeof(Mat4));
+}
+
+static int attachment_moved_ranges(GuestRange *out, int max, int n, uint32_t attachment)
+{
+    switch (node_hook_method(attachment, METHOD_ATTACHMENT_NODE_MOVED)) {
+    case HOOK_NOTHING_VA:
+        return n;
+    case ATTACHMENT_AXIS_VA:
+        return add_write_range(out, max, n, attachment + (uint32_t)offsetof(AxisAttachment, axis),
+                               sizeof(uint32_t[3]));
+    case ATTACHMENT_OWN_MATRIX_VA:
+        return add_write_range(out, max, n, attachment + (uint32_t)offsetof(OwnMatrixAttachment, composed),
+                               sizeof(Mat4));
+    case ATTACHMENT_FACE_TARGET_VA: {   /* and the node's world matrix, declared with the node */
+        uint32_t target = GUEST(const FaceTargetAttachment, attachment)->target;
+        n = add_write_range(out, max, n, attachment + (uint32_t)offsetof(FaceTargetAttachment, target_position),
+                            sizeof(uint32_t[3]));
+        return target ? scene_node_world_ranges(out, max, n, target) : n;
+    }
+    default:
+        return -1;                      /* no class of the image has another */
+    }
+}
+
+static int instance_moved_ranges(GuestRange *out, int max, int n, uint32_t instance)
+{
+    const PartsInstance *whole = GUEST(const PartsInstance, instance);
+
+    switch (node_hook_method(instance, METHOD_INSTANCE_NODE_MOVED)) {
+    case HOOK_NOTHING_VA:
+        return n;
+    case INSTANCE_BOUNDS_VA:
+        return add_write_range(out, max, n, instance + (uint32_t)offsetof(BoundsInstance, sphere),
+                               sizeof(BoundsInstance) - (uint32_t)offsetof(BoundsInstance, sphere));
+    case INSTANCE_PARTS_VA:
+        if (whole->part_count == 0 || whole->parts[0] == 0)
+            return n;
+        n = instance_moved_ranges(out, max, n, whole->parts[0]);
+        for (int i = 1; i < whole->part_count && n >= 0; i++)
+            if (whole->parts[i] != whole->parts[i - 1])
+                n = instance_moved_ranges(out, max, n, whole->parts[i]);
+        return n;
+    default:
+        return -1;                      /* no class of the image has another */
+    }
+}
+
+/* Every node of the tree, from the links at entry (nothing here changes a link). More nodes
+ * than the harness has ranges for (about 170) gives -1. */
+static int placed_tree_ranges(GuestRange *out, int max, int n, uint32_t self)
+{
+    const SceneTreeNode *node = GUEST(const SceneTreeNode, self);
+
+    n = scene_node_world_ranges(out, max, n, self);
+    n = add_write_range(out, max, n, self + (uint32_t)offsetof(SceneTreeNode, inverse_world), sizeof(Mat4));
+    for (uint32_t child = node->first_child; child && n >= 0; child = GUEST(const SceneTreeNode, child)->next_sibling)
+        n = placed_tree_ranges(out, max, n, child);
+    if (node->attachment && n >= 0)
+        n = attachment_moved_ranges(out, max, n, node->attachment);
+    if (node->instance && n >= 0)
+        n = instance_moved_ranges(out, max, n, node->instance);
+    return n;
+}
+
+int matrix_writes_placed_tree_update(GuestRange *out, int max)
+{
+    return placed_tree_ranges(out, max, 0, g_ecx);
+}
