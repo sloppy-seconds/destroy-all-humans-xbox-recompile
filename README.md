@@ -73,6 +73,7 @@ copy of the original Xbox release.
 |---|---|
 | Linux x86-64 | Development build (tested on Fedora 45 / Bazzite, KDE, NVIDIA) |
 | macOS (Apple Silicon), Windows | Planned: [`docs/release-builds-plan.md`](docs/release-builds-plan.md), [`docs/macos-build-plan.md`](docs/macos-build-plan.md) |
+| Meta Quest 3S | Two Android apps build, flat and VR. Not run on a headset yet: [`docs/quest.md`](docs/quest.md) |
 | Boot and front end | Boots through the legal screens and boot movies to the title screen and menus; NEW GAME and LOAD GAME work |
 | Gameplay | Turnipseed Farm, the first mission, is playable on foot. Later missions haven't been validated |
 | Graphics | SDL3 GPU (Vulkan) back end: register combiners, vertex programs on the GPU, fog, stencil shadows, render-target effects (bloom, smoke) and the gamma ramp. At the frames checked, the farm's colours match xemu. A CPU rasteriser remains as a fallback |

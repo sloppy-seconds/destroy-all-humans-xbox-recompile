@@ -11,7 +11,7 @@ results: `docs/vr-plan.md`; the camera: `docs/vr-camera.md`; the app: `android/R
 - A frame's draws are gathered into few passes (`DAH_GPU_GATHER`), on when a VR switch is set.
 - Two Android apps build in a container: `tools/android/apk.sh` (flat) and `--vr`.
 - **Next: a device.** The flat app first (Vulkan features, gamepad, sound, frame time and heat over
-  300 s on the farm), then the headset app. The first-run list is in issue 060.
+  300 s on the farm), then the headset app. How to: `docs/quest.md`. The first-run list is in issue 060.
 - The toolkit commit is on `feat/android` in the submodule, local like `feat/wasm-runtime` under it.
   **Both must be on the fork before this repository is pushed.**
 - Open: a crash in DirectSound's voice list, not from this work (issue 065).

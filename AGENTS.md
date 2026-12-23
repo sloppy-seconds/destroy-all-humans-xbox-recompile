@@ -164,4 +164,5 @@ sequences**.
 | `docs/lua-engine-plan.md` | stock Lua 4.0 check, Lua 4.0 to wasm, headless TypeScript engine: phases, contract, rules |
 | `docs/macos-build-plan.md` | Apple Silicon build: what already works, phases with checklists |
 | `docs/recording-a-session.md` | recording a live play session: one command, trace live not replay, input/trace/shot clocks |
+| `docs/quest.md` | installing and playing on a Quest 3S, for a player: steps, controls, options, saves, trouble |
 | `docs/HANDOFF.md` | where things stand when a session ends |

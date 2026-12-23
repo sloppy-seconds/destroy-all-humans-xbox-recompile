@@ -8,6 +8,8 @@ Two versions of one app, for arm64, Android 10 and newer, written for a Quest 3S
 The package name is a placeholder. The app has no game in it: the player picks their own
 disc image (`.iso`/`.xiso`), which is read where it is, or copied into the app.
 
+**To play on a headset, step by step: [`docs/quest.md`](../docs/quest.md).** This page is about the app itself.
+
 ## Build
 
     tools/android/apk.sh          # flat
