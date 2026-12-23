@@ -772,6 +772,43 @@ static void keys_apply(unsigned long now_ms)
     }
 }
 
+/* ── in the background ─────────────────────────────────────── */
+
+/* Android tells an app it is out of sight (Home, or the headset taken off) and
+ * goes on running its threads. The game is then held (src/recomp_manual.c):
+ * nobody is playing, and it would cost battery and heat. SDL stops the sound
+ * itself. DAH_PAUSE_TEST=<from>,<for> does the same on the PC, in seconds from
+ * the first call, to see how the game takes it. */
+static volatile int s_app_hidden;
+
+static bool SDLCALL app_life_watch(void *unused, SDL_Event *ev)
+{
+    (void)unused;
+    if (ev->type == SDL_EVENT_DID_ENTER_BACKGROUND)
+        s_app_hidden = 1;
+    else if (ev->type == SDL_EVENT_DID_ENTER_FOREGROUND)
+        s_app_hidden = 0;
+    return true;
+}
+
+int dah_gpu_app_hidden(void)
+{
+    static int from = -1, len;
+    static Uint64 t0;
+    if (from < 0) {
+        const char *e = getenv("DAH_PAUSE_TEST");
+        t0 = SDL_GetTicks();
+        if (!e || sscanf(e, "%d,%d", &from, &len) != 2 || from < 0)
+            from = len = 0;
+    }
+    if (len) {
+        Uint64 s = (SDL_GetTicks() - t0) / 1000;
+        if (s >= (Uint64)from && s < (Uint64)(from + len))
+            return 1;
+    }
+    return s_app_hidden;
+}
+
 static void pump_keys(void)
 {
     SDL_Event ev;
@@ -877,6 +914,7 @@ static void *win_thread(void *arg)
      * (and no such function to link). */
     xbox_InputSetMainPump(1);
 #endif
+    SDL_AddEventWatch(app_life_watch, NULL);
     keys_load();
     for (;;) {
         uint64_t now;

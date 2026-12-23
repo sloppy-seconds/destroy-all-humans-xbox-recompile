@@ -167,6 +167,9 @@ simulated one (its compositor shows nothing), or `DAH_VR_HEAD`, a head held stil
 | the session code alone | 300 s, 21,600 frames; start and stop 20 times | every frame showed the layers asked for |
 | Touch controllers as a pad | 1,319 checks; a script of controller states reaches the farm | same loops and place as the pad route |
 | gathered drawing (`DAH_GPU_GATHER`) | left eye the old way, right eye gathered, one picture | at most 0.005% differ; about 350 draws a submit |
+| CPU time a frame on the farm route, two eyes | main + drawing thread, 33.3 ms frames, three runs at a time | drawing 21.3 ms the old way, 14.1 ms gathered (one eye: 17.1 and 12.3) |
+| pause in the wait for the GPU (`DAH_VIS_SPIN=1`: as before) | same, all threads | 47.4 ms before, 21.1 ms after; 18.2 ms with two eyes; frame rate and hold times unchanged |
+| game held while the app is in the background | `DAH_PAUSE_TEST=70,20` on the PC | goes on with its normal time step; the game caps a step at 0.1 s |
 | the flat Android app | an emulator that translates arm64, about 2 frames a second | save loaded, farm reached |
 | the headset Android app | same emulator, no OpenXR there | starts, finds no runtime, goes flat |
 

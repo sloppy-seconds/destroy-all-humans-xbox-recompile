@@ -366,6 +366,49 @@ void dah_vr_sphere_test(void);
 void dah_vr_view_setup(void);
 void dah_vr_project_point(void);
 
+/* ── Waiting for the GPU's visibility test ─────────────────── */
+
+/* Each frame the render-command loop 0xEA0D0 asks for a visibility test's result
+ * again and again until the GPU has written it, which paced drawing does near
+ * the end of the frame. On the console that poll cost nothing; here it kept one
+ * core fully busy (87% of the main thread, farm_jetpack). Same calls, same
+ * answers: after some polls without one, sleep a little before the next.
+ * DAH_VIS_SPIN=1 polls without a pause, as before. */
+#define D3DERR_TESTINCOMPLETE 0x88760828u
+#define VIS_POLLS_BEFORE_SLEEP 50
+#define VIS_SLEEP_US 100
+
+extern void D3DDevice_GetVisibilityTestResult(void);
+int dah_gpu_app_hidden(void);          /* src/dah_gpu_sdl3.c */
+
+#if !defined(__EMSCRIPTEN__)
+static void dah_visibility_result(void)
+{
+    static __thread int polls;
+    static int spin = -1;
+
+    if (dah_gpu_app_hidden()) {
+        /* The app is in the background (Android) or the headset is off: hold the
+         * game here, between two of its frames. Its other threads idle. */
+        fprintf(stderr, "[PAUSE] in the background: the game waits\n");
+        while (dah_gpu_app_hidden())
+            usleep(20000);
+        fprintf(stderr, "[PAUSE] back\n");
+    }
+    D3DDevice_GetVisibilityTestResult();
+    if (g_eax != D3DERR_TESTINCOMPLETE) {
+        polls = 0;
+        return;
+    }
+    if (spin < 0) {
+        const char *e = getenv("DAH_VIS_SPIN");
+        spin = e && *e && *e != '0';
+    }
+    if (!spin && ++polls > VIS_POLLS_BEFORE_SLEEP)
+        usleep(VIS_SLEEP_US);
+}
+#endif
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     dah_coverage_hit(xbox_va);   /* DAH_COVERAGE=<file>; one branch when off */
@@ -384,6 +427,9 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     default: break;
     }
     if (xbox_va == DAH_XINPUT_GETSTATE_VA) return dah_XInputGetState;
+#if !defined(__EMSCRIPTEN__)
+    if (xbox_va == 0x001DA880u) return dah_visibility_result;
+#endif
     /* DAH_STEREO, DAH_VR_WIDEN, DAH_XR: note the camera as each frame begins. */
     if (xbox_va == 0x000E0A40u && dah_vr_armed()) return dah_vr_begin_frame;
     if (xbox_va == 0x000DFED0u && dah_vr_armed()) return dah_vr_sphere_test;
