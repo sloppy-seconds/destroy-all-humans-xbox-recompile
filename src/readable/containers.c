@@ -4451,7 +4451,7 @@ static uint32_t lookup_flag(uint32_t self, uint32_t idx, uint32_t out_slot)
     const uint32_t table = t->tables_0x3404[idx];
     uint32_t args[2];
     if (!table)
-        return 0u;
+        return idx & ~0xFFu;             /* only al is cleared (kept) */
     args[0] = out_slot;
     args[1] = out_slot + 4u;
     guest_call_raw(0x0019E6E0u, table, 0u, 2u, args);

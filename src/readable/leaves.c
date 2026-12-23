@@ -2770,8 +2770,7 @@ int leaves_writes_broadcast_to_children(GuestRange *out, int max)
 
 /* 0x001320B0: send self's float triple plus a zero as a vec4 to the object
  * behind the global at 0x00286884 (set_vec4_e0). The original stages the four
- * floats in a local frame slot; the frame is not observable, so the slot is
- * just a scratch here. thiscall; ret 0; eax = the scratch address. */
+ * floats in its aligned frame, and the call goes below it. thiscall; ret 0; eax = the scratch address. */
 #define SET_VEC4_1320B0_VA 0x000BB6E0u
 #define VEC4_TARGET_GLOBAL 0x00286884u
 
@@ -2791,7 +2790,10 @@ static uint32_t vec4_send_zero(uint32_t self, uint32_t scratch)
 
 void leaves_glue_vec4_send_zero(void)
 {
-    g_eax = vec4_send_zero(g_ecx, ((g_esp - 4u) & ~0xFu) - 0x10u);
+    const uint32_t entry = g_esp;
+    g_esp = ((entry - 4u) & ~0xFu) - 0x10u;
+    g_eax = vec4_send_zero(g_ecx, g_esp);
+    g_esp = entry;
     guest_return(0);
 }
 

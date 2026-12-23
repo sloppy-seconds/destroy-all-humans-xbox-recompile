@@ -3881,7 +3881,7 @@ int objects_writes_slot_object_setup(GuestRange *out, int max)
     }
     if (obj) {                             /* the held object survives and is set up */
         n = add_write_range(out, max, n, obj + 4u, 0x48u);
-        n = add_write_range(out, max, n, obj + 0x4Cu, 4u);
+        n = add_write_range(out, max, n, obj + 0x4Cu, 8u);
     } else {
         n = object_pool_construct_ranges(out, max, n, GUEST_U32(OBJECT_POOL_GLOBAL_VA), request);
     }
@@ -4219,7 +4219,7 @@ static uint32_t refresh_selection(uint32_t self_va)
     index = (int32_t)guest_call_raw(SELECTOR_E1B10_VA, list, probe, 1, &probe);
     if (index < 0) {
         o->sel_0x570 = 0u;
-        return (uint32_t)index;
+        return 0u;
     }
     o->sel_0x570 = GUEST(const SelItems, GUEST(const SelList, list)->items_0x84)
                    ->item_0x00[(uint32_t)index];
@@ -4234,40 +4234,52 @@ void objects_glue_refresh_selection(void)
 
 int objects_writes_refresh_selection(GuestRange *out, int max)
 {
-    int n = add_write_range(out, max, 0, g_ecx, sizeof(SelObject));
-    return add_write_range(out, max, n, 0x0020A000u, 0x1000u);  /* callee working page */
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SelObject, out_0x500), 8u);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SelObject, byte_0x534), 1u);
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SelObject, flag_0x56C), 8u);
 }
 
 
-/* 0x0009BF40: record the caller's byte at self + 0x117, zero the argument byte
- * slot, then tail-jump node_group_set_flag20 on the group at [self + 0x10]
- * with a cleared byte (so it SETS the node flag). The callee's ret 4 pops the
- * byte slot, so the glue does not call guest_return. */
+/* 0x0009BF40: record the caller's byte at self + 0x117 and, when there is a group at
+ * [self + 0x10], tail-jump node_group_set_flag20 on it. The byte passed on, in the
+ * argument slot, is 1 only when the caller's byte and the one at +0x116 are both set.
+ * The callee's ret 4 pops the slot; without a group the routine returns self itself. */
 #define NODE_GROUP_SET_9BF40_VA 0x00021E10u
 
-typedef struct { uint8_t unknown_0x00[0x117]; uint8_t flag_byte_0x117; } ObjectFlag117;
+typedef struct { uint8_t unknown_0x00[0x116]; uint8_t gate_0x116, flag_byte_0x117; } ObjectFlag117;
 typedef struct { uint8_t unknown_0x00[0x10]; uint32_t group_0x10; } ObjectGroup10;
 _Static_assert(offsetof(ObjectFlag117, flag_byte_0x117) == 0x117, "ObjectFlag117");
 _Static_assert(offsetof(ObjectGroup10, group_0x10) == 0x10, "ObjectGroup10");
 
-static void forward_flag_zero(uint32_t self, uint8_t byte)
+/* `slot` is the caller's argument byte; false when there is no group to pass it to. */
+static bool forward_flag(uint32_t self, uint8_t *slot)
 {
-    GUEST(ObjectFlag117, self)->flag_byte_0x117 = byte;
-    guest_tail_jump(NODE_GROUP_SET_9BF40_VA, GUEST(const ObjectGroup10, self)->group_0x10);
+    ObjectFlag117 *o = GUEST(ObjectFlag117, self);
+    const uint32_t group = GUEST(const ObjectGroup10, self)->group_0x10;
+    o->flag_byte_0x117 = *slot;
+    if (!group)
+        return false;
+    *slot = *slot && o->gate_0x116;
+    guest_tail_jump(NODE_GROUP_SET_9BF40_VA, group);
+    return true;
 }
 
-void objects_glue_forward_flag_zero(void)
+void objects_glue_forward_flag(void)
 {
-    const uint8_t byte = (uint8_t)guest_arg(0);
-    *GUEST(uint8_t, g_esp + 4u) = 0u;
-    forward_flag_zero(g_ecx, byte);
+    const uint32_t self = g_ecx;
+    if (!forward_flag(self, GUEST(uint8_t, g_esp + 4u))) {
+        g_eax = self;
+        guest_return(4);
+    }
 }
 
-int objects_writes_forward_flag_zero(GuestRange *out, int max)
+int objects_writes_forward_flag(GuestRange *out, int max)
 {
     const uint32_t grp = GUEST(const ObjectGroup10, g_ecx)->group_0x10;
     const NodeGroup *g = GUEST(const NodeGroup, grp);
     int n = add_write_range(out, max, 0, g_ecx + 0x117u, 1u);
+    if (!grp)
+        return n;
     n = add_write_range(out, max, n, grp + (uint32_t)offsetof(NodeGroup, flags), sizeof g->flags);
     n = add_write_range(out, max, n, g->node + (uint32_t)offsetof(TreeNode, flags), sizeof(uint32_t));
     for (int32_t i = 0; i < g->member_count && n >= 0; i++)
@@ -4496,6 +4508,7 @@ typedef struct {
     float    f_1FC;
     uint8_t  unknown_200[0xC];
     uint32_t d_20C;
+    uint8_t  unknown_210[4];
     uint32_t d_214;
     uint8_t  unknown_218[0xC];
     float    f_224;
@@ -4505,7 +4518,7 @@ typedef struct {
     float    f_23C;
     uint8_t  unknown_240[4];
     float    f_244;
-    uint8_t  unknown_248[0x10];
+    uint8_t  unknown_248[0xC];
     uint32_t d_254;
     uint8_t  unknown_258[4];
     uint32_t d_25C;
@@ -4513,6 +4526,12 @@ typedef struct {
 _Static_assert(offsetof(Self7B9F0, ref_0x54) == 0x54, "Self7B9F0");
 _Static_assert(offsetof(Self7B9F0, f_1DC) == 0x1DC, "Self7B9F0");
 _Static_assert(offsetof(Self7B9F0, d_20C) == 0x20C, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, d_214) == 0x214, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, f_224) == 0x224, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, f_22C) == 0x22C, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, f_23C) == 0x23C, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, f_244) == 0x244, "Self7B9F0");
+_Static_assert(offsetof(Self7B9F0, d_254) == 0x254, "Self7B9F0");
 _Static_assert(offsetof(Self7B9F0, d_25C) == 0x25C, "Self7B9F0");
 
 typedef struct {
@@ -4550,16 +4569,16 @@ static uint32_t scatter_copy_7b9f0(uint32_t self)
     const uint32_t mid = GUEST(const Link7B9F0, s->ref_0x54)->link_0x34;
     const uint32_t dst = GUEST(const Mid7B9F0, mid)->dst_0x134;
     Dst7B9F0 *d = GUEST(Dst7B9F0, dst);
-    d->a_8C = d->b_90 = s->f_1DC;
-    d->c_94 = s->f_1E4;
-    d->d_A4 = d->e_A8 = s->f_1F4;
-    d->f_AC = s->f_1FC;
+    d->a_8C = d->b_90 = x87_float_copy(s->f_1DC);
+    d->c_94 = x87_float_copy(s->f_1E4);
+    d->d_A4 = d->e_A8 = x87_float_copy(s->f_1F4);
+    d->f_AC = x87_float_copy(s->f_1FC);
     d->g_BC = d->h_C0 = s->d_20C;
     d->i_C4 = s->d_214;
-    d->j_D4 = d->k_D8 = s->f_224;
-    d->l_DC = s->f_22C;
-    d->m_EC = d->n_F0 = s->f_23C;
-    d->o_F4 = s->f_244;
+    d->j_D4 = d->k_D8 = x87_float_copy(s->f_224);
+    d->l_DC = x87_float_copy(s->f_22C);
+    d->m_EC = d->n_F0 = x87_float_copy(s->f_23C);
+    d->o_F4 = x87_float_copy(s->f_244);
     d->p_104 = d->q_108 = s->d_254;
     d->r_10C = s->d_25C;
     return dst;
@@ -4792,7 +4811,7 @@ int objects_writes_construct_ptr_array_af5b0(GuestRange *out, int max)
 /* 0x000D2200: hand a slot over to a new owner, or release it.
 
  * self holds a node at +0x00, the current owner at +0x08 and a tag at +0x0C.
- * The node's object (node+0x04) carries a record at +0x40 whose signed byte at
+ * The node's object (node+0x04) carries a record at +0x40 whose unsigned byte at
  * +8 is the slot's priority.
 
  * With a priority, and the slot's own priority not above the record's, the
@@ -4816,7 +4835,7 @@ typedef struct {
 } ObjectD2200;
 typedef struct {
     uint8_t unknown_0x00[8];
-    int8_t priority_0x08;            /* +0x08 signed */
+    uint8_t priority_0x08;           /* +0x08 */
 } RecordD2200;
 typedef struct {
     uint32_t node_0x00;              /* +0x00 */
@@ -4855,10 +4874,10 @@ static uint32_t slot_take_or_release(uint32_t self, uint32_t want_rec, uint32_t 
     }
     const uint32_t record = GUEST(const ObjectD2200, object_va)->record_0x40;
     const uint32_t rec_va = record;
-    const int8_t want = GUEST(const RecordD2200, want_rec)->priority_0x08;
-    const int8_t have = GUEST(const RecordD2200, rec_va)->priority_0x08;
+    const uint8_t want = GUEST(const RecordD2200, want_rec)->priority_0x08;
+    const uint8_t have = GUEST(const RecordD2200, rec_va)->priority_0x08;
     if (want > have) {
-        /* the current owner is released */
+        /* the would-be owner is released and the slot left alone */
         const uint32_t released = guest_call(0x000CFCE0u, owner, 0u, 0u, NULL);
         return released & ~0xFFu;
     }
@@ -5637,7 +5656,7 @@ static void scale_record_tick(ScaleOwner *o, float arg1, uint32_t index)
     ScaleRecord70 *r = &GUEST(ScaleRecord70, o->records)[index];
     if (r->obj) {
         const ScaleSource *src = GUEST(const ScaleSource, r->obj);
-        r->field_0x08 = arg1 * src->scale;
+        r->field_0x08 = (float)x87_mul(arg1, src->scale);
     }
     uint32_t dt = 0;
     uint32_t ticked = guest_thiscall(ANIMATOR_TICK_VA, o->records, 1, &dt);
@@ -5666,9 +5685,10 @@ int objects_writes_scale_record_tick(GuestRange *out, int max)
     /* The tick runs with dt 0; compose its predictor. The +0x4C write depends
      * on the tick's return, which a predictor cannot know: over-declare it
      * whenever the guard field is non-zero (safe; under-declaring is not). */
-    n = animator_tick_writes(out, max, o->records, 0u);
-    if (n < 0)
+    const int ticked = n < 0 ? -1 : animator_tick_writes(out + n, max - n, o->records, 0u);
+    if (ticked < 0)
         return -1;
+    n += ticked;
     if (o->flag_holder)
         n = add_write_range(out, max, n, g_ecx + 0x4Cu, 4u);
     return n;

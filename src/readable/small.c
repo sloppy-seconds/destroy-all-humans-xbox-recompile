@@ -4007,6 +4007,7 @@ static void dword_copy_to_14(uint32_t self_va, uint32_t src_va)
 void small_glue_dword_copy_to_14(void)
 {
     dword_copy_to_14(g_ecx, guest_arg(0));
+    g_eax = guest_arg(0);
     guest_return(4);
 }
 
@@ -4250,9 +4251,10 @@ int small_writes_claim_object(GuestRange *out, int max)
 }
 
 /* 0x0006F620: call the no-op (nothing_1arg) with the caller's first argument,
- * then mark self's slot at +0x60 empty (-1). thiscall, 1 stack arg; ret 4;
- * eax = the no-op's residue (the argument). */
+ * then, when the argument is the one id tested for, mark self's slot at +0x60 empty (-1).
+ * thiscall, 1 stack arg; ret 4; eax passes through. */
 #define NOTHING_1ARG_6F620_VA 0x000C7E80u
+#define SLOT60_CLEAR_ID       0x84EBAEEDu
 
 typedef struct { uint8_t unknown_0x00[0x60]; uint32_t slot_0x60; } Slot60Object;
 _Static_assert(offsetof(Slot60Object, slot_0x60) == 0x60, "Slot60Object");
@@ -4261,7 +4263,8 @@ static uint32_t nothing_then_clear60(uint32_t self, uint32_t arg)
 {
     const uint32_t args[1] = { arg };
     const uint32_t r = guest_call(NOTHING_1ARG_6F620_VA, self, 0, 1, args);
-    GUEST(Slot60Object, self)->slot_0x60 = 0xFFFFFFFFu;
+    if (arg == SLOT60_CLEAR_ID)
+        GUEST(Slot60Object, self)->slot_0x60 = 0xFFFFFFFFu;
     return r;
 }
 
@@ -4471,6 +4474,7 @@ static void reset_init_block(uint32_t self)
 void small_glue_reset_init_block(void)
 {
     reset_init_block(g_ecx);
+    g_eax = g_ecx;
     guest_return(0);
 }
 
@@ -4479,7 +4483,7 @@ int small_writes_reset_init_block(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, 0xA8u);
 }
 
-/* 0x000C6EB0: construct a parameter block: -10.0 at +0x04, the +-500 clamps
+/* 0x000C6EB0: construct a parameter block: -9.8 at +0x04, the +-500 clamps
  * at +0x20/+0x30, and a fixed field of small tuning floats through +0x8C.
  * thiscall; ret 0. */
 typedef struct {
@@ -4570,6 +4574,7 @@ static void construct_params(uint32_t self)
 void small_glue_construct_params(void)
 {
     construct_params(g_ecx);
+    g_eax = g_ecx;
     guest_return(0);
 }
 
@@ -5466,12 +5471,12 @@ int small_writes_set_state_three(GuestRange *out, int max)
 static void clear_far_flag(uint32_t self)
 {
     const uint32_t slot = self + 0x488u;
-    *GUEST(uint32_t, slot) = 0u;
+    *GUEST(uint8_t, slot) = 0u;
 }
 void small_glue_clear_far_flag(void) { clear_far_flag(g_ecx); guest_return(0); }
 int small_writes_clear_far_flag(GuestRange *out, int max)
 {
-    return add_write_range(out, max, 0, g_ecx + 0x488u, 4u);
+    return add_write_range(out, max, 0, g_ecx + 0x488u, 1u);
 }
 
 /* 0x00042620: store the caller's word at self+0x48 and hand it back. */

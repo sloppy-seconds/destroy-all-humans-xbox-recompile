@@ -1,6 +1,6 @@
 # Current state (2026-12-23)
 
-## Readable C: CF470 done, 171 new routines in, audit fixes next
+## Readable C: CF470 done, 171 new routines in, first audit fixed
 
 - **CF470 and 14 others are verified** on `farm_jetpack` (300 s a phase, 0 mismatches, every
   control call caught, route finished): CF470, CF390, CF080, CDDA0, CED40, and the new 63E60,
@@ -16,10 +16,13 @@
 - **A skipped call was never compared**, so a routine with any goes back to `written` (Paul's
   decision, 2026-12-23): 0xCBB30, 0xE2630, and 0xE6430 / 0xE5FF0 before them. 0xE37E0 and
   0xE35F0 stay unwritten for the same reason.
-- **"Verified" on a few calls means little.** An audit of the 230 routines with 3 or fewer calls
-  found 20 with wrong behaviour and 15 with a leftover register wrong or a blind check. All are
-  back to `written`; fixes are next. List and details: issue 058.
-- Manifest: **1473 verified / 94 written / 1 claimed** (1568 total).
+- **"Verified" on a few calls means little.** An audit against the disassembly of the 230 routines
+  with 3 or fewer calls found 20 with wrong behaviour. 27 fixes are in: 26 pass replay and the live
+  gate (0 skipped), 675D0 is never called there and stays `written`. They still have 1 to 3 calls
+  each, so the evidence is mainly the comparison with the disassembly.
+- **Next: issue 058.** A second audit (87 routines, 4 to 10 calls) confirmed 7 more bugs; those are
+  not fixed in this tree and the manifest still calls them verified. Its last section lists them.
+- Manifest: **1500 verified / 67 written / 1 claimed** (1568 total).
 
 ## Previous current state
 

@@ -2754,10 +2754,8 @@ int matrix_writes_line_pair_closest(GuestRange *out, int max)
 }
 
 /* 0x00128C80: quaternion from self's rotation matrix (quat_from_rotation_matrix
- * on the matrix at [self + 0x24] + 0x80), stored at self + 0x3C..0x44 as
- * x, y, z. The original reads four floats starting one slot below the
- * quaternion, so self + 0x38 receives whatever the local frame slot held —
- * kept, as the original keeps it. thiscall; ret 0; eax = self + 0x38. */
+ * on the matrix at [self + 0x24] + 0x80), stored at self + 0x38..0x44.
+ * thiscall; ret 0; eax = self + 0x38. */
 #define QUAT_FROM_MATRIX_128C80_VA 0x000B8870u
 
 typedef struct { uint8_t unknown_0x00[0x24]; uint32_t matrix_0x24; } SelfMatrix24;
@@ -2765,7 +2763,7 @@ typedef struct { uint8_t unknown_0x00[0x38]; float quat_0x38[4]; } SelfQuat38;
 _Static_assert(offsetof(SelfMatrix24, matrix_0x24) == 0x24, "SelfMatrix24");
 _Static_assert(offsetof(SelfQuat38, quat_0x38) == 0x38, "SelfQuat38");
 
-static uint32_t quat_self_from_matrix(uint32_t self, uint32_t quat_slot, uint32_t stale_slot)
+static uint32_t quat_self_from_matrix(uint32_t self, uint32_t quat_slot)
 {
     SelfQuat38 *d = GUEST(SelfQuat38, self);
     const uint32_t mat = GUEST(const SelfMatrix24, self)->matrix_0x24;
@@ -2773,18 +2771,18 @@ static uint32_t quat_self_from_matrix(uint32_t self, uint32_t quat_slot, uint32_
         const uint32_t args[1] = { mat + 0x80u };
         const float *q = GUEST(const float, quat_slot);
         guest_call(QUAT_FROM_MATRIX_128C80_VA, quat_slot, 0, 1, args);
-        d->quat_0x38[0] = GUEST(const float, stale_slot)[0];
-        d->quat_0x38[1] = q[0];
-        d->quat_0x38[2] = q[1];
-        d->quat_0x38[3] = q[2];
+        for (int i = 0; i < 4; i++)
+            d->quat_0x38[i] = q[i];
     }
     return self + (uint32_t)offsetof(SelfQuat38, quat_0x38);
 }
 
 void matrix_glue_quat_self_from_matrix(void)
 {
-    const uint32_t quat_slot = ((g_esp - 4u) & ~0xFu) - 0x10u;
-    g_eax = quat_self_from_matrix(g_ecx, quat_slot, quat_slot - 4u);
+    const uint32_t entry = g_esp, quat_slot = ((entry - 4u) & ~0xFu) - 0x10u;
+    g_esp = quat_slot - 0x10u;           /* the original's frame: the call goes below it */
+    g_eax = quat_self_from_matrix(g_ecx, quat_slot);
+    g_esp = entry;
     guest_return(0);
 }
 

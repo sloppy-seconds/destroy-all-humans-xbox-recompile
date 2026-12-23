@@ -2302,20 +2302,21 @@ int arrays_writes_array4_erase_value(GuestRange *out, int max)
 
 /* 0x00091600: shift a run of 24-byte records inside self's array (count at
  * +0, data at +8): the byte arguments are turned into record counts by the
- * signed /3 magic, the run of t2 records is copied from offset (t3+t1)*24
- * down to t3*24, and the count always loses t1 records.
+ * signed /24 magic, the run of t2 records is copied from offset (t3+t1)*24
+ * down to t3*24, and the count always loses t1 records. The loop counts down in the
+ * second argument's slot, so a copy leaves 0 there.
  * thiscall, 2 stack args; ret 8; eax = new count. */
 typedef struct { int32_t count_0x00; uint8_t unknown_0x04[4]; uint32_t data_0x08; } Array24_91600;
 _Static_assert(offsetof(Array24_91600, data_0x08) == 8, "Array24_91600");
 
-static uint32_t shift_records_91600(uint32_t self, int32_t from, int32_t to)
+static uint32_t shift_records_91600(uint32_t self, int32_t from, int32_t to, uint32_t ctr_slot)
 {
     Array24_91600 *a = GUEST(Array24_91600, self);
     const int32_t count = a->count_0x00;
     const uint32_t base = a->data_0x08;
-    const int32_t t1 = (to - from) / 3;
-    const int32_t t2 = (count * 24 - to + (int32_t)base) / 3;
-    const int32_t t3 = (from - (int32_t)base) / 3;
+    const int32_t t1 = (to - from) / 24;
+    const int32_t t2 = (count * 24 - to + (int32_t)base) / 24;
+    const int32_t t3 = (from - (int32_t)base) / 24;
     if (t2 > 0) {
         uint32_t dst = (uint32_t)(t3 * 24) + base;
         uint32_t src = (uint32_t)((t3 + t1) * 24) + base;
@@ -2327,6 +2328,7 @@ static uint32_t shift_records_91600(uint32_t self, int32_t from, int32_t to)
             dst += 24u;
             src += 24u;
         }
+        *GUEST(int32_t, ctr_slot) = 0;
     }
     a->count_0x00 = (int32_t)(count - t1);
     return (uint32_t)(count - t1);
@@ -2334,7 +2336,7 @@ static uint32_t shift_records_91600(uint32_t self, int32_t from, int32_t to)
 
 void arrays_glue_shift_records(void)
 {
-    g_eax = shift_records_91600(g_ecx, (int32_t)guest_arg(0), (int32_t)guest_arg(1));
+    g_eax = shift_records_91600(g_ecx, (int32_t)guest_arg(0), (int32_t)guest_arg(1), g_esp + 8u);
     guest_return(8);
 }
 
@@ -2343,12 +2345,12 @@ int arrays_writes_shift_records(GuestRange *out, int max)
     const Array24_91600 *a = GUEST(const Array24_91600, g_ecx);
     const int32_t count = a->count_0x00;
     const uint32_t base = a->data_0x08;
-    const int32_t t1 = ((int32_t)guest_arg(1) - (int32_t)guest_arg(0)) / 3;
-    const int32_t t2 = (count * 24 - (int32_t)guest_arg(1) + (int32_t)base) / 3;
-    const int32_t t3 = ((int32_t)guest_arg(0) - (int32_t)base) / 3;
+    const int32_t t2 = (count * 24 - (int32_t)guest_arg(1) + (int32_t)base) / 24;
+    const int32_t t3 = ((int32_t)guest_arg(0) - (int32_t)base) / 24;
     int n = add_write_range(out, max, 0, g_ecx, 4u);
     if (t2 <= 0)
         return n;
+    n = add_write_range(out, max, n, g_esp + 8u, 4u);
     return add_write_range(out, max, n, (uint32_t)(t3 * 24) + base, (uint32_t)t2 * 24u);
 }
 
@@ -2415,7 +2417,7 @@ int arrays_writes_gap_shift_records(GuestRange *out, int max)
                            (total > 0 ? (uint32_t)total : 0u) * 8u + 8u);
 }
 
-/* 0x00037EA0: binary-search self's sorted array of 0x28-byte records (count
+/* 0x00037EA0: binary-search self's sorted array of 0x1C-byte records (count
  * at +0, data at +8, key dword at +0 of each record) for the value behind
  * the caller's key pointer; store into the caller's out pointer the exact
  * record, or the insertion slot when absent, or the bare base when the
@@ -2453,9 +2455,9 @@ static uint32_t search_record_37ea0(uint32_t self, uint32_t out, uint32_t key_va
                 if (lo > hi)
                     break;
             }
-            if (recs[idx].key_0x00 < key)
-                idx++;
         }
+        if (recs[idx].key_0x00 < key)
+            idx++;
         *GUEST(uint32_t, out) = base + (uint32_t)(idx * 0x1C);
         return out;
     }
@@ -2475,8 +2477,8 @@ int arrays_writes_search_record(GuestRange *out, int max)
 /* 0x0008A730: shift a run of 72-byte records down inside self's array
  * (count at +4, data at +0xC): the byte arguments become record counts by
  * the signed /72 magic, n records copy from (a+b)*72 down to a*72, the
- * count loses b, and the loop counter is parked in the caller's frame slot
- * at entry esp + 0xC. thiscall, 2 stack args; ret 8; eax = new count. */
+ * count loses b, and the loop counts down in the second argument's slot, so a
+ * copy leaves 0 there. thiscall, 2 stack args; ret 8; eax = new count. */
 typedef struct { uint8_t unknown_0x00[4]; int32_t count_0x04; uint8_t unknown_0x08[4]; uint32_t data_0x0C; } Array72_8A730;
 _Static_assert(offsetof(Array72_8A730, count_0x04) == 4, "Array72_8A730");
 _Static_assert(offsetof(Array72_8A730, data_0x0C) == 0xC, "Array72_8A730");
@@ -2492,7 +2494,6 @@ static uint32_t shift_records_72(uint32_t self, int32_t a0, int32_t a1, uint32_t
     if (n > 0) {
         uint32_t dst = (uint32_t)(idx * 72) + base;
         uint32_t src = (uint32_t)((idx + b) * 72) + base;
-        *GUEST(int32_t, ctr_slot) = n;
         for (int32_t i = 0; i < n; i++) {
             const uint32_t *s = GUEST(const uint32_t, src);
             uint32_t *d = GUEST(uint32_t, dst);
@@ -2501,6 +2502,7 @@ static uint32_t shift_records_72(uint32_t self, int32_t a0, int32_t a1, uint32_t
             dst += 72u;
             src += 72u;
         }
+        *GUEST(int32_t, ctr_slot) = 0;
     }
     a->count_0x04 = count - b;
     return (uint32_t)(count - b);
@@ -2508,7 +2510,7 @@ static uint32_t shift_records_72(uint32_t self, int32_t a0, int32_t a1, uint32_t
 
 void arrays_glue_shift_records_72(void)
 {
-    g_eax = shift_records_72(g_ecx, (int32_t)guest_arg(0), (int32_t)guest_arg(1), g_esp + 0xCu);
+    g_eax = shift_records_72(g_ecx, (int32_t)guest_arg(0), (int32_t)guest_arg(1), g_esp + 8u);
     guest_return(8);
 }
 
@@ -2517,12 +2519,11 @@ int arrays_writes_shift_records_72(GuestRange *out, int max)
     const Array72_8A730 *a = GUEST(const Array72_8A730, g_ecx);
     const int32_t count = a->count_0x04;
     const uint32_t base = a->data_0x0C;
-    const int32_t b = ((int32_t)guest_arg(1) - (int32_t)guest_arg(0)) / 72;
     const int32_t n = (count * 72 - (int32_t)guest_arg(1) + (int32_t)base) / 72;
     const int32_t idx = ((int32_t)guest_arg(0) - (int32_t)base) / 72;
     int k = add_write_range(out, max, 0, g_ecx + 4u, 4u);
     if (n > 0) {
-        k = add_write_range(out, max, k, g_esp + 0xCu, 4u);
+        k = add_write_range(out, max, k, g_esp + 8u, 4u);
         k = add_write_range(out, max, k, (uint32_t)(idx * 72) + base, (uint32_t)n * 72u);
     }
     return k;
@@ -2701,7 +2702,7 @@ static int32_t div72_magic(int32_t d)
     const int64_t p = (int64_t)(int32_t)0x38E38E39 * (int64_t)d;
     const int32_t hi = (int32_t)((uint64_t)p >> 32);
     const int32_t q = hi >> 4;
-    return q + (q >> 31);
+    return q + (int32_t)((uint32_t)q >> 31);
 }
 static void copy72(uint32_t dst, uint32_t src)
 {
@@ -2788,7 +2789,7 @@ int arrays_writes_insert_record_gap(GuestRange *out, int max)
  * 20-byte record array (count at +0, data at +8): arg1 is the gap-end
  * pointer, q2 = (data + count*20 - arg1)/20 records below it, and the
  * gap starts at record idx = (arg0 - data)/20. The copy loop shifts
- * records [idx+n1-q2+1 .. idx+n1] down by n1 (18 of the 20 bytes each),
+ * records [idx+n1 .. idx+n1+q2-1] down by n1 (18 of the 20 bytes each),
  * the count loses n1, and each of the n1 orphaned tail records gets a
  * call to the (empty) destructor 0x29B30. thiscall, 2 stack args;
  * ret 8; eax = new count. */
@@ -2806,7 +2807,7 @@ static int32_t div20_magic(int32_t d)
     const int64_t p = (int64_t)(int32_t)0x66666667 * (int64_t)d;
     const int32_t hi = (int32_t)((uint64_t)p >> 32);
     const int32_t q = hi >> 3;
-    return q + (q >> 31);
+    return q + (int32_t)((uint32_t)q >> 31);
 }
 static void copy18(uint32_t dst, uint32_t src)
 {
@@ -2829,19 +2830,19 @@ static uint32_t erase_record_gap(uint32_t self, uint32_t slot4, uint32_t slot8)
     const int32_t n1 = div20_magic((int32_t)(arg1 - arg0));
     const int32_t q2 = div20_magic((int32_t)(data + (uint32_t)count * 20u - arg1));
     const int32_t idx = div20_magic((int32_t)(arg0 - data));
-    if (idx > 0) {
+    if (q2 > 0) {
         uint32_t src = data + (uint32_t)(idx + n1) * 20u;
         uint32_t dst = data + (uint32_t)idx * 20u;
         int32_t j;
         for (j = q2; j != 0; j--) {
             copy18(dst, src);
-            src -= 20u;
-            dst -= 20u;
+            src += 20u;
+            dst += 20u;
         }
     }
     count -= n1;
     a->count_0x00 = count;
-    if (count > 0) {
+    if (n1 > 0) {
         uint32_t off = (uint32_t)count * 20u;
         int32_t j;
         for (j = n1; j != 0; j--) {
@@ -2864,14 +2865,12 @@ int arrays_writes_erase_record_gap(GuestRange *out, int max)
     const uint32_t arg1 = guest_arg(1);
     const int32_t count = a->count_0x00;
     const uint32_t data = a->data_0x08;
-    const int32_t n1 = div20_magic((int32_t)(arg1 - arg0));
     const int32_t q2 = div20_magic((int32_t)(data + (uint32_t)count * 20u - arg1));
     const int32_t idx = div20_magic((int32_t)(arg0 - data));
     int k = add_write_range(out, max, 0, g_ecx, 4u);
-    if (idx > 0 && q2 > 0)
-        k = add_write_range(out, max, k, data + (uint32_t)(idx + 1 - q2) * 20u,
+    if (q2 > 0)
+        k = add_write_range(out, max, k, data + (uint32_t)idx * 20u,
                             (uint32_t)q2 * 20u);
-    (void)n1;
     return k;
 }
 
@@ -2882,8 +2881,8 @@ int arrays_writes_erase_record_gap(GuestRange *out, int max)
  * original splits the backward copy into a 4-times-unrolled loop over
  * floor(n1/4) groups, a remainder loop for n1 mod 4 records, and a final
  * loop for the remaining q-n1 records; the two arg slots are parked with
- * q-n1 and n1. thiscall, 2 stack args; ret 8; eax = new count when no
- * gap is opened, self otherwise. */
+ * q-n1 and n1. thiscall, 2 stack args; ret 8; eax = self when the final loop
+ * runs (q > 0 and q > n1), else the new count. */
 typedef struct { uint32_t w_0x00[16]; } Rec64_675D0;
 static void shift_gap64(uint32_t data, int32_t src_idx, int32_t gap,
                         int32_t n, int check_null)
@@ -2933,10 +2932,9 @@ static uint32_t insert_record_gap64(uint32_t self, uint32_t slot4, uint32_t slot
     }
     count += n1;
     *GUEST(int32_t, self) = count;
-    if (tail <= 0)
+    if (q <= 0 || q - n1 <= 0)
         return (uint32_t)count;
-    if (q - n1 > 0)
-        shift_gap64(data, idx, n1, q - n1, 0);
+    shift_gap64(data, idx, n1, q - n1, 0);
     return self;
 }
 void arrays_glue_insert_record_gap64(void)
@@ -3114,20 +3112,22 @@ _Static_assert(offsetof(VecHdr, data_0x0C) == 0xCu, "vec data offset");
 /* 0x00059C40: erase [first, last) from the 0x4C-stride vector at self:
  * shift the elements above the gap down over it and shrink the count.
  * The result is the new count. */
-static uint32_t erase_range_76(uint32_t self, uint32_t first, uint32_t last)
+static uint32_t erase_range_76(uint32_t self, uint32_t first, uint32_t last, uint32_t ctr_slot)
 {
     const VecHdr *v = GUEST(const VecHdr, self);
     const uint32_t count = v->count_0x04;
     const uint32_t data = v->data_0x0C;
     const uint32_t n_removed = (uint32_t)((int32_t)(last - first) / 76);
-    const uint32_t n_after = (uint32_t)((int32_t)(data + count * 76u - last) / 76);
+    const int32_t n_after = (int32_t)(data + count * 76u - last) / 76;
     const uint32_t first_idx = (uint32_t)((int32_t)(first - data) / 76);
-    uint32_t i;
+    int32_t i;
     for (i = 0; i < n_after; i++) {
-        const uint32_t dst = data + (first_idx + i) * 76u;
-        const uint32_t src = data + (first_idx + n_removed + i) * 76u;
+        const uint32_t dst = data + (first_idx + (uint32_t)i) * 76u;
+        const uint32_t src = data + (first_idx + n_removed + (uint32_t)i) * 76u;
         copy_dwords_n(dst, src, 19u);
     }
+    if (n_after > 0)
+        *GUEST(uint32_t, ctr_slot) = 0;  /* the loop counts down in the argument slot */
     const uint32_t new_count = count - n_removed;
     VecHdr *w = GUEST(VecHdr, self);
     w->count_0x04 = new_count;
@@ -3135,7 +3135,7 @@ static uint32_t erase_range_76(uint32_t self, uint32_t first, uint32_t last)
 }
 void arrays_glue_erase_range_76(void)
 {
-    g_eax = erase_range_76(g_ecx, guest_arg(0), guest_arg(1));
+    g_eax = erase_range_76(g_ecx, guest_arg(0), guest_arg(1), g_esp + 8u);
     guest_return(8);
 }
 int arrays_writes_erase_range_76(GuestRange *out, int max)
@@ -3144,45 +3144,46 @@ int arrays_writes_erase_range_76(GuestRange *out, int max)
     const uint32_t count = v->count_0x04;
     const uint32_t data = v->data_0x0C;
     const uint32_t first = guest_arg(0), last = guest_arg(1);
-    const uint32_t n_removed = (uint32_t)((int32_t)(last - first) / 76);
     const uint32_t n_after = (uint32_t)((int32_t)(data + count * 76u - last) / 76);
     const uint32_t first_idx = (uint32_t)((int32_t)(first - data) / 76);
     int n = add_write_range(out, max, 0, g_ecx + 4u, 4u);
-    if ((int32_t)n_after > 0)
-        return add_write_range(out, max, n, data + first_idx * 76u,
-                               (n_after + n_removed) * 76u);
-    return n;
+    if ((int32_t)n_after <= 0)
+        return n;
+    n = add_write_range(out, max, n, g_esp + 8u, 4u);
+    return add_write_range(out, max, n, data + first_idx * 76u, n_after * 76u);
 }
 
 /* 0x0005CA70: erase [first, last) from the 0x1C-stride vector: shift the
  * tail down, shrink the count, and run the (empty) element destructor
  * over each erased element. */
 #define ELEM_DTOR_5CA70_VA 0x00029B30u
-static void erase_range_28(uint32_t self, uint32_t first, uint32_t last)
+static void erase_range_28(uint32_t self, uint32_t first, uint32_t last, uint32_t ctr_slot)
 {
     const VecHdr *v = GUEST(const VecHdr, self);
     const uint32_t count = v->count_0x04;
     const uint32_t data = v->data_0x0C;
     const uint32_t n_removed = (uint32_t)((int32_t)(last - first) / 28);
-    const uint32_t n_after = (uint32_t)((int32_t)(data + count * 28u - last) / 28);
+    const int32_t n_after = (int32_t)(data + count * 28u - last) / 28;
     const uint32_t first_idx = (uint32_t)((int32_t)(first - data) / 28);
-    uint32_t i;
+    int32_t i;
     for (i = 0; i < n_after; i++) {
-        const uint32_t dst = data + (first_idx + i) * 28u;
-        const uint32_t src = data + (first_idx + n_removed + i) * 28u;
+        const uint32_t dst = data + (first_idx + (uint32_t)i) * 28u;
+        const uint32_t src = data + (first_idx + n_removed + (uint32_t)i) * 28u;
         copy_dwords_n(dst, src, 7u);
     }
+    if (n_after > 0)
+        *GUEST(uint32_t, ctr_slot) = 0;  /* the loop counts down in the argument slot */
     const uint32_t new_count = count - n_removed;
     VecHdr *w = GUEST(VecHdr, self);
     w->count_0x04 = new_count;
-    for (i = 0; i < n_removed; i++) {
-        const uint32_t elem = data + (new_count + i) * 28u;
+    for (i = 0; i < (int32_t)n_removed; i++) {
+        const uint32_t elem = data + (new_count + (uint32_t)i) * 28u;
         guest_call(ELEM_DTOR_5CA70_VA, elem, 0u, 0u, 0);
     }
 }
 void arrays_glue_erase_range_28(void)
 {
-    erase_range_28(g_ecx, guest_arg(0), guest_arg(1));
+    erase_range_28(g_ecx, guest_arg(0), guest_arg(1), g_esp + 8u);
     guest_return(8);
 }
 int arrays_writes_erase_range_28(GuestRange *out, int max)
@@ -3191,14 +3192,13 @@ int arrays_writes_erase_range_28(GuestRange *out, int max)
     const uint32_t count = v->count_0x04;
     const uint32_t data = v->data_0x0C;
     const uint32_t first = guest_arg(0), last = guest_arg(1);
-    const uint32_t n_removed = (uint32_t)((int32_t)(last - first) / 28);
     const uint32_t n_after = (uint32_t)((int32_t)(data + count * 28u - last) / 28);
     const uint32_t first_idx = (uint32_t)((int32_t)(first - data) / 28);
     int n = add_write_range(out, max, 0, g_ecx + 4u, 4u);
-    if ((int32_t)n_after > 0)
-        return add_write_range(out, max, n, data + first_idx * 28u,
-                               (n_after + n_removed) * 28u);
-    return n;
+    if ((int32_t)n_after <= 0)
+        return n;
+    n = add_write_range(out, max, n, g_esp + 8u, 4u);
+    return add_write_range(out, max, n, data + first_idx * 28u, n_after * 28u);
 }
 
 /* 0x00059B40: open a gap of n_ins = (arg0 - arg1)/76 elements at arg1 in
@@ -3439,7 +3439,7 @@ static int map_insert_if_absent_decide(const Map790 *m, uint32_t found)
 
 void arrays_glue_map_insert_if_absent(void)
 {
-    const uint32_t e = g_esp, self = g_ecx, edi0 = g_edi, edx0 = g_edx;
+    const uint32_t e = g_esp, self = g_ecx, esi0 = g_esi, edi0 = g_edi, edx0 = g_edx;
     uint32_t *f = GUEST(uint32_t, e - 0x1Cu);
     f[0] = self;                    /* E-4:  the finder's out slot, then found */
     f[1] = self;                    /* E-8:  the saved source index */
@@ -3454,6 +3454,7 @@ void arrays_glue_map_insert_if_absent(void)
     {
         const uint32_t count_at = self + 0xCu;
         g_eax = 0;
+        g_esi = esi0;
         g_ecx = found;
         g_edx = (found != NOT_FOUND_790) ? edx0 : GUEST_U32(count_at);
         g_esp = e + 8u;
@@ -3471,9 +3472,10 @@ void arrays_glue_map_insert_if_absent(void)
     guest_call_raw(POOLTAKE_790_VA, node, next, 1, (const uint32_t[]){ self });
     g_esp = e - 0xCu;
     guest_call_raw(MAPINSERT_790_VA, self, g_edx, 3,
-                   (const uint32_t[]){ e, e + 4u, node });
+                   (const uint32_t[]){ e - 4u, e + 4u, node });
     g_eax = node;                   /* the pool take returns the node; eax = edi */
     g_ecx = found;
+    g_esi = esi0;
     g_edi = edi0;
     g_esp = e + 8u;
 }
@@ -3514,9 +3516,9 @@ int arrays_writes_map_insert_if_absent(GuestRange *out, int max)
     const uint32_t entry_at = m->entries_0x04 + h * 8u;
     n = add_write_range(out, max, n, entry_at, 8u);
     const uint32_t base = GUEST_U32(self + 0x1Cu);
-    if (base)
-        n = add_write_range(out, max, n, base, 0x4000u);
-    return add_write_range(out, max, n, 0x0020A000u, 0x1000u);
+    if (base)                    /* the vector with the new element in its place */
+        n = add_write_range(out, max, n, base, (GUEST_U32(self + 0x14u) + 1u) * 4u);
+    return n;
 }
 
 /* 0x000945D0 — erase elements from a vector of 24-byte items and hand back the

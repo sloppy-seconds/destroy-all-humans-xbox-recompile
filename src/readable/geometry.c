@@ -1111,8 +1111,7 @@ int geometry_writes_ecx_40(GuestRange *out, int max) { return add_write_range(ou
  *     table[0] = cos(h s)            table[h] = table[0] * half
  *     table[i] = cos(i s) * D        table[n - i] = sin(i s) * D   (0 < i < h)
  * K, half and D are the constants at 0x00225C8C, 0x00225C3C, 0x00238F40.
- * Returns the last loop count; *step = s. Never called on the farm route,
- * so the shadow harness has not checked it. */
+ * Returns the last loop count; *step = s. */
 #define TWIDDLE_ANGLE_VA 0x00225C8Cu
 #define TWIDDLE_HALF_VA  0x00225C3Cu
 #define TWIDDLE_GAIN_VA  0x00238F40u
@@ -1148,7 +1147,7 @@ void geometry_glue_twiddle_table(void)
     last = twiddle_table(GUEST(TwiddleOwner, g_eax), GUEST(float, g_esi), n, &s);
     if (n > 1) {                         /* residue: loop registers and the stack temps */
         if (h > 1)
-            g_edx = g_esi + 4u * (uint32_t)(n - h) - 4u;
+            g_edx = g_esi + 4u * (uint32_t)(n - h);
         g_eax = (uint32_t)last;
         GUEST_U32(g_esp - 4u) = (uint32_t)last;
         *GUEST(float, g_esp - 8u) = s;
@@ -1203,11 +1202,12 @@ void geometry_glue_max_4_8(void)
 {
     double a = GUEST(const Float04, guest_arg(0))->value;
     float b = x87_float_copy(GUEST(const Float08, g_ecx)->value);
+    uint32_t other = guest_arg(0);
     uint16_t sw;
     double m;
     *GUEST(float, g_esp + 4u) = b;       /* b goes over the argument slot first */
     m = max_4_8(a, b, &sw);
-    g_eax = (g_eax & 0xFFFF0000u) | sw;  /* residue */
+    g_eax = (other & 0xFFFF0000u) | sw;  /* residue: the argument was in eax */
     guest_return(4);
     guest_return_st0(m);
 }
@@ -2141,11 +2141,10 @@ int geometry_writes_vec3_minmax(GuestRange *out, int max)
     return add_write_range(out, max, n, g_esp + 4u, 4u);  /* the fst scratch slot */
 }
 
-/* 0x001AA960: test that self's two 3-vectors (floats at +0x30 and +0x40)
- * are unit-length and mutually orthogonal within an epsilon: store 1 into
- * the caller's byte when |a.b| <= eps and |a.a - 1| <= eps and
- * |b.b - 1| <= eps, else 0. The fourth component of each vector is not
- * summed. thiscall, 1 stack arg (byte out); ret 4; eax = the out pointer. */
+/* 0x001AA960: test self's three 3-vectors (floats at +0x30, +0x40 and +0x60): all of
+ * unit length, and the first two orthogonal, each strictly within an epsilon (a NaN
+ * fails). Store 1 into the caller's byte when they are, else 0. The fourth component of
+ * each vector is not summed. thiscall, 1 stack arg (byte out); ret 4; eax = the out pointer. */
 #define UO_EPS_VA   0x002287D4u
 #define UO_ONE_VA   0x00225C28u
 
@@ -2153,27 +2152,32 @@ typedef struct {
     uint8_t unknown_0x00[0x30];
     float   a_0x30[4];
     float   b_0x40[4];
+    uint8_t unknown_0x50[0x10];
+    float   c_0x60[4];
 } VecPair1AA960;
 _Static_assert(offsetof(VecPair1AA960, a_0x30) == 0x30, "VecPair1AA960");
 _Static_assert(offsetof(VecPair1AA960, b_0x40) == 0x40, "VecPair1AA960");
+_Static_assert(offsetof(VecPair1AA960, c_0x60) == 0x60, "VecPair1AA960");
 
 static uint32_t unit_orthogonal_check(uint32_t self, uint32_t out)
 {
     const VecPair1AA960 *p = GUEST(const VecPair1AA960, self);
     const float eps = *GUEST(const float, UO_EPS_VA);
     const double one = (double)*GUEST(const float, UO_ONE_VA);
-    float dot = 0.0f, aa = 0.0f, bb = 0.0f;
+    float dot = 0.0f, aa = 0.0f, bb = 0.0f, cc = 0.0f;
     int i;
     for (i = 0; i < 3; i++) {
-        const float pa = p->a_0x30[i], pb = p->b_0x40[i];
+        const float pa = p->a_0x30[i], pb = p->b_0x40[i], pc = p->c_0x60[i];
         dot = (pa * pb) + dot;
         aa  = (pa * pa) + aa;
         bb  = (pb * pb) + bb;
+        cc  = (pc * pc) + cc;
     }
     *GUEST(uint8_t, out) =
-        (!(fabs((double)dot) > (double)eps) &&
-         !(fabs(x87_sub((double)aa, one)) > (double)eps) &&
-         !(fabs(x87_sub((double)bb, one)) > (double)eps)) ? 1u : 0u;
+        (fabs((double)dot) < (double)eps &&
+         fabs(x87_sub((double)aa, one)) < (double)eps &&
+         fabs(x87_sub((double)bb, one)) < (double)eps &&
+         fabs(x87_sub((double)cc, one)) < (double)eps) ? 1u : 0u;
     return out;
 }
 

@@ -174,6 +174,15 @@ static inline uint32_t guest_thiscall(uint32_t va, uint32_t ecx, unsigned nargs,
     return guest_call(va, ecx, g_edx, nargs, args);
 }
 
+/* A float moved through the x87 (fld then fstp): bit-exact, except that a
+ * signalling NaN comes out quiet. The volatile keeps the compiler from
+ * folding the round trip away. */
+static inline float x87_float_copy(float f)
+{
+    volatile double d = f;
+    return (float)d;
+}
+
 static inline double guest_pop_st0(void)
 {
     double v = g_fp_stack[g_fp_top];

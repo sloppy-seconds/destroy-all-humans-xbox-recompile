@@ -7,6 +7,7 @@
  * later than t whose predecessor is not: key i-1 holds at t.
  */
 #include "readable.h"
+#include <stdbool.h>
 #include "types/anim.h"
 
 #include <string.h>
@@ -288,22 +289,35 @@ int anim_writes_texture_anim_player_update(GuestRange *out, int max)
 }
 
 
-/* 0x000CF0B0: advance a curve sample: bump the out-pointer argument slot by 4,
- * set the start slot to 1, then tail-jump curve_track_sample with the track at
- * self + 4. The callee's ret 0xC pops the three argument slots, so the glue
- * does not call guest_return. */
+/* 0x000CF0B0: the next value of a curve. With samples, bump the out-pointer argument
+ * slot by 4, set the start slot to 1, and tail-jump curve_track_sample with the track at
+ * self + 4; the callee's ret 0xC pops the three argument slots. Without any (+0x08 is 0),
+ * the third argument points at the value to copy instead, at its +4, and is the result. */
 #define CURVE_TRACK_SAMPLE_CF0B0_VA 0x000CDF40u
 
-static void curve_sample_next(uint32_t track, uint32_t *out_slot, uint32_t *start_slot)
+typedef struct { uint8_t unknown_0x00[8]; uint32_t samples; } CurveCF0B0;          /* +0x08 */
+typedef struct { uint32_t unknown_0x00; uint32_t value; } CurveValueCF0B0;         /* +0x04 */
+
+/* false when the curve has no samples and the fallback was copied */
+static bool curve_sample_next(uint32_t track, uint32_t *out_slot, uint32_t *start_slot)
 {
+    if (!GUEST(const CurveCF0B0, track)->samples) {
+        GUEST(CurveValueCF0B0, *out_slot)->value = GUEST(const CurveValueCF0B0, *start_slot)->value;
+        return false;
+    }
     *out_slot += 4u;
     *start_slot = 1u;
     guest_tail_jump(CURVE_TRACK_SAMPLE_CF0B0_VA, track + 4u);
+    return true;
 }
 
 void anim_glue_curve_sample_next(void)
 {
-    curve_sample_next(g_ecx, GUEST(uint32_t, g_esp + 8u), GUEST(uint32_t, g_esp + 0xCu));
+    const uint32_t fallback = guest_arg(2);
+    if (!curve_sample_next(g_ecx, GUEST(uint32_t, g_esp + 8u), GUEST(uint32_t, g_esp + 0xCu))) {
+        g_eax = fallback;
+        guest_return(12);
+    }
 }
 
 int anim_writes_curve_sample_next(GuestRange *out, int max)

@@ -444,7 +444,7 @@ void sub_00163C70(void); void small_glue_headed_array_construct(void); int small
 void sub_000CFCD0(void); void small_glue_claim_object(void); int small_writes_claim_object(GuestRange *, int);
 void sub_00093BF0(void); void containers_glue_node_list_erase_self(void); int containers_writes_node_list_erase_self(GuestRange *, int);
 void sub_000CF0B0(void); void anim_glue_curve_sample_next(void); int anim_writes_curve_sample_next(GuestRange *, int);
-void sub_0009BF40(void); void objects_glue_forward_flag_zero(void); int objects_writes_forward_flag_zero(GuestRange *, int);
+void sub_0009BF40(void); void objects_glue_forward_flag(void); int objects_writes_forward_flag(GuestRange *, int);
 void sub_000D1C80(void); void objects_glue_flag_objects(void); int objects_writes_flag_objects(GuestRange *, int);
 void sub_0011D650(void); void lists_glue_pool_take_clear(void); int lists_writes_pool_take_clear(GuestRange *, int);
 void sub_001320B0(void); void leaves_glue_vec4_send_zero(void); int leaves_writes_vec4_send_zero(GuestRange *, int);
@@ -3946,7 +3946,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0006AD00u, "global_2487a8_flag_clear", sub_0006AD00, small_glue_global_2487a8_flag_clear, RET_VOID, small_writes_global_2487a8_flag },
     { 0x001226E0u, "global_2867f4_bit1_set", sub_001226E0, small_glue_global_2867f4_bit1_set, RET_VOID, small_writes_global_2867f4 },
     { 0x001226F0u, "global_2867f4_bit1_clear", sub_001226F0, small_glue_global_2867f4_bit1_clear, RET_VOID, small_writes_global_2867f4 },
-    { 0x001AA1C0u, "dword_copy_to_14", sub_001AA1C0, small_glue_dword_copy_to_14, RET_VOID, leaves_writes_ecx_14_4 },
+    { 0x001AA1C0u, "dword_copy_to_14", sub_001AA1C0, small_glue_dword_copy_to_14, RET_INT, leaves_writes_ecx_14_4 },
     { 0x001A9880u, "count_leading_sentinels", sub_001A9880, small_glue_count_leading_sentinels, RET_INT, leaves_writes_none },
     { 0x0007B9C0u, "flagged_tree_notify", sub_0007B9C0, objects_glue_flagged_tree_notify, RET_VOID, objects_writes_flagged_tree_notify },
     { 0x0008C0B0u, "block_zero_init", sub_0008C0B0, objects_glue_block_zero_init, RET_VOID, objects_writes_block_zero_init },
@@ -3994,10 +3994,10 @@ static const ReadableRoutine k_routines[] = {
     { 0x000CFCD0u, "claim_object", sub_000CFCD0, small_glue_claim_object, RET_INT, small_writes_claim_object },
     { 0x00093BF0u, "node_list_erase_self", sub_00093BF0, containers_glue_node_list_erase_self, RET_INT, containers_writes_node_list_erase_self },
     { 0x000CF0B0u, "curve_sample_next", sub_000CF0B0, anim_glue_curve_sample_next, RET_INT, anim_writes_curve_sample_next },
-    { 0x0009BF40u, "forward_flag_zero", sub_0009BF40, objects_glue_forward_flag_zero, RET_INT, objects_writes_forward_flag_zero },
+    { 0x0009BF40u, "forward_flag", sub_0009BF40, objects_glue_forward_flag, RET_INT, objects_writes_forward_flag },
     { 0x000D1C80u, "flag_objects", sub_000D1C80, objects_glue_flag_objects, RET_VOID, objects_writes_flag_objects },
-    { 0x00113EE0u, "reset_init_block", sub_00113EE0, small_glue_reset_init_block, RET_VOID, small_writes_reset_init_block },
-    { 0x000C6EB0u, "construct_params", sub_000C6EB0, small_glue_construct_params, RET_VOID, small_writes_construct_params },
+    { 0x00113EE0u, "reset_init_block", sub_00113EE0, small_glue_reset_init_block, RET_INT, small_writes_reset_init_block },
+    { 0x000C6EB0u, "construct_params", sub_000C6EB0, small_glue_construct_params, RET_INT, small_writes_construct_params },
     { 0x000FF280u, "construct_record_248", sub_000FF280, records_glue_construct_record_248, RET_INT, records_writes_construct_record_248 },
     { 0x000FF390u, "construct_record_248_set", sub_000FF390, records_glue_construct_record_248_set, RET_INT, records_writes_construct_record_248_set },
     { 0x000FEF30u, "retire_record_node", sub_000FEF30, records_glue_retire_record_node, RET_VOID, records_writes_retire_record_node },
