@@ -803,6 +803,43 @@ int string_table_writes_lookup(GuestRange *out, int max)
     return add_write_range(out, max, 0, guest_arg(1), sizeof(uint32_t));
 }
 
+/* 0x00188B40: look a name up in the string table an object points at, and hand its entry to
+ * the caller with bit 0 cleared (what the bit marks is not known yet). A name that is not
+ * there gives 0. Returns what the lookup returns: 0 when
+ * the name was found, else 1. */
+#define STRING_TABLE_LOOKUP_VA 0x001A9A20u
+#define ENTRY_MARK_BIT         1u
+
+typedef struct {
+    uint32_t unknown_0x00[2];
+    uint32_t table;              /* +0x08  StringKeyedTable * */
+} StringTableHolder;
+_Static_assert(offsetof(StringTableHolder, table) == 0x08, "StringTableHolder layout");
+
+static uint32_t string_table_holder_lookup(const StringTableHolder *holder, uint32_t name_va,
+                                           uint32_t *entry_out, uint32_t found_va)
+{
+    const uint32_t args[2] = { name_va, found_va };
+    uint32_t missing;
+    *GUEST(uint32_t, found_va) = 0;
+    missing = guest_thiscall(STRING_TABLE_LOOKUP_VA, holder->table, 2, args);
+    *entry_out = *GUEST(const uint32_t, found_va) & ~ENTRY_MARK_BIT;
+    return missing;
+}
+
+/* thiscall, (string pointer, where the entry goes); ret 8. The lookup's answer lands in a
+ * local, the word just below the return address. */
+void string_table_glue_holder_lookup(void)
+{
+    const uint32_t entry = g_esp, found_va = entry - 4u;
+    const uint32_t name_va = guest_arg(0), entry_out = guest_arg(1);
+    g_esp = found_va;
+    g_eax = string_table_holder_lookup(GUEST(const StringTableHolder, g_ecx), name_va,
+                                       GUEST(uint32_t, entry_out), found_va);
+    g_esp = entry;
+    guest_return(8);
+}
+
 /* 0x001A9B30: take a string out of the string-keyed table: find its slot, empty it and
  * close the gap behind it. Returns false when the string is not there. The string-keyed
  * table and the probe table are the same object (hashes for keys, two value arrays). */

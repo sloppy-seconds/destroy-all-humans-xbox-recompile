@@ -318,6 +318,131 @@ int sounds_writes_cue_sample(GuestRange *out, int max)
     return add_write_range(out, max, 0, RNG_VA, 4);
 }
 
+/* 0x00107C40: play a named cue from an object: find the cue, pick one of its sounds, make
+ * the slot hold a playing object for it (replacing what it held), place it at the
+ * object's position and give it the cue's two random values. Returns whether something
+ * plays; no name, no such cue or no free object plays nothing. The second random value
+ * is left in the name argument's slot (kept). */
+#define CUE_MANAGER_GLOBAL_VA  0x0024B87Cu
+#define FIND_CUE_VA            0x000D1870u   /* thiscall (name) */
+#define CUE_PICK_VA            0x000D17F0u
+#define CUE_SPREAD_VA          0x000D1790u   /* result on the x87 stack */
+#define CUE_FLOOR_BLEND_VA     0x000D17C0u   /* result on the x87 stack */
+#define SLOT_CLAIM_VA          0x000CFC00u   /* thiscall (sound, replace) */
+#define SLOT_SET_POSITION_VA   0x000CFD00u   /* thiscall (position) */
+#define RETARGET_VA            0x000CFE90u   /* thiscall (value, seconds, flag) */
+#define PLAYING_FLAG_SPREAD    0x0002u       /* a spread value was given */
+
+typedef struct { uint8_t unknown_0x00[0x2C]; float position[3]; } CueEmitter;
+typedef struct { uint32_t unknown_0x00; uint32_t playing; } CueSlot;
+typedef struct {
+    uint32_t unknown_0x00;
+    float    position[3];        /* +0x04 */
+    uint8_t  unknown_0x10[0x0C];
+    float    spread;             /* +0x1C  the cue's centred random value */
+    float    blend[3];           /* +0x20  value, target and rate (0x000CFE90) */
+    uint8_t  unknown_0x2C[0x18];
+    uint16_t mode;               /* +0x44 */
+    uint16_t flags;              /* +0x46 */
+} PlayingSound;
+_Static_assert(offsetof(CueEmitter, position) == 0x2C, "CueEmitter layout");
+_Static_assert(offsetof(PlayingSound, spread) == 0x1C, "PlayingSound layout");
+_Static_assert(offsetof(PlayingSound, mode) == 0x44, "PlayingSound layout");
+_Static_assert(offsetof(PlayingSound, flags) == 0x46, "PlayingSound layout");
+
+static bool cue_play_from(uint32_t emitter_va, uint32_t slot_va, uint32_t *name)
+{
+    const CueSlot *slot = GUEST(const CueSlot, slot_va);
+    if (!*name)
+        return false;
+    const uint32_t cue = guest_thiscall(FIND_CUE_VA, GUEST_U32(CUE_MANAGER_GLOBAL_VA), 1, name);
+    if (!cue)
+        return false;
+    const uint32_t claim[2] = { guest_thiscall(CUE_PICK_VA, cue, 0, NULL), 1 };
+    if (!(guest_thiscall(SLOT_CLAIM_VA, slot_va, 2, claim) & 0xFFu))
+        return false;
+
+    const uint32_t position_va = emitter_va + (uint32_t)offsetof(CueEmitter, position);
+    guest_thiscall(SLOT_SET_POSITION_VA, slot_va, 1, &position_va);
+
+    guest_thiscall(CUE_SPREAD_VA, cue, 0, NULL);
+    PlayingSound *playing = GUEST(PlayingSound, slot->playing);
+    playing->flags |= PLAYING_FLAG_SPREAD;
+    playing->spread = (float)guest_pop_st0();
+
+    guest_thiscall(CUE_FLOOR_BLEND_VA, cue, 0, NULL);
+    const float blend = (float)guest_pop_st0();
+    memcpy(name, &blend, sizeof blend);
+    const uint32_t jump[3] = { *name, 0, 0 };         /* in no time: set, not approached */
+    guest_thiscall(RETARGET_VA, slot->playing, 3, jump);
+    return true;
+}
+
+/* thiscall, (slot, name, a third that is not read); ret 0xC; al = plays. The original
+ * holds the name in eax when it tests it, so with no name all of eax ends 0; on success
+ * the rest of eax is the blend value's, left in the name's slot. */
+void sounds_glue_cue_play_from(void)
+{
+    const uint32_t emitter = g_ecx, slot = guest_arg(0);
+    g_eax = guest_arg(1);
+    if (cue_play_from(emitter, slot, GUEST(uint32_t, g_esp + 8u)))
+        g_eax = (guest_arg(1) & ~0xFFu) | 1u;
+    else
+        g_eax &= ~0xFFu;
+    guest_return(12);
+}
+
+uint32_t resources_peek_1520e7af(uint32_t name);                                      /* resources.c */
+int objects_slot_claim_ranges(GuestRange *, int, int, uint32_t slot, uint32_t sound);   /* objects.c */
+
+/* What the claim writes for whichever sound 0x000D17F0 picks. Which one is random, but
+ * the claim's writes depend on the sound only through two of its flag bits (which pool,
+ * and whether the manager is told), so one sound of each combination in the cue stands
+ * for all. The no-repeat pick breaks down when the count is a multiple of 32 (its mask
+ * is empty and the index falls outside the cue): declined, no cue is expected to. */
+static int cue_claim_ranges(GuestRange *out, int max, int n, const CuePick *cue, uint32_t slot_va)
+{
+    const uint32_t *sounds = GUEST(const uint32_t, cue->sounds);
+    const uint32_t count = cue->count_mode >> 2, mode = cue->count_mode & 3u;
+    uint32_t first = 0, end = 1, seen = 0;
+
+    if (count > 1 && mode == MODE_IN_ORDER) {
+        first = cue->next;
+        end = first + 1u;
+    } else if (count > 1 && (mode == MODE_RANDOM || mode == MODE_NO_REPEAT)) {
+        if (mode == MODE_NO_REPEAT && count % 32u == 0)
+            return -1;
+        end = count;
+    }
+    for (uint32_t i = first; i < end; i++) {
+        const uint32_t kind = 1u << (*GUEST(const uint8_t, sounds[i] + 0x0Au) & 0x0Au);
+        if (!(seen & kind))
+            n = objects_slot_claim_ranges(out, max, n, slot_va, sounds[i]);
+        seen |= kind;
+    }
+    return n;
+}
+
+/* The name's slot always; with a cue: its pick state, the generator, the claim's writes,
+ * and the fields set on an object the slot already held and keeps (a pinned one): a new
+ * object is declared whole by the claim. */
+int sounds_writes_cue_play_from(GuestRange *out, int max)
+{
+    const uint32_t slot_va = guest_arg(0), name = guest_arg(1);
+    int n = add_write_range(out, max, 0, g_esp + 8u, sizeof(uint32_t));
+    const uint32_t cue_va = name ? resources_peek_1520e7af(name) : 0;
+    if (!cue_va)
+        return n;
+
+    n = add_write_range(out, max, n, cue_va, sizeof(uint32_t));
+    n = add_write_range(out, max, n, cue_va + (uint32_t)offsetof(CuePick, next), sizeof(uint8_t));
+    n = add_write_range(out, max, n, RNG_VA, sizeof(uint32_t));
+    const uint32_t held = GUEST(const CueSlot, slot_va)->playing;
+    if (held)
+        n = add_write_range(out, max, n, held, sizeof(PlayingSound));
+    return cue_claim_ranges(out, max, n, GUEST(const CuePick, cue_va), slot_va);
+}
+
 /* ---- volume as hundredths of a decibel ---- */
 
 #define VOLUME_FLOOR_VA    0x0024B960u   /* 1e-6f, the quietest volume taken */

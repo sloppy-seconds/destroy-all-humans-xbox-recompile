@@ -26,6 +26,7 @@
  * prop's vtable +0x4C (0x00011F40).
  */
 #include "readable.h"
+#include "types/heap.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -254,4 +255,101 @@ int attach_writes_attachments_set_shown(GuestRange *out, int max)
     if (GUEST(const AttachmentList, g_ecx)->shown == (uint8_t)guest_arg(0))
         return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(AttachmentList, shown), 1u);
     return list_shown_writes(out, max, 0, g_ecx);
+}
+
+/* 0x00109710. Show or hide a prop or character, as the thing hanging on a list or on its own:
+ * pass the setting to everything that hangs on it (0x0010DFE0), then to its instance's
+ * node (0x00108000). `shown` is handed on whole although only its low byte counts (kept). */
+#define ATTACHMENTS_SET_SHOWN_VA 0x0010DFE0u
+#define INSTANCE_SET_SHOWN_VA    0x00108000u
+
+typedef struct {
+    uint8_t        unknown_0x00[0x14];
+    uint32_t       instance;     /* +0x14  its first word is the root node record */
+    uint8_t        unknown_0x18[0x3C];
+    AttachmentList list;         /* +0x54  what hangs on this one */
+} PropSub;
+_Static_assert(offsetof(PropSub, instance) == SUB_TO_NODE_HOLDER, "PropSub layout");
+_Static_assert(offsetof(PropSub, list) == SUB_TO_LIST, "PropSub layout");
+
+static void prop_set_shown(uint32_t sub_va, uint32_t shown)
+{
+    guest_thiscall(ATTACHMENTS_SET_SHOWN_VA, sub_va + (uint32_t)offsetof(PropSub, list), 1, &shown);
+    guest_thiscall(INSTANCE_SET_SHOWN_VA, GUEST(const PropSub, sub_va)->instance, 1, &shown);
+}
+
+/* thiscall, one argument popped; two saved registers. No result: no caller reads one, and
+ * part of what the original leaves is the list walk's residue. */
+void attach_glue_prop_set_shown(void)
+{
+    uint32_t entry = g_esp, shown = guest_arg(0);
+    g_esp = entry - 8u;
+    prop_set_shown(g_ecx, shown);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The node's flags, always, then the list's switch and, when it changes, everything below. */
+int attach_writes_prop_set_shown(GuestRange *out, int max)
+{
+    const PropSub *sub = GUEST(const PropSub, g_ecx);
+    uint32_t list_va = g_ecx + (uint32_t)offsetof(PropSub, list);
+    int n = add_write_range(out, max, 0, GUEST_U32(sub->instance) + NODE_FLAGS, 4u);
+    if (sub->list.shown == (uint8_t)guest_arg(0))
+        return add_write_range(out, max, n, list_va + (uint32_t)offsetof(AttachmentList, shown), 1u);
+    return list_shown_writes(out, max, n, list_va);
+}
+
+/* 0x0010E080. Let go of everything that hangs on an object: unlink and free every link of its
+ * attachment list. The attachments themselves are left alone. Returns the address of the
+ * list's ring, which is where the walk ends. */
+typedef struct {
+    uint32_t next;               /* +0x00  AttachmentLink * */
+    uint32_t prev;               /* +0x04 */
+    uint32_t count;              /* +0x08 */
+} AttachmentRing;
+
+static uint32_t attachments_clear(uint32_t list_va)
+{
+    uint32_t ring_va = list_va + (uint32_t)offsetof(AttachmentList, first);
+    AttachmentRing *ring = GUEST(AttachmentRing, ring_va);
+    uint32_t link_va = ring->next;
+    while (link_va != ring_va) {
+        AttachmentLink *link = GUEST(AttachmentLink, link_va);
+        uint32_t next = link->next, prev = link->prev;
+        GUEST(AttachmentLink, prev)->next = next;
+        GUEST(AttachmentLink, next)->prev = prev;
+        link->next = 0;
+        link->prev = 0;
+        game_free(link_va);
+        ring->count--;
+        link_va = next;
+    }
+    return ring_va;
+}
+
+/* thiscall; plain ret; the result is the ring's address on both paths */
+void attach_glue_attachments_clear(void)
+{
+    g_eax = attachments_clear(g_ecx);
+    guest_return(0);
+}
+
+/* The ring, every link's two pointers, and the frees of all the links worked out together
+ * (memory_free_many_writes). A list longer than ATTACHMENTS_MAX gives -1. */
+#define ATTACHMENTS_MAX 128
+int memory_free_many_writes(GuestRange *out, int max, int n, const uint32_t *blocks, int count);
+
+int attach_writes_attachments_clear(GuestRange *out, int max)
+{
+    uint32_t ring_va = g_ecx + (uint32_t)offsetof(AttachmentList, first), links[ATTACHMENTS_MAX];
+    int n = add_write_range(out, max, 0, ring_va, (uint32_t)sizeof(AttachmentRing)), count = 0;
+    for (uint32_t va = GUEST(const AttachmentRing, ring_va)->next; va != ring_va;
+         va = GUEST(const AttachmentLink, va)->next) {
+        if (count == ATTACHMENTS_MAX)
+            return -1;
+        links[count++] = va;
+        n = add_write_range(out, max, n, va, (uint32_t)offsetof(AttachmentLink, node));
+    }
+    return count ? memory_free_many_writes(out, max, n, links, count) : n;
 }

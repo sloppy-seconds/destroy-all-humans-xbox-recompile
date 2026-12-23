@@ -147,6 +147,59 @@ int globals_writes_context_range(GuestRange *out, int max)
     return add_write_range(out, max, 0, context_owner() + (uint32_t)offsetof(ContextStack, range_start), 8u);
 }
 
+/* 0x000DBA60: take a block of whole 4 KB pages from one end of the context owner's range.
+ * The size is rounded up to pages. From the bottom (flag set) the block starts at the next
+ * page boundary above the range's start; from the top it ends at the page boundary at or
+ * below the range's end. The bytes lost to alignment are taken with it. The caller's
+ * record gets the page-aligned address, the size asked for, the lowest address taken
+ * and the number of bytes taken. Whether the range had that much left is not looked at (kept). */
+#define RANGE_END_SELECT_VA 0x000D8210u    /* ecx = flag (low byte): the range's start or end */
+#define CONTEXT_TAKE_VA     0x000D81B0u    /* ecx = bytes, edx = flag (low byte) */
+#define PAGE_MASK           0xFFFu
+
+typedef struct { uint32_t pages, requested, taken_start, taken; } PageBlock;
+
+/* The flag is a byte; the two calls get it in the low byte of a register whose other bytes
+ * are the caller's, as the original does. */
+static void context_take_pages(PageBlock *block, uint32_t requested, uint32_t flag_for_select,
+                               uint32_t flag_for_take)
+{
+    const uint32_t size = (requested + PAGE_MASK) & ~PAGE_MASK;
+    const bool from_bottom = (uint8_t)flag_for_take != 0;
+    const uint32_t end = guest_thiscall(RANGE_END_SELECT_VA, flag_for_select, 0, NULL);
+    uint32_t pages, taken_start, taken;
+
+    if (from_bottom) {
+        pages = (end + PAGE_MASK) & ~PAGE_MASK;
+        taken = pages - end + size;
+        taken_start = end;
+    } else {
+        pages = (end & ~PAGE_MASK) - size;
+        taken = (end & PAGE_MASK) + size;
+        taken_start = pages;
+    }
+    guest_call(CONTEXT_TAKE_VA, taken, flag_for_take, 0, NULL);
+    block->taken = taken;
+    block->pages = pages;
+    block->taken_start = taken_start;
+    block->requested = requested;
+}
+
+/* stdcall, (record, size, flag byte); ret 0xC; eax = the record */
+void globals_glue_context_take_pages(void)
+{
+    const uint32_t block = guest_arg(0), flag = guest_arg(2) & 0xFFu;
+    context_take_pages(GUEST(PageBlock, block), guest_arg(1), (g_ecx & ~0xFFu) | flag, (g_edx & ~0xFFu) | flag);
+    g_eax = block;
+    guest_return(12);
+}
+
+int globals_writes_context_take_pages(GuestRange *out, int max)
+{
+    int n = globals_writes_context_range(out, max);
+    return add_write_range(out, max, n, guest_arg(0), sizeof(PageBlock));
+}
+
 /* 0x000D81D0: give a block of n bytes back to the context owner's span: it grows
  * by the block when the block is adjacent to it (span_absorb, 0x000D99E0).
  * Returns what that leaves in the result register. */

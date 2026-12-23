@@ -2954,6 +2954,128 @@ int objects_writes_active_slot_claim(GuestRange *out, int max)
     return n;
 }
 
+/* What 0x000CFC00 writes for this slot and request, from n on: the same set as
+ * objects_writes_active_slot_claim above, for the routines that call it. */
+int objects_slot_claim_ranges(GuestRange *out, int max, int n, uint32_t slot_va, uint32_t request_va);
+int objects_slot_claim_ranges(GuestRange *out, int max, int n, uint32_t slot_va, uint32_t request_va)
+{
+    const uint32_t held = GUEST(const ActiveSlot, slot_va)->object;
+
+    n = add_write_range(out, max, n, slot_va + (uint32_t)offsetof(ActiveSlot, object), sizeof(uint32_t));
+    if (held)                   /* let go, or kept and given to the slot again */
+        n = add_write_range(out, max, n, held + (uint32_t)offsetof(SlotObject, slot), 0x18u);
+    n = object_pool_construct_ranges(out, max, n, GUEST_U32(OBJECT_POOL_GLOBAL_VA), request_va);
+    if ((GUEST(const SlotRequest, request_va)->flags >> 3) & 1) {
+        const uint32_t manager = object_manager();
+        const uint32_t current = GUEST_U32(manager);
+        n = add_write_range(out, max, n, manager, 0x10u);   /* current, +8 slot, +0xC request */
+        if (current && GUEST_U32(current + 4u))
+            n = add_write_range(out, max, n, GUEST_U32(current + 4u) + (uint32_t)offsetof(SlotObject, flags),
+                                sizeof(uint16_t));
+    }
+    return n;
+}
+
+/* 0x000D02F0: the frame step of a sound that starts after a delay. While waiting, the
+ * clock's current reading in seconds is added to `waited`; when `waited` plus that
+ * reading once more (kept: the reading counts twice in the test) passes the settings'
+ * delay, the sound's slot claims an object for it, replacing any it held, and is given
+ * the position when the sound has one. A sound asked to stop (state 2) goes to
+ * "finished" once its slot is empty, and its wait starts from zero again. */
+#define CLOCK_MILLISECONDS_VA   0x000D8330u
+#define ACTIVE_SLOT_CLAIM_VA    0x000CFC00u   /* thiscall (request, replace) */
+#define SET_KIND3_VECTOR_VA     0x000CFD00u   /* thiscall (position): in objects.c above */
+#define CLOCK_UNIT_VA           0x00226178u   /* 0.001f */
+
+enum { DELAYED_WAITING = 0, DELAYED_STARTED = 1, DELAYED_STOPPING = 2, DELAYED_FINISHED = -1 };
+
+typedef struct { uint8_t unknown_0x00[0x0C]; float delay; } DelayedSoundSettings;
+_Static_assert(offsetof(DelayedSoundSettings, delay) == 0x0C, "DelayedSoundSettings layout");
+
+typedef struct {
+    uint32_t   settings;         /* +0x00  DelayedSoundSettings * */
+    uint32_t   request;          /* +0x04  what the slot claims an object for */
+    uint32_t   unknown_0x08;
+    ActiveSlot slot;             /* +0x0C */
+    int32_t    state;            /* +0x14 */
+    float      waited;           /* +0x18  seconds */
+    uint8_t    has_position;     /* +0x1C */
+    uint8_t    unknown_0x1D[3];
+    Vec3       position;         /* +0x20 */
+} DelayedSound;
+_Static_assert(offsetof(DelayedSound, slot) == 0x0C, "DelayedSound layout");
+_Static_assert(offsetof(DelayedSound, state) == 0x14, "DelayedSound layout");
+_Static_assert(offsetof(DelayedSound, position) == 0x20, "DelayedSound layout");
+
+/* a millisecond count, unsigned, in seconds (x87 steps, rounded to a float at the end) */
+static float milliseconds_to_seconds(uint32_t milliseconds)
+{
+    double t = (double)(int32_t)milliseconds;
+    if ((int32_t)milliseconds < 0)
+        t = x87_add(t, 4294967296.0);
+    return (float)x87_mul(t, *GUEST(const float, CLOCK_UNIT_VA));
+}
+
+static bool delayed_sound_due(const DelayedSound *sound, float waited, float reading)
+{
+    return waited + reading > GUEST(const DelayedSoundSettings, sound->settings)->delay;
+}
+
+static void delayed_sound_step(uint32_t sound_va)
+{
+    DelayedSound *sound = GUEST(DelayedSound, sound_va);
+    const uint32_t slot_va = sound_va + (uint32_t)offsetof(DelayedSound, slot);
+
+    if (sound->state == DELAYED_WAITING) {
+        const float reading = milliseconds_to_seconds(guest_thiscall(CLOCK_MILLISECONDS_VA, sound_va, 0, NULL));
+        sound->waited = sound->waited + reading;
+        if (!delayed_sound_due(sound, sound->waited, reading) || sound->state != DELAYED_WAITING)
+            return;
+        const uint32_t claim[2] = { sound->request, 1 };
+        guest_thiscall(ACTIVE_SLOT_CLAIM_VA, slot_va, 2, claim);
+        sound->state = DELAYED_STARTED;
+        if (sound->has_position) {
+            const uint32_t position_va = sound_va + (uint32_t)offsetof(DelayedSound, position);
+            if (sound->slot.object)
+                guest_thiscall(SET_KIND3_VECTOR_VA, slot_va, 1, &position_va);
+            sound->has_position = 1;    /* the original also copies the position to itself */
+        }
+    } else if (sound->state == DELAYED_STOPPING) {
+        if (!sound->slot.object)
+            sound->state = DELAYED_FINISHED;
+        sound->waited = 0.0f;
+    }
+}
+
+/* thiscall; plain ret; no caller reads a result (what is left depends on the path) */
+void objects_glue_delayed_sound_step(void)
+{
+    delayed_sound_step(g_ecx);
+    guest_return(0);
+}
+
+/* The sound itself, always; when the delay passes in this call, what the claim writes, and
+ * the position and mode of an object the slot already held and keeps (a pinned one): a
+ * new object is declared whole by the claim. */
+int objects_writes_delayed_sound_step(GuestRange *out, int max)
+{
+    const DelayedSound *sound = GUEST(const DelayedSound, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(DelayedSound));
+    if (sound->state != DELAYED_WAITING)
+        return n;
+
+    const float reading = milliseconds_to_seconds(clock_milliseconds());
+    const float waited = sound->waited + reading;
+    if (!delayed_sound_due(sound, waited, reading))
+        return n;
+    n = objects_slot_claim_ranges(out, max, n, g_ecx + (uint32_t)offsetof(DelayedSound, slot), sound->request);
+    if (sound->has_position && sound->slot.object) {
+        n = add_write_range(out, max, n, sound->slot.object + 4u, sizeof(Vec3));
+        n = add_write_range(out, max, n, sound->slot.object + (uint32_t)offsetof(SlotObject, mode), sizeof(uint16_t));
+    }
+    return n;
+}
+
 /* 0x000D3AA0: start the waiting request once its delay is over. While the current slot
  * holds no object and there is a request, the waited time grows by dt; when it reaches the
  * delay the slot claims an object for the request (0x000CFC00, replacing) and the waited

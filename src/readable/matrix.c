@@ -1196,6 +1196,42 @@ void matrix_glue_point_outside_volumes(void)
     guest_return(4);
 }
 
+/* 0x0006F690: does a point pass an area filter? The filter has up to eight box volumes (as
+ * in 0x00065E70, the list ends at the first null pointer) and a mode: 0 accepts what is
+ * inside one of them, 1 accepts what is outside them all. With any other mode every volume
+ * is tried and the answer is no (kept). */
+#define POINT_IN_MATRIX_CUBE_VA 0x00119470u
+enum { FILTER_INSIDE = 0, FILTER_OUTSIDE = 1 };
+
+typedef struct {
+    uint8_t  unknown_0x00[0x64];
+    uint32_t mode;                       /* +0x64 */
+    uint32_t volumes[VOLUME_LIST_MAX];   /* +0x68  Mat4 *, ended by a 0 */
+} AreaFilter;
+_Static_assert(offsetof(AreaFilter, mode) == 0x64, "AreaFilter layout");
+_Static_assert(offsetof(AreaFilter, volumes) == 0x68, "AreaFilter layout");
+
+static bool area_filter_accepts(const AreaFilter *filter, uint32_t point)
+{
+    for (int i = 0; i < VOLUME_LIST_MAX && filter->volumes[i]; i++) {
+        if (!(uint8_t)guest_thiscall(POINT_IN_MATRIX_CUBE_VA, filter->volumes[i], 1, &point))
+            continue;
+        if (filter->mode == FILTER_OUTSIDE)
+            return false;
+        if (filter->mode == FILTER_INSIDE)
+            return true;
+    }
+    return filter->mode == FILTER_OUTSIDE;
+}
+
+/* thiscall, one argument (the point); ret 4; the caller reads al only */
+void matrix_glue_area_filter_accepts(void)
+{
+    const bool accepted = area_filter_accepts(GUEST(const AreaFilter, g_ecx), guest_arg(0));
+    g_eax = (g_eax & ~0xFFu) | (accepted ? 1u : 0u);
+    guest_return(4);
+}
+
 /* 0x0018D070: scale a 4-vector by the reciprocal length of its x, y, z part
  * (w is not in the length; SSE, the rsqrtss estimate and one Newton step):
  *   s = z^2 + (y^2 + x^2), r = rsqrt(s), k = (0.5 r)(3 - (s r) r)
@@ -1853,6 +1889,62 @@ int matrix_writes_mat4_this(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, sizeof(Mat4));
 }
 
+/* 0x000F3710: an attached part's world matrix. Its local matrix is the rotation of its
+ * quaternion with row 0 scaled by scale.x, row 1 by scale.y and row 2 by
+ * extra_scale * scale.z, and its offset as the translation row; the result is that
+ * times the parent's world matrix. Returns the address of the part's world matrix. */
+#define QUAT_TO_MAT4_VA          0x000D58C0u
+#define MAT4_MULTIPLY_TO_THIS_VA 0x000D6480u
+
+typedef struct {
+    uint8_t unknown_0x00[0x28];
+    Vec3    offset;              /* +0x28 */
+    Quat    rotation;            /* +0x34 */
+    Vec3    scale;               /* +0x44 */
+    Mat4    world;               /* +0x50 */
+    float   extra_scale;         /* +0x90 */
+} AttachedPart;
+_Static_assert(offsetof(AttachedPart, rotation) == 0x34, "AttachedPart layout");
+_Static_assert(offsetof(AttachedPart, world) == 0x50, "AttachedPart layout");
+_Static_assert(offsetof(AttachedPart, extra_scale) == 0x90, "AttachedPart layout");
+
+static uint32_t attached_part_place(uint32_t part_va, uint32_t parent_va, uint32_t local_va)
+{
+    const AttachedPart *part = GUEST(const AttachedPart, part_va);
+    const uint32_t parent_world = parent_va + (uint32_t)offsetof(AttachedPart, world);
+    Mat4 *local = GUEST(Mat4, local_va);
+
+    guest_call(QUAT_TO_MAT4_VA, local_va, part_va + (uint32_t)offsetof(AttachedPart, rotation), 0, NULL);
+    const float scale_z = part->extra_scale * part->scale.z;
+    for (int c = 0; c < 3; c++) {
+        local->m[0][c] = part->scale.x * local->m[0][c];
+        local->m[1][c] = part->scale.y * local->m[1][c];
+        local->m[2][c] = scale_z * local->m[2][c];
+    }
+    local->m[3][0] = part->offset.x;
+    local->m[3][1] = part->offset.y;
+    local->m[3][2] = part->offset.z;
+    return guest_call(MAT4_MULTIPLY_TO_THIS_VA, part_va + (uint32_t)offsetof(AttachedPart, world),
+                      local_va, 1, &parent_world);
+}
+
+/* thiscall, (parent); ret 4. The local matrix is 16-byte aligned in the original's
+ * frame: after one push the stack is rounded down to 16, then 0x4C bytes and one saved
+ * register, with the matrix 0x10 above. */
+void matrix_glue_attached_part_place(void)
+{
+    const uint32_t entry = g_esp, part = g_ecx, parent = guest_arg(0);
+    g_esp = ((entry - 4u) & ~15u) - 0x50u;
+    g_eax = attached_part_place(part, parent, g_esp + 0x10u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int matrix_writes_attached_part_place(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(AttachedPart, world), sizeof(Mat4));
+}
+
 /* 0x000D6490: this = this x edx, through the same multiply */
 void matrix_glue_multiply_in_place(void)
 {
@@ -2259,6 +2351,90 @@ int matrix_writes_plane_set_rebuild(GuestRange *out, int max)
     const PlaneSet *o = GUEST(const PlaneSet, g_ecx);
     int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlaneSet, plane_count), sizeof(uint32_t));
     return add_write_range(out, max, n, o->planes, PLANE_COUNT * (uint32_t)sizeof(PlaneRecord));
+}
+
+/* 0x00171160: constructor of the search hull that plane_set_rebuild (0x00172430) and the
+ * hull routines work on, from the four corners of a tetrahedron. It holds three arrays
+ * with room inside the object: 100 face pointers, 100 faces and 55 points. Each array is
+ * a pointer, a count and a capacity whose top bit says the storage is the object's own.
+ * The four corners become the first points, each with a cleared marker, and the four
+ * faces are built from them. Returns the object. (The original registers an exception
+ * frame and takes it down again.) */
+#define PLANE_SET_REBUILD_VA    0x00172430u
+#define HULL_FACE_CAPACITY      100
+#define HULL_POINT_CAPACITY     55
+#define HULL_START_POINTS       4
+#define ARRAY_STORAGE_INSIDE    0x80000000u
+
+typedef struct { uint32_t data, count, capacity; } HullArray;
+typedef struct {
+    Quat     position;                                  /* +0x00 */
+    uint32_t marker;                                    /* +0x10 */
+    uint8_t  unknown_0x14[0x0C];
+} HullPoint;
+typedef struct {
+    uint8_t     unknown_0x0000[8];
+    HullArray   face_list;                              /* +0x0008 */
+    uint32_t    face_list_storage[HULL_FACE_CAPACITY];  /* +0x0014 */
+    uint8_t     unknown_0x01A4[0x0C];
+    HullArray   faces;                                  /* +0x01B0 */
+    uint8_t     unknown_0x01BC[4];
+    PlaneRecord face_storage[HULL_FACE_CAPACITY];       /* +0x01C0 */
+    HullArray   points;                                 /* +0x2100 */
+    uint8_t     unknown_0x210C[4];
+    HullPoint   point_storage[HULL_POINT_CAPACITY];     /* +0x2110 */
+} SearchHull;
+_Static_assert(sizeof(HullPoint) == 0x20, "HullPoint layout");
+_Static_assert(offsetof(SearchHull, face_list_storage) == 0x14, "SearchHull layout");
+_Static_assert(offsetof(SearchHull, faces) == offsetof(PlaneSet, planes), "SearchHull layout");
+_Static_assert(offsetof(SearchHull, face_storage) == 0x1C0, "SearchHull layout");
+_Static_assert(offsetof(SearchHull, points) == offsetof(PlaneSet, points), "SearchHull layout");
+_Static_assert(offsetof(SearchHull, point_storage) == 0x2110, "SearchHull layout");
+
+static void hull_array_start(HullArray *a, uint32_t storage, uint32_t capacity)
+{
+    a->data = storage;
+    a->count = 0;
+    a->capacity = ARRAY_STORAGE_INSIDE | capacity;
+}
+
+static void search_hull_construct(uint32_t self, const uint32_t corners[HULL_START_POINTS])
+{
+    SearchHull *hull = GUEST(SearchHull, self);
+
+    hull_array_start(&hull->face_list, self + (uint32_t)offsetof(SearchHull, face_list_storage), HULL_FACE_CAPACITY);
+    hull_array_start(&hull->faces, self + (uint32_t)offsetof(SearchHull, face_storage), HULL_FACE_CAPACITY);
+    hull_array_start(&hull->points, self + (uint32_t)offsetof(SearchHull, point_storage), HULL_POINT_CAPACITY);
+    hull->points.count = HULL_START_POINTS;
+    for (int i = 0; i < HULL_START_POINTS; i++) {
+        HullPoint *point = &GUEST(HullPoint, hull->points.data)[i];
+        point->position = *GUEST(const Quat, corners[i]);
+        point->marker = 0;
+    }
+    guest_thiscall(PLANE_SET_REBUILD_VA, self, 0, NULL);
+}
+
+/* thiscall, four corners by pointer; eax = the object; ret 0x10 */
+void matrix_glue_search_hull_construct(void)
+{
+    const uint32_t self = g_ecx;
+    const uint32_t corners[HULL_START_POINTS] = { guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3) };
+    search_hull_construct(self, corners);
+    g_eax = self;
+    guest_return(16);
+}
+
+/* the three array headers, the four points, and the four faces plane_set_rebuild fills:
+ * all inside the object, because the constructor has just pointed the arrays there */
+int matrix_writes_search_hull_construct(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SearchHull, face_list), sizeof(HullArray));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SearchHull, faces), sizeof(HullArray));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SearchHull, points), sizeof(HullArray));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SearchHull, point_storage),
+                        HULL_START_POINTS * (uint32_t)sizeof(HullPoint));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SearchHull, face_storage),
+                           PLANE_COUNT * (uint32_t)sizeof(PlaneRecord));
 }
 
 /* 0x000E1730: copy a 4x4 matrix, scaling its upper-left 3x3 by a factor (rows 0-2, columns
@@ -3680,4 +3856,34 @@ void matrix_glue_oriented_object_plain_construct(void)
 int matrix_writes_oriented_object_plain_construct(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(OrientedObjectPlain));
+}
+
+/* 0x000C21C0: a class derived from the plain variant: the plain constructor, then its own
+ * vtable and the same three values again (+0x10 and +0x2C zero, the latter through the
+ * setter 0x000C08F0, and the 1.0 at +0x7C). Returns the object. */
+#define ORIENTED_OBJECT_PLAIN_VA    0x000C0CB0u
+#define ORIENTED_OBJECT_SET_2C_VA   0x000C08F0u
+#define VTABLE_231C88               0x00231C88u
+
+static void oriented_object_231c88_construct(uint32_t self, uint32_t vector, uint32_t orientation)
+{
+    OrientedObject *o = GUEST(OrientedObject, self);
+    const uint32_t base_args[2] = { vector, orientation };
+    const uint32_t zero = 0;
+
+    guest_thiscall(ORIENTED_OBJECT_PLAIN_VA, self, 2, base_args);
+    o->vtable = VTABLE_231C88;
+    o->unknown_0x10 = 0;
+    guest_thiscall(ORIENTED_OBJECT_SET_2C_VA, self, 1, &zero);
+    o->vector_0x70.lane[3] = 1.0f;
+}
+
+/* thiscall, (vector, orientation) both by pointer; eax = the object. It writes what the
+ * plain constructor does (matrix_writes_oriented_object_plain_construct). */
+void matrix_glue_oriented_object_231c88_construct(void)
+{
+    const uint32_t self = g_ecx;
+    oriented_object_231c88_construct(self, guest_arg(0), guest_arg(1));
+    g_eax = self;
+    guest_return(8);
 }

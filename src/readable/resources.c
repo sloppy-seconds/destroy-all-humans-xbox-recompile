@@ -210,3 +210,58 @@ int resources_writes_arg_slots(GuestRange *out, int max)
  * +0x10, and that routine stores only into its own argument slots, which here lie
  * below the caller's stack pointer. */
 int resources_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
+
+/* The resource 0x000D1870 will find for this name, worked out from guest memory alone (no
+ * guest call, nothing stored): for the writes functions of routines that use what it
+ * returns. Every manager's find is 0x000DB500, as said above. */
+uint32_t resources_peek_1520e7af(uint32_t name);
+uint32_t resources_peek_1520e7af(uint32_t name)
+{
+    const ResourceManager *mgr = GUEST(const ResourceManager, resource_manager_va());
+    uint32_t type = RESOURCE_TYPE_1520E7AF;
+    return resource_find(resource_manager_database(mgr, type), &type, &name);
+}
+
+/* 0x000AF860: the next resource of a numbered series ("name1", "name2", ...) that exists:
+ * up to three numbers are tried, each moving the series' counter on by one. The id of
+ * the numbered name goes through the id table (0x00110570). Returns what the table holds
+ * for it, or 0 when none of the three is there. */
+#define SERIES_FORMAT_VA     0x002305F4u   /* "%s%d" */
+#define SERIES_NAME_SIZE     0x100u
+#define SERIES_TRIES         3
+#define FORMAT_INTO_VA       0x000D5410u   /* cdecl (out, size, format, ...) */
+#define STRING_CRC_VA        0x000D54A0u   /* (string, starting value) in registers */
+#define ID_TABLE_LOOKUP_VA   0x00110570u
+#define ID_TABLE_OWNER_VA    0x0028677Cu   /* the global handed to the lookup as its object */
+
+static uint32_t numbered_resource_next(uint32_t name_va, uint32_t *number, uint32_t buffer_va)
+{
+    uint32_t found = 0;
+    for (int tries = SERIES_TRIES; tries > 0 && !found; tries--) {
+        const uint32_t format[5] = { buffer_va, SERIES_NAME_SIZE, SERIES_FORMAT_VA, name_va, *number };
+        guest_thiscall(FORMAT_INTO_VA, buffer_va, 5, format);
+        ++*number;
+        const uint32_t owner = GUEST_U32(ID_TABLE_OWNER_VA);
+        const uint32_t id = guest_call(STRING_CRC_VA, buffer_va, 0, 0, NULL);
+        found = guest_thiscall(ID_TABLE_LOOKUP_VA, owner, 1, &id);
+    }
+    return found;
+}
+
+/* the name in ecx, the counter's address in edx; plain ret. The name buffer is the
+ * original's 0x100-byte frame, four saved registers below it. */
+void resources_glue_numbered_resource_next(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t buffer = entry - SERIES_NAME_SIZE;
+    g_esp = buffer - 0x10u;
+    g_eax = numbered_resource_next(g_ecx, GUEST(uint32_t, g_edx), buffer);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the counter; the formatting writes only the buffer, the crc and the lookup nothing */
+int resources_writes_numbered_resource_next(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_edx, sizeof(uint32_t));
+}

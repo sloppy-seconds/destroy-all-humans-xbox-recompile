@@ -590,6 +590,93 @@ int animation_writes_clip_sample(GuestRange *out, int max)
 }
 
 /*
+ * 0x000CB630 - pose a skin with a clip at one time.
+ *
+ * Every track of the clip whose bone the skin has is sampled straight into the bone's
+ * record (track_entry_sample, 0x000CF390). The sampler also collects the keys passed since
+ * `t_from`; here they go to a list of 64 entries on the stack, emptied for each track,
+ * which nobody reads. The times are passed on as their stored bits.
+ */
+#define FIND_BONE_VA        0x000E17E0u
+#define TRACK_ENTRY_VA      0x000CF390u
+#define POSE_LIST_CAPACITY  64
+
+typedef struct { TrackEntryOutput output; uint8_t unknown_0x50[0xA0]; } PosedBone;
+_Static_assert(sizeof(PosedBone) == 0xF0, "PosedBone size");
+typedef struct {                         /* the original's locals */
+    uint32_t         collected;
+    ClipCollectEntry entries[POSE_LIST_CAPACITY];
+} PoseLocals;
+_Static_assert(offsetof(PoseLocals, entries) == 4, "PoseLocals layout");
+
+static void pose_locals_clear(PoseLocals *locals)
+{
+    for (int i = 0; i < POSE_LIST_CAPACITY; i++) {
+        ClipCollectEntry *entry = &locals->entries[i];
+        memset(entry->payload, 0, sizeof entry->payload);
+        memset(entry->payload, 0xFF, sizeof(uint32_t));       /* the key's id: none */
+        entry->channel = 0;
+        entry->reason = 0;
+    }
+}
+
+static void clip_pose_skin(const AnimClip *clip, uint32_t skin_va, uint32_t t_from, uint32_t t,
+                           uint32_t duration, uint32_t locals_va)
+{
+    PoseLocals *locals = GUEST(PoseLocals, locals_va);
+    const RecordF0Table *skin = GUEST(const RecordF0Table, skin_va);
+    const int32_t count = clip->track_count;
+
+    pose_locals_clear(locals);
+    for (int32_t i = 0; i < count; i++) {
+        const uint32_t track_va = clip->tracks + (uint32_t)i * (uint32_t)sizeof(TrackEntry);
+        const uint32_t key = GUEST(const TrackEntry, track_va)->bone_key;
+        const int32_t bone = (int32_t)guest_thiscall(FIND_BONE_VA, skin_va, 1, &key);
+        if (bone < 0 || bone >= skin->count)
+            continue;
+        const uint32_t bone_va = skin->records + (uint32_t)bone * (uint32_t)sizeof(PosedBone);
+        if (!bone_va)
+            continue;
+        locals->collected = 0;
+        const uint32_t args[6] = { t_from, t, duration, bone_va,
+                                   locals_va + (uint32_t)offsetof(PoseLocals, entries),
+                                   locals_va + (uint32_t)offsetof(PoseLocals, collected) };
+        guest_thiscall(TRACK_ENTRY_VA, track_va, 6, args);
+    }
+}
+
+/* ecx = the clip, edx = the skin, (t_from, t, duration); ret 0xC; eax is residue the caller
+ * ignores. The list ends at the entry esp, its count is just below it, and the original's
+ * frame is 0xB1C bytes. */
+void animation_glue_clip_pose_skin(void)
+{
+    const uint32_t entry = g_esp, t_from = guest_arg(0), t = guest_arg(1), duration = guest_arg(2);
+    g_esp = entry - 0xB1Cu;
+    clip_pose_skin(GUEST(const AnimClip, g_ecx), g_edx, t_from, t, duration,
+                   entry - (uint32_t)sizeof(PoseLocals));
+    g_esp = entry;
+    guest_return(12);
+}
+
+/* The sampled record of each bone a track names. The clip's track count is declared too,
+ * though it is only read, so that a clip that matches no bone still declares something. The
+ * collected keys are the routine's own locals (more than 64 for one track would run over
+ * its return address, so that cannot occur in a call that returns). */
+int animation_writes_clip_pose_skin(GuestRange *out, int max)
+{
+    const AnimClip *clip = GUEST(const AnimClip, g_ecx);
+    const RecordF0Table *skin = GUEST(const RecordF0Table, g_edx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(AnimClip, track_count), sizeof(int32_t));
+    for (int32_t i = 0; i < clip->track_count && n >= 0; i++) {
+        int32_t bone = find_record_f0(skin, GUEST(const TrackEntry, clip->tracks)[i].bone_key);
+        if (bone >= 0)
+            n = add_write_range(out, max, n, skin->records + (uint32_t)bone * (uint32_t)sizeof(PosedBone),
+                                sizeof(TrackEntryOutput));
+    }
+    return n;
+}
+
+/*
  * 0x000CC970 - resample one animator channel for one frame.
  *
  * thiscall ecx = animator, (float dt, uint32 idx); ret 0x8. The per-frame

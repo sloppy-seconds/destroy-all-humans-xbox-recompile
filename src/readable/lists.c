@@ -136,6 +136,83 @@ int lists_writes_queue_push_message(GuestRange *out, int max)
     return lists_writes_queue_push_tracked(out, max);
 }
 
+/* 0x000FDEC0: change what an object is attached to (+0x5C), and say so on the global queue
+ * while the object is announcing (+0x04): message 10 names the thing it leaves, message 9
+ * the thing it joins (0x000FDE20 each). Nothing happens when it is the same thing. As in
+ * 0x000FDF40, only the low byte of the message's flag word is set (kept). */
+#define QUEUE_PUSH_TRACKED_VA 0x000FDE20u
+enum { QUEUE_KIND_JOINED = 9, QUEUE_KIND_LEFT = 10 };
+
+typedef struct { uint32_t subject, kind; FlagWord flag; uint32_t zero_0x0C, zero_0x10; } QueueMessage;
+_Static_assert(sizeof(QueueMessage) == 0x14, "QueueMessage size");
+typedef struct {
+    uint32_t unknown_0x00;
+    uint8_t  announcing;         /* +0x04 */
+    uint8_t  unknown_0x05[0x57];
+    uint32_t attached;           /* +0x5C */
+} AttachedObject;
+_Static_assert(offsetof(AttachedObject, announcing) == 0x04, "AttachedObject layout");
+_Static_assert(offsetof(AttachedObject, attached) == 0x5C, "AttachedObject layout");
+
+static void queue_attachment_message(uint32_t message_va, uint32_t subject, uint32_t kind)
+{
+    QueueMessage *m = GUEST(QueueMessage, message_va);
+    m->subject = subject;
+    m->kind = kind;
+    m->flag.flag = 0;
+    m->zero_0x0C = 0;
+    m->zero_0x10 = 0;
+    guest_thiscall(QUEUE_PUSH_TRACKED_VA, message_va, 0, NULL);
+}
+
+static void attached_object_change(AttachedObject *o, uint32_t to, uint32_t message_va)
+{
+    const uint32_t from = o->attached;
+    if (from == to)
+        return;
+    if (from && o->announcing)
+        queue_attachment_message(message_va, from, QUEUE_KIND_LEFT);
+    o->attached = to;
+    if (to && o->announcing)
+        queue_attachment_message(message_va, to, QUEUE_KIND_JOINED);
+}
+
+/* thiscall, (new); ret 4; eax is residue and the callers ignore it. The message is the
+ * original's local, 0x14 below the entry esp, under which it had pushed three registers. */
+void lists_glue_attached_object_change(void)
+{
+    const uint32_t entry = g_esp, to = guest_arg(0);
+    g_esp = entry - 0x20u;
+    attached_object_change(GUEST(AttachedObject, g_ecx), to, entry - 0x14u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The field, and for each message queued: the free node it takes (the second message takes
+ * the one after the first's), the queue, the old tail's link and the peak. A full queue
+ * takes no node. */
+int lists_writes_attached_object_change(GuestRange *out, int max)
+{
+    const AttachedObject *o = GUEST(const AttachedObject, g_ecx);
+    const uint32_t to = guest_arg(0), queue_va = GUEST_U32(QUEUE_VA);
+    const List20 *q = GUEST(const List20, queue_va);
+    const uint32_t limit = GUEST(const BoundedList, queue_va)->limit;
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(AttachedObject, attached), sizeof(uint32_t));
+    uint32_t messages = (o->attached ? 1u : 0u) + (to ? 1u : 0u), node;
+
+    if (o->attached == to || !o->announcing)
+        return n;
+    n = add_write_range(out, max, n, queue_va, sizeof(List20));
+    n = add_write_range(out, max, n, q->tail, sizeof(uint32_t));
+    n = add_write_range(out, max, n, QUEUE_PEAK_VA, sizeof(uint32_t));
+    node = q->free_list;
+    for (uint32_t k = 0; k < messages && q->length + k != limit; k++) {
+        n = add_write_range(out, max, n, node, sizeof(ListNode20));
+        node = GUEST(const ListNode20, node)->next;
+    }
+    return n;
+}
+
 /* 0x000FEF00: look a key up in the global list at 0x00258474 (a circular list of
  * {next, prev, key, index} through a sentinel) and give back the record of that
  * index in the global array of 0x248-byte records (0x000FF250); 0 when the key
@@ -2116,6 +2193,138 @@ int lists_writes_entry_chain_owner_destroy(GuestRange *out, int max)
     for (int16_t i = o->chain; i >= 0 && n >= 0; i = GUEST(const IndexedEntry, list->entries)[i].next)
         n = add_write_range(out, max, n, list->entries + (uint32_t)i * entry_size, entry_size);
     return memory_free_writes(out, max, n, o->block);
+}
+
+/* 0x000F5B70: the deleting destructor of that class: destroy it, then free the object if
+ * asked. Returns the object. */
+#define ENTRY_CHAIN_OWNER_DESTROY_VA 0x000E7B30u
+
+static uint32_t entry_chain_owner_delete(uint32_t self, uint32_t flags)
+{
+    guest_thiscall(ENTRY_CHAIN_OWNER_DESTROY_VA, self, 0, NULL);
+    return memory_finish_delete(self, flags);
+}
+
+/* thiscall, one stack argument (the delete flags); ret 4; the object */
+void lists_glue_entry_chain_owner_delete(void)
+{
+    g_eax = entry_chain_owner_delete(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* What the destructor writes (its object is this one, still in ecx), then its block's free
+ * and the object's worked out together. */
+int lists_writes_entry_chain_owner_delete(GuestRange *out, int max)
+{
+    uint32_t object = guest_arg(0) & DELETE_FREES_OBJECT ? g_ecx : 0;
+    int n = lists_writes_entry_chain_owner_destroy(out, max);
+    return memory_free_two_writes(out, max, n, GUEST(const EntryChainOwner, g_ecx)->block, object);
+}
+
+/* 0x0003C2F0: once a frame, take the frame time off every entry of a list of remembered ids
+ * (time_left -= dt) and drop the entries that have run out: unlink, count down, free. An
+ * entry is made by 0x0003C370, which adds an id with a random lifetime or counts a
+ * second sight of one already there. Only a time below zero drops an entry; exactly zero
+ * and NaN stay. */
+typedef struct {
+    uint32_t next;               /* +0x00  IdTimerLink * */
+    uint32_t prev;               /* +0x04 */
+    uint32_t entry;              /* +0x08  IdTimer *, the entry this link sits in */
+} IdTimerLink;
+
+typedef struct {
+    IdTimerLink link;
+    uint32_t unknown_0x0C[2];
+    uint32_t id;                 /* +0x14 */
+    float    time_left;          /* +0x18 */
+    uint32_t seen;               /* +0x1C  times added */
+} IdTimer;
+_Static_assert(offsetof(IdTimer, time_left) == 0x18, "IdTimer layout");
+
+typedef struct {
+    IdTimerLink ends;            /* +0x00  first and last; the ring closes here */
+    uint32_t link_offset;        /* +0x0C  where the link sits in an entry */
+    uint32_t count;              /* +0x10 */
+} IdTimerRing;
+
+typedef struct {
+    uint32_t    vtable;          /* 0x00228B88 */
+    IdTimerRing ring;            /* +0x04 */
+} IdTimerList;
+_Static_assert(offsetof(IdTimerList, ring) == 0x04, "IdTimerList layout");
+_Static_assert(offsetof(IdTimerRing, count) == 0x10, "IdTimerRing layout");
+
+/* time_left - dt, as the x87 holds it: not yet rounded to a stored float. */
+static double id_timer_after(uint32_t entry_va, float dt)
+{
+    return x87_sub(GUEST(const IdTimer, entry_va)->time_left, dt);
+}
+
+static bool id_timer_ran_out(double left)
+{
+    return left < *GUEST(const float, GAME_FLOAT_0_VA);
+}
+
+static void id_timer_list_age(uint32_t list_va, float dt)
+{
+    uint32_t ring_va = list_va + (uint32_t)offsetof(IdTimerList, ring);
+    IdTimerRing *ring = GUEST(IdTimerRing, ring_va);
+    uint32_t link_va = ring->ends.next;
+    while (link_va != ring_va) {
+        IdTimerLink *link = GUEST(IdTimerLink, link_va);
+        uint32_t entry_va = link->entry;
+        double left = id_timer_after(entry_va, dt);
+        GUEST(IdTimer, entry_va)->time_left = (float)left;
+        uint32_t next = link->next;
+        if (id_timer_ran_out(left)) {
+            uint32_t entry = link->entry, prev = link->prev;
+            GUEST(IdTimerLink, prev)->next = next;
+            GUEST(IdTimerLink, next)->prev = prev;
+            link->next = 0;
+            link->prev = 0;
+            link->entry = 0;
+            ring->count--;
+            game_free(entry);
+        }
+        link_va = next;
+    }
+}
+
+/* thiscall, one argument (a float, passed as its bits); ret 4. The only caller loads the
+ * result register again at once: what the last compare or free left there is residue. */
+void lists_glue_id_timer_list_age(void)
+{
+    uint32_t bits = guest_arg(0);
+    float dt;
+    memcpy(&dt, &bits, sizeof dt);
+    id_timer_list_age(g_ecx, dt);
+    guest_return(4);
+}
+
+/* The list's head, every entry's link and time, and the frees of the entries whose time is
+ * below zero after this frame, worked out together (memory_free_many_writes). A list
+ * longer than ID_TIMERS_MAX gives -1. */
+#define ID_TIMERS_MAX 128
+int memory_free_many_writes(GuestRange *out, int max, int n, const uint32_t *blocks, int count);
+
+int lists_writes_id_timer_list_age(GuestRange *out, int max)
+{
+    uint32_t ring_va = g_ecx + (uint32_t)offsetof(IdTimerList, ring), bits = guest_arg(0);
+    uint32_t dropped[ID_TIMERS_MAX];
+    int n = add_write_range(out, max, 0, ring_va, (uint32_t)sizeof(IdTimerRing)), entries = 0, drops = 0;
+    float dt;
+    memcpy(&dt, &bits, sizeof dt);
+    for (uint32_t va = GUEST(const IdTimerRing, ring_va)->ends.next; va != ring_va;
+         va = GUEST(const IdTimerLink, va)->next) {
+        uint32_t entry_va = GUEST(const IdTimerLink, va)->entry;
+        if (++entries > ID_TIMERS_MAX)
+            return -1;
+        n = add_write_range(out, max, n, va, (uint32_t)sizeof(IdTimerLink));
+        n = add_write_range(out, max, n, entry_va + (uint32_t)offsetof(IdTimer, time_left), (uint32_t)sizeof(float));
+        if (id_timer_ran_out(id_timer_after(entry_va, dt)))
+            dropped[drops++] = entry_va;
+    }
+    return drops ? memory_free_many_writes(out, max, n, dropped, drops) : n;
 }
 
 /* 0x000D9120: sort a chain of 8-byte records by their first `passes` key bytes. The records

@@ -15,6 +15,12 @@ int32_t x87_store_int32(double value, uint16_t control)
     return (int32_t)recomp_fist(value, control, 32);
 }
 
+/* fistp to 64 bits, the same way (INT64_MIN when it does not fit). */
+int64_t x87_store_int64(double value, uint16_t control)
+{
+    return recomp_fist(value, control, 64);
+}
+
 /* fcos: an operand of magnitude 2^63 or more is left unchanged (C2 set). */
 double x87_fcos(double value)
 {

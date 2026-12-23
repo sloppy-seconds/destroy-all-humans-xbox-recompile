@@ -49,7 +49,11 @@ results: `docs/vr-plan.md`; the camera: `docs/vr-camera.md`; the app: `android/R
   1256 clean, 16 with some calls skipped (back to `written`), 17 not called on the routes used, 4 lock-on routines that
   shadow cannot check, 4 from `powers.c` (above), and 0xC79D0, whose check was wrong, not its C (now
   by trace). Issue 058 lists them.
-- Manifest: **1492 verified / 75 written / 1 claimed** (1568 total).
+- **80 more routines** (2026-12-24): 65 from two batches and 15 of the camera and level of detail,
+  for VR (issue 063). 74 are verified with nothing skipped: 59 on `farm_jetpack`, 9 on
+  `farm_pk_cows` (420 s), 6 by trace. Still `written`: 0x1C260, 0x1C630, 0x29480, 0x299B0 and
+  0x1138E0, which no route calls, and 0xE5150, which has no usable check yet.
+- Manifest: **1566 verified / 81 written / 1 claimed** (1648 total).
 
 ## Things that turned out to be different from what was written here
 

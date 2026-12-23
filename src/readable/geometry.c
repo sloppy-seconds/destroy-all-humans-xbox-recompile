@@ -1240,6 +1240,74 @@ void geometry_glue_placed_matrix_set(void)
 
 int geometry_writes_placed_matrix(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(PlacedMatrix)); }
 
+/* 0x000E7BD0: work out a body's bounding sphere from its bones' spheres and place the
+ * matrix that draws it. The sphere starts as the default (the centre at 0x00278BEC, the
+ * radius at 0x002348EC), becomes the first bone's, and grows to hold each further one
+ * (0x000D7330); a negative bone number ends the list early. Returns what the matrix
+ * step does. The caller's argument is not used. */
+#define DEFAULT_SPHERE_CENTER_VA 0x00278BECu
+#define DEFAULT_SPHERE_RADIUS_VA 0x002348ECu   /* 0.1f */
+#define SPHERE_GROW_VA           0x000D7330u
+#define PLACED_MATRIX_SET_VA     0x000D6B40u
+
+typedef struct { float center[3]; float radius; } BoundSphere;
+typedef struct {
+    BoundSphere sphere;          /* +0x00 */
+    int16_t     bone;            /* +0x10  negative: the end of the list */
+    uint8_t     unknown_0x12[6];
+} BoneSphere;
+_Static_assert(sizeof(BoneSphere) == 0x18, "BoneSphere size");
+
+typedef struct {
+    uint8_t      unknown_0x00[0x44];
+    BoundSphere  bound;          /* +0x44 */
+    PlacedMatrix matrix;         /* +0x54 */
+    uint32_t     bones;          /* +0x90  BoneSphere[] */
+    uint8_t      unknown_0x94[0x0B];
+    uint8_t      bone_count;     /* +0x9F */
+} BoundedBody;
+_Static_assert(offsetof(BoundedBody, matrix) == 0x54, "BoundedBody layout");
+_Static_assert(offsetof(BoundedBody, bones) == 0x90, "BoundedBody layout");
+_Static_assert(offsetof(BoundedBody, bone_count) == 0x9F, "BoundedBody layout");
+
+static uint32_t bounded_body_update(uint32_t body_va)
+{
+    BoundedBody *body = GUEST(BoundedBody, body_va);
+    const uint32_t bound_va = body_va + (uint32_t)offsetof(BoundedBody, bound);
+    const float *center = GUEST(const float, DEFAULT_SPHERE_CENTER_VA);
+    const uint32_t count = body->bone_count;
+
+    for (int i = 0; i < 3; i++)
+        body->bound.center[i] = center[i];
+    body->bound.radius = *GUEST(const float, DEFAULT_SPHERE_RADIUS_VA);
+
+    for (uint32_t i = 0; i < count; i++) {
+        const BoneSphere *bone = &GUEST(const BoneSphere, body->bones)[i];
+        if (bone->bone < 0)
+            break;
+        if (i == 0) {
+            body->bound = bone->sphere;
+        } else {
+            const uint32_t bone_va = body->bones + i * (uint32_t)sizeof(BoneSphere);
+            guest_thiscall(SPHERE_GROW_VA, bound_va, 1, &bone_va);
+        }
+    }
+    return guest_thiscall(PLACED_MATRIX_SET_VA, body_va + (uint32_t)offsetof(BoundedBody, matrix), 1, &bound_va);
+}
+
+/* thiscall, one argument that is not read; ret 4 */
+void geometry_glue_bounded_body_update(void)
+{
+    g_eax = bounded_body_update(g_ecx);
+    guest_return(4);
+}
+
+int geometry_writes_bounded_body_update(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(BoundedBody, bound),
+                           (uint32_t)(sizeof(BoundSphere) + sizeof(PlacedMatrix)));
+}
+
 /* 0x0005BDE0: store a new value into a smoothed value. When asked to track change
  * and the new value differs from the old by more than the threshold at 0x0022A628
  * (x87: the difference rounded to a float, then its magnitude; a NaN counts as
@@ -1645,6 +1713,98 @@ int geometry_writes_spheres_touching_region(GuestRange *out, int max)
     return add_write_range(out, max, n, guest_arg(1), sizeof(SphereFound));
 }
 
+/* 0x00108670 and 0x001087A0: the upright box around one of a model's two oriented boxes: the
+ * smallest and largest x, y and z of its eight corners, returned as
+ *     size = max - min,   centre = min + size * 0.5
+ * The two differ only in which of the shape's boxes they take. */
+#define BOX_CORNERS_VA       0x000D6BC0u    /* ecx = box, (corners): the eight corners */
+#define VEC3_ADD_SCALED_OP_VA 0x000D4B10u   /* ecx = v, edx = a, (s): v += a * s */
+
+typedef struct {
+    uint8_t       unknown_0x00[8];
+    BoxWithMatrix first;         /* +0x08 */
+    uint8_t       unknown_0x44[0x54 - 0x44];
+    BoxWithMatrix second;        /* +0x54 */
+} ModelShape;
+_Static_assert(offsetof(ModelShape, first) == 0x08, "ModelShape layout");
+_Static_assert(offsetof(ModelShape, second) == 0x54, "ModelShape layout");
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t shape; } ModelInfo;       /* +0x14  ModelShape * */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t info; } ModelNode;        /* +0x18  ModelInfo * */
+typedef struct { uint32_t node; } ModelHolder;                                 /* ModelNode * */
+
+typedef struct { BoxCorner min, max; BoxCorner corner[BOX_CORNERS]; } CornerBoundsFrame;   /* the original's locals */
+
+static void corner_bounds(CornerBoundsFrame *f)
+{
+    f->min = f->max = f->corner[0];
+    for (int i = 1; i < BOX_CORNERS; i++)
+        for (int k = 0; k < 3; k++) {
+            const float c = f->corner[i].v[k];
+            if (f->min.v[k] > c)
+                f->min.v[k] = c;
+            if (f->max.v[k] < c)
+                f->max.v[k] = c;
+        }
+}
+
+static void model_box_bounds(const ModelHolder *holder, bool second, uint32_t size_va,
+                             uint32_t centre_va, uint32_t frame_va)
+{
+    const uint32_t info = GUEST(const ModelNode, holder->node)->info;
+    const uint32_t shape = GUEST(const ModelInfo, info)->shape;
+    const uint32_t box = shape + (uint32_t)(second ? offsetof(ModelShape, second) : offsetof(ModelShape, first));
+    const uint32_t corners = frame_va + (uint32_t)offsetof(CornerBoundsFrame, corner);
+    const float half = 0.5f;
+    uint32_t half_bits;
+    CornerBoundsFrame *f = GUEST(CornerBoundsFrame, frame_va);
+
+    memcpy(&half_bits, &half, sizeof half_bits);
+    guest_call(BOX_CORNERS_VA, box, info, 1, &corners);
+    corner_bounds(f);
+    guest_call(VEC3_SUB_OP_VA, size_va, frame_va + (uint32_t)offsetof(CornerBoundsFrame, max), 1, &frame_va);
+    *GUEST(BoxCorner, centre_va) = f->min;
+    guest_call(VEC3_ADD_SCALED_OP_VA, centre_va, size_va, 1, &half_bits);
+}
+
+static void model_first_box_bounds(const ModelHolder *holder, uint32_t size_va, uint32_t centre_va, uint32_t frame_va)
+{
+    model_box_bounds(holder, false, size_va, centre_va, frame_va);
+}
+
+static void model_second_box_bounds(const ModelHolder *holder, uint32_t size_va, uint32_t centre_va, uint32_t frame_va)
+{
+    model_box_bounds(holder, true, size_va, centre_va, frame_va);
+}
+
+/* thiscall, two arguments (the size, the centre: 3 floats each); ret 8; no result. The locals
+ * are the 0x78 bytes below the entry stack pointer; the original calls out from 0x7C (the
+ * corners) and 0x80 below it, here 0x80 for all three. */
+void geometry_glue_model_second_box_bounds(void)
+{
+    const uint32_t entry = g_esp, size = guest_arg(0), centre = guest_arg(1);
+    g_esp = entry - 0x80u;
+    model_second_box_bounds(GUEST(const ModelHolder, g_ecx), size, centre, entry - (uint32_t)sizeof(CornerBoundsFrame));
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* as above, for the first box */
+void geometry_glue_model_first_box_bounds(void)
+{
+    const uint32_t entry = g_esp, size = guest_arg(0), centre = guest_arg(1);
+    g_esp = entry - 0x80u;
+    model_first_box_bounds(GUEST(const ModelHolder, g_ecx), size, centre, entry - (uint32_t)sizeof(CornerBoundsFrame));
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* both: the size and the centre */
+int geometry_writes_model_box_bounds(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(BoxCorner));
+    return add_write_range(out, max, n, guest_arg(1), sizeof(BoxCorner));
+}
+
 /* 0x000D7040: does a sphere touch an oriented box (the box of oriented_box_set)? The sphere's
  * centre, relative to the box centre, is taken onto the box's three axes (row k of the
  * rotation dotted with it, summed z, then y, then x); on each axis the part of that distance
@@ -1998,6 +2158,386 @@ int geometry_writes_angle_tween_step(GuestRange *out, int max)
 {
     int n = add_write_range(out, max, 0, g_ecx, 2u * sizeof(float));
     return add_write_range(out, max, n, g_esp + 4u, sizeof(AngleTweenArgs));
+}
+
+/* 0x0005BF00: one step of a spring that turns an angle towards its target. Both are first
+ * brought into [0, 2 pi); the pull is taken along one of the two arcs between them (see
+ * angle_arcs), and then, with dt the step (x87, single precision, in this order):
+ *     pull = forward * stiffness  or  -(back * stiffness);  0 when the spring does not pull
+ *     acceleration = pull - damping * velocity
+ *     velocity     = acceleration * dt + velocity
+ *     angle        = (dt * acceleration * 0.5 + velocity) * dt + angle,  into [0, 2 pi) again
+ * The arc is the shorter one when `shorter` is set, else the longer one; a tie goes forward
+ * and a NaN back. The third argument's slot ends holding the angle before it is brought into
+ * range (kept). */
+typedef struct {
+    float angle;                 /* +0x00 */
+    float target;                /* +0x04 */
+    float velocity;              /* +0x08 */
+    float acceleration;          /* +0x0C  holds the pull on the way */
+    float stiffness;             /* +0x10 */
+    float damping;               /* +0x14 */
+} AngleSpring;
+_Static_assert(offsetof(AngleSpring, damping) == 0x14, "AngleSpring layout");
+
+static float angle_spring_pull(const AngleSpring *spring, double target, bool shorter)
+{
+    float forward;
+    const double back = angle_arcs(target, spring->angle, &forward);
+    const bool go_forward = shorter ? back >= (double)forward : (double)forward >= back;
+    if (go_forward)
+        return (float)x87_mul(forward, spring->stiffness);
+    return (float)-x87_mul(back, spring->stiffness);
+}
+
+static void angle_spring_step(AngleSpring *spring, float dt, bool shorter, bool pulls,
+                              uint32_t *angle_slot, uint32_t passing)
+{
+    const uint32_t angle = angle_bits(spring->angle), target_in = angle_bits(spring->target);
+    double target, remainder, acceleration, velocity, drift;
+    float moved;
+
+    spring->angle = (float)angle_wrap(angle, angle, passing, &remainder);
+    target = angle_wrap(target_in, angle, target_in, &remainder);
+    spring->target = (float)target;
+    spring->acceleration = pulls ? angle_spring_pull(spring, target, shorter) : 0.0f;
+
+    acceleration = x87_sub(spring->acceleration, x87_mul(spring->damping, spring->velocity));
+    spring->acceleration = (float)acceleration;
+    velocity = x87_add(x87_mul(acceleration, dt), spring->velocity);
+    spring->velocity = (float)velocity;
+    drift = x87_mul(x87_mul(dt, spring->acceleration), *GUEST(const float, GAME_FLOAT_HALF_VA));
+    moved = (float)x87_add(x87_mul(x87_add(velocity, drift), dt), spring->angle);
+    spring->angle = moved;
+    *angle_slot = angle_bits(moved);
+    spring->angle = (float)angle_wrap(*angle_slot, *angle_slot, target_in, &remainder);
+}
+
+/* thiscall, three arguments (the step as a float by value, two flags read as bytes); ret 0xC;
+ * no result (no caller reads eax). The original calls out with its frame 8 bytes below the
+ * entry stack pointer; edx is passed on as it came. */
+void geometry_glue_angle_spring_step(void)
+{
+    const uint32_t entry = g_esp;
+    const float dt = *GUEST(const float, entry + 4u);
+    const uint8_t shorter = (uint8_t)guest_arg(1), pulls = (uint8_t)guest_arg(2);
+    g_esp = entry - 8u;
+    angle_spring_step(GUEST(AngleSpring, g_ecx), dt, shorter != 0, pulls != 0,
+                      GUEST(uint32_t, entry + 12u), g_edx);
+    g_esp = entry;
+    guest_return(12);
+}
+
+/* the angle, target, velocity and acceleration, and the third argument's slot */
+int geometry_writes_angle_spring_step(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, offsetof(AngleSpring, stiffness));
+    return add_write_range(out, max, n, g_esp + 12u, sizeof(uint32_t));
+}
+
+/* 0x0004E280: stretch a stick's round range onto a square, in place. With r = min(|(x, y)|, 1)
+ * (0 when the length is 0 or a NaN) and a = the angle of (x, y):
+ *     x = cos(a) * r * 1.41421354,   y = sin(a) * r * 1.41421354,   each kept in [-r, r]
+ * (a NaN becomes -r). The two argument slots are the original's scratch (kept): the first
+ * ends holding -r, the second r. */
+#define STICK_SQRT_VA     0x000D4160u   /* stack (x); ST0 */
+#define STICK_ANGLE_VA    0x000D4680u   /* stack (x, y); ST0 */
+#define STICK_COS_VA      0x000D4420u   /* stack (x); ST0 */
+#define STICK_SIN_VA      0x000D44D0u   /* stack (x); ST0 */
+#define STICK_STRETCH_VA  0x0022992Cu   /* sqrt(2), as stored */
+
+typedef struct { uint32_t x_slot, y_slot; } StickArgs;     /* pointers on entry, floats after */
+
+static double geometry_call_st0(uint32_t va, uint32_t ecx, unsigned nargs, const uint32_t *args)
+{
+    guest_thiscall(va, ecx, nargs, args);
+    return guest_pop_st0();
+}
+
+static float stick_coordinate(double direction, float r)
+{
+    double v = x87_mul(x87_mul(direction, r), *GUEST(const float, STICK_STRETCH_VA));
+    if (!(v > (double)-r))
+        v = -r;
+    if (v > (double)r)
+        v = r;
+    return (float)v;
+}
+
+static void stick_to_square(StickArgs *args, uint32_t ecx)
+{
+    float *x = GUEST(float, args->x_slot), *y = GUEST(float, args->y_slot);
+    uint32_t arg = angle_bits((float)x87_add(x87_mul(*x, *x), x87_mul(*y, *y)));
+    uint32_t pair[2];
+    float r = (float)geometry_call_st0(STICK_SQRT_VA, ecx, 1, &arg);
+
+    if (!(*GUEST(const float, GAME_FLOAT_0_VA) < r))
+        r = *GUEST(const float, GAME_FLOAT_0_VA);
+    else if (r > *GUEST(const float, GAME_FLOAT_1_VA))
+        r = 1.0f;
+    args->y_slot = angle_bits(r);
+
+    pair[0] = angle_bits(*x);
+    pair[1] = angle_bits(*y);
+    arg = angle_bits((float)geometry_call_st0(STICK_ANGLE_VA, pair[0], 2, pair));
+    *x = stick_coordinate(geometry_call_st0(STICK_COS_VA, pair[0], 1, &arg), r);
+    args->x_slot = angle_bits(-r);
+    *y = stick_coordinate(geometry_call_st0(STICK_SIN_VA, pair[0], 1, &arg), r);
+}
+
+/* stdcall, two arguments (the addresses of x and of y); ret 8; no result. The original's frame
+ * is 0x10 below the entry stack pointer; ecx is passed on to the first call as it came. */
+void geometry_glue_stick_to_square(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x10u;
+    stick_to_square(GUEST(StickArgs, entry + 4u), g_ecx);
+    g_esp = entry;
+    guest_return(8);
+}
+
+int geometry_writes_stick_to_square(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(float));
+    n = add_write_range(out, max, n, guest_arg(1), sizeof(float));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(StickArgs));
+}
+
+/* 0x000F4880: the height of a rippling surface at a point, minus 1. The surface repeats a 16 by
+ * 16 grid of heights; the axes are mirrored at 0 (kept):
+ *     u = |x| * scale * 16,   v = |y| * scale * 16,   the cell = their whole parts mod 16
+ *     near = (h(row, col+1) - h(row, col)) * fu + h(row, col)                      (SSE)
+ *     far  = (h(row+1, col+1) - h(row+1, col)) * fu + h(row+1, col)                (x87)
+ *     result = (far - near) * fv + near - 1
+ * with fu, fv the fractions of u, v and col, row wrapping round. The argument slots end holding
+ * fu and near (kept). */
+#define RIPPLE_ABS_VA   0x000D41A0u   /* stack (x); ST0 */
+#define RIPPLE_CELLS_VA 0x0022918Cu   /* 16.0f */
+enum { RIPPLE_SIZE = 16, RIPPLE_FRAMES = 2 };
+
+typedef struct {
+    uint8_t  unknown_0x00[0x70];
+    float    height[RIPPLE_FRAMES][RIPPLE_SIZE][RIPPLE_SIZE];   /* +0x70  [frame][row][column] */
+    uint8_t  unknown_0x870[0x880 - 0x870];
+    float    scale;              /* +0x880  repeats per unit of distance */
+    uint8_t  unknown_0x884[4];
+    uint32_t frame;              /* +0x888  the grid in use */
+} RippleSurface;
+_Static_assert(offsetof(RippleSurface, scale) == 0x880, "RippleSurface layout");
+_Static_assert(offsetof(RippleSurface, frame) == 0x888, "RippleSurface layout");
+
+typedef struct { float x, y; } RipplePoint;
+
+static double ripple_height(const RippleSurface *s, uint32_t surface_va, RipplePoint *p)
+{
+    const float cells = *GUEST(const float, RIPPLE_CELLS_VA);
+    const uint32_t x = angle_bits(p->x), y = angle_bits(p->y);
+    uint32_t whole[2] = { 0, angle_bits(1.0f) };
+    uint32_t col, row, next_col, next_row;
+    const float (*grid)[RIPPLE_SIZE];
+    double fv, far_edge;
+
+    p->x = (float)x87_mul(geometry_call_st0(RIPPLE_ABS_VA, surface_va, 1, &x), s->scale);
+    p->y = (float)x87_mul(geometry_call_st0(RIPPLE_ABS_VA, y, 1, &y), s->scale);
+    p->x = p->x * cells;
+    p->y = p->y * cells;
+    col = (uint32_t)x87_store_int32(p->x, X87_RC_CHOP) % RIPPLE_SIZE;
+    row = (uint32_t)x87_store_int32(p->y, X87_RC_CHOP) % RIPPLE_SIZE;
+    next_col = (col + 1) % RIPPLE_SIZE;
+    next_row = (row + 1) % RIPPLE_SIZE;
+
+    whole[0] = angle_bits(p->x);
+    guest_call(ANGLE_FMOD_VA, y, whole[0], 2, whole);
+    p->x = (float)guest_pop_st0();
+    whole[0] = angle_bits(p->y);
+    fv = geometry_call_st0(ANGLE_FMOD_VA, y, 2, whole);
+
+    grid = s->height[s->frame];
+    p->y = (grid[row][next_col] - grid[row][col]) * p->x + grid[row][col];
+    far_edge = x87_mul(x87_sub(grid[next_row][next_col], grid[next_row][col]), p->x);
+    far_edge = x87_add(far_edge, grid[next_row][col]);
+    return x87_sub(x87_add(x87_mul(fv, x87_sub(far_edge, p->y)), p->y),
+                   *GUEST(const float, GAME_FLOAT_1_VA));
+}
+
+/* thiscall, two arguments (x, y as floats by value); ret 8; the height is in ST0. The
+ * original's frame is 0x10 below the entry stack pointer. */
+void geometry_glue_ripple_height(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    double height;
+    g_esp = entry - 0x10u;
+    height = ripple_height(GUEST(const RippleSurface, self), self, GUEST(RipplePoint, entry + 4u));
+    g_esp = entry;
+    guest_return(8);
+    guest_return_st0(height);
+}
+
+int geometry_writes_ripple_height(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(RipplePoint));
+}
+
+/* ---- a stalk that leans and springs back ----
+ * One of the up to 24 pieces kept by the owner whose frame update is 0x000ADC80; what they are
+ * in game is not known, "stalk" is a guess from how they move. It stands at a base and leans along a unit direction; its tip is
+ *     tip = direction * length + base
+ * and only the x and y of its velocity are used. */
+#define STALK_SCALE_VA     0x000D4A10u   /* ecx = out, edx = v, (s): out = v * s */
+#define STALK_ADD_VA       0x000D4770u   /* ecx = out, edx = a, (b): out = a + b */
+#define STALK_SUB_VA       0x000D4820u   /* ecx = out, edx = a, (b): out = a - b */
+#define STALK_LENGTH_SQ_VA 0x000D4EA0u   /* ecx = v; ST0 */
+#define STALK_LENGTH_VA    0x000D4E40u   /* ecx = v; ST0 */
+#define STALK_UNIT_VA      0x000D5010u   /* ecx = v, in place */
+#define STALK_PUSH_VA      0x002279D4u   /* 0.4f */
+#define STALK_MIN_UP_VA    0x00228B00u   /* 0.2f */
+#define STALK_PULL_VA      0x0024AFB0u   /* 20.0f, in writable data */
+#define STALK_DAMPING      0.91f         /* 0x3F68F5C3 */
+
+typedef struct {
+    float    rest[2];            /* +0x00  where the tip is drawn back to, x and y */
+    float    velocity[3];        /* +0x08 */
+    float    base[3];            /* +0x14 */
+    float    direction[3];       /* +0x20  z is up */
+    uint8_t  unknown_0x2C[0x38 - 0x2C];
+    float    sway[2];            /* +0x38 */
+    uint8_t  unknown_0x40[4];
+    uint32_t length;             /* +0x44  a float, passed on as it is */
+    uint8_t  unknown_0x48[0x58 - 0x48];
+    float    grown;              /* +0x58  up to 1 */
+} Stalk;
+_Static_assert(offsetof(Stalk, velocity) == 0x08, "Stalk layout");
+_Static_assert(offsetof(Stalk, base) == 0x14, "Stalk layout");
+_Static_assert(offsetof(Stalk, direction) == 0x20, "Stalk layout");
+_Static_assert(offsetof(Stalk, sway) == 0x38, "Stalk layout");
+_Static_assert(offsetof(Stalk, length) == 0x44, "Stalk layout");
+_Static_assert(offsetof(Stalk, grown) == 0x58, "Stalk layout");
+
+typedef struct {
+    uint8_t unknown_0x00[0x94];
+    float   sway[2];             /* +0x94  the owner's slow swing this frame */
+} StalkOwner;
+_Static_assert(offsetof(StalkOwner, sway) == 0x94, "StalkOwner layout");
+
+/* the tip, into the caller's scratch vector */
+static void stalk_tip(uint32_t stalk_va, uint32_t tip_va)
+{
+    const Stalk *stalk = GUEST(const Stalk, stalk_va);
+    const uint32_t base = stalk_va + (uint32_t)offsetof(Stalk, base);
+    memcpy(GUEST(float, tip_va), stalk->direction, sizeof stalk->direction);
+    guest_call(STALK_SCALE_VA, tip_va, tip_va, 1, &stalk->length);
+    guest_call(STALK_ADD_VA, tip_va, tip_va, 1, &base);
+}
+
+/* 0x000AD970: push a stalk away from a point. When the tip is within `radius` of the point
+ * (not farther; a NaN counts as within):
+ *     gap = tip - point,   d = |gap|,   away = (radius - d) * 0.4
+ *     direction.xy = gap.xy / d * away + direction.xy,   direction.z kept at 0.2 or more
+ * the direction is made unit length again and the x and y velocity stop. The point's argument
+ * slot ends holding d (kept). */
+typedef struct { float gap[3]; float tip[3]; } StalkPushFrame;     /* the original's locals */
+
+static void stalk_push_from(uint32_t stalk_va, uint32_t *point_slot, float radius, uint32_t frame_va)
+{
+    Stalk *stalk = GUEST(Stalk, stalk_va);
+    StalkPushFrame *f = GUEST(StalkPushFrame, frame_va);
+    const float least = *GUEST(const float, STALK_MIN_UP_VA);
+    float distance;
+    double distance_sq, away;
+    uint32_t inverse;
+
+    stalk_tip(stalk_va, frame_va + (uint32_t)offsetof(StalkPushFrame, tip));
+    memcpy(f->gap, f->tip, sizeof f->gap);
+    guest_call(STALK_SUB_VA, frame_va, frame_va, 1, point_slot);
+    distance_sq = geometry_call_st0(STALK_LENGTH_SQ_VA, frame_va, 0, NULL);
+    if (x87_mul(radius, radius) < distance_sq)
+        return;
+
+    distance = (float)geometry_call_st0(STALK_LENGTH_VA, frame_va, 0, NULL);
+    *point_slot = angle_bits(distance);
+    inverse = angle_bits((float)x87_div(*GUEST(const float, GAME_FLOAT_1_VA), distance));
+    guest_call(STALK_SCALE_VA, frame_va, frame_va, 1, &inverse);
+    away = x87_mul(x87_sub(radius, distance), *GUEST(const float, STALK_PUSH_VA));
+    for (int i = 0; i < 2; i++)
+        stalk->direction[i] = (float)x87_add(x87_mul(f->gap[i], away), stalk->direction[i]);
+    if (stalk->direction[2] < least)
+        stalk->direction[2] = least;
+    guest_thiscall(STALK_UNIT_VA, stalk_va + (uint32_t)offsetof(Stalk, direction), 0, NULL);
+    stalk->velocity[0] = 0.0f;
+    stalk->velocity[1] = 0.0f;
+}
+
+/* thiscall, two arguments (the point, the radius as a float by value); ret 8; no result. The
+ * original's frame is 0x20 below the entry stack pointer, its two vectors at the top of it. */
+void geometry_glue_stalk_push_from(void)
+{
+    const uint32_t entry = g_esp;
+    const float radius = *GUEST(const float, entry + 8u);
+    g_esp = entry - 0x20u;
+    stalk_push_from(g_ecx, GUEST(uint32_t, entry + 4u), radius, entry - (uint32_t)sizeof(StalkPushFrame));
+    g_esp = entry;
+    guest_return(8);
+}
+
+int geometry_writes_stalk_push_from(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Stalk, velocity), 2u * sizeof(float));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(Stalk, direction), 3u * sizeof(float));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+}
+
+/* 0x000ADA70: one frame of a stalk (x87, single precision, in this order):
+ *     grown       = min(dt * 0.5 + grown, 1)
+ *     velocity.xy = (rest.xy - tip.xy) * 20 * dt + velocity.xy
+ *     velocity    = velocity * 0.91                            (all three lanes)
+ *     direction.xy = dt * velocity.xy + direction.xy
+ *     velocity.x  = (sway.x * owner.x + sway.y * owner.y) + velocity.x
+ *     velocity.y  = (sway.y * owner.x - owner.y * sway.x) + velocity.y
+ * and the direction is made unit length again. */
+static void stalk_step(uint32_t stalk_va, float dt, const StalkOwner *owner, uint32_t tip_va)
+{
+    Stalk *stalk = GUEST(Stalk, stalk_va);
+    const float *tip = GUEST(const float, tip_va);
+    const uint32_t velocity_va = stalk_va + (uint32_t)offsetof(Stalk, velocity);
+    const uint32_t damping = angle_bits(STALK_DAMPING);
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    double grown = x87_add(x87_mul(dt, *GUEST(const float, GAME_FLOAT_HALF_VA)), stalk->grown);
+    double turned;
+
+    stalk->grown = (float)(grown > (double)one ? (double)one : grown);
+    stalk_tip(stalk_va, tip_va);
+    for (int i = 0; i < 2; i++) {
+        double pull = x87_mul(x87_sub(stalk->rest[i], tip[i]), *GUEST(const float, STALK_PULL_VA));
+        stalk->velocity[i] = (float)x87_add(x87_mul(pull, dt), stalk->velocity[i]);
+    }
+    guest_call(STALK_SCALE_VA, velocity_va, velocity_va, 1, &damping);
+    for (int i = 0; i < 2; i++)
+        stalk->direction[i] = (float)x87_add(x87_mul(dt, stalk->velocity[i]), stalk->direction[i]);
+    turned = x87_add(x87_mul(stalk->sway[0], owner->sway[0]), x87_mul(stalk->sway[1], owner->sway[1]));
+    stalk->velocity[0] = (float)x87_add(turned, stalk->velocity[0]);
+    turned = x87_sub(x87_mul(stalk->sway[1], owner->sway[0]), x87_mul(owner->sway[1], stalk->sway[0]));
+    stalk->velocity[1] = (float)x87_add(turned, stalk->velocity[1]);
+    guest_call(STALK_UNIT_VA, stalk_va + (uint32_t)offsetof(Stalk, direction), velocity_va, 0, NULL);
+}
+
+/* thiscall, two arguments (dt as a float by value, the owner); ret 8; no result. The original's
+ * frame is 0x18 below the entry stack pointer, the tip in the 12 bytes at the top of it. */
+void geometry_glue_stalk_step(void)
+{
+    const uint32_t entry = g_esp;
+    const float dt = *GUEST(const float, entry + 4u);
+    const uint32_t owner = guest_arg(1);
+    g_esp = entry - 0x18u;
+    stalk_step(g_ecx, dt, GUEST(const StalkOwner, owner), entry - 12u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+int geometry_writes_stalk_step(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Stalk, velocity), 3u * sizeof(float));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(Stalk, direction), 3u * sizeof(float));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(Stalk, grown), sizeof(float));
 }
 
 /* 0x00035010 (a jump to 0x00032990): wrap an angle with wrap_21380 and keep the result
@@ -2360,6 +2900,187 @@ int geometry_writes_orient_tween_update(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_esp + 4u, 4u);
     n = add_write_range(out, max, n, g_ecx + 0x44u, 8u);
     return add_write_range(out, max, n, g_ecx + 0x90u, 8u);
+}
+
+/* 0x00034660: set how strongly the object turns this frame, then turn it (0x00034140).
+ * The strength grows with the angle between where the object wants to go (+0x38) and where
+ * it faces (its angle, +0x44):
+ *   facing = ( cos(angle), sin(angle), 0 )
+ *   away   = 1 - (dot(unit(wanted), facing) + 1) * 0.5      (0 when wanted is zero)
+ *   turn scale = (away * 5 + 1) * the class's base scale
+ * so an object facing away turns six times as fast as one already facing there. */
+#define TURN_NOTHING_VA        0x00029B30u    /* an empty method */
+#define TURN_LENGTH_SQ_VA      0x000D4EA0u    /* ecx = vector; ST0 */
+#define TURN_DOT_VA            0x000D4DD0u    /* ecx = a, edx = b; ST0 */
+#define TURN_STEP_VA           0x00034140u    /* orient_tween_update */
+#define TURN_AWAY_GAIN_VA      0x0022887Cu    /* 5.0f */
+
+typedef struct { uint8_t unknown_0x00[0x4C0]; float base_turn_scale; } TurnSettings;       /* +0x4C0 */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t settings; } TurnClass;                /* +0x1C */
+typedef struct {
+    uint8_t  unknown_0x00[0x28];
+    uint32_t target_angle;       /* +0x28  a float, passed on as its bits */
+    uint8_t  unknown_0x2C[8];
+    float    turn_scale;         /* +0x34 */
+    float    wanted[3];          /* +0x38 */
+    uint32_t angle;              /* +0x44  a float, passed on as its bits */
+    uint8_t  unknown_0x48[0x28];
+    uint32_t turn_class;         /* +0x70  TurnClass * */
+} TurningObject;
+_Static_assert(offsetof(TurnSettings, base_turn_scale) == 0x4C0, "TurnSettings layout");
+_Static_assert(offsetof(TurnClass, settings) == 0x1C, "TurnClass layout");
+_Static_assert(offsetof(TurningObject, target_angle) == 0x28, "TurningObject layout");
+_Static_assert(offsetof(TurningObject, turn_scale) == 0x34, "TurningObject layout");
+_Static_assert(offsetof(TurningObject, wanted) == 0x38, "TurningObject layout");
+_Static_assert(offsetof(TurningObject, angle) == 0x44, "TurningObject layout");
+_Static_assert(offsetof(TurningObject, turn_class) == 0x70, "TurningObject layout");
+
+typedef struct { float wanted[3], facing[3]; } TurnLocals;    /* the original's two local vectors */
+
+/* how far the object faces away from where it wants to go: 0 (there) to 1 (opposite) */
+static double turn_facing_away(const TurningObject *o, uint32_t locals_va)
+{
+    TurnLocals *locals = GUEST(TurnLocals, locals_va);
+    const uint32_t wanted_va = locals_va + (uint32_t)offsetof(TurnLocals, wanted);
+    const uint32_t facing_va = locals_va + (uint32_t)offsetof(TurnLocals, facing);
+    const uint32_t angle = o->angle;
+    const double one = *GUEST(const float, GAME_FLOAT_1_VA);
+    double alignment;
+    float sine;
+
+    memcpy(locals->wanted, o->wanted, sizeof locals->wanted);
+    guest_thiscall(TWEEN_NORMALIZE_VA, wanted_va, 0, NULL);
+    guest_thiscall(TWEEN_SIN_VA, 0, 1, &angle);
+    sine = (float)guest_pop_st0();
+    guest_thiscall(TWEEN_COS_VA, 0, 1, &angle);
+    locals->facing[0] = (float)guest_pop_st0();
+    locals->facing[1] = sine;
+    locals->facing[2] = 0.0f;
+    guest_call(TURN_DOT_VA, wanted_va, facing_va, 0, NULL);
+    alignment = guest_pop_st0();
+    return x87_sub(one, x87_mul(x87_add(alignment, one), *GUEST(const float, GAME_FLOAT_HALF_VA)));
+}
+
+static void turning_object_update(uint32_t self, uint32_t locals_va)
+{
+    TurningObject *o = GUEST(TurningObject, self);
+    double away = 0.0, gain;
+
+    guest_thiscall(TURN_NOTHING_VA, self, 0, NULL);
+    guest_thiscall(TURN_LENGTH_SQ_VA, self + (uint32_t)offsetof(TurningObject, wanted), 0, NULL);
+    if (guest_pop_st0() != *GUEST(const float, GAME_FLOAT_0_VA))
+        away = turn_facing_away(o, locals_va);
+    gain = x87_add(x87_mul(away, *GUEST(const float, TURN_AWAY_GAIN_VA)), *GUEST(const float, GAME_FLOAT_1_VA));
+    const TurnClass *turn_class = GUEST(const TurnClass, o->turn_class);
+    const uint32_t target_angle = o->target_angle;
+    o->turn_scale = (float)x87_mul(gain, GUEST(const TurnSettings, turn_class->settings)->base_turn_scale);
+    guest_thiscall(TURN_STEP_VA, self, 1, &target_angle);
+}
+
+/* thiscall, no arguments, no result: eax is what the turn step leaves, which is residue
+ * there too (its row is RET_VOID). The two vectors are the original's locals, 0x18 below
+ * the entry esp, above one more local word and two pushed registers. */
+void geometry_glue_turning_object_update(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x24u;
+    turning_object_update(g_ecx, entry - 0x18u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the turn scale, and what the turn step writes of the object (the argument slot it also
+ * writes is in this routine's own frame) */
+int geometry_writes_turning_object_update(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(TurningObject, turn_scale), sizeof(float));
+    n = add_write_range(out, max, n, g_ecx + 0x44u, 8u);
+    return add_write_range(out, max, n, g_ecx + 0x90u, 8u);
+}
+
+/* 0x0003B270: swing an object's four hinged parts for a frame. Each moving part has an angle
+ * and a speed:
+ *   angle = angle + (half pi * speed) * dt, kept within -81 and +81 degrees (1.4137 radians)
+ * and the part's node is given the rotation by that angle about the z axis. A part that has
+ * reached either limit stops moving. (A NaN angle becomes the lower limit.) */
+#define SWING_RATE_VA          0x00246D5Cu    /* 1.5707964f */
+#define SWING_LIMIT_VA         0x00246DF0u    /* 1.4137167f */
+#define SWING_QUAT_VA          0x000D55D0u    /* ecx = quaternion, edx = axis, stack (angle) */
+#define SWING_PART_COUNT 4
+
+typedef struct { uint8_t unknown_0x00[0x40]; uint32_t rotation[4]; } SwingNode;     /* +0x40  as bits */
+typedef struct {
+    uint8_t  moving;             /* +0x00 */
+    uint8_t  unknown_0x01[3];
+    uint32_t node;               /* +0x04  SwingNode * */
+    float    speed;              /* +0x08 */
+    float    angle;              /* +0x0C */
+} SwingPart;
+typedef struct { uint8_t unknown_0x00[0x3C]; SwingPart parts[SWING_PART_COUNT]; } SwingOwner;   /* +0x3C */
+typedef struct { float axis[3]; uint32_t rotation[4]; } SwingLocals;   /* the original's locals */
+_Static_assert(offsetof(SwingNode, rotation) == 0x40, "SwingNode layout");
+_Static_assert(sizeof(SwingPart) == 0x10, "SwingPart size");
+_Static_assert(offsetof(SwingOwner, parts) == 0x3C, "SwingOwner layout");
+
+static float swing_next_angle(const SwingPart *part, float dt)
+{
+    const double limit = *GUEST(const float, SWING_LIMIT_VA);
+    double step = x87_mul(x87_mul(*GUEST(const float, SWING_RATE_VA), part->speed), dt);
+    double angle = x87_add(step, part->angle);
+
+    if (!(-limit < angle))
+        angle = -limit;
+    if (angle > limit)
+        angle = limit;
+    return (float)angle;
+}
+
+static void swing_parts_update(SwingOwner *owner, float dt, uint32_t locals_va)
+{
+    SwingLocals *locals = GUEST(SwingLocals, locals_va);
+    const uint32_t axis_va = locals_va + (uint32_t)offsetof(SwingLocals, axis);
+    const uint32_t rotation_va = locals_va + (uint32_t)offsetof(SwingLocals, rotation);
+
+    for (int i = 0; i < SWING_PART_COUNT; i++) {
+        SwingPart *part = &owner->parts[i];
+        if (!part->moving)
+            continue;
+        part->angle = swing_next_angle(part, dt);
+        locals->axis[0] = 0.0f;
+        locals->axis[1] = 0.0f;
+        locals->axis[2] = 1.0f;
+        const uint32_t new_angle = angle_bits(part->angle);
+        guest_call(SWING_QUAT_VA, rotation_va, axis_va, 1, &new_angle);
+        memcpy(GUEST(SwingNode, part->node)->rotation, locals->rotation, sizeof locals->rotation);
+        const uint32_t kept_angle = angle_bits(part->angle);
+        guest_thiscall(TWEEN_ABS_VA, locals->rotation[2], 1, &kept_angle);   /* ecx: left from the copy */
+        if (guest_pop_st0() == *GUEST(const float, SWING_LIMIT_VA))
+            part->moving = 0;
+    }
+}
+
+/* thiscall, (dt); ret 4; eax is residue the caller ignores. The axis and the quaternion are
+ * the original's locals, 0x1C below the entry esp, above two pushed registers and a word. */
+void geometry_glue_swing_parts_update(void)
+{
+    const uint32_t entry = g_esp;
+    const float dt = *GUEST(const float, entry + 4u);
+    g_esp = entry - 0x28u;
+    swing_parts_update(GUEST(SwingOwner, g_ecx), dt, entry - 0x1Cu);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the four parts always, and the rotation of each moving part's node */
+int geometry_writes_swing_parts_update(GuestRange *out, int max)
+{
+    const SwingOwner *owner = GUEST(const SwingOwner, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SwingOwner, parts), sizeof owner->parts);
+    for (int i = 0; i < SWING_PART_COUNT; i++)
+        if (owner->parts[i].moving)
+            n = add_write_range(out, max, n, owner->parts[i].node + (uint32_t)offsetof(SwingNode, rotation),
+                                sizeof(uint32_t[4]));
+    return n;
 }
 
 /* 0x00092D10 builds the current view matrix at self+0x3C from the last element

@@ -1165,6 +1165,31 @@ int classes_writes_destroy_23417c(GuestRange *out, int max)
     return memory_free_writes(out, max, n, GUEST(const Class23417C, g_ecx)->field_0x08);
 }
 
+/* 0x000E50D0: the deleting destructor of that class and of the eight others that add
+ * nothing to destroy: destroy it, then free the object if asked. Returns the object. */
+#define DESTROY_23417C_VA 0x000E7830u
+
+static uint32_t delete_23417c(uint32_t self, uint32_t flags)
+{
+    guest_thiscall(DESTROY_23417C_VA, self, 0, NULL);
+    return memory_finish_delete(self, flags);
+}
+
+/* thiscall, one stack argument (the delete flags); ret 4; the object */
+void classes_glue_delete_23417c(void)
+{
+    g_eax = delete_23417c(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* The object's own words, then two frees: the block it owns and the object. */
+int classes_writes_delete_23417c(GuestRange *out, int max)
+{
+    uint32_t object = guest_arg(0) & DELETE_FREES_OBJECT ? g_ecx : 0;
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)offsetof(Class23417C, unknown_0x10));
+    return memory_free_two_writes(out, max, n, GUEST(const Class23417C, g_ecx)->field_0x08, object);
+}
+
 /* 0x0004C0B0: constructor: a vector from the defaults at 0x00278BEC, then
  * three rows {value, 0, 0, 0, 0, 1.0}. */
 typedef struct { uint32_t value; uint32_t zero[4]; float one; } ValueRow;
@@ -2439,6 +2464,35 @@ int classes_writes_class_234cbc_create(GuestRange *out, int max)
     return memory_alloc_16_object_writes(out, max, 0, (uint32_t)sizeof(Class234CBC));
 }
 
+/* 0x000E97A0: the destructor of the class with the vtable at 0x00234CBC, the 0x0023417C
+ * class with a second block of its own at +0x1C: free that block, if any, forget it, and
+ * run the base's destructor. Returns what that returns. */
+static uint32_t destroy_234cbc(uint32_t self)
+{
+    Class234CBC *d = GUEST(Class234CBC, self);
+    GUEST(Class23417C, self)->vtable = VTABLE_234CBC;
+    if (d->field_0x1C)
+        game_free(d->field_0x1C);
+    d->field_0x1C = 0;
+    d->field_0x20 = 0;
+    return guest_thiscall(DESTROY_23417C_VA, self, 0, NULL);
+}
+
+/* thiscall; plain ret; the base's destructor is a tail jump */
+void classes_glue_destroy_234cbc(void)
+{
+    g_eax = destroy_234cbc(g_ecx);
+    guest_return(0);
+}
+
+/* The object, then two frees: its own block and the base's. */
+int classes_writes_destroy_234cbc(GuestRange *out, int max)
+{
+    const Class234CBC *d = GUEST(const Class234CBC, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof *d);
+    return memory_free_two_writes(out, max, n, d->field_0x1C, GUEST(const Class23417C, g_ecx)->field_0x08);
+}
+
 /* 0x000E96F0: a new object of the class with vtables 0x00234C8C and 0x00234C84 (its
  * second base, at +0x1C): number 7, bit 7 of the word at +0x18 set, and two more zeros.
  * The rest is left as the block had it. */
@@ -3599,6 +3653,78 @@ int classes_writes_construct_227e38(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(State227E38));
 }
+
+/* 0x00026900, 0x00026D70, 0x00027ED0: three states built on another state: construct that
+ * one, then their own vtable and fields, all zero. All return the state. */
+#define CONSTRUCT_227E38_VA 0x00028260u
+#define CONSTRUCT_227308_VA 0x0001D8F0u
+#define CONSTRUCT_227648_VA 0x00020970u
+#define VTABLE_227B98 0x00227B98u
+#define VTABLE_227C90 0x00227C90u
+#define VTABLE_227D90 0x00227D90u
+
+typedef struct {
+    State227E38 base;
+    uint32_t unknown_0x60;      /* +0x60 */
+} State227B98;
+_Static_assert(offsetof(State227B98, unknown_0x60) == 0x60, "State227B98 layout");
+
+typedef struct {
+    State227308 base;
+    uint32_t unknown_0x50;      /* +0x50 */
+    uint8_t  flag_0x54;         /* +0x54 */
+} State227C90;
+_Static_assert(offsetof(State227C90, unknown_0x50) == 0x50, "State227C90 layout");
+_Static_assert(offsetof(State227C90, flag_0x54) == 0x54, "State227C90 layout");
+
+typedef struct {
+    State227648 base;
+    uint8_t  unknown_0x6C[8];
+    uint32_t unknown_0x74;      /* +0x74 */
+    uint8_t  flag_0x78;         /* +0x78 */
+} State227D90;
+_Static_assert(offsetof(State227D90, unknown_0x74) == 0x74, "State227D90 layout");
+_Static_assert(offsetof(State227D90, flag_0x78) == 0x78, "State227D90 layout");
+
+static uint32_t construct_227b98(uint32_t self, uint32_t owner)
+{
+    State227B98 *d = GUEST(State227B98, self);
+    guest_thiscall(CONSTRUCT_227E38_VA, self, 1, &owner);
+    d->base.base.vtable = VTABLE_227B98;
+    d->unknown_0x60 = 0;
+    return self;
+}
+
+static uint32_t construct_227c90(uint32_t self, uint32_t owner)
+{
+    State227C90 *d = GUEST(State227C90, self);
+    guest_thiscall(CONSTRUCT_227308_VA, self, 1, &owner);
+    d->unknown_0x50 = 0;
+    d->flag_0x54 = 0;
+    d->base.base.vtable = VTABLE_227C90;
+    return self;
+}
+
+/* `value_bits` is the float the base state keeps, handed on as it came. */
+static uint32_t construct_227d90(uint32_t self, uint32_t owner, uint32_t value_bits)
+{
+    State227D90 *d = GUEST(State227D90, self);
+    const uint32_t args[2] = { owner, value_bits };
+    guest_thiscall(CONSTRUCT_227648_VA, self, 2, args);
+    d->unknown_0x74 = 0;
+    d->flag_0x78 = 0;
+    d->base.base.vtable = VTABLE_227D90;
+    return self;
+}
+
+/* thiscall; the owner (the third: and a float as its bits); callee pops; eax = this */
+void classes_glue_construct_227b98(void) { g_eax = construct_227b98(g_ecx, guest_arg(0)); guest_return(4); }
+void classes_glue_construct_227c90(void) { g_eax = construct_227c90(g_ecx, guest_arg(0)); guest_return(4); }
+void classes_glue_construct_227d90(void) { g_eax = construct_227d90(g_ecx, guest_arg(0), guest_arg(1)); guest_return(8); }
+
+int classes_writes_construct_227b98(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(State227B98)); }
+int classes_writes_construct_227c90(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(State227C90)); }
+int classes_writes_construct_227d90(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(State227D90)); }
 
 /* 0x000AA6C0: construct self: stamp the vtable, the counts 0x1FE/0x1FE, the
  * 1.0 floats and the two 1 words, the -1 slot at +4, then init_sentinel_pair

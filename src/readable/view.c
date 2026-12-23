@@ -3,6 +3,7 @@
  * the zap gun's arc (each piece of the arc is tested before it is drawn).
  */
 #include "readable.h"
+#include "types/camera.h"
 
 #include <stdbool.h>
 #include <string.h>
@@ -506,4 +507,505 @@ int view_writes_command_append(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(CommandBuffer, used), sizeof(uint32_t));
     return add_write_range(out, max, n, buffer->words + buffer->used * (uint32_t)sizeof(uint32_t),
                            sizeof(CommandRecord));
+}
+
+/* ------------------------------------------------ 3D windows in the interface */
+
+/* A 3D window: a rectangle of the interface that shows a small 3D scene of its own. While it is
+ * drawn the shared camera is borrowed: 0x001A02D0 puts the camera's view and projection aside
+ * here and its own in place, 0x001A0160 puts them back. */
+#define DRAW_QUEUE_GLOBAL_VA    0x00251D6Cu
+#define COMMAND_VALUE_VA        0x00233620u    /* 1048576.0f, the depth range of the picture */
+#define COMMAND_TAG_END         0x342BF109u
+#define ENTRY_POOL_ADD_VA       0x000E7000u    /* thiscall, six arguments */
+#define MAT4_COPY_VA            0x000D6100u    /* (out, matrix) in registers */
+#define MAT4_IDENTITY_VA        0x000D60A0u    /* (matrix) in a register */
+#define DRAW_ENTRY_CAPACITY     0x800u
+#define DRAW_ENTRY_SIZE         0x4Cu          /* sizeof PoolEntry (objects.c) */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x48];
+    uint32_t program;            /* +0x48  the commands new entries are drawn with */
+    uint8_t  unknown_0x4C[0x14];
+    uint32_t entries;            /* +0x60 */
+    uint8_t  unknown_0x64[0x1E];
+    uint16_t entry_count;        /* +0x82 */
+    uint8_t  unknown_0x84[0x0E];
+    uint8_t  view_serial;        /* +0x92  copied into each entry */
+} DrawQueue;                     /* its command buffer is a CommandBuffer at the same address */
+_Static_assert(offsetof(DrawQueue, program) == 0x48, "DrawQueue layout");
+_Static_assert(offsetof(DrawQueue, entries) == 0x60, "DrawQueue layout");
+_Static_assert(offsetof(DrawQueue, entry_count) == 0x82, "DrawQueue layout");
+_Static_assert(offsetof(DrawQueue, view_serial) == 0x92, "DrawQueue layout");
+
+/* D3DVIEWPORT8 */
+typedef struct { int32_t x, y, width, height; float min_z, max_z; } ScreenViewport;
+typedef struct { int32_t left, top, right, bottom; } ScreenRect;
+typedef struct { float x, y, z, w; } ShaderConstant;
+
+typedef struct {
+    uint32_t vtable;
+    float    left, top;                  /* +0x04  fractions of the screen */
+    float    width, height;              /* +0x0C */
+    float    scale_x, scale_y;           /* +0x14 */
+    uint8_t  unknown_0x1C[0x130 - 0x1C];
+    ScreenViewport screen_viewport;      /* +0x130  what was set before */
+    ScreenViewport viewport;             /* +0x148  the window's own */
+    ScreenRect     scissor;              /* +0x160 */
+    ShaderConstant viewport_scale;       /* +0x170  the vertex programs' constants for it */
+    ShaderConstant viewport_offset;      /* +0x180 */
+    ViewMat4       saved_view;           /* +0x190  the shared camera's */
+    ViewMat4       saved_projection;     /* +0x1D0 */
+} DrawView;
+_Static_assert(offsetof(DrawView, scale_y) == 0x18, "DrawView layout");
+_Static_assert(offsetof(DrawView, screen_viewport) == 0x130, "DrawView layout");
+_Static_assert(offsetof(DrawView, viewport) == 0x148, "DrawView layout");
+_Static_assert(offsetof(DrawView, scissor) == 0x160, "DrawView layout");
+_Static_assert(offsetof(DrawView, viewport_scale) == 0x170, "DrawView layout");
+_Static_assert(offsetof(DrawView, saved_view) == 0x190, "DrawView layout");
+_Static_assert(offsetof(DrawView, saved_projection) == 0x1D0, "DrawView layout");
+_Static_assert(sizeof(DrawView) == 0x210, "DrawView layout");
+
+static uint32_t draw_queue_va(void) { return GUEST_U32(DRAW_QUEUE_GLOBAL_VA); }
+
+/* float to integer towards zero, as cvttss2si answers it */
+static int32_t pixels_of(float f)
+{
+    return (f >= -2147483648.0f && f < 2147483648.0f) ? (int32_t)f : INT32_MIN;
+}
+
+/* 0x0019FE80: where a window lies on the screen, in pixels, and how large a unit is in it:
+ *   scale_x' = width' x scale_x x 8
+ *   scale_y' = ((screen width / screen height) x scale_y) x height' x 8
+ * Answers whether it reaches past the right or the bottom edge of the screen. */
+#define WINDOW_UNIT_SCALE_VA 0x002288F4u      /* 8.0f */
+
+typedef struct { int32_t *left, *top, *width, *height; float *scale_x, *scale_y; } WindowPixels;
+
+static bool window_pixels(const DrawView *window, const WindowPixels *out)
+{
+    const SharedCamera *screen = GUEST(const SharedCamera, shared_camera_va());
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA), unit = *GUEST(const float, WINDOW_UNIT_SCALE_VA);
+    const float screen_width = (float)screen->viewport_width, screen_height = (float)screen->viewport_height;
+    const bool past_edge = window->left + window->width > one || window->height + window->top > one;
+
+    *out->left = pixels_of(window->left * screen_width);
+    *out->top = pixels_of(window->top * screen_height);
+    *out->width = pixels_of(screen_width * window->width);
+    *out->height = pixels_of(window->height * screen_height);
+    *out->scale_x = ((float)*out->width * window->scale_x) * unit;
+    *out->scale_y = (((screen_width / screen_height) * window->scale_y) * (float)*out->height) * unit;
+    return past_edge;
+}
+
+/* thiscall, six out pointers; the answer in al, the rest of eax as it came */
+void view_glue_window_pixels(void)
+{
+    const WindowPixels out = {
+        GUEST(int32_t, guest_arg(0)), GUEST(int32_t, guest_arg(1)), GUEST(int32_t, guest_arg(2)),
+        GUEST(int32_t, guest_arg(3)), GUEST(float, guest_arg(4)), GUEST(float, guest_arg(5)),
+    };
+    const bool past_edge = window_pixels(GUEST(const DrawView, g_ecx), &out);
+    g_eax = (g_eax & ~0xFFu) | (past_edge ? 1u : 0u);
+    guest_return(24);
+}
+
+int view_writes_window_pixels(GuestRange *out, int max)
+{
+    int n = 0;
+    for (unsigned i = 0; i < 6; i++)
+        n = add_write_range(out, max, n, guest_arg(i), sizeof(uint32_t));
+    return n;
+}
+
+/* 0x001A02D0: the start of a 3D window: work out its rectangle, and when any of it is on the
+ * screen put the shared camera's view and projection aside and the window's in their place, and
+ * start the draw queue on a new program: viewport, scissor rectangle and the two viewport
+ * constants of the vertex programs. Everything queued until 0x001A0160 belongs to the window
+ * (the queue's view_serial tells them apart). */
+#define WINDOW_PIXELS_VA        0x0019FE80u
+#define D3D_GET_VIEWPORT_VA     0x001DA7F0u    /* (out): copies it from the device object */
+#define CAMERA_SET_VIEW_VA      0x001A0090u    /* thiscall (matrix): view and its inverse */
+#define COMMAND_VIEWPORT_VA     0x001A0110u    /* thiscall (viewport, depth range) */
+#define COMMAND_SCISSOR_VA      0x001A00C0u    /* thiscall (2, rectangle) */
+#define COMMAND_CONSTANT_VA     0x000E8640u    /* thiscall (register - 0x60, values, count) */
+#define CONSTANT_VIEWPORT_SCALE  0xFFFFFFA2u   /* register 2 */
+#define CONSTANT_VIEWPORT_OFFSET 0xFFFFFFA1u   /* register 1 */
+#define MINUS_TWO_VA            0x00230638u
+#define TWO_VA                  0x00226194u
+#define WINDOW_DEPTH_SCALE_VA   0x0023FFD0u    /* 1.010101 */
+#define WINDOW_DEPTH_OFFSET_VA  0x0023FFCCu    /* -1.010101 */
+
+/* the original's locals, at its own addresses */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    int32_t  height;                     /* +0x18 */
+    uint8_t  unknown_0x1C[0x10];
+    int32_t  width;                      /* +0x2C */
+    float    scale_x, scale_y;           /* +0x30 */
+    int32_t  top, left;                  /* +0x38 */
+    ViewMat4 view;                       /* +0x40 */
+    ViewMat4 projection;                 /* +0x80 */
+} WindowFrame;
+_Static_assert(offsetof(WindowFrame, width) == 0x2C, "WindowFrame layout");
+_Static_assert(offsetof(WindowFrame, left) == 0x3C, "WindowFrame layout");
+_Static_assert(offsetof(WindowFrame, projection) == 0x80, "WindowFrame layout");
+_Static_assert(sizeof(WindowFrame) == 0xC0, "WindowFrame layout");
+
+/* The part of the window on the screen. A window past the left or top edge is moved in but
+ * keeps its full size (kept): only the right and bottom edges cut it. */
+static bool window_on_screen(const WindowFrame *f, ScreenViewport *part)
+{
+    const SharedCamera *screen = GUEST(const SharedCamera, shared_camera_va());
+
+    if (f->left + f->width <= 0 || f->left >= screen->viewport_width
+        || f->height + f->top <= 0 || f->top >= screen->viewport_height)
+        return false;
+    part->x = f->left < 0 ? 0 : f->left;
+    part->y = f->top < 0 ? 0 : f->top;
+    part->width = f->left + f->width > screen->viewport_width ? screen->viewport_width - f->left : f->width;
+    part->height = f->top + f->height > screen->viewport_height ? screen->viewport_height - f->top : f->height;
+    return true;
+}
+
+/* A point p of the window's own space (y towards the viewer, z up) has clip position
+ *   x = -2 scale_x / width p.x,  y = 2 scale_y / height p.z,
+ *   z = -1.0101 p.y - 1.0101,  w = 1 - p.y */
+static void window_camera_set(uint32_t frame_va)
+{
+    const uint32_t view_va = frame_va + (uint32_t)offsetof(WindowFrame, view);
+    const uint32_t projection_va = frame_va + (uint32_t)offsetof(WindowFrame, projection);
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    WindowFrame *f = GUEST(WindowFrame, frame_va);
+
+    guest_thiscall(MAT4_IDENTITY_VA, view_va, 0, NULL);
+    f->view.m[1][1] = 0.0f;
+    f->view.m[2][2] = 0.0f;
+    f->view.m[0][0] = one;
+    f->view.m[2][1] = one;
+    f->view.m[1][2] = *GUEST(const float, GAME_FLOAT_MINUS_1_VA);
+    guest_thiscall(CAMERA_SET_VIEW_VA, shared_camera_va(), 1, &view_va);
+    guest_thiscall(MAT4_IDENTITY_VA, projection_va, 0, NULL);
+    f->projection.m[0][0] = (f->scale_x * *GUEST(const float, MINUS_TWO_VA)) / (float)f->width;
+    f->projection.m[1][1] = (f->scale_y * *GUEST(const float, TWO_VA)) / (float)f->height;
+    f->projection.m[2][2] = *GUEST(const float, WINDOW_DEPTH_SCALE_VA);
+    f->projection.m[3][2] = *GUEST(const float, WINDOW_DEPTH_OFFSET_VA);
+    f->projection.m[2][3] = one;
+    guest_call(MAT4_COPY_VA, GUEST_U32(CAMERA_GLOBAL_COPY_VA) + (uint32_t)offsetof(SharedCamera, projection),
+               projection_va, 0, NULL);
+}
+
+static void window_commands_queue(uint32_t window_va)
+{
+    static const uint32_t no_arguments[6] = { 0 };
+    const uint32_t viewport_va = window_va + (uint32_t)offsetof(DrawView, viewport);
+    const uint32_t scissor_va = window_va + (uint32_t)offsetof(DrawView, scissor);
+    const uint32_t scale_va = window_va + (uint32_t)offsetof(DrawView, viewport_scale);
+    const uint32_t offset_va = window_va + (uint32_t)offsetof(DrawView, viewport_offset);
+    const ScreenViewport *part = GUEST(const ScreenViewport, viewport_va);
+    CommandBuffer *commands = GUEST(CommandBuffer, draw_queue_va());
+    const uint32_t program = commands->words + commands->used * (uint32_t)sizeof(uint32_t);
+    const uint32_t viewport[2] = { viewport_va, 0x49800000u };       /* 1048576.0f */
+    const uint32_t scissor[2] = { 2, scissor_va };
+    const uint32_t scale[3] = { CONSTANT_VIEWPORT_SCALE, scale_va, 1 };
+    const uint32_t offset[3] = { CONSTANT_VIEWPORT_OFFSET, offset_va, 1 };
+
+    guest_thiscall(COMMAND_VIEWPORT_VA, draw_queue_va(), 2, viewport);
+    *GUEST(ScreenRect, scissor_va) = (ScreenRect){ part->x, part->y, part->width + part->x, part->height + part->y };
+    guest_thiscall(COMMAND_SCISSOR_VA, draw_queue_va(), 2, scissor);
+    guest_thiscall(COMMAND_CONSTANT_VA, draw_queue_va(), 3, scale);
+    guest_thiscall(COMMAND_CONSTANT_VA, draw_queue_va(), 3, offset);
+    commands = GUEST(CommandBuffer, draw_queue_va());
+    GUEST(uint32_t, commands->words)[commands->used] = COMMAND_TAG_END;
+    commands->used++;
+    GUEST(DrawQueue, draw_queue_va())->view_serial++;
+    GUEST(DrawQueue, draw_queue_va())->program = program;
+    guest_thiscall(ENTRY_POOL_ADD_VA, draw_queue_va(), 6, no_arguments);
+}
+
+static void window_view_begin(uint32_t window_va, uint32_t frame_va)
+{
+    const uint32_t saved_va = window_va + (uint32_t)offsetof(DrawView, screen_viewport);
+    const uint32_t outs[6] = {
+        frame_va + (uint32_t)offsetof(WindowFrame, left), frame_va + (uint32_t)offsetof(WindowFrame, top),
+        frame_va + (uint32_t)offsetof(WindowFrame, width), frame_va + (uint32_t)offsetof(WindowFrame, height),
+        frame_va + (uint32_t)offsetof(WindowFrame, scale_x), frame_va + (uint32_t)offsetof(WindowFrame, scale_y),
+    };
+    const WindowFrame *f = GUEST(const WindowFrame, frame_va);
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    DrawView *window = GUEST(DrawView, window_va);
+    float half_width, half_height;
+    ScreenViewport part;
+
+    guest_thiscall(D3D_GET_VIEWPORT_VA, saved_va, 1, &saved_va);
+    guest_thiscall(WINDOW_PIXELS_VA, window_va, 6, outs);
+    if (!window_on_screen(f, &part))
+        return;
+    half_width = (float)f->width * half;
+    half_height = (float)f->height * half;
+    window->viewport_scale = (ShaderConstant){ half_width, 0.0f - half_height, *GUEST(const float, COMMAND_VALUE_VA), 0.0f };
+    window->viewport_offset = (ShaderConstant){ ((float)f->left + half_width) + half,
+                                                ((float)f->top + half_height) + half, 0.0f, 0.0f };
+    guest_call(MAT4_COPY_VA, window_va + (uint32_t)offsetof(DrawView, saved_view),
+               shared_camera_va() + (uint32_t)offsetof(SharedCamera, view), 0, NULL);
+    guest_call(MAT4_COPY_VA, window_va + (uint32_t)offsetof(DrawView, saved_projection),
+               shared_camera_va() + (uint32_t)offsetof(SharedCamera, projection), 0, NULL);
+    window_camera_set(frame_va);
+    part.min_z = 0.0f;
+    part.max_z = *GUEST(const float, GAME_FLOAT_1_VA);
+    window->viewport = part;
+    window_commands_queue(window_va);
+}
+
+/* thiscall, no arguments; the original aligns its frame to 16 */
+void view_glue_window_view_begin(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(WindowFrame);
+    g_esp = frame;
+    window_view_begin(g_ecx, frame);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The window from its saved viewport on, the camera's three matrices, the queue's fields, the
+ * fifteen command words, and the entry 0x000E7000 fills (none when the pool is full). A window
+ * off the screen writes the saved viewport only. */
+#define WINDOW_COMMAND_WORDS 15u
+
+int view_writes_window_view_begin(GuestRange *out, int max)
+{
+    const uint32_t queue_va = draw_queue_va();
+    const DrawQueue *queue = GUEST(const DrawQueue, queue_va);
+    const CommandBuffer *commands = GUEST(const CommandBuffer, queue_va);
+
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(DrawView, screen_viewport),
+                            (uint32_t)(sizeof(DrawView) - offsetof(DrawView, screen_viewport)));
+    n = add_write_range(out, max, n, shared_camera_va() + (uint32_t)offsetof(SharedCamera, projection), 3u * sizeof(ViewMat4));
+    n = add_write_range(out, max, n, queue_va + (uint32_t)offsetof(DrawQueue, view_serial), sizeof(uint8_t));
+    n = add_write_range(out, max, n, queue_va + (uint32_t)offsetof(DrawQueue, program), sizeof(uint32_t));
+    n = add_write_range(out, max, n, queue_va + (uint32_t)offsetof(DrawQueue, entry_count), sizeof(uint16_t));
+    n = add_write_range(out, max, n, queue_va + (uint32_t)offsetof(CommandBuffer, used), sizeof(uint32_t));
+    n = add_write_range(out, max, n, commands->words + commands->used * (uint32_t)sizeof(uint32_t),
+                        WINDOW_COMMAND_WORDS * (uint32_t)sizeof(uint32_t));
+    if (queue->entry_count < DRAW_ENTRY_CAPACITY)
+        n = add_write_range(out, max, n, queue->entries + queue->entry_count * DRAW_ENTRY_SIZE, DRAW_ENTRY_SIZE);
+    return n;
+}
+
+/* ------------------------------------------- drawables that face the camera */
+
+#define VEC3_CROSS_VA           0x000D5070u  /* registers: out, a; (b): out = a x b */
+#define VEC3_NORMALIZE_VA       0x000D5010u  /* thiscall in place */
+#define VEC3_SCALE_BY_VA        0x000D4A90u  /* thiscall in place; (float) */
+#define FACING_SAVED_REGISTERS  16u          /* the original's four pushes: its whole frame */
+
+/* The flags at +0x18 of a drawable that say which axis of the camera's frame it keeps. With none
+ * of them it faces the camera squarely. (0x40, tested by the caller, says that it turns at all.) */
+enum {
+    FACING_KEEP_X = 0x0080,
+    FACING_KEEP_Z_AS_Y = 0x0100,             /* its z axis is the frame's y */
+    FACING_KEEP_Y_AS_Z = 0x0200,             /* its y axis is the frame's z */
+};
+
+typedef struct FacingDrawable {
+    uint8_t unread_0x00[0x18];
+    uint16_t facing;             /* +0x18 */
+} FacingDrawable;
+
+/* What is being drawn: its matrix from object to view space, and its node. */
+typedef struct DrawItem {
+    ViewMat4 object_to_view;     /* +0x00: m[3] is its place, seen from the eye */
+    uint8_t unread_0x40[0x4C];
+    uint32_t node;               /* +0x8C: a node, whose size is at +0x34 */
+} DrawItem;
+
+typedef struct SizedNode {
+    uint8_t unread_0x00[0x34];
+    float size;                  /* +0x34 */
+} SizedNode;
+
+_Static_assert(offsetof(FacingDrawable, facing) == 0x18, "facing flags");
+_Static_assert(offsetof(DrawItem, node) == 0x8C, "item node");
+_Static_assert(offsetof(SizedNode, size) == 0x34, "node size");
+
+static uint32_t facing_float_bits(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    return bits;
+}
+
+static void axis_cross(uint32_t out_va, uint32_t a_va, uint32_t b_va)
+{
+    guest_call(VEC3_CROSS_VA, out_va, a_va, 1, &b_va);
+}
+
+static void axis_normalize(uint32_t axis_va)
+{
+    guest_thiscall(VEC3_NORMALIZE_VA, axis_va, 0, NULL);
+}
+
+static void axis_scale(uint32_t axis_va, float factor)
+{
+    const uint32_t bits = facing_float_bits(factor);
+    guest_thiscall(VEC3_SCALE_BY_VA, axis_va, 1, &bits);
+}
+
+static void axis_copy(float to[4], const float from[4])
+{
+    memcpy(to, from, sizeof(ViewVec3));
+}
+
+/* The last column and the last row: only the item's place is taken over. */
+static void facing_place(ViewMat4 *out, const DrawItem *item)
+{
+    out->m[2][3] = 0.0f;
+    out->m[1][3] = 0.0f;
+    out->m[0][3] = 0.0f;
+    out->m[3][3] = *GUEST(const float, GAME_FLOAT_1_VA);
+    for (int i = 0; i < 3; i++)
+        out->m[3][i] = item->object_to_view.m[3][i];
+}
+
+/* The unit axis square to the kept one and to the direction from the eye. */
+static void face_about(uint32_t place_va, uint32_t kept_va, uint32_t square_va)
+{
+    axis_cross(square_va, place_va, kept_va);
+    axis_normalize(square_va);
+}
+
+/* Give both axes the length `size`; `square` is of unit length already. */
+static void finish_axes(uint32_t square_va, uint32_t third_va, float size)
+{
+    axis_scale(square_va, size);
+    axis_normalize(third_va);
+    axis_scale(third_va, size);
+}
+
+/* 0x000EF3B0: the matrix, in the space of `frame` (the caller passes the view matrix, and again
+ * the camera node's inverse), that turns a flat drawable towards the eye. The eye is that space's
+ * origin, so the item's place in it is also the direction from the eye. One axis is kept from the
+ * frame at its own length; the other two are made square to it and to that direction, and are as
+ * long as the node's size. */
+static void facing_matrix(const FacingDrawable *drawable, const DrawItem *item, uint32_t out_va,
+                          const ViewMat4 *frame, uint32_t frame_va, float *size_slot)
+{
+    const uint32_t x_va = out_va + (uint32_t)offsetof(ViewMat4, m[0]);
+    const uint32_t y_va = out_va + (uint32_t)offsetof(ViewMat4, m[1]);
+    const uint32_t z_va = out_va + (uint32_t)offsetof(ViewMat4, m[2]);
+    const uint32_t place_va = out_va + (uint32_t)offsetof(ViewMat4, m[3]);
+    const float size = GUEST(const SizedNode, item->node)->size;
+    ViewMat4 *out = GUEST(ViewMat4, out_va);
+    uint16_t facing;
+
+    *size_slot = size;                       /* the original keeps it in its own second argument */
+    facing_place(out, item);
+    facing = drawable->facing;
+
+    if (facing & FACING_KEEP_X) {
+        axis_copy(out->m[0], frame->m[0]);
+        face_about(place_va, x_va, y_va);
+        axis_cross(z_va, x_va, y_va);
+        finish_axes(y_va, z_va, size);
+    } else if (facing & FACING_KEEP_Z_AS_Y) {
+        axis_copy(out->m[2], frame->m[1]);
+        face_about(place_va, z_va, x_va);
+        axis_cross(y_va, z_va, x_va);
+        finish_axes(x_va, y_va, size);
+    } else if (facing & FACING_KEEP_Y_AS_Z) {
+        axis_copy(out->m[1], frame->m[2]);
+        face_about(place_va, y_va, x_va);
+        axis_cross(z_va, x_va, y_va);
+        finish_axes(x_va, z_va, size);
+    } else {
+        axis_copy(out->m[2], out->m[3]);
+        axis_normalize(z_va);
+        axis_scale(z_va, 0.0f - size);
+        axis_cross(x_va, frame_va + (uint32_t)offsetof(ViewMat4, m[2]), z_va);
+        axis_normalize(x_va);
+        axis_cross(y_va, z_va, x_va);
+        axis_scale(x_va, size);
+    }
+}
+
+/* thiscall (item, out, frame); the caller reads no result */
+void view_glue_facing_matrix(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t item = guest_arg(0), out = guest_arg(1), frame = guest_arg(2);
+    float *size_slot = GUEST(float, entry + 8u);
+    g_esp = entry - FACING_SAVED_REGISTERS;
+    facing_matrix(GUEST(const FacingDrawable, g_ecx), GUEST(const DrawItem, item), out,
+                  GUEST(const ViewMat4, frame), frame, size_slot);
+    g_esp = entry;
+    guest_return(12);
+}
+
+int view_writes_facing_matrix(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(1), sizeof(ViewMat4));
+}
+
+/* 0x001A0160: the end of a 3D window inside the interface: put the main camera back. The
+ * window's start (0x001A02D0) saved the camera's view matrix at +0x190 and projection at
+ * +0x1D0. The draw queue gets a two-command program (the full viewport saved at +0x130, with
+ * 1048576.0, then an end word) and one entry added while that program is its current one; then
+ * the camera takes back its view, the view's inverse is worked out again, and it takes back its
+ * projection. Returns the address the last copy went to. */
+#define MAT4_INVERSE_RIGID_VA   0x000D69B0u    /* (out, matrix) in registers */
+
+static uint32_t window_view_end(uint32_t view_va)
+{
+    static const uint32_t no_arguments[6] = { 0 };
+    CommandBuffer *commands;
+    uint32_t program, camera, to;
+
+    GUEST(DrawQueue, draw_queue_va())->view_serial++;
+    commands = GUEST(CommandBuffer, draw_queue_va());
+    program = commands->words + commands->used * (uint32_t)sizeof(uint32_t);
+    command_append(commands, COMMAND_TAG_571FF221, view_va + (uint32_t)offsetof(DrawView, screen_viewport),
+                   GUEST_U32(COMMAND_VALUE_VA));
+    commands = GUEST(CommandBuffer, draw_queue_va());
+    GUEST(uint32_t, commands->words)[commands->used] = COMMAND_TAG_END;
+    commands->used++;
+
+    GUEST(DrawQueue, draw_queue_va())->program = program;
+    guest_thiscall(ENTRY_POOL_ADD_VA, draw_queue_va(), 6, no_arguments);
+    GUEST(DrawQueue, draw_queue_va())->program = 0;
+
+    camera = GUEST_U32(CAMERA_GLOBAL_VA);
+    to = camera + (uint32_t)offsetof(SharedCamera, view);
+    guest_call(MAT4_COPY_VA, to, view_va + (uint32_t)offsetof(DrawView, saved_view), 0, NULL);
+    guest_call(MAT4_INVERSE_RIGID_VA, camera + (uint32_t)offsetof(SharedCamera, inverse_view), to, 0, NULL);
+    camera = GUEST_U32(CAMERA_GLOBAL_VA);
+    return guest_call(MAT4_COPY_VA, camera + (uint32_t)offsetof(SharedCamera, projection),
+                      view_va + (uint32_t)offsetof(DrawView, saved_projection), 0, NULL);
+}
+
+/* thiscall; ends in a jump to the last copy, a plain ret; eax = that copy's result */
+void view_glue_window_view_end(void)
+{
+    g_eax = window_view_end(g_ecx);
+    guest_return(0);
+}
+
+/* The queue's fields, four command words, the entry 0x000E7000 fills (none when the pool
+ * is full: 0x000E9ED0 writes its entry only) and the camera's three matrices. */
+int view_writes_window_view_end(GuestRange *out, int max)
+{
+    const uint32_t queue_va = draw_queue_va(), camera = GUEST_U32(CAMERA_GLOBAL_VA);
+    const DrawQueue *queue = GUEST(const DrawQueue, queue_va);
+    const CommandBuffer *commands = GUEST(const CommandBuffer, queue_va);
+
+    int n = add_write_range(out, max, 0, queue_va + (uint32_t)offsetof(DrawQueue, view_serial), sizeof(uint8_t));
+    n = add_write_range(out, max, n, queue_va + (uint32_t)offsetof(DrawQueue, program), sizeof(uint32_t));
+    n = add_write_range(out, max, n, queue_va + (uint32_t)offsetof(DrawQueue, entry_count), sizeof(uint16_t));
+    n = add_write_range(out, max, n, queue_va + (uint32_t)offsetof(CommandBuffer, used), sizeof(uint32_t));
+    n = add_write_range(out, max, n, commands->words + commands->used * (uint32_t)sizeof(uint32_t),
+                        sizeof(CommandRecord) + sizeof(uint32_t));
+    if (queue->entry_count < DRAW_ENTRY_CAPACITY)
+        n = add_write_range(out, max, n, queue->entries + queue->entry_count * DRAW_ENTRY_SIZE, DRAW_ENTRY_SIZE);
+    return add_write_range(out, max, n, camera + (uint32_t)offsetof(SharedCamera, projection),
+                           3u * sizeof(ViewMat4));
 }

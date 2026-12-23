@@ -91,6 +91,246 @@ int handles_writes_owner_set_ready_value(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(HandleOwner, state), sizeof(uint32_t));
 }
 
+/* ---- the same "all ready" question asked of everything a drawable uses ----
+ * Each of the three routines below puts the value to a set of handle owners through
+ * owner_set_ready_value (0x000E6020) and stops at the first that is not ready. They differ
+ * in where the owners are found. */
+#define OWNER_SET_READY_VALUE_VA 0x000E6020u
+
+/* one owner's answer; *result is the whole result register the routine left */
+static bool owner_ready(uint32_t owner, uint32_t value, uint32_t *result)
+{
+    *result = guest_thiscall(OWNER_SET_READY_VALUE_VA, owner, 1, &value);
+    return (uint8_t)*result != 0;
+}
+
+/* Declare an owner's state word, once however often the owner is used. An entry with no
+ * owner is left out: the original would fault on reaching it. */
+static int owner_state_range(GuestRange *out, int max, int n, uint32_t owner)
+{
+    const uint32_t va = owner + (uint32_t)offsetof(HandleOwner, state);
+    if (!owner)
+        return n;
+    for (int k = 0; k < n; k++)
+        if (out[k].va == va)
+            return n;
+    return add_write_range(out, max, n, va, sizeof(uint32_t));
+}
+
+/* 0x000F0580: the owners are a list the object keeps, and the object has a state word of
+ * its own that works like an owner's: the value asked for in the low 31 bits, the answer
+ * in the top bit, and the owners are only asked when the value has changed. */
+typedef struct {
+    uint8_t  unknown_0x00[0x24];
+    uint32_t owners;             /* +0x24  HandleOwner *[owner_count] */
+    int32_t  owner_count;        /* +0x28 */
+    uint8_t  unknown_0x2C[4];
+    uint32_t state;              /* +0x30 */
+} OwnerList;
+_Static_assert(offsetof(OwnerList, owners) == 0x24, "OwnerList layout");
+_Static_assert(offsetof(OwnerList, state) == 0x30, "OwnerList layout");
+
+/* *changed: the value was replaced and the owners were asked */
+static bool owner_list_set_ready_value(OwnerList *list, uint32_t value, bool *changed)
+{
+    uint32_t unused;
+
+    *changed = (list->state & VALUE_MASK) != value;
+    if (!*changed)
+        return (list->state & READY_BIT) != 0;
+    list->state = (list->state & READY_BIT) | (value & VALUE_MASK);
+    for (int32_t i = 0; i < list->owner_count; i++)
+        if (!owner_ready(GUEST(const uint32_t, list->owners)[i], value, &unused)) {
+            list->state &= VALUE_MASK;
+            return false;
+        }
+    list->state |= READY_BIT;
+    return true;
+}
+
+/* thiscall, two arguments, the first unused; ret 8. After a change only al is the answer:
+ * the rest of eax is the state word. */
+void handles_glue_owner_list_set_ready_value(void)
+{
+    const OwnerList *list = GUEST(const OwnerList, g_ecx);
+    bool changed;
+    const bool ready = owner_list_set_ready_value(GUEST(OwnerList, g_ecx), guest_arg(1), &changed);
+    g_eax = (changed ? list->state & ~0xFFu : 0u) | (ready ? 1u : 0u);
+    guest_return(8);
+}
+
+int handles_writes_owner_list_set_ready_value(GuestRange *out, int max)
+{
+    const OwnerList *list = GUEST(const OwnerList, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(OwnerList, state), sizeof(uint32_t));
+    if ((list->state & VALUE_MASK) == guest_arg(1))
+        return n;
+    for (int32_t i = 0; i < list->owner_count && n >= 0; i++)
+        n = owner_state_range(out, max, n, GUEST(const uint32_t, list->owners)[i]);
+    return n;
+}
+
+/* 0x000F0D10: the owners are those of the 0x8E-byte blocks in every part of a mesh: each
+ * block names its owner by index into the table of the object the first argument points
+ * to. No parts at all answers no; parts without blocks answer yes. The original keeps the
+ * running byte offset of the part in the first argument's slot (kept). */
+#pragma pack(push, 2)
+typedef struct {
+    uint8_t unknown_0x00[0x8C];
+    int16_t owner_index;         /* +0x8C */
+} MeshBlock;
+#pragma pack(pop)
+typedef struct {
+    uint8_t  unknown_0x00[0x1A];
+    int16_t  block_count;        /* +0x1A */
+    uint32_t blocks;             /* +0x1C  MeshBlock[block_count] */
+} MeshPart;
+typedef struct {
+    uint8_t  unknown_0x00[0x24];
+    uint32_t parts;              /* +0x24  MeshPart[part_count] */
+    int32_t  part_count;         /* +0x28 */
+} BlockMesh;
+typedef struct { uint8_t unknown_0x00[0x84]; uint32_t owners; } MeshSkin;   /* +0x84  HandleOwner *[] */
+_Static_assert(sizeof(MeshBlock) == 0x8E, "MeshBlock size");
+_Static_assert(sizeof(MeshPart) == 0x20, "MeshPart size");
+_Static_assert(offsetof(MeshPart, block_count) == 0x1A, "MeshPart layout");
+_Static_assert(offsetof(BlockMesh, parts) == 0x24, "BlockMesh layout");
+_Static_assert(offsetof(MeshSkin, owners) == 0x84, "MeshSkin layout");
+
+/* *result is what the original has in the result register, its low byte aside */
+static bool mesh_owners_ready(const BlockMesh *mesh, const uint32_t *skin_ref, uint32_t value,
+                              uint32_t *part_offset, uint32_t *result)
+{
+    int32_t visited = 0;
+
+    *result = 0;
+    if (!mesh->parts)
+        return false;
+    const MeshSkin *skin = GUEST(const MeshSkin, *skin_ref);
+    for (; visited < mesh->part_count; visited++) {
+        const MeshPart *part = &GUEST(const MeshPart, mesh->parts)[visited];
+        const MeshBlock *block = GUEST(const MeshBlock, part->blocks);
+        *part_offset = (uint32_t)visited * (uint32_t)sizeof(MeshPart);
+        for (int32_t b = 0; b < part->block_count; b++, block++)
+            if (!owner_ready(GUEST(const uint32_t, skin->owners)[block->owner_index], value, result))
+                return false;
+        *part_offset += (uint32_t)sizeof(MeshPart);
+    }
+    *result = (uint32_t)visited;
+    return true;
+}
+
+/* thiscall, (skin pointer by pointer, value); ret 8; reached through a vtable only, so all
+ * of eax is kept */
+void handles_glue_mesh_owners_ready(void)
+{
+    uint32_t result;
+    const bool ready = mesh_owners_ready(GUEST(const BlockMesh, g_ecx), GUEST(const uint32_t, guest_arg(0)), guest_arg(1),
+                                         GUEST(uint32_t, g_esp + 4u), &result);
+    g_eax = (result & ~0xFFu) | (ready ? 1u : 0u);
+    guest_return(8);
+}
+
+int handles_writes_mesh_owners_ready(GuestRange *out, int max)
+{
+    const BlockMesh *mesh = GUEST(const BlockMesh, g_ecx);
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+    if (!mesh->parts || mesh->part_count <= 0)
+        return n;
+    const uint32_t *owners = GUEST(const uint32_t, GUEST(const MeshSkin, GUEST_U32(guest_arg(0)))->owners);
+    for (int32_t p = 0; p < mesh->part_count; p++) {
+        const MeshPart *part = &GUEST(const MeshPart, mesh->parts)[p];
+        for (int32_t b = 0; b < part->block_count && n >= 0; b++)
+            n = owner_state_range(out, max, n, owners[GUEST(const MeshBlock, part->blocks)[b].owner_index]);
+    }
+    return n;
+}
+
+/* 0x000E6E20: the same over 12-byte blocks, with the table of owners chosen first: the
+ * caller's own table, else that of the model the caller names, else the object's. The
+ * original keeps the chosen table in the first argument's slot (kept). */
+typedef struct {
+    uint8_t unknown_0x00[8];
+    int16_t owner_index;         /* +0x08 */
+    uint8_t unknown_0x0A[2];
+} PatchBlock;
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    int16_t  block_count;        /* +0x18 */
+    uint8_t  unknown_0x1A[2];
+    uint32_t blocks;             /* +0x1C  PatchBlock[block_count] */
+} PatchPart;
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t owners;             /* +0x3C  HandleOwner *[] */
+    uint8_t  unknown_0x40[0x0C];
+    uint32_t parts;              /* +0x4C  PatchPart[part_count] */
+    int32_t  part_count;         /* +0x50 */
+} PatchMesh;
+typedef struct { uint8_t unknown_0x00[0x40]; uint32_t owners; } OwnerModel;  /* +0x40 */
+typedef struct { uint32_t model, owners; } OwnerSource;                      /* either may be 0 */
+_Static_assert(sizeof(PatchBlock) == 0x0C, "PatchBlock size");
+_Static_assert(sizeof(PatchPart) == 0x20, "PatchPart size");
+_Static_assert(offsetof(PatchMesh, owners) == 0x3C, "PatchMesh layout");
+_Static_assert(offsetof(PatchMesh, parts) == 0x4C, "PatchMesh layout");
+_Static_assert(offsetof(OwnerModel, owners) == 0x40, "OwnerModel layout");
+
+static uint32_t patch_owner_table(const PatchMesh *mesh, const OwnerSource *source)
+{
+    if (source->owners)
+        return source->owners;
+    return source->model ? GUEST(const OwnerModel, source->model)->owners : mesh->owners;
+}
+
+/* *result is what the original has in the result register, its low byte aside */
+static bool patch_owners_ready(const PatchMesh *mesh, const OwnerSource *source, uint32_t value,
+                               uint32_t *chosen_table, uint32_t *result)
+{
+    uint32_t parts = mesh->parts;
+
+    *result = parts;
+    if (!parts)
+        return false;
+    *chosen_table = patch_owner_table(mesh, source);
+    const uint32_t *owners = GUEST(const uint32_t, *chosen_table);
+    for (int32_t p = 0; p < mesh->part_count; p++) {
+        const PatchBlock *block = GUEST(const PatchBlock, GUEST(const PatchPart, parts)[p].blocks);
+        for (int32_t b = 0; b < GUEST(const PatchPart, parts)[p].block_count; b++, block++) {
+            if (!owner_ready(owners[block->owner_index], value, result))
+                return false;
+            parts = mesh->parts;         /* read again after each owner */
+        }
+    }
+    *result = parts;
+    return true;
+}
+
+/* thiscall, (source by pointer, value); ret 8; reached through a vtable only, so all of
+ * eax is kept */
+void handles_glue_patch_owners_ready(void)
+{
+    uint32_t result;
+    const bool ready = patch_owners_ready(GUEST(const PatchMesh, g_ecx), GUEST(const OwnerSource, guest_arg(0)),
+                                          guest_arg(1), GUEST(uint32_t, g_esp + 4u), &result);
+    g_eax = (result & ~0xFFu) | (ready ? 1u : 0u);
+    guest_return(8);
+}
+
+int handles_writes_patch_owners_ready(GuestRange *out, int max)
+{
+    const PatchMesh *mesh = GUEST(const PatchMesh, g_ecx);
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+    if (!mesh->parts || mesh->part_count <= 0)
+        return n;
+    const uint32_t *owners = GUEST(const uint32_t, patch_owner_table(mesh, GUEST(const OwnerSource, guest_arg(0))));
+    for (int32_t p = 0; p < mesh->part_count; p++) {
+        const PatchPart *part = &GUEST(const PatchPart, mesh->parts)[p];
+        for (int32_t b = 0; b < part->block_count && n >= 0; b++)
+            n = owner_state_range(out, max, n, owners[GUEST(const PatchBlock, part->blocks)[b].owner_index]);
+    }
+    return n;
+}
+
 
 /* 0x000E6410: count one more use of the handle in cx (bit 14 ignored); a
  * negative handle does nothing. */
@@ -398,6 +638,66 @@ int handles_writes_handle_owner_set_handle(GuestRange *out, int max)
         n = add_write_range(out, max, n, add_at, 4u);
     }
     return add_write_range(out, max, n, slot_at, 4u);
+}
+
+/* 0x000E5F30: make a render state a copy of another. Its four handles are shared, so each
+ * gets one more use (0x000E6410) and is stored sign-extended; the copy's flags gain the
+ * bit that marks it as one. Returns the copy. The fields' meanings are not known; what
+ * follows the flags is the caller's to fill. The argument slot ends 0: the original
+ * counts the handles down in it (kept). */
+#define COPY48_VA         0x000D78B0u      /* (out, from) in registers */
+#define STATE_HANDLES     4
+#define STATE_FLAG_COPY   0x00200000u
+
+typedef struct {
+    uint32_t words_0x00[8];      /* +0x00 */
+    uint32_t matrix[12];         /* +0x20  a 3x4 matrix */
+    uint32_t words_0x50[7];      /* +0x50 */
+    int32_t  handles[STATE_HANDLES];   /* +0x6C */
+    uint32_t flags;              /* +0x7C */
+} SharedState;
+_Static_assert(offsetof(SharedState, words_0x50) == 0x50, "SharedState layout");
+_Static_assert(offsetof(SharedState, handles) == 0x6C, "SharedState layout");
+_Static_assert(offsetof(SharedState, flags) == 0x7C, "SharedState layout");
+
+static uint32_t shared_state_copy(uint32_t to_va, uint32_t from_va)
+{
+    SharedState *to = GUEST(SharedState, to_va);
+    const SharedState *from = GUEST(const SharedState, from_va);
+
+    memcpy(to->words_0x00, from->words_0x00, sizeof to->words_0x00);
+    memcpy(to->words_0x50, from->words_0x50, sizeof to->words_0x50);
+    guest_call(COPY48_VA, to_va + (uint32_t)offsetof(SharedState, matrix),
+               from_va + (uint32_t)offsetof(SharedState, matrix), 0, NULL);
+    for (int i = 0; i < STATE_HANDLES; i++) {
+        const uint32_t handle = (uint32_t)from->handles[i] & 0xFFFFu;
+        to->handles[i] = (int16_t)guest_thiscall(HANDLE_ADD_USE_VA, handle, 0, NULL);
+    }
+    to->flags = from->flags | STATE_FLAG_COPY;
+    return to_va;
+}
+
+/* thiscall, (from); ret 4; eax = the copy */
+void handles_glue_shared_state_copy(void)
+{
+    const uint32_t to = g_ecx;
+    g_eax = shared_state_copy(to, guest_arg(0));
+    GUEST_U32(g_esp + 4u) = 0;
+    guest_return(4);
+}
+
+/* the copy, the argument slot, and the use count of each handle there is */
+int handles_writes_shared_state_copy(GuestRange *out, int max)
+{
+    const SharedState *from = GUEST(const SharedState, guest_arg(0));
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(SharedState));
+    n = add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+    for (int i = 0; i < STATE_HANDLES; i++) {
+        const int32_t handle = (int16_t)from->handles[i];
+        if (handle >= 0)
+            n = add_write_range(out, max, n, HANDLE_TABLE_VA + 20u * (uint32_t)(handle & ~0x4000), sizeof(uint32_t));
+    }
+    return n;
 }
 
 /* 0x000E6430 releases one use of the handle in the low half of cx. An issued

@@ -287,6 +287,7 @@ void sub_0011A390(void); void lists_glue_chain_release_all(void); int lists_writ
 void sub_000FC120(void); void containers_glue_ease_blend_step(void); int containers_writes_ease_blend_step(GuestRange *, int);
 void sub_00092A40(void); void rng_glue_spread_list_fill(void); int rng_writes_spread_list_fill(GuestRange *, int);
 void sub_000951B0(void); void containers_glue_timed_list_age(void); int containers_writes_timed_list_age(GuestRange *, int);
+void sub_0003C2F0(void); void lists_glue_id_timer_list_age(void); int lists_writes_id_timer_list_age(GuestRange *, int);
 void sub_000C82D0(void); void geometry_glue_mat3_transform3_transposed(void);
 void sub_000C8380(void); void geometry_glue_mat3_change_frame(void);
 void sub_0006F340(void); void small_glue_stored_float_compare(void);
@@ -295,6 +296,7 @@ void sub_000B7370(void); void nodes_glue_construct_extent_node(void);
 void sub_001A16F0(void); void containers_glue_keyed_span(void); int containers_writes_arg0_slot(GuestRange *, int);
 void sub_001A1740(void); void containers_glue_wide_keyed_span(void);
 void sub_001A1790(void); void containers_glue_key_list_span(void);
+void sub_00101530(void); void containers_glue_text_label_place(void); int containers_writes_text_label_place(GuestRange *, int);
 void sub_0007DDD0(void); void small_glue_body_field_78(void);
 void sub_00081840(void); void small_glue_body_height(void);
 void sub_00132140(void); void small_glue_global_286884_field_10(void);
@@ -302,6 +304,7 @@ void sub_0007E0D0(void); void small_glue_const_22c87c(void);
 void sub_00111AA0(void); void small_glue_inner_field_bc(void);
 void sub_00109D30(void); void small_glue_first_entry_float_or_one(void);
 void sub_00119470(void); void matrix_glue_point_in_matrix_cube(void);
+void sub_0006F690(void); void matrix_glue_area_filter_accepts(void);
 void sub_00065E70(void); void matrix_glue_point_outside_volumes(void);
 void sub_000B8870(void); void matrix_glue_quat_from_rotation_matrix(void); int matrix_writes_quat_from_rotation_matrix(GuestRange *, int);
 void sub_00081800(void);
@@ -434,9 +437,12 @@ void sub_000D2DB0(void); void small_glue_stepped_meter_advance(void); int small_
 void sub_00163A20(void); void small_glue_sphere_set_bounds(void); int small_writes_sphere_set_bounds(GuestRange *, int);
 void sub_0007E2A0(void); void small_glue_set_field_338(void); int small_writes_set_field_338(GuestRange *, int);
 void sub_000CDB80(void); void vecmath_glue_point_track_sample(void); int vecmath_writes_point_track_sample(GuestRange *, int);
+void sub_001147E0(void); void vecmath_glue_track_player_advance(void); int vecmath_writes_track_player_advance(GuestRange *, int);
 void sub_0017BD70(void); void vecmath_glue_sincos_table_fill(void); int vecmath_writes_sincos_table_fill(GuestRange *, int);
 void sub_00092B20(void); void vecmath_glue_orient_ring3_update(void); int vecmath_writes_orient_ring3_update(GuestRange *, int);
 void sub_00034140(void); void geometry_glue_orient_tween_update(void); int geometry_writes_orient_tween_update(GuestRange *, int);
+void sub_0003B270(void); void geometry_glue_swing_parts_update(void); int geometry_writes_swing_parts_update(GuestRange *, int);
+void sub_00034660(void); void geometry_glue_turning_object_update(void); int geometry_writes_turning_object_update(GuestRange *, int);
 void sub_0008DC30(void); void geometry_glue_vector2_rotate(void); int geometry_writes_vector2_rotate(GuestRange *, int);
 void sub_0011DFD0(void); void small_glue_zero_fill_30(void); int small_writes_zero_fill_30(GuestRange *, int);
 void sub_000B83C0(void); void small_glue_clear_return_self(void); int small_writes_clear_return_self(GuestRange *, int);
@@ -466,14 +472,19 @@ void sub_0017E540(void); void matrix_glue_butterfly32_inplace(void); int matrix_
 void sub_000F2420(void); void matrix_glue_hierarchy_update_ring(void); int matrix_writes_hierarchy_update_ring(GuestRange *, int);
 void sub_00125040(void); void objects_glue_attachment_vec3(void); int objects_writes_attachment_vec3(GuestRange *, int);
 void sub_0005BC90(void); void geometry_glue_angle_tween_step(void); int geometry_writes_angle_tween_step(GuestRange *, int);
+void sub_0005BF00(void); void geometry_glue_angle_spring_step(void); int geometry_writes_angle_spring_step(GuestRange *, int);
+void sub_0004E280(void); void geometry_glue_stick_to_square(void); int geometry_writes_stick_to_square(GuestRange *, int);
 void sub_000E2970(void); void objects_glue_linked_node_attach(void); int objects_writes_linked_node_attach(GuestRange *, int);
 void sub_000F55E0(void); void matrix_glue_holder_facing_plane(void); int matrix_writes_holder_facing_plane(GuestRange *, int);
 void sub_001A0090(void); void matrix_glue_facing_node_set_world(void); int matrix_writes_facing_node_set_world(GuestRange *, int);
 void sub_000CFC00(void); void objects_glue_active_slot_claim(void); int objects_writes_active_slot_claim(GuestRange *, int);
+void sub_000D02F0(void); void objects_glue_delayed_sound_step(void); int objects_writes_delayed_sound_step(GuestRange *, int);
 void sub_000D3AA0(void); void objects_glue_delayed_request_update(void); int objects_writes_delayed_request_update(GuestRange *, int);
 void sub_000D2280(void); void objects_glue_slot_handover_update(void); int objects_writes_slot_handover_update(GuestRange *, int);
 void sub_000F2850(void); void matrix_glue_placed_node_update_world(void); int matrix_writes_placed_node_update_world(GuestRange *, int);
 void sub_000D55D0(void); void vecmath_glue_quat_from_axis_angle(void); int vecmath_writes_quat_from_axis_angle(GuestRange *, int);
+void sub_000D54E0(void); void vecmath_glue_quat_between_directions(void); int vecmath_writes_quat_between_directions(GuestRange *, int);
+void sub_000D6370(void); void vecmath_glue_matrix_along_direction(void);
 void sub_0010EE10(void); void vecmath_glue_angle_turn_between(void); int vecmath_writes_angle_turn_between(GuestRange *, int);
 void sub_00107A90(void); void matrix_glue_object_composed_matrix(void); int matrix_writes_object_composed_matrix(GuestRange *, int);
 void sub_001078C0(void); void animation_glue_object_record_for_key(void);
@@ -822,6 +833,7 @@ void animation_glue_quat_interp(void); int animation_writes_quat_interp(GuestRan
 void sub_000CDDA0(void);
 void animation_glue_quat_track_sample(void); int animation_writes_quat_track_sample(GuestRange *, int);
 void sub_000CF390(void);
+void sub_000CB630(void); void animation_glue_clip_pose_skin(void); int animation_writes_clip_pose_skin(GuestRange *, int);
 void animation_glue_track_entry(void); int animation_writes_track_entry(GuestRange *, int);
 void sub_000CB330(void);
 void animation_glue_clip_sample(void); int animation_writes_clip_sample(GuestRange *, int);
@@ -933,6 +945,7 @@ int movement_state_writes_decline(GuestRange *, int);
 void movement_glue_thrust_band_update(void); int movement_writes_thrust_band_update(GuestRange *, int);
 void sub_0004F9E0(void); void sub_0004F800(void); void sub_00054680(void); void sub_0004FC30(void);
 void sub_00050FC0(void); void sub_00054060(void); void sub_00054200(void); void sub_00054590(void);
+void sub_00050C50(void); void movement_glue_owner_slow_or_recent(void);
 void movement_glue_owner_horiz_speed(void); void movement_glue_owner_steer(void); void movement_glue_owner_apply(void); void movement_glue_owner_lift(void);
 void sub_0004F5C0(void);
 void sub_00094180(void); void sub_00094A90(void); void sub_00094170(void); void sub_00094AE0(void);
@@ -945,14 +958,18 @@ void sub_001095C0(void); void attach_glue_follow_node(void); int attach_writes_f
 void sub_000954D0(void); void resources_glue_find_c1927c00(void); int resources_writes_none(GuestRange *, int);
 void sub_000D1870(void); void resources_glue_find_1520e7af(void);
 void sub_00110570(void); void resources_glue_id_table_lookup(void);
+void sub_000AF860(void); void resources_glue_numbered_resource_next(void); int resources_writes_numbered_resource_next(GuestRange *, int);
 void sub_000B9CB0(void); void memory_glue_shared_string_free(void); int memory_writes_shared_string_free(GuestRange *, int);
 void sub_0010D950(void); void memory_glue_vertex_data_release(void); int memory_writes_vertex_data_release(GuestRange *, int);
+void sub_00186FE0(void); void memory_glue_named_object_destroy(void); int memory_writes_named_object_destroy(GuestRange *, int);
 void sub_00181500(void); void memory_glue_manager_release(void); int memory_writes_manager_release(GuestRange *, int);
 void sub_00181540(void); void memory_glue_manager_release_sized(void);
 void sub_0004EC10(void); void memory_glue_vertex_base_delete(void); int memory_writes_vertex_base_delete(GuestRange *, int);
 void sub_0004ED20(void); void memory_glue_vertex_object_destroy(void); int memory_writes_vertex_object_destroy(GuestRange *, int);
 void sub_000666E0(void); void memory_glue_vertex_object_delete(void); int memory_writes_vertex_object_delete(GuestRange *, int);
 void sub_000F2990(void); void memory_glue_block_pair_free(void); int memory_writes_block_pair_free(GuestRange *, int);
+void sub_00095C60(void); void memory_glue_owned_blocks_erase(void); int memory_writes_owned_blocks_erase(GuestRange *, int);
+void sub_000E6B90(void); void memory_glue_resource_parts_unload(void); int memory_writes_resource_parts_unload(GuestRange *, int);
 void sub_0006FCB0(void); void memory_glue_class_22b894_delete(void); int memory_writes_vtable_only_delete(GuestRange *, int);
 void sub_000D9A70(void); void memory_glue_class_23389c_delete(void); int memory_writes_class_23389c_delete(GuestRange *, int);
 void sub_000DE820(void); void memory_glue_six_lists_delete(void); int memory_writes_six_lists_delete(GuestRange *, int);
@@ -962,10 +979,15 @@ void sub_000D2860(void); void memory_glue_class_233428_delete(void); int memory_
 void sub_001A2C80(void); void memory_glue_class_2400a4_delete(void);
 void sub_00079D40(void); void memory_glue_dword_array_destroy(void); int memory_writes_array_destroy(GuestRange *, int);
 void sub_000373A0(void); void memory_glue_owned_dword_array_destroy(void); int memory_writes_owned_dword_array_destroy(GuestRange *, int);
+void sub_001A0000(void); void memory_glue_class_23ffa0_destroy(void); int memory_writes_class_23ffa0_destroy(GuestRange *, int);
+void sub_0003A5B0(void); void memory_glue_class_228a70_destroy(void); int memory_writes_class_228a70_destroy(GuestRange *, int);
+void sub_000CC390(void); void memory_glue_three_arrays_destroy(void); int memory_writes_three_arrays_destroy(GuestRange *, int);
 void sub_00095250(void); void memory_glue_dword3_array_destroy(void);
 void sub_000BA420(void); void small_glue_body_saved_motion(void);
 void sub_000112F0(void); void abilities_glue_behaviour_value(void);
 void sub_0010DFE0(void); void attach_glue_attachments_set_shown(void); int attach_writes_attachments_set_shown(GuestRange *, int);
+void sub_00109710(void); void attach_glue_prop_set_shown(void); int attach_writes_prop_set_shown(GuestRange *, int);
+void sub_0010E080(void); void attach_glue_attachments_clear(void); int attach_writes_attachments_clear(GuestRange *, int);
 void sub_00050300(void); void sub_000504E0(void);
 void powers_glue_end_target(void); void powers_glue_drop_lock(void); void powers_glue_lock_try_begin(void);
 void powers_glue_lock_end(void); void powers_glue_scan_goto(void); void powers_glue_scan_counter(void);
@@ -978,6 +1000,7 @@ int lockon_writes_decline(GuestRange *, int);
 void sub_000A04E0(void); void targeting_glue_candidates_sort(void); int targeting_writes_candidates_sort(GuestRange *, int);
 void sub_00096CF0(void); void sounds_glue_pick_unplayed(void); int sounds_writes_pick_unplayed(GuestRange *, int);
 void sub_000D1790(void); void sounds_glue_cue_spread_sample(void); void sub_000D17C0(void); void sounds_glue_cue_floor_blend_sample(void); int sounds_writes_cue_sample(GuestRange *, int);
+void sub_00107C40(void); void sounds_glue_cue_play_from(void); int sounds_writes_cue_play_from(GuestRange *, int);
 void sub_000D17F0(void); void sounds_glue_cue_pick(void); int sounds_writes_cue_pick(GuestRange *, int);
 void sub_00097200(void); void sounds_glue_thought_lookup(void); int sounds_writes_thought_lookup(GuestRange *, int);
 int movie_writes_none(GuestRange *, int); int movie_writes_decline(GuestRange *, int); int movie_writes_lua_push(GuestRange *, int);
@@ -1003,6 +1026,7 @@ void sub_000DA220(void);
 void memory_glue_heap_merge(void);
 int memory_writes_heap_merge(GuestRange *, int);
 void sub_000D81B0(void);
+void sub_000DBA60(void); void globals_glue_context_take_pages(void); int globals_writes_context_take_pages(GuestRange *, int);
 void globals_glue_context_take(void);
 int globals_writes_context_range(GuestRange *, int);
 void sub_000DA2E0(void);
@@ -1185,6 +1209,9 @@ void sub_00029160(void); void classes_glue_construct_227fe8(void); int classes_w
 void sub_0001C5E0(void); void classes_glue_construct_226ff8(void); int classes_writes_state_with_vector(GuestRange *, int);
 void sub_0002DD90(void); void classes_glue_construct_228314(void);
 void sub_00028260(void); void classes_glue_construct_227e38(void); int classes_writes_construct_227e38(GuestRange *, int);
+void sub_00026900(void); void classes_glue_construct_227b98(void); int classes_writes_construct_227b98(GuestRange *, int);
+void sub_00026D70(void); void classes_glue_construct_227c90(void); int classes_writes_construct_227c90(GuestRange *, int);
+void sub_00027ED0(void); void classes_glue_construct_227d90(void); int classes_writes_construct_227d90(GuestRange *, int);
 void memstr_glue_fill(void);
 void sub_000DF0B0(void); void lists_glue_named_pool_add(void); int lists_writes_named_pool_add(GuestRange *, int);
 void sub_000DEDA0(void); void lists_glue_named_pool_index_of(void);
@@ -1356,6 +1383,7 @@ void sub_000E6410(void);
 void handles_glue_handle_add_use(void);
 int handles_writes_handle_add_use(GuestRange *, int);
 void sub_000E5FF0(void); void handles_glue_handle_owner_set_handle(void); int handles_writes_handle_owner_set_handle(GuestRange *, int);
+void sub_000E5F30(void); void handles_glue_shared_state_copy(void); int handles_writes_shared_state_copy(GuestRange *, int);
 void sub_000E6430(void); void handles_glue_handle_release_use(void); int handles_writes_handle_release_use(GuestRange *, int);
 void sub_000F4670(void);
 void geometry_glue_segment_cross_height(void);
@@ -1859,6 +1887,9 @@ void sub_0011E430(void); void classes_glue_pool_move_first(void); int classes_wr
 void sub_000FEF00(void); void lists_glue_record_by_key(void);
 void sub_0007E570(void); void abilities_glue_controller_query(void);
 void sub_000E6020(void); void handles_glue_owner_set_ready_value(void); int handles_writes_owner_set_ready_value(GuestRange *, int);
+void sub_000F0580(void); void handles_glue_owner_list_set_ready_value(void); int handles_writes_owner_list_set_ready_value(GuestRange *, int);
+void sub_000F0D10(void); void handles_glue_mesh_owners_ready(void); int handles_writes_mesh_owners_ready(GuestRange *, int);
+void sub_000E6E20(void); void handles_glue_patch_owners_ready(void); int handles_writes_patch_owners_ready(GuestRange *, int);
 void sub_000CE830(void); void containers_glue_probe_table_value(void);
 void sub_000F9350(void); void containers_glue_pair_set_sync_direction(void); int containers_writes_pair_set_sync_direction(GuestRange *, int);
 void sub_00061E10(void); void containers_glue_state_sync_pairs(void);
@@ -1867,11 +1898,13 @@ void sub_0001E820(void); void arrays_glue_value_key_table_lookup(void); int arra
 void sub_00042BF0(void); void arrays_glue_entries_amount_total(void);
 void sub_0008A5B0(void); void arrays_glue_keyed_entry12_find(void);
 void sub_000FDE20(void); void lists_glue_queue_push_tracked(void); int lists_writes_queue_push_tracked(GuestRange *, int);
+void sub_000FDEC0(void); void lists_glue_attached_object_change(void); int lists_writes_attached_object_change(GuestRange *, int);
 void sub_0006B470(void); void lists_glue_record_list_create(void); int lists_writes_record_list_create(GuestRange *, int);
 void sub_000F9F90(void); void lists_glue_callback_list_append(void); int lists_writes_callback_list_append(GuestRange *, int);
 void sub_000EBAD0(void); void containers_glue_qword_array_erase(void); int containers_writes_qword_array_erase(GuestRange *, int);
 void sub_0006E2F0(void); void small_glue_stored_compare(void);
 void sub_000D6B40(void); void geometry_glue_placed_matrix_set(void); int geometry_writes_placed_matrix(GuestRange *, int);
+void sub_000E7BD0(void); void geometry_glue_bounded_body_update(void); int geometry_writes_bounded_body_update(GuestRange *, int);
 void sub_0011EFB0(void); void geometry_glue_item_place(void); int geometry_writes_item_place(GuestRange *, int);
 void sub_000E79F0(void); void geometry_glue_placeable_start(void); int geometry_writes_placeable_start(GuestRange *, int);
 void sub_000FBD60(void);
@@ -2147,6 +2180,8 @@ void lists_glue_teardown_23389c(void);
 int lists_writes_teardown_23389c(GuestRange *, int);
 void sub_000E7810(void);
 void sub_000E7830(void); void classes_glue_destroy_23417c(void); int classes_writes_destroy_23417c(GuestRange *, int);
+void sub_000E50D0(void); void classes_glue_delete_23417c(void); int classes_writes_delete_23417c(GuestRange *, int);
+void sub_000E97A0(void); void classes_glue_destroy_234cbc(void); int classes_writes_destroy_234cbc(GuestRange *, int);
 void classes_glue_construct_23417c(void);
 void sub_000FF110(void);
 void records_glue_record_248_has_8(void);
@@ -2262,6 +2297,14 @@ void sub_00011B10(void); void small_glue_set_position_in_world(void); int small_
 
 void sub_000F3010(void); void contact_glue_apply(void); int contact_writes_apply(GuestRange *, int);
 void sub_001685B0(void); void contact_glue_manifold_has_point(void); int contact_writes_manifold_has_point(GuestRange *, int);
+void sub_00157FA0(void); void contact_glue_box_pair_construct(void); int contact_writes_box_pair_construct(GuestRange *, int);
+void sub_001686E0(void); void contact_glue_box_axis_direction(void); int contact_writes_box_axis_direction(GuestRange *, int);
+void sub_00168830(void); void contact_glue_box_edge_offsets(void); int contact_writes_box_arg0_vector(GuestRange *, int);
+void sub_001688F0(void); void contact_glue_box_corner_feature(void); int contact_writes_box_face_feature(GuestRange *, int);
+void sub_001689A0(void); void contact_glue_box_contact_on_a(void); int contact_writes_box_contact_point(GuestRange *, int);
+void sub_00168BB0(void); void contact_glue_box_contact_on_edges(void);
+void sub_00169890(void); void contact_glue_box_deepest_corner(void);
+void sub_00169B70(void); void contact_glue_box_edge_axis(void); int contact_writes_box_edge_axis(GuestRange *, int);
 
 void sub_00165B50(void); void matrix_glue_triangle_support_point(void); int matrix_writes_triangle_support_point(GuestRange *, int);
 
@@ -2278,6 +2321,8 @@ void sub_00114740(void); void small_glue_cleared_pair_clear(void); int small_wri
 void sub_0007E6A0(void); void small_glue_flag_15c(void); int small_writes_none(GuestRange *, int);
 void sub_000A7450(void); void small_glue_field_84_clear(void); int small_writes_field_84_clear(GuestRange *, int);
 void sub_000FC600(void); void vecmath_glue_vec2_lerp_to(void); int vecmath_writes_arg0_vec2(GuestRange *, int);
+void sub_000FA330(void); void vecmath_glue_vec4_track_value(void);
+void sub_00060740(void); void vecmath_glue_vec2_track_value(void);
 void sub_0006BD10(void); void small_glue_global_24883c_flag(void); int small_writes_none(GuestRange *, int);
 void sub_000F8E30(void); void containers_glue_inline_array_pop_back(void); int containers_writes_inline_array_pop_back(GuestRange *, int);
 void sub_000FC620(void); void vecmath_glue_vec4_lerp_to(void); int vecmath_writes_arg0_vec4(GuestRange *, int);
@@ -2318,6 +2363,7 @@ void sub_00121810(void); void classes_glue_init_121810(void); int classes_writes
 void sub_000C4B20(void); void classes_glue_init_c4b20(void); int classes_writes_init_c4b20(GuestRange *, int);
 void sub_0007E490(void); void small_glue_part_plus_owner_sum(void); int small_writes_none(GuestRange *, int);
 void sub_00172430(void); void matrix_glue_plane_set_rebuild(void); int matrix_writes_plane_set_rebuild(GuestRange *, int);
+void sub_00171160(void); void matrix_glue_search_hull_construct(void); int matrix_writes_search_hull_construct(GuestRange *, int);
 void sub_00086540(void); void objects_glue_tint_parts_from_element(void); int objects_writes_tint_parts_from_element(GuestRange *, int);
 void sub_000F8040(void); void geometry_glue_spheres_touching_region(void); int geometry_writes_spheres_touching_region(GuestRange *, int);
 void sub_00062E30(void); void lists_glue_follow_focus(void); int lists_writes_follow_focus(GuestRange *, int);
@@ -2338,11 +2384,16 @@ void sub_000C1000(void); void matrix_glue_body_step(void); int matrix_writes_bod
 void sub_001A65D0(void); void matrix_glue_capsule_world_bounds_variant(void);
 void sub_001A6210(void); void clipping_glue_convex_clip_segment(void); int clipping_writes_convex_clip_segment(GuestRange *, int);
 void sub_000D6480(void); void matrix_glue_multiply_to_this(void); int matrix_writes_mat4_this(GuestRange *, int);
+void sub_000F3710(void); void matrix_glue_attached_part_place(void); int matrix_writes_attached_part_place(GuestRange *, int);
 void sub_0001AFD0(void); void classes_glue_construct_226e60(void); int classes_writes_construct_226e60(GuestRange *, int);
 void sub_000CFB60(void); void objects_glue_destroy_232a14(void); int objects_writes_destroy_232a14(GuestRange *, int);
 void sub_0008AD10(void); void containers_glue_sorted_pair_table_find(void); int containers_writes_sorted_pair_table_find(GuestRange *, int);
 void sub_00094D00(void); void containers_glue_inline_array24_clear(void); int containers_writes_inline_array24_clear(GuestRange *, int);
 void sub_0001AF40(void); void containers_glue_destroy_226e60(void); int containers_writes_destroy_226e60(GuestRange *, int);
+void sub_000299B0(void); void containers_glue_destroy_22803c(void);
+void sub_0001C630(void); void containers_glue_state_delete(void); int containers_writes_state_delete(GuestRange *, int);
+void sub_0001C260(void); void containers_glue_state_with_part_delete(void); int containers_writes_state_with_part_delete(GuestRange *, int);
+void sub_00029480(void); void containers_glue_state_227fe8_delete(void);
 void sub_00139470(void); void objects_glue_lua_is_userdata(void); int objects_writes_none(GuestRange *, int);
 void sub_001393F0(void); void objects_glue_lua_is_function(void); int objects_writes_none(GuestRange *, int);
 void sub_000D7430(void); void geometry_glue_oriented_box_set(void); int geometry_writes_oriented_box_set(GuestRange *, int);
@@ -2351,6 +2402,7 @@ void sub_000AADB0(void); void lod_glue_measure_squared(void); int lod_writes_mea
 void sub_00032B90(void); void classes_glue_timed_state_advance(void); int classes_writes_timed_state_advance(GuestRange *, int);
 void sub_001363C0(void); void classes_glue_construct_2380c0(void); int classes_writes_construct_2380c0(GuestRange *, int);
 void sub_00094B20(void); void containers_glue_inline_array24_insert(void); int containers_writes_inline_array24_insert(GuestRange *, int);
+void sub_00094BA0(void); void containers_glue_inline_array24_set_only(void); int containers_writes_inline_array24_set_only(GuestRange *, int);
 void sub_000D6490(void); void matrix_glue_multiply_in_place(void); int matrix_writes_mat4_this(GuestRange *, int);
 void sub_00107E80(void); void objects_glue_helper_value(void); int objects_writes_helper_value(GuestRange *, int);
 void sub_0007D600(void); void containers_glue_inline_array56_insert(void); int containers_writes_inline_array56_insert(GuestRange *, int);
@@ -2361,6 +2413,8 @@ void sub_000A9D80(void); void vertex_glue_object_22ae78_set_fixed(void); int ver
 void sub_000E2850(void); void objects_glue_part_of_kind(void); int objects_writes_none(GuestRange *, int);
 void sub_0011D100(void); void lists_glue_chain_release_to_pool(void); int lists_writes_chain_release_to_pool(GuestRange *, int);
 void sub_000D6BC0(void); void geometry_glue_oriented_box_corners(void); int geometry_writes_oriented_box_corners(GuestRange *, int);
+void sub_00108670(void); void geometry_glue_model_second_box_bounds(void); int geometry_writes_model_box_bounds(GuestRange *, int);
+void sub_001087A0(void); void geometry_glue_model_first_box_bounds(void);
 void sub_000BB700(void); void small_glue_field_0xc0(void); int small_writes_none(GuestRange *, int);
 void sub_000D0A90(void); void objects_glue_object_manager(void); int objects_writes_none(GuestRange *, int);
 void sub_000E19B0(void); void small_glue_zero_1arg(void); int small_writes_none(GuestRange *, int);
@@ -2370,14 +2424,17 @@ void sub_000E4F90(void); void classes_glue_named_record_construct(void); int cla
 void sub_000F58D0(void); void classes_glue_angle_parameters_construct(void); int classes_writes_angle_parameters_construct(GuestRange *, int);
 void sub_000E5010(void); void classes_glue_ten_value_parameters_construct(void); int classes_writes_ten_value_parameters_construct(GuestRange *, int);
 void sub_0008ADC0(void); void arrays_glue_keyed_entry12_lookup_second(void); int arrays_writes_keyed_entry12_lookup(GuestRange *, int);
+void sub_0007B180(void); void arrays_glue_named_pair_lookup(void); int arrays_writes_named_pair_lookup(GuestRange *, int);
 void sub_000F8DE0(void); void containers_glue_inline_dword_array_append(void); int containers_writes_inline_dword_array_append(GuestRange *, int);
 void sub_0001AAD0(void); void arrays_glue_random_pick_for_key(void); int arrays_writes_random_pick_for_key(GuestRange *, int);
 void sub_000CB260(void); void objects_glue_take_value_from_source(void); int objects_writes_take_value_from_source(GuestRange *, int);
 void sub_000BA090(void); void matrix_glue_oriented_object_construct(void); int matrix_writes_oriented_object_construct(GuestRange *, int);
 void sub_000C0CB0(void); void matrix_glue_oriented_object_plain_construct(void); int matrix_writes_oriented_object_plain_construct(GuestRange *, int);
+void sub_000C21C0(void); void matrix_glue_oriented_object_231c88_construct(void);
 void sub_000C2860(void); void matrix_glue_oriented_object_with_units_construct(void); int matrix_writes_oriented_object_with_units_construct(GuestRange *, int);
 void sub_001A99A0(void); void string_table_glue_find(void); int hash_writes_none(GuestRange *, int);
 void sub_001A9A20(void); void string_table_glue_lookup(void); int string_table_writes_lookup(GuestRange *, int);
+void sub_00188B40(void); void string_table_glue_holder_lookup(void);
 void sub_000D7990(void); void matrix_glue_quat_to_rotation_rows(void); int matrix_writes_quat_to_rotation_rows(GuestRange *, int);
 void sub_000D6AE0(void); void matrix_glue_placement_set(void); int matrix_writes_placement_set(GuestRange *, int);
 void sub_00080E50(void); void objects_glue_clip_for_state(void); int objects_writes_none(GuestRange *, int);
@@ -2415,11 +2472,14 @@ void sub_00115D00(void); void hash_glue_value_full_probe(void); int hash_writes_
 void sub_000810F0(void); void arrays_glue_sorted_map_find(void); int arrays_writes_sorted_map_find(GuestRange *, int);
 void sub_000F9300(void); void containers_glue_pair_set_add_subtree(void); int containers_writes_pair_set_add_subtree(GuestRange *, int);
 void sub_0012AD10(void); void containers_glue_node_first_attribute(void); int small_writes_none(GuestRange *, int);
+void sub_00129A90(void); void containers_glue_node_id_remove(void); int containers_writes_node_id_remove(GuestRange *, int);
 void sub_000EBCC0(void); void containers_glue_slot_group_reset(void); int containers_writes_slot_group_reset(GuestRange *, int);
+void sub_000EBD40(void); void containers_glue_draw_slot_state_reset(void); int containers_writes_draw_slot_state_reset(GuestRange *, int);
 void sub_000CB2C0(void); void objects_glue_object_has_sink_slot(void); int objects_writes_none(GuestRange *, int);
 void sub_000E7A30(void); void lists_glue_entry_list_take_chain(void); int lists_writes_entry_list_take_chain(GuestRange *, int);
 void sub_000E7B80(void); void lists_glue_chain_holder_empty(void); int lists_writes_chain_holder_empty(GuestRange *, int);
 void sub_000E7B30(void); void lists_glue_entry_chain_owner_destroy(void); int lists_writes_entry_chain_owner_destroy(GuestRange *, int);
+void sub_000F5B70(void); void lists_glue_entry_chain_owner_delete(void); int lists_writes_entry_chain_owner_delete(GuestRange *, int);
 void sub_00113970(void); void hash_glue_key_allocator_next(void); int hash_writes_key_allocator_next(GuestRange *, int);
 void sub_0008A540(void); void arrays_glue_sorted_pairs_find(void); int arrays_writes_sorted_map_find(GuestRange *, int);
 void sub_000C2A70(void); void matrix_glue_rotated_body_accumulate(void); int matrix_writes_rotated_body_accumulate(GuestRange *, int);
@@ -2433,7 +2493,23 @@ void sub_00060260(void); void small_glue_field_0x128(void);
 void sub_0003C650(void); void small_glue_forward_to_empty_method(void);
 void sub_001A6380(void); void matrix_glue_world_box_of_extent_and_point(void); int matrix_writes_world_box_of_extent_and_point(GuestRange *, int);
 void sub_001A00C0(void); void view_glue_command_append_c9fcfe2a(void); int view_writes_command_append(GuestRange *, int);
+void sub_000E9920(void); void camera_glue_view_setup(void); int camera_writes_view_setup(GuestRange *, int);
+void sub_001133E0(void); void camera_glue_effects_apply(void); int camera_writes_decline(GuestRange *, int);
+void sub_001138E0(void); void camera_glue_effect_add(void); int camera_writes_effect_add(GuestRange *, int);
+void sub_00113750(void); void camera_glue_manager_message(void);
+void sub_0019FE80(void); void view_glue_window_pixels(void); int view_writes_window_pixels(GuestRange *, int);
+void sub_001A02D0(void); void view_glue_window_view_begin(void); int view_writes_window_view_begin(GuestRange *, int);
+void sub_00139AF0(void); void vecmath_glue_float_to_integer(void);
+void sub_000F31F0(void); void lod_glue_level_ready(void); int lod_writes_decline(GuestRange *, int);
+void sub_000F33B0(void); void lod_glue_model_level_ready(void);
+void sub_000F30E0(void); void lod_glue_model_level_request(void);
+void sub_000E2C90(void); void lod_glue_model_lod_update(void);
+void sub_000E5150(void); void lod_glue_pass(void);
+void sub_000F2A40(void); void lod_glue_grid_rect_set(void); int lod_writes_grid_rect_set(GuestRange *, int);
+void sub_000E8290(void); void lod_glue_fade_plane(void); int lod_writes_fade_plane(GuestRange *, int);
+void sub_000EF3B0(void); void view_glue_facing_matrix(void); int view_writes_facing_matrix(GuestRange *, int);
 void sub_001A0110(void); void view_glue_command_append_571ff221(void);
+void sub_001A0160(void); void view_glue_window_view_end(void); int view_writes_window_view_end(GuestRange *, int);
 void sub_00108070(void); void objects_glue_source_element_count(void);
 void sub_001080D0(void); void objects_glue_source_element_at(void);
 void sub_0007D430(void); void small_glue_forward_to_child_24_has_8(void);
@@ -2447,10 +2523,14 @@ void sub_00029A00(void); void small_glue_field_0x04_word(void);
 void sub_000122C0(void); void small_glue_owner_of_sub_bc(void);
 void sub_0011AB50(void); void objects_glue_object_group_place(void); int objects_writes_object_group_place(GuestRange *, int);
 void sub_000F4700(void); void geometry_glue_spread_diagonals(void); int geometry_writes_spread_diagonals(GuestRange *, int);
+void sub_000F4880(void); void geometry_glue_ripple_height(void); int geometry_writes_ripple_height(GuestRange *, int);
+void sub_000AD970(void); void geometry_glue_stalk_push_from(void); int geometry_writes_stalk_push_from(GuestRange *, int);
+void sub_000ADA70(void); void geometry_glue_stalk_step(void); int geometry_writes_stalk_step(GuestRange *, int);
 void sub_0010BCB0(void); void containers_glue_search_table_find(void);
 void sub_000740F0(void); void containers_glue_state_range_find(void);
 void sub_00012040(void); void small_glue_owner_of_sub_98_first_word(void);
 void sub_00171F90(void); void hull_glue_search_visible(void); int hull_writes_search_visible(GuestRange *, int);
+void sub_001722F0(void); void hull_glue_search_from_face(void);
 void sub_00172060(void); void hull_glue_take_faces(void); int hull_writes_take_faces(GuestRange *, int);
 void sub_00172360(void); void hull_glue_close_rim(void); int hull_writes_close_rim(GuestRange *, int);
 void sub_0001E700(void); void arrays_glue_value_key_table_find(void); int arrays_writes_value_key_table_find(GuestRange *, int);
@@ -2594,6 +2674,9 @@ static const ReadableRoutine k_routines[] = {
     { 0x0001C5E0u, "construct_226ff8", sub_0001C5E0, classes_glue_construct_226ff8, RET_INT, classes_writes_state_with_vector },
     { 0x0002DD90u, "construct_228314", sub_0002DD90, classes_glue_construct_228314, RET_INT, classes_writes_state_with_vector },
     { 0x00028260u, "construct_227e38", sub_00028260, classes_glue_construct_227e38, RET_INT, classes_writes_construct_227e38 },
+    { 0x00026900u, "construct_227b98", sub_00026900, classes_glue_construct_227b98, RET_INT, classes_writes_construct_227b98 },
+    { 0x00026D70u, "construct_227c90", sub_00026D70, classes_glue_construct_227c90, RET_INT, classes_writes_construct_227c90 },
+    { 0x00027ED0u, "construct_227d90", sub_00027ED0, classes_glue_construct_227d90, RET_INT, classes_writes_construct_227d90 },
     { 0x000D54A0u, "string_crc",         sub_000D54A0, strcrc_glue,             RET_INT,  strcrc_writes },
     { 0x00136220u, "string_class_mask", sub_00136220, containers_glue_string_class_mask, RET_INT, small_writes_none },
     { 0x00132060u, "holder_string_class_mask", sub_00132060, containers_glue_holder_string_class_mask, RET_INT, small_writes_none },
@@ -2658,6 +2741,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000DB1E0u, "resource_manager_find_first", sub_000DB1E0, resources_glue_manager_find_first, RET_INT, resources_writes_arg_slots },
     { 0x0010F010u, "damage_multiplier", sub_0010F010, resources_glue_damage_multiplier, RET_ST0, small_writes_none },
     { 0x000D81B0u, "context_take", sub_000D81B0, globals_glue_context_take, RET_INT, globals_writes_context_range },
+    { 0x000DBA60u, "context_take_pages", sub_000DBA60, globals_glue_context_take_pages, RET_INT, globals_writes_context_take_pages },
     { 0x000DA2E0u, "heap_init", sub_000DA2E0, memory_glue_heap_init, RET_INT, memory_writes_heap_init },
     { 0x000DA220u, "heap_merge", sub_000DA220, memory_glue_heap_merge, RET_INT, memory_writes_heap_merge },
     { 0x000DA3A0u, "heap_grow", sub_000DA3A0, memory_glue_heap_grow, RET_INT, memory_writes_heap_grow },
@@ -2700,6 +2784,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D5B00u, "quat_interp", sub_000D5B00, animation_glue_quat_interp, RET_VOID, animation_writes_quat_interp },
     { 0x000CDDA0u, "quat_track_sample", sub_000CDDA0, animation_glue_quat_track_sample, RET_INT, animation_writes_quat_track_sample },
     { 0x000CF390u, "track_entry_sample", sub_000CF390, animation_glue_track_entry, RET_VOID, animation_writes_track_entry },
+    { 0x000CB630u, "clip_pose_skin", sub_000CB630, animation_glue_clip_pose_skin, RET_VOID, animation_writes_clip_pose_skin },
     { 0x000CB330u, "clip_sample", sub_000CB330, animation_glue_clip_sample, RET_VOID, animation_writes_clip_sample },
     { 0x000CC970u, "channel_resample", sub_000CC970, animation_glue_channel_resample, RET_VOID, animation_writes_channel_resample },
     { 0x000CCD90u, "animator_tick", sub_000CCD90, animation_glue_animator_tick, RET_INT, animation_writes_animator_tick },
@@ -2746,6 +2831,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00054060u, "movement_owner_steer", sub_00054060, movement_glue_owner_steer, RET_VOID, movement_writes_decline },
     { 0x00054200u, "movement_owner_apply", sub_00054200, movement_glue_owner_apply, RET_VOID, movement_writes_decline },
     { 0x00054590u, "movement_owner_lift", sub_00054590, movement_glue_owner_lift, RET_INT, movement_writes_decline },
+    { 0x00050C50u, "movement_owner_slow_or_recent", sub_00050C50, movement_glue_owner_slow_or_recent, RET_INT, small_writes_none },
     { 0x001095C0u, "attach_follow_node", sub_001095C0, attach_glue_follow_node, RET_VOID, attach_writes_follow_node },
     { 0x00094180u, "emitter_update", sub_00094180, emitters_glue_update_one, RET_VOID, emitters_writes_update_one },
     { 0x00094A90u, "emitters_update", sub_00094A90, emitters_glue_update, RET_VOID, emitters_writes_update },
@@ -2789,6 +2875,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00096CF0u, "pick_unplayed", sub_00096CF0, sounds_glue_pick_unplayed, RET_INT, sounds_writes_pick_unplayed },
     { 0x000D1790u, "cue_spread_sample", sub_000D1790, sounds_glue_cue_spread_sample, RET_ST0, sounds_writes_cue_sample },
     { 0x000D17C0u, "cue_floor_blend_sample", sub_000D17C0, sounds_glue_cue_floor_blend_sample, RET_ST0, sounds_writes_cue_sample },
+    { 0x00107C40u, "cue_play_from", sub_00107C40, sounds_glue_cue_play_from, RET_INT, sounds_writes_cue_play_from },
     { 0x000D17F0u, "cue_pick", sub_000D17F0, sounds_glue_cue_pick, RET_INT, sounds_writes_cue_pick },
     { 0x00097200u, "thought_lookup", sub_00097200, sounds_glue_thought_lookup, RET_AL, sounds_writes_thought_lookup },
     { 0x00063320u, "progression_step", sub_00063320, progression_glue_step, RET_VOID, progression_writes_decline },
@@ -2850,6 +2937,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D6960u, "mat4_transpose", sub_000D6960, vecmath_glue_mat4_transpose, RET_INT, vecmath_writes_ecx_mat4 },
     { 0x000D41C0u, "float_ceil", sub_000D41C0, vecmath_glue_ceil, RET_ST0, vecmath_writes_none },
     { 0x000D41E0u, "float_floor", sub_000D41E0, vecmath_glue_floor, RET_ST0, vecmath_writes_none },
+    { 0x00139AF0u, "float_to_integer", sub_00139AF0, vecmath_glue_float_to_integer, RET_INT, vecmath_writes_none },
     { 0x000D4210u, "acos_clamped", sub_000D4210, vecmath_glue_acos_clamped, RET_ST0, vecmath_writes_none },
     { 0x000D4390u, "build_trig_tables", sub_000D4390, vecmath_glue_build_trig_tables, RET_VOID, vecmath_writes_trig_tables },
     { 0x000FBCB0u, "global_285da4", sub_000FBCB0, small_glue_global_285da4, RET_INT, small_writes_none },
@@ -3104,6 +3192,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00081820u, "body_field_1c", sub_00081820, small_glue_body_field_1c, RET_ST0, small_writes_none },
     { 0x000B8870u, "quat_from_rotation_matrix", sub_000B8870, matrix_glue_quat_from_rotation_matrix, RET_VOID, matrix_writes_quat_from_rotation_matrix },
     { 0x00119470u, "point_in_matrix_cube", sub_00119470, matrix_glue_point_in_matrix_cube, RET_INT, small_writes_none },
+    { 0x0006F690u, "area_filter_accepts", sub_0006F690, matrix_glue_area_filter_accepts, RET_AL, small_writes_none },
     { 0x00065E70u, "point_outside_volumes", sub_00065E70, matrix_glue_point_outside_volumes, RET_AL, small_writes_none },
     { 0x0007DDD0u, "body_field_78", sub_0007DDD0, small_glue_body_field_78, RET_ST0, small_writes_none },
     { 0x00081840u, "body_height", sub_00081840, small_glue_body_height, RET_ST0, small_writes_none },
@@ -3114,12 +3203,14 @@ static const ReadableRoutine k_routines[] = {
     { 0x001A16F0u, "keyed_span", sub_001A16F0, containers_glue_keyed_span, RET_ST0, containers_writes_arg0_slot },
     { 0x001A1740u, "wide_keyed_span", sub_001A1740, containers_glue_wide_keyed_span, RET_ST0, containers_writes_arg0_slot },
     { 0x001A1790u, "key_list_span", sub_001A1790, containers_glue_key_list_span, RET_ST0, containers_writes_arg0_slot },
+    { 0x00101530u, "text_label_place", sub_00101530, containers_glue_text_label_place, RET_VOID, containers_writes_text_label_place },
     { 0x000B7370u, "construct_extent_node", sub_000B7370, nodes_glue_construct_extent_node, RET_INT, nodes_writes_ecx_20b },
     { 0x0018D070u, "quat_scale_to_unit_xyz", sub_0018D070, matrix_glue_quat_scale_to_unit_xyz, RET_VOID, matrix_writes_arg0_vec4 },
     { 0x0006F340u, "stored_float_compare", sub_0006F340, small_glue_stored_float_compare, RET_INT, small_writes_none },
     { 0x000C82D0u, "mat3_transform3_transposed", sub_000C82D0, geometry_glue_mat3_transform3_transposed, RET_VOID, geometry_writes_ecx_48 },
     { 0x000C8380u, "mat3_change_frame", sub_000C8380, geometry_glue_mat3_change_frame, RET_INT, geometry_writes_ecx_48 },
     { 0x000951B0u, "timed_list_age", sub_000951B0, containers_glue_timed_list_age, RET_VOID, containers_writes_timed_list_age },
+    { 0x0003C2F0u, "id_timer_list_age", sub_0003C2F0, lists_glue_id_timer_list_age, RET_VOID, lists_writes_id_timer_list_age },
     { 0x00092A40u, "spread_list_fill", sub_00092A40, rng_glue_spread_list_fill, RET_VOID, rng_writes_spread_list_fill },
     { 0x000FC120u, "ease_blend_step", sub_000FC120, containers_glue_ease_blend_step, RET_VOID, containers_writes_ease_blend_step },
     { 0x000F8950u, "scaled_by_285d58", sub_000F8950, small_glue_scaled_by_285d58, RET_ST0, small_writes_none },
@@ -3213,6 +3304,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0001A8A0u, "slot_70_has_20", sub_0001A8A0, arrays_glue_slot_70_has_20, RET_INT, leaves_writes_none },
     { 0x000E6410u, "handle_add_use", sub_000E6410, handles_glue_handle_add_use, RET_INT, handles_writes_handle_add_use },
     { 0x000E5FF0u, "handle_owner_set_handle", sub_000E5FF0, handles_glue_handle_owner_set_handle, RET_INT, handles_writes_handle_owner_set_handle },
+    { 0x000E5F30u, "shared_state_copy", sub_000E5F30, handles_glue_shared_state_copy, RET_INT, handles_writes_shared_state_copy },
     { 0x000E6430u, "handle_release_use", sub_000E6430, handles_glue_handle_release_use, RET_INT, handles_writes_handle_release_use },
     { 0x000F4670u, "segment_cross_height", sub_000F4670, geometry_glue_segment_cross_height, RET_INT, geometry_writes_segment_cross_height },
     { 0x000B0D20u, "lerp", sub_000B0D20, geometry_glue_lerp, RET_ST0, leaves_writes_none },
@@ -3558,6 +3650,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000D94E0u, "teardown_23389c", sub_000D94E0, lists_glue_teardown_23389c, RET_INT, lists_writes_teardown_23389c },
     { 0x000E7810u, "construct_23417c", sub_000E7810, classes_glue_construct_23417c, RET_INT, classes_writes_ecx_1a },
     { 0x000E7830u, "destroy_23417c", sub_000E7830, classes_glue_destroy_23417c, RET_INT, classes_writes_destroy_23417c },
+    { 0x000E50D0u, "delete_23417c", sub_000E50D0, classes_glue_delete_23417c, RET_INT, classes_writes_delete_23417c },
+    { 0x000E97A0u, "destroy_234cbc", sub_000E97A0, classes_glue_destroy_234cbc, RET_INT, classes_writes_destroy_234cbc },
     { 0x000FF110u, "record_248_has_8", sub_000FF110, records_glue_record_248_has_8, RET_INT, leaves_writes_none },
     { 0x00163BA0u, "construct_23a1f8", sub_00163BA0, nodes_glue_construct_23a1f8, RET_INT, nodes_writes_construct_23a1f8 },
     { 0x0017BEC0u, "twiddle_table", sub_0017BEC0, geometry_glue_twiddle_table, RET_INT, geometry_writes_twiddle_table },
@@ -3589,21 +3683,30 @@ static const ReadableRoutine k_routines[] = {
     { 0x00136170u, "construct_238094", sub_00136170, nodes_glue_construct_238094, RET_INT, nodes_writes_ecx_29 },
     { 0x0009F2F0u, "ignore_two_args", sub_0009F2F0, hooks_glue_ignore_two_args, RET_INT, hooks_writes_none },
     { 0x000D6B40u, "placed_matrix_set", sub_000D6B40, geometry_glue_placed_matrix_set, RET_INT, geometry_writes_placed_matrix },
+    { 0x000E7BD0u, "bounded_body_update", sub_000E7BD0, geometry_glue_bounded_body_update, RET_INT, geometry_writes_bounded_body_update },
     { 0x0011EFB0u, "item_place", sub_0011EFB0, geometry_glue_item_place, RET_INT, geometry_writes_item_place },
     { 0x000E79F0u, "placeable_start", sub_000E79F0, geometry_glue_placeable_start, RET_INT, geometry_writes_placeable_start },
     { 0x0006E2F0u, "stored_compare", sub_0006E2F0, small_glue_stored_compare, RET_INT, leaves_writes_none },
     { 0x000EBAD0u, "qword_array_erase", sub_000EBAD0, containers_glue_qword_array_erase, RET_INT, containers_writes_qword_array_erase },
     { 0x000FDE20u, "queue_push_tracked", sub_000FDE20, lists_glue_queue_push_tracked, RET_VOID, lists_writes_queue_push_tracked },
+    { 0x000FDEC0u, "attached_object_change", sub_000FDEC0, lists_glue_attached_object_change, RET_VOID, lists_writes_attached_object_change },
     { 0x0006B470u, "record_list_create", sub_0006B470, lists_glue_record_list_create, RET_INT, lists_writes_record_list_create },
     { 0x000F9F90u, "callback_list_append", sub_000F9F90, lists_glue_callback_list_append, RET_INT, lists_writes_callback_list_append },
     { 0x0001E820u, "value_key_table_lookup", sub_0001E820, arrays_glue_value_key_table_lookup, RET_INT, arrays_writes_value_key_table_lookup },
     { 0x00042BF0u, "entries_amount_total", sub_00042BF0, arrays_glue_entries_amount_total, RET_ST0, leaves_writes_none },
     { 0x0008A5B0u, "keyed_entry12_find", sub_0008A5B0, arrays_glue_keyed_entry12_find, RET_INT, leaves_writes_arg0_4 },
     { 0x000E1660u, "view_project_point", sub_000E1660, view_glue_project_point, RET_INT, view_writes_project_point },
+    { 0x000E9920u, "camera_view_setup", sub_000E9920, camera_glue_view_setup, RET_VOID, camera_writes_view_setup },
+    { 0x001133E0u, "camera_effects_apply", sub_001133E0, camera_glue_effects_apply, RET_VOID, camera_writes_decline },
+    { 0x001138E0u, "camera_effect_add", sub_001138E0, camera_glue_effect_add, RET_INT, camera_writes_effect_add },
+    { 0x00113750u, "camera_manager_message", sub_00113750, camera_glue_manager_message, RET_VOID, camera_writes_decline },
     { 0x000F9350u, "pair_set_sync_direction", sub_000F9350, containers_glue_pair_set_sync_direction, RET_VOID, containers_writes_pair_set_sync_direction },
     { 0x00061E10u, "state_sync_pairs", sub_00061E10, containers_glue_state_sync_pairs, RET_VOID, containers_writes_pair_set_sync_direction },
     { 0x000CE830u, "probe_table_value", sub_000CE830, containers_glue_probe_table_value, RET_INT, containers_writes_arg0_dword },
     { 0x000E6020u, "owner_set_ready_value", sub_000E6020, handles_glue_owner_set_ready_value, RET_INT, handles_writes_owner_set_ready_value },
+    { 0x000F0580u, "owner_list_set_ready_value", sub_000F0580, handles_glue_owner_list_set_ready_value, RET_INT, handles_writes_owner_list_set_ready_value },
+    { 0x000F0D10u, "mesh_owners_ready", sub_000F0D10, handles_glue_mesh_owners_ready, RET_INT, handles_writes_mesh_owners_ready },
+    { 0x000E6E20u, "patch_owners_ready", sub_000E6E20, handles_glue_patch_owners_ready, RET_INT, handles_writes_patch_owners_ready },
     { 0x0007E570u, "controller_query", sub_0007E570, abilities_glue_controller_query, RET_INT, leaves_writes_none },
     { 0x000FEF00u, "record_by_key", sub_000FEF00, lists_glue_record_by_key, RET_INT, leaves_writes_none },
     { 0x0011E430u, "pool_move_first", sub_0011E430, classes_glue_pool_move_first, RET_INT, classes_writes_pool_move_first },
@@ -3639,6 +3742,14 @@ static const ReadableRoutine k_routines[] = {
     { 0x00011B10u, "set_position_in_world", sub_00011B10, small_glue_set_position_in_world, RET_VOID, small_writes_set_position_in_world },
     { 0x000F3010u, "contact_apply", sub_000F3010, contact_glue_apply, RET_INT, contact_writes_apply },
     { 0x001685B0u, "manifold_has_point", sub_001685B0, contact_glue_manifold_has_point, RET_INT, contact_writes_manifold_has_point },
+    { 0x00157FA0u, "box_pair_construct", sub_00157FA0, contact_glue_box_pair_construct, RET_INT, contact_writes_box_pair_construct },
+    { 0x001686E0u, "box_axis_direction", sub_001686E0, contact_glue_box_axis_direction, RET_VOID, contact_writes_box_axis_direction },
+    { 0x00168830u, "box_edge_offsets", sub_00168830, contact_glue_box_edge_offsets, RET_INT, contact_writes_box_arg0_vector },
+    { 0x001688F0u, "box_corner_feature", sub_001688F0, contact_glue_box_corner_feature, RET_INT, contact_writes_box_face_feature },
+    { 0x001689A0u, "box_contact_on_a", sub_001689A0, contact_glue_box_contact_on_a, RET_INT, contact_writes_box_contact_point },
+    { 0x00168BB0u, "box_contact_on_edges", sub_00168BB0, contact_glue_box_contact_on_edges, RET_INT, contact_writes_box_contact_point },
+    { 0x00169890u, "box_deepest_corner", sub_00169890, contact_glue_box_deepest_corner, RET_INT, contact_writes_box_face_feature },
+    { 0x00169B70u, "box_edge_axis", sub_00169B70, contact_glue_box_edge_axis, RET_VOID, contact_writes_box_edge_axis },
     { 0x00165B50u, "triangle_support_point", sub_00165B50, matrix_glue_triangle_support_point, RET_INT, matrix_writes_triangle_support_point },
     { 0x000C1190u, "placement_cache_first", sub_000C1190, matrix_glue_placement_cache_first, RET_INT, matrix_writes_placement_cache_first },
     { 0x000C1260u, "placement_cache_second", sub_000C1260, matrix_glue_placement_cache_second, RET_INT, matrix_writes_placement_cache_second },
@@ -3647,19 +3758,33 @@ static const ReadableRoutine k_routines[] = {
     { 0x001A65D0u, "capsule_world_bounds_variant", sub_001A65D0, matrix_glue_capsule_world_bounds_variant, RET_INT, matrix_writes_arg2_box },
     { 0x001A6210u, "convex_clip_segment", sub_001A6210, clipping_glue_convex_clip_segment, RET_INT, clipping_writes_convex_clip_segment },
     { 0x000D6480u, "mat4_multiply_to_this", sub_000D6480, matrix_glue_multiply_to_this, RET_INT, matrix_writes_mat4_this },
+    { 0x000F3710u, "attached_part_place", sub_000F3710, matrix_glue_attached_part_place, RET_INT, matrix_writes_attached_part_place },
     { 0x0001AFD0u, "construct_226e60", sub_0001AFD0, classes_glue_construct_226e60, RET_INT, classes_writes_construct_226e60 },
     { 0x000CFB60u, "destroy_232a14", sub_000CFB60, objects_glue_destroy_232a14, RET_INT, objects_writes_destroy_232a14 },
     { 0x0008AD10u, "sorted_pair_table_find", sub_0008AD10, containers_glue_sorted_pair_table_find, RET_INT, containers_writes_sorted_pair_table_find },
     { 0x00094D00u, "inline_array24_clear", sub_00094D00, containers_glue_inline_array24_clear, RET_INT, containers_writes_inline_array24_clear },
     { 0x0001AF40u, "destroy_226e60", sub_0001AF40, containers_glue_destroy_226e60, RET_INT, containers_writes_destroy_226e60 },
+    { 0x000299B0u, "destroy_22803c", sub_000299B0, containers_glue_destroy_22803c, RET_INT, containers_writes_destroy_226e60 },
+    { 0x0001C630u, "state_delete", sub_0001C630, containers_glue_state_delete, RET_INT, containers_writes_state_delete },
+    { 0x0001C260u, "state_with_part_delete", sub_0001C260, containers_glue_state_with_part_delete, RET_INT, containers_writes_state_with_part_delete },
+    { 0x00029480u, "state_227fe8_delete", sub_00029480, containers_glue_state_227fe8_delete, RET_INT, containers_writes_state_with_part_delete },
     { 0x00139470u, "lua_is_userdata", sub_00139470, objects_glue_lua_is_userdata, RET_INT, objects_writes_none },
     { 0x001393F0u, "lua_is_function", sub_001393F0, objects_glue_lua_is_function, RET_INT, objects_writes_none },
     { 0x000D7430u, "oriented_box_set", sub_000D7430, geometry_glue_oriented_box_set, RET_INT, geometry_writes_oriented_box_set },
     { 0x0001EDB0u, "sorted_value_key_insert", sub_0001EDB0, containers_glue_sorted_value_key_insert, RET_INT, containers_writes_sorted_value_key_insert },
     { 0x000AADB0u, "lod_measure_squared", sub_000AADB0, lod_glue_measure_squared, RET_ST0, lod_writes_measure_squared },
+    { 0x000F31F0u, "level_ready", sub_000F31F0, lod_glue_level_ready, RET_AL, lod_writes_decline },
+    { 0x000F33B0u, "model_level_ready", sub_000F33B0, lod_glue_model_level_ready, RET_AL, lod_writes_decline },
+    { 0x000F30E0u, "model_level_request", sub_000F30E0, lod_glue_model_level_request, RET_INT, lod_writes_decline },
+    { 0x000E2C90u, "model_lod_update", sub_000E2C90, lod_glue_model_lod_update, RET_VOID, lod_writes_decline },
+    { 0x000E5150u, "lod_pass", sub_000E5150, lod_glue_pass, RET_VOID, lod_writes_decline },
+    { 0x000F2A40u, "grid_rect_set", sub_000F2A40, lod_glue_grid_rect_set, RET_INT, lod_writes_grid_rect_set },
+    { 0x000E8290u, "fade_plane", sub_000E8290, lod_glue_fade_plane, RET_VOID, lod_writes_fade_plane },
+    { 0x000EF3B0u, "facing_matrix", sub_000EF3B0, view_glue_facing_matrix, RET_VOID, view_writes_facing_matrix },
     { 0x00032B90u, "timed_state_advance", sub_00032B90, classes_glue_timed_state_advance, RET_VOID, classes_writes_timed_state_advance },
     { 0x001363C0u, "construct_2380c0", sub_001363C0, classes_glue_construct_2380c0, RET_INT, classes_writes_construct_2380c0 },
     { 0x00094B20u, "inline_array24_insert", sub_00094B20, containers_glue_inline_array24_insert, RET_INT, containers_writes_inline_array24_insert },
+    { 0x00094BA0u, "inline_array24_set_only", sub_00094BA0, containers_glue_inline_array24_set_only, RET_INT, containers_writes_inline_array24_set_only },
     { 0x000D6490u, "mat4_multiply_in_place", sub_000D6490, matrix_glue_multiply_in_place, RET_INT, matrix_writes_mat4_this },
     { 0x00107E80u, "helper_value", sub_00107E80, objects_glue_helper_value, RET_INT, objects_writes_helper_value },
     { 0x0007D600u, "inline_array56_insert", sub_0007D600, containers_glue_inline_array56_insert, RET_INT, containers_writes_inline_array56_insert },
@@ -3670,6 +3795,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000E2850u, "part_of_kind", sub_000E2850, objects_glue_part_of_kind, RET_INT, objects_writes_none },
     { 0x0011D100u, "chain_release_to_pool", sub_0011D100, lists_glue_chain_release_to_pool, RET_INT, lists_writes_chain_release_to_pool },
     { 0x000D6BC0u, "oriented_box_corners", sub_000D6BC0, geometry_glue_oriented_box_corners, RET_INT, geometry_writes_oriented_box_corners },
+    { 0x00108670u, "model_second_box_bounds", sub_00108670, geometry_glue_model_second_box_bounds, RET_VOID, geometry_writes_model_box_bounds },
+    { 0x001087A0u, "model_first_box_bounds", sub_001087A0, geometry_glue_model_first_box_bounds, RET_VOID, geometry_writes_model_box_bounds },
     { 0x000BB700u, "field_0xc0", sub_000BB700, small_glue_field_0xc0, RET_INT, small_writes_none },
     { 0x000D0A90u, "object_manager", sub_000D0A90, objects_glue_object_manager, RET_INT, objects_writes_none },
     { 0x000E19B0u, "zero_1arg", sub_000E19B0, small_glue_zero_1arg, RET_INT, small_writes_none },
@@ -3679,14 +3806,17 @@ static const ReadableRoutine k_routines[] = {
     { 0x000F58D0u, "angle_parameters_construct", sub_000F58D0, classes_glue_angle_parameters_construct, RET_INT, classes_writes_angle_parameters_construct },
     { 0x000E5010u, "ten_value_parameters_construct", sub_000E5010, classes_glue_ten_value_parameters_construct, RET_INT, classes_writes_ten_value_parameters_construct },
     { 0x0008ADC0u, "keyed_entry12_lookup_second", sub_0008ADC0, arrays_glue_keyed_entry12_lookup_second, RET_INT, arrays_writes_keyed_entry12_lookup },
+    { 0x0007B180u, "named_pair_lookup", sub_0007B180, arrays_glue_named_pair_lookup, RET_INT, arrays_writes_named_pair_lookup },
     { 0x000F8DE0u, "inline_dword_array_append", sub_000F8DE0, containers_glue_inline_dword_array_append, RET_INT, containers_writes_inline_dword_array_append },
     { 0x0001AAD0u, "random_pick_for_key", sub_0001AAD0, arrays_glue_random_pick_for_key, RET_INT, arrays_writes_random_pick_for_key },
     { 0x000CB260u, "take_value_from_source", sub_000CB260, objects_glue_take_value_from_source, RET_AL, objects_writes_take_value_from_source },
     { 0x000BA090u, "oriented_object_construct", sub_000BA090, matrix_glue_oriented_object_construct, RET_INT, matrix_writes_oriented_object_construct },
     { 0x000C0CB0u, "oriented_object_plain_construct", sub_000C0CB0, matrix_glue_oriented_object_plain_construct, RET_INT, matrix_writes_oriented_object_plain_construct },
+    { 0x000C21C0u, "oriented_object_231c88_construct", sub_000C21C0, matrix_glue_oriented_object_231c88_construct, RET_INT, matrix_writes_oriented_object_plain_construct },
     { 0x000C2860u, "oriented_object_with_units_construct", sub_000C2860, matrix_glue_oriented_object_with_units_construct, RET_INT, matrix_writes_oriented_object_with_units_construct },
     { 0x001A99A0u, "string_table_find", sub_001A99A0, string_table_glue_find, RET_INT, hash_writes_none },
     { 0x001A9A20u, "string_table_lookup", sub_001A9A20, string_table_glue_lookup, RET_INT, string_table_writes_lookup },
+    { 0x00188B40u, "string_table_holder_lookup", sub_00188B40, string_table_glue_holder_lookup, RET_INT, string_table_writes_lookup },
     { 0x000D7990u, "quat_to_rotation_rows", sub_000D7990, matrix_glue_quat_to_rotation_rows, RET_VOID, matrix_writes_quat_to_rotation_rows },
     { 0x000D6AE0u, "placement_set", sub_000D6AE0, matrix_glue_placement_set, RET_INT, matrix_writes_placement_set },
     { 0x00080E50u, "clip_for_state", sub_00080E50, objects_glue_clip_for_state, RET_INT, objects_writes_none },
@@ -3724,11 +3854,14 @@ static const ReadableRoutine k_routines[] = {
     { 0x000810F0u, "sorted_map_find", sub_000810F0, arrays_glue_sorted_map_find, RET_INT, arrays_writes_sorted_map_find },
     { 0x000F9300u, "pair_set_add_subtree", sub_000F9300, containers_glue_pair_set_add_subtree, RET_VOID, containers_writes_pair_set_add_subtree },
     { 0x0012AD10u, "node_first_attribute", sub_0012AD10, containers_glue_node_first_attribute, RET_INT, small_writes_none },
+    { 0x00129A90u, "node_id_remove", sub_00129A90, containers_glue_node_id_remove, RET_INT, containers_writes_node_id_remove },
     { 0x000EBCC0u, "slot_group_reset", sub_000EBCC0, containers_glue_slot_group_reset, RET_INT, containers_writes_slot_group_reset },
+    { 0x000EBD40u, "draw_slot_state_reset", sub_000EBD40, containers_glue_draw_slot_state_reset, RET_INT, containers_writes_draw_slot_state_reset },
     { 0x000CB2C0u, "object_has_sink_slot", sub_000CB2C0, objects_glue_object_has_sink_slot, RET_AL, objects_writes_none },
     { 0x000E7A30u, "entry_list_take_chain", sub_000E7A30, lists_glue_entry_list_take_chain, RET_INT, lists_writes_entry_list_take_chain },
     { 0x000E7B80u, "chain_holder_empty", sub_000E7B80, lists_glue_chain_holder_empty, RET_INT, lists_writes_chain_holder_empty },
     { 0x000E7B30u, "entry_chain_owner_destroy", sub_000E7B30, lists_glue_entry_chain_owner_destroy, RET_INT, lists_writes_entry_chain_owner_destroy },
+    { 0x000F5B70u, "entry_chain_owner_delete", sub_000F5B70, lists_glue_entry_chain_owner_delete, RET_INT, lists_writes_entry_chain_owner_delete },
     { 0x00113970u, "key_allocator_next", sub_00113970, hash_glue_key_allocator_next, RET_INT, hash_writes_key_allocator_next },
     { 0x0008A540u, "sorted_pairs_find", sub_0008A540, arrays_glue_sorted_pairs_find, RET_INT, arrays_writes_sorted_map_find },
     { 0x000C2A70u, "rotated_body_accumulate", sub_000C2A70, matrix_glue_rotated_body_accumulate, RET_INT, matrix_writes_rotated_body_accumulate },
@@ -3746,6 +3879,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x0007E6A0u, "flag_15c", sub_0007E6A0, small_glue_flag_15c, RET_INT, small_writes_none },
     { 0x000A7450u, "field_84_clear", sub_000A7450, small_glue_field_84_clear, RET_VOID, small_writes_field_84_clear },
     { 0x000FC600u, "vec2_lerp_to", sub_000FC600, vecmath_glue_vec2_lerp_to, RET_INT, vecmath_writes_arg0_vec2 },
+    { 0x000FA330u, "vec4_track_value", sub_000FA330, vecmath_glue_vec4_track_value, RET_INT, vecmath_writes_arg0_vec4 },
+    { 0x00060740u, "vec2_track_value", sub_00060740, vecmath_glue_vec2_track_value, RET_INT, vecmath_writes_arg0_vec2 },
     { 0x0006BD10u, "global_24883c_flag", sub_0006BD10, small_glue_global_24883c_flag, RET_INT, small_writes_none },
     { 0x000F8E30u, "inline_array_pop_back", sub_000F8E30, containers_glue_inline_array_pop_back, RET_INT, containers_writes_inline_array_pop_back },
     { 0x000FC620u, "vec4_lerp_to", sub_000FC620, vecmath_glue_vec4_lerp_to, RET_INT, vecmath_writes_arg0_vec4 },
@@ -3803,6 +3938,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000F8040u, "spheres_touching_region", sub_000F8040, geometry_glue_spheres_touching_region, RET_VOID, geometry_writes_spheres_touching_region },
     { 0x00086540u, "tint_parts_from_element", sub_00086540, objects_glue_tint_parts_from_element, RET_VOID, objects_writes_tint_parts_from_element },
     { 0x00172430u, "plane_set_rebuild", sub_00172430, matrix_glue_plane_set_rebuild, RET_VOID, matrix_writes_plane_set_rebuild },
+    { 0x00171160u, "search_hull_construct", sub_00171160, matrix_glue_search_hull_construct, RET_INT, matrix_writes_search_hull_construct },
     { 0x0007E490u, "part_plus_owner_sum", sub_0007E490, small_glue_part_plus_owner_sum, RET_ST0, small_writes_none },
     { 0x000E1730u, "copy_scaling_3x3", sub_000E1730, matrix_glue_copy_scaling_3x3, RET_INT, matrix_writes_copy_scaling_3x3 },
     { 0x00060260u, "field_0x128", sub_00060260, small_glue_field_0x128, RET_INT, small_writes_none },
@@ -3810,6 +3946,9 @@ static const ReadableRoutine k_routines[] = {
     { 0x001A6380u, "world_box_of_extent_and_point", sub_001A6380, matrix_glue_world_box_of_extent_and_point, RET_INT, matrix_writes_world_box_of_extent_and_point },
     { 0x001A00C0u, "command_append_c9fcfe2a", sub_001A00C0, view_glue_command_append_c9fcfe2a, RET_INT, view_writes_command_append },
     { 0x001A0110u, "command_append_571ff221", sub_001A0110, view_glue_command_append_571ff221, RET_INT, view_writes_command_append },
+    { 0x001A0160u, "window_view_end", sub_001A0160, view_glue_window_view_end, RET_INT, view_writes_window_view_end },
+    { 0x0019FE80u, "window_pixels", sub_0019FE80, view_glue_window_pixels, RET_INT, view_writes_window_pixels },
+    { 0x001A02D0u, "window_view_begin", sub_001A02D0, view_glue_window_view_begin, RET_VOID, view_writes_window_view_begin },
     { 0x00108070u, "source_element_count", sub_00108070, objects_glue_source_element_count, RET_INT, small_writes_none },
     { 0x001080D0u, "source_element_at", sub_001080D0, objects_glue_source_element_at, RET_INT, small_writes_none },
     { 0x0007D430u, "forward_to_child_24_has_8", sub_0007D430, small_glue_forward_to_child_24_has_8, RET_INT, small_writes_none },
@@ -3823,10 +3962,14 @@ static const ReadableRoutine k_routines[] = {
     { 0x000122C0u, "owner_of_sub_bc", sub_000122C0, small_glue_owner_of_sub_bc, RET_INT, small_writes_none },
     { 0x0011AB50u, "object_group_place", sub_0011AB50, objects_glue_object_group_place, RET_INT, objects_writes_object_group_place },
     { 0x000F4700u, "spread_diagonals", sub_000F4700, geometry_glue_spread_diagonals, RET_INT, geometry_writes_spread_diagonals },
+    { 0x000F4880u, "ripple_height", sub_000F4880, geometry_glue_ripple_height, RET_ST0, geometry_writes_ripple_height },
+    { 0x000AD970u, "stalk_push_from", sub_000AD970, geometry_glue_stalk_push_from, RET_VOID, geometry_writes_stalk_push_from },
+    { 0x000ADA70u, "stalk_step", sub_000ADA70, geometry_glue_stalk_step, RET_VOID, geometry_writes_stalk_step },
     { 0x0010BCB0u, "search_table_find", sub_0010BCB0, containers_glue_search_table_find, RET_INT, containers_writes_arg0_word },
     { 0x000740F0u, "state_range_find", sub_000740F0, containers_glue_state_range_find, RET_INT, small_writes_none },
     { 0x00012040u, "owner_of_sub_98_first_word", sub_00012040, small_glue_owner_of_sub_98_first_word, RET_INT, small_writes_none },
     { 0x00171F90u, "search_visible", sub_00171F90, hull_glue_search_visible, RET_INT, hull_writes_search_visible },
+    { 0x001722F0u, "search_from_face", sub_001722F0, hull_glue_search_from_face, RET_INT, hull_writes_search_visible },
     { 0x00172060u, "take_faces", sub_00172060, hull_glue_take_faces, RET_INT, hull_writes_take_faces },
     { 0x00172360u, "close_rim", sub_00172360, hull_glue_close_rim, RET_INT, hull_writes_close_rim },
     { 0x0001E700u, "value_key_table_find", sub_0001E700, arrays_glue_value_key_table_find, RET_INT, arrays_writes_value_key_table_find },
@@ -3975,18 +4118,26 @@ static const ReadableRoutine k_routines[] = {
     { 0x00107A90u, "object_composed_matrix", sub_00107A90, matrix_glue_object_composed_matrix, RET_INT, matrix_writes_object_composed_matrix },
     { 0x0010EE10u, "angle_turn_between", sub_0010EE10, vecmath_glue_angle_turn_between, RET_ST0, vecmath_writes_angle_turn_between },
     { 0x000D55D0u, "quat_from_axis_angle", sub_000D55D0, vecmath_glue_quat_from_axis_angle, RET_VOID, vecmath_writes_quat_from_axis_angle },
+    { 0x000D54E0u, "quat_between_directions", sub_000D54E0, vecmath_glue_quat_between_directions, RET_INT, vecmath_writes_quat_between_directions },
+    { 0x000D6370u, "matrix_along_direction", sub_000D6370, vecmath_glue_matrix_along_direction, RET_INT, vecmath_writes_ecx_mat4 },
     { 0x000F2850u, "placed_node_update_world", sub_000F2850, matrix_glue_placed_node_update_world, RET_VOID, matrix_writes_placed_node_update_world },
     { 0x000CFC00u, "active_slot_claim", sub_000CFC00, objects_glue_active_slot_claim, RET_INT, objects_writes_active_slot_claim },
+    { 0x000D02F0u, "delayed_sound_step", sub_000D02F0, objects_glue_delayed_sound_step, RET_VOID, objects_writes_delayed_sound_step },
     { 0x000D3AA0u, "delayed_request_update", sub_000D3AA0, objects_glue_delayed_request_update, RET_VOID, objects_writes_delayed_request_update },
     { 0x000D2280u, "slot_handover_update", sub_000D2280, objects_glue_slot_handover_update, RET_VOID, objects_writes_slot_handover_update },
     { 0x000F55E0u, "holder_facing_plane", sub_000F55E0, matrix_glue_holder_facing_plane, RET_VOID, matrix_writes_holder_facing_plane },
     { 0x001A0090u, "facing_node_set_world", sub_001A0090, matrix_glue_facing_node_set_world, RET_INT, matrix_writes_facing_node_set_world },
     { 0x000E2970u, "linked_node_attach", sub_000E2970, objects_glue_linked_node_attach, RET_VOID, objects_writes_linked_node_attach },
     { 0x0005BC90u, "angle_tween_step", sub_0005BC90, geometry_glue_angle_tween_step, RET_INT, geometry_writes_angle_tween_step },
+    { 0x0005BF00u, "angle_spring_step", sub_0005BF00, geometry_glue_angle_spring_step, RET_VOID, geometry_writes_angle_spring_step },
+    { 0x0004E280u, "stick_to_square", sub_0004E280, geometry_glue_stick_to_square, RET_VOID, geometry_writes_stick_to_square },
     { 0x000CDB80u, "point_track_sample", sub_000CDB80, vecmath_glue_point_track_sample, RET_INT, vecmath_writes_point_track_sample },
+    { 0x001147E0u, "track_player_advance", sub_001147E0, vecmath_glue_track_player_advance, RET_AL, vecmath_writes_track_player_advance },
     { 0x0017BD70u, "sincos_table_fill", sub_0017BD70, vecmath_glue_sincos_table_fill, RET_INT, vecmath_writes_sincos_table_fill },
     { 0x00092B20u, "orient_ring3_update", sub_00092B20, vecmath_glue_orient_ring3_update, RET_INT, vecmath_writes_orient_ring3_update },
     { 0x00034140u, "orient_tween_update", sub_00034140, geometry_glue_orient_tween_update, RET_VOID, geometry_writes_orient_tween_update },
+    { 0x0003B270u, "swing_parts_update", sub_0003B270, geometry_glue_swing_parts_update, RET_VOID, geometry_writes_swing_parts_update },
+    { 0x00034660u, "turning_object_update", sub_00034660, geometry_glue_turning_object_update, RET_VOID, geometry_writes_turning_object_update },
     { 0x0008DC30u, "vector2_rotate", sub_0008DC30, geometry_glue_vector2_rotate, RET_VOID, geometry_writes_vector2_rotate },
     { 0x0011DFD0u, "zero_fill_30", sub_0011DFD0, small_glue_zero_fill_30, RET_INT, small_writes_zero_fill_30 },
     { 0x000B83C0u, "clear_return_self", sub_000B83C0, small_glue_clear_return_self, RET_INT, small_writes_clear_return_self },
@@ -4092,14 +4243,18 @@ static const ReadableRoutine k_routines[] = {
     { 0x000954D0u, "find_resource_c1927c00", sub_000954D0, resources_glue_find_c1927c00, RET_INT, resources_writes_none },
     { 0x000D1870u, "find_resource_1520e7af", sub_000D1870, resources_glue_find_1520e7af, RET_INT, resources_writes_none },
     { 0x00110570u, "id_table_lookup", sub_00110570, resources_glue_id_table_lookup, RET_INT, resources_writes_none },
+    { 0x000AF860u, "numbered_resource_next", sub_000AF860, resources_glue_numbered_resource_next, RET_INT, resources_writes_numbered_resource_next },
     { 0x000B9CB0u, "shared_string_free", sub_000B9CB0, memory_glue_shared_string_free, RET_INT, memory_writes_shared_string_free },
     { 0x0010D950u, "vertex_data_release", sub_0010D950, memory_glue_vertex_data_release, RET_INT, memory_writes_vertex_data_release },
+    { 0x00186FE0u, "named_object_destroy", sub_00186FE0, memory_glue_named_object_destroy, RET_VOID, memory_writes_named_object_destroy },
     { 0x00181500u, "manager_release", sub_00181500, memory_glue_manager_release, RET_INT, memory_writes_manager_release },
     { 0x00181540u, "manager_release_sized", sub_00181540, memory_glue_manager_release_sized, RET_INT, memory_writes_manager_release },
     { 0x0004EC10u, "vertex_base_delete", sub_0004EC10, memory_glue_vertex_base_delete, RET_INT, memory_writes_vertex_base_delete },
     { 0x0004ED20u, "vertex_object_destroy", sub_0004ED20, memory_glue_vertex_object_destroy, RET_INT, memory_writes_vertex_object_destroy },
     { 0x000666E0u, "vertex_object_delete", sub_000666E0, memory_glue_vertex_object_delete, RET_INT, memory_writes_vertex_object_delete },
     { 0x000F2990u, "block_pair_free", sub_000F2990, memory_glue_block_pair_free, RET_INT, memory_writes_block_pair_free },
+    { 0x00095C60u, "owned_blocks_erase", sub_00095C60, memory_glue_owned_blocks_erase, RET_VOID, memory_writes_owned_blocks_erase },
+    { 0x000E6B90u, "resource_parts_unload", sub_000E6B90, memory_glue_resource_parts_unload, RET_VOID, memory_writes_resource_parts_unload },
     { 0x0006FCB0u, "class_22b894_delete", sub_0006FCB0, memory_glue_class_22b894_delete, RET_INT, memory_writes_vtable_only_delete },
     { 0x000D9A70u, "class_23389c_delete", sub_000D9A70, memory_glue_class_23389c_delete, RET_INT, memory_writes_class_23389c_delete },
     { 0x000DE820u, "six_lists_delete", sub_000DE820, memory_glue_six_lists_delete, RET_INT, memory_writes_six_lists_delete },
@@ -4109,10 +4264,15 @@ static const ReadableRoutine k_routines[] = {
     { 0x001A2C80u, "class_2400a4_delete", sub_001A2C80, memory_glue_class_2400a4_delete, RET_INT, memory_writes_vtable_only_delete },
     { 0x00079D40u, "dword_array_destroy", sub_00079D40, memory_glue_dword_array_destroy, RET_INT, memory_writes_array_destroy },
     { 0x000373A0u, "owned_dword_array_destroy", sub_000373A0, memory_glue_owned_dword_array_destroy, RET_INT, memory_writes_owned_dword_array_destroy },
+    { 0x001A0000u, "class_23ffa0_destroy", sub_001A0000, memory_glue_class_23ffa0_destroy, RET_INT, memory_writes_class_23ffa0_destroy },
+    { 0x0003A5B0u, "class_228a70_destroy", sub_0003A5B0, memory_glue_class_228a70_destroy, RET_INT, memory_writes_class_228a70_destroy },
+    { 0x000CC390u, "three_arrays_destroy", sub_000CC390, memory_glue_three_arrays_destroy, RET_INT, memory_writes_three_arrays_destroy },
     { 0x00095250u, "dword3_array_destroy", sub_00095250, memory_glue_dword3_array_destroy, RET_INT, memory_writes_array_destroy },
     { 0x000BA420u, "body_saved_motion", sub_000BA420, small_glue_body_saved_motion, RET_INT, small_writes_none },
     { 0x000112F0u, "behaviour_value", sub_000112F0, abilities_glue_behaviour_value, RET_INT, abilities_writes_none },
     { 0x0010DFE0u, "attachments_set_shown", sub_0010DFE0, attach_glue_attachments_set_shown, RET_VOID, attach_writes_attachments_set_shown },
+    { 0x00109710u, "prop_set_shown", sub_00109710, attach_glue_prop_set_shown, RET_VOID, attach_writes_prop_set_shown },
+    { 0x0010E080u, "attachments_clear", sub_0010E080, attach_glue_attachments_clear, RET_INT, attach_writes_attachments_clear },
 };
 #define N_ROUTINES ((int)(sizeof k_routines / sizeof k_routines[0]))
 

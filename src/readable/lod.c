@@ -4,8 +4,10 @@
  * measured against them.
  */
 #include "readable.h"
+#include "types/camera.h"
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #define MEASURE_GLOBALS_VA   0x00250E60u
 #define MEASURE_DOUBLE_VA    0x00226194u   /* 2.0f */
@@ -104,4 +106,484 @@ int lod_writes_measure_squared(GuestRange *out, int max)
     (void)out;
     (void)max;
     return 0;
+}
+
+/* ------------------------------------------------- the level-of-detail pass
+ *
+ * Once a game step every model near the camera asks for the detail level its distance calls
+ * for, and, when it moves towards or away from the camera, for the next one it will need.
+ * Each level has its own texture (LevelModel) and its own mesh (LevelState); a request goes to
+ * the texture's class, which queues the reading from disc. */
+#define VEC2_ADD_VA            0x000D4740u   /* registers: out, a; (b) */
+#define VEC3_SUB_VA            0x000D4820u   /* registers: out, a; (b) */
+#define VEC3_LENGTH_VA         0x000D4E40u   /* registers: v; result on the x87 */
+#define SCALAR_ABS_VA          0x000D41A0u   /* (float), result on the x87 */
+#define FLOAT_FLOOR_VA         0x000D41E0u
+#define FLOAT_CEIL_VA          0x000D41C0u
+#define FLOAT_TO_INTEGER_VA    0x00139AF0u   /* argument on the x87 */
+#define RESOURCE_OWNER_VA      0x000DAAF0u   /* () -> the resource system */
+#define RESOURCE_CURRENT_VA    0x000DB270u   /* registers: resource system -> what is loaded now */
+#define LOD_INDEX_VA           0x000F34D0u   /* thiscall (distance) -> level */
+#define LOD_LEVEL_DISTANCE_VA  0x000F3360u   /* thiscall (level), result on the x87 */
+#define LOD_LEVEL_STEP_VA      0x000E2B90u   /* thiscall (level, +1 or -1) -> level, kept in range */
+#define LEVEL_READY_VA         0x000F31F0u
+#define MODEL_LEVEL_READY_VA   0x000F33B0u
+#define MODEL_LEVEL_REQUEST_VA 0x000F30E0u
+#define GRID_RECT_SET_VA       0x000F2A40u
+#define GRID_COLLECT_VA        0x000F2C30u   /* thiscall (nodes, count, most) */
+#define MODEL_LOD_UPDATE_VA    0x000E2C90u
+
+#define LOD_LEVELS 6
+
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t kind;                   /* +0x10  7: has detail levels */
+    uint32_t bounds;                 /* +0x14  ModelBounds * */
+    uint8_t  unknown_0x18[8];
+    uint32_t textures[LOD_LEVELS];   /* +0x20  one a level */
+    int32_t  levels;                 /* +0x38 */
+} LevelModel;
+_Static_assert(offsetof(LevelModel, kind) == 0x10, "LevelModel layout");
+_Static_assert(offsetof(LevelModel, textures) == 0x20, "LevelModel layout");
+_Static_assert(offsetof(LevelModel, levels) == 0x38, "LevelModel layout");
+enum { MODEL_WITH_LEVELS = 7 };
+
+typedef struct { uint8_t unknown_0x00[0x44]; ViewVec3 centre; float radius; } ModelBounds;
+_Static_assert(offsetof(ModelBounds, radius) == 0x50, "ModelBounds layout");
+
+/* what one drawn object knows about its model's levels */
+typedef struct {
+    uint8_t  unknown_0x00[0x40];
+    uint32_t meshes[LOD_LEVELS];     /* +0x40 */
+    int16_t  mesh_count;             /* +0x58 */
+    int8_t   ready;                  /* +0x5A  a bit a level: found in memory */
+    int8_t   missing;                /* +0x5B  a bit a level: looked for and not found */
+    uint32_t checked_against;        /* +0x5C  what was loaded when those bits were set */
+} LevelState;
+_Static_assert(offsetof(LevelState, meshes) == 0x40, "LevelState layout");
+_Static_assert(offsetof(LevelState, ready) == 0x5A, "LevelState layout");
+_Static_assert(offsetof(LevelState, checked_against) == 0x5C, "LevelState layout");
+
+typedef struct { uint32_t mesh, unknown_0x04, level; } LevelRequest;
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t is_ready, request; } LevelTextureClass;   /* +0x28 */
+_Static_assert(offsetof(LevelTextureClass, request) == 0x2C, "LevelTextureClass layout");
+typedef struct { uint8_t unknown_0x00[0x2C]; uint32_t loaded; } LoadedNow;
+_Static_assert(offsetof(LoadedNow, loaded) == 0x2C, "LoadedNow layout");
+
+static const LevelTextureClass *texture_class(uint32_t texture)
+{
+    return GUEST(const LevelTextureClass, *GUEST(const uint32_t, texture));
+}
+
+/* 0x000F31F0: is a level's texture and mesh in memory? The answer is remembered in two bits a
+ * level until what is loaded changes; only a level neither bit knows is looked for. The bits
+ * are signed bytes widened to 16 bits (kept: a level past 7 would test the sign). */
+static bool level_ready(uint32_t state_va, uint32_t level, uint32_t loaded, uint32_t texture, uint32_t request_va)
+{
+    LevelState *state = GUEST(LevelState, state_va);
+    const uint32_t bit = 1u << (level & 31u);
+
+    if (state->checked_against != loaded) {
+        state->checked_against = loaded;
+        state->ready = 0;
+        state->missing = 0;
+    }
+    if (!((uint16_t)(int8_t)(state->missing ^ state->ready) & (uint16_t)bit)) {
+        const uint32_t arguments[2] = { request_va, loaded };
+        *GUEST(LevelRequest, request_va) = (LevelRequest){ GUEST(const uint32_t, state_va + (uint32_t)offsetof(LevelState, meshes))[level], 0, level };
+        if (guest_thiscall(texture_class(texture)->is_ready, texture, 2, arguments) & 0xFFu)
+            state->ready = (int8_t)(state->ready | (int8_t)(uint8_t)bit);
+        else
+            state->missing = (int8_t)(state->missing | (int8_t)(uint8_t)bit);
+    }
+    return ((uint16_t)state->ready & (uint16_t)bit) != 0;
+}
+
+/* thiscall (level, loaded, texture); al. The request is the original's local: 12 bytes under
+ * the return address, three pushes below it. */
+void lod_glue_level_ready(void)
+{
+    const uint32_t entry = g_esp, request = entry - (uint32_t)sizeof(LevelRequest);
+    bool ready;
+    g_esp = request - 12u;
+    ready = level_ready(g_ecx, GUEST_U32(entry + 4u), GUEST_U32(entry + 8u), GUEST_U32(entry + 12u), request);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (ready ? 1u : 0u);
+    guest_return(12);
+}
+
+/* The routines of this pass end in a texture's virtual functions, which queue disc reads:
+ * checked with DAH_READABLE=trace, never by running them twice. */
+int lod_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x000F33B0: the same for a model: its own texture of that level, against what is loaded now */
+static uint32_t model_level_ready(uint32_t model_va, uint32_t level, uint32_t state_va)
+{
+    const uint32_t owner = guest_thiscall(RESOURCE_OWNER_VA, model_va, 0, NULL);
+    const uint32_t current = guest_thiscall(RESOURCE_CURRENT_VA, owner, 0, NULL);
+    const uint32_t texture = GUEST(const uint32_t, model_va + (uint32_t)offsetof(LevelModel, textures))[level];
+    const uint32_t arguments[3] = { level, GUEST(const LoadedNow, current)->loaded, texture };
+    return guest_thiscall(LEVEL_READY_VA, state_va, 3, arguments);
+}
+
+/* thiscall (level, state); al, handed up from the call */
+void lod_glue_model_level_ready(void)
+{
+    const uint32_t entry = g_esp, level = guest_arg(0), state = guest_arg(1);
+    g_esp = entry - 4u;
+    g_eax = model_level_ready(g_ecx, level, state);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x000F30E0: ask for a model's level to be read, with a priority. Returns the texture's answer. */
+static uint32_t model_level_request(uint32_t model_va, uint32_t level, uint32_t priority, uint32_t state_va,
+                                    uint32_t request_va)
+{
+    const uint32_t mesh = GUEST(const uint32_t, state_va + (uint32_t)offsetof(LevelState, meshes))[level];
+    const uint32_t texture = GUEST(const uint32_t, model_va + (uint32_t)offsetof(LevelModel, textures))[level];
+    const uint32_t arguments[2] = { request_va, priority };
+
+    *GUEST(LevelRequest, request_va) = (LevelRequest){ mesh, 0, level };
+    return guest_thiscall(texture_class(texture)->request, texture, 2, arguments);
+}
+
+/* thiscall (level, priority, state); the request is a local under the return address */
+void lod_glue_model_level_request(void)
+{
+    const uint32_t entry = g_esp, request = entry - (uint32_t)sizeof(LevelRequest);
+    const uint32_t level = guest_arg(0), priority = guest_arg(1), state = guest_arg(2);
+    g_esp = request;
+    g_eax = model_level_request(g_ecx, level, priority, state, request);
+    g_esp = entry;
+    guest_return(12);
+}
+
+#define LOD_SPEED_LEAST_VA   0x002342FCu     /* 1e-6 */
+#define LOD_SPEED_MOST_VA    0x00234318u     /* 20.0 */
+#define LOD_PRIORITY_LAST    0x1FF           /* nearer is more urgent: whole units, up to this */
+#define LOD_PRIORITY_DETAIL  0x200u          /* or'ed in: a detail level */
+
+static uint32_t lod_float_bits(float f)
+{
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof bits);
+    return bits;
+}
+
+/* float to integer towards zero, as cvttss2si answers it */
+static int32_t lod_truncate(float f)
+{
+    return (f >= -2147483648.0f && f < 2147483648.0f) ? (int32_t)f : INT32_MIN;
+}
+
+static int32_t lod_priority(int32_t units) { return units > LOD_PRIORITY_LAST ? LOD_PRIORITY_LAST : units; }
+
+static bool model_level_is_ready(uint32_t model_va, uint32_t level, uint32_t state_va)
+{
+    const uint32_t arguments[2] = { level, state_va };
+    return (guest_thiscall(MODEL_LEVEL_READY_VA, model_va, 2, arguments) & 0xFFu) != 0;
+}
+
+static void model_level_ask(uint32_t model_va, uint32_t level, int32_t priority, uint32_t state_va)
+{
+    const uint32_t arguments[3] = { level, (uint32_t)priority | LOD_PRIORITY_DETAIL, state_va };
+    guest_thiscall(MODEL_LEVEL_REQUEST_VA, model_va, 3, arguments);
+}
+
+/* The distance from the camera to the model's surface (its bounding radius taken off), not
+ * below 0; `offset_va` is the original's local for the vector between them. */
+static float camera_distance(uint32_t node_va, const LevelModel *model, uint32_t offset_va)
+{
+    const uint32_t position = (uint32_t)(offsetof(CameraNode, world) + offsetof(ViewMat4, m[3]));
+    const uint32_t node_position = node_va + position;
+    float distance;
+
+    guest_call(VEC3_SUB_VA, offset_va, GUEST(const SharedCamera, shared_camera_va())->node + position, 1, &node_position);
+    guest_thiscall(VEC3_LENGTH_VA, offset_va, 0, NULL);
+    distance = (float)x87_sub(guest_pop_st0(), GUEST(const ModelBounds, model->bounds)->radius);
+    return distance > *GUEST(const float, GAME_FLOAT_0_VA) ? distance : 0.0f;
+}
+
+/* the level the model will want next, asked for when it is less than a second away:
+ *   time = (that level's distance - distance) / speed     (left in *slot) */
+static void model_next_level_ask(uint32_t model_va, uint32_t level, int direction, float distance,
+                                 uint32_t state_va, float *slot)
+{
+    const uint32_t step[2] = { level, (uint32_t)direction };
+    const uint32_t next = guest_thiscall(LOD_LEVEL_STEP_VA, model_va, 2, step);
+    double level_distance;
+    int32_t priority;
+
+    if (model_level_is_ready(model_va, next, state_va))
+        return;
+    guest_thiscall(LOD_LEVEL_DISTANCE_VA, model_va, 1, &next);
+    level_distance = guest_pop_st0();
+    *slot = (float)x87_div(x87_sub(level_distance, distance), *slot);
+    guest_push_st0(level_distance);
+    priority = lod_priority((int32_t)guest_thiscall(FLOAT_TO_INTEGER_VA, 0, 0, NULL));
+    guest_thiscall(RESOURCE_OWNER_VA, 0, 0, NULL);           /* its answer is not used (kept) */
+    if (*GUEST(const float, GAME_FLOAT_1_VA) >= *slot)
+        model_level_ask(model_va, next, priority, state_va);
+}
+
+/* 0x000E2C90: one drawn node's detail for a step of `*slot` seconds: ask for the level its
+ * distance calls for, and, when its distance changes at a sensible speed, for the next one that
+ * way. The speed towards the camera, then the time left, replace the step in its slot. */
+static void model_lod_update(uint32_t node_va, float *slot, uint32_t offset_va)
+{
+    CameraNode *node = GUEST(CameraNode, node_va);
+    const uint32_t model_va = node->lens, state_va = node->model_state;
+    const LevelModel *model = GUEST(const LevelModel, model_va);
+    uint32_t speed_bits, distance_bits, level;
+    float distance, speed;
+    int32_t priority;
+
+    if (!model_va || model->kind != MODEL_WITH_LEVELS)
+        return;
+    distance = camera_distance(node_va, model, offset_va);
+    *slot = (float)x87_div(x87_sub(node->camera_distance, distance), *slot);
+    speed_bits = lod_float_bits(*slot);
+    guest_thiscall(SCALAR_ABS_VA, 0, 1, &speed_bits);
+    speed = (float)guest_pop_st0();
+    priority = lod_priority(lod_truncate(distance));
+    distance_bits = lod_float_bits(distance);
+    level = guest_thiscall(LOD_INDEX_VA, model_va, 1, &distance_bits);
+    if (!model_level_is_ready(model_va, level, state_va))
+        model_level_ask(model_va, level, priority, state_va);
+    if (speed > *GUEST(const float, LOD_SPEED_LEAST_VA) && *GUEST(const float, LOD_SPEED_MOST_VA) > speed)
+        model_next_level_ask(model_va, level, distance > node->camera_distance ? 1 : -1, distance, state_va, slot);
+    node->camera_distance = distance;
+}
+
+/* thiscall (step in seconds); the vector is a local 12 bytes under the return address */
+void lod_glue_model_lod_update(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x28u;
+    model_lod_update(g_ecx, GUEST(float, entry + 4u), entry - 12u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* A map of square cells holding what stands in each (the nodes the pass looks at). */
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    int32_t  columns, rows;          /* +0x08 */
+    uint8_t  unknown_0x10[8];
+    float    cells_per_unit;         /* +0x18 */
+    float    origin_x, origin_y;     /* +0x1C */
+    int32_t  first_column, first_row;      /* +0x24  the rectangle to look at */
+    int32_t  end_column, end_row;          /* +0x2C  one past it */
+} CellGrid;
+_Static_assert(offsetof(CellGrid, columns) == 0x08, "CellGrid layout");
+_Static_assert(offsetof(CellGrid, cells_per_unit) == 0x18, "CellGrid layout");
+_Static_assert(offsetof(CellGrid, first_column) == 0x24, "CellGrid layout");
+_Static_assert(offsetof(CellGrid, end_row) == 0x30, "CellGrid layout");
+
+static int32_t grid_line(float at, float origin, float cells_per_unit, uint32_t rounding_va)
+{
+    const uint32_t cells = lod_float_bits((at - origin) * cells_per_unit);
+    guest_thiscall(rounding_va, 0, 1, &cells);               /* its result stays on the x87 */
+    return (int32_t)guest_thiscall(FLOAT_TO_INTEGER_VA, 0, 0, NULL);
+}
+
+/* 0x000F2A40: choose the grid's rectangle of cells that covers [low, high]. An end below 0 means
+ * the whole width or height (kept). Returns the number of rows. */
+static int32_t grid_rect_set(CellGrid *grid, const ViewVec2 *low, const ViewVec2 *high)
+{
+    grid->first_column = grid_line(low->x, grid->origin_x, grid->cells_per_unit, FLOAT_FLOOR_VA);
+    grid->first_row = grid_line(low->y, grid->origin_y, grid->cells_per_unit, FLOAT_FLOOR_VA);
+    grid->end_column = grid_line(high->x, grid->origin_x, grid->cells_per_unit, FLOAT_CEIL_VA);
+    grid->end_row = grid_line(high->y, grid->origin_y, grid->cells_per_unit, FLOAT_CEIL_VA);
+
+    if (grid->first_column < 0)
+        grid->first_column = 0;
+    if (grid->first_row < 0)
+        grid->first_row = 0;
+    if (grid->end_column < 0 || grid->end_column > grid->columns)
+        grid->end_column = grid->columns;
+    if (grid->end_row < 0 || grid->end_row > grid->rows)
+        grid->end_row = grid->rows;
+    return grid->rows;
+}
+
+/* thiscall (low, high) */
+void lod_glue_grid_rect_set(void)
+{
+    const uint32_t entry = g_esp;
+    const ViewVec2 *low = GUEST(const ViewVec2, guest_arg(0)), *high = GUEST(const ViewVec2, guest_arg(1));
+    g_esp = entry - 8u;
+    g_eax = (uint32_t)grid_rect_set(GUEST(CellGrid, g_ecx), low, high);
+    g_esp = entry;
+    guest_return(8);
+}
+
+int lod_writes_grid_rect_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(CellGrid, first_column), 4u * sizeof(int32_t));
+}
+
+#define LOD_PASS_LOW_VA    0x00225C80u       /* -200.0 */
+#define LOD_PASS_HIGH_VA   0x00225C7Cu       /* 200.0 */
+#define LOD_PASS_NODES     1000u
+
+typedef struct { uint8_t unknown_0x00[0x44]; uint32_t grid; } LodScene;            /* +0x44 */
+_Static_assert(offsetof(LodScene, grid) == 0x44, "LodScene layout");
+
+/* the original's locals, up to its return address */
+typedef struct {
+    int32_t  count;
+    ViewVec2 margin, high, low;
+    uint32_t nodes[LOD_PASS_NODES];
+} LodPassFrame;
+_Static_assert(offsetof(LodPassFrame, nodes) == 0x1C, "LodPassFrame layout");
+_Static_assert(sizeof(LodPassFrame) == 0xFBC, "LodPassFrame layout");
+
+/* 0x000E5150: the level-of-detail pass: every node in the grid's cells within 200 units of the
+ * camera on the map (each axis; at most 1000 nodes) updates its detail for the step. */
+static void lod_pass(const LodScene *scene, uint32_t step, uint32_t frame_va)
+{
+    const uint32_t eye_va = shared_camera_va() + (uint32_t)offsetof(SharedCamera, footprint);
+    const uint32_t margin_va = frame_va + (uint32_t)offsetof(LodPassFrame, margin);
+    const uint32_t high_va = frame_va + (uint32_t)offsetof(LodPassFrame, high);
+    const uint32_t low_va = frame_va + (uint32_t)offsetof(LodPassFrame, low);
+    const uint32_t rectangle[2] = { low_va, high_va };
+    const uint32_t collect[3] = { frame_va + (uint32_t)offsetof(LodPassFrame, nodes), frame_va, LOD_PASS_NODES };
+    LodPassFrame *f = GUEST(LodPassFrame, frame_va);
+    const float below = *GUEST(const float, LOD_PASS_LOW_VA), above = *GUEST(const float, LOD_PASS_HIGH_VA);
+
+    f->margin = (ViewVec2){ below, below };
+    guest_call(VEC2_ADD_VA, low_va, eye_va, 1, &margin_va);
+    f->margin = (ViewVec2){ above, above };
+    guest_call(VEC2_ADD_VA, high_va, eye_va, 1, &margin_va);
+    guest_thiscall(GRID_RECT_SET_VA, scene->grid, 2, rectangle);
+    f->count = 0;
+    guest_thiscall(GRID_COLLECT_VA, scene->grid, 3, collect);
+    for (int32_t i = 0; i < f->count; i++) {
+        const uint32_t node = f->nodes[i];
+        GUEST(CameraNode, node)->flags &= ~(uint32_t)CAMERA_NODE_VISITED;
+        guest_thiscall(MODEL_LOD_UPDATE_VA, node, 1, &step);
+    }
+}
+
+/* thiscall (step in seconds, handed on as it came) */
+void lod_glue_pass(void)
+{
+    const uint32_t entry = g_esp, step = guest_arg(0);
+    const uint32_t frame = entry - (uint32_t)sizeof(LodPassFrame);
+    g_esp = frame - 8u;
+    lod_pass(GUEST(const LodScene, g_ecx), step, frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* ------------------------------------------------- fading out with distance */
+
+#define QUAT_FROM_AXIS_ANGLE_VA 0x000D55D0u  /* registers: out, axis; (angle) */
+#define QUAT_TO_MAT4_VA         0x000D58C0u  /* registers: out, quaternion */
+#define MAT4_MULTIPLY_VA        0x000D6480u  /* registers: out, a; (b): out = a x b */
+#define MAT4_INVERSE_RIGID_VA   0x000D69B0u  /* registers: out, matrix */
+#define VEC3_LENGTH_SQ_VA       0x000D4EA0u  /* registers: v; result on the x87 */
+#define VEC3_SCALE_VA           0x000D4A10u  /* registers: out, v; (float) */
+#define VEC3_DOT_VA             0x000D4DD0u  /* registers: a, b; result on the x87 */
+#define FADE_AXES_ANGLE         (-1.57079637f)     /* a quarter turn about x */
+
+typedef struct {
+    uint8_t unknown_0x00[0x30];
+    float   fade_start, fade_end;    /* +0x30  distances, before the level-of-detail scale */
+} FadeRange;
+_Static_assert(offsetof(FadeRange, fade_start) == 0x30, "FadeRange layout");
+
+typedef struct { float x, y, z, w; } FadeVec4;
+
+/* the original's locals, at its own addresses */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    ViewVec3 normal;                 /* +0x10 */
+    uint32_t unknown_0x1C;
+    ViewMat4 range;                  /* +0x20  depths start..end to 0..1, in the camera's axes */
+    uint32_t unknown_0x60;
+    ViewVec3 axis;                   /* +0x64 */
+    FadeVec4 turn;                   /* +0x70 */
+    ViewMat4 in_object;              /* +0x80 */
+    ViewMat4 in_world;               /* +0xC0 */
+} FadeFrame;
+_Static_assert(offsetof(FadeFrame, axis) == 0x64, "FadeFrame layout");
+_Static_assert(offsetof(FadeFrame, in_object) == 0x80, "FadeFrame layout");
+_Static_assert(sizeof(FadeFrame) == 0x100, "FadeFrame layout");
+
+/* the fade range as a matrix in the space of the camera's node: its z axis (as long as the
+ * range) runs along the view, from `start` in front of the camera */
+static void fade_range_matrix(uint32_t frame_va, float start, float length)
+{
+    const uint32_t angle = lod_float_bits(FADE_AXES_ANGLE);
+    const uint32_t turn_va = frame_va + (uint32_t)offsetof(FadeFrame, turn);
+    FadeFrame *f = GUEST(FadeFrame, frame_va);
+
+    f->axis = (ViewVec3){ *GUEST(const float, GAME_FLOAT_1_VA), 0.0f, 0.0f };
+    guest_call(QUAT_FROM_AXIS_ANGLE_VA, turn_va, frame_va + (uint32_t)offsetof(FadeFrame, axis), 1, &angle);
+    guest_call(QUAT_TO_MAT4_VA, frame_va + (uint32_t)offsetof(FadeFrame, range), turn_va, 0, NULL);
+    for (int i = 0; i < 3; i++)
+        f->range.m[2][i] = f->range.m[2][i] * length;
+    f->range.m[3][0] = 0.0f;
+    f->range.m[3][1] = 0.0f - start;
+    f->range.m[3][2] = 0.0f;
+}
+
+/* 0x000E8290: the plane (normal, offset) in an object's own space that measures how far a point
+ * is through its fade range: 0 at the start distance from the camera, 1 at the end one, with
+ *   distance = size_scale x fade + size_bias        (the level-of-detail scale)
+ * The normal is the range's z axis over its squared length, the offset -(origin . normal). */
+static void fade_plane(const FadeRange *fade, uint32_t node_va, float plane[4], uint32_t frame_va)
+{
+    const SharedCamera *camera = GUEST(const SharedCamera, shared_camera_va());
+    const float start = fade->fade_start * camera->size_scale + camera->size_bias;
+    const float end = fade->fade_end * camera->size_scale + camera->size_bias;
+    const uint32_t range_va = frame_va + (uint32_t)offsetof(FadeFrame, range);
+    const uint32_t in_world_va = frame_va + (uint32_t)offsetof(FadeFrame, in_world);
+    const uint32_t in_object_va = frame_va + (uint32_t)offsetof(FadeFrame, in_object);
+    const uint32_t normal_va = frame_va + (uint32_t)offsetof(FadeFrame, normal);
+    const uint32_t inverse_va = node_va + (uint32_t)offsetof(CameraNode, inverse_world);
+    CameraNode *node = GUEST(CameraNode, node_va);
+    FadeFrame *f = GUEST(FadeFrame, frame_va);
+    uint32_t argument;
+
+    fade_range_matrix(frame_va, start, end - start);
+    argument = GUEST(const SharedCamera, shared_camera_va())->node + (uint32_t)offsetof(CameraNode, world);
+    guest_call(MAT4_MULTIPLY_VA, in_world_va, range_va, 1, &argument);
+    if (node->flags & CAMERA_NODE_INVERSE_STALE) {
+        guest_call(MAT4_INVERSE_RIGID_VA, inverse_va, node_va + (uint32_t)offsetof(CameraNode, world), 0, NULL);
+        node->flags &= ~(uint32_t)CAMERA_NODE_INVERSE_STALE;
+    }
+    guest_call(MAT4_MULTIPLY_VA, in_object_va, in_world_va, 1, &inverse_va);
+
+    f->normal = (ViewVec3){ f->in_object.m[2][0], f->in_object.m[2][1], f->in_object.m[2][2] };
+    guest_thiscall(VEC3_LENGTH_SQ_VA, normal_va, 0, NULL);
+    argument = lod_float_bits((float)x87_div(*GUEST(const float, GAME_FLOAT_1_VA), guest_pop_st0()));
+    guest_call(VEC3_SCALE_VA, normal_va, normal_va, 1, &argument);
+    plane[0] = f->normal.x;
+    plane[1] = f->normal.y;
+    plane[2] = f->normal.z;
+    guest_call(VEC3_DOT_VA, in_object_va + (uint32_t)offsetof(ViewMat4, m[3]), normal_va, 0, NULL);
+    plane[3] = (float)-guest_pop_st0();
+}
+
+/* thiscall (node, plane); the original aligns its frame to 16 */
+void lod_glue_fade_plane(void)
+{
+    const uint32_t entry = g_esp, node = guest_arg(0), plane = guest_arg(1);
+    const uint32_t frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(FadeFrame);
+    g_esp = frame;
+    fade_plane(GUEST(const FadeRange, g_ecx), node, GUEST(float, plane), frame);
+    g_esp = entry;
+    guest_return(8);
+}
+
+int lod_writes_fade_plane(GuestRange *out, int max)
+{
+    const uint32_t node = guest_arg(0);
+    int n = add_write_range(out, max, 0, guest_arg(1), sizeof(FadeVec4));
+    n = add_write_range(out, max, n, node + (uint32_t)offsetof(CameraNode, flags), sizeof(uint32_t));
+    return add_write_range(out, max, n, node + (uint32_t)offsetof(CameraNode, inverse_world), sizeof(ViewMat4));
 }

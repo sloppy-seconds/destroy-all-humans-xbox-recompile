@@ -985,6 +985,56 @@ void arrays_glue_keyed_entry12_lookup_second(void)
     guest_return(4);
 }
 
+/* 0x0007B180: look up the three values a name has in the global table: "<name>.1",
+ * "<name>.2" and "<name>.count". The name comes as its hash, which the suffixes are hashed
+ * on to (0x000D54A0 with the hash as the seed). The first two values go to the pair (0
+ * when the entry is missing); the count is returned (-1 when it is missing). */
+#define NAME_HASH_APPEND_VA  0x000D54A0u    /* fastcall: ecx = the text, edx = the hash so far */
+#define VALUE_TABLE_GET_VA   0x00089840u    /* the table's address; reads no register */
+#define VALUE_TABLE_FIND_VA  0x0008ADC0u    /* keyed_entry12_lookup_second */
+#define SUFFIX_FIRST_VA      0x0022C624u    /* ".1" */
+#define SUFFIX_SECOND_VA     0x0022C620u    /* ".2" */
+#define SUFFIX_COUNT_VA      0x0022C618u    /* ".count" */
+
+typedef struct { uint32_t key, unknown_0x04, value; } KeyedValueEntry;
+_Static_assert(sizeof(KeyedValueEntry) == sizeof(KeyedEntry12), "KeyedValueEntry size");
+typedef struct { uint32_t first, second; } NamedPair;
+
+static const KeyedValueEntry *value_table_entry(uint32_t key, bool *found)
+{
+    const uint32_t table = guest_thiscall(VALUE_TABLE_GET_VA, 0, 0, NULL);
+    const uint32_t entry = guest_thiscall(VALUE_TABLE_FIND_VA, table, 1, &key);
+    *found = entry != 0;
+    return GUEST(const KeyedValueEntry, entry);
+}
+
+static uint32_t named_pair_lookup(uint32_t name_hash, NamedPair *pair)
+{
+    const uint32_t first_key = guest_call(NAME_HASH_APPEND_VA, SUFFIX_FIRST_VA, name_hash, 0, NULL);
+    const uint32_t second_key = guest_call(NAME_HASH_APPEND_VA, SUFFIX_SECOND_VA, name_hash, 0, NULL);
+    const uint32_t count_key = guest_call(NAME_HASH_APPEND_VA, SUFFIX_COUNT_VA, name_hash, 0, NULL);
+    bool has_first, has_second, has_count;
+    const KeyedValueEntry *first = value_table_entry(first_key, &has_first);
+    const KeyedValueEntry *second = value_table_entry(second_key, &has_second);
+    const KeyedValueEntry *count = value_table_entry(count_key, &has_count);
+
+    pair->first = has_first ? first->value : 0;
+    pair->second = has_second ? second->value : 0;
+    return has_count ? count->value : UINT32_MAX;
+}
+
+/* fastcall, (hash, pair); eax = the count */
+void arrays_glue_named_pair_lookup(void)
+{
+    g_eax = named_pair_lookup(g_ecx, GUEST(NamedPair, g_edx));
+    guest_return(0);
+}
+
+int arrays_writes_named_pair_lookup(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_edx, sizeof(NamedPair));
+}
+
 
 /* 0x000B9660: the index of the first nonzero entry, or last + 1 when all
  * are zero (0 when the array is empty: last < 0). */

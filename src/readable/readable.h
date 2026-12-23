@@ -212,6 +212,7 @@ static inline uint16_t x87_control_word(void) { return g_fp_control_word; }
 
 /* ---- the x87 hardware model (x87.c) ---- */
 int32_t x87_store_int32(double value, uint16_t control);
+int64_t x87_store_int64(double value, uint16_t control);
 double x87_fcos(double value);
 float sse_rsqrtss(float x);          /* the toolkit's rsqrtss model */
 uint16_t x87_compare(double a, double b);   /* fcom: sets the condition codes */

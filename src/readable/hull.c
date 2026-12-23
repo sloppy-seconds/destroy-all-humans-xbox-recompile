@@ -274,6 +274,44 @@ int hull_writes_search_visible(GuestRange *out, int max)
     return n;
 }
 
+/* 0x001722F0: from the face a point was found nearest to, find the faces the point sees.
+ * The two results (how many border edges, and the last of them) start at 0 and the
+ * interval at (0.00001, the largest float). The start face is cut against the interval
+ * (0x00171E80) and its state byte set to the answer; when that is 1 the search
+ * (0x00171F90) goes on from it and its result is returned, otherwise the answer is 2. */
+#define HULL_SEARCH_VA        0x00171F90u
+#define HULL_INTERVAL_LOW     0.00001f       /* 0x3727C5AC */
+#define HULL_CUT_LOW_RAISED   1
+
+static uint32_t hull_search_from_face(uint32_t vis_va, uint32_t edge_count, uint32_t last_edge,
+                                      uint32_t face_va, uint32_t point)
+{
+    HullVisibility *vis = GUEST(HullVisibility, vis_va);
+    uint32_t cut_args[3] = { point, vis_va + (uint32_t)offsetof(HullVisibility, low),
+                             vis_va + (uint32_t)offsetof(HullVisibility, high) };
+    uint32_t search_args[4] = { edge_count, last_edge, face_va, point };
+    uint8_t answer;
+
+    GUEST_U32(last_edge) = 0;
+    GUEST_U32(edge_count) = 0;
+    vis->high = FLT_MAX;
+    vis->low = HULL_INTERVAL_LOW;
+    answer = (uint8_t)guest_thiscall(HULL_FACE_CUT_VA, face_va, 3, cut_args);
+    GUEST(HullFace, face_va)->state = answer;
+    if (answer != HULL_CUT_LOW_RAISED)
+        return HULL_RESULT_ABORT;
+    return guest_thiscall(HULL_SEARCH_VA, vis_va, 4, search_args);
+}
+
+/* thiscall, the same four arguments as the search; ret 0x10. The writes are the search's
+ * too (hull_writes_search_visible): the interval, the results and the start face are all
+ * in its ranges. */
+void hull_glue_search_from_face(void)
+{
+    g_eax = hull_search_from_face(g_ecx, guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3));
+    guest_return(16);
+}
+
 /* ---------------------------------------------------------------- handing out faces */
 
 typedef struct {

@@ -2106,6 +2106,95 @@ void vecmath_glue_vec4_lerp_to(void)
     guest_return(16);
 }
 
+/* 0x000FA330 / 0x00060740: the value of a keyed track of 4-component (2-component) vectors
+ * at a time t. Each key holds its time, the reciprocal of the time since the key before it
+ * (its rate) and its value. Between two keys the value is
+ *   previous + (key - previous) * ((t - previous.time) * key.rate)
+ * A t at or before the first key (or a NaN, or a track of one key) gives the first key's
+ * value; a t after the last key gives the last key's. The two differ in the arithmetic of
+ * the fraction: SSE for four components, x87 for two. */
+#define VEC4_LERP_TO_VA 0x000FC620u
+#define VEC2_LERP_TO_VA 0x000FC600u
+
+typedef struct { float time, rate; Vec4 value; } Vec4Key;
+typedef struct { float time, rate; Vec2 value; } Vec2Key;
+typedef struct { uint32_t keys, unknown_0x04, count; } VectorKeyTrack;   /* keys: Vec4Key[] or Vec2Key[] */
+_Static_assert(sizeof(Vec4Key) == 0x18, "Vec4Key size");
+_Static_assert(sizeof(Vec2Key) == 0x10, "Vec2Key size");
+_Static_assert(offsetof(VectorKeyTrack, count) == 8, "VectorKeyTrack layout");
+
+/* Where t falls. True: between key *index and the next. False: *index is the key whose
+ * value is the answer. Both key types start with their time. */
+static bool vector_track_find(const VectorKeyTrack *track, uint32_t key_size, float t, uint32_t *index)
+{
+    *index = 0;
+    if (!(t > *GUEST(const float, track->keys)))
+        return false;
+    for (uint32_t i = 1; i < track->count; i++) {
+        if (*GUEST(const float, track->keys + i * key_size) >= t)
+            return true;
+        *index = i;
+    }
+    return false;
+}
+
+static void vector_track_lerp(uint32_t lerp_va, uint32_t track_va, uint32_t out, uint32_t from,
+                              uint32_t to, float fraction)
+{
+    uint32_t args[4] = { out, from, to, 0 };
+    memcpy(&args[3], &fraction, sizeof fraction);
+    guest_thiscall(lerp_va, track_va, 4, args);
+}
+
+static void vec4_track_value(uint32_t track_va, uint32_t out, float t)
+{
+    const VectorKeyTrack *track = GUEST(const VectorKeyTrack, track_va);
+    uint32_t i;
+    const bool between = vector_track_find(track, sizeof(Vec4Key), t, &i);
+    const uint32_t key_va = track->keys + i * (uint32_t)sizeof(Vec4Key);
+    const Vec4Key *key = GUEST(const Vec4Key, key_va);
+
+    if (between)
+        vector_track_lerp(VEC4_LERP_TO_VA, track_va, out, key_va + (uint32_t)offsetof(Vec4Key, value),
+                          key_va + (uint32_t)(sizeof(Vec4Key) + offsetof(Vec4Key, value)),
+                          (t - key[0].time) * key[1].rate);
+    else
+        *GUEST(Vec4, out) = key->value;
+}
+
+static void vec2_track_value(uint32_t track_va, uint32_t out, float t)
+{
+    const VectorKeyTrack *track = GUEST(const VectorKeyTrack, track_va);
+    uint32_t i;
+    const bool between = vector_track_find(track, sizeof(Vec2Key), t, &i);
+    const uint32_t key_va = track->keys + i * (uint32_t)sizeof(Vec2Key);
+    const Vec2Key *key = GUEST(const Vec2Key, key_va);
+
+    if (between)
+        vector_track_lerp(VEC2_LERP_TO_VA, track_va, out, key_va + (uint32_t)offsetof(Vec2Key, value),
+                          key_va + (uint32_t)(sizeof(Vec2Key) + offsetof(Vec2Key, value)),
+                          (float)x87_mul(x87_sub(t, key[0].time), key[1].rate));
+    else
+        *GUEST(Vec2, out) = key->value;
+}
+
+/* thiscall, (out, t); ret 8; eax = out on every path (the interpolation returns it too) */
+void vecmath_glue_vec4_track_value(void)
+{
+    const uint32_t out = guest_arg(0);
+    vec4_track_value(g_ecx, out, STACK_FLOAT(1));
+    g_eax = out;
+    guest_return(8);
+}
+
+void vecmath_glue_vec2_track_value(void)
+{
+    const uint32_t out = guest_arg(0);
+    vec2_track_value(g_ecx, out, STACK_FLOAT(1));
+    g_eax = out;
+    guest_return(8);
+}
+
 /* ---------------------------------------------------------------- appending a timed key */
 
 /* A key of a time-ordered track of 4-vectors: its time, the reciprocal of the step from the key
@@ -2463,6 +2552,129 @@ int vecmath_writes_quat_from_axis_angle(GuestRange *out, int max)
     return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
 }
 
+/* 0x000D54E0: the unit quaternion that turns direction a onto direction b (unit vectors):
+ *     axis = a x b,   s = min(|axis|, 1)
+ *     angle = asin(s) when a . b > 0, else pi - asin(s);   half = angle * 0.5
+ *     out = ( axis * (sin(half) / s),  cos(half) )
+ * An axis shorter than 1e-6 gives the identity, for opposite directions too (kept). The
+ * argument slots are the original's scratch (kept): the second ends holding the factor on the
+ * axis (or its length, for the identity) and the first the half angle. */
+#define TURN_CROSS_VA  0x000D5070u   /* ecx = out, edx = a, (b): out = a x b */
+#define TURN_LENGTH_VA 0x000D4E40u   /* ecx = v; ST0 */
+#define TURN_DOT_VA    0x000D4DD0u   /* ecx = a, edx = b; ST0 */
+#define TURN_ASIN_VA   0x000D4660u   /* (x); ST0 */
+#define TURN_SIN_VA    0x000D44D0u   /* (x); ST0 */
+#define TURN_COS_VA    0x000D4420u   /* (x); ST0 */
+#define TURN_SCALE_VA  0x000D4A10u   /* ecx = out, edx = v, (s): out = v * s */
+#define TURN_PI_VA     0x00233650u   /* pi, as stored */
+
+typedef union { uint32_t vector; uint32_t bits; float value; } TurnSlot;
+typedef struct { TurnSlot a, b; } TurnArgs;
+
+static double turn_call(uint32_t va, uint32_t ecx, uint32_t bits)
+{
+    guest_thiscall(va, ecx, 1, &bits);
+    return guest_pop_st0();
+}
+
+static void quat_between_directions(uint32_t out_va, TurnArgs *args, uint32_t axis_va)
+{
+    const uint32_t a = args->a.vector, b = args->b.vector;
+    Vec4 *out = VEC4(out_va);
+    double length, angle;
+    bool same_side;
+
+    guest_call(TURN_CROSS_VA, axis_va, a, 1, &b);
+    guest_thiscall(TURN_LENGTH_VA, axis_va, 0, NULL);
+    length = guest_pop_st0();
+    args->b.value = (float)length;
+    if ((double)*GUEST(const float, AXIS_MIN_LENGTH_SQ_VA) > length) {
+        out->x = out->y = out->z = 0.0f;
+        out->w = *GUEST(const float, GAME_FLOAT_1_VA);
+        return;
+    }
+    if (args->b.value > *GUEST(const float, GAME_FLOAT_1_VA))
+        args->b.value = *GUEST(const float, GAME_FLOAT_1_VA);
+    guest_call(TURN_DOT_VA, a, b, 0, NULL);
+    same_side = guest_pop_st0() > (double)*GUEST(const float, GAME_FLOAT_0_VA);
+    angle = turn_call(TURN_ASIN_VA, same_side ? a : args->b.bits, args->b.bits);
+    if (!same_side)
+        angle = x87_sub(*GUEST(const float, TURN_PI_VA), angle);
+    args->a.value = (float)x87_mul(angle, *GUEST(const float, GAME_FLOAT_HALF_VA));
+    args->b.value = (float)x87_div(turn_call(TURN_SIN_VA, a, args->a.bits), args->b.value);
+    guest_call(TURN_SCALE_VA, out_va, axis_va, 1, &args->b.bits);
+    out->w = (float)turn_call(TURN_COS_VA, out_va, args->a.bits);
+}
+
+/* thiscall, two arguments (the directions); ret 8; eax = the quaternion. The original's frame
+ * is 0x18 below the entry stack pointer, the axis in the 12 bytes at the top of it. */
+void vecmath_glue_quat_between_directions(void)
+{
+    const uint32_t entry = g_esp, out = g_ecx;
+    g_esp = entry - 0x18u;
+    quat_between_directions(out, GUEST(TurnArgs, entry + 4u), entry - 12u);
+    g_esp = entry;
+    g_eax = out;
+    guest_return(8);
+}
+
+int vecmath_writes_quat_between_directions(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(Vec4));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(TurnArgs));
+}
+
+/* 0x000D6370: a 4x4 matrix whose rows are the axes of a frame looking along a direction d:
+ *     right = unit(d x (0, 0, 1)), or (1, 0, 0) when that is within 0.001 of zero
+ *     row 0 = right,  row 1 = d as it came,  row 2 = right x d,  row 3 = (0, 0, 0, 1)
+ * Returns d.z's bits (the original's last load). */
+#define FRAME_WITHIN_VA    0x000D4D50u   /* ecx = a, edx = b, (tolerance): al = every lane within it */
+#define FRAME_UNIT_VA      0x000D5010u   /* ecx = v, in place */
+#define FRAME_ZERO_VA      0x00278BECu   /* the zero vector, set at run time */
+#define FRAME_NO_RIGHT_LIMIT 0.001f      /* 0x3A83126F */
+
+typedef struct { Vec3 right, up, third; } FrameVectors;                 /* the original's locals */
+typedef struct { Vec3 axis; float w; } FrameRow;
+typedef struct { FrameRow right, forward, third, origin; } FrameMatrix;
+_Static_assert(sizeof(FrameMatrix) == 0x40, "FrameMatrix layout");
+
+static uint32_t matrix_along_direction(FrameMatrix *m, uint32_t direction_va, uint32_t frame_va)
+{
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    const float limit = FRAME_NO_RIGHT_LIMIT;
+    const uint32_t up_va = frame_va + (uint32_t)offsetof(FrameVectors, up);
+    FrameVectors *f = GUEST(FrameVectors, frame_va);
+    const Vec3 *direction = VEC(direction_va);
+    uint32_t limit_bits, z_bits;
+
+    memcpy(&limit_bits, &limit, sizeof limit_bits);
+    f->up = (Vec3){ 0.0f, 0.0f, one };
+    guest_call(TURN_CROSS_VA, frame_va, direction_va, 1, &up_va);
+    if (guest_call(FRAME_WITHIN_VA, frame_va, FRAME_ZERO_VA, 1, &limit_bits) & 0xFFu)
+        f->right = (Vec3){ one, 0.0f, 0.0f };
+    else
+        guest_thiscall(FRAME_UNIT_VA, frame_va, 0, NULL);
+    guest_call(TURN_CROSS_VA, frame_va + (uint32_t)offsetof(FrameVectors, third), frame_va, 1, &direction_va);
+
+    m->right = (FrameRow){ f->right, 0.0f };
+    m->forward = (FrameRow){ *direction, 0.0f };
+    m->third = (FrameRow){ f->third, 0.0f };
+    m->origin = (FrameRow){ { 0.0f, 0.0f, 0.0f }, one };
+    memcpy(&z_bits, &direction->z, sizeof z_bits);
+    return z_bits;
+}
+
+/* fastcall: ecx = the matrix, edx = the direction; ret; eax = the direction's z. The
+ * original's frame is 0x2C below the entry stack pointer, its three vectors at the top of it. */
+void vecmath_glue_matrix_along_direction(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x2Cu;
+    g_eax = matrix_along_direction(GUEST(FrameMatrix, g_ecx), g_edx, entry - (uint32_t)sizeof(FrameVectors));
+    g_esp = entry;
+    guest_return(0);
+}
+
 /* 0x000D4960: out = a * b, lane by lane (one lane stored before the next is read, so out
  * may be a or b). */
 static void vec4_multiply_lanes(Vec4 *out, const Vec4 *a, const Vec4 *b)
@@ -2580,6 +2792,75 @@ int vecmath_writes_point_track_sample(GuestRange *out, int max)
 {
     int n = add_write_range(out, max, 0, guest_arg(1), sizeof(Vec3));
     return add_write_range(out, max, n, g_esp + 12u, sizeof(float));
+}
+
+/* 0x001147E0: advance a point-track player by `dt` and add where it is to a pair of
+ * numbers (only the sampled point's x and y are used). Past the track's last key the
+ * player starts over, keeping the overshoot, when it loops (flag 2); otherwise it drops
+ * the track and is finished. The key found is remembered as the start of the next
+ * search. Returns whether the player is still running. The new time is left in the dt
+ * argument's slot (kept). */
+#define POINT_TRACK_SAMPLE_VA 0x000CDB80u
+#define TRACK_PLAYER_LOOPS 0x02u
+
+typedef struct {
+    uint8_t  flags;              /* +0x00 */
+    uint8_t  unknown_0x01[3];
+    uint32_t track;              /* +0x04  KeyTrack *, 0 when not playing */
+    float    time;               /* +0x08  seconds */
+    uint32_t key;                /* +0x0C  where the next search starts */
+} TrackPlayer;
+_Static_assert(offsetof(TrackPlayer, track) == 0x04, "TrackPlayer layout");
+_Static_assert(offsetof(TrackPlayer, key) == 0x0C, "TrackPlayer layout");
+
+typedef struct { float x, y; } PairSum;
+
+static bool track_player_advance(TrackPlayer *player, float *dt, PairSum *sum, uint32_t point_va)
+{
+    if (!player->track)
+        return false;
+    *dt = (float)x87_add(*dt, player->time);
+    player->time = *dt;
+
+    const KeyTrack *track = GUEST(const KeyTrack, player->track);
+    const PointKey *keys = GUEST(const PointKey, track->keys_va);
+    const float end = (float)x87_mul(keys[track->count - 1].tick, *GUEST(const float, SECONDS_PER_TICK_VA));
+    if (*dt > end) {
+        if (player->flags & TRACK_PLAYER_LOOPS)
+            player->time = (float)x87_sub(*dt, end);
+        else
+            player->track = 0;
+    }
+    if (!player->track)
+        return false;
+
+    uint32_t args[3] = { 0, point_va, player->key };
+    memcpy(&args[0], &player->time, sizeof(float));
+    player->key = guest_thiscall(POINT_TRACK_SAMPLE_VA, player->track, 3, args);
+    const Vec3 *point = GUEST(const Vec3, point_va);
+    sum->x = (float)x87_add(point->x, sum->x);
+    sum->y = (float)x87_add(point->y, sum->y);
+    return true;
+}
+
+/* thiscall, (dt, pair); ret 8; al = still running. The sampled point is a local at
+ * entry - 0x0C, inside the 0x10-byte frame below which one register is saved. */
+void vecmath_glue_track_player_advance(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, sum = guest_arg(1);
+    g_esp = entry - 0x14u;
+    const bool running = track_player_advance(GUEST(TrackPlayer, self), GUEST(float, entry + 4u),
+                                              GUEST(PairSum, sum), entry - 0x0Cu);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (running ? 1u : 0u);
+    guest_return(8);
+}
+
+int vecmath_writes_track_player_advance(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(TrackPlayer));
+    n = add_write_range(out, max, n, g_esp + 4u, sizeof(float));
+    return add_write_range(out, max, n, guest_arg(1), sizeof(PairSum));
 }
 
 
@@ -3052,4 +3333,31 @@ int vecmath_writes_heading_set(GuestRange *out, int max)
     const uint32_t follow = (uint32_t)offsetof(HeadingFollower, angle_0x1E0);
     int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(HeadingFollower, heading), sizeof(float));
     return add_write_range(out, max, n, g_ecx + follow, (uint32_t)sizeof(HeadingFollower) - follow);
+}
+
+/* 0x00139AF0: the C runtime's float to integer: towards zero, whatever rounding the FPU is
+ * set to, 64 bits wide. It stores the value rounded the FPU's way, then steps back by one
+ * when that went away from zero, which the sign of the remainder tells (a float, kept). What
+ * does not fit (or a NaN) gives the lowest integer. */
+static int64_t float_to_integer(double value)
+{
+    const int64_t nearest = x87_store_int64(value, x87_control_word());
+    float rest;
+
+    if (nearest == 0 || nearest == INT64_MIN)
+        return nearest;
+    rest = (float)x87_sub(value, (double)nearest);
+    if (signbit((float)value))
+        return nearest + (rest > 0.0f ? 1 : 0);
+    return nearest - (rest < 0.0f ? 1 : 0);
+}
+
+/* the value on the x87 stack, popped; the result in edx:eax (nearly every caller reads only
+ * eax, which is what the harness compares) */
+void vecmath_glue_float_to_integer(void)
+{
+    const uint64_t result = (uint64_t)float_to_integer(guest_pop_st0());
+    g_eax = (uint32_t)result;
+    g_edx = (uint32_t)(result >> 32);
+    guest_return(0);
 }

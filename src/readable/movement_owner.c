@@ -1403,3 +1403,49 @@ void movement_glue_owner_apply(void)
     g_esp = E0;
     guest_return(0x10);
 }
+
+/* 0x00050C50: is the owner still slow, or only just out of the condition its two stamps time?
+ * True when its speed is below the type's limit, or when the time since the stamp
+ * (0x00082340) is below the type's; false for a NaN in both. Reached through the owner's
+ * vtable (0x00226264); what asks is not known. */
+#define FN_TIME_SINCE_STAMP 0x00082340u      /* thiscall on the owner; ST0 */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x20];
+    float    speed;             /* +0x20 */
+    uint8_t  unknown_0x24[0x6C - 0x24];
+    uint32_t character;         /* +0x6C  SlowCheckCharacter * */
+} SlowCheckOwner;
+_Static_assert(offsetof(SlowCheckOwner, speed) == 0x20, "SlowCheckOwner layout");
+_Static_assert(offsetof(SlowCheckOwner, character) == 0x6C, "SlowCheckOwner layout");
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t type; } SlowCheckCharacter;   /* +0x1C */
+typedef struct {
+    uint8_t unknown_0x00[0x1C8];
+    float   recent_time;        /* +0x1C8 */
+    uint8_t unknown_0x1CC[0x1E4 - 0x1CC];
+    float   slow_speed;         /* +0x1E4 */
+} SlowCheckType;
+_Static_assert(offsetof(SlowCheckType, recent_time) == 0x1C8, "SlowCheckType layout");
+_Static_assert(offsetof(SlowCheckType, slow_speed) == 0x1E4, "SlowCheckType layout");
+
+static bool movement_owner_slow_or_recent(uint32_t owner_va)
+{
+    const SlowCheckOwner *owner = GUEST(const SlowCheckOwner, owner_va);
+    const SlowCheckType *type = GUEST(const SlowCheckType,
+                                      GUEST(const SlowCheckCharacter, owner->character)->type);
+    if (owner->speed < type->slow_speed)
+        return true;
+    guest_thiscall(FN_TIME_SINCE_STAMP, owner_va, 0, NULL);
+    return guest_pop_st0() < (double)type->recent_time;
+}
+
+/* thiscall, no arguments; ret; eax = 1 or 0. The original has one register saved when it
+ * calls out. */
+void movement_glue_owner_slow_or_recent(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = movement_owner_slow_or_recent(g_ecx) ? 1u : 0u;
+    g_esp = entry;
+    guest_return(0);
+}

@@ -617,6 +617,92 @@ int containers_writes_arg0_slot(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
 }
 
+/* 0x00101530: place a line of text in its box. The text starts at the box's origin; its
+ * width is the span of its characters (0x001A1790) and its height the font's line height
+ * times the vertical scale. It is centred vertically,
+ *   y = (box_height - height) 0.5 + y
+ * and horizontally by the alignment: 1 centred, x = (box_width - width) 0.5 + x;
+ * 2 to the right, x = (box_width - width) + x; anything else stays at the left.
+ * Nothing happens while the label is off or has no font. */
+#define KEY_LIST_SPAN_VA 0x001A1790u
+
+typedef struct {
+    float    x, y;               /* +0x00, +0x04 */
+    float    scale_x, scale_y;   /* +0x08, +0x0C */
+    uint32_t keys;               /* +0x10  the characters: a KeyList begins at x */
+    int32_t  count;              /* +0x14 */
+} TextRun;
+
+typedef struct { uint8_t unknown_0x00[0x0C]; int16_t line_height; } FontMetrics;
+typedef struct { uint32_t unknown_0x00; uint32_t metrics; } TextFont;
+
+typedef struct {
+    uint8_t  unknown_0x000[0x04];
+    uint8_t  active;             /* +0x004 */
+    uint8_t  unknown_0x005[0x63];
+    float    box_width;          /* +0x068 */
+    float    box_height;         /* +0x06C */
+    uint8_t  unknown_0x070[0x08];
+    float    origin_x;           /* +0x078 */
+    float    origin_y;           /* +0x07C */
+    uint8_t  unknown_0x080[0x30];
+    uint32_t font;               /* +0x0B0  TextFont * */
+    uint8_t  unknown_0x0B4[0x100];
+    TextRun  run;                /* +0x1B4 */
+    uint8_t  unknown_0x1CC[0x1C];
+    float    text_width;         /* +0x1E8 */
+    float    text_height;        /* +0x1EC */
+    uint32_t alignment;          /* +0x1F0 */
+} TextLabel;
+_Static_assert(offsetof(FontMetrics, line_height) == 0x0C, "FontMetrics layout");
+_Static_assert(offsetof(TextLabel, box_width) == 0x68, "TextLabel layout");
+_Static_assert(offsetof(TextLabel, origin_x) == 0x78, "TextLabel layout");
+_Static_assert(offsetof(TextLabel, font) == 0xB0, "TextLabel layout");
+_Static_assert(offsetof(TextLabel, run) == 0x1B4, "TextLabel layout");
+_Static_assert(offsetof(TextLabel, text_width) == 0x1E8, "TextLabel layout");
+_Static_assert(offsetof(TextLabel, alignment) == 0x1F0, "TextLabel layout");
+
+enum { ALIGN_CENTRE = 1, ALIGN_RIGHT = 2 };
+
+static void text_label_place(uint32_t label_va)
+{
+    TextLabel *label = GUEST(TextLabel, label_va);
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    const uint32_t run_va = label_va + (uint32_t)offsetof(TextLabel, run);
+
+    if (!label->active || !label->font)
+        return;
+    label->run.x = label->origin_x;
+    label->run.y = label->origin_y;
+    guest_thiscall(KEY_LIST_SPAN_VA, label->font, 1, &run_va);
+    label->text_width = (float)guest_pop_st0();
+
+    const TextFont *font = GUEST(const TextFont, label->font);
+    const float height = (float)GUEST(const FontMetrics, font->metrics)->line_height * label->run.scale_y;
+    label->text_height = height;
+    label->run.y = (label->box_height - height) * half + label->run.y;
+
+    if (label->alignment == ALIGN_CENTRE)
+        label->run.x = (label->box_width - label->text_width) * half + label->run.x;
+    else if (label->alignment == ALIGN_RIGHT)
+        label->run.x = (label->box_width - label->text_width) + label->run.x;
+}
+
+/* thiscall; plain ret; no caller reads a result (what is left depends on the path) */
+void containers_glue_text_label_place(void)
+{
+    text_label_place(g_ecx);
+    guest_return(0);
+}
+
+/* the position in the run, the width and the height (the span writes only its own
+ * argument slot); declared on the early return too, which writes nothing */
+int containers_writes_text_label_place(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(TextLabel, run), sizeof(TextRun));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(TextLabel, text_width), 2u * sizeof(float));
+}
+
 /* 0x001A1740: keyed_span's twin for the tables whose records hold the two
  * 16-bit values two bytes further on: the span of the record for the 16-bit
  * key, as a float (0.0 when absent). The argument slot is left holding the key
@@ -2615,6 +2701,88 @@ int containers_writes_destroy_226e60(GuestRange *out, int max)
     return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ArrayOwner226E60, array.count), sizeof(uint32_t));
 }
 
+/* 0x000299B0: the destructor of the class with the vtable at 0x0022803C, which adds nothing
+ * to the 0x00226E60 class: put its own vtable back, then run the base's destructor. The
+ * result is the base's. */
+#define VTABLE_22803C     0x0022803Cu
+#define DESTROY_226E60_VA 0x0001AF40u
+
+static uint32_t destroy_22803c(uint32_t self)
+{
+    GUEST(ArrayOwner226E60, self)->vtable = VTABLE_22803C;
+    return guest_thiscall(DESTROY_226E60_VA, self, 0, NULL);
+}
+
+/* thiscall, no arguments; the base's destructor is a tail jump */
+void containers_glue_destroy_22803c(void)
+{
+    g_eax = destroy_22803c(g_ecx);
+    guest_return(0);
+}
+
+/* 0x0001C630, 0x0001C260, 0x00029480: deleting destructors of the state classes built on the
+ * 0x00226E60 class. The first serves the 37 classes with nothing of their own to destroy. The
+ * other two are for states with a 0x00226F44 object inside at +0x48, which is destroyed
+ * first (all that does is put its vtable back). All run the base's destructor, free the
+ * state if asked, and return it. */
+#define VTABLE_226F44 0x00226F44u
+#define VTABLE_227FE8 0x00227FE8u
+#define VTABLE_227FDC 0x00227FDCu
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint8_t  unknown_0x04[0x44];
+    uint32_t part_vtable;        /* +0x48  the inner object's first word */
+} StateWithPart;
+_Static_assert(offsetof(StateWithPart, part_vtable) == 0x48, "StateWithPart layout");
+
+static uint32_t state_delete(uint32_t self, uint32_t flags)
+{
+    guest_thiscall(DESTROY_226E60_VA, self, 0, NULL);
+    return memory_finish_delete(self, flags);
+}
+
+/* The inner object's address, null for a null state: the store then goes to address 0
+ * (kept: the compiler's cast to a second base class tests the pointer, the store does not). */
+static uint32_t state_part_of(uint32_t self)
+{
+    return self ? self + (uint32_t)offsetof(StateWithPart, part_vtable) : 0;
+}
+
+static uint32_t state_with_part_delete(uint32_t self, uint32_t flags)
+{
+    *GUEST(uint32_t, state_part_of(self)) = VTABLE_226F44;
+    return state_delete(self, flags);
+}
+
+static uint32_t state_227fe8_delete(uint32_t self, uint32_t flags)
+{
+    StateWithPart *state = GUEST(StateWithPart, self);
+    state->vtable = VTABLE_227FE8;
+    state->part_vtable = VTABLE_227FDC;
+    state->part_vtable = VTABLE_226F44;
+    return state_delete(self, flags);
+}
+
+/* All three: thiscall, one stack argument (the delete flags); ret 4; the object. */
+void containers_glue_state_delete(void)           { g_eax = state_delete(g_ecx, guest_arg(0)); guest_return(4); }
+void containers_glue_state_with_part_delete(void) { g_eax = state_with_part_delete(g_ecx, guest_arg(0)); guest_return(4); }
+void containers_glue_state_227fe8_delete(void)    { g_eax = state_227fe8_delete(g_ecx, guest_arg(0)); guest_return(4); }
+
+/* What the base's destructor writes (its object is this one, still in ecx), then the one
+ * free: the destructor itself frees nothing. */
+int containers_writes_state_delete(GuestRange *out, int max)
+{
+    return memory_finish_delete_writes(out, max, containers_writes_destroy_226e60(out, max), g_ecx, guest_arg(0));
+}
+
+int containers_writes_state_with_part_delete(GuestRange *out, int max)
+{
+    int n = containers_writes_destroy_226e60(out, max);
+    n = add_write_range(out, max, n, state_part_of(g_ecx), sizeof(uint32_t));
+    return memory_finish_delete_writes(out, max, n, g_ecx, guest_arg(0));
+}
+
 /* An entry of a table sorted by its second word (signed), with a count (+4) and the entries
  * (+0x0C): the layout of SortedPairTable, entries as {value, key}. The search for where
  * a key belongs is 0x0001ED30 and the make-room-for-one shift is 0x000A7130 (neither
@@ -2949,6 +3117,54 @@ int containers_writes_inline_array24_insert(GuestRange *out, int max)
         n = add_write_range(out, max, n, inline_array24_at(g_ecx, (uint32_t)index),
                             (a->count - (uint32_t)index + 1u) * (uint32_t)sizeof(Element24));
     return n;
+}
+
+/* 0x00094BA0: make the array hold one entry for an object, or nothing when there is no
+ * object: every element is erased, then a new one is inserted at the end. The element is
+ * the object, the caller's value, three zeros and the object's word at +0x10. */
+#define INLINE_ARRAY24_INSERT_VA 0x00094B20u
+
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t field_0x10; } ArrayEntrySource;
+typedef struct { uint32_t object, value, zero[3], object_field_0x10; } ObjectElement24;
+_Static_assert(offsetof(ArrayEntrySource, field_0x10) == 0x10, "ArrayEntrySource layout");
+_Static_assert(sizeof(ObjectElement24) == sizeof(Element24), "ObjectElement24 size");
+
+/* element_va is the original's local the element is built in, slot_va where the insert
+ * stores the new element's address. Returns the insert's result, 0 without an object. */
+static uint32_t inline_array24_set_only(uint32_t self, uint32_t object, uint32_t value,
+                                        uint32_t element_va, uint32_t slot_va)
+{
+    ObjectElement24 *element = GUEST(ObjectElement24, element_va);
+    uint32_t range[2] = { inline_array24_at(self, 0),
+                          inline_array24_at(self, GUEST(const InlineArray24, self)->count) };
+    guest_thiscall(INLINE_ARRAY24_ERASE_VA, self, 2, range);
+    if (!object)
+        return 0;
+    element->object = object;
+    element->value = value;
+    element->zero[0] = element->zero[1] = element->zero[2] = 0;
+    element->object_field_0x10 = GUEST(const ArrayEntrySource, object)->field_0x10;
+    uint32_t insert_args[3] = { slot_va, inline_array24_at(self, GUEST(const InlineArray24, self)->count),
+                                element_va };
+    return guest_thiscall(INLINE_ARRAY24_INSERT_VA, self, 3, insert_args);
+}
+
+/* thiscall, (object, value); ret 8. The element is the original's local, 0x18 below the
+ * entry esp; the insert's result slot is the object's own argument slot. */
+void containers_glue_inline_array24_set_only(void)
+{
+    const uint32_t entry = g_esp, object = guest_arg(0), value = guest_arg(1);
+    g_esp = entry - 0x1Cu;
+    g_eax = inline_array24_set_only(g_ecx, object, value, entry - 0x18u, entry + 4u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* erasing everything moves nothing, so: the count, the one element, the argument slot */
+int containers_writes_inline_array24_set_only(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(InlineArray24));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
 }
 
 /* ---------------------------------------------------------------- inline 56-byte array */
@@ -3510,6 +3726,72 @@ void containers_glue_node_first_attribute(void)
     guest_return(0);
 }
 
+/* 0x00129A90: a node has gone: take the id in its first attribute (0x0012AD10) out of the
+ * holder's array of ids, if it is there, and count one node less either way (kept). A node
+ * without the attribute gives id 0, which is looked for like any other. The result
+ * register is the erase's new count, or the end of the array when nothing was erased. */
+#define NODE_FIRST_ATTRIBUTE_VA 0x0012AD10u
+#define DWORD_ARRAY_ERASE_VA    0x00011C50u
+
+typedef struct { uint32_t unknown_0x00; uint32_t node; } NodeEvent;      /* node: AttrNode * */
+typedef struct { uint32_t count, unknown_0x04, data; } IdArray;          /* data: uint32_t[count] */
+typedef struct {
+    uint8_t  unknown_0x00[0x2C];
+    IdArray  ids;                /* +0x2C */
+    uint32_t live_nodes;         /* +0x38 */
+} NodeIdHolder;
+_Static_assert(offsetof(NodeEvent, node) == 4, "NodeEvent layout");
+_Static_assert(offsetof(IdArray, data) == 8, "IdArray layout");
+_Static_assert(offsetof(NodeIdHolder, ids) == 0x2C, "NodeIdHolder layout");
+_Static_assert(offsetof(NodeIdHolder, live_nodes) == 0x38, "NodeIdHolder layout");
+
+/* the index of the id, or the count when it is not in the array */
+static uint32_t id_array_find(const IdArray *ids, uint32_t id)
+{
+    const uint32_t *data = GUEST(const uint32_t, ids->data);
+    uint32_t i = 0;
+    while (i != ids->count && data[i] != id)
+        i++;
+    return i;
+}
+
+static uint32_t node_id_remove(uint32_t self, const NodeEvent *event)
+{
+    NodeIdHolder *holder = GUEST(NodeIdHolder, self);
+    const uint32_t id = guest_thiscall(NODE_FIRST_ATTRIBUTE_VA, event->node, 0, NULL);
+    const uint32_t index = id_array_find(&holder->ids, id);
+    const uint32_t entry = holder->ids.data + index * (uint32_t)sizeof(uint32_t);
+    uint32_t result = entry;
+
+    if (index != holder->ids.count) {
+        const uint32_t range[2] = { entry, entry + (uint32_t)sizeof(uint32_t) };
+        result = guest_thiscall(DWORD_ARRAY_ERASE_VA, self + (uint32_t)offsetof(NodeIdHolder, ids), 2, range);
+    }
+    holder->live_nodes--;
+    return result;
+}
+
+/* thiscall, (event); ret 4; reached through a vtable only, so all of eax is kept */
+void containers_glue_node_id_remove(void)
+{
+    g_eax = node_id_remove(g_ecx, GUEST(const NodeEvent, guest_arg(0)));
+    guest_return(4);
+}
+
+/* the count of nodes, the array's count, and the ids from the removed one to the last but one */
+int containers_writes_node_id_remove(GuestRange *out, int max)
+{
+    const IdArray *ids = &GUEST(const NodeIdHolder, g_ecx)->ids;
+    const uint32_t id = node_first_attribute(GUEST(const AttrNode, GUEST(const NodeEvent, guest_arg(0))->node));
+    const uint32_t index = id_array_find(ids, id);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(NodeIdHolder, live_nodes), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(NodeIdHolder, ids), sizeof(uint32_t));
+    if (index != ids->count)
+        n = add_write_range(out, max, n, ids->data + index * (uint32_t)sizeof(uint32_t),
+                            (ids->count - index - 1u) * (uint32_t)sizeof(uint32_t));
+    return n;
+}
+
 /* 0x000EBCC0: reset a group of slot members to "nothing selected": every member's slot word
  * (+0x88) becomes -1, the group's counters, selection and flags go back to their start values,
  * and the group's array of 8-byte entries (+0x20) is emptied through qword_array_erase.
@@ -3576,6 +3858,96 @@ int containers_writes_slot_group_reset(GuestRange *out, int max)
     const SlotGroup *g = GUEST(const SlotGroup, g_ecx);
     int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SlotGroup, flag),
                             (uint32_t)(sizeof(SlotGroup) - offsetof(SlotGroup, flag)));
+    for (uint32_t i = 0; i < g->member_count && n >= 0; i++)
+        n = add_write_range(out, max, n, GUEST(const uint32_t, g->members)[i] + (uint32_t)offsetof(SlotMember, slot),
+                            sizeof(uint16_t));
+    return n;
+}
+
+/* 0x000EBD40: put the renderer's draw state back to its start: the slot group at +0x4C is
+ * reset (0x000EBCC0), the counters are zeroed, every "current" index becomes "none", and
+ * the offset at +0xE4 flips between the two halves of a double buffer: 0 when it was at
+ * or past 0x800 (signed), 0x800 otherwise. Returns that new offset. */
+#define SLOT_GROUP_RESET_VA 0x000EBCC0u
+#define DRAW_BUFFER_HALF    0x800
+
+typedef struct {
+    uint32_t  unknown_0x00;
+    uint32_t  zero_0x04;
+    uint8_t   unknown_0x08[0x14];
+    uint8_t   flag_0x1C;
+    uint8_t   unknown_0x1D[3];
+    uint32_t  zero_0x20[7];          /* +0x20 .. +0x3B */
+    uint16_t  none_0x3C[2];
+    uint32_t  unknown_0x40;
+    uint32_t  zero_0x44[2];
+    SlotGroup slots;                 /* +0x4C */
+    uint16_t  none_0x94;
+    uint8_t   unknown_0x96[2];
+    uint32_t  zero_0x98[2];
+    uint16_t  none_0xA0;
+    uint8_t   unknown_0xA2[2];
+    uint16_t  none_0xA4;
+    uint8_t   unknown_0xA6[2];
+    uint16_t  none_0xA8[2];
+    uint16_t  zero_0xAC;
+    uint8_t   unknown_0xAE[2];
+    uint32_t  none_0xB0;             /* all 32 bits set */
+    uint32_t  none_0xB4[2];          /* 0xFFFF in a dword */
+    uint16_t  none_0xBC;
+    uint8_t   flag_0xBE;
+    uint8_t   unknown_0xBF;
+    uint32_t  zero_0xC0[2];
+    uint8_t   unknown_0xC8[0x1C];
+    int32_t   buffer_offset;         /* +0xE4 */
+} DrawSlotState;
+_Static_assert(offsetof(DrawSlotState, flag_0x1C) == 0x1C, "DrawSlotState layout");
+_Static_assert(offsetof(DrawSlotState, none_0x3C) == 0x3C, "DrawSlotState layout");
+_Static_assert(offsetof(DrawSlotState, slots) == 0x4C, "DrawSlotState layout");
+_Static_assert(offsetof(DrawSlotState, none_0x94) == 0x94, "DrawSlotState layout");
+_Static_assert(offsetof(DrawSlotState, none_0xA8) == 0xA8, "DrawSlotState layout");
+_Static_assert(offsetof(DrawSlotState, none_0xB4) == 0xB4, "DrawSlotState layout");
+_Static_assert(offsetof(DrawSlotState, zero_0xC0) == 0xC0, "DrawSlotState layout");
+_Static_assert(offsetof(DrawSlotState, buffer_offset) == 0xE4, "DrawSlotState layout");
+
+static int32_t draw_slot_state_reset(uint32_t self)
+{
+    DrawSlotState *s = GUEST(DrawSlotState, self);
+
+    guest_thiscall(SLOT_GROUP_RESET_VA, self + (uint32_t)offsetof(DrawSlotState, slots), 0, NULL);
+    memset(s->zero_0x44, 0, sizeof s->zero_0x44);
+    memset(s->zero_0x20, 0, sizeof s->zero_0x20);
+    s->zero_0x04 = 0;
+    s->flag_0x1C = 0;
+    s->none_0x3C[0] = s->none_0x3C[1] = SLOT_NONE_16;
+    s->none_0x94 = SLOT_NONE_16;
+    s->none_0xB4[0] = s->none_0xB4[1] = SLOT_NONE_16;
+    s->none_0xBC = SLOT_NONE_16;
+    memset(s->zero_0x98, 0, sizeof s->zero_0x98);
+    s->zero_0xAC = 0;
+    memset(s->zero_0xC0, 0, sizeof s->zero_0xC0);
+    s->flag_0xBE = 0;
+    s->none_0xA8[0] = s->none_0xA8[1] = SLOT_NONE_16;
+    s->none_0xA4 = SLOT_NONE_16;
+    s->none_0xA0 = SLOT_NONE_16;
+    s->none_0xB0 = UINT32_MAX;
+    s->buffer_offset = s->buffer_offset >= DRAW_BUFFER_HALF ? 0 : DRAW_BUFFER_HALF;
+    return s->buffer_offset;
+}
+
+/* thiscall, no arguments; eax = the new offset */
+void containers_glue_draw_slot_state_reset(void)
+{
+    g_eax = (uint32_t)draw_slot_state_reset(g_ecx);
+    guest_return(0);
+}
+
+/* the object, and what the group's reset writes outside it: each member's slot word (its
+ * entries array is erased whole, which moves nothing) */
+int containers_writes_draw_slot_state_reset(GuestRange *out, int max)
+{
+    const SlotGroup *g = &GUEST(const DrawSlotState, g_ecx)->slots;
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(DrawSlotState));
     for (uint32_t i = 0; i < g->member_count && n >= 0; i++)
         n = add_write_range(out, max, n, GUEST(const uint32_t, g->members)[i] + (uint32_t)offsetof(SlotMember, slot),
                             sizeof(uint16_t));

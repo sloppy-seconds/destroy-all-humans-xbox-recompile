@@ -3195,7 +3195,7 @@ int memory_finish_delete_writes(GuestRange *out, int max, int n, uint32_t self, 
  * its writes are found by working both out on a sketch: the few heap words the frees
  * change, held on the host over guest memory that is only read. The steps are those of
  * heap_free, heap_merge and bucket_unlink; every word they store is declared. */
-#define HEAP_SKETCH_WORDS 32     /* one free stores at most 10 different words */
+#define HEAP_SKETCH_WORDS 1024   /* one free stores at most 10 different words */
 
 typedef struct { uint32_t va, value; } SketchWord;
 typedef struct {
@@ -3322,6 +3322,115 @@ int memory_free_two_writes(GuestRange *out, int max, int n, uint32_t first, uint
         return -1;
     for (int i = 0; i < s.count; i++)
         n = add_write_range(out, max, n, s.word[i].va, (uint32_t)sizeof(uint32_t));
+    return n;
+}
+
+/* Any number of frees in a row, null pointers skipped. Each free joins its block to the free
+ * blocks touching it, so when all are done every freed block lies in a run: the unbroken
+ * stretch of blocks around it that were free on entry or are freed here. What the frees may
+ * store, in whatever order they come:
+ *   - the heap's own header (list heads, free bytes, last block);
+ *   - the headers of a run's blocks, and the back pointer of the block just above the run
+ *     (a merge joins two blocks of one run, and stores only in the lower one and in the
+ *     block above them);
+ *   - taking a block off its free list stores in the link before it. Blocks put on a list
+ *     here go in at the front and belong to runs, so that link is in the heap header, in a
+ *     run, or in the nearest block before it, on the list as entered, outside every run.
+ * All of that is read from the entry state. A block freed twice, or free already, gives -1:
+ * its size word no longer says where the next block is. */
+#define HEAP_BLOCK_SET_MAX 512
+
+typedef struct { uint32_t va[HEAP_BLOCK_SET_MAX]; int count; } HeapBlockSet;
+
+static bool block_set_has(const HeapBlockSet *set, uint32_t block)
+{
+    for (int i = 0; i < set->count; i++)
+        if (set->va[i] == block)
+            return true;
+    return false;
+}
+
+static bool block_set_add(HeapBlockSet *set, uint32_t block)
+{
+    if (set->count == HEAP_BLOCK_SET_MAX)
+        return false;
+    set->va[set->count++] = block;
+    return true;
+}
+
+static bool block_free_on_entry(uint32_t block)
+{
+    return (GUEST(const HeapBlock, block)->size_flags & HEAP_FREE_BIT) != 0;
+}
+
+static bool block_joins(const HeapBlockSet *freed, uint32_t block)
+{
+    return block_free_on_entry(block) || block_set_has(freed, block);
+}
+
+static uint32_t block_above(uint32_t block)
+{
+    return block + (GUEST(const HeapBlock, block)->size_flags & ~HEAP_FREE_BIT) + HEAP_BLOCK_USER;
+}
+
+/* Add the run around `block` to `runs`, with the ranges that are the run's own. */
+static int block_run_writes(GuestRange *out, int max, int n, const HeapBlockSet *freed,
+                            HeapBlockSet *runs, uint32_t block)
+{
+    uint32_t heap = GUEST(const HeapBlock, block)->heap, end = GUEST(const Heap, heap)->end;
+    uint32_t below = GUEST(const HeapBlock, block)->prev;
+    while (below && block_joins(freed, below)) {
+        block = below;
+        below = GUEST(const HeapBlock, block)->prev;
+    }
+    do {
+        if (!block_set_add(runs, block))
+            return -1;
+        n = add_write_range(out, max, n, block, (uint32_t)sizeof(HeapBlock));
+        block = block_above(block);
+    } while (block < end && block_joins(freed, block));
+    return block < end ? add_write_range(out, max, n, BLOCK_WORD(block, prev), (uint32_t)sizeof(uint32_t)) : n;
+}
+
+/* The nearest block before `block` on its free list that is in no run; 0 when there is none. */
+static uint32_t free_list_link_outside(const HeapBlockSet *runs, uint32_t block)
+{
+    const HeapBlock *b = GUEST(const HeapBlock, block);
+    uint32_t cls = highest_bit(b->size_flags & ~HEAP_FREE_BIT), outside = 0;
+    uint32_t node = GUEST(const Heap, b->heap)->bucket_head[cls];
+    for (; node && node != block; node = GUEST(const HeapBlock, node)->next_free)
+        if (!block_set_has(runs, node))
+            outside = node;
+    return node ? outside : 0;
+}
+
+int memory_free_many_writes(GuestRange *out, int max, int n, const uint32_t *blocks, int count);
+int memory_free_many_writes(GuestRange *out, int max, int n, const uint32_t *blocks, int count)
+{
+    HeapBlockSet freed = { .count = 0 }, runs = { .count = 0 };
+    uint32_t heap_declared = 0;
+    if (heap_dealloc_target() != HEAP_FREE_VA)
+        return -1;
+    for (int i = 0; i < count; i++) {
+        uint32_t block = blocks[i] ? heap_block_of(blocks[i]) : 0;
+        if (block && (block_joins(&freed, block) || !block_set_add(&freed, block)))
+            return -1;
+    }
+    for (int i = 0; i < freed.count; i++) {
+        uint32_t heap = GUEST(const HeapBlock, freed.va[i])->heap;
+        if (heap != heap_declared)
+            n = add_write_range(out, max, n, heap, (uint32_t)sizeof(Heap));
+        heap_declared = heap;
+        if (!block_set_has(&runs, freed.va[i]))
+            n = block_run_writes(out, max, n, &freed, &runs, freed.va[i]);
+        if (n < 0)
+            return -1;
+    }
+    for (int i = 0; i < runs.count; i++) {
+        uint32_t link = block_free_on_entry(runs.va[i]) ? free_list_link_outside(&runs, runs.va[i]) : 0;
+        if (link)
+            n = add_write_range(out, max, n, BLOCK_WORD(link, next_free), (uint32_t)sizeof(uint32_t));
+    }
     return n;
 }
 
@@ -3464,6 +3573,224 @@ int memory_writes_block_pair_free(GuestRange *out, int max)
 {
     const OwnedBlockPair *pair = GUEST(const OwnedBlockPair, g_ecx);
     return memory_free_two_writes(out, max, 0, pair->block[1], pair->block[0]);
+}
+
+/* ---- routines that free a run of blocks ----
+ * The frees are worked out one after another on one sketch (above), so each meets the
+ * heap as the ones before it left it. A free needs at most 10 words of the sketch; when
+ * fewer are left the call is declined (about a hundred scattered blocks). */
+static bool sketch_free_next(HeapSketch *s, uint32_t block)
+{
+    if (s->count > HEAP_SKETCH_WORDS - 10)
+        return false;
+    sketch_free(s, block);
+    return true;
+}
+
+static int sketch_word_order(const void *a, const void *b)
+{
+    const uint32_t x = ((const SketchWord *)a)->va, y = ((const SketchWord *)b)->va;
+    return (x > y) - (x < y);
+}
+
+/* Declares every word on the sketch, neighbouring words as one range. */
+static int sketch_ranges(GuestRange *out, int max, int n, HeapSketch *s)
+{
+    qsort(s->word, (size_t)s->count, sizeof s->word[0], sketch_word_order);
+    for (int i = 0, run; i < s->count; i += run) {
+        for (run = 1; i + run < s->count; run++)
+            if (s->word[i + run].va != s->word[i].va + (uint32_t)run * (uint32_t)sizeof(uint32_t))
+                break;
+        n = add_write_range(out, max, n, s->word[i].va, (uint32_t)run * (uint32_t)sizeof(uint32_t));
+    }
+    return n;
+}
+
+/* 0x000E6B90. Give back the loaded blocks of a resource's parts: each part has two or
+ * three (the second is optional). A block's second word is where it came from; that
+ * goes back into the part's slot with the top bit set, marking it as not loaded. The
+ * part list is then dropped. */
+#define PART_NOT_LOADED 0x80000000u
+
+typedef struct { uint32_t unknown_0x00; uint32_t home; } LoadedBlock;
+typedef struct {
+    uint32_t first;              /* +0x00  LoadedBlock * */
+    uint32_t optional;           /* +0x04  LoadedBlock * or 0 */
+    uint32_t third;              /* +0x08  LoadedBlock * */
+    uint32_t unknown_0x0C[5];
+} ResourcePart;
+_Static_assert(sizeof(ResourcePart) == 0x20, "ResourcePart size");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x4C];
+    uint32_t parts;              /* +0x4C  ResourcePart[] */
+    int32_t  part_count;         /* +0x50 */
+} PartedResource;
+_Static_assert(offsetof(PartedResource, parts) == 0x4C, "PartedResource layout");
+_Static_assert(offsetof(PartedResource, part_count) == 0x50, "PartedResource layout");
+
+static void part_block_unload(uint32_t *slot)
+{
+    const uint32_t home = GUEST(const LoadedBlock, *slot)->home;
+    game_free(*slot);
+    *slot = home | PART_NOT_LOADED;
+}
+
+static void resource_parts_unload(PartedResource *resource)
+{
+    for (int32_t i = 0; i < resource->part_count; i++) {
+        ResourcePart *part = &GUEST(ResourcePart, resource->parts)[i];
+        part_block_unload(&part->first);
+        part_block_unload(&part->third);
+        if (part->optional)
+            part_block_unload(&part->optional);
+    }
+    resource->parts = 0;
+}
+
+/* thiscall; plain ret; no caller reads a result (a count is left in eax) */
+void memory_glue_resource_parts_unload(void)
+{
+    resource_parts_unload(GUEST(PartedResource, g_ecx));
+    guest_return(0);
+}
+
+int memory_writes_resource_parts_unload(GuestRange *out, int max)
+{
+    const PartedResource *resource = GUEST(const PartedResource, g_ecx);
+    const ResourcePart *parts = GUEST(const ResourcePart, resource->parts);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PartedResource, parts), sizeof(uint32_t));
+    HeapSketch s = { .count = 0 };
+
+    if (resource->part_count <= 0)
+        return n;
+    if (heap_dealloc_target() != HEAP_FREE_VA)
+        return -1;
+    for (int32_t i = 0; i < resource->part_count; i++)
+        if (!sketch_free_next(&s, parts[i].first) || !sketch_free_next(&s, parts[i].third)
+            || !sketch_free_next(&s, parts[i].optional))
+            return -1;
+    n = add_write_range(out, max, n, resource->parts, (uint32_t)resource->part_count * (uint32_t)sizeof(ResourcePart));
+    return sketch_ranges(out, max, n, &s);
+}
+
+/* 0x00095C60. Remove the elements [first, last) of an array of owned blocks: free each
+ * block, then close the gap and take them off the count. */
+typedef struct {
+    uint32_t count;              /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t data;               /* +0x08  block pointers */
+} OwnedBlockArray;
+_Static_assert(offsetof(OwnedBlockArray, data) == 0x08, "OwnedBlockArray layout");
+
+/* Which elements close the gap: `tail` of them (signed) move down to `index`. */
+typedef struct { int32_t index, removed, tail; } ArrayGap;
+
+static ArrayGap owned_blocks_gap(const OwnedBlockArray *array, uint32_t first, uint32_t last)
+{
+    const uint32_t end = array->data + array->count * (uint32_t)sizeof(uint32_t);
+    return (ArrayGap){ .index = (int32_t)(first - array->data) >> 2,
+                       .removed = (int32_t)(last - first) >> 2,
+                       .tail = (int32_t)(end - last) >> 2 };
+}
+
+static void owned_blocks_erase(OwnedBlockArray *array, uint32_t first, uint32_t last)
+{
+    for (uint32_t at = first; at != last; at += (uint32_t)sizeof(uint32_t))
+        game_free(*GUEST(const uint32_t, at));
+
+    const ArrayGap gap = owned_blocks_gap(array, first, last);
+    for (int32_t i = 0; i < gap.tail; i++) {
+        uint32_t *to = &GUEST(uint32_t, array->data)[gap.index + i];
+        *to = to[gap.removed];
+    }
+    array->count -= (uint32_t)gap.removed;
+}
+
+/* thiscall, (first, last); ret 8; no caller reads a result */
+void memory_glue_owned_blocks_erase(void)
+{
+    owned_blocks_erase(GUEST(OwnedBlockArray, g_ecx), guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int memory_writes_owned_blocks_erase(GuestRange *out, int max)
+{
+    const OwnedBlockArray *array = GUEST(const OwnedBlockArray, g_ecx);
+    const uint32_t first = guest_arg(0), last = guest_arg(1);
+    const ArrayGap gap = owned_blocks_gap(array, first, last);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));      /* the count */
+    HeapSketch s = { .count = 0 };
+
+    if (first != last && heap_dealloc_target() != HEAP_FREE_VA)
+        return -1;
+    for (uint32_t at = first; at != last; at += (uint32_t)sizeof(uint32_t))
+        if (!sketch_free_next(&s, *GUEST(const uint32_t, at)))
+            return -1;
+    if (gap.tail > 0)
+        n = add_write_range(out, max, n, array->data + (uint32_t)gap.index * (uint32_t)sizeof(uint32_t),
+                            (uint32_t)gap.tail * (uint32_t)sizeof(uint32_t));
+    return sketch_ranges(out, max, n, &s);
+}
+
+/* 0x00186FE0. The destructor of a small object that holds a shared string: drop its
+ * reference, free the string when that was the last one (the count goes below zero:
+ * it counts the other holders), and put the base class's vtable back. */
+#define NAMED_OBJECT_BASE_VTABLE   0x00230C9Cu
+#define NAMED_OBJECT_HANDLER_VA    0x001AD5F8u
+#define SHARED_STRING_FREE_VA      0x000B9CB0u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t unknown_0x04[2];
+    uint32_t text;               /* +0x0C  the string's characters, its header before them */
+} NamedObject;
+_Static_assert(offsetof(NamedObject, text) == 0x0C, "NamedObject layout");
+
+static void named_object_destroy(NamedObject *object)
+{
+    const uint32_t header_va = object->text - (uint32_t)sizeof(SharedStringHeader);
+    SharedStringHeader *header = GUEST(SharedStringHeader, header_va);
+
+    header->refs--;
+    if ((int32_t)header->refs < 0)
+        guest_thiscall(SHARED_STRING_FREE_VA, header_va, 0, NULL);
+    object->vtable = NAMED_OBJECT_BASE_VTABLE;
+}
+
+extern __thread uint32_t g_fs_base;   /* the guest's exception-handler chain (recomp runtime) */
+
+/* thiscall; plain ret; no caller reads a result. The original registers an exception
+ * handler around the work: its record, the saved object and one register lie below the
+ * return address, and the chain is as it was on return. */
+void memory_glue_named_object_destroy(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, chain = g_fs_base;
+    GUEST_U32(entry - 0x04u) = 0;                     /* the state: inside the body */
+    GUEST_U32(entry - 0x08u) = NAMED_OBJECT_HANDLER_VA;
+    GUEST_U32(entry - 0x0Cu) = chain;
+    GUEST_U32(entry - 0x10u) = self;
+    g_fs_base = entry - 0x0Cu;
+    g_esp = entry - 0x14u;
+    named_object_destroy(GUEST(NamedObject, self));
+    g_fs_base = chain;
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The vtable word and the count; on the last reference what 0x000B9CB0 writes, whose
+ * two tests (memory_writes_shared_string_free) are made here too. */
+int memory_writes_named_object_destroy(GuestRange *out, int max)
+{
+    const uint32_t header_va = GUEST(const NamedObject, g_ecx)->text - (uint32_t)sizeof(SharedStringHeader);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+    n = add_write_range(out, max, n, header_va + (uint32_t)offsetof(SharedStringHeader, refs), sizeof(uint32_t));
+    if ((int32_t)(GUEST(const SharedStringHeader, header_va)->refs - 1u) >= 0)
+        return n;
+    const uint32_t vtable = GUEST_U32(GUEST_U32(VECTOR_MGR_VA));
+    if (GUEST(const MemoryManagerVtable, vtable)->release != VECTOR_FREE_VA)
+        return -1;
+    return memory_free_writes(out, max, n, header_va);
 }
 
 /* 0x0006FCB0, 0x000D9A70, 0x000DE820, 0x00181580, 0x00070D80, 0x000D2860, 0x001A2C80.
@@ -3624,6 +3951,92 @@ int memory_writes_array_destroy(GuestRange *out, int max) { return array_destroy
 int memory_writes_owned_dword_array_destroy(GuestRange *out, int max)
 {
     return array_destroy_ranges(out, max, g_ecx + (uint32_t)offsetof(GrowableArrayOwner, array));
+}
+
+/* 0x001A0000, 0x0003A5B0: destructors of two classes that own such a dword array, at +0x1C and
+ * at +0x04: put the class's own vtable back and destroy the array. The second then becomes
+ * its base class (vtable 0x00228A60). Both return what the array's free left. */
+#define VTABLE_23FFA0      0x0023FFA0u
+#define VTABLE_228A70      0x00228A70u
+#define VTABLE_228A70_BASE 0x00228A60u
+
+typedef struct {
+    uint32_t      vtable;
+    uint8_t       unknown_0x04[0x18];
+    GrowableArray array;         /* +0x1C */
+} Class23FFA0;
+_Static_assert(offsetof(Class23FFA0, array) == 0x1C, "Class23FFA0 layout");
+
+typedef struct {
+    uint32_t      vtable;
+    GrowableArray array;         /* +0x04 */
+} Class228A70;
+_Static_assert(offsetof(Class228A70, array) == 0x04, "Class228A70 layout");
+
+static uint32_t class_23ffa0_destroy(uint32_t self)
+{
+    GUEST(Class23FFA0, self)->vtable = VTABLE_23FFA0;
+    return dword_array_destroy(self + (uint32_t)offsetof(Class23FFA0, array));
+}
+
+static uint32_t class_228a70_destroy(uint32_t self)
+{
+    GUEST(Class228A70, self)->vtable = VTABLE_228A70;
+    uint32_t result = dword_array_destroy(self + (uint32_t)offsetof(Class228A70, array));
+    GUEST(Class228A70, self)->vtable = VTABLE_228A70_BASE;
+    return result;
+}
+
+/* Both: thiscall; plain ret. */
+void memory_glue_class_23ffa0_destroy(void) { g_eax = class_23ffa0_destroy(g_ecx); guest_return(0); }
+void memory_glue_class_228a70_destroy(void) { g_eax = class_228a70_destroy(g_ecx); guest_return(0); }
+
+int memory_writes_class_23ffa0_destroy(GuestRange *out, int max)
+{
+    int n = array_destroy_ranges(out, max, g_ecx + (uint32_t)offsetof(Class23FFA0, array));
+    return add_write_range(out, max, n, g_ecx, (uint32_t)sizeof(uint32_t));
+}
+
+int memory_writes_class_228a70_destroy(GuestRange *out, int max)
+{
+    int n = array_destroy_ranges(out, max, g_ecx + (uint32_t)offsetof(Class228A70, array));
+    return add_write_range(out, max, n, g_ecx, (uint32_t)sizeof(uint32_t));
+}
+
+/* 0x000CC390. Destroy the three growable arrays an object starts with, last one first: one of
+ * 16-bit values, one of 18-byte records and one of 8-byte entries. Returns what the last
+ * free left. */
+#define U16_ARRAY_ERASE_VA    0x000CB880u   /* thiscall (first, last), as the others */
+#define RECORD18_ERASE_VA     0x000CB7D0u
+#define QWORD_ARRAY_ERASE_VA  0x000EBAD0u
+
+typedef struct { uint8_t  byte[18]; } ArrayEntry18;
+typedef struct { uint32_t word[2]; }  ArrayEntry8;
+typedef struct {
+    GrowableArray entries8;      /* +0x00 */
+    GrowableArray records18;     /* +0x0C */
+    GrowableArray values16;      /* +0x18 */
+} ThreeArrays;
+_Static_assert(offsetof(ThreeArrays, records18) == 0x0C, "ThreeArrays layout");
+_Static_assert(offsetof(ThreeArrays, values16) == 0x18, "ThreeArrays layout");
+
+static uint32_t three_arrays_destroy(uint32_t self)
+{
+    array_destroy(self + (uint32_t)offsetof(ThreeArrays, values16), (uint32_t)sizeof(uint16_t), U16_ARRAY_ERASE_VA);
+    array_destroy(self + (uint32_t)offsetof(ThreeArrays, records18), (uint32_t)sizeof(ArrayEntry18), RECORD18_ERASE_VA);
+    return array_destroy(self + (uint32_t)offsetof(ThreeArrays, entries8), (uint32_t)sizeof(ArrayEntry8), QWORD_ARRAY_ERASE_VA);
+}
+
+/* thiscall; plain ret */
+void memory_glue_three_arrays_destroy(void) { g_eax = three_arrays_destroy(g_ecx); guest_return(0); }
+
+/* The three counts (no element moves: every erase runs to the end) and the three frees. */
+int memory_writes_three_arrays_destroy(GuestRange *out, int max)
+{
+    const ThreeArrays *a = GUEST(const ThreeArrays, g_ecx);
+    const uint32_t blocks[3] = { a->values16.data, a->records18.data, a->entries8.data };
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof *a);
+    return memory_free_many_writes(out, max, n, blocks, 3);
 }
 
 /* 0x000BB220, 0x000BB1E0, 0x000BB1A0, 0x000BB160 and 0x000C70B0: append a word to one of an
