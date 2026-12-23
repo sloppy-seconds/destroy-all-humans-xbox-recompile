@@ -741,6 +741,28 @@ void geometry_glue_mat3_transform3_transposed(void)
     guest_return(8);
 }
 
+/* 0x000C8380: turn a 3x3 matrix (an inertia, say) into another frame: self := the rows of
+ * (rotation transposed) put through self, put through the rotation:
+ *   tmp  = mat3_transform3_transposed(self, rotation)
+ *   self = mat3_transform3(rotation, tmp)
+ * The working matrix is a local; all four lanes are carried as those two do. */
+static void mat3_change_frame(Mat34F *self, const Mat34F *rotation)
+{
+    Mat3Rows tmp, basis;
+    memcpy(&basis, rotation, sizeof basis);
+    mat3_transform3_transposed(&tmp.row[0][0], self, &basis);
+    mat3_transform3(&self->m[0][0], rotation, &tmp.row[0][0]);
+}
+
+/* thiscall, one argument (the rotation); ret 4. One caller hands eax on, so it is kept: the
+ * end of the working matrix, which is the original's 16-byte aligned frame address. */
+void geometry_glue_mat3_change_frame(void)
+{
+    mat3_change_frame(GUEST(Mat34F, g_ecx), GUEST(const Mat34F, guest_arg(0)));
+    g_eax = (g_esp - 4u) & ~15u;
+    guest_return(4);
+}
+
 /* 0x000C28D0: the inverse scale := the reciprocals of the matrix's
  * diagonal, x87. The argument slot is overwritten by field_0xEC, which is
  * stored back unchanged (kept). */
@@ -1375,6 +1397,72 @@ int geometry_writes_place_list_items(GuestRange *out, int max)
         node_va = GUEST(const ListNode, node_va)->next_va;
     }
     return node_va ? -1 : n;
+}
+
+/* 0x0011EFB0: place an item at a point (position and scale): its target keeps the point and
+ * has its placed matrix set from it. Returns the point's x (bits). */
+static uint32_t item_place(const PlaceableItem *item, const uint32_t point[4])
+{
+    PlaceableTarget *target = GUEST(PlaceableTarget, item->target_va);
+    for (int i = 0; i < 4; i++)
+        target->point[i] = point[i];
+    return placed_matrix_set(&target->matrix, (const PointScale *)point);
+}
+
+/* thiscall, (pointer to the point); ret 4 (placed_matrix_set's, reached by a tail jump with
+ * the same argument); eax = the point's x */
+void geometry_glue_item_place(void)
+{
+    g_eax = item_place(GUEST(const PlaceableItem, g_ecx), GUEST(const uint32_t, guest_arg(0)));
+    guest_return(4);
+}
+
+int geometry_writes_item_place(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0,
+                           GUEST(const PlaceableItem, g_ecx)->target_va + (uint32_t)offsetof(PlaceableTarget, point),
+                           sizeof(PlaceableTarget) - offsetof(PlaceableTarget, point));
+}
+
+/* 0x000E79F0: start a placeable target: store its byte setting (what it selects is not known)
+ * and place it at the origin with scale 2.0 (0x00226194). Returns the point's x (bits), 0. */
+#define START_SCALE_VA 0x00226194u   /* 2.0f */
+
+typedef struct {
+    PlaceableTarget target;
+    uint8_t unknown_0x90[0x0F];
+    uint8_t setting;             /* +0x9F */
+} PlaceableStart;
+_Static_assert(offsetof(PlaceableStart, setting) == 0x9F, "PlaceableStart layout");
+
+static uint32_t placeable_start(PlaceableStart *o, uint8_t setting)
+{
+    uint32_t *point = o->target.point;
+    o->setting = setting;
+    point[0] = 0;
+    point[1] = 0;
+    point[2] = 0;
+    point[3] = GUEST_U32(START_SCALE_VA);
+    return placed_matrix_set(&o->target.matrix, (const PointScale *)point);
+}
+
+/* thiscall, (the setting, a byte); ret 4; eax = 0. The original reuses the argument's slot for
+ * the point's address, the argument of its tail jump to placed_matrix_set. */
+void geometry_glue_placeable_start(void)
+{
+    uint32_t self = g_ecx;
+    uint8_t setting = (uint8_t)guest_arg(0);
+    g_eax = placeable_start(GUEST(PlaceableStart, self), setting);
+    GUEST_U32(g_esp + 4u) = self + (uint32_t)offsetof(PlaceableTarget, point);
+    guest_return(4);
+}
+
+int geometry_writes_placeable_start(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlaceableTarget, point),
+                            sizeof(PlaceableTarget) - offsetof(PlaceableTarget, point));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlaceableStart, setting), sizeof(uint8_t));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
 }
 
 /* 0x000B7950: construct a bounds object (vtable 0x00230EE0): two 16-byte vectors
@@ -2506,4 +2594,68 @@ int geometry_writes_vector2_rotate(GuestRange *out, int max)
 {
     int n = add_write_range(out, max, 0, g_ecx, 8u);
     return add_write_range(out, max, n, g_esp + 4u, 4u);   /* the cosine slot */
+}
+
+/* 0x0011A9A0: move a group to a point: the group keeps the point (a float4: position and
+ * scale) at +0xB4 and passes it on to each holder it has, which places its own items
+ * there (place_list_items). The count and the array are re-read for each holder. */
+typedef struct {
+    uint8_t  unknown_0x00[0xB4];
+    uint32_t point[4];           /* +0xB4  float4 as bits */
+    uint8_t  unknown_0xC4[4];
+    int32_t  holder_count;       /* +0xC8 */
+    uint8_t  unknown_0xCC[4];
+    uint32_t holders;            /* +0xD0  guest address of PlacementHolder *[holder_count] */
+} PlacementGroup;
+_Static_assert(offsetof(PlacementGroup, point) == 0xB4, "PlacementGroup layout");
+_Static_assert(offsetof(PlacementGroup, holder_count) == 0xC8, "PlacementGroup layout");
+_Static_assert(offsetof(PlacementGroup, holders) == 0xD0, "PlacementGroup layout");
+
+/* Returns the number of holders. */
+static int32_t placement_group_move(PlacementGroup *g, uint32_t point_va)
+{
+    const uint32_t *point = GUEST(const uint32_t, point_va);
+    for (int i = 0; i < 4; i++)
+        g->point[i] = point[i];
+    for (int32_t i = 0; i < g->holder_count; i++) {
+        uint32_t holder_va = GUEST(const uint32_t, g->holders)[i];
+        place_list_items(GUEST(PlacementHolder, holder_va), point, point_va);
+    }
+    return g->holder_count;
+}
+
+/* thiscall, (point by pointer); eax = the holder count */
+void geometry_glue_placement_group_move(void)
+{
+    g_eax = (uint32_t)placement_group_move(GUEST(PlacementGroup, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* what placing one holder's items writes: its point and cursor, and each item's target
+ * from the target's point on */
+static int placement_holder_ranges(GuestRange *out, int max, int n, uint32_t holder_va)
+{
+    uint32_t node_va = GUEST(const PlacementHolder, holder_va)->list_head_va;
+    n = add_write_range(out, max, n, holder_va + (uint32_t)offsetof(PlacementHolder, point),
+                        sizeof(PlacementHolder) - offsetof(PlacementHolder, point));
+    while (node_va && n >= 0) {
+        const ListNode *node = GUEST(const ListNode, node_va);
+        if (node->item_va)
+            n = add_write_range(out, max, n,
+                                GUEST(const PlaceableItem, node->item_va)->target_va
+                                    + (uint32_t)offsetof(PlaceableTarget, point),
+                                sizeof(PlaceableTarget) - offsetof(PlaceableTarget, point));
+        node_va = node->next_va;
+    }
+    return n;
+}
+
+/* the group's point, and every holder's items; -1 past the harness's ranges */
+int geometry_writes_placement_group_move(GuestRange *out, int max)
+{
+    const PlacementGroup *g = GUEST(const PlacementGroup, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacementGroup, point), sizeof g->point);
+    for (int32_t i = 0; i < g->holder_count && n >= 0; i++)
+        n = placement_holder_ranges(out, max, n, GUEST(const uint32_t, g->holders)[i]);
+    return n;
 }

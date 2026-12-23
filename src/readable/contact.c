@@ -115,3 +115,42 @@ int contact_writes_apply(GuestRange *out, int max)
     }
     return n;
 }
+
+/* 0x001685B0: does a contact manifold already have the contact point with this pair of ids?
+ * The points are searched from the last one down. */
+enum { MANIFOLD_POINT_MAX = 8 };
+
+typedef struct { uint16_t id_a, id_b, unknown_0x04; } ManifoldPoint;
+typedef struct {
+    uint8_t       unknown_0x00[0x20];
+    ManifoldPoint points[MANIFOLD_POINT_MAX];   /* +0x20 */
+    uint32_t      unknown_0x50;
+    int32_t       count;         /* +0x54 */
+} ContactManifold;
+_Static_assert(sizeof(ManifoldPoint) == 6, "ManifoldPoint layout");
+_Static_assert(offsetof(ContactManifold, points) == 0x20, "ContactManifold layout");
+_Static_assert(offsetof(ContactManifold, count) == 0x54, "ContactManifold layout");
+
+static bool manifold_has_point(const ContactManifold *manifold, const ManifoldPoint *wanted)
+{
+    for (int32_t i = manifold->count - 1; i >= 0; i--)
+        if (manifold->points[i].id_a == wanted->id_a && manifold->points[i].id_b == wanted->id_b)
+            return true;
+    return false;
+}
+
+/* thiscall, two arguments (the result byte, the point looked for); ret 8; eax = the result
+ * byte's address */
+void contact_glue_manifold_has_point(void)
+{
+    const uint32_t result = guest_arg(0);
+    *GUEST(uint8_t, result) = manifold_has_point(GUEST(const ContactManifold, g_ecx),
+                                                 GUEST(const ManifoldPoint, guest_arg(1)));
+    g_eax = result;
+    guest_return(8);
+}
+
+int contact_writes_manifold_has_point(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint8_t));
+}

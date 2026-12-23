@@ -6,6 +6,7 @@
 #include "readable.h"
 #include "types/globals.h"
 #include "types/nodes.h"
+#include "types/heap.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -287,6 +288,52 @@ int objects_writes_kind3_vector(GuestRange *out, int max)
     out[0].va = t + 4; out[0].len = 12;
     out[1].va = t + 0x44; out[1].len = 2;
     return 2;
+}
+
+/* 0x000D0190: remember a position, and hand it to the handle's target when there is one
+ * (set_kind3_vector: the target's kind becomes 3). The position is read again for the
+ * object's own copy, after the target has been written. Returns the position's x (bits). */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    Handle4  handle;             /* +0x0C  its target (+0x10) may be 0 */
+    uint8_t  unknown_0x14[8];
+    uint8_t  has_position;       /* +0x1C */
+    uint8_t  unknown_0x1D[3];
+    uint32_t position[3];        /* +0x20 */
+} PositionedHandle;
+_Static_assert(offsetof(PositionedHandle, handle) == 0x0C, "PositionedHandle layout");
+_Static_assert(offsetof(PositionedHandle, has_position) == 0x1C, "PositionedHandle layout");
+_Static_assert(offsetof(PositionedHandle, position) == 0x20, "PositionedHandle layout");
+
+static uint32_t positioned_handle_set(PositionedHandle *o, const uint32_t *position)
+{
+    uint32_t x;
+    if (o->handle.target)
+        set_kind3_vector(&o->handle, position);
+    x = position[0];
+    o->position[0] = x;
+    o->position[1] = position[1];
+    o->position[2] = position[2];
+    o->has_position = 1;
+    return x;
+}
+
+/* thiscall, (pointer to the position); ret 4; eax = its x */
+void objects_glue_positioned_handle_set(void)
+{
+    g_eax = positioned_handle_set(GUEST(PositionedHandle, g_ecx), GUEST(const uint32_t, guest_arg(0)));
+    guest_return(4);
+}
+
+int objects_writes_positioned_handle_set(GuestRange *out, int max)
+{
+    uint32_t target = GUEST(const PositionedHandle, g_ecx)->handle.target;
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PositionedHandle, has_position),
+                            sizeof(PositionedHandle) - offsetof(PositionedHandle, has_position));
+    if (!target)
+        return n;
+    n = add_write_range(out, max, n, target + (uint32_t)offsetof(HandleTarget, vector), 3 * sizeof(uint32_t));
+    return add_write_range(out, max, n, target + (uint32_t)offsetof(HandleTarget, kind), sizeof(uint16_t));
 }
 
 /* 0x000E27D0: OR `mask` into the flags at +0x2C of this node, then walk up
@@ -2907,6 +2954,129 @@ int objects_writes_active_slot_claim(GuestRange *out, int max)
     return n;
 }
 
+/* 0x000D3AA0: start the waiting request once its delay is over. While the current slot
+ * holds no object and there is a request, the waited time grows by dt; when it reaches the
+ * delay the slot claims an object for the request (0x000CFC00, replacing) and the waited
+ * time goes back to 0. A NaN never reaches the delay. */
+typedef struct {
+    uint8_t    unknown_0x000[0x9DC];
+    uint32_t   request;          /* +0x9DC  SlotRequest *, may be 0 */
+    float      waited;           /* +0x9E0  seconds */
+    float      delay;            /* +0x9E4 */
+    uint8_t    current;          /* +0x9E8  index of the slot in use */
+    uint8_t    unknown_0x9E9[3];
+    ActiveSlot slots[];          /* +0x9EC */
+} DelayedRequest;
+_Static_assert(offsetof(DelayedRequest, request) == 0x9DC, "DelayedRequest layout");
+_Static_assert(offsetof(DelayedRequest, current) == 0x9E8, "DelayedRequest layout");
+_Static_assert(offsetof(DelayedRequest, slots) == 0x9EC, "DelayedRequest layout");
+
+/* the guest address of the slot in use */
+static uint32_t delayed_request_slot(uint32_t self)
+{
+    return self + (uint32_t)offsetof(DelayedRequest, slots)
+           + GUEST(const DelayedRequest, self)->current * (uint32_t)sizeof(ActiveSlot);
+}
+
+static void delayed_request_update(uint32_t self, float dt)
+{
+    DelayedRequest *d = GUEST(DelayedRequest, self);
+    const uint32_t slot = delayed_request_slot(self);
+
+    if (GUEST(const ActiveSlot, slot)->object || !d->request)
+        return;
+    d->waited = d->waited + dt;
+    if (!(d->waited >= d->delay))
+        return;
+    active_slot_claim(slot, d->request, true);
+    d->waited = 0.0f;
+}
+
+/* thiscall, one argument (a float passed as its bits); ret 4; the caller ignores eax */
+void objects_glue_delayed_request_update(void)
+{
+    delayed_request_update(g_ecx, *GUEST(const float, g_esp + 4u));
+    guest_return(4);
+}
+
+/* What active_slot_claim writes for a slot that holds no object: the slot, the pool's count
+ * and the object taken from it, and for a flagged request the object manager and the flags
+ * of its current slot's object. */
+static int empty_slot_claim_ranges(GuestRange *out, int max, int n, uint32_t slot, uint32_t request)
+{
+    n = add_write_range(out, max, n, slot + (uint32_t)offsetof(ActiveSlot, object), sizeof(uint32_t));
+    n = object_pool_construct_ranges(out, max, n, GUEST_U32(OBJECT_POOL_GLOBAL_VA), request);
+    if ((GUEST(const SlotRequest, request)->flags >> 3) & 1) {
+        const uint32_t manager = object_manager();
+        const uint32_t current = GUEST_U32(manager);
+        const uint32_t object = current ? GUEST(const ActiveSlot, current)->object : 0;
+        n = add_write_range(out, max, n, manager, 0x10u);
+        if (object)
+            n = add_write_range(out, max, n, object + (uint32_t)offsetof(SlotObject, flags), sizeof(uint16_t));
+    }
+    return n;
+}
+
+int objects_writes_delayed_request_update(GuestRange *out, int max)
+{
+    const DelayedRequest *d = GUEST(const DelayedRequest, g_ecx);
+    const uint32_t slot = delayed_request_slot(g_ecx);
+    const float dt = *GUEST(const float, g_esp + 4u);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(DelayedRequest, waited), sizeof(float));
+
+    if (!GUEST(const ActiveSlot, slot)->object && d->request && d->waited + dt >= d->delay)
+        n = empty_slot_claim_ranges(out, max, n, slot, d->request);
+    return n;
+}
+
+/* 0x000D2280: let the waiting slot take over when the object manager's current slot has
+ * nothing to show. While the current slot holds an object nothing changes. Otherwise the
+ * waiting slot (if any) becomes the current one, takes its own object again (0x000CFCD0)
+ * when it holds one, and its request becomes the current request. */
+#define SLOT_CLAIM_OBJECT_VA 0x000CFCD0u   /* thiscall (request, 1); both arguments unused */
+
+typedef struct {
+    uint32_t current;            /* +0x00  ActiveSlot *, may be 0 */
+    uint32_t current_request;    /* +0x04 */
+    uint32_t waiting;            /* +0x08  ActiveSlot *, may be 0 */
+    uint32_t waiting_request;    /* +0x0C */
+} SlotHandover;
+_Static_assert(sizeof(SlotHandover) == 0x10, "SlotHandover layout");
+
+static void slot_handover_update(SlotHandover *h)
+{
+    if (h->current && GUEST(const ActiveSlot, h->current)->object)
+        return;
+    const uint32_t next = h->waiting;
+    h->current = next;
+    if (!next)
+        return;
+    if (GUEST(const ActiveSlot, next)->object) {
+        const uint32_t args[2] = { h->waiting_request, 1u };
+        guest_thiscall(SLOT_CLAIM_OBJECT_VA, next, 2, args);
+    }
+    h->current_request = h->waiting_request;
+    h->waiting = 0;
+}
+
+/* thiscall, one argument (not read); ret 4; the caller ignores eax */
+void objects_glue_slot_handover_update(void)
+{
+    slot_handover_update(GUEST(SlotHandover, g_ecx));
+    guest_return(4);
+}
+
+int objects_writes_slot_handover_update(GuestRange *out, int max)
+{
+    const SlotHandover *h = GUEST(const SlotHandover, g_ecx);
+    const bool busy = h->current && GUEST(const ActiveSlot, h->current)->object;
+    const uint32_t object = !busy && h->waiting ? GUEST(const ActiveSlot, h->waiting)->object : 0;
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(SlotHandover));
+    if (object)                  /* its slot, flags and the float at +0x50 */
+        n = add_write_range(out, max, n, object + (uint32_t)offsetof(SlotObject, slot), 0x18u);
+    return n;
+}
+
 /* 0x000D19D0: take an object for `request` from the pool and start it up: mode 1,
  * given to no slot and not held (0x000CFE50 with a null slot), flag bit 2 set, and
  * the caller's float kept at +0x1C. The callers all pass the global pool; an empty
@@ -3043,6 +3213,31 @@ void objects_glue_init_233bc4(void)
 int objects_writes_init_233bc4(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(Obj233BC4));
+}
+
+/* 0x000DBEA0: its deleting destructor: put the three vtables back, clear the word at
+ * +0x10, and free the object if asked. Returns the object. */
+static uint32_t delete_233bc4(uint32_t self_va, uint32_t flags)
+{
+    Obj233BC4 *o = GUEST(Obj233BC4, self_va);
+    o->vtable = 0x00233BC4u;
+    o->base_vtable_0x04 = 0x00233BC0u;
+    o->base_vtable_0x08 = 0x00233BBCu;
+    o->zero_0x10 = 0;
+    return memory_finish_delete(self_va, flags);
+}
+
+/* thiscall, one stack argument (the delete flags); ret 4; the object */
+void objects_glue_delete_233bc4(void)
+{
+    g_eax = delete_233bc4(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int objects_writes_delete_233bc4(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)offsetof(Obj233BC4, minus1_0x14));
+    return memory_finish_delete_writes(out, max, n, g_ecx, guest_arg(0));
 }
 
 /* 0x000E2970: hang `child` under this node as its first child, and mark this node's
@@ -3218,6 +3413,26 @@ void objects_glue_tree_find_by_key(void)
 {
     uint32_t root = g_ecx;
     g_eax = tree_find_by_key(root, guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x000E50F0: the node with this key in the tree the object holds at +0x08. The root
+ * itself answers for key 0 and for its own key; any other key is looked for below it
+ * (tree_find_by_key), 0 when it is not there. */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t root; } TreeHolder08;   /* +0x08: KeyedTreeNode * */
+_Static_assert(offsetof(TreeHolder08, root) == 0x08, "TreeHolder08 layout");
+
+static uint32_t tree_find_or_root(const TreeHolder08 *holder, uint32_t key)
+{
+    if (key == 0 || GUEST(const KeyedTreeNode, holder->root)->key == key)
+        return holder->root;
+    return tree_find_by_key(holder->root, key);
+}
+
+/* thiscall, one argument (the key); ret 4 (the search is a tail jump); eax = the node or 0 */
+void objects_glue_tree_find_or_root(void)
+{
+    g_eax = tree_find_or_root(GUEST(const TreeHolder08, g_ecx), guest_arg(0));
     guest_return(4);
 }
 
@@ -3525,6 +3740,22 @@ int objects_writes_buffer_grow(GuestRange *out, int max)
     return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(Buffer2240, used), sizeof(uint32_t));
 }
 
+/* 0x0008C110: empty the object's fixed buffer: the used count goes back to 0, the bytes
+ * stay as they are. */
+static void buffer_empty(Buffer2240 *o) { o->used = 0; }
+
+/* thiscall, no arguments, no result (the caller's eax passes through) */
+void objects_glue_buffer_empty(void)
+{
+    buffer_empty(GUEST(Buffer2240, g_ecx));
+    guest_return(0);
+}
+
+int objects_writes_buffer_empty(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Buffer2240, used), sizeof(uint32_t));
+}
+
 /* 0x000D3D70: hand this setup's request to a slot object. The request and the
  * caller's three floats are kept (+0x24..+0x30) and the flags byte gains bit 2;
  * without bit 1 nothing else happens and the answer is false. With it, a held
@@ -3731,6 +3962,50 @@ int objects_writes_block_zero_init(GuestRange *out, int max)
 {
     int n = add_write_range(out, max, 0, g_ecx + 0x10u, BLOCK_ZERO_SIZE);
     return add_write_range(out, max, n, g_ecx + 0x2240u, 4);
+}
+
+/* 0x0008C120: read the next `size` bytes of a saved block: copy them from the read position
+ * to `dst` (0x000D5200) and move the position past them. Returns false, with nothing read,
+ * when that would run past the block's end (an unsigned test: kept). */
+#define SAVED_BLOCK_COPY_VA 0x000D5200u   /* thiscall-like (dst; the source; n on the stack) */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint8_t  data[BLOCK_ZERO_SIZE];   /* +0x10 */
+    uint32_t position;                /* +0x2240  bytes read so far */
+} SavedBlock;
+_Static_assert(offsetof(SavedBlock, data) == 0x10, "SavedBlock layout");
+_Static_assert(offsetof(SavedBlock, position) == 0x2240, "SavedBlock layout");
+
+static bool saved_block_read(uint32_t self, uint32_t dst, uint32_t size)
+{
+    SavedBlock *block = GUEST(SavedBlock, self);
+    const uint32_t position = block->position;
+    const uint32_t source = self + (uint32_t)offsetof(SavedBlock, data) + position;
+
+    if (position + size > sizeof block->data)
+        return false;
+    guest_call(SAVED_BLOCK_COPY_VA, dst, source, 1, &size);
+    block->position = position + size;
+    return true;
+}
+
+/* thiscall, two arguments (destination, byte count); ret 8; the callers read al only */
+void objects_glue_saved_block_read(void)
+{
+    const bool ok = saved_block_read(g_ecx, guest_arg(0), guest_arg(1));
+    g_eax = (g_eax & ~0xFFu) | (ok ? 1u : 0u);
+    guest_return(8);
+}
+
+int objects_writes_saved_block_read(GuestRange *out, int max)
+{
+    const uint32_t position_at = g_ecx + (uint32_t)offsetof(SavedBlock, position);
+    const uint32_t size = guest_arg(1);
+    int n = add_write_range(out, max, 0, position_at, sizeof(uint32_t));
+    if (GUEST_U32(position_at) + size <= BLOCK_ZERO_SIZE)
+        n = add_write_range(out, max, n, guest_arg(0), size);
+    return n;
 }
 
 /* 0x000C79D0: forward a request to the handler at 0x00174850: the fields at
@@ -5146,6 +5421,59 @@ int objects_writes_handle_object_construct(GuestRange *out, int max)
     return add_write_range(out, max, n, GUEST_U32(slot_at), 4u);
 }
 
+/* 0x00099040: construct the class with the vtable at 0x0022F328 on top of the
+ * handle-registered object (0x00097F40, given the same four arguments): its two vtables,
+ * an index of -1 and two rows of four flags cleared. Returns the object. */
+#define HANDLE_OBJECT_CONSTRUCT_VA 0x00097F40u
+#define VTABLE_22F328 0x0022F328u
+#define VTABLE_22FDF8 0x0022FDF8u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint8_t  unknown_0x04[0x18];
+    uint32_t second_vtable;      /* +0x1C */
+    uint8_t  unknown_0x20[0x24];
+    int32_t  index;              /* +0x44  -1: none */
+    uint8_t  flags_0x48[4];      /* +0x48 */
+    uint8_t  flags_0x4C[4];      /* +0x4C */
+} HandleObject22F328;
+_Static_assert(offsetof(HandleObject22F328, second_vtable) == 0x1C, "HandleObject22F328 layout");
+_Static_assert(offsetof(HandleObject22F328, index) == 0x44, "HandleObject22F328 layout");
+_Static_assert(sizeof(HandleObject22F328) == 0x50, "HandleObject22F328 layout");
+
+static void construct_22f328(HandleObject22F328 *o, uint32_t self, const uint32_t base_args[4])
+{
+    guest_thiscall(HANDLE_OBJECT_CONSTRUCT_VA, self, 4, base_args);
+    o->vtable = VTABLE_22F328;
+    o->second_vtable = VTABLE_22FDF8;
+    o->index = -1;
+    for (int i = 0; i < 4; i++) {
+        o->flags_0x48[i] = 0;
+        o->flags_0x4C[i] = 0;
+    }
+}
+
+/* thiscall, four arguments; ret 16; eax = this. The original calls the base constructor
+ * with one register saved below its return address. */
+void objects_glue_construct_22f328(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const uint32_t args[4] = { guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3) };
+    g_esp = entry - 4u;
+    construct_22f328(GUEST(HandleObject22F328, self), self, args);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(16);
+}
+
+/* the base's ranges (-1 when the handle pool has to grow), then this class's own fields */
+int objects_writes_construct_22f328(GuestRange *out, int max)
+{
+    const int n = objects_writes_handle_object_construct(out, max);
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(HandleObject22F328, index),
+                           (uint32_t)(sizeof(HandleObject22F328) - offsetof(HandleObject22F328, index)));
+}
+
 /* 0x000DA910: signal the event object stored at self+0x00 through the XAPI
  * SetEvent thunk (lifted; it jumps to the kernel bridge). The bridge writes
  * guest memory only for an allowlisted title-built event, where it sets the
@@ -5459,4 +5787,66 @@ int objects_writes_register_child_object(GuestRange *out, int max)
     if (o->flag_holder)                 /* not guarded by a call result */
         n = add_write_range(out, max, n, g_ecx + offsetof(RegisterOwner, flags), 4u);
     return n;
+}
+
+/* 0x000D1970: take an object from the pool for a request (0x000D03C0) and start it at a
+ * position, with a level it is at right away: kind 3, no mode value (0x000CFE50), flag 2,
+ * a float of the caller's at +0x1C, and the level's target set with no time to ease over
+ * (0x000CFE90). Does nothing more when the pool is empty. */
+#define OBJECT_POOL_CONSTRUCT_VA 0x000D03C0u
+#define MODE_OBJECT_SET_VA       0x000CFE50u    /* (value, held) */
+#define RETARGET_VA              0x000CFE90u    /* (target, time, heading for zero) */
+#define POSITIONED_KIND          3u
+#define POSITIONED_FLAG          0x02u
+
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t position[3];        /* +0x04  floats, copied as bits */
+    uint8_t  unknown_0x10[0x0C];
+    uint32_t value_0x1C;         /* a float, copied as bits */
+    uint8_t  unknown_0x20[0x24];
+    uint16_t kind;               /* +0x44 */
+    uint8_t  flags;              /* +0x46 */
+} PositionedObject;
+_Static_assert(offsetof(PositionedObject, value_0x1C) == 0x1C, "PositionedObject layout");
+_Static_assert(offsetof(PositionedObject, kind) == 0x44, "PositionedObject layout");
+_Static_assert(offsetof(PositionedObject, flags) == 0x46, "PositionedObject layout");
+_Static_assert(sizeof(PositionedObject) <= POOL_OBJECT_SIZE, "PositionedObject inside the pool object");
+
+/* Returns the object, or 0. `level` and `value` are floats as bits. */
+static uint32_t positioned_object_start(uint32_t pool_va, uint32_t request_va, const uint32_t position[3],
+                                        uint32_t level, uint32_t value)
+{
+    const uint32_t no_mode[2] = { 0, 0 };
+    const uint32_t at_once[3] = { level, 0, 0 };
+    uint32_t object_va = guest_thiscall(OBJECT_POOL_CONSTRUCT_VA, pool_va, 1, &request_va);
+    PositionedObject *o = GUEST(PositionedObject, object_va);
+
+    if (object_va == 0)
+        return 0;
+    o->kind = POSITIONED_KIND;
+    guest_thiscall(MODE_OBJECT_SET_VA, object_va, 2, no_mode);
+    o->flags |= POSITIONED_FLAG;
+    o->value_0x1C = value;
+    for (int i = 0; i < 3; i++)
+        o->position[i] = position[i];
+    guest_thiscall(RETARGET_VA, object_va, 3, at_once);
+    return object_va;
+}
+
+/* thiscall, (request, position, level, value); ret 16. eax is 0 without an object, else
+ * the position's third word: the retarget leaves eax alone when it does not ease, and a
+ * time of 0 never does (its threshold is the constant 1e-7). */
+void objects_glue_positioned_object_start(void)
+{
+    const uint32_t *position = GUEST(const uint32_t, guest_arg(1));
+    g_eax = positioned_object_start(g_ecx, guest_arg(0), position, guest_arg(2), guest_arg(3))
+          ? position[2] : 0;
+    guest_return(16);
+}
+
+/* the pool's count and the object, which holds every field set afterwards */
+int objects_writes_positioned_object_start(GuestRange *out, int max)
+{
+    return object_pool_construct_ranges(out, max, 0, g_ecx, guest_arg(0));
 }

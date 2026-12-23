@@ -126,6 +126,86 @@ void memstr_glue_str_copy_bounded(void)
 void memstr_glue_copy48(void) { g_eax = mem_copy(g_ecx, g_edx, 0x30); guest_return(0); }
 int memstr_writes_copy48(GuestRange *out, int max) { return one_range(out, max, g_ecx, 0x30); }
 
+/* 0x0015D300: copy a 96-byte block (six 16-byte vectors: the original moves them one
+ * aligned vector at a time, first to last); returns dst. */
+#define VECTOR_BLOCK_BYTES 96u
+
+static uint32_t copy_six_vectors(uint32_t dst, uint32_t src) { return mem_copy(dst, src, VECTOR_BLOCK_BYTES); }
+
+/* thiscall, (source); ret 4; eax = this */
+void memstr_glue_copy_six_vectors(void) { g_eax = copy_six_vectors(g_ecx, guest_arg(0)); guest_return(4); }
+int memstr_writes_copy_six_vectors(GuestRange *out, int max) { return one_range(out, max, g_ecx, VECTOR_BLOCK_BYTES); }
+
+/* A name kept in place, followed by its hash (0x000D54A0, seed 0). The name is cut to the
+ * buffer and always terminated, so what is hashed is the stored name, not the source. */
+#define NAME_HASH_VA 0x000D54A0u     /* fastcall: ecx = the string, edx = the seed */
+
+typedef struct { char name[0x40]; uint32_t hash; } HashedName64;
+typedef struct { char name[0x20]; uint32_t hash; } HashedName32;
+_Static_assert(sizeof(HashedName64) == 0x44 && sizeof(HashedName32) == 0x24, "HashedName layout");
+
+static uint32_t name_store_and_hash(uint32_t name_va, uint32_t source, uint32_t size)
+{
+    str_copy_bounded(GUEST(char, name_va), GUEST(const char, source), size);
+    return guest_call(NAME_HASH_VA, name_va, 0, 0, NULL);
+}
+
+/* 0x00059E30: construct a hashed name of up to 63 characters. */
+static void hashed_name64_set(uint32_t self, uint32_t source)
+{
+    GUEST(HashedName64, self)->hash = name_store_and_hash(self, source, sizeof(((HashedName64 *)0)->name));
+}
+
+/* thiscall, (string); ret 4; eax = this. One saved register sits below the entry esp when
+ * the hash is called. */
+void memstr_glue_hashed_name64_set(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, source = guest_arg(0);
+    g_esp = entry - 4u;
+    hashed_name64_set(self, source);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+int memstr_writes_hashed_name64_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(HashedName64));
+}
+
+/* 0x000DC680: give the object its hashed name (up to 31 characters), once: an object that
+ * already has a name keeps it. */
+typedef struct {
+    uint8_t      unknown_0x000[0x4D8];
+    HashedName32 label;          /* +0x4D8 */
+} LabelledObject;
+_Static_assert(offsetof(LabelledObject, label) == 0x4D8, "LabelledObject layout");
+
+static void label_set_once(uint32_t self, uint32_t source)
+{
+    LabelledObject *o = GUEST(LabelledObject, self);
+    if (o->label.name[0] != 0)
+        return;
+    o->label.hash = name_store_and_hash(self + (uint32_t)offsetof(LabelledObject, label), source,
+                                        sizeof o->label.name);
+}
+
+/* thiscall, (string); ret 4; the only caller ignores eax (path-dependent residue). One saved
+ * register sits below the entry esp when the hash is called. */
+void memstr_glue_label_set_once(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, source = guest_arg(0);
+    g_esp = entry - 4u;
+    label_set_once(self, source);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int memstr_writes_label_set_once(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(LabelledObject, label), sizeof(HashedName32));
+}
+
 /* 0x000D52F0: the first occurrence of the character `c` (the low byte of the
  * register, sign-extended before it is passed) in the NUL-terminated string,
  * as the C runtime's strchr (0x0013AFB0) finds it: the address of the match
@@ -336,4 +416,55 @@ int memstr_writes_debug_format_wide(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, DEBUG_WIDE_BUFFER_VA,
                            DEBUG_FORMAT_SIZE * 2u);
+}
+
+/* 0x000DC0F0: build the path of a package file, "<directory>\<name>.pkg", in a buffer of
+ * 0x104 bytes: the whole directory buffer is copied, then each part is appended, cut off
+ * at the end of the buffer. The separator and the extension are read from the image. */
+#define PATH_MAX_BYTES     0x104u
+#define PATH_SEPARATOR_VA  0x00233BD8u      /* a backslash */
+#define PACKAGE_SUFFIX_VA  0x00233BD0u      /* ".pkg" */
+
+typedef struct {
+    uint8_t unknown_0x00[0x244];
+    char    directory[PATH_MAX_BYTES];      /* +0x244 */
+} PackageDirectory;
+_Static_assert(offsetof(PackageDirectory, directory) == 0x244, "PackageDirectory layout");
+
+/* Append `part` to the path; `room` gets the space there was for it. Returns where the
+ * part starts. */
+static uint32_t path_append(uint32_t path_va, uint32_t part_va, uint32_t *room)
+{
+    uint32_t length = str_length(path_va);
+    uint32_t space = PATH_MAX_BYTES - length;
+    *room = space;
+    str_copy_bounded(GUEST(char, path_va + length), GUEST(const char, part_va), space);
+    return path_va + length;
+}
+
+/* Returns where the extension starts; `last_room` gets the space there was for it. */
+static uint32_t package_path_build(const PackageDirectory *from, uint32_t path_va, uint32_t name_va,
+                                   uint32_t *last_room)
+{
+    uint32_t room;
+    memcpy(GUEST(char, path_va), from->directory, sizeof from->directory);
+    path_append(path_va, PATH_SEPARATOR_VA, &room);
+    path_append(path_va, name_va, &room);
+    return path_append(path_va, PACKAGE_SUFFIX_VA, last_room);
+}
+
+/* The object in eax, the path buffer in ebx, (name); ret 4; eax = where the last part went.
+ * The last copy is a tail jump, so its size stays in the name's argument slot. */
+void memstr_glue_package_path_build(void)
+{
+    g_eax = package_path_build(GUEST(const PackageDirectory, g_eax), g_ebx, guest_arg(0),
+                               GUEST(uint32_t, g_esp + 4u));
+    guest_return(4);
+}
+
+/* the buffer, and the argument slot */
+int memstr_writes_package_path_build(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ebx, PATH_MAX_BYTES);
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
 }

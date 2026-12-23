@@ -643,6 +643,29 @@ void vecmath_glue_acos(void)
 }
 
 void vecmath_glue_asin(void)  { double r = fast_asin(STACK_FLOAT(0)); guest_return(4); guest_return_st0(r); }
+
+/* 0x0007B770: the angle of the thing the object holds at +0x10: the arcsine of that
+ * one's float at +0x68, or 0 when the object holds nothing. (0x0004C280 takes a base
+ * angle off it.) */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t held; } AngleHolder;      /* +0x10: may be 0 */
+typedef struct { uint8_t unknown_0x00[0x68]; float sine; } AngleSource;         /* +0x68 */
+_Static_assert(offsetof(AngleHolder, held) == 0x10, "AngleHolder layout");
+_Static_assert(offsetof(AngleSource, sine) == 0x68, "AngleSource layout");
+
+static double held_angle(const AngleHolder *o)
+{
+    if (!o->held)
+        return *GUEST(const float, GAME_FLOAT_0_VA);
+    return fast_asin(GUEST(const AngleSource, o->held)->sine);
+}
+
+/* thiscall, no arguments; the result is on the x87 stack */
+void vecmath_glue_held_angle(void)
+{
+    double r = held_angle(GUEST(const AngleHolder, g_ecx));
+    guest_return(0);
+    guest_return_st0(r);
+}
 void vecmath_glue_tan(void)   { double r = fast_tan(STACK_FLOAT(0)); guest_return(4); guest_return_st0(r); }
 
 void vecmath_glue_vec2_angle(void)
@@ -2012,6 +2035,48 @@ int vecmath_writes_colour_ramp_fill(GuestRange *out, int max)
                            4u * ((uint32_t)(last - first) + 1u));
 }
 
+/* 0x001A3500: construct a colour ramp object (vtable 0x002400B8, where colour_ramp_fill has
+ * its header dword) and fill its 256 entries with a blend from opaque black to opaque white.
+ * The two end colours are the original's own locals, at `ends_va`. */
+#define VTABLE_2400B8        0x002400B8u
+#define COLOUR_RAMP_FILL_VA  0x001A3400u
+enum { COLOUR_RAMP_LAST = 0xFF };
+
+typedef struct { Vec4 white, black; } RampEnds;
+
+static void colour_ramp_construct(uint32_t self, uint32_t ends_va)
+{
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    RampEnds *ends = GUEST(RampEnds, ends_va);
+    const uint32_t args[4] = { 0, COLOUR_RAMP_LAST,
+                               ends_va + (uint32_t)offsetof(RampEnds, black),
+                               ends_va + (uint32_t)offsetof(RampEnds, white) };
+
+    GUEST(ColourRamp, self)->unknown_0x00 = VTABLE_2400B8;
+    ends->white = (Vec4){ one, one, one, one };
+    ends->black = (Vec4){ 0.0f, 0.0f, 0.0f, one };
+    guest_thiscall(COLOUR_RAMP_FILL_VA, self, 4, args);
+}
+
+/* thiscall, no arguments; eax = this. The end colours are the 0x20 bytes below the return
+ * address, with one saved register under them at the call. */
+void vecmath_glue_colour_ramp_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const uint32_t ends = entry - (uint32_t)sizeof(RampEnds);
+    g_esp = ends - 4u;
+    colour_ramp_construct(self, ends);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+int vecmath_writes_colour_ramp_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx,
+                           (uint32_t)offsetof(ColourRamp, colours) + (COLOUR_RAMP_LAST + 1u) * (uint32_t)sizeof(uint32_t));
+}
+
 /* 0x000FC600 / 0x000FC620: out = a + (b - a) * t for two (four) components, and return out
  * (the plain versions at 0x000D4BC0 / 0x000D4C70 return b). */
 static Vec2 *vec2_lerp_to(Vec2 *out, const Vec2 *a, const Vec2 *b, float t)
@@ -2120,6 +2185,98 @@ int vecmath_writes_quat_from_euler(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, 4u * sizeof(float));
 }
 
+/* 0x00111870: the rotation that faces an object's target: the unit vector from the anchor's
+ * position to the target's,
+ *   d = (target.position - anchor.position) / |target.position - anchor.position|
+ * given to quat_from_euler (0x000D5EF0) as its three angles (kept: that is what the
+ * original does with it). The vector is the original's own local, at `direction_va`. */
+#define QUAT_FROM_EULER_VA 0x000D5EF0u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    Vec3     position;           /* +0x1C */
+} FacingTarget;
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t target;             /* +0x18  FacingTarget * */
+    uint8_t  unknown_0x1C[4];
+    Vec3     position;           /* +0x20 */
+} FacingAnchor;
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t anchor;             /* +0x10  FacingAnchor * */
+} FacingObject;
+_Static_assert(offsetof(FacingTarget, position) == 0x1C, "FacingTarget layout");
+_Static_assert(offsetof(FacingAnchor, target) == 0x18, "FacingAnchor layout");
+_Static_assert(offsetof(FacingAnchor, position) == 0x20, "FacingAnchor layout");
+_Static_assert(offsetof(FacingObject, anchor) == 0x10, "FacingObject layout");
+
+static void facing_rotation(const FacingObject *object, uint32_t quat, uint32_t direction_va)
+{
+    const FacingAnchor *anchor = GUEST(const FacingAnchor, object->anchor);
+    const FacingTarget *target = GUEST(const FacingTarget, anchor->target);
+    Vec3 *direction = GUEST(Vec3, direction_va);
+
+    vec3_sub(direction, &target->position, &anchor->position);
+    vec3_normalize(direction);
+    guest_thiscall(QUAT_FROM_EULER_VA, quat, 1, &direction_va);
+}
+
+/* thiscall, one argument (the quaternion to fill); ret 4; the callers ignore eax. The
+ * direction is the 0xC bytes of locals below the return address. */
+void vecmath_glue_facing_rotation(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, quat = guest_arg(0);
+    g_esp = entry - (uint32_t)sizeof(Vec3);
+    facing_rotation(GUEST(const FacingObject, self), quat, g_esp);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int vecmath_writes_facing_rotation(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), 4u * sizeof(float));
+}
+
+/* 0x000D3D20: can a sound slot be heard? A slot without a place in the world (flag bit 0
+ * clear) always can; one with a place can unless it is further from the listener (kept by
+ * the manager *0x0024B87C) than its range:
+ *   |listener - position| <= range          (a NaN counts as in range) */
+#define SOUND_MANAGER_HOLDER_VA 0x0024B87Cu
+enum { SOUND_SLOT_HAS_PLACE = 0x01 };
+
+typedef struct { uint32_t vtable; Vec3 listener; } SoundManagerHead;   /* +0x04 */
+typedef struct {
+    uint8_t unknown_0x00[0x2C];
+    float   range;               /* +0x2C */
+    uint8_t unknown_0x30[4];
+    Vec3    position;            /* +0x34 */
+    uint8_t unknown_0x40[0x40];
+    uint8_t flags;               /* +0x80 */
+} PlacedSoundSlot;
+_Static_assert(offsetof(SoundManagerHead, listener) == 0x04, "SoundManagerHead layout");
+_Static_assert(offsetof(PlacedSoundSlot, range) == 0x2C, "PlacedSoundSlot layout");
+_Static_assert(offsetof(PlacedSoundSlot, position) == 0x34, "PlacedSoundSlot layout");
+_Static_assert(offsetof(PlacedSoundSlot, flags) == 0x80, "PlacedSoundSlot layout");
+
+static bool sound_slot_in_range(const PlacedSoundSlot *slot)
+{
+    Vec3 offset;
+    if (!(slot->flags & SOUND_SLOT_HAS_PLACE))
+        return true;
+    vec3_sub(&offset, &GUEST(const SoundManagerHead, GUEST_U32(SOUND_MANAGER_HOLDER_VA))->listener,
+             &slot->position);
+    return !(vec3_length(&offset) > (double)slot->range);
+}
+
+/* thiscall, no arguments; plain ret; the caller reads al only */
+void vecmath_glue_sound_slot_in_range(void)
+{
+    const bool heard = sound_slot_in_range(GUEST(const PlacedSoundSlot, g_ecx));
+    g_eax = (g_eax & ~0xFFu) | (heard ? 1u : 0u);
+    guest_return(0);
+}
+
 /* 0x0010EF50: the point at distance `radius` from the origin in the direction given by two
  * angles, written to `out`:
  *   out = ( cos(azimuth) * sin(-polar) * radius,
@@ -2153,6 +2310,64 @@ int vecmath_writes_spherical_to_vec3(GuestRange *out, int max)
 {
     int n = add_write_range(out, max, 0, g_ecx, sizeof(Vec3));
     return add_write_range(out, max, n, g_esp + 8u, sizeof(float));   /* the second argument's slot */
+}
+
+/* 0x0010EFB0: move a value towards a target by at most `step`, without passing it:
+ *   current > target:  max(current - step, target)
+ *   otherwise:         min(current + step, target)
+ * A step that is not above 0 (or a NaN one) gives the target at once (kept). x87, the
+ * moved value rounded once. */
+static double step_towards(float current, float target, float step)
+{
+    double moved;
+    if (!(step > *GUEST(const float, GAME_FLOAT_0_VA)))
+        return target;
+    if (current > target) {
+        moved = x87_sub(current, step);
+        return moved < target ? target : moved;
+    }
+    moved = x87_add(current, step);
+    return moved > target ? target : moved;
+}
+
+/* stdcall, three floats; ret 12; the result is ST0 */
+void vecmath_glue_step_towards(void)
+{
+    const double r = step_towards(STACK_FLOAT(0), STACK_FLOAT(1), STACK_FLOAT(2));
+    guest_return(12);
+    guest_return_st0(r);
+}
+
+/* 0x00168690: lane by lane, replace the lanes of a vector whose limit is above x:
+ *   dst[i] = x < limits[i] ? value : dst[i]
+ * x and value are the first lanes of their vectors; a NaN on either side leaves the lane.
+ * The lanes are moved as bits. */
+static void vec4_replace_below(uint32_t *dst, const uint32_t *value, const float *limits, const float *x)
+{
+    const float bound = x[0];
+    const uint32_t replacement = value[0];
+    bool below[4];
+
+    for (int i = 0; i < 4; i++)
+        below[i] = bound < limits[i];
+    for (int i = 0; i < 4; i++)
+        if (below[i])
+            dst[i] = replacement;
+}
+
+/* cdecl, four vector pointers (dst, value, limits, x); eax = dst */
+void vecmath_glue_vec4_replace_below(void)
+{
+    const uint32_t dst = guest_arg(0);
+    vec4_replace_below(GUEST(uint32_t, dst), GUEST(const uint32_t, guest_arg(1)),
+                       GUEST(const float, guest_arg(2)), GUEST(const float, guest_arg(3)));
+    g_eax = dst;
+    guest_return(0);
+}
+
+int vecmath_writes_vec4_replace_below(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), 4u * sizeof(uint32_t));
 }
 
 /* 0x0010EE10: the signed turn between two angles, in radians: both are first brought into
@@ -2246,6 +2461,73 @@ int vecmath_writes_quat_from_axis_angle(GuestRange *out, int max)
 {
     int n = add_write_range(out, max, 0, g_ecx, sizeof(Vec4));
     return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
+}
+
+/* 0x000D4960: out = a * b, lane by lane (one lane stored before the next is read, so out
+ * may be a or b). */
+static void vec4_multiply_lanes(Vec4 *out, const Vec4 *a, const Vec4 *b)
+{
+    out->x = a->x * b->x;
+    out->y = a->y * b->y;
+    out->z = a->z * b->z;
+    out->w = a->w * b->w;
+}
+
+/* fastcall (out, a), b on the stack; ret 4; eax = b */
+void vecmath_glue_vec4_multiply_lanes(void)
+{
+    uint32_t b = guest_arg(0);
+    vec4_multiply_lanes(VEC4(g_ecx), VEC4(g_edx), VEC4(b));
+    g_eax = b;
+    guest_return(4);
+}
+
+/* 0x00168640: 1 / sqrt(v + 2^-23) for the first three lanes, in place; the fourth becomes 0.
+ * The small term (0x0023A860) keeps a zero lane finite. Each step rounds as the x87 does. */
+#define SQRT_BIAS_VA 0x0023A860u     /* 2^-23, FLT_EPSILON */
+
+static float biased_inverse_sqrt(float v)
+{
+    double biased = x87_add(v, *GUEST(const float, SQRT_BIAS_VA));
+    return (float)x87_div(*GUEST(const float, GAME_FLOAT_1_VA), x87_round(sqrt(biased)));
+}
+
+static void vec4_inverse_sqrt_lanes(Vec4 *v)
+{
+    v->x = biased_inverse_sqrt(v->x);
+    v->y = biased_inverse_sqrt(v->y);
+    v->z = biased_inverse_sqrt(v->z);
+    v->w = 0.0f;
+}
+
+/* cdecl (vector); eax = the vector */
+void vecmath_glue_vec4_inverse_sqrt_lanes(void)
+{
+    uint32_t v = guest_arg(0);
+    vec4_inverse_sqrt_lanes(VEC4(v));
+    g_eax = v;
+    guest_return(0);
+}
+
+/* 0x00168600: which of a vector's first three lanes lie above a threshold: bit i is set when
+ * threshold < v[i] (a NaN is above nothing). */
+static uint32_t lanes_above_threshold(const Vec4 *v, float threshold)
+{
+    return (threshold < v->x ? 1u : 0u) | (threshold < v->y ? 2u : 0u) | (threshold < v->z ? 4u : 0u);
+}
+
+/* cdecl (vector, pointer to the threshold, where the mask goes); eax = the mask */
+void vecmath_glue_lanes_above_threshold(void)
+{
+    uint32_t mask_va = guest_arg(2);
+    g_eax = lanes_above_threshold(VEC4(guest_arg(0)), *GUEST(const float, guest_arg(1)));
+    GUEST_U32(mask_va) = g_eax;
+    guest_return(0);
+}
+
+int vecmath_writes_arg2_word(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(2), sizeof(uint32_t));
 }
 
 /* 0x000CDB80: a track of points (16-byte keys: a tick in 1/60 s, then a Vec3) sampled at t, searching
@@ -2552,4 +2834,222 @@ void vecmath_glue_quat_rebuild(void)
     g_eax = quat_rebuild_from_direction(self, src, frame + 0x10u);
     g_esp = entry_esp;
     guest_return(0);
+}
+
+/* 0x00032770: the pitch of an orientation: the angle its rotated "down" vector (0, -1, 0)
+ * makes, taken from its length in the xy plane and its z:
+ *     d = rotate((0, -1, 0), q);  p = normalize((|d.xy|, d.z, 0));  angle_of(p.x, p.y) */
+typedef struct {
+    Vec3 axis;                   /* the vector to rotate */
+    Vec3 rotated;
+} RotationFrame;                 /* guest addresses for the rotation's pointers */
+
+static float orientation_pitch(uint32_t orientation_va, uint32_t frame_va)
+{
+    RotationFrame *f = GUEST(RotationFrame, frame_va);
+    Vec3 plane;
+    Vec2 flat;
+    float scratch;
+
+    f->axis.x = 0.0f;
+    f->axis.y = -1.0f;
+    f->axis.z = 0.0f;
+    guest_call(VEC3_ROTATE_BY_QUAT_VA, frame_va + (uint32_t)offsetof(RotationFrame, rotated),
+               frame_va + (uint32_t)offsetof(RotationFrame, axis), 1, &orientation_va);
+    flat.x = f->rotated.x;
+    flat.y = f->rotated.y;
+    plane.x = (float)vec2_length(&flat);
+    plane.y = f->rotated.z;
+    plane.z = 0.0f;
+    vec3_normalize(&plane);
+    return vec2_angle(plane.x, plane.y, &scratch);
+}
+
+/* The orientation in ecx, no stack arguments; ST0 = the angle. The original's frame is
+ * 0x38 bytes, with the two vectors 0x24 and 0x18 below the entry stack pointer. */
+void vecmath_glue_orientation_pitch(void)
+{
+    const uint32_t entry_esp = g_esp;
+    float r;
+    g_esp = entry_esp - 0x38u;
+    r = orientation_pitch(g_ecx, entry_esp - 0x24u);
+    g_esp = entry_esp;
+    guest_return(0);
+    guest_return_st0((double)r);
+}
+
+/* 0x0009D620: the direction from an object's target towards the object, tilted: the unit
+ * vector (0, 1, 0.147) turned by the orientation that looks along (a - b), where a is the
+ * position the carried node's frame gives and b the node's own.
+ *     d = normalize(a - b);  q = orientation along d;  out = rotate(normalize(0, 1, 0.147), q)
+ * What the links lead to is not known yet. */
+#define ORIENTATION_ALONG_VA 0x000D5EF0u       /* ecx = quaternion, (direction) */
+#define TILT_Z 0.14700000f                     /* 0x3E16872B */
+
+typedef struct { uint8_t unknown_0x00[0x1C]; Vec3 position; } LookFrom;                 /* +0x1C */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t from;               /* +0x18  LookFrom * */
+    uint8_t  unknown_0x1C[4];
+    Vec3     position;           /* +0x20 */
+} LookNode;
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t node; } LookNodeHolder;           /* +0x10 */
+typedef struct { uint8_t unknown_0x00[0x134]; uint32_t node_holder; } LookBody;         /* +0x134 */
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t body; } LookLink;                 /* +0x30 */
+typedef struct { uint8_t unknown_0x00[0x38]; uint32_t link; } LookOwner;                /* +0x38 */
+_Static_assert(offsetof(LookFrom, position) == 0x1C, "LookFrom layout");
+_Static_assert(offsetof(LookNode, position) == 0x20, "LookNode layout");
+_Static_assert(offsetof(LookBody, node_holder) == 0x134, "LookBody layout");
+
+/* The original's own frame, in its order: callees take guest pointers into it. */
+typedef struct {
+    Vec3 axis;                   /* +0x00 */
+    Vec3 rotated;                /* +0x0C */
+    Vec3 direction;              /* +0x18 */
+    Vec4 orientation;            /* +0x24 */
+} LookFrame;
+_Static_assert(offsetof(LookFrame, orientation) == 0x24, "LookFrame layout");
+_Static_assert(sizeof(LookFrame) == 0x34, "LookFrame layout");
+
+static void tilted_look_direction(const LookOwner *self, Vec3 *out, uint32_t frame_va)
+{
+    const LookBody *body = GUEST(const LookBody, GUEST(const LookLink, self->link)->body);
+    const LookNode *node = GUEST(const LookNode, GUEST(const LookNodeHolder, body->node_holder)->node);
+    const uint32_t direction_va = frame_va + (uint32_t)offsetof(LookFrame, direction);
+    const uint32_t orientation_va = frame_va + (uint32_t)offsetof(LookFrame, orientation);
+    LookFrame *f = GUEST(LookFrame, frame_va);
+
+    vec3_sub(&f->direction, &GUEST(const LookFrom, node->from)->position, &node->position);
+    vec3_normalize(&f->direction);
+    guest_thiscall(ORIENTATION_ALONG_VA, orientation_va, 1, &direction_va);
+    f->axis.x = 0.0f;
+    f->axis.y = 1.0f;
+    f->axis.z = TILT_Z;
+    vec3_normalize(&f->axis);
+    guest_call(VEC3_ROTATE_BY_QUAT_VA, frame_va + (uint32_t)offsetof(LookFrame, rotated),
+               frame_va + (uint32_t)offsetof(LookFrame, axis), 1, &orientation_va);
+    *out = f->rotated;
+}
+
+/* thiscall, (out); eax = out. The frame is the 0x34 bytes below the entry stack pointer. */
+void vecmath_glue_tilted_look_direction(void)
+{
+    const uint32_t entry_esp = g_esp, out = guest_arg(0);
+    g_esp = entry_esp - (uint32_t)sizeof(LookFrame);
+    tilted_look_direction(GUEST(const LookOwner, g_ecx), GUEST(Vec3, out), g_esp);
+    g_esp = entry_esp;
+    g_eax = out;
+    guest_return(4);
+}
+
+int vecmath_writes_tilted_look_direction(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(Vec3));
+}
+
+/* 0x00104820: point an object along a direction: it keeps the direction normalised
+ * (+0x40), the orientation that looks along it (+0x20, 0x000D5EC0) and that orientation's
+ * inverse (+0x30: the conjugate over the squared length, 0x000162A0). */
+#define ORIENTATION_REBUILD_VA 0x000D5EC0u     /* ecx = quaternion, edx = direction */
+
+typedef struct {
+    uint8_t   unknown_0x00[0x20];
+    Vec4Parts orientation;       /* +0x20 */
+    Vec4Parts inverse;           /* +0x30 */
+    Vec3      direction;         /* +0x40 */
+} DirectedObject;
+_Static_assert(offsetof(DirectedObject, inverse) == 0x30, "DirectedObject layout");
+_Static_assert(offsetof(DirectedObject, direction) == 0x40, "DirectedObject layout");
+
+static void directed_object_point(uint32_t self_va, const Vec3 *direction)
+{
+    DirectedObject *o = GUEST(DirectedObject, self_va);
+
+    o->direction = *direction;
+    vec3_normalize(&o->direction);
+    guest_call(ORIENTATION_REBUILD_VA, self_va + (uint32_t)offsetof(DirectedObject, orientation),
+               self_va + (uint32_t)offsetof(DirectedObject, direction), 0, NULL);
+    o->inverse = o->orientation;
+    vec4_conjugate_over_length_sq(&o->inverse, &o->inverse);
+}
+
+/* thiscall, (direction by pointer); three registers saved. eax is a compare's residue the
+ * one caller does not read. */
+void vecmath_glue_directed_object_point(void)
+{
+    const uint32_t entry_esp = g_esp;
+    const Vec3 *direction = GUEST(const Vec3, guest_arg(0));
+    g_esp = entry_esp - 12u;
+    directed_object_point(g_ecx, direction);
+    g_esp = entry_esp;
+    guest_return(4);
+}
+
+/* the orientation, its inverse and the direction */
+int vecmath_writes_directed_object_point(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(DirectedObject, orientation),
+                           sizeof(DirectedObject) - offsetof(DirectedObject, orientation));
+}
+
+/* 0x00050EA0: set an object's heading and start everything that follows it from there:
+ * the heading is brought into [0, 2 pi) (x mod 2 pi, plus 2 pi when negative), the angle as
+ * given goes into the two groups of values that chase it, and their rates start at zero.
+ * What the single values are is not known yet. */
+#define TWO_PI    6.2831855f
+
+typedef struct {
+    uint8_t  unknown_0x000[0x18];
+    float    heading;            /* +0x018 */
+    uint8_t  unknown_0x01C[0x1E0 - 0x1C];
+    uint32_t angle_0x1E0[3];     /* the angle as given, as bits */
+    uint32_t zero_0x1EC;
+    uint8_t  unknown_0x1F0[0x0C];
+    uint32_t angle_0x1FC[2];     /* the angle as given, as bits */
+    uint32_t zero_0x204;
+    uint8_t  unknown_0x208[0x0C];
+    uint32_t zero_0x214[3];
+    uint8_t  unknown_0x220[0x0C];
+    uint32_t zero_0x22C[3];
+} HeadingFollower;
+_Static_assert(offsetof(HeadingFollower, angle_0x1E0) == 0x1E0, "HeadingFollower layout");
+_Static_assert(offsetof(HeadingFollower, angle_0x1FC) == 0x1FC, "HeadingFollower layout");
+_Static_assert(offsetof(HeadingFollower, zero_0x214) == 0x214, "HeadingFollower layout");
+_Static_assert(offsetof(HeadingFollower, zero_0x22C) == 0x22C, "HeadingFollower layout");
+_Static_assert(sizeof(HeadingFollower) == 0x238, "HeadingFollower layout");
+
+static void heading_set(HeadingFollower *o, uint32_t angle_bits)
+{
+    float angle;
+    double wrapped;
+
+    memcpy(&angle, &angle_bits, sizeof angle);
+    wrapped = float_fmod(angle, TWO_PI);
+    if (wrapped < *GUEST(const float, GAME_FLOAT_0_VA))      /* a NaN stays as it is */
+        wrapped = x87_add(wrapped, *GUEST(const float, TWO_PI_VA));
+    o->heading = (float)wrapped;
+
+    for (int i = 0; i < 3; i++)
+        o->angle_0x1E0[i] = angle_bits;
+    for (int i = 0; i < 2; i++)
+        o->angle_0x1FC[i] = angle_bits;
+    o->zero_0x1EC = 0;
+    o->zero_0x204 = 0;
+    memset(o->zero_0x214, 0, sizeof o->zero_0x214);
+    memset(o->zero_0x22C, 0, sizeof o->zero_0x22C);
+}
+
+/* thiscall, (angle, a float); eax = 0, the last value stored */
+void vecmath_glue_heading_set(void)
+{
+    heading_set(GUEST(HeadingFollower, g_ecx), guest_arg(0));
+    g_eax = 0;
+    guest_return(4);
+}
+
+int vecmath_writes_heading_set(GuestRange *out, int max)
+{
+    const uint32_t follow = (uint32_t)offsetof(HeadingFollower, angle_0x1E0);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(HeadingFollower, heading), sizeof(float));
+    return add_write_range(out, max, n, g_ecx + follow, (uint32_t)sizeof(HeadingFollower) - follow);
 }

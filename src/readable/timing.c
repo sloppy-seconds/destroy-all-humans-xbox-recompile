@@ -456,6 +456,71 @@ int timing_writes_retarget(GuestRange *out, int max)
     return add_write_range(out, max, n, g_ecx + 0x46u, 1);
 }
 
+/* 0x000CFF00: put a looping object at a time: time in the loop := fmod(time, the length
+ * its definition gives), by the title's fmod (0x000D41B0). */
+#define FLOAT_FMOD_VA 0x000D41B0u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x40];
+    uint32_t definition;         /* +0x40  LoopDefinition * */
+    uint8_t  unknown_0x44[0x0C];
+    float    loop_time;          /* +0x50 */
+} LoopingObject;
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t length_bits; } LoopDefinition;   /* +0x0C, a float */
+_Static_assert(offsetof(LoopingObject, definition) == 0x40, "LoopingObject layout");
+_Static_assert(offsetof(LoopingObject, loop_time) == 0x50, "LoopingObject layout");
+_Static_assert(offsetof(LoopDefinition, length_bits) == 0x0C, "LoopDefinition layout");
+
+static void loop_time_set(LoopingObject *o, uint32_t time_bits)
+{
+    const uint32_t length_bits = GUEST(const LoopDefinition, o->definition)->length_bits;
+    const uint32_t args[2] = { time_bits, length_bits };
+    guest_call(FLOAT_FMOD_VA, length_bits, time_bits, 2, args);  /* both also in registers, as the original has them */
+    o->loop_time = (float)guest_pop_st0();
+}
+
+/* thiscall, one argument (a float); ret 4; one saved register below the call. No result:
+ * the only caller (0x000D3B00) overwrites eax at once. */
+void timing_glue_loop_time_set(void)
+{
+    uint32_t entry = g_esp, time_bits = guest_arg(0);
+    g_esp = entry - 4u;
+    loop_time_set(GUEST(LoopingObject, g_ecx), time_bits);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int timing_writes_loop_time_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(LoopingObject, loop_time), sizeof(float));
+}
+
+/* 0x00082340: how long a body has been in the condition it entered at `since`:
+ * now - since (x87, rounded) by the world's clock, while that is the later of its two
+ * time stamps; else, or with a NaN stamp, 0. Which condition: not yet known. */
+typedef struct {
+    uint8_t unknown_0x00[0x24];
+    float   ended;               /* +0x24 */
+    float   since;               /* +0x28 */
+} StampPair;
+_Static_assert(offsetof(StampPair, ended) == 0x24, "StampPair layout");
+_Static_assert(offsetof(StampPair, since) == 0x28, "StampPair layout");
+
+static double time_since_stamp(const StampPair *s)
+{
+    if (!(s->since > s->ended))
+        return *GUEST(const float, GAME_FLOAT_0_VA);
+    return x87_sub(world()->now, s->since);
+}
+
+/* thiscall, no arguments; the result is on the x87 stack */
+void timing_glue_time_since_stamp(void)
+{
+    double r = time_since_stamp(GUEST(const StampPair, g_ecx));
+    guest_return(0);
+    guest_return_st0(r);
+}
+
 /* ---- the targets an object holds: channels easing toward a value ---- */
 
 /* An item of the object's target list: a key, a kind (low nibble 3 = a channel) and the

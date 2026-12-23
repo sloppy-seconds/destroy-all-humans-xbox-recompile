@@ -1141,6 +1141,58 @@ int memory_writes_heap_alloc_or_grow(GuestRange *out, int max)
     return memory_alloc_or_grow_writes(out, max, 0, g_ecx, guest_arg(0), guest_arg(1));
 }
 
+/* 0x000D98A0: construct a heap of the class with the vtable at 0x002338D8 on its base
+ * (0x000DA360, which empties it): which end of the global span it takes memory from, how
+ * much it takes each time it grows, and a first region of `size` bytes, taken from the span
+ * straight away when the span has that much left. A size of 0 leaves the heap empty. */
+#define HEAP_BASE_CONSTRUCT_VA 0x000DA360u
+#define VTABLE_2338D8 0x002338D8u
+
+static void heap_construct_with_region(uint32_t self, uint32_t size, uint8_t low_end, uint32_t grow_span)
+{
+    Heap *heap = GUEST(Heap, self);
+
+    guest_thiscall(HEAP_BASE_CONSTRUCT_VA, self, 0, NULL);
+    heap->unknown_0x00 = VTABLE_2338D8;
+    heap->low_end_0x94 = low_end;
+    heap->grow_span_0x98 = grow_span;
+    if (size == 0 || size > guest_thiscall(SPAN_AVAIL_VA, grow_span, 0, NULL))
+        return;
+    const uint32_t start = guest_call(SPAN_TAKE_VA, size, low_end, 0, NULL);
+    if (start) {
+        const uint32_t region[2] = { start, start + size };
+        guest_thiscall(HEAP_GROW_VA, self, 2, region);
+    }
+}
+
+/* thiscall, three arguments (first size, low-end byte, bytes per growth); ret 12; eax = this */
+void memory_glue_heap_construct_with_region(void)
+{
+    const uint32_t self = g_ecx;
+    heap_construct_with_region(self, guest_arg(0), (uint8_t)guest_arg(1), guest_arg(2));
+    g_eax = self;
+    guest_return(12);
+}
+
+/* The heap, and when the span can serve the first region: the span's two words and the
+ * header of the one free block the region becomes (the heap is empty at that point, so
+ * growing it only sets it up; a region too small for a header gets none). */
+int memory_writes_heap_construct_with_region(GuestRange *out, int max)
+{
+    const ContextStack *c = context_stack();
+    const uint32_t size = guest_arg(0);
+    const bool low_end = (guest_arg(1) & 0xFFu) != 0;
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(Heap));
+
+    if (size == 0 || size > c->range_end - c->range_start)
+        return n;
+    const uint32_t start = low_end ? c->range_start : c->range_end - size;
+    n = add_write_range(out, max, n, context_owner() + (uint32_t)offsetof(ContextStack, range_start), 2u * sizeof(uint32_t));
+    if (start && size >= sizeof(HeapBlock))
+        n = add_write_range(out, max, n, start, sizeof(HeapBlock));
+    return n;
+}
+
 /* 0x0006B6F0. The game's aligned allocation: ask the current allocator
  * context which routine owns allocation and call it with the caller's size
  * and a fixed 16-byte alignment. Like the free() beside it, the whole of
@@ -1590,6 +1642,785 @@ static bool heap_alloc_user_ptr(const Heap *h, uint32_t size_arg, uint32_t align
     return true;
 }
 
+/* ------------------------------------------ allocate, then construct */
+
+/* The write set of one call of the game's allocation, for any routine that makes one.
+ * Two heap classes can be current: the one that grows from the global span, and the
+ * fixed one, whose allocation slot (0x000DA8B0) always carves from the low end.
+ * -1 for any other allocator, and where memory_alloc_or_grow_writes declines: a heap
+ * that already has a region and must take another. */
+int memory_alloc_16_writes(GuestRange *out, int max, int n, uint32_t size)
+{
+    uint32_t heap = context_stack()->current;
+    uint32_t target = heap_alloc_target();
+    if (n < 0)
+        return -1;
+    if (target == HEAP_ALLOC_GROW_VA)
+        return memory_alloc_or_grow_writes(out, max, n, heap, size, 0x10u);
+    if (target == HEAP_ALLOC_FIXED_VA)
+        return memory_heap_alloc_writes(out, max, n, heap, size, 0x10u, 1u);
+    return -1;
+}
+
+/* The same, and the block handed out: `size` bytes, the request, is what the caller may
+ * fill (the allocator reserves the alignment slack on top of it). First fit names the
+ * block from the entry state. With no fit there are three cases: the heap's first
+ * region, which is declared whole and holds the block; a refusal, which hands out null
+ * and constructs nothing; or a second region, already declined above. */
+int memory_alloc_16_object_writes(GuestRange *out, int max, int n, uint32_t size)
+{
+    n = memory_alloc_16_writes(out, max, n, size);
+    if (n < 0)
+        return -1;
+    const Heap *h = GUEST(const Heap, context_stack()->current);
+    uint32_t object, bucket, block;
+    if (heap_alloc_target() == HEAP_ALLOC_FIXED_VA) {
+        if (!h->first_block
+            || !heap_find_fit(h, heap_request_size(size, 0x10u), &bucket, &block))
+            return n;
+        object = (block + HEAP_BLOCK_USER + 0xFu) & ~0xFu;
+    } else if (!heap_alloc_user_ptr(h, size, 0x10u, &object)) {
+        return n;
+    }
+    return add_write_range(out, max, n, object, size);
+}
+
+/* 0x000DA8B0. The fixed heap's allocation slot (vtable 0x002339C0): first fit, carved
+ * from the low end of the free block, and null when nothing fits: this heap never
+ * grows. */
+static uint32_t heap_alloc_fixed(uint32_t heap, uint32_t size, uint32_t align)
+{
+    const uint32_t from_low_end = 1u;
+    return guest_call(HEAP_ALLOC_VA, heap, size, 3,
+                      (const uint32_t[]){ size, align, from_low_end });
+}
+
+/* thiscall (size, align); the allocator's answer is the result */
+void memory_glue_heap_alloc_fixed(void)
+{
+    g_eax = heap_alloc_fixed(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+int memory_writes_heap_alloc_fixed(GuestRange *out, int max)
+{
+    return memory_heap_alloc_writes(out, max, 0, g_ecx, guest_arg(0), guest_arg(1), 1u);
+}
+
+/* 0x00181520. The vector manager's allocation slot: the game's allocation with 16 bytes
+ * of room added to the request. The manager itself is not used, and the second argument
+ * (a tag) is ignored. */
+enum { VECTOR_BLOCK_EXTRA = 0x10 };
+
+static uint32_t vector_manager_alloc(uint32_t manager, uint32_t size)
+{
+    const uint32_t padded = size + VECTOR_BLOCK_EXTRA;
+    return guest_thiscall(HEAP_ALLOC_16_VA, manager, 1, &padded);
+}
+
+/* thiscall (size, tag); the block is the result */
+void memory_glue_vector_manager_alloc(void)
+{
+    g_eax = vector_manager_alloc(g_ecx, guest_arg(0));
+    guest_return(8);
+}
+
+int memory_writes_vector_manager_alloc(GuestRange *out, int max)
+{
+    return memory_alloc_16_writes(out, max, 0, guest_arg(0) + VECTOR_BLOCK_EXTRA);
+}
+
+/* An empty vector whose storage is taken at construction. */
+typedef struct {
+    uint32_t count;              /* +0x00 */
+    uint32_t capacity;           /* +0x04  elements the block holds */
+    uint32_t block;              /* +0x08  the elements; null when the allocation failed */
+} StoredVector;
+_Static_assert(offsetof(StoredVector, block) == 0x08, "StoredVector layout");
+_Static_assert(sizeof(StoredVector) == 0x0C, "StoredVector size");
+
+enum {
+    VECTOR_FIRST_CAPACITY = 7,
+    VECTOR_DWORD_BYTES = 4,
+    VECTOR_TRIPLE_BYTES = 12
+};
+
+/* Make the vector empty and give it a block for `capacity` elements. The elements are not
+ * cleared, and a failed allocation leaves a null block beside the full capacity (kept).
+ * `self` is the object under construction, handed on to the allocation untouched. */
+static void stored_vector_init(StoredVector *v, uint32_t self, uint32_t capacity,
+                               uint32_t element_bytes)
+{
+    const uint32_t bytes = capacity * element_bytes;
+    v->count = 0;
+    v->capacity = capacity;
+    v->block = guest_thiscall(HEAP_ALLOC_16_VA, self, 1, &bytes);
+}
+
+/* What constructing one writes: the owner's `owner_bytes` and the allocation. */
+static int stored_vector_init_writes(GuestRange *out, int max, uint32_t owner,
+                                     uint32_t owner_bytes, uint32_t capacity,
+                                     uint32_t element_bytes)
+{
+    int n = add_write_range(out, max, 0, owner, owner_bytes);
+    return memory_alloc_16_writes(out, max, n, capacity * element_bytes);
+}
+
+/* 0x00038120. Construct an empty vector with room for seven dwords. */
+static void dword_vector_init(uint32_t self)
+{
+    stored_vector_init(GUEST(StoredVector, self), self, VECTOR_FIRST_CAPACITY,
+                       VECTOR_DWORD_BYTES);
+}
+
+/* thiscall, no arguments; the object is the result. The original saves one register, so
+ * the allocation runs one word further down the stack. */
+void memory_glue_dword_vector_init(void)
+{
+    uint32_t self = g_ecx, entry = g_esp;
+    g_esp = entry - 4u;
+    dword_vector_init(self);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+int memory_writes_dword_vector_init(GuestRange *out, int max)
+{
+    return stored_vector_init_writes(out, max, g_ecx, (uint32_t)sizeof(StoredVector),
+                                     VECTOR_FIRST_CAPACITY, VECTOR_DWORD_BYTES);
+}
+
+/* 0x00095220. Construct an empty vector with room for seven 12-byte elements. */
+static void triple_vector_init(uint32_t self)
+{
+    stored_vector_init(GUEST(StoredVector, self), self, VECTOR_FIRST_CAPACITY,
+                       VECTOR_TRIPLE_BYTES);
+}
+
+/* thiscall, no arguments; the object is the result; one register saved, as above */
+void memory_glue_triple_vector_init(void)
+{
+    uint32_t self = g_ecx, entry = g_esp;
+    g_esp = entry - 4u;
+    triple_vector_init(self);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+int memory_writes_triple_vector_init(GuestRange *out, int max)
+{
+    return stored_vector_init_writes(out, max, g_ecx, (uint32_t)sizeof(StoredVector),
+                                     VECTOR_FIRST_CAPACITY, VECTOR_TRIPLE_BYTES);
+}
+
+/* 0x0005A200. Construct the table the level's start-up keeps at 0x0025AC58: an empty
+ * vector with room for eight 76-byte records, marked as owning its block (its destructor
+ * frees the block only then), and a limit of 9999999. */
+enum { RECORD_TABLE_CAPACITY = 8, RECORD_TABLE_RECORD_BYTES = 76,
+       RECORD_TABLE_LIMIT = 9999999 };
+
+typedef struct {
+    uint8_t      block_is_borrowed;  /* +0x00 */
+    uint8_t      unknown_0x01[3];
+    StoredVector records;            /* +0x04 */
+    uint32_t     unknown_0x10;       /* +0x10  0 */
+    uint32_t     unknown_0x14;       /* +0x14  9999999 */
+} RecordTable76;
+_Static_assert(offsetof(RecordTable76, records) == 0x04, "RecordTable76 layout");
+_Static_assert(offsetof(RecordTable76, unknown_0x10) == 0x10, "RecordTable76 layout");
+_Static_assert(sizeof(RecordTable76) == 0x18, "RecordTable76 size");
+
+static void record_table_init(RecordTable76 *t, uint32_t self)
+{
+    t->block_is_borrowed = 0;
+    stored_vector_init(&t->records, self, RECORD_TABLE_CAPACITY, RECORD_TABLE_RECORD_BYTES);
+    t->unknown_0x10 = 0;
+    t->unknown_0x14 = RECORD_TABLE_LIMIT;
+}
+
+/* thiscall, no arguments; the object is the result; one register saved, as above */
+void memory_glue_record_table_init(void)
+{
+    uint32_t self = g_ecx, entry = g_esp;
+    g_esp = entry - 4u;
+    record_table_init(GUEST(RecordTable76, self), self);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+int memory_writes_record_table_init(GuestRange *out, int max)
+{
+    return stored_vector_init_writes(out, max, g_ecx, (uint32_t)sizeof(RecordTable76),
+                                     RECORD_TABLE_CAPACITY, RECORD_TABLE_RECORD_BYTES);
+}
+
+/* 0x00039020. Construct a keyed entry: the key copied from the caller's, then a value of
+ * the class with the vtable at 0x00228A70, an empty vector with room for seven dwords.
+ * The value's base class is constructed first (0x0003A400). */
+#define DWORD_VECTOR_VALUE_VTABLE  0x00228A70u
+#define KEYED_VALUE_BASE_INIT_VA   0x0003A400u
+
+typedef struct {
+    uint32_t     key;            /* +0x00 */
+    uint32_t     value_vtable;   /* +0x04 */
+    StoredVector value;          /* +0x08 */
+} KeyedDwordVector;
+_Static_assert(offsetof(KeyedDwordVector, value_vtable) == 0x04, "KeyedDwordVector layout");
+_Static_assert(offsetof(KeyedDwordVector, value) == 0x08, "KeyedDwordVector layout");
+_Static_assert(sizeof(KeyedDwordVector) == 0x14, "KeyedDwordVector size");
+
+static void keyed_dword_vector_init(uint32_t self, uint32_t key_va)
+{
+    KeyedDwordVector *entry = GUEST(KeyedDwordVector, self);
+    uint32_t value = self + (uint32_t)offsetof(KeyedDwordVector, value_vtable);
+
+    entry->key = *GUEST(const uint32_t, key_va);
+    guest_thiscall(KEYED_VALUE_BASE_INIT_VA, value, 0, NULL);
+    entry->value_vtable = DWORD_VECTOR_VALUE_VTABLE;
+    stored_vector_init(&entry->value, value, VECTOR_FIRST_CAPACITY, VECTOR_DWORD_BYTES);
+}
+
+/* thiscall (pointer to the key); the object is the result; two registers saved */
+void memory_glue_keyed_dword_vector_init(void)
+{
+    uint32_t self = g_ecx, key_va = guest_arg(0), entry = g_esp;
+    g_esp = entry - 8u;
+    keyed_dword_vector_init(self, key_va);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+int memory_writes_keyed_dword_vector_init(GuestRange *out, int max)
+{
+    return stored_vector_init_writes(out, max, g_ecx, (uint32_t)sizeof(KeyedDwordVector),
+                                     VECTOR_FIRST_CAPACITY, VECTOR_DWORD_BYTES);
+}
+
+/* ------------------------------------------ several allocations in one routine
+ *
+ * One allocation's write set can be read off the entry state; the next one's cannot, as
+ * it meets the free lists the first one left. The preview below plays a run of
+ * allocations forward without touching guest memory: the steps of heap_alloc on a host
+ * copy of the bucket heads and a short list of the block words changed so far. What it
+ * declares is every word those steps store, and the heap header whole. */
+enum { HEAP_PREVIEW_WORDS = 64 };        /* an allocation changes at most 7 */
+
+typedef struct { uint32_t va, value; } HeapPreviewWord;
+
+typedef struct {
+    GuestRange *out;
+    int max, n;                          /* the ranges declared so far; n -1: declined */
+    uint32_t heap;
+    uint32_t bucket_head[HEAP_BUCKETS];
+    HeapPreviewWord changed[HEAP_PREVIEW_WORDS];
+    int changed_count;
+    bool low_end;                        /* hand out the bottom of a split block */
+    bool can_grow;
+} HeapPreview;
+
+static uint32_t heap_preview_load(const HeapPreview *p, uint32_t va)
+{
+    for (int i = 0; i < p->changed_count; i++)
+        if (p->changed[i].va == va)
+            return p->changed[i].value;
+    return GUEST_U32(va);
+}
+
+static void heap_preview_store(HeapPreview *p, uint32_t va, uint32_t value)
+{
+    for (int i = 0; i < p->changed_count; i++)
+        if (p->changed[i].va == va) {
+            p->changed[i].value = value;
+            return;
+        }
+    if (p->changed_count == HEAP_PREVIEW_WORDS) {
+        p->n = -1;
+        return;
+    }
+    p->changed[p->changed_count++] = (HeapPreviewWord){ va, value };
+    p->n = add_write_range(p->out, p->max, p->n, va, (uint32_t)sizeof(uint32_t));
+}
+
+static uint32_t heap_preview_size(const HeapPreview *p, uint32_t block)
+{
+    return heap_preview_load(p, block + (uint32_t)offsetof(HeapBlock, size_flags)) & ~HEAP_FREE_BIT;
+}
+
+static uint32_t heap_preview_next(const HeapPreview *p, uint32_t block)
+{
+    return heap_preview_load(p, block + (uint32_t)offsetof(HeapBlock, next_free));
+}
+
+/* Start from the entry state, after the `n` ranges the caller already has. */
+static HeapPreview heap_preview_begin(GuestRange *out, int max, int n)
+{
+    HeapPreview p = { .out = out, .max = max, .n = n, .heap = context_stack()->current };
+    uint32_t target = heap_alloc_target();
+    if (target != HEAP_ALLOC_GROW_VA && target != HEAP_ALLOC_FIXED_VA) {
+        p.n = -1;                        /* some other allocator: unknown */
+        return p;
+    }
+    const Heap *h = GUEST(const Heap, p.heap);
+    memcpy(p.bucket_head, h->bucket_head, sizeof p.bucket_head);
+    p.can_grow = target == HEAP_ALLOC_GROW_VA;
+    p.low_end = !p.can_grow || h->low_end_0x94 != 0;
+    p.n = add_write_range(out, max, n, p.heap, (uint32_t)sizeof(Heap));
+    return p;
+}
+
+/* With no fit the growing heap takes a region from the global span. That is declined, as
+ * memory_alloc_or_grow_writes declines it for a heap that has a region already; when the
+ * span is too short nothing is taken and the allocation is refused. */
+static void heap_preview_no_fit(HeapPreview *p)
+{
+    uint32_t want = GUEST(const Heap, p->heap)->grow_span_0x98;
+    const Span8 *span = GUEST(const Span8,
+                              context_owner() + (uint32_t)offsetof(ContextStack, span_start));
+    if (p->can_grow && want != 0 && want <= span->hi - span->lo)
+        p->n = -1;
+}
+
+static bool heap_preview_fit(const HeapPreview *p, uint32_t size, uint32_t *bucket,
+                             uint32_t *block)
+{
+    if (!GUEST(const Heap, p->heap)->first_block)
+        return false;
+    for (uint32_t b = highest_bit(size); b < HEAP_BUCKETS; b++)
+        for (uint32_t m = p->bucket_head[b]; m; m = heap_preview_next(p, m))
+            if (heap_preview_size(p, m) >= size) {
+                *bucket = b;
+                *block = m;
+                return true;
+            }
+    return false;
+}
+
+static void heap_preview_unlink(HeapPreview *p, uint32_t block, uint32_t bucket)
+{
+    uint32_t before = 0;
+    for (uint32_t m = p->bucket_head[bucket]; m != block; m = heap_preview_next(p, m))
+        before = m;
+    if (before)
+        heap_preview_store(p, before + (uint32_t)offsetof(HeapBlock, next_free),
+                           heap_preview_next(p, block));
+    else
+        p->bucket_head[bucket] = heap_preview_next(p, block);
+}
+
+/* Split `block` of `have` bytes for a request of `size`; returns the part handed out. */
+static uint32_t heap_preview_split(HeapPreview *p, uint32_t block, uint32_t bucket,
+                                   uint32_t have, uint32_t size)
+{
+    uint32_t rest = have - size - HEAP_BLOCK_USER, rest_bucket = highest_bit(rest);
+    uint32_t low_bytes = p->low_end ? size : rest, high_bytes = p->low_end ? rest : size;
+    uint32_t high = block + low_bytes + HEAP_BLOCK_USER;
+    uint32_t after = high + high_bytes + HEAP_BLOCK_USER;
+    uint32_t free_part = p->low_end ? high : block;
+
+    if (p->low_end || rest_bucket != bucket) {
+        heap_preview_unlink(p, block, bucket);
+        heap_preview_store(p, free_part + (uint32_t)offsetof(HeapBlock, next_free),
+                           p->bucket_head[rest_bucket]);
+        p->bucket_head[rest_bucket] = free_part;
+    }
+    heap_preview_store(p, block + (uint32_t)offsetof(HeapBlock, size_flags),
+                       low_bytes | (p->low_end ? 0 : HEAP_FREE_BIT));
+    heap_preview_store(p, high + (uint32_t)offsetof(HeapBlock, size_flags),
+                       high_bytes | (p->low_end ? HEAP_FREE_BIT : 0));
+    heap_preview_store(p, high + (uint32_t)offsetof(HeapBlock, heap), p->heap);
+    heap_preview_store(p, high + (uint32_t)offsetof(HeapBlock, prev), block);
+    if (after < GUEST(const Heap, p->heap)->end)
+        heap_preview_store(p, after + (uint32_t)offsetof(HeapBlock, prev), high);
+    return p->low_end ? block : high;
+}
+
+/* One call of 0x0006B6F0 for `bytes`: the address it will hand out, or 0 when it is
+ * refused (or the preview is declined: p->n is -1). */
+static uint32_t heap_preview_alloc(HeapPreview *p, uint32_t bytes)
+{
+    uint32_t size = heap_request_size(bytes, 0x10u), bucket, block, taken;
+    if (p->n < 0)
+        return 0;
+    if (!heap_preview_fit(p, size, &bucket, &block)) {
+        heap_preview_no_fit(p);
+        return 0;
+    }
+    uint32_t have = heap_preview_size(p, block);
+    if (have - size < HEAP_MIN_SPLIT) {
+        heap_preview_unlink(p, block, bucket);
+        heap_preview_store(p, block + (uint32_t)offsetof(HeapBlock, size_flags), have);
+        taken = block;
+    } else {
+        taken = heap_preview_split(p, block, bucket, have, size);
+    }
+    uint32_t start = taken + HEAP_BLOCK_USER, user = (start + 0xFu) & ~0xFu;
+    p->n = add_write_range(p->out, p->max, p->n, start, user - start);   /* the filler */
+    return p->n < 0 ? 0 : user;
+}
+
+/* The same, and the caller fills the block. */
+static uint32_t heap_preview_alloc_object(HeapPreview *p, uint32_t bytes)
+{
+    uint32_t object = heap_preview_alloc(p, bytes);
+    if (object)
+        p->n = add_write_range(p->out, p->max, p->n, object, bytes);
+    return object;
+}
+
+/* An allocation that is not the routine's first has no input but the size: the original
+ * leaves whatever the previous call did in the register, and the allocation reads none. */
+#define NO_PASSING_VALUE 0u
+
+/* Make a vector of seven elements when `pending` equal requests are still on the stack:
+ * the original pops the sizes together after the last allocation. */
+static void stored_vector_init_pending(StoredVector *v, uint32_t passing,
+                                       uint32_t element_bytes, unsigned pending)
+{
+    const uint32_t bytes = VECTOR_FIRST_CAPACITY * element_bytes;
+    const uint32_t sizes[3] = { bytes, bytes, bytes };
+    v->count = 0;
+    v->capacity = VECTOR_FIRST_CAPACITY;
+    v->block = guest_thiscall(HEAP_ALLOC_16_VA, passing, 1 + pending, sizes);
+}
+
+/* The two lists of objects in the world (0x00286768) the classes below join, and the
+ * routine that adds an object unless it is there already (0x0009E310, containers.c). */
+#define WORLD_LIST_ADD_UNIQUE_VA 0x0009E310u
+enum { WORLD_LIST_30D8 = 0x30D8, WORLD_LIST_3148 = 0x3148 };
+
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t first;              /* +0x10  the head node: next, prev, an unused value */
+    uint32_t last;               /* +0x14 */
+    uint32_t unused_0x18;
+    uint32_t count;              /* +0x1C */
+    uint8_t  unknown_0x20[0x10];
+    uint32_t free_nodes;         /* +0x30 */
+    uint32_t live_nodes;         /* +0x34 */
+} WorldObjectList;
+_Static_assert(offsetof(WorldObjectList, last) == 0x14, "WorldObjectList layout");
+_Static_assert(offsetof(WorldObjectList, free_nodes) == 0x30, "WorldObjectList layout");
+_Static_assert(sizeof(WorldObjectList) == 0x38, "WorldObjectList size");
+
+static void world_list_join(uint32_t list_offset, uint32_t object)
+{
+    guest_thiscall(WORLD_LIST_ADD_UNIQUE_VA, world_va() + list_offset, 1, &object);
+}
+
+/* The list, the node it takes from its own free nodes and the link of its last node. */
+static int world_list_join_writes(GuestRange *out, int max, int n, uint32_t list_offset)
+{
+    enum { NODE_BYTES = 12, LINK_BYTES = 4 };
+    uint32_t list = world_va() + list_offset;
+    const WorldObjectList *l = GUEST(const WorldObjectList, list);
+    n = add_write_range(out, max, n, list, (uint32_t)sizeof *l);
+    if (l->free_nodes)
+        n = add_write_range(out, max, n, l->free_nodes, NODE_BYTES);
+    if (l->last)
+        n = add_write_range(out, max, n, l->last, LINK_BYTES);
+    return n;
+}
+
+/* 0x000896C0. Construct the object the level's start-up keeps at 0x0025FD00 (vtable
+ * 0x0022E94C): two empty dword vectors with room for seven, a -2 between them, and it
+ * joins the world's object list at +0x30D8. */
+#define VTABLE_22E94C 0x0022E94Cu
+
+typedef struct {
+    uint32_t     vtable;         /* +0x00 */
+    StoredVector vector_0x04;    /* +0x04 */
+    int32_t      field_0x10;     /* +0x10  -2 */
+    StoredVector vector_0x14;    /* +0x14 */
+} Class22E94C;
+_Static_assert(offsetof(Class22E94C, vector_0x14) == 0x14, "Class22E94C layout");
+_Static_assert(sizeof(Class22E94C) == 0x20, "Class22E94C size");
+
+static void class_22e94c_init(Class22E94C *o, uint32_t self)
+{
+    o->vtable = VTABLE_22E94C;
+    stored_vector_init_pending(&o->vector_0x04, self, VECTOR_DWORD_BYTES, 0);
+    o->field_0x10 = -2;
+    stored_vector_init_pending(&o->vector_0x14, NO_PASSING_VALUE, VECTOR_DWORD_BYTES, 1);
+    world_list_join(WORLD_LIST_30D8, self);
+}
+
+/* thiscall, no arguments; the object is the result; one register saved before the calls */
+void memory_glue_class_22e94c_init(void)
+{
+    uint32_t self = g_ecx, entry = g_esp;
+    g_esp = entry - 4u;
+    class_22e94c_init(GUEST(Class22E94C, self), self);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+int memory_writes_class_22e94c_init(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(Class22E94C));
+    n = world_list_join_writes(out, max, n, WORLD_LIST_30D8);
+    HeapPreview p = heap_preview_begin(out, max, n);
+    heap_preview_alloc(&p, VECTOR_FIRST_CAPACITY * VECTOR_DWORD_BYTES);
+    heap_preview_alloc(&p, VECTOR_FIRST_CAPACITY * VECTOR_DWORD_BYTES);
+    return p.n;
+}
+
+/* 0x0008DBB0. Construct the object the level's start-up keeps at 0x00265C90 (vtable
+ * 0x0022EDDC): three empty dword vectors with room for seven, and it joins both of the
+ * world's object lists. */
+#define VTABLE_22EDDC 0x0022EDDCu
+
+typedef struct {
+    uint32_t     vtable;         /* +0x00 */
+    StoredVector vectors[3];     /* +0x04 */
+} Class22EDDC;
+_Static_assert(offsetof(Class22EDDC, vectors) == 0x04, "Class22EDDC layout");
+_Static_assert(sizeof(Class22EDDC) == 0x28, "Class22EDDC size");
+
+static void class_22eddc_init(Class22EDDC *o, uint32_t self)
+{
+    o->vtable = VTABLE_22EDDC;
+    for (unsigned i = 0; i < 3; i++)
+        stored_vector_init_pending(&o->vectors[i], i ? NO_PASSING_VALUE : self,
+                                   VECTOR_DWORD_BYTES, i);
+    world_list_join(WORLD_LIST_30D8, self);
+    world_list_join(WORLD_LIST_3148, self);
+}
+
+/* thiscall, no arguments; the object is the result; one register saved before the calls */
+void memory_glue_class_22eddc_init(void)
+{
+    uint32_t self = g_ecx, entry = g_esp;
+    g_esp = entry - 4u;
+    class_22eddc_init(GUEST(Class22EDDC, self), self);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+int memory_writes_class_22eddc_init(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(Class22EDDC));
+    n = world_list_join_writes(out, max, n, WORLD_LIST_30D8);
+    n = world_list_join_writes(out, max, n, WORLD_LIST_3148);
+    HeapPreview p = heap_preview_begin(out, max, n);
+    for (unsigned i = 0; i < 3; i++)
+        heap_preview_alloc(&p, VECTOR_FIRST_CAPACITY * VECTOR_DWORD_BYTES);
+    return p.n;
+}
+
+/* 0x00097140. Create the object the level's start-up keeps at 0x00265CB0: a zero and two
+ * empty vectors with room for seven 12-byte elements. With no memory for the object the
+ * global is set to null. */
+#define TRIPLE_VECTOR_PAIR_GLOBAL_VA 0x00265CB0u
+
+typedef struct {
+    uint32_t     field_0x00;     /* +0x00  0 */
+    StoredVector vectors[2];     /* +0x04 */
+} TripleVectorPair;
+_Static_assert(offsetof(TripleVectorPair, vectors) == 0x04, "TripleVectorPair layout");
+_Static_assert(sizeof(TripleVectorPair) == 0x1C, "TripleVectorPair size");
+
+static void triple_vector_pair_create(uint32_t passing)
+{
+    const uint32_t bytes = (uint32_t)sizeof(TripleVectorPair);
+    uint32_t pair = guest_thiscall(HEAP_ALLOC_16_VA, passing, 1, &bytes);
+    if (pair) {
+        TripleVectorPair *o = GUEST(TripleVectorPair, pair);
+        o->field_0x00 = 0;
+        stored_vector_init_pending(&o->vectors[0], NO_PASSING_VALUE, VECTOR_TRIPLE_BYTES, 0);
+        stored_vector_init_pending(&o->vectors[1], NO_PASSING_VALUE, VECTOR_TRIPLE_BYTES, 1);
+    }
+    *GUEST(uint32_t, TRIPLE_VECTOR_PAIR_GLOBAL_VA) = pair;
+}
+
+/* no arguments; one register saved before the calls. The result register is left as the
+ * last allocation set it, in the original too: the second vector's block, or null. */
+void memory_glue_triple_vector_pair_create(void)
+{
+    uint32_t passing = g_ecx, entry = g_esp;
+    g_esp = entry - 4u;
+    triple_vector_pair_create(passing);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int memory_writes_triple_vector_pair_create(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, TRIPLE_VECTOR_PAIR_GLOBAL_VA, (uint32_t)sizeof(uint32_t));
+    HeapPreview p = heap_preview_begin(out, max, n);
+    if (heap_preview_alloc_object(&p, (uint32_t)sizeof(TripleVectorPair)))
+        for (unsigned i = 0; i < 2; i++)
+            heap_preview_alloc(&p, VECTOR_FIRST_CAPACITY * VECTOR_TRIPLE_BYTES);
+    return p.n;
+}
+
+/* 0x000E4770. Set up the global table at 0x0027DEE0 for a level: three new empty dword
+ * vectors with room for seven (null where there is no memory for the vector), and before
+ * them a zero and a 2. */
+#define VECTOR_TABLE_27DEE0_VA 0x0027DEE0u
+
+typedef struct {
+    uint32_t field_0x00;         /* +0x00  0 */
+    uint32_t field_0x04;         /* +0x04  2 */
+    uint32_t vectors[3];         /* +0x08  StoredVector * */
+} VectorTable27DEE0;
+_Static_assert(offsetof(VectorTable27DEE0, vectors) == 0x08, "VectorTable27DEE0 layout");
+_Static_assert(sizeof(VectorTable27DEE0) == 0x14, "VectorTable27DEE0 size");
+
+static void vector_table_init(VectorTable27DEE0 *table, uint32_t passing)
+{
+    const uint32_t bytes = (uint32_t)sizeof(StoredVector);
+    for (unsigned i = 0; i < 3; i++) {
+        uint32_t vector = guest_thiscall(HEAP_ALLOC_16_VA, i ? NO_PASSING_VALUE : passing,
+                                         1, &bytes);
+        if (vector)
+            stored_vector_init_pending(GUEST(StoredVector, vector), NO_PASSING_VALUE,
+                                       VECTOR_DWORD_BYTES, 0);
+        table->vectors[i] = vector;
+    }
+    table->field_0x00 = 0;
+    table->field_0x04 = 2;
+}
+
+/* no arguments; two registers saved before the calls. The result register is left as the
+ * last allocation set it, in the original too. */
+void memory_glue_vector_table_init(void)
+{
+    uint32_t passing = g_ecx, entry = g_esp;
+    g_esp = entry - 8u;
+    vector_table_init(GUEST(VectorTable27DEE0, VECTOR_TABLE_27DEE0_VA), passing);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int memory_writes_vector_table_init(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, VECTOR_TABLE_27DEE0_VA,
+                            (uint32_t)sizeof(VectorTable27DEE0));
+    HeapPreview p = heap_preview_begin(out, max, n);
+    for (unsigned i = 0; i < 3; i++)
+        if (heap_preview_alloc_object(&p, (uint32_t)sizeof(StoredVector)))
+            heap_preview_alloc(&p, VECTOR_FIRST_CAPACITY * VECTOR_DWORD_BYTES);
+    return p.n;
+}
+
+/* 0x00108F20. Construct an object embedded in larger ones (0x00078AD0, 0x0007F490 and
+ * 0x0010AD20 make one): everything it sets is zero but the vector at +0x18, empty with
+ * room for four dwords. The 32 bytes at +0x2C are left as they were. */
+enum { OBJECT_108F20_CAPACITY = 4 };
+
+typedef struct {
+    uint32_t     field_0x00;     /* +0x00 */
+    uint8_t      flag_0x04, unknown_0x05[3];
+    uint32_t     field_0x08[3];  /* +0x08 */
+    uint8_t      flag_0x14, unknown_0x15[3];
+    StoredVector vector;         /* +0x18 */
+    uint32_t     field_0x24[2];  /* +0x24 */
+    uint8_t      unknown_0x2C[0x20];
+    uint32_t     field_0x4C[3];  /* +0x4C */
+} Object108F20;
+_Static_assert(offsetof(Object108F20, vector) == 0x18, "Object108F20 layout");
+_Static_assert(offsetof(Object108F20, field_0x4C) == 0x4C, "Object108F20 layout");
+_Static_assert(sizeof(Object108F20) == 0x58, "Object108F20 size");
+
+static void object_108f20_init(Object108F20 *o, uint32_t self)
+{
+    o->field_0x00 = 0;
+    o->flag_0x04 = 0;
+    memset(o->field_0x08, 0, sizeof o->field_0x08);
+    o->flag_0x14 = 0;
+    stored_vector_init(&o->vector, self, OBJECT_108F20_CAPACITY, VECTOR_DWORD_BYTES);
+    memset(o->field_0x24, 0, sizeof o->field_0x24);
+    memset(o->field_0x4C, 0, sizeof o->field_0x4C);
+}
+
+/* thiscall, no arguments; the object is the result; two registers saved before the call */
+void memory_glue_object_108f20_init(void)
+{
+    uint32_t self = g_ecx, entry = g_esp;
+    g_esp = entry - 8u;
+    object_108f20_init(GUEST(Object108F20, self), self);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+int memory_writes_object_108f20_init(GuestRange *out, int max)
+{
+    return stored_vector_init_writes(out, max, g_ecx, (uint32_t)sizeof(Object108F20),
+                                     OBJECT_108F20_CAPACITY, VECTOR_DWORD_BYTES);
+}
+
+/* 0x0001EB70. Construct the base (vtable 0x00227378) of seven classes: the first argument
+ * kept at +0x04, an empty vector with room for the second argument's number of 8-byte
+ * elements, and four slots, each two zeros and a part that starts at 1 (0x00041730). */
+#define VTABLE_227378        0x00227378u
+#define SET_FIRST_TO_ONE_VA  0x00041730u
+enum { VECTOR_PAIR_BYTES = 8, CLASS_227378_SLOTS = 4 };
+
+typedef struct {
+    uint32_t field_0x00;         /* 0 */
+    uint32_t field_0x04;         /* 0 */
+    uint32_t part;               /* +0x08  1 */
+    uint8_t  unknown_0x0C[0x0C];
+} Class227378Slot;
+_Static_assert(offsetof(Class227378Slot, part) == 0x08, "Class227378Slot layout");
+_Static_assert(sizeof(Class227378Slot) == 0x18, "Class227378Slot size");
+
+typedef struct {
+    uint32_t        vtable;      /* +0x00 */
+    uint32_t        argument;    /* +0x04 */
+    uint8_t         flag_0x08, unknown_0x09[3];
+    StoredVector    vector;      /* +0x0C */
+    Class227378Slot slots[CLASS_227378_SLOTS];   /* +0x18 */
+    uint8_t         flag_0x78, unknown_0x79[3];
+} Class227378;
+_Static_assert(offsetof(Class227378, vector) == 0x0C, "Class227378 layout");
+_Static_assert(offsetof(Class227378, slots) == 0x18, "Class227378 layout");
+_Static_assert(offsetof(Class227378, flag_0x78) == 0x78, "Class227378 layout");
+
+static void class_227378_init(uint32_t self, uint32_t argument, uint32_t capacity)
+{
+    Class227378 *o = GUEST(Class227378, self);
+    const uint32_t bytes = capacity * VECTOR_PAIR_BYTES;
+    o->argument = argument;
+    o->vtable = VTABLE_227378;
+    o->flag_0x08 = 0;
+    stored_vector_init(&o->vector, bytes, capacity, VECTOR_PAIR_BYTES);
+    for (uint32_t i = 0; i < CLASS_227378_SLOTS; i++) {
+        uint32_t slot = self + (uint32_t)offsetof(Class227378, slots)
+                        + i * (uint32_t)sizeof(Class227378Slot);
+        o->slots[i].field_0x00 = 0;
+        o->slots[i].field_0x04 = 0;
+        guest_thiscall(SET_FIRST_TO_ONE_VA, slot + (uint32_t)offsetof(Class227378Slot, part),
+                       0, NULL);
+    }
+    o->flag_0x78 = 0;
+}
+
+/* thiscall (kept value, capacity); the object is the result; two registers saved before
+ * the calls */
+void memory_glue_class_227378_init(void)
+{
+    uint32_t self = g_ecx, argument = guest_arg(0), capacity = guest_arg(1), entry = g_esp;
+    g_esp = entry - 8u;
+    class_227378_init(self, argument, capacity);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(8);
+}
+
+int memory_writes_class_227378_init(GuestRange *out, int max)
+{
+    return stored_vector_init_writes(out, max, g_ecx, (uint32_t)sizeof(Class227378),
+                                     guest_arg(1), VECTOR_PAIR_BYTES);
+}
+
 /* The capacity a grow picks: five times the old one (the magic multiply by
  * 50 then divide by 10, with the lift's rounding for a wrapped product),
  * raised to whatever is needed. */
@@ -1843,6 +2674,176 @@ int memory_writes_vector_shift_insert(GuestRange *out, int max)
         va += len;
     }
     return k;
+}
+
+/* ------------------------------------------ one value into a dword vector
+ *
+ * The compiler's push_back and insert, one copy per use: make room for one element with
+ * the shift step (0x0005C370), then store the value in the opened place, found again from
+ * the vector's block because the step may have moved it. */
+static uint32_t vector_element(uint32_t vec, int32_t index)
+{
+    return GUEST(const StoredVector, vec)->block + (uint32_t)index * VECTOR_DWORD_BYTES;
+}
+
+/* Open a place past the last element; returns its address. */
+static uint32_t vector_open_end(uint32_t vec)
+{
+    const int32_t index = (int32_t)GUEST(const StoredVector, vec)->count;
+    const uint32_t end = vector_element(vec, index);
+    const uint32_t args[2] = { end + VECTOR_DWORD_BYTES, end };
+    guest_thiscall(VECTOR_SHIFT_INSERT_VA, vec, 2, args);
+    return vector_element(vec, index);
+}
+
+/* A null place (a vector with no block) is passed over. */
+static uint32_t vector_place_value(uint32_t place, uint32_t value)
+{
+    if (place)
+        *GUEST(uint32_t, place) = value;
+    return place;
+}
+
+/* What opening one place at `pos` and filling it writes: the ensure step (its free of the
+ * old block and its allocation are one pair the ensure's own write set covers), the count,
+ * and the elements up to the new end in whichever block they are in afterwards. A
+ * position outside the elements would shift words that are not the vector's: declined. */
+static int vector_place_writes(GuestRange *out, int max, uint32_t vec, uint32_t pos)
+{
+    const StoredVector *v = GUEST(const StoredVector, vec);
+    uint32_t need = v->count + 1u, block = v->block;
+    if (pos - v->block > v->count * VECTOR_DWORD_BYTES)
+        return -1;
+    int n = memory_ensure_capacity_writes(out, max, vec, 1u);
+    n = add_write_range(out, max, n, vec, (uint32_t)sizeof *v);
+    if ((int32_t)v->capacity < (int32_t)need) {
+        const Heap *h = GUEST(const Heap, context_stack()->current);
+        uint32_t bytes = vector_grown_capacity(v->capacity, need) * VECTOR_DWORD_BYTES;
+        if (n < 0 || !heap_alloc_user_ptr(h, bytes, 0x10u, &block))
+            return n;            /* the heap's first region, declared whole, holds them */
+    }
+    return add_write_range(out, max, n, block, need * VECTOR_DWORD_BYTES);
+}
+
+/* 0x00049F60. Append a value to the dword vector an object has at +0x9C. Returns the
+ * address of the new element. */
+enum { APPEND_VECTOR_9C = 0x9C, APPEND_VECTOR_04 = 0x04 };
+
+static uint32_t vector_append(uint32_t vec, uint32_t value)
+{
+    return vector_place_value(vector_open_end(vec), value);
+}
+
+/* thiscall (value); the element's address is the result; two registers saved before the
+ * call */
+void memory_glue_vector_9c_append(void)
+{
+    uint32_t vec = g_ecx + APPEND_VECTOR_9C, value = guest_arg(0), entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = vector_append(vec, value);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int memory_writes_vector_9c_append(GuestRange *out, int max)
+{
+    uint32_t vec = g_ecx + APPEND_VECTOR_9C;
+    return vector_place_writes(out, max, vec, vector_element(vec, (int32_t)GUEST_U32(vec)));
+}
+
+/* 0x00089640. The same for the vector at +0x04. */
+/* thiscall (value); as above */
+void memory_glue_vector_04_append(void)
+{
+    uint32_t vec = g_ecx + APPEND_VECTOR_04, value = guest_arg(0), entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = vector_append(vec, value);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int memory_writes_vector_04_append(GuestRange *out, int max)
+{
+    uint32_t vec = g_ecx + APPEND_VECTOR_04;
+    return vector_place_writes(out, max, vec, vector_element(vec, (int32_t)GUEST_U32(vec)));
+}
+
+/* 0x00095DC0. Append a value to the dword vector and store where it went in *place_out.
+ * Returns place_out. */
+static uint32_t vector_append_at(uint32_t vec, uint32_t place_out, uint32_t value)
+{
+    *GUEST(uint32_t, place_out) = vector_append(vec, value);
+    return place_out;
+}
+
+/* thiscall (place_out, value); place_out is the result; two registers saved before the
+ * call */
+void memory_glue_vector_append_at(void)
+{
+    uint32_t vec = g_ecx, place_out = guest_arg(0), value = guest_arg(1), entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = vector_append_at(vec, place_out, value);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* shared by the two appends that report the place */
+int memory_writes_vector_append_at(GuestRange *out, int max)
+{
+    uint32_t end = vector_element(g_ecx, (int32_t)GUEST_U32(g_ecx));
+    int n = vector_place_writes(out, max, g_ecx, end);
+    return add_write_range(out, max, n, guest_arg(0), (uint32_t)sizeof(uint32_t));
+}
+
+/* 0x0002FDD0. The same with the value passed by address, and read only after the vector
+ * has made room (kept: it may be an element of the block just freed). */
+static uint32_t vector_append_from(uint32_t vec, uint32_t place_out, uint32_t value_va)
+{
+    uint32_t place = vector_open_end(vec);
+    if (place)
+        vector_place_value(place, *GUEST(const uint32_t, value_va));
+    *GUEST(uint32_t, place_out) = place;
+    return place_out;
+}
+
+/* thiscall (place_out, value address); as above */
+void memory_glue_vector_append_from(void)
+{
+    uint32_t vec = g_ecx, place_out = guest_arg(0), value_va = guest_arg(1), entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = vector_append_from(vec, place_out, value_va);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x00038A20. Insert a value before the element at address `pos` of the dword vector and
+ * store where it went in *place_out. Returns place_out. */
+static uint32_t vector_insert_at(uint32_t vec, uint32_t place_out, uint32_t pos, uint32_t value)
+{
+    const uint32_t block = GUEST(const StoredVector, vec)->block;
+    const int32_t index = (int32_t)(pos - block) >> 2;       /* dwords, rounded down */
+    const uint32_t args[2] = { pos + VECTOR_DWORD_BYTES, pos };
+    guest_call(VECTOR_SHIFT_INSERT_VA, vec, block, 2, args);
+    *GUEST(uint32_t, place_out) = vector_place_value(vector_element(vec, index), value);
+    return place_out;
+}
+
+/* thiscall (place_out, pos, value); place_out is the result; two registers saved before
+ * the call */
+void memory_glue_vector_insert_at(void)
+{
+    uint32_t vec = g_ecx, place_out = guest_arg(0), pos = guest_arg(1), value = guest_arg(2);
+    uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = vector_insert_at(vec, place_out, pos, value);
+    g_esp = entry;
+    guest_return(12);
+}
+
+int memory_writes_vector_insert_at(GuestRange *out, int max)
+{
+    int n = vector_place_writes(out, max, g_ecx, guest_arg(1));
+    return add_write_range(out, max, n, guest_arg(0), (uint32_t)sizeof(uint32_t));
 }
 
 /* 0x0006EA40. Insert the source range [src, src_end) as a block of elements
@@ -2164,4 +3165,655 @@ int memory_writes_vertex_data_release(GuestRange *out, int max)
     if (heap_dealloc_target() != HEAP_FREE_VA)
         return -1;
     return memory_heap_free_writes_at(out, max, n, v->data);
+}
+
+/* ---------------------------------------------- frees that end a destructor */
+
+/* The tail of a deleting destructor (types/heap.h). */
+uint32_t memory_finish_delete(uint32_t self, uint32_t flags)
+{
+    if (flags & DELETE_FREES_OBJECT)
+        game_free(self);
+    return self;
+}
+
+/* What one free of `block` writes, appended at out[n]. Both allocator classes
+ * (0x002338D8, 0x002339C0) free with heap_free, which the test restates. */
+int memory_free_writes(GuestRange *out, int max, int n, uint32_t block)
+{
+    if (n < 0 || heap_dealloc_target() != HEAP_FREE_VA)
+        return -1;
+    return memory_heap_free_writes_at(out, max, n, block);
+}
+
+int memory_finish_delete_writes(GuestRange *out, int max, int n, uint32_t self, uint32_t flags)
+{
+    return flags & DELETE_FREES_OBJECT ? memory_free_writes(out, max, n, self) : n;
+}
+
+/* Two frees in a row. The second meets the lists and headers as the first left them, so
+ * its writes are found by working both out on a sketch: the few heap words the frees
+ * change, held on the host over guest memory that is only read. The steps are those of
+ * heap_free, heap_merge and bucket_unlink; every word they store is declared. */
+#define HEAP_SKETCH_WORDS 32     /* one free stores at most 10 different words */
+
+typedef struct { uint32_t va, value; } SketchWord;
+typedef struct {
+    SketchWord word[HEAP_SKETCH_WORDS];
+    int count;                   /* past HEAP_SKETCH_WORDS: did not fit */
+} HeapSketch;
+
+static uint32_t sketch_read(const HeapSketch *s, uint32_t va)
+{
+    for (int i = 0; i < s->count && i < HEAP_SKETCH_WORDS; i++)
+        if (s->word[i].va == va)
+            return s->word[i].value;
+    return GUEST_U32(va);
+}
+
+static void sketch_write(HeapSketch *s, uint32_t va, uint32_t value)
+{
+    int i = 0;
+    while (i < s->count && i < HEAP_SKETCH_WORDS && s->word[i].va != va)
+        i++;
+    if (i < HEAP_SKETCH_WORDS)
+        s->word[i] = (SketchWord){ va, value };
+    if (i >= s->count)
+        s->count = i + 1;
+}
+
+#define BLOCK_WORD(block, field) ((block) + (uint32_t)offsetof(HeapBlock, field))
+#define HEAP_WORD(heap, field)   ((heap) + (uint32_t)offsetof(Heap, field))
+
+static uint32_t bucket_word(uint32_t heap, uint32_t size)
+{
+    return HEAP_WORD(heap, bucket_head) + highest_bit(size) * (uint32_t)sizeof(uint32_t);
+}
+
+static void sketch_count_free(HeapSketch *s, uint32_t heap, uint32_t change)
+{
+    uint32_t at = HEAP_WORD(heap, free_bytes);
+    sketch_write(s, at, sketch_read(s, at) + change);
+}
+
+static void sketch_list(HeapSketch *s, uint32_t heap, uint32_t block, uint32_t size)
+{
+    uint32_t head = bucket_word(heap, size);
+    sketch_write(s, BLOCK_WORD(block, next_free), sketch_read(s, head));
+    sketch_write(s, head, block);
+    sketch_count_free(s, heap, size);
+}
+
+static void sketch_unlink(HeapSketch *s, uint32_t heap, uint32_t block, uint32_t size)
+{
+    uint32_t link = bucket_word(heap, size);
+    uint32_t node = sketch_read(s, link);
+    while (node && node != block) {
+        link = BLOCK_WORD(node, next_free);
+        node = sketch_read(s, link);
+    }
+    if (node) {
+        sketch_write(s, link, sketch_read(s, BLOCK_WORD(node, next_free)));
+        sketch_count_free(s, heap, 0u - size);
+    }
+}
+
+/* heap_merge (0x000DA220) */
+static void sketch_merge(HeapSketch *s, uint32_t heap, uint32_t lower, uint32_t upper, bool refile)
+{
+    uint32_t upper_size = sketch_read(s, BLOCK_WORD(upper, size_flags)) & ~HEAP_FREE_BIT;
+    uint32_t lower_size = sketch_read(s, BLOCK_WORD(lower, size_flags)) & ~HEAP_FREE_BIT;
+    uint32_t merged = upper_size + lower_size + HEAP_BLOCK_USER;
+    uint32_t after = upper + upper_size + HEAP_BLOCK_USER;
+
+    sketch_write(s, BLOCK_WORD(lower, size_flags), merged | HEAP_FREE_BIT);
+    if (sketch_read(s, HEAP_WORD(heap, last_block)) == upper)
+        sketch_write(s, HEAP_WORD(heap, last_block), lower);
+    if (after < sketch_read(s, HEAP_WORD(heap, end)))
+        sketch_write(s, BLOCK_WORD(after, prev), lower);
+
+    if (!refile) {
+        sketch_unlink(s, heap, upper, upper_size);
+    } else if (highest_bit(lower_size) == highest_bit(merged)) {
+        sketch_count_free(s, heap, merged - lower_size);
+    } else {
+        sketch_unlink(s, heap, lower, lower_size);
+        sketch_list(s, heap, lower, merged);
+    }
+}
+
+static bool sketch_is_free(const HeapSketch *s, uint32_t block)
+{
+    return (sketch_read(s, BLOCK_WORD(block, size_flags)) & HEAP_FREE_BIT) != 0;
+}
+
+/* heap_free (0x000DA760) */
+static void sketch_free(HeapSketch *s, uint32_t p)
+{
+    if (p == 0)
+        return;
+    uint32_t block = p - HEAP_BLOCK_USER;
+    while (sketch_read(s, BLOCK_WORD(block, heap)) == (uint32_t)-1)
+        block -= (uint32_t)sizeof(uint32_t);
+    uint32_t heap = sketch_read(s, BLOCK_WORD(block, heap));
+    uint32_t size = sketch_read(s, BLOCK_WORD(block, size_flags));
+    uint32_t next = block + size + HEAP_BLOCK_USER;
+
+    sketch_write(s, BLOCK_WORD(block, size_flags), size | HEAP_FREE_BIT);
+    if (next < sketch_read(s, HEAP_WORD(heap, end)) && sketch_is_free(s, next)) {
+        sketch_merge(s, heap, block, next, false);
+        size = sketch_read(s, BLOCK_WORD(block, size_flags)) & ~HEAP_FREE_BIT;
+    }
+    uint32_t prev = sketch_read(s, BLOCK_WORD(block, prev));
+    if (prev && sketch_is_free(s, prev))
+        sketch_merge(s, heap, prev, block, true);
+    else
+        sketch_list(s, heap, block, size);
+}
+
+int memory_free_two_writes(GuestRange *out, int max, int n, uint32_t first, uint32_t second)
+{
+    HeapSketch s = { .count = 0 };
+    if (heap_dealloc_target() != HEAP_FREE_VA)
+        return -1;
+    sketch_free(&s, first);
+    sketch_free(&s, second);
+    if (s.count > HEAP_SKETCH_WORDS)
+        return -1;
+    for (int i = 0; i < s.count; i++)
+        n = add_write_range(out, max, n, s.word[i].va, (uint32_t)sizeof(uint32_t));
+    return n;
+}
+
+/* 0x00181500. The memory manager's one-argument release slots (+0x04 and +0x0C of its
+ * vtable 0x0023D7B8): the game's free, skipped for a null block. Returns what the free
+ * left, or the null. */
+static uint32_t free_unless_null(uint32_t block)
+{
+    return block ? game_free(block) : 0;
+}
+
+static uint32_t manager_release(uint32_t block) { return free_unless_null(block); }
+
+/* thiscall (the manager, unused), one stack argument; ret 4 */
+void memory_glue_manager_release(void)
+{
+    g_eax = manager_release(guest_arg(0));
+    guest_return(4);
+}
+
+int memory_writes_manager_release(GuestRange *out, int max)
+{
+    return memory_free_writes(out, max, 0, guest_arg(0));
+}
+
+/* 0x00181540. The manager's sized release (+0x14): the block's size and tag are passed
+ * and ignored. */
+static uint32_t manager_release_sized(uint32_t block) { return free_unless_null(block); }
+
+/* thiscall (the manager, unused), (block, size, tag); ret 0xC */
+void memory_glue_manager_release_sized(void)
+{
+    g_eax = manager_release_sized(guest_arg(0));
+    guest_return(12);
+}
+
+/* 0x0004EC10, 0x0004ED20, 0x000666E0. The class with the vtable at 0x00229960, and a
+ * class built on it that keeps vertex data at +0x4C: the base's deleting destructor, the
+ * derived class's destructor (give the vertex data back, become the base) and its
+ * deleting form. */
+#define VTABLE_229960          0x00229960u
+#define VERTEX_DATA_RELEASE_VA 0x0010D950u
+
+typedef struct {
+    uint32_t        vtable;
+    uint8_t         unknown_0x04[0x48];
+    OwnedVertexData vertices;    /* +0x4C */
+} VertexObject;
+_Static_assert(offsetof(VertexObject, vertices) == 0x4C, "VertexObject layout");
+
+static uint32_t vertex_base_delete(uint32_t self, uint32_t flags)
+{
+    GUEST(VertexObject, self)->vtable = VTABLE_229960;
+    return memory_finish_delete(self, flags);
+}
+
+/* Returns what vertex_data_release left. */
+static uint32_t vertex_object_destroy(uint32_t self)
+{
+    uint32_t vertices = self + (uint32_t)offsetof(VertexObject, vertices);
+    uint32_t result = guest_thiscall(VERTEX_DATA_RELEASE_VA, vertices, 0, NULL);
+    GUEST(VertexObject, self)->vtable = VTABLE_229960;
+    return result;
+}
+
+static uint32_t vertex_object_delete(uint32_t self, uint32_t flags)
+{
+    vertex_object_destroy(self);
+    return memory_finish_delete(self, flags);
+}
+
+/* thiscall, one stack argument (the delete flags); ret 4; the object */
+void memory_glue_vertex_base_delete(void)
+{
+    g_eax = vertex_base_delete(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int memory_writes_vertex_base_delete(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(uint32_t));
+    return memory_finish_delete_writes(out, max, n, g_ecx, guest_arg(0));
+}
+
+/* thiscall; plain ret. With no vertex data to free the result register keeps the
+ * caller's value, which is what the callee hands back then. */
+void memory_glue_vertex_object_destroy(void)
+{
+    g_eax = vertex_object_destroy(g_ecx);
+    guest_return(0);
+}
+
+/* The vtable, the vertex record, the data's free and, when `also_free` is set, the
+ * free of that block after it. */
+static int vertex_object_ranges(GuestRange *out, int max, uint32_t self, uint32_t also_free)
+{
+    const OwnedVertexData *v = &GUEST(const VertexObject, self)->vertices;
+    uint32_t data = v->format < 0 ? v->data : 0;
+    int n = add_write_range(out, max, 0, self, (uint32_t)sizeof(uint32_t));
+    n = add_write_range(out, max, n, self + (uint32_t)offsetof(VertexObject, vertices),
+                        (uint32_t)sizeof *v);
+    return memory_free_two_writes(out, max, n, data, also_free);
+}
+
+int memory_writes_vertex_object_destroy(GuestRange *out, int max)
+{
+    return vertex_object_ranges(out, max, g_ecx, 0);
+}
+
+void memory_glue_vertex_object_delete(void)
+{
+    g_eax = vertex_object_delete(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int memory_writes_vertex_object_delete(GuestRange *out, int max)
+{
+    return vertex_object_ranges(out, max, g_ecx, guest_arg(0) & DELETE_FREES_OBJECT ? g_ecx : 0);
+}
+
+/* 0x000F2990. Free the two blocks an object owns, the second one first. The pointers
+ * are left as they are: the callers free the object itself next. Returns what the last
+ * free left. */
+typedef struct { uint32_t block[2]; } OwnedBlockPair;
+
+static uint32_t block_pair_free(const OwnedBlockPair *pair)
+{
+    game_free(pair->block[1]);
+    return game_free(pair->block[0]);
+}
+
+/* thiscall; plain ret */
+void memory_glue_block_pair_free(void)
+{
+    g_eax = block_pair_free(GUEST(const OwnedBlockPair, g_ecx));
+    guest_return(0);
+}
+
+int memory_writes_block_pair_free(GuestRange *out, int max)
+{
+    const OwnedBlockPair *pair = GUEST(const OwnedBlockPair, g_ecx);
+    return memory_free_two_writes(out, max, 0, pair->block[1], pair->block[0]);
+}
+
+/* 0x0006FCB0, 0x000D9A70, 0x000DE820, 0x00181580, 0x00070D80, 0x000D2860, 0x001A2C80.
+ * Deleting destructors: run the class's destructor, then free the object if asked. In
+ * the last three the class first puts its own vtable back and the destructor is its
+ * base's. None of these destructors frees anything, so there is one heap operation. */
+static uint32_t destroy_then_delete(uint32_t self, uint32_t destructor_va, uint32_t flags)
+{
+    guest_thiscall(destructor_va, self, 0, NULL);
+    return memory_finish_delete(self, flags);
+}
+
+static uint32_t restore_vtable_and_delete(uint32_t self, uint32_t vtable, uint32_t destructor_va,
+                                          uint32_t flags)
+{
+    *GUEST(uint32_t, self) = vtable;
+    return destroy_then_delete(self, destructor_va, flags);
+}
+
+static uint32_t class_22b894_delete(uint32_t self, uint32_t flags)
+{
+    return destroy_then_delete(self, 0x0006DC70u, flags);
+}
+
+static uint32_t class_23389c_delete(uint32_t self, uint32_t flags)
+{
+    return destroy_then_delete(self, 0x000D94E0u, flags);
+}
+
+static uint32_t six_lists_delete(uint32_t self, uint32_t flags)
+{
+    return destroy_then_delete(self, 0x000DDF10u, flags);
+}
+
+static uint32_t class_23d78c_delete(uint32_t self, uint32_t flags)
+{
+    return destroy_then_delete(self, 0x00181460u, flags);
+}
+
+static uint32_t class_22bb38_delete(uint32_t self, uint32_t flags)
+{
+    return restore_vtable_and_delete(self, 0x0022BB38u, 0x00111590u, flags);
+}
+
+static uint32_t class_233428_delete(uint32_t self, uint32_t flags)
+{
+    return restore_vtable_and_delete(self, 0x00233428u, 0x000CFE10u, flags);
+}
+
+static uint32_t class_2400a4_delete(uint32_t self, uint32_t flags)
+{
+    return restore_vtable_and_delete(self, 0x002400A4u, 0x001A4250u, flags);
+}
+
+/* All seven: thiscall, one stack argument (the delete flags); ret 4; the object. */
+void memory_glue_class_22b894_delete(void) { g_eax = class_22b894_delete(g_ecx, guest_arg(0)); guest_return(4); }
+void memory_glue_class_23389c_delete(void) { g_eax = class_23389c_delete(g_ecx, guest_arg(0)); guest_return(4); }
+void memory_glue_six_lists_delete(void)    { g_eax = six_lists_delete(g_ecx, guest_arg(0)); guest_return(4); }
+void memory_glue_class_23d78c_delete(void) { g_eax = class_23d78c_delete(g_ecx, guest_arg(0)); guest_return(4); }
+void memory_glue_class_22bb38_delete(void) { g_eax = class_22bb38_delete(g_ecx, guest_arg(0)); guest_return(4); }
+void memory_glue_class_233428_delete(void) { g_eax = class_233428_delete(g_ecx, guest_arg(0)); guest_return(4); }
+void memory_glue_class_2400a4_delete(void) { g_eax = class_2400a4_delete(g_ecx, guest_arg(0)); guest_return(4); }
+
+/* The destructor's own ranges (its `this` is this routine's, still in ecx), the vtable
+ * word, then the free. A destructor that only stores the vtable adds nothing. */
+static int destroy_then_delete_writes(GuestRange *out, int max, int (*destructor_writes)(GuestRange *, int))
+{
+    int n = destructor_writes ? destructor_writes(out, max) : 0;
+    n = add_write_range(out, max, n, g_ecx, (uint32_t)sizeof(uint32_t));
+    return memory_finish_delete_writes(out, max, n, g_ecx, guest_arg(0));
+}
+
+int lists_writes_teardown_23389c(GuestRange *out, int max);
+int containers_writes_erase_six_lists(GuestRange *out, int max);
+int containers_writes_slot_object_destroy(GuestRange *out, int max);
+int classes_writes_init_cfe10(GuestRange *out, int max);
+
+int memory_writes_class_23389c_delete(GuestRange *out, int max)
+{
+    return destroy_then_delete_writes(out, max, lists_writes_teardown_23389c);
+}
+
+int memory_writes_six_lists_delete(GuestRange *out, int max)
+{
+    return destroy_then_delete_writes(out, max, containers_writes_erase_six_lists);
+}
+
+int memory_writes_class_22bb38_delete(GuestRange *out, int max)
+{
+    return destroy_then_delete_writes(out, max, containers_writes_slot_object_destroy);
+}
+
+int memory_writes_class_233428_delete(GuestRange *out, int max)
+{
+    return destroy_then_delete_writes(out, max, classes_writes_init_cfe10);
+}
+
+int memory_writes_vtable_only_delete(GuestRange *out, int max)
+{
+    return destroy_then_delete_writes(out, max, NULL);
+}
+
+/* 0x00079D40, 0x000373A0, 0x00095250. Destroy a growable array: erase everything from
+ * the first element to the end, then free the storage. The first is an array of dwords,
+ * the second the same array at +0x04 of its owner, the third an array of 12-byte
+ * entries. The data pointer is left as it was (kept). Returns what the free left. */
+#define DWORD_ARRAY_ERASE_VA  0x00011C50u   /* thiscall (first, last) */
+#define DWORD3_ARRAY_ERASE_VA 0x000950C0u   /* the same for 12-byte entries */
+
+typedef struct {
+    uint32_t count;
+    uint32_t unknown_0x04;
+    uint32_t data;               /* +0x08 */
+} GrowableArray;
+_Static_assert(offsetof(GrowableArray, data) == 0x08, "GrowableArray layout");
+
+typedef struct { uint32_t unknown_0x00; GrowableArray array; } GrowableArrayOwner;
+typedef struct { uint32_t word[3]; } ArrayEntry12;
+
+static uint32_t array_destroy(uint32_t array_va, uint32_t element_size, uint32_t erase_va)
+{
+    const GrowableArray *a = GUEST(const GrowableArray, array_va);
+    uint32_t first_and_last[2] = { a->data, a->data + a->count * element_size };
+    guest_thiscall(erase_va, array_va, 2, first_and_last);
+    return game_free(a->data);
+}
+
+static uint32_t dword_array_destroy(uint32_t array_va)
+{
+    return array_destroy(array_va, (uint32_t)sizeof(uint32_t), DWORD_ARRAY_ERASE_VA);
+}
+
+static uint32_t owned_dword_array_destroy(uint32_t owner_va)
+{
+    return dword_array_destroy(owner_va + (uint32_t)offsetof(GrowableArrayOwner, array));
+}
+
+static uint32_t dword3_array_destroy(uint32_t array_va)
+{
+    return array_destroy(array_va, (uint32_t)sizeof(ArrayEntry12), DWORD3_ARRAY_ERASE_VA);
+}
+
+/* All three: thiscall; plain ret. */
+void memory_glue_dword_array_destroy(void)       { g_eax = dword_array_destroy(g_ecx); guest_return(0); }
+void memory_glue_owned_dword_array_destroy(void) { g_eax = owned_dword_array_destroy(g_ecx); guest_return(0); }
+void memory_glue_dword3_array_destroy(void)      { g_eax = dword3_array_destroy(g_ecx); guest_return(0); }
+
+/* Erasing up to the end moves no element, so the erase stores the count and nothing
+ * else; then the free. */
+static int array_destroy_ranges(GuestRange *out, int max, uint32_t array_va)
+{
+    int n = add_write_range(out, max, 0, array_va, (uint32_t)sizeof(GrowableArray));
+    return memory_free_writes(out, max, n, GUEST(const GrowableArray, array_va)->data);
+}
+
+int memory_writes_array_destroy(GuestRange *out, int max) { return array_destroy_ranges(out, max, g_ecx); }
+
+int memory_writes_owned_dword_array_destroy(GuestRange *out, int max)
+{
+    return array_destroy_ranges(out, max, g_ecx + (uint32_t)offsetof(GrowableArrayOwner, array));
+}
+
+/* 0x000BB220, 0x000BB1E0, 0x000BB1A0, 0x000BB160 and 0x000C70B0: append a word to one of an
+ * object's own vectors ({block, count, capacity} inline): four lists of one class, and one
+ * of another. A full vector is doubled first (vector_reserve_double), which gives it a
+ * new block. What the lists hold is not known yet; the three at +0x7C, +0x88 and +0x94 are
+ * the ones search_clear and its siblings take entries out of. */
+#define VECTOR_CAPACITY_MASK 0x7FFFFFFFu   /* the top bit marks a block that is not the vector's own */
+
+typedef struct {
+    uint32_t block;              /* +0x00  guest address of uint32_t[capacity] */
+    uint32_t count;              /* +0x04 */
+    uint32_t capacity;           /* +0x08 */
+} WordVector;
+
+typedef struct {
+    uint8_t    unknown_0x00[0x60];
+    WordVector list_0x60;
+    uint8_t    unknown_0x6C[0x10];
+    WordVector list_0x7C;
+    WordVector list_0x88;
+    WordVector list_0x94;
+} FourListOwner;
+_Static_assert(offsetof(FourListOwner, list_0x60) == 0x60, "FourListOwner layout");
+_Static_assert(offsetof(FourListOwner, list_0x7C) == 0x7C, "FourListOwner layout");
+_Static_assert(offsetof(FourListOwner, list_0x88) == 0x88, "FourListOwner layout");
+_Static_assert(offsetof(FourListOwner, list_0x94) == 0x94, "FourListOwner layout");
+
+typedef struct { uint8_t unknown_0x00[0x3C]; WordVector list_0x3C; } OneListOwner;
+_Static_assert(offsetof(OneListOwner, list_0x3C) == 0x3C, "OneListOwner layout");
+
+static bool word_vector_full(const WordVector *v)
+{
+    return v->count == (v->capacity & VECTOR_CAPACITY_MASK);
+}
+
+static void word_vector_append(uint32_t vector_va, uint32_t value)
+{
+    WordVector *v = GUEST(WordVector, vector_va);
+    if (word_vector_full(v)) {
+        const uint32_t args[2] = { vector_va, (uint32_t)sizeof(uint32_t) };
+        guest_thiscall(VECTOR_RESERVE_DOUBLE_VA, v->count, 2, args);
+    }
+    GUEST(uint32_t, v->block)[v->count] = value;
+    v->count++;
+}
+
+/* Where the allocation behind a vector's new block of `bytes` lands: the first fit, its top
+ * end when the heap hands out the top, moved up to 16 bytes. Only asked once
+ * memory_reserve_writes has found that the first fit exists. */
+static uint32_t vector_new_block(uint32_t bytes)
+{
+    const Heap *h = GUEST(const Heap, context_stack()->current);
+    uint32_t size = heap_request_size(bytes + 0x10u, 0x10u);
+    uint32_t bucket, block, have, user;
+
+    if (!heap_find_fit(h, size, &bucket, &block))
+        return 0;
+    have = GUEST(const HeapBlock, block)->size_flags & ~HEAP_FREE_BIT;
+    user = block + HEAP_BLOCK_USER;
+    if (have - size >= HEAP_MIN_SPLIT && !h->low_end_0x94)
+        user = block + have - size + HEAP_BLOCK_USER;
+    return (user + 0xFu) & ~0xFu;
+}
+
+/* The count, the new element and, for a full vector, what the doubling writes.
+ *
+ * The doubling allocates and then frees, and both parts are named from the entry state
+ * (memory_reserve_writes). They still add up: the allocation changes only the block it
+ * fits in, that block's successor and one list link, and declares all of them, so a later
+ * fold of the old block with the changed block, or an unlink whose predecessor changed,
+ * lands on headers already declared (block, remainder, heap header, link).
+ *
+ * Its limits are carried over: -1 when the vector manager or the allocator is not the known
+ * one, and when no free block fits so the heap itself has to grow. */
+static int word_vector_append_ranges(GuestRange *out, int max, uint32_t vector_va)
+{
+    const WordVector *v = GUEST(const WordVector, vector_va);
+    uint32_t block = v->block;
+    int n = 0;
+
+    if (word_vector_full(v)) {
+        uint32_t capacity = v->count ? 2u * v->count : 1u;
+        n = memory_reserve_writes(out, max, vector_va, capacity, (uint32_t)sizeof(uint32_t));
+        if (n < 0)
+            return -1;
+        block = vector_new_block(capacity * (uint32_t)sizeof(uint32_t));
+        if (block == 0)
+            return -1;
+    }
+    n = add_write_range(out, max, n, block + v->count * (uint32_t)sizeof(uint32_t), sizeof(uint32_t));
+    return add_write_range(out, max, n, vector_va + (uint32_t)offsetof(WordVector, count), sizeof(uint32_t));
+}
+
+/* 0x000BB220: append to the list at +0x60. */
+static void first_list_append(uint32_t self_va, uint32_t value)
+{
+    word_vector_append(self_va + (uint32_t)offsetof(FourListOwner, list_0x60), value);
+}
+
+/* thiscall, (value); eax = the value */
+void memory_glue_first_list_append(void)
+{
+    uint32_t value = guest_arg(0);
+    first_list_append(g_ecx, value);
+    g_eax = value;
+    guest_return(4);
+}
+
+int memory_writes_first_list_append(GuestRange *out, int max)
+{
+    return word_vector_append_ranges(out, max, g_ecx + (uint32_t)offsetof(FourListOwner, list_0x60));
+}
+
+/* 0x000BB1E0: append to the list at +0x7C. */
+static void second_list_append(uint32_t self_va, uint32_t value)
+{
+    word_vector_append(self_va + (uint32_t)offsetof(FourListOwner, list_0x7C), value);
+}
+
+/* thiscall, (value); eax = the value */
+void memory_glue_second_list_append(void)
+{
+    uint32_t value = guest_arg(0);
+    second_list_append(g_ecx, value);
+    g_eax = value;
+    guest_return(4);
+}
+
+int memory_writes_second_list_append(GuestRange *out, int max)
+{
+    return word_vector_append_ranges(out, max, g_ecx + (uint32_t)offsetof(FourListOwner, list_0x7C));
+}
+
+/* 0x000BB1A0: append to the list at +0x88. */
+static void third_list_append(uint32_t self_va, uint32_t value)
+{
+    word_vector_append(self_va + (uint32_t)offsetof(FourListOwner, list_0x88), value);
+}
+
+/* thiscall, (value); eax = the value */
+void memory_glue_third_list_append(void)
+{
+    uint32_t value = guest_arg(0);
+    third_list_append(g_ecx, value);
+    g_eax = value;
+    guest_return(4);
+}
+
+int memory_writes_third_list_append(GuestRange *out, int max)
+{
+    return word_vector_append_ranges(out, max, g_ecx + (uint32_t)offsetof(FourListOwner, list_0x88));
+}
+
+/* 0x000BB160: append to the list at +0x94. */
+static void fourth_list_append(uint32_t self_va, uint32_t value)
+{
+    word_vector_append(self_va + (uint32_t)offsetof(FourListOwner, list_0x94), value);
+}
+
+/* thiscall, (value); eax = the value */
+void memory_glue_fourth_list_append(void)
+{
+    uint32_t value = guest_arg(0);
+    fourth_list_append(g_ecx, value);
+    g_eax = value;
+    guest_return(4);
+}
+
+int memory_writes_fourth_list_append(GuestRange *out, int max)
+{
+    return word_vector_append_ranges(out, max, g_ecx + (uint32_t)offsetof(FourListOwner, list_0x94));
+}
+
+/* 0x000C70B0: append to the list at +0x3C. */
+static void one_list_append(uint32_t self_va, uint32_t value)
+{
+    word_vector_append(self_va + (uint32_t)offsetof(OneListOwner, list_0x3C), value);
+}
+
+/* thiscall, (value); eax = the value */
+void memory_glue_one_list_append(void)
+{
+    uint32_t value = guest_arg(0);
+    one_list_append(g_ecx, value);
+    g_eax = value;
+    guest_return(4);
+}
+
+int memory_writes_one_list_append(GuestRange *out, int max)
+{
+    return word_vector_append_ranges(out, max, g_ecx + (uint32_t)offsetof(OneListOwner, list_0x3C));
 }

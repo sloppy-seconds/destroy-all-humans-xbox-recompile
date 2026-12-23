@@ -486,6 +486,32 @@ int records_writes_construct_record_248(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, 0x248u);
 }
 
+/* 0x000FF390: construct four consecutive Record248s, numbered 0 to 3 (0x000FF280 each); a
+ * record that would sit at address 0 is skipped (kept). Returns the first one. */
+enum { RECORD_248_SET_COUNT = 4 };
+
+static uint32_t construct_record_248_set(uint32_t self)
+{
+    for (uint32_t i = 0; i < RECORD_248_SET_COUNT; i++) {
+        const uint32_t record = self + i * (uint32_t)sizeof(Record248);
+        if (record)
+            construct_record_248(record, i);
+    }
+    return self;
+}
+
+/* thiscall, no arguments; eax = this */
+void records_glue_construct_record_248_set(void)
+{
+    g_eax = construct_record_248_set(g_ecx);
+    guest_return(0);
+}
+
+int records_writes_construct_record_248_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, RECORD_248_SET_COUNT * (uint32_t)sizeof(Record248));
+}
+
 /* 0x000FEF30: find the node in the list at *0x258474 whose key at +8 is
  * `self`, zero its record's first two floats through the record routines,
  * unlink it, and push it onto the list's free stack. thiscall; ret 0. */

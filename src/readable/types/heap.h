@@ -76,4 +76,35 @@ uint32_t bucket_unlink(Heap *heap, uint32_t block, uint32_t size, uint32_t bucke
 #define SPAN_AVAIL_VA      0x000D81A0u
 #define SPAN_TAKE_VA       0x000D81B0u
 
+/* 0x0006B6F0, the game's 16-byte aligned allocation, and what a call of it writes, for
+ * the writes function of a routine that allocates (memory.c). They read the entry state
+ * only and return the new range count, or -1 when that state cannot name the writes. */
+#define HEAP_ALLOC_16_VA   0x0006B6F0u
+/* the allocation's own bookkeeping, not the block handed out */
+int memory_alloc_16_writes(GuestRange *out, int max, int n, uint32_t size);
+/* the same and the `size` bytes handed out, which the caller goes on to fill */
+int memory_alloc_16_object_writes(GuestRange *out, int max, int n, uint32_t size);
+/* 0x000DA8B0: the allocation slot of the fixed heap (vtable 0x002339C0) */
+#define HEAP_ALLOC_FIXED_VA 0x000DA8B0u
+
+/* ---- giving memory back (memory.c) ----
+ * game_free is the game's free(). memory_finish_delete is the tail every deleting
+ * destructor shares: free the object when bit 0 of the caller's flags asks for it,
+ * and hand its address back either way.
+ *
+ * The _writes twins append what the free writes to out[n...] (n may be -1 already) and
+ * name one free exactly, from the entry state. They do not add up over two frees in one
+ * routine: the first can merge blocks the second then meets. Use memory_free_two_writes
+ * for that. */
+#define GAME_FREE_VA 0x0006B710u
+static inline uint32_t game_free(uint32_t block)
+{
+    return guest_thiscall(GAME_FREE_VA, 0, 1, &block);   /* takes no `this` */
+}
+#define DELETE_FREES_OBJECT 1u
+uint32_t memory_finish_delete(uint32_t self, uint32_t flags);
+int memory_free_writes(GuestRange *out, int max, int n, uint32_t block);
+int memory_finish_delete_writes(GuestRange *out, int max, int n, uint32_t self, uint32_t flags);
+int memory_free_two_writes(GuestRange *out, int max, int n, uint32_t first, uint32_t second);
+
 #endif /* DAH_READABLE_TYPES_HEAP_H */

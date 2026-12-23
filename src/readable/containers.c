@@ -1174,6 +1174,46 @@ int containers_writes_list_message(GuestRange *out, int max)
     return n;
 }
 
+/* 0x00065F80: deleting destructor of a class (vtable 0x0022AE2C) whose objects are kept
+ * in that global list: put the vtable back, leave the list, and free the object if
+ * asked. Returns the object. */
+#define VTABLE_22AE2C  0x0022AE2Cu
+#define LIST_REMOVE_VA 0x0002FB70u
+
+/* memory.c; types/heap.h declares them, but its Heap is not this file's Heap */
+uint32_t memory_finish_delete(uint32_t self, uint32_t flags);
+int memory_finish_delete_writes(GuestRange *out, int max, int n, uint32_t self, uint32_t flags);
+
+static uint32_t listed_object_delete(uint32_t self, uint32_t flags)
+{
+    *GUEST(uint32_t, self) = VTABLE_22AE2C;
+    guest_thiscall(LIST_REMOVE_VA, world_va() + LIST_OWNER_FIELD, 1, &self);
+    return memory_finish_delete(self, flags);
+}
+
+/* thiscall, one stack argument (the delete flags); ret 4; the object */
+void containers_glue_listed_object_delete(void)
+{
+    g_eax = listed_object_delete(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* The vtable, what list_remove writes for this object, then the free. */
+int containers_writes_listed_object_delete(GuestRange *out, int max)
+{
+    uint32_t head = world_va() + LIST_OWNER_FIELD + LIST_OFFSET;
+    uint32_t node = list_find(head, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(uint32_t));
+    n = add_write_range(out, max, n, head, (uint32_t)sizeof(ValueList));
+    if (node != head) {
+        const ListNode *found = GUEST(const ListNode, node);
+        n = add_write_range(out, max, n, node, (uint32_t)sizeof(ListNode));
+        n = add_write_range(out, max, n, found->prev, (uint32_t)sizeof(ListNode));
+        n = add_write_range(out, max, n, found->next, (uint32_t)sizeof(ListNode));
+    }
+    return memory_finish_delete_writes(out, max, n, g_ecx, guest_arg(0));
+}
+
 /* ------------------------------------------------- batch 15: a pair set */
 
 /* A global set of (a, b) pairs (*0x00285D48): a circular doubly linked list
@@ -1316,6 +1356,29 @@ int containers_writes_pair_set_sync_direction(GuestRange *out, int max)
             n = add_write_range(out, max, n, second, sizeof(PairNode));
     }
     return n;
+}
+
+/* 0x00061E10: the handler of one state of an object's state machine (state 0 of the table
+ * at 0x00248340). Leaving the state brings the object's pairs in step with "up", entering
+ * it with "down" (pair_set_sync_direction); every other message is ignored. */
+#define PAIR_SET_SYNC_DIRECTION_VA 0x000F9350u
+#define MSG_STATE_ENTER 0x9E7EDF34u
+#define MSG_STATE_EXIT  0x37EC8C25u
+
+static void state_sync_pairs(uint32_t self, uint32_t message)
+{
+    if (message != MSG_STATE_ENTER && message != MSG_STATE_EXIT)
+        return;
+    const uint32_t up = message == MSG_STATE_EXIT;
+    guest_thiscall(PAIR_SET_SYNC_DIRECTION_VA, self, 1, &up);
+}
+
+/* thiscall, two arguments (the message, and one never read); ret 8. No result: the state
+ * machine's tick (0x0004C920) overwrites eax after both messages handled here. */
+void containers_glue_state_sync_pairs(void)
+{
+    state_sync_pairs(g_ecx, guest_arg(0));
+    guest_return(8);
 }
 
 
@@ -1793,6 +1856,166 @@ int containers_writes_slot_object_construct(GuestRange *out, int max)
                                     g_ecx + (uint32_t)offsetof(SlotObject, link), n);
 }
 
+/* The slot object's constructor above, called by the classes built on it. */
+#define SLOT_OBJECT_CONSTRUCT_VA 0x00111620u
+
+/* What constructing a slot object of `size` bytes writes: the object, and what giving it
+ * its slot changes in the pool (-1 when the pool's free stack is empty, as there). */
+static int slot_object_construct_ranges(GuestRange *out, int max, uint32_t self, uint32_t size)
+{
+    int n = add_write_range(out, max, 0, self, size);
+    if (n < 0)
+        return -1;
+    return slot_pool_acquire_writes(out, max, slot_pool_va(), self + (uint32_t)offsetof(SlotObject, link), n);
+}
+
+/* 0x00070DB0: construct the game's one object of the class with the vtable at 0x0022BB38,
+ * in the storage the pointer at 0x00248A10 names: a slot object with its own vtable.
+ * Nothing when the pointer is 0. Returns the object. */
+#define OBJECT_248A10_HOLDER_VA 0x00248A10u
+#define VTABLE_22BB38 0x0022BB38u
+
+static uint32_t construct_object_248a10(void)
+{
+    uint32_t object = GUEST_U32(OBJECT_248A10_HOLDER_VA);
+    if (object) {
+        guest_thiscall(SLOT_OBJECT_CONSTRUCT_VA, object, 0, NULL);
+        GUEST(SlotObject, object)->vtable = VTABLE_22BB38;
+    }
+    return object;
+}
+
+/* no arguments; one saved register below the call. eax ends as the object (the
+ * constructor's result), and is the caller's own when there is none. */
+void containers_glue_construct_object_248a10(void)
+{
+    uint32_t entry = g_esp, eax = g_eax, object;
+    g_esp = entry - 4u;
+    object = construct_object_248a10();
+    g_eax = object ? object : eax;
+    g_esp = entry;
+    guest_return(0);
+}
+
+int containers_writes_construct_object_248a10(GuestRange *out, int max)
+{
+    uint32_t object = GUEST_U32(OBJECT_248A10_HOLDER_VA);
+    return object ? slot_object_construct_ranges(out, max, object, sizeof(SlotObject)) : 0;
+}
+
+/* 0x00114AD0: construct an object of the class with the vtable at 0x002363D0: a slot
+ * object, then the argument, a zero and a 1. Returns the object. */
+#define VTABLE_2363D0 0x002363D0u
+
+typedef struct {
+    SlotObject base;             /* +0x00 */
+    uint32_t   argument;         /* +0x10 */
+    uint32_t   zero_0x14;        /* +0x14 */
+    float      one_0x18;         /* +0x18 */
+} SlotObject2363D0;
+_Static_assert(offsetof(SlotObject2363D0, argument) == 0x10, "SlotObject2363D0 layout");
+_Static_assert(sizeof(SlotObject2363D0) == 0x1C, "SlotObject2363D0 layout");
+
+static uint32_t construct_2363d0(uint32_t self, uint32_t argument)
+{
+    SlotObject2363D0 *o = GUEST(SlotObject2363D0, self);
+    guest_thiscall(SLOT_OBJECT_CONSTRUCT_VA, self, 0, NULL);
+    o->argument = argument;
+    o->base.vtable = VTABLE_2363D0;
+    o->zero_0x14 = 0;
+    o->one_0x18 = 1.0f;
+    return self;
+}
+
+/* thiscall, one argument; ret 4; one saved register below the call; eax = the object */
+void containers_glue_construct_2363d0(void)
+{
+    uint32_t entry = g_esp, argument = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = construct_2363d0(g_ecx, argument);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int containers_writes_construct_2363d0(GuestRange *out, int max)
+{
+    return slot_object_construct_ranges(out, max, g_ecx, sizeof(SlotObject2363D0));
+}
+
+/* 0x0006C500: construct the slot-owning object with the vtable at 0x0022B658: two empty
+ * rings (each its own sentinel) and four cleared fields, then add it to the world's object
+ * list (list_add_unique). Returns the object. */
+#define VTABLE_22B658 0x0022B658u
+
+typedef struct {
+    ListNode sentinel;           /* +0x00  next and prev lead back to the ring itself */
+    uint32_t count;              /* +0x0C */
+} NodeRing;
+
+typedef struct {
+    SlotObject base;             /* +0x00 */
+    NodeRing ring_a;             /* +0x10 */
+    NodeRing ring_b;             /* +0x20 */
+    uint32_t unknown_0x30;
+    uint32_t unknown_0x34;
+    uint8_t  flag_0x38;
+    uint32_t unknown_0x3C;
+} SlotObject22B658;
+_Static_assert(offsetof(SlotObject22B658, ring_a) == 0x10, "SlotObject22B658 layout");
+_Static_assert(offsetof(SlotObject22B658, ring_b) == 0x20, "SlotObject22B658 layout");
+_Static_assert(offsetof(SlotObject22B658, flag_0x38) == 0x38, "SlotObject22B658 layout");
+_Static_assert(offsetof(SlotObject22B658, unknown_0x3C) == 0x3C, "SlotObject22B658 layout");
+
+typedef struct { uint8_t unknown_0x0000[0x30E8]; ValueList objects; } WorldObjectList;   /* +0x30E8 */
+_Static_assert(offsetof(WorldObjectList, objects) == 0x30D8 + LIST_OFFSET, "WorldObjectList layout");
+
+static uint32_t world_object_list(void) { return world_va() + (uint32_t)offsetof(WorldObjectList, objects); }
+
+static void node_ring_init(NodeRing *ring, uint32_t ring_va)
+{
+    ring->sentinel.value = 0;
+    ring->sentinel.next = ring_va;
+    ring->sentinel.prev = ring_va;
+    ring->count = 0;
+}
+
+static void construct_22b658(SlotObject22B658 *o, uint32_t self)
+{
+    slot_object_construct(&o->base, slot_pool_va());
+    o->base.vtable = VTABLE_22B658;
+    node_ring_init(&o->ring_a, self + (uint32_t)offsetof(SlotObject22B658, ring_a));
+    node_ring_init(&o->ring_b, self + (uint32_t)offsetof(SlotObject22B658, ring_b));
+    o->unknown_0x30 = 0;
+    o->unknown_0x34 = 0;
+    o->flag_0x38 = 0;
+    o->unknown_0x3C = 0;
+    list_add_unique(world_object_list(), self);
+}
+
+/* thiscall, no arguments; eax = this */
+void containers_glue_construct_22b658(void)
+{
+    const uint32_t self = g_ecx;
+    construct_22b658(GUEST(SlotObject22B658, self), self);
+    g_eax = self;
+    guest_return(0);
+}
+
+/* the base constructor's ranges (-1 when the slot pool has to grow), the rest of the object,
+ * and the list with the node it takes and its old last node */
+int containers_writes_construct_22b658(GuestRange *out, int max)
+{
+    const uint32_t list_va = world_object_list();
+    const ValueList *list = GUEST(const ValueList, list_va);
+    int n = containers_writes_slot_object_construct(out, max);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SlotObject22B658, ring_a),
+                        (uint32_t)(sizeof(SlotObject22B658) - offsetof(SlotObject22B658, ring_a)));
+    n = add_write_range(out, max, n, list_va, sizeof(ValueList));
+    if (list->free_list)
+        n = add_write_range(out, max, n, list->free_list, sizeof(ListNode));
+    return add_write_range(out, max, n, list->sentinel.prev, sizeof(uint32_t));
+}
+
 int containers_writes_slot_object_destroy(GuestRange *out, int max)
 {
     uint32_t obj_va = g_ecx;
@@ -2052,6 +2275,47 @@ int containers_writes_inline_ids_find_or_append(GuestRange *out, int max)
                    GUEST(const InlineDwordArray, array)->count * (uint32_t)sizeof(uint32_t);
     int n = add_write_range(out, max, 0, array, sizeof(int32_t));
     return add_write_range(out, max, n, end, sizeof(uint32_t));
+}
+
+/* 0x001344C0: take a value out of the inline dword array at +0x3A78 of the object, closing
+ * the gap (the erase of 0x00133F50). Returns the new count, or, when the value is not there,
+ * the address past the last item (kept). */
+static uint32_t inline_ids_position(uint32_t array, uint32_t value, uint32_t *end_out)
+{
+    uint32_t p = array + (uint32_t)offsetof(InlineDwordArray, items);
+    const uint32_t end = p + (uint32_t)GUEST(const InlineDwordArray, array)->count * (uint32_t)sizeof(uint32_t);
+
+    while (p != end && *GUEST(const uint32_t, p) != value)
+        p += (uint32_t)sizeof(uint32_t);
+    *end_out = end;
+    return p;
+}
+
+static uint32_t inline_ids_erase_value(uint32_t owner, uint32_t value)
+{
+    const uint32_t array = owner + (uint32_t)offsetof(InlineIdsOwner, ids);
+    uint32_t end;
+    const uint32_t p = inline_ids_position(array, value, &end);
+
+    if (p == end)
+        return end;
+    return dword_array_erase(array, 0, DATA_INLINE, p, p + (uint32_t)sizeof(uint32_t));
+}
+
+/* thiscall, one argument (the value); ret 4 */
+void containers_glue_inline_ids_erase_value(void)
+{
+    g_eax = inline_ids_erase_value(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int containers_writes_inline_ids_erase_value(GuestRange *out, int max)
+{
+    const uint32_t array = g_ecx + (uint32_t)offsetof(InlineIdsOwner, ids);
+    uint32_t end;
+    const uint32_t p = inline_ids_position(array, guest_arg(0), &end);
+    const int n = add_write_range(out, max, 0, array, sizeof(int32_t));
+    return p == end ? n : add_write_range(out, max, n, p, end - p);   /* the items that move down */
 }
 
 /* ---- make room in arrays of 8- and 12-byte elements ---- */
@@ -2318,6 +2582,37 @@ void containers_glue_inline_array24_clear(void)
 int containers_writes_inline_array24_clear(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+}
+
+/* 0x0001AF40: the destructor of a class that keeps an inline array of 24-byte elements at
+ * +0x24: put the class's own vtable back and empty the array. The result is the clear's. */
+#define VTABLE_226E60 0x00226E60u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint8_t  unknown_0x04[0x20];
+    InlineArray24 array;         /* +0x24 */
+} ArrayOwner226E60;
+_Static_assert(offsetof(ArrayOwner226E60, array) == 0x24, "ArrayOwner226E60 layout");
+
+static uint32_t destroy_226e60(uint32_t self)
+{
+    GUEST(ArrayOwner226E60, self)->vtable = VTABLE_226E60;
+    return inline_array24_clear(self + (uint32_t)offsetof(ArrayOwner226E60, array));
+}
+
+/* thiscall, no arguments; the clear is a tail jump, so it runs on this frame */
+void containers_glue_destroy_226e60(void)
+{
+    g_eax = destroy_226e60(g_ecx);
+    guest_return(0);
+}
+
+/* the vtable, and the array's count (erasing every element moves none) */
+int containers_writes_destroy_226e60(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ArrayOwner226E60, array.count), sizeof(uint32_t));
 }
 
 /* An entry of a table sorted by its second word (signed), with a count (+4) and the entries
@@ -2776,6 +3071,45 @@ typedef struct {
     InlineArray56 elements;      /* +0x14 */
 } HoldsInlineArray56;
 _Static_assert(offsetof(HoldsInlineArray56, elements) == 0x14, "HoldsInlineArray56 layout");
+
+/* 0x00134620: append a copy of an element to the object's 56-byte inline array, by inserting
+ * it at the end (0x0007D600). An array holding exactly 256 elements is full and is left alone
+ * (an equality test: kept). `slot_at` is where the insert leaves the new element's address.
+ * Returns the insert's result, or the count when the array was full. */
+#define INLINE_ARRAY56_INSERT_VA 0x0007D600u
+#define INLINE_ARRAY56_CAPACITY  0x100u
+
+static uint32_t inline_array56_append(uint32_t self, uint32_t source, uint32_t slot_at)
+{
+    uint32_t array = self + (uint32_t)offsetof(HoldsInlineArray56, elements);
+    uint32_t count = GUEST(const InlineArray56, array)->count;
+    uint32_t end = inline_array56_at(array, count);
+    uint32_t args[3] = { slot_at, end, source };
+
+    if (count == INLINE_ARRAY56_CAPACITY)
+        return count;
+    return guest_call(INLINE_ARRAY56_INSERT_VA, array, end, 3, args);
+}
+
+/* thiscall, (element); ret 4; eax = the argument's own slot, which receives the new element's
+ * address, or 256 when the array was full */
+void containers_glue_inline_array56_append(void)
+{
+    g_eax = inline_array56_append(g_ecx, guest_arg(0), g_esp + 4u);
+    guest_return(4);
+}
+
+/* the argument slot, the count, and the one element past the end */
+int containers_writes_inline_array56_append(GuestRange *out, int max)
+{
+    uint32_t array = g_ecx + (uint32_t)offsetof(HoldsInlineArray56, elements);
+    uint32_t count = GUEST(const InlineArray56, array)->count;
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+    if (count == INLINE_ARRAY56_CAPACITY)
+        return n;
+    n = add_write_range(out, max, n, array, sizeof(uint32_t));
+    return add_write_range(out, max, n, inline_array56_at(array, count), sizeof(Element56));
+}
 
 /* 0x001345F0: empty the object's 56-byte inline array: erase from the first element up to
  * the end (0x00133FB0, a copy of the 0x000678B0 erase; not readable yet). Returns the new
@@ -3270,6 +3604,35 @@ int containers_writes_inline_array_pop_back(GuestRange *out, int max)
 }
 
 /* ---------------------------------------------------------------- binary search in a table of pairs */
+
+/* 0x000740F0: the entry of a state table whose id range [first, last] (unsigned, both ends
+ * included) covers an id, or 0 when none does. The first match wins. */
+typedef struct {
+    uint32_t first_id, last_id;
+    uint32_t unknown_0x08;
+    uint32_t handler;            /* +0x0C  called to run the state */
+} StateRange;
+typedef struct {
+    uint32_t entries;            /* +0x00  StateRange[count] */
+    uint32_t count;              /* +0x04 */
+} StateRangeTable;
+_Static_assert(sizeof(StateRange) == 0x10, "StateRange layout");
+
+static uint32_t state_range_find(const StateRangeTable *table, uint32_t id)
+{
+    const StateRange *entries = GUEST(const StateRange, table->entries);
+    for (uint32_t i = 0; i < table->count; i++)
+        if (id >= entries[i].first_id && id <= entries[i].last_id)
+            return table->entries + i * (uint32_t)sizeof(StateRange);
+    return 0;
+}
+
+/* thiscall, one argument (the id); ret 4; eax = the entry */
+void containers_glue_state_range_find(void)
+{
+    g_eax = state_range_find(GUEST(const StateRangeTable, g_ecx), guest_arg(0));
+    guest_return(4);
+}
 
 /* 0x0010BCB0: binary search of a table (a count, then 8-byte entries) sorted by an unsigned
  * key held at `key_offset` inside each entry. The entry found is reported by its address

@@ -7,6 +7,7 @@
 #include "readable.h"
 #include "types/damage.h"
 
+#include <stdbool.h>
 #include <string.h>
 
 /* 0x000472E0: copy a damage record field by field. The padding bytes
@@ -253,3 +254,33 @@ void damage_glue_tagged_reset(void)
 }
 
 int damage_writes_tagged_reset(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x18); }
+
+/* 0x0001E6D0: when the candidate on offer is the one the slot has kept, forget the kept
+ * one: no candidate, no word, an empty value (tagged_reset, 0x0001E3C0, jumped to with
+ * the stack as it stands: the empty value's three words come from it). Returns whether
+ * it was forgotten. */
+#define TAGGED_RESET_VA 0x0001E3C0u
+
+static bool best_slot_forget_offered(const BestSlot *s, uint32_t self)
+{
+    if (!s->offered_va || !s->best_va || s->offered_va != s->best_va)
+        return false;
+    guest_tail_jump(TAGGED_RESET_VA, self + (uint32_t)offsetof(BestSlot, best_va));
+    return true;
+}
+
+/* thiscall, no arguments; the reset, when it runs, returns to the caller itself. eax is
+ * residue that differs by path; the only caller (0x0001B300) overwrites it at once, so
+ * it is left alone. */
+void damage_glue_best_slot_forget_offered(void)
+{
+    if (!best_slot_forget_offered(GUEST(const BestSlot, g_ecx), g_ecx))
+        guest_return(0);
+}
+
+/* the kept candidate, its word and its value, whether or not they are reset */
+int damage_writes_best_slot_forget_offered(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(BestSlot, best_va),
+                           2u * (uint32_t)sizeof(uint32_t) + (uint32_t)sizeof(Tagged));
+}

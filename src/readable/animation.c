@@ -1703,3 +1703,57 @@ void animation_glue_kind_has_entry(void)
     g_eax = (g_eax & ~0xFFu) | (has ? 1u : 0u);
     guest_return(4);
 }
+
+/* 0x0010F680: set the position of an animation track that is driven by hand (flag bit 3):
+ * the value clamped to 0..1, a NaN giving 0. Any other track is left alone. Returns whether
+ * the track takes a position. */
+enum { TRACK_DRIVEN_BY_HAND = 0x08 };
+
+typedef struct {
+    uint8_t unknown_0x00[0x28];
+    uint8_t flags;               /* +0x28 */
+    uint8_t unknown_0x29[3];
+    float   position;            /* +0x2C */
+} DrivenTrack;
+_Static_assert(offsetof(DrivenTrack, flags) == 0x28, "DrivenTrack layout");
+_Static_assert(offsetof(DrivenTrack, position) == 0x2C, "DrivenTrack layout");
+
+static bool driven_track_set_position(DrivenTrack *track, float value)
+{
+    const float zero = *GUEST(const float, GAME_FLOAT_0_VA), one = *GUEST(const float, GAME_FLOAT_1_VA);
+    if (!(track->flags & TRACK_DRIVEN_BY_HAND))
+        return false;
+    if (!(value > zero))
+        track->position = zero;
+    else
+        track->position = value > one ? one : value;
+    return true;
+}
+
+/* The x87 status word of the last compare the original makes: 0 against the value, then, for
+ * a value above 0, the value against 1 with the value still pushed. */
+static uint16_t clamp_status(float value)
+{
+    const uint16_t codes = x87_compare(*GUEST(const float, GAME_FLOAT_0_VA), value);
+    uint16_t status = x87_status_word();
+    if (codes == X87_C0)
+        x87_compare_pushed(value, value, *GUEST(const float, GAME_FLOAT_1_VA), &status);
+    return status;
+}
+
+/* thiscall, one float; ret 4; al = whether it was set. Above al the original leaves the
+ * status word's high byte when it was, and one caller hands eax on, so it is kept. */
+void animation_glue_driven_track_set_position(void)
+{
+    const float value = *GUEST(const float, g_esp + 4u);
+    if (driven_track_set_position(GUEST(DrivenTrack, g_ecx), value))
+        g_eax = (g_eax & 0xFFFF0000u) | (clamp_status(value) & 0xFF00u) | 1u;
+    else
+        g_eax &= ~0xFFu;
+    guest_return(4);
+}
+
+int animation_writes_driven_track_set_position(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(DrivenTrack, position), sizeof(float));
+}

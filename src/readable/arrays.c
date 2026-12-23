@@ -16,6 +16,7 @@
 #include "types/lists.h"
 #include "types/arrays.h"
 #include "types/resources.h"
+#include "types/heap.h"
 
 
 /* 0x00172640: the address of element i (argument) of an array of 48-byte
@@ -2213,64 +2214,6 @@ int arrays_writes_records_drop_between(GuestRange *out, int max)
     return add_write_range(out, max, n, REC_FREE_MARK_VA, 4u);  /* the marker page */
 }
 
-/* 0x0008AEF0: extend a record array by 12 records. n = ([arg1] - [self+0xC])
- * divided by the record size via the compiler's 0x38E38E39 magic; 0x8A970
- * (thiscall this=self, edx = the raw quotient) does the growth, receiving the
- * pair {[arg1]+0x48, [arg1]} in the caller's frame slots it pops as its own
- * arguments. Then 12 dwords move from arg1 to [self+0xC] + n*72, and arg0
- * receives that same end pointer. eax on exit is arg0; ret 12. */
-#define GROW_8A970_VA 0x0008A970u
-
-/* the compiler's signed division: imul.hi by 0x38E38E39, sar 4, sign fixup */
-static int32_t grow_div(int32_t n, int32_t *raw)
-{
-    const int32_t hi = (int32_t)(((int64_t)0x38E38E39 * (int64_t)n) >> 32);
-    *raw = hi >> 4;
-    return *raw + (int32_t)((uint32_t)*raw >> 31);
-}
-
-void arrays_glue_records_grow_by_12(void)
-{
-    const uint32_t e = g_esp;
-    const uint32_t self = g_ecx;
-    const uint32_t arg0 = GUEST_U32(e + 4u);
-    const uint32_t arg1 = GUEST_U32(e + 8u);
-    int32_t raw;
-    const int32_t n = grow_div((int32_t)(arg1 - GUEST_U32(self + 0xCu)), &raw);
-    uint32_t end, off;
-    {
-        const uint32_t args[2] = { arg1 + 0x48u, arg1 };
-        /* 0x8A970 reads the caller's saved-register slots: rebuild the frame
-         * word-for-word before the call, exactly as the pushes leave it. */
-        GUEST_U32(e - 4u) = self;                       /* pushed ebx */
-        GUEST_U32(e - 8u) = g_esi;                      /* pushed esi */
-        GUEST_U32(e - 0xCu) = arg1;                     /* pushed edi */
-        g_esp = e - 0xCu;                 /* below the three register pushes */
-        guest_call_raw(GROW_8A970_VA, self, (uint32_t)raw, 2, args);
-        g_esp = e;
-    }
-    off = (uint32_t)n * 72u;
-    end = GUEST_U32(self + 0xCu) + off;
-    if (end != 0) {
-        /* the rep movsd: source is the caller's third arg slot [E+C] */
-        const uint32_t src = GUEST_U32(e + 0xCu);
-        for (uint32_t k = 0; k < 12u; k++)
-            GUEST_U32(end + k * 4u) = GUEST_U32(src + k * 4u);
-    }
-    GUEST_U32(arg0) = end;
-    g_eax = arg0;
-    guest_return(12);
-}
-
-int arrays_writes_records_grow_by_12(GuestRange *out, int max)
-{
-    int n = add_write_range(out, max, 0, g_ecx, 0x40u);
-    n = add_write_range(out, max, n, guest_arg(0), 4u);
-    n = add_write_range(out, max, n, guest_arg(1), 0x100u);  /* callee header writes */
-    n = add_write_range(out, max, n, GUEST_U32(g_ecx + 0xCu), 0x4000u);  /* the mover */
-    return add_write_range(out, max, n, 0x0020A000u, 0x1000u);           /* callee page */
-}
-
 /* 0x00049BD0: erase the first element equal to the caller's value from the
  * dword array at self + 0x9C (count *4 words at [self+0xA4]); when the value
  * is absent (or the array empty) the slot just past the end is erased
@@ -3640,4 +3583,316 @@ int arrays_writes_vector_erase_shift_tail(GuestRange *out, int max)
     if (q2 > 0)
         n = add_write_range(out, max, n, dst, (uint32_t)(24 * q2));
     return n;
+}
+
+/* ------------------------------------------ allocate an array and mark its elements
+ *
+ * Four constructors of a {block, count} array: take a block for `count` elements, set each
+ * one's few constructed fields and leave the rest as the block had it. With no memory the
+ * block is null and the count is stored all the same (kept). */
+typedef struct {
+    uint32_t block;              /* +0x00 */
+    int32_t  count;              /* +0x04 */
+} AllocatedArray;
+_Static_assert(offsetof(AllocatedArray, count) == 0x04, "AllocatedArray layout");
+
+/* `self` is handed on to the allocation, which does not read it. */
+static uint32_t array_block_allocate(uint32_t self, int32_t count, uint32_t element_bytes)
+{
+    const uint32_t bytes = (uint32_t)count * element_bytes;
+    return guest_thiscall(HEAP_ALLOC_16_VA, self, 1, &bytes);
+}
+
+static int array_allocate_writes(GuestRange *out, int max, uint32_t element_bytes)
+{
+    int32_t count = (int32_t)guest_arg(0);
+    if (count > 0 && (uint32_t)count > READABLE_SNAP_BYTES / element_bytes)
+        return -1;                       /* more than the harness holds */
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(AllocatedArray));
+    return memory_alloc_16_object_writes(out, max, n, (uint32_t)count * element_bytes);
+}
+
+/* 0x000CF340 (quaternion keys), 0x000CF000 (curve keys) and 0x000CF2F0 (vec3 keys):
+ * room for `count` animation keys, the tick each starts with set to 0. The callers
+ * (0x000CF670, 0x000CF0F0) make tracks of two, one of each kind. Returns the block. */
+enum { QUAT_KEY_BYTES = 8, CURVE_KEY_BYTES = 16, VEC3_KEY_BYTES = 20 };
+
+static uint32_t key_array_allocate(uint32_t self, int32_t count, uint32_t key_bytes)
+{
+    AllocatedArray *a = GUEST(AllocatedArray, self);
+    uint32_t block = array_block_allocate(self, count, key_bytes);
+    for (int32_t i = 0; block && i < count; i++)
+        *GUEST(uint16_t, block + (uint32_t)i * key_bytes) = 0;
+    a->count = count;
+    a->block = block;
+    return block;
+}
+
+/* thiscall (count); the block is the result; two registers saved before the call */
+void arrays_glue_quat_keys_allocate(void)
+{
+    uint32_t self = g_ecx, count = guest_arg(0), entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = key_array_allocate(self, (int32_t)count, QUAT_KEY_BYTES);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int arrays_writes_quat_keys_allocate(GuestRange *out, int max)
+{
+    return array_allocate_writes(out, max, QUAT_KEY_BYTES);
+}
+
+/* thiscall (count); as above */
+void arrays_glue_curve_keys_allocate(void)
+{
+    uint32_t self = g_ecx, count = guest_arg(0), entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = key_array_allocate(self, (int32_t)count, CURVE_KEY_BYTES);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int arrays_writes_curve_keys_allocate(GuestRange *out, int max)
+{
+    return array_allocate_writes(out, max, CURVE_KEY_BYTES);
+}
+
+/* thiscall (count); as above */
+void arrays_glue_vec3_keys_allocate(void)
+{
+    uint32_t self = g_ecx, count = guest_arg(0), entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = key_array_allocate(self, (int32_t)count, VEC3_KEY_BYTES);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int arrays_writes_vec3_keys_allocate(GuestRange *out, int max)
+{
+    return array_allocate_writes(out, max, VEC3_KEY_BYTES);
+}
+
+/* 0x000E7C90: the same for 24-byte entries that start out linked to nothing: two indices
+ * of -1 and a zero. The caller (0x000E7CF0) makes eight. Returns the block. */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    int16_t  index_0x10;         /* +0x10  -1 */
+    int16_t  index_0x12;         /* +0x12  -1 */
+    uint16_t field_0x14;         /* +0x14  0 */
+    uint16_t unknown_0x16;
+} IndexedEntry24;
+_Static_assert(offsetof(IndexedEntry24, index_0x10) == 0x10, "IndexedEntry24 layout");
+_Static_assert(sizeof(IndexedEntry24) == 0x18, "IndexedEntry24 size");
+
+static uint32_t indexed_entries_allocate(uint32_t self, int32_t count)
+{
+    AllocatedArray *a = GUEST(AllocatedArray, self);
+    uint32_t block = array_block_allocate(self, count, (uint32_t)sizeof(IndexedEntry24));
+    IndexedEntry24 *entries = GUEST(IndexedEntry24, block);
+    for (int32_t i = 0; block && i < count; i++) {
+        entries[i].index_0x10 = -1;
+        entries[i].index_0x12 = -1;
+        entries[i].field_0x14 = 0;
+    }
+    a->count = count;
+    a->block = block;
+    return block;
+}
+
+/* thiscall (count); as above */
+void arrays_glue_indexed_entries_allocate(void)
+{
+    uint32_t self = g_ecx, count = guest_arg(0), entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = indexed_entries_allocate(self, (int32_t)count);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int arrays_writes_indexed_entries_allocate(GuestRange *out, int max)
+{
+    return array_allocate_writes(out, max, (uint32_t)sizeof(IndexedEntry24));
+}
+
+/* 0x0008AE20: look up a record by its key in the sorted 72-byte records (Vector72) an
+ * object keeps at +0x3A7C. Returns the record's address, or 0. (The original first builds
+ * a whole default record around the key to search with; only its key is read.) */
+typedef struct { uint8_t unknown_0x00[0x3A7C]; Vector72 records; } RecordTableOwner;
+_Static_assert(offsetof(RecordTableOwner, records) == 0x3A7C, "RecordTableOwner layout");
+
+/* `slot_va` holds the key on entry and what the search found (or the end) afterwards. */
+static uint32_t owned_record_find(uint32_t self_va, uint32_t slot_va)
+{
+    const Vector72 *v = &GUEST(const RecordTableOwner, self_va)->records;
+    uint32_t found;
+
+    record72_find(self_va + (uint32_t)offsetof(RecordTableOwner, records), slot_va, slot_va);
+    found = *GUEST(const uint32_t, slot_va);
+    return found == v->data + v->count * (uint32_t)sizeof(Record72) ? 0 : found;
+}
+
+/* thiscall, (key); eax = the record or 0. The key's argument slot is where the search
+ * leaves its answer. */
+void arrays_glue_owned_record_find(void)
+{
+    g_eax = owned_record_find(g_ecx, g_esp + 4u);
+    guest_return(4);
+}
+
+int arrays_writes_owned_record_find(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}
+
+/* 0x0008B190 and 0x0008B1E0: add a record, passed by value, to an array kept sorted by the
+ * records' first word, unless one with that key is there already. The two differ in the
+ * record size only: 12 and 72 bytes. */
+typedef struct {
+    uint32_t unknown_0x00;
+    int32_t  count;              /* +0x04 */
+    uint32_t unknown_0x08;
+    uint32_t data;               /* +0x0C  guest address of the records */
+} SortedRecords;
+_Static_assert(offsetof(SortedRecords, count) == 0x04, "SortedRecords layout");
+_Static_assert(offsetof(SortedRecords, data) == 0x0C, "SortedRecords layout");
+
+/* Where a key belongs: the record holding it, or the first one with a larger key (the end
+ * when there is none). */
+static uint32_t sorted_records_lower_bound(const SortedRecords *a, uint32_t record_bytes, uint32_t key)
+{
+    int32_t lo = 0, hi = a->count - 1, mid = 0;
+
+    if (a->count == 0)
+        return a->data;
+    while (lo <= hi) {
+        uint32_t at;
+        mid = (lo + hi) / 2;
+        at = *GUEST(const uint32_t, a->data + (uint32_t)mid * record_bytes);
+        if (at > key)
+            hi = mid - 1;
+        else if (at < key)
+            lo = mid + 1;
+        else
+            break;
+    }
+    if (*GUEST(const uint32_t, a->data + (uint32_t)mid * record_bytes) < key)
+        mid++;
+    return a->data + (uint32_t)mid * record_bytes;
+}
+
+static uint32_t sorted_records_end(const SortedRecords *a, uint32_t record_bytes)
+{
+    return a->data + (uint32_t)a->count * record_bytes;
+}
+
+/* The place a record with this key would be inserted at; false when the key is taken. */
+static bool sorted_records_insertion(const SortedRecords *a, uint32_t record_bytes, uint32_t key,
+                                     uint32_t *place)
+{
+    *place = sorted_records_lower_bound(a, record_bytes, key);
+    return *place == sorted_records_end(a, record_bytes) || key < *GUEST(const uint32_t, *place);
+}
+
+/* Move the records from `place` to the end up by one and copy the new one in. */
+static void sorted_records_insert_at(SortedRecords *a, uint32_t record_bytes, uint32_t place,
+                                     const uint32_t *record)
+{
+    memmove(GUEST(uint8_t, place + record_bytes), GUEST(const uint8_t, place),
+            sorted_records_end(a, record_bytes) - place);
+    if (place != 0)
+        memcpy(GUEST(uint8_t, place), record, record_bytes);
+    a->count++;
+}
+
+/* Returns whether the record went in. A place at address 0 (no storage) is counted but
+ * not written, as the original's placement does. */
+static bool sorted_records_add(SortedRecords *a, uint32_t record_bytes, const uint32_t *record)
+{
+    uint32_t place;
+    if (!sorted_records_insertion(a, record_bytes, record[0], &place))
+        return false;
+    sorted_records_insert_at(a, record_bytes, place, record);
+    return true;
+}
+
+/* The count, and the records from the new one to the end, which move up by one. */
+static int sorted_records_add_ranges(GuestRange *out, int max, uint32_t self_va, uint32_t record_bytes,
+                                     uint32_t key)
+{
+    const SortedRecords *a = GUEST(const SortedRecords, self_va);
+    uint32_t place;
+    int n = add_write_range(out, max, 0, self_va + (uint32_t)offsetof(SortedRecords, count), sizeof(int32_t));
+    if (!sorted_records_insertion(a, record_bytes, key, &place))
+        return n;
+    return add_write_range(out, max, n, place,
+                           sorted_records_end(a, record_bytes) - place + record_bytes);
+}
+
+/* 0x0008B190: the array of 12-byte records. */
+static bool keyed_entry12_add(SortedRecords *a, const uint32_t *record)
+{
+    return sorted_records_add(a, (uint32_t)sizeof(KeyedEntry12), record);
+}
+
+/* thiscall, (the record, 3 words by value); ret 12. eax is the address of the original's
+ * local (its first push) when the record went in, else the array's end. */
+void arrays_glue_keyed_entry12_add(void)
+{
+    SortedRecords *a = GUEST(SortedRecords, g_ecx);
+    bool added = keyed_entry12_add(a, GUEST(const uint32_t, g_esp + 4u));
+    g_eax = added ? g_esp - 4u : sorted_records_end(a, (uint32_t)sizeof(KeyedEntry12));
+    guest_return(sizeof(KeyedEntry12));
+}
+
+int arrays_writes_keyed_entry12_add(GuestRange *out, int max)
+{
+    return sorted_records_add_ranges(out, max, g_ecx, (uint32_t)sizeof(KeyedEntry12), guest_arg(0));
+}
+
+/* 0x0008B1E0: the array of 72-byte records. */
+static bool record72_add(SortedRecords *a, const uint32_t *record)
+{
+    return sorted_records_add(a, (uint32_t)sizeof(Record72), record);
+}
+
+/* thiscall, (the record, 18 words by value); ret 72. eax as for the 12-byte one. */
+void arrays_glue_record72_add(void)
+{
+    SortedRecords *a = GUEST(SortedRecords, g_ecx);
+    bool added = record72_add(a, GUEST(const uint32_t, g_esp + 4u));
+    g_eax = added ? g_esp - 4u : sorted_records_end(a, (uint32_t)sizeof(Record72));
+    guest_return(sizeof(Record72));
+}
+
+int arrays_writes_record72_add(GuestRange *out, int max)
+{
+    return sorted_records_add_ranges(out, max, g_ecx, (uint32_t)sizeof(Record72), guest_arg(0));
+}
+
+/* 0x0008AEF0: insert a 72-byte record at a place its caller has found, and store the place
+ * through `result_va`. Returns result_va. */
+static uint32_t record72_insert(SortedRecords *a, uint32_t result_va, uint32_t place, const uint32_t *record)
+{
+    sorted_records_insert_at(a, (uint32_t)sizeof(Record72), place, record);
+    *GUEST(uint32_t, result_va) = place;
+    return result_va;
+}
+
+/* thiscall, (result, place, record), all by pointer; ret 12; eax = the result's address */
+void arrays_glue_record72_insert(void)
+{
+    g_eax = record72_insert(GUEST(SortedRecords, g_ecx), guest_arg(0), guest_arg(1),
+                            GUEST(const uint32_t, guest_arg(2)));
+    guest_return(12);
+}
+
+/* the count, the records from the place to the new end, and the result */
+int arrays_writes_record72_insert(GuestRange *out, int max)
+{
+    const uint32_t bytes = (uint32_t)sizeof(Record72), place = guest_arg(1);
+    const uint32_t end = sorted_records_end(GUEST(const SortedRecords, g_ecx), bytes);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SortedRecords, count), sizeof(int32_t));
+    n = add_write_range(out, max, n, place, end - place + bytes);
+    return add_write_range(out, max, n, guest_arg(0), sizeof(uint32_t));
 }

@@ -25,6 +25,7 @@
 #include "types/node_classes.h"
 #include "types/global_objects.h"
 #include "types/classes.h"
+#include "types/heap.h"
 
 
 /* 0x000A6F70: initialise a 20-byte record: the three default words at
@@ -1137,6 +1138,33 @@ void classes_glue_construct_23417c(void)
     guest_return(0);
 }
 
+/* 0x000E7830: its destructor: free the block it owns, if any, forget it, and become the
+ * base class (vtable 0x0023407C). Returns what the free left, or the null pointer. */
+static uint32_t destroy_23417c(Class23417C *d)
+{
+    uint32_t block = d->field_0x08, result = 0;
+    d->vtable = VTABLE_23417C;
+    if (block)
+        result = game_free(block);
+    d->field_0x08 = 0;
+    d->field_0x0C = 0;
+    d->vtable = VTABLE_23407C;
+    return result;
+}
+
+/* thiscall; plain ret */
+void classes_glue_destroy_23417c(void)
+{
+    g_eax = destroy_23417c(GUEST(Class23417C, g_ecx));
+    guest_return(0);
+}
+
+int classes_writes_destroy_23417c(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)offsetof(Class23417C, unknown_0x10));
+    return memory_free_writes(out, max, n, GUEST(const Class23417C, g_ecx)->field_0x08);
+}
+
 /* 0x0004C0B0: constructor: a vector from the defaults at 0x00278BEC, then
  * three rows {value, 0, 0, 0, 0, 1.0}. */
 typedef struct { uint32_t value; uint32_t zero[4]; float one; } ValueRow;
@@ -1663,6 +1691,59 @@ int classes_writes_construct_237b20(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, sizeof(Object237B20));
 }
 
+/* 0x00136C40: construct the class with the vtable at 0x00238180, derived from the one above
+ * (0x00132350, given the number 6): a block of 200 bytes, its use count zeroed, and a flag
+ * from the argument. The block is not cleared, and is null when the allocation fails. */
+#define VTABLE_238180 0x00238180u
+#define CLASS_237B20_CONSTRUCT_VA 0x00132350u
+enum { CLASS_238180_BASE_ARGUMENT = 6, CLASS_238180_BLOCK_BYTES = 200 };
+
+typedef struct {
+    Object237B20 base;
+    uint32_t block;              /* +0x88  owned: the destructor frees it */
+    uint32_t used;               /* +0x8C  entries in use */
+    uint32_t unknown_0x90;       /* +0x90  0 */
+    uint8_t  flag_0x94;          /* +0x94 */
+    uint8_t  unknown_0x95[3];
+} Class238180;
+_Static_assert(offsetof(Class238180, block) == 0x88, "Class238180 layout");
+_Static_assert(offsetof(Class238180, flag_0x94) == 0x94, "Class238180 layout");
+_Static_assert(sizeof(Class238180) == 0x98, "Class238180 size");
+
+static void construct_238180(uint32_t self, uint8_t flag)
+{
+    Class238180 *o = GUEST(Class238180, self);
+    const uint32_t base_argument = CLASS_238180_BASE_ARGUMENT;
+    const uint32_t block_bytes = CLASS_238180_BLOCK_BYTES;
+
+    guest_thiscall(CLASS_237B20_CONSTRUCT_VA, self, 1, &base_argument);
+    o->base.vtable = VTABLE_238180;
+    o->unknown_0x90 = 0;
+    o->flag_0x94 = flag;
+    /* the base constructor leaves zero where `this` goes; the allocator does not read it */
+    o->block = guest_thiscall(HEAP_ALLOC_16_VA, 0, 1, &block_bytes);
+    o->used = 0;
+}
+
+/* thiscall, one argument (its low byte is the flag); the object is the result; the original
+ * saves one register, so its calls run one word further down the stack */
+void classes_glue_construct_238180(void)
+{
+    uint32_t self = g_ecx, entry = g_esp;
+    uint8_t flag = (uint8_t)guest_arg(0);
+    g_esp = entry - 4u;
+    construct_238180(self, flag);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+int classes_writes_construct_238180(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(Class238180));
+    return memory_alloc_16_writes(out, max, n, CLASS_238180_BLOCK_BYTES);
+}
+
 /* 0x000C6FD0: the same initialisation as 0x000C36D0, returning the object. */
 void classes_glue_init_c36d0_returning_self(void)
 {
@@ -1670,6 +1751,38 @@ void classes_glue_init_c36d0_returning_self(void)
     init_c36d0(GUEST(InitC36D0, self));
     g_eax = self;
     guest_return(0);
+}
+
+/* 0x00185290: the same initialisation, then the object's transform at +0x20 set to the
+ * identity: three rows of four with ones on the diagonal, and a zero translation row. */
+typedef struct {
+    InitC36D0 base;              /* +0x00 */
+    uint8_t   unknown_0x18[8];
+    float     rows[4][4];        /* +0x20  rows 0-2 the rotation, row 3 the translation */
+} InitWithTransform;
+_Static_assert(offsetof(InitWithTransform, rows) == 0x20, "InitWithTransform layout");
+_Static_assert(sizeof(InitWithTransform) == 0x60, "InitWithTransform layout");
+
+static void init_with_transform(InitWithTransform *o)
+{
+    init_c36d0(&o->base);
+    for (int row = 0; row < 4; row++)
+        for (int col = 0; col < 4; col++)
+            o->rows[row][col] = (row == col && row < 3) ? 1.0f : 0.0f;
+}
+
+/* thiscall, no arguments; eax = this */
+void classes_glue_init_with_transform(void)
+{
+    uint32_t self = g_ecx;
+    init_with_transform(GUEST(InitWithTransform, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_init_with_transform(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(InitWithTransform));
 }
 
 /* 0x000E4F90: constructor of a record with a name hash and two limits: the id is -1 (none), the name
@@ -1750,6 +1863,65 @@ void classes_glue_init_c3700(void)
 int classes_writes_init_c3700(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(InitC3700));
+}
+
+/* 0x000C00D0: the defaults of the description a rigid body is made from: the 0x000C3700
+ * initialisation, then vectors of zero, the identity rotation (as a quaternion) and an
+ * identity 3x3 matrix, a value of 1.0, and four tuning values (0, 0.05, 0.5, 0.4) whose
+ * meaning is not confirmed. Returns the object. */
+typedef struct {
+    InitC3700 base;              /* +0x00 */
+    uint8_t   unknown_0x1C[4];
+    float     position[4];       /* +0x20  0 */
+    float     rotation[4];       /* +0x30  0, 0, 0, 1 */
+    float     vectors_0x40[2][4];/* +0x40  0 */
+    float     matrix[3][4];      /* +0x60  identity */
+    float     vector_0x90[4];    /* +0x90  0 */
+    float     unknown_0xA0;      /* 1.0 */
+    float     unknown_0xA4;      /* 0.0 */
+    float     unknown_0xA8;      /* 0.05 */
+    float     unknown_0xAC;      /* 0.5 */
+    float     unknown_0xB0;      /* 0.4 */
+    uint8_t   kind_0xB4;         /* 1 */
+    uint8_t   kind_0xB5;         /* 2 */
+} BodyDescription;
+_Static_assert(offsetof(BodyDescription, position) == 0x20, "BodyDescription layout");
+_Static_assert(offsetof(BodyDescription, matrix) == 0x60, "BodyDescription layout");
+_Static_assert(offsetof(BodyDescription, unknown_0xA0) == 0xA0, "BodyDescription layout");
+_Static_assert(offsetof(BodyDescription, kind_0xB5) == 0xB5, "BodyDescription layout");
+
+static void body_description_init(BodyDescription *b)
+{
+    init_c3700(&b->base);
+    memset(b->position, 0, sizeof b->position);
+    memset(b->rotation, 0, sizeof b->rotation);
+    b->rotation[3] = 1.0f;
+    memset(b->vectors_0x40, 0, sizeof b->vectors_0x40);
+    memset(b->matrix, 0, sizeof b->matrix);
+    for (int i = 0; i < 3; i++)
+        b->matrix[i][i] = 1.0f;
+    memset(b->vector_0x90, 0, sizeof b->vector_0x90);
+    b->unknown_0xA0 = 1.0f;
+    b->unknown_0xA4 = 0.0f;
+    b->unknown_0xA8 = 0.05f;
+    b->unknown_0xAC = 0.5f;
+    b->unknown_0xB0 = 0.4f;
+    b->kind_0xB4 = 1;
+    b->kind_0xB5 = 2;
+}
+
+/* thiscall, no arguments; eax = this */
+void classes_glue_body_description_init(void)
+{
+    const uint32_t self = g_ecx;
+    body_description_init(GUEST(BodyDescription, self));
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_body_description_init(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(BodyDescription));
 }
 
 /* 0x000CFE10: initialise a small object: its vtable, the word at +0x44 and the dword at +0x3C
@@ -1964,6 +2136,386 @@ void classes_glue_record_0110_init(void)
 int classes_writes_record_0110_init(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(Record0110));
+}
+
+/* ---------------------------------------- allocate and construct one object
+ *
+ * Each of these takes a block for one object from the game's allocator and constructs the
+ * object in it, or returns null when there is no memory. All but 0x000E5950 are the create
+ * functions the title registers under a class's name hash (0x000E3590), which is how an
+ * object is made from a name in the data. The allocator does not read `this`; whatever the
+ * caller had there is handed on (`passing`). */
+static uint32_t object_allocate(uint32_t passing, uint32_t size)
+{
+    return guest_thiscall(HEAP_ALLOC_16_VA, passing, 1, &size);
+}
+
+/* 0x000E5950: a new record in its initial state (0x000E0110). */
+#define RECORD_0110_INIT_VA 0x000E0110u
+
+static uint32_t record_0110_create(uint32_t passing)
+{
+    uint32_t record = object_allocate(passing, (uint32_t)sizeof(Record0110));
+    return record ? guest_thiscall(RECORD_0110_INIT_VA, record, 0, NULL) : 0;
+}
+
+/* no arguments; the record or null is the result */
+void classes_glue_record_0110_create(void)
+{
+    g_eax = record_0110_create(g_ecx);
+    guest_return(0);
+}
+
+int classes_writes_record_0110_create(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, (uint32_t)sizeof(Record0110));
+}
+
+/* 0x000E32E0: a new object of the class with the vtable at 0x00234308 (constructor
+ * 0x000E2300, objects.c). Its last 12 bytes are left as the block had them. */
+#define CLASS_234308_CONSTRUCT_VA 0x000E2300u
+enum { CLASS_234308_BYTES = 0xF0 };
+
+static uint32_t class_234308_create(uint32_t passing)
+{
+    uint32_t object = object_allocate(passing, CLASS_234308_BYTES);
+    return object ? guest_thiscall(CLASS_234308_CONSTRUCT_VA, object, 0, NULL) : 0;
+}
+
+/* no arguments; the object or null is the result */
+void classes_glue_class_234308_create(void)
+{
+    g_eax = class_234308_create(g_ecx);
+    guest_return(0);
+}
+
+int classes_writes_class_234308_create(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, CLASS_234308_BYTES);
+}
+
+/* 0x000E0C60: a new object of the class with the vtable at 0x0023408C, which adds
+ * nothing to its base (constructor 0x000E7AC0) but the vtable. */
+#define VTABLE_23408C 0x0023408Cu
+#define CLASS_2348F0_CONSTRUCT_VA 0x000E7AC0u
+
+static uint32_t class_23408c_create(uint32_t passing)
+{
+    uint32_t object = object_allocate(passing, (uint32_t)sizeof(Class2348F0));
+    if (!object)
+        return 0;
+    guest_thiscall(CLASS_2348F0_CONSTRUCT_VA, object, 0, NULL);
+    GUEST(Class2348F0, object)->vtable = VTABLE_23408C;
+    return object;
+}
+
+/* no arguments; the object or null is the result; one register saved before the calls */
+void classes_glue_class_23408c_create(void)
+{
+    uint32_t passing = g_ecx, entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = class_23408c_create(passing);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int classes_writes_class_23408c_create(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, (uint32_t)sizeof(Class2348F0));
+}
+
+/* 0x000E95D0: a new object of the class with the vtable at 0x00234B8C: the same base
+ * (0x000E7AC0) and two more zeros. */
+#define VTABLE_234B8C 0x00234B8Cu
+
+typedef struct {
+    Class2348F0 base;
+    uint32_t field_0x28;         /* +0x28 */
+    uint32_t field_0x2C;         /* +0x2C */
+} Class234B8C;
+_Static_assert(offsetof(Class234B8C, field_0x28) == 0x28, "Class234B8C layout");
+_Static_assert(sizeof(Class234B8C) == 0x30, "Class234B8C size");
+
+static uint32_t class_234b8c_create(uint32_t passing)
+{
+    uint32_t object = object_allocate(passing, (uint32_t)sizeof(Class234B8C));
+    if (!object)
+        return 0;
+    Class234B8C *o = GUEST(Class234B8C, object);
+    guest_thiscall(CLASS_2348F0_CONSTRUCT_VA, object, 0, NULL);
+    o->base.vtable = VTABLE_234B8C;
+    o->field_0x28 = 0;
+    o->field_0x2C = 0;
+    return object;
+}
+
+/* no arguments; the object or null is the result; one register saved before the calls */
+void classes_glue_class_234b8c_create(void)
+{
+    uint32_t passing = g_ecx, entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = class_234b8c_create(passing);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int classes_writes_class_234b8c_create(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, (uint32_t)sizeof(Class234B8C));
+}
+
+/* 0x000E0CF0: a new object of the class with vtables 0x002340C8 and 0x002340C0 (its
+ * second base, at +0x1C), derived from the 0x00234ABC class (constructor 0x000E8600).
+ * Everything past the base, 0x4C bytes, is left as the block had it. */
+#define VTABLE_2340C8 0x002340C8u
+#define VTABLE_2340C0 0x002340C0u
+#define CLASS_234ABC_CONSTRUCT_VA 0x000E8600u
+enum { CLASS_2340C8_BYTES = 0x78 };
+
+static uint32_t class_2340c8_create(uint32_t passing)
+{
+    uint32_t object = object_allocate(passing, CLASS_2340C8_BYTES);
+    if (!object)
+        return 0;
+    Class234ABC *o = GUEST(Class234ABC, object);
+    guest_thiscall(CLASS_234ABC_CONSTRUCT_VA, object, 0, NULL);
+    o->vtable = VTABLE_2340C8;
+    o->vtable_1c = VTABLE_2340C0;
+    return object;
+}
+
+/* no arguments; the object or null is the result; one register saved before the calls */
+void classes_glue_class_2340c8_create(void)
+{
+    uint32_t passing = g_ecx, entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = class_2340c8_create(passing);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int classes_writes_class_2340c8_create(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, CLASS_2340C8_BYTES);
+}
+
+/* What the three classes below start with, their constructors being inlined: a vtable,
+ * three zeros, a number that differs per class and a zero word. */
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t zero[3];            /* +0x04 */
+    uint32_t class_number;       /* +0x10 */
+    uint32_t unknown_0x14;
+    uint16_t field_0x18;         /* +0x18 */
+    uint16_t unknown_0x1A;
+} NumberedClassBase;
+_Static_assert(offsetof(NumberedClassBase, class_number) == 0x10, "NumberedClassBase layout");
+_Static_assert(offsetof(NumberedClassBase, field_0x18) == 0x18, "NumberedClassBase layout");
+_Static_assert(sizeof(NumberedClassBase) == 0x1C, "NumberedClassBase size");
+
+static void numbered_base_init(NumberedClassBase *b, uint32_t vtable, uint32_t class_number)
+{
+    b->vtable = vtable;
+    memset(b->zero, 0, sizeof b->zero);
+    b->class_number = class_number;
+    b->field_0x18 = 0;
+}
+
+/* 0x000E1240: a new object of the class with vtables 0x002341E4 and 0x002341DC (its
+ * second base, at +0x1C): number 12 and two more zeros. */
+#define VTABLE_2341E4 0x002341E4u
+#define VTABLE_2341DC 0x002341DCu
+enum { CLASS_2341E4_NUMBER = 12 };
+
+typedef struct {
+    NumberedClassBase base;
+    uint32_t second_vtable;      /* +0x1C */
+    uint32_t unknown_0x20;
+    uint32_t field_0x24;         /* +0x24 */
+    uint32_t field_0x28;         /* +0x28 */
+    uint8_t  unknown_0x2C[0x10];
+} Class2341E4;
+_Static_assert(offsetof(Class2341E4, second_vtable) == 0x1C, "Class2341E4 layout");
+_Static_assert(offsetof(Class2341E4, field_0x24) == 0x24, "Class2341E4 layout");
+_Static_assert(sizeof(Class2341E4) == 0x3C, "Class2341E4 size");
+
+static uint32_t class_2341e4_create(uint32_t passing)
+{
+    uint32_t object = object_allocate(passing, (uint32_t)sizeof(Class2341E4));
+    if (!object)
+        return 0;
+    Class2341E4 *o = GUEST(Class2341E4, object);
+    numbered_base_init(&o->base, VTABLE_2341E4, CLASS_2341E4_NUMBER);
+    o->second_vtable = VTABLE_2341DC;
+    o->field_0x24 = 0;
+    o->field_0x28 = 0;
+    return object;
+}
+
+/* no arguments; the object or null is the result */
+void classes_glue_class_2341e4_create(void)
+{
+    g_eax = class_2341e4_create(g_ecx);
+    guest_return(0);
+}
+
+int classes_writes_class_2341e4_create(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, (uint32_t)sizeof(Class2341E4));
+}
+
+/* 0x000E1290: a new object of the class with vtables 0x00234220 and 0x00234218 (its
+ * second base, at +0x1C): number 1, and the last 16 bytes left as the block had them. */
+#define VTABLE_234220 0x00234220u
+#define VTABLE_234218 0x00234218u
+enum { CLASS_234220_NUMBER = 1 };
+
+typedef struct {
+    NumberedClassBase base;
+    uint32_t second_vtable;      /* +0x1C */
+    uint8_t  unknown_0x20[0x10];
+} Class234220;
+_Static_assert(offsetof(Class234220, second_vtable) == 0x1C, "Class234220 layout");
+_Static_assert(sizeof(Class234220) == 0x30, "Class234220 size");
+
+static uint32_t class_234220_create(uint32_t passing)
+{
+    uint32_t object = object_allocate(passing, (uint32_t)sizeof(Class234220));
+    if (!object)
+        return 0;
+    Class234220 *o = GUEST(Class234220, object);
+    numbered_base_init(&o->base, VTABLE_234220, CLASS_234220_NUMBER);
+    o->second_vtable = VTABLE_234218;
+    return object;
+}
+
+/* no arguments; the object or null is the result */
+void classes_glue_class_234220_create(void)
+{
+    g_eax = class_234220_create(g_ecx);
+    guest_return(0);
+}
+
+int classes_writes_class_234220_create(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, (uint32_t)sizeof(Class234220));
+}
+
+/* 0x000E9740: a new object of the class with the vtable at 0x00234CBC: number 10 and
+ * two more zeros. */
+#define VTABLE_234CBC 0x00234CBCu
+enum { CLASS_234CBC_NUMBER = 10 };
+
+typedef struct {
+    NumberedClassBase base;
+    uint32_t field_0x1C;         /* +0x1C */
+    uint32_t field_0x20;         /* +0x20 */
+    uint32_t unknown_0x24;
+} Class234CBC;
+_Static_assert(offsetof(Class234CBC, field_0x1C) == 0x1C, "Class234CBC layout");
+_Static_assert(sizeof(Class234CBC) == 0x28, "Class234CBC size");
+
+static uint32_t class_234cbc_create(uint32_t passing)
+{
+    uint32_t object = object_allocate(passing, (uint32_t)sizeof(Class234CBC));
+    if (!object)
+        return 0;
+    Class234CBC *o = GUEST(Class234CBC, object);
+    numbered_base_init(&o->base, VTABLE_234CBC, CLASS_234CBC_NUMBER);
+    o->field_0x1C = 0;
+    o->field_0x20 = 0;
+    return object;
+}
+
+/* no arguments; the object or null is the result */
+void classes_glue_class_234cbc_create(void)
+{
+    g_eax = class_234cbc_create(g_ecx);
+    guest_return(0);
+}
+
+int classes_writes_class_234cbc_create(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, (uint32_t)sizeof(Class234CBC));
+}
+
+/* 0x000E96F0: a new object of the class with vtables 0x00234C8C and 0x00234C84 (its
+ * second base, at +0x1C): number 7, bit 7 of the word at +0x18 set, and two more zeros.
+ * The rest is left as the block had it. */
+#define VTABLE_234C8C 0x00234C8Cu
+#define VTABLE_234C84 0x00234C84u
+enum { CLASS_234C8C_NUMBER = 7, CLASS_234C8C_FLAG = 0x80 };
+
+typedef struct {
+    NumberedClassBase base;
+    uint32_t second_vtable;      /* +0x1C */
+    uint8_t  unknown_0x20[0x18];
+    uint32_t field_0x38;         /* +0x38 */
+    uint8_t  unknown_0x3C[0x10];
+    uint32_t field_0x4C;         /* +0x4C */
+    uint8_t  unknown_0x50[0x0C];
+} Class234C8C;
+_Static_assert(offsetof(Class234C8C, field_0x38) == 0x38, "Class234C8C layout");
+_Static_assert(offsetof(Class234C8C, field_0x4C) == 0x4C, "Class234C8C layout");
+_Static_assert(sizeof(Class234C8C) == 0x5C, "Class234C8C size");
+
+static uint32_t class_234c8c_create(uint32_t passing)
+{
+    uint32_t object = object_allocate(passing, (uint32_t)sizeof(Class234C8C));
+    if (!object)
+        return 0;
+    Class234C8C *o = GUEST(Class234C8C, object);
+    numbered_base_init(&o->base, VTABLE_234C8C, CLASS_234C8C_NUMBER);
+    o->base.field_0x18 |= CLASS_234C8C_FLAG;
+    o->second_vtable = VTABLE_234C84;
+    o->field_0x38 = 0;
+    o->field_0x4C = 0;
+    return object;
+}
+
+/* no arguments; the object or null is the result */
+void classes_glue_class_234c8c_create(void)
+{
+    g_eax = class_234c8c_create(g_ecx);
+    guest_return(0);
+}
+
+int classes_writes_class_234c8c_create(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, (uint32_t)sizeof(Class234C8C));
+}
+
+/* 0x001A2C50: a new object of the class with the vtable at 0x002400A4 for this owner: the
+ * base constructor (0x001A4210, small.c) keeps the owner and sets four scales, and the
+ * class adds nothing but the vtable. */
+#define VTABLE_2400A4 0x002400A4u
+#define CLASS_240120_CONSTRUCT_VA 0x001A4210u
+enum { CLASS_2400A4_BYTES = 0x18 };
+
+static uint32_t class_2400a4_create(uint32_t owner)
+{
+    uint32_t object = object_allocate(owner, CLASS_2400A4_BYTES);
+    if (!object)
+        return 0;
+    guest_thiscall(CLASS_240120_CONSTRUCT_VA, object, 1, &owner);
+    *GUEST(uint32_t, object) = VTABLE_2400A4;
+    return object;
+}
+
+/* thiscall on the owner, no arguments; the object or null is the result; two registers
+ * saved before the calls */
+void classes_glue_class_2400a4_create(void)
+{
+    uint32_t owner = g_ecx, entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = class_2400a4_create(owner);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int classes_writes_class_2400a4_create(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, CLASS_2400A4_BYTES);
 }
 
 /* 0x000C4B20: initialise an object with one argument (stored at +0x20): its vtables, zeroed and
@@ -2487,6 +3039,567 @@ void classes_glue_construct_22803c(void)
     guest_return(4);
 }
 
+/* ---------------------------------------------------------------- the states built on the 0x00226E60 base */
+
+/* The routines at 0x0001F010 and 0x0001FCD0 fill an owner's table of state objects: each
+ * allocates one, constructs it with the owner and files it under a 32-bit id. The
+ * constructors below are the ones that only fill the object in. All build the
+ * 0x00226E60 base (construct_226e60) or the 0x0022803C class on top of it
+ * (construct_22803c), then put their own vtable in place and set their own fields. */
+static void construct_state_226e60(Class226E60 *d, uint32_t self, uint32_t owner, uint32_t vtable)
+{
+    construct_226e60(d, self, owner);
+    d->vtable = vtable;
+}
+
+/* 0x000206E0: the state with the vtable at 0x002274B4; sets no fields of its own. */
+#define VTABLE_2274B4 0x002274B4u
+
+static void construct_2274b4(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_2274B4);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_2274b4(void)
+{
+    uint32_t self = g_ecx;
+    construct_2274b4(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x0001CA70: the state with the vtable at 0x00227044; sets no fields of its own. */
+#define VTABLE_227044 0x00227044u
+
+static void construct_227044(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_227044);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227044(void)
+{
+    uint32_t self = g_ecx;
+    construct_227044(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x0001D180: the state with the vtable at 0x002271C0, on the 0x0022803C class; no fields of its own. */
+#define VTABLE_2271C0 0x002271C0u
+
+static void construct_2271c0(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_22803c(d, self, owner);
+    d->vtable = VTABLE_2271C0;
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_2271c0(void)
+{
+    uint32_t self = g_ecx;
+    construct_2271c0(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x0001D740: the state with the vtable at 0x00227268; sets no fields of its own. */
+#define VTABLE_227268 0x00227268u
+
+static void construct_227268(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_227268);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227268(void)
+{
+    uint32_t self = g_ecx;
+    construct_227268(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x000213D0: the state with the vtable at 0x002276EC; sets no fields of its own. */
+#define VTABLE_2276EC 0x002276ECu
+
+static void construct_2276ec(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_2276EC);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_2276ec(void)
+{
+    uint32_t self = g_ecx;
+    construct_2276ec(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00021B10: the state with the vtable at 0x00227788; sets no fields of its own. */
+#define VTABLE_227788 0x00227788u
+
+static void construct_227788(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_227788);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227788(void)
+{
+    uint32_t self = g_ecx;
+    construct_227788(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00021BB0: the state with the vtable at 0x002277D4; sets no fields of its own. */
+#define VTABLE_2277D4 0x002277D4u
+
+static void construct_2277d4(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_2277D4);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_2277d4(void)
+{
+    uint32_t self = g_ecx;
+    construct_2277d4(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00021EE0: the state with the vtable at 0x0022786C; sets no fields of its own. */
+#define VTABLE_22786C 0x0022786Cu
+
+static void construct_22786c(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_22786C);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_22786c(void)
+{
+    uint32_t self = g_ecx;
+    construct_22786c(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x000260E0: the state with the vtable at 0x00227AF8; sets no fields of its own. */
+#define VTABLE_227AF8 0x00227AF8u
+
+static void construct_227af8(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_227AF8);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227af8(void)
+{
+    uint32_t self = g_ecx;
+    construct_227af8(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00026920: the state with the vtable at 0x00227BE8; sets no fields of its own. */
+#define VTABLE_227BE8 0x00227BE8u
+
+static void construct_227be8(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_227BE8);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227be8(void)
+{
+    uint32_t self = g_ecx;
+    construct_227be8(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00026F50: the state with the vtable at 0x00227CE8; sets no fields of its own. */
+#define VTABLE_227CE8 0x00227CE8u
+
+static void construct_227ce8(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_227CE8);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227ce8(void)
+{
+    uint32_t self = g_ecx;
+    construct_227ce8(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00027A40: the state with the vtable at 0x00227D38; sets no fields of its own. */
+#define VTABLE_227D38 0x00227D38u
+
+static void construct_227d38(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_227D38);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227d38(void)
+{
+    uint32_t self = g_ecx;
+    construct_227d38(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00028B80: the state with the vtable at 0x00227E98; sets no fields of its own. */
+#define VTABLE_227E98 0x00227E98u
+
+static void construct_227e98(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_227E98);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227e98(void)
+{
+    uint32_t self = g_ecx;
+    construct_227e98(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00028BF0: the state with the vtable at 0x00227EE8; sets no fields of its own. */
+#define VTABLE_227EE8 0x00227EE8u
+
+static void construct_227ee8(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_227EE8);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227ee8(void)
+{
+    uint32_t self = g_ecx;
+    construct_227ee8(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00028D30: the state with the vtable at 0x00227F38; sets no fields of its own. */
+#define VTABLE_227F38 0x00227F38u
+
+static void construct_227f38(Class226E60 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(d, self, owner, VTABLE_227F38);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227f38(void)
+{
+    uint32_t self = g_ecx;
+    construct_227f38(GUEST(Class226E60, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00020970: the state with the vtable at 0x00227648: the base, and a number from the
+ * caller, kept as it is. */
+#define VTABLE_227648 0x00227648u
+
+typedef struct {
+    Class226E60 base;
+    uint8_t  unknown_0x48[0x20];
+    float    unknown_0x68;      /* +0x68  the second argument (one caller passes 5.0) */
+} State227648;
+_Static_assert(offsetof(State227648, unknown_0x68) == 0x68, "State227648 layout");
+
+static void construct_227648(State227648 *d, uint32_t self, uint32_t owner, float value)
+{
+    construct_state_226e60(&d->base, self, owner, VTABLE_227648);
+    d->unknown_0x68 = value;
+}
+
+/* thiscall, two arguments (the owner, a float passed as its bits); eax = this */
+void classes_glue_construct_227648(void)
+{
+    uint32_t self = g_ecx;
+    uint32_t value_bits = guest_arg(1);
+    float value;
+    memcpy(&value, &value_bits, sizeof value);
+    construct_227648(GUEST(State227648, self), self, guest_arg(0), value);
+    g_eax = self;
+    guest_return(8);
+}
+
+int classes_writes_construct_227648(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(State227648));
+}
+
+/* 0x0001D8F0: the state with the vtable at 0x00227308: the base, and two zeros. */
+#define VTABLE_227308 0x00227308u
+
+typedef struct {
+    Class226E60 base;
+    uint32_t unknown_0x48[2];   /* +0x48 */
+} State227308;
+_Static_assert(offsetof(State227308, unknown_0x48) == 0x48, "State227308 layout");
+
+static void construct_227308(State227308 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(&d->base, self, owner, VTABLE_227308);
+    d->unknown_0x48[0] = 0;
+    d->unknown_0x48[1] = 0;
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227308(void)
+{
+    uint32_t self = g_ecx;
+    construct_227308(GUEST(State227308, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int classes_writes_construct_227308(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(State227308));
+}
+
+/* 0x0001B6F0: the state with the vtable at 0x00226EAC: the base, no index yet (-1), and
+ * two zeros. */
+#define VTABLE_226EAC 0x00226EACu
+
+typedef struct {
+    Class226E60 base;
+    uint32_t unknown_0x48;      /* +0x48 */
+    int32_t  index;             /* +0x4C  -1: none */
+    uint32_t unknown_0x50;      /* +0x50 */
+} State226EAC;
+_Static_assert(offsetof(State226EAC, unknown_0x50) == 0x50, "State226EAC layout");
+
+static void construct_226eac(State226EAC *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(&d->base, self, owner, VTABLE_226EAC);
+    d->unknown_0x48 = 0;
+    d->unknown_0x50 = 0;
+    d->index = -1;
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_226eac(void)
+{
+    uint32_t self = g_ecx;
+    construct_226eac(GUEST(State226EAC, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int classes_writes_construct_226eac(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(State226EAC));
+}
+
+/* 0x00021C50: the state with the vtable at 0x00227820: the base, two flags cleared and a
+ * value of 1.0. */
+#define VTABLE_227820 0x00227820u
+
+typedef struct {
+    Class226E60 base;
+    uint8_t  flags_0x48[2];     /* +0x48 */
+    uint8_t  unknown_0x4A[2];
+    float    scale;             /* +0x4C  1.0; entering the state sets it back to 1.0 */
+} StateWithScale;
+_Static_assert(offsetof(StateWithScale, scale) == 0x4C, "StateWithScale layout");
+
+static void clear_flags_and_scale(StateWithScale *d)
+{
+    d->flags_0x48[0] = 0;
+    d->flags_0x48[1] = 0;
+    d->scale = 1.0f;
+}
+
+static void construct_227820(StateWithScale *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(&d->base, self, owner, VTABLE_227820);
+    clear_flags_and_scale(d);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227820(void)
+{
+    uint32_t self = g_ecx;
+    construct_227820(GUEST(StateWithScale, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int classes_writes_state_with_scale(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(StateWithScale));
+}
+
+/* 0x00026BF0: the state with the vtable at 0x00227C34: the same fields as 0x00227820's. */
+#define VTABLE_227C34 0x00227C34u
+
+static void construct_227c34(StateWithScale *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(&d->base, self, owner, VTABLE_227C34);
+    clear_flags_and_scale(d);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227c34(void)
+{
+    uint32_t self = g_ecx;
+    construct_227c34(GUEST(StateWithScale, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00029160: the state with the vtable at 0x00227FE8: the base, a 0x00226F44 object
+ * inside it that takes the vtable at 0x00227FDC, its flag cleared, and the global flag at
+ * 0x0025AB40 cleared too. */
+#define VTABLE_227FE8 0x00227FE8u
+#define VTABLE_227FDC 0x00227FDCu
+#define FLAG_25AB40_VA 0x0025AB40u
+
+typedef struct {
+    Class226E60 base;
+    Class226F44 part;           /* +0x48 */
+    uint8_t  flag_0x5C;         /* +0x5C */
+} State227FE8;
+_Static_assert(offsetof(State227FE8, flag_0x5C) == 0x5C, "State227FE8 layout");
+
+static void construct_227fe8(State227FE8 *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(&d->base, self, owner, VTABLE_227FE8);
+    construct_226f44(&d->part);
+    d->part.vtable = VTABLE_227FDC;
+    d->flag_0x5C = 0;
+    *GUEST(uint8_t, FLAG_25AB40_VA) = 0;
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227fe8(void)
+{
+    uint32_t self = g_ecx;
+    construct_227fe8(GUEST(State227FE8, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int classes_writes_construct_227fe8(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(State227FE8));
+    return add_write_range(out, max, n, FLAG_25AB40_VA, sizeof(uint8_t));
+}
+
+/* 0x0001C5E0: the state with the vtable at 0x00226FF8: the base, no index yet (-1), the
+ * default vector and two zeros. */
+#define VTABLE_226FF8 0x00226FF8u
+
+typedef struct {
+    Class226E60 base;
+    uint32_t unknown_0x48;      /* +0x48 */
+    int32_t  index;             /* +0x4C  -1: none */
+    uint8_t  unknown_0x50[8];
+    uint32_t vector[3];         /* +0x58  the default at 0x00278BEC, copied as bits */
+    uint32_t unknown_0x64;      /* +0x64 */
+} StateWithVector;
+_Static_assert(offsetof(StateWithVector, vector) == 0x58, "StateWithVector layout");
+
+static void set_vector_defaults(StateWithVector *d)
+{
+    const uint32_t *defaults = GUEST(const uint32_t, DEFAULTS_278BEC_VA);
+    d->index = -1;
+    d->unknown_0x48 = 0;
+    for (int i = 0; i < 3; i++)
+        d->vector[i] = defaults[i];
+    d->unknown_0x64 = 0;
+}
+
+static void construct_226ff8(StateWithVector *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(&d->base, self, owner, VTABLE_226FF8);
+    set_vector_defaults(d);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_226ff8(void)
+{
+    uint32_t self = g_ecx;
+    construct_226ff8(GUEST(StateWithVector, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int classes_writes_state_with_vector(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(StateWithVector));
+}
+
+/* 0x0002DD90: the state with the vtable at 0x00228314: the same fields as 0x00226FF8's. */
+#define VTABLE_228314 0x00228314u
+
+static void construct_228314(StateWithVector *d, uint32_t self, uint32_t owner)
+{
+    construct_state_226e60(&d->base, self, owner, VTABLE_228314);
+    set_vector_defaults(d);
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_228314(void)
+{
+    uint32_t self = g_ecx;
+    construct_228314(GUEST(StateWithVector, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00028260: the state with the vtable at 0x00227E38, on the 0x0022803C class: two flags
+ * and three words cleared. */
+#define VTABLE_227E38 0x00227E38u
+
+typedef struct {
+    Class226E60 base;
+    uint8_t  unknown_0x48[4];
+    uint8_t  flag_0x4C;         /* +0x4C */
+    uint32_t unknown_0x50[3];   /* +0x50 */
+    uint8_t  flag_0x5C;         /* +0x5C */
+} State227E38;
+_Static_assert(offsetof(State227E38, flag_0x5C) == 0x5C, "State227E38 layout");
+
+static void construct_227e38(State227E38 *d, uint32_t self, uint32_t owner)
+{
+    construct_22803c(&d->base, self, owner);
+    d->base.vtable = VTABLE_227E38;
+    d->flag_0x4C = 0;
+    for (int i = 0; i < 3; i++)
+        d->unknown_0x50[i] = 0;
+    d->flag_0x5C = 0;
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227e38(void)
+{
+    uint32_t self = g_ecx;
+    construct_227e38(GUEST(State227E38, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int classes_writes_construct_227e38(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(State227E38));
+}
+
 /* 0x000AA6C0: construct self: stamp the vtable, the counts 0x1FE/0x1FE, the
  * 1.0 floats and the two 1 words, the -1 slot at +4, then init_sentinel_pair
  * on the pair at self + 0x4C. thiscall; ret 0; eax = self. */
@@ -2545,6 +3658,149 @@ void classes_glue_construct_sentinel(void)
 int classes_writes_construct_sentinel(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, 0x54u);
+}
+
+/* 0x000AA720: construct an object of the class with the vtable at 0x0022AF08, whose base
+ * is the class above: the base's constructor, then the vtable. Returns the object. */
+#define CONSTRUCT_SENTINEL_VA 0x000AA6C0u
+#define VTABLE_22AF08 0x0022AF08u
+
+static uint32_t construct_22af08(uint32_t self)
+{
+    guest_thiscall(CONSTRUCT_SENTINEL_VA, self, 0, NULL);
+    GUEST(ConstructedAA6C0, self)->vtable_0x00 = VTABLE_22AF08;
+    return self;
+}
+
+/* thiscall, no arguments; one saved register below the call; eax = the object. Writes
+ * what the base's constructor does. */
+void classes_glue_construct_22af08(void)
+{
+    uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = construct_22af08(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00114750: an empty 0x1C-byte record, as it goes into the array 0x0010C6D0 keeps: all
+ * zero but the word at +0x0C, which starts at 1. Returns the record. */
+typedef struct {
+    uint32_t flags;              /* +0x00  bit 0: in use */
+    uint32_t zero_0x04[2];
+    uint32_t one_0x0C;           /* +0x0C */
+    uint32_t zero_0x10[3];
+} Record114750;
+_Static_assert(offsetof(Record114750, one_0x0C) == 0x0C, "Record114750 layout");
+_Static_assert(sizeof(Record114750) == 0x1C, "Record114750 layout");
+
+static void record_114750_init(Record114750 *r)
+{
+    memset(r, 0, sizeof *r);
+    r->one_0x0C = 1;
+}
+
+/* thiscall, no arguments; eax = the record */
+void classes_glue_record_114750_init(void)
+{
+    record_114750_init(GUEST(Record114750, g_ecx));
+    g_eax = g_ecx;
+    guest_return(0);
+}
+
+int classes_writes_record_114750_init(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Record114750));
+}
+
+/* 0x0001D3D0: the state with the vtable at 0x00227218 on the 0x00226E60 base: a value of
+ * 6.25, two copies of the default vector (0x00278BEC) and two zeros. */
+#define VTABLE_227218 0x00227218u
+
+typedef struct {
+    Class226E60 base;
+    uint32_t unknown_0x48;      /* +0x48  0 */
+    float    unknown_0x4C;      /* +0x4C  6.25 */
+    uint32_t vector_a[3];       /* +0x50  the default, copied as bits */
+    uint32_t vector_b[3];       /* +0x5C  the same */
+    uint32_t unknown_0x68;      /* +0x68  0 */
+} State227218;
+_Static_assert(offsetof(State227218, unknown_0x48) == 0x48, "State227218 layout");
+_Static_assert(offsetof(State227218, vector_b) == 0x5C, "State227218 layout");
+_Static_assert(offsetof(State227218, unknown_0x68) == 0x68, "State227218 layout");
+
+static void construct_227218(State227218 *d, uint32_t self, uint32_t owner)
+{
+    const uint32_t *defaults = GUEST(const uint32_t, DEFAULTS_278BEC_VA);
+    construct_226e60(&d->base, self, owner);
+    d->base.vtable = VTABLE_227218;
+    d->unknown_0x4C = 6.25f;
+    d->unknown_0x48 = 0;
+    for (int i = 0; i < 3; i++) {
+        d->vector_a[i] = defaults[i];
+        d->vector_b[i] = defaults[i];
+    }
+    d->unknown_0x68 = 0;
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227218(void)
+{
+    const uint32_t self = g_ecx;
+    construct_227218(GUEST(State227218, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int classes_writes_construct_227218(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(State227218));
+}
+
+/* 0x00026800: the state with the vtable at 0x00227B4C on the 0x00226E60 base: a 0x00226F44
+ * object inside it that takes the vtable at 0x00227B44, a range of 1.0 to 5.0, and a first
+ * value drawn at random from that range (the generator at 0x00278A58). */
+#define VTABLE_227B4C 0x00227B4Cu
+#define VTABLE_227B44 0x00227B44u
+#define STATE_227B4C_RNG_VA 0x00278A58u
+#define RNG_IN_RANGE_FLOAT_VA 0x000D4300u
+
+typedef struct {
+    Class226E60 base;
+    Class226F44 part;           /* +0x48 */
+    float    range[2];          /* +0x5C  lowest, highest */
+    float    drawn;             /* +0x64  low + unit * (high - low) */
+} State227B4C;
+_Static_assert(offsetof(State227B4C, part) == 0x48, "State227B4C layout");
+_Static_assert(offsetof(State227B4C, range) == 0x5C, "State227B4C layout");
+_Static_assert(offsetof(State227B4C, drawn) == 0x64, "State227B4C layout");
+
+static void construct_227b4c(State227B4C *d, uint32_t self, uint32_t owner)
+{
+    const uint32_t range_arg[1] = { self + (uint32_t)offsetof(State227B4C, range) };
+    construct_226e60(&d->base, self, owner);
+    construct_226f44(&d->part);
+    d->base.vtable = VTABLE_227B4C;
+    d->part.vtable = VTABLE_227B44;
+    d->range[0] = 1.0f;
+    d->range[1] = 5.0f;
+    guest_thiscall(RNG_IN_RANGE_FLOAT_VA, STATE_227B4C_RNG_VA, 1, range_arg);
+    d->drawn = (float)guest_pop_st0();
+}
+
+/* thiscall, one argument (the owner); eax = this */
+void classes_glue_construct_227b4c(void)
+{
+    const uint32_t self = g_ecx;
+    construct_227b4c(GUEST(State227B4C, self), self, guest_arg(0));
+    g_eax = self;
+    guest_return(4);
+}
+
+int classes_writes_construct_227b4c(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(State227B4C));
+    return add_write_range(out, max, n, STATE_227B4C_RNG_VA, sizeof(uint32_t));   /* the draw */
 }
 
 /* 0x000D9F50: construct an object of the class with the vtable at 0x00233980:
@@ -2667,6 +3923,136 @@ int classes_writes_construct_named_object(GuestRange *out, int max)
     return add_write_range(out, max, n, rec_va, sizeof(ListRec_9510));
 }
 
+/* 0x000D9A30: set up the "callstack" object: clear the word at 0x0027D518, then construct
+ * the object in the storage the pointer at 0x00250AFC names: a named object
+ * (construct_named_object, which also puts it on the global list) with its own vtable.
+ * Without storage only the word is cleared. Returns the object. */
+#define CALLSTACK_WORD_VA 0x0027D518u
+#define CALLSTACK_HOLDER_VA 0x00250AFCu
+#define CALLSTACK_NAME_VA 0x00233904u              /* "callstack" */
+#define CONSTRUCT_NAMED_OBJECT_VA 0x000D9510u
+#define VTABLE_23508C 0x0023508Cu
+
+static uint32_t construct_callstack_object(void)
+{
+    const uint32_t object = GUEST_U32(CALLSTACK_HOLDER_VA);
+    const uint32_t name = CALLSTACK_NAME_VA;
+    GUEST_U32(CALLSTACK_WORD_VA) = 0;
+    if (object) {
+        guest_thiscall(CONSTRUCT_NAMED_OBJECT_VA, object, 1, &name);
+        GUEST(NamedObj_9510, object)->vtable = VTABLE_23508C;
+    }
+    return object;
+}
+
+/* no arguments; one saved register below the call. eax ends as the object (the
+ * constructor's result), and is the caller's own when there is none. */
+void classes_glue_construct_callstack_object(void)
+{
+    uint32_t entry = g_esp, eax = g_eax, object;
+    g_esp = entry - 4u;
+    object = construct_callstack_object();
+    g_eax = object ? object : eax;
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the word; the object, and the global list it joins (as construct_named_object declares) */
+int classes_writes_construct_callstack_object(GuestRange *out, int max)
+{
+    const uint32_t object = GUEST_U32(CALLSTACK_HOLDER_VA);
+    const uint32_t record = GUEST_U32(LIST_BASE_9510_VA) + object;
+    int n = add_write_range(out, max, 0, CALLSTACK_WORD_VA, sizeof(uint32_t));
+    if (!object)
+        return n;
+    n = add_write_range(out, max, n, object, sizeof(NamedObj_9510));
+    n = add_write_range(out, max, n, LIST_TAIL_9510_VA, sizeof(uint32_t));
+    n = add_write_range(out, max, n, LIST_COUNT_9510_VA, sizeof(uint32_t));
+    n = add_write_range(out, max, n, GUEST_U32(LIST_TAIL_9510_VA), sizeof(uint32_t));
+    return record ? add_write_range(out, max, n, record, sizeof(ListRec_9510)) : n;
+}
+
+/* 0x000D7540: construct the game's one error-handling object in the memory *0x00250A5C
+ * points at: a named object ("error", 0x000D9510) with the vtable at 0x00233678, a count
+ * of 3 and a cleared 0x14-byte buffer. Its handler (+0x44) is cleared, then set by the
+ * registration at 0x000D9400. Does nothing when the pointer is null. Returns the buffer's
+ * address, or 0 when there is no object. */
+#define ERROR_OBJECT_HOLDER_VA 0x00250A5Cu
+#define ERROR_OBJECT_NAME_VA   0x00233680u   /* "error" */
+#define VTABLE_233678          0x00233678u
+#define CONSTRUCT_NAMED_OBJECT_VA 0x000D9510u
+#define ERROR_HANDLER_REGISTER_VA 0x000D9400u
+enum { ERROR_BUFFER_SIZE = 0x14 };
+
+typedef struct {
+    NamedObj_9510 base;          /* +0x00 */
+    uint32_t unknown_0x24;       /* +0x24  0 */
+    uint32_t unknown_0x28;       /* +0x28  0 */
+    uint32_t count_0x2C;         /* +0x2C  3 */
+    uint8_t  buffer[ERROR_BUFFER_SIZE];   /* +0x30 */
+    uint32_t handler;            /* +0x44 */
+    uint8_t  registration[];     /* +0x48  the object handed to the registration */
+} ErrorObject;
+_Static_assert(offsetof(ErrorObject, unknown_0x24) == 0x24, "ErrorObject layout");
+_Static_assert(offsetof(ErrorObject, buffer) == 0x30, "ErrorObject layout");
+_Static_assert(offsetof(ErrorObject, handler) == 0x44, "ErrorObject layout");
+_Static_assert(offsetof(ErrorObject, registration) == 0x48, "ErrorObject layout");
+
+static uint32_t error_object_construct(void)
+{
+    const uint32_t self = GUEST_U32(ERROR_OBJECT_HOLDER_VA);
+    const uint32_t name[1] = { ERROR_OBJECT_NAME_VA }, size[1] = { ERROR_BUFFER_SIZE };
+    ErrorObject *o = GUEST(ErrorObject, self);
+
+    if (!self)
+        return 0;
+    guest_thiscall(CONSTRUCT_NAMED_OBJECT_VA, self, 1, name);
+    o->base.vtable = VTABLE_233678;
+    o->unknown_0x24 = 0;
+    o->unknown_0x28 = 0;
+    o->count_0x2C = 3;
+    o->handler = 0;
+    guest_thiscall(ERROR_HANDLER_REGISTER_VA, self + (uint32_t)offsetof(ErrorObject, registration), 0, NULL);
+    return guest_call(MEM_FILL_VA, self + (uint32_t)offsetof(ErrorObject, buffer), 0, 1, size);
+}
+
+/* no arguments; eax = the buffer's address, or the caller's when there is no object */
+void classes_glue_error_object_construct(void)
+{
+    const uint32_t buffer = error_object_construct();
+    if (buffer)
+        g_eax = buffer;
+    guest_return(0);
+}
+
+/* What constructing a named object at `self` writes besides the object itself: the global
+ * list's tail and count, the old tail's link, and the object's own list record. */
+static int named_object_list_ranges(GuestRange *out, int max, int n, uint32_t self)
+{
+    const uint32_t record = GUEST_U32(LIST_BASE_9510_VA) + self;
+    n = add_write_range(out, max, n, LIST_TAIL_9510_VA, sizeof(uint32_t));
+    n = add_write_range(out, max, n, LIST_COUNT_9510_VA, sizeof(uint32_t));
+    n = add_write_range(out, max, n, GUEST_U32(LIST_TAIL_9510_VA), sizeof(uint32_t));
+    if (record)
+        n = add_write_range(out, max, n, record, sizeof(ListRec_9510));
+    return n;
+}
+
+int classes_writes_error_object_construct(GuestRange *out, int max)
+{
+    extern int objects_writes_register_object_d91f0(GuestRange *, int);
+    const uint32_t self = GUEST_U32(ERROR_OBJECT_HOLDER_VA);
+    int n, registered;
+    if (!self)
+        return 0;                /* nothing written; the result register is compared */
+    n = add_write_range(out, max, 0, self, sizeof(ErrorObject));
+    n = named_object_list_ranges(out, max, n, self);
+    if (n < 0)
+        return -1;
+    registered = objects_writes_register_object_d91f0(out + n, max - n);
+    return registered < 0 ? -1 : n + registered;
+}
+
 /* 0x000B0B50: construct an object of the class with the vtable at 0x00230654:
  * copy the two 3-dword argument blocks to +4 and +0x10, store the length of
  * the second triple (0x000D4E40, x87 float) at +0x1C, and clear +0x20..+0x2C.
@@ -2719,4 +4105,187 @@ void classes_glue_construct_vec3_pair(void)
 int classes_writes_construct_vec3_pair(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, 0x2Du);
+}
+
+/* 0x000E5010 and 0x000F58D0: two parameter blocks sharing one head: a vtable, three zero
+ * words, a kind, the address of the block's own NamedRecord (0x000E4F90 constructs it
+ * at the end of the block) and a zero half-word; between them the class's default values,
+ * read from the image. What the values control is not known yet. */
+#define VTABLE_2346F0 0x002346F0u
+#define VTABLE_234F50 0x00234F50u
+#define DEFAULT_FIFTH_VA     0x00228B00u   /* 0.2f */
+#define DEFAULT_50_DEGREES_VA 0x00234F80u  /* 0.87266463f, 50 degrees in radians */
+#define DEFAULT_THOUSAND_VA  0x00230330u   /* 1000.0f */
+#define DEFAULT_THIRTY_VA    0x002305A4u   /* 30.0f */
+enum { PARAMETER_KIND_TEN_VALUES = 4, PARAMETER_KIND_ANGLE = 2 };
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t zero_0x04[3];
+    uint32_t kind;               /* +0x10 */
+    uint32_t record_va;          /* +0x14  NamedRecord *, the one at the end of the block */
+    uint16_t zero_0x18;
+    uint16_t unknown_0x1A;
+} ParameterHead;
+_Static_assert(sizeof(ParameterHead) == 0x1C, "ParameterHead layout");
+
+typedef struct {
+    ParameterHead head;          /* +0x00 */
+    float       values[10];      /* +0x1C .. +0x40 */
+    NamedRecord record;          /* +0x44 */
+} TenValueParameters;
+_Static_assert(offsetof(TenValueParameters, record) == 0x44, "TenValueParameters layout");
+_Static_assert(sizeof(TenValueParameters) == 0xF8, "TenValueParameters layout");
+
+typedef struct {
+    ParameterHead head;          /* +0x00 */
+    float       zero_0x1C[2];
+    float       one_0x24;
+    float       angle;           /* +0x28  50 degrees */
+    float       half_0x2C;
+    float       thousand_0x30;
+    float       zero_0x34;
+    float       thirty_0x38;
+    float       one_0x3C;
+    float       zero_0x40;
+    uint32_t    zero_0x44;
+    NamedRecord record;          /* +0x48 */
+} AngleParameters;
+_Static_assert(offsetof(AngleParameters, angle) == 0x28, "AngleParameters layout");
+_Static_assert(offsetof(AngleParameters, zero_0x44) == 0x44, "AngleParameters layout");
+_Static_assert(offsetof(AngleParameters, record) == 0x48, "AngleParameters layout");
+_Static_assert(sizeof(AngleParameters) == 0xFC, "AngleParameters layout");
+
+static void parameter_head_set(ParameterHead *head, uint32_t vtable, uint32_t kind, uint32_t record_va)
+{
+    head->vtable = vtable;
+    memset(head->zero_0x04, 0, sizeof head->zero_0x04);
+    head->kind = kind;
+    head->record_va = record_va;
+    head->zero_0x18 = 0;
+}
+
+/* 0x000E5010: the block of kind 4. Its ten values start as
+ * 1, 1, 1, 0, 1, 0, 0.2, 0.2, 0.2, 1. */
+static void ten_value_parameters_construct(TenValueParameters *p, uint32_t self_va)
+{
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    const float fifth = *GUEST(const float, DEFAULT_FIFTH_VA);
+    const float defaults[10] = { one, one, one, 0.0f, one, 0.0f, fifth, fifth, fifth, one };
+
+    parameter_head_set(&p->head, VTABLE_2346F0, PARAMETER_KIND_TEN_VALUES,
+                       self_va + (uint32_t)offsetof(TenValueParameters, record));
+    memcpy(p->values, defaults, sizeof p->values);
+    named_record_construct(&p->record);
+}
+
+/* thiscall, no arguments; eax = the block */
+void classes_glue_ten_value_parameters_construct(void)
+{
+    uint32_t self = g_ecx;
+    ten_value_parameters_construct(GUEST(TenValueParameters, self), self);
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_ten_value_parameters_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(TenValueParameters));
+}
+
+/* 0x000F58D0: the block of kind 2, whose values include an angle of 50 degrees. */
+static void angle_parameters_construct(AngleParameters *p, uint32_t self_va)
+{
+    parameter_head_set(&p->head, VTABLE_234F50, PARAMETER_KIND_ANGLE,
+                       self_va + (uint32_t)offsetof(AngleParameters, record));
+    p->zero_0x1C[0] = 0.0f;
+    p->zero_0x1C[1] = 0.0f;
+    p->one_0x24 = *GUEST(const float, GAME_FLOAT_1_VA);
+    p->angle = *GUEST(const float, DEFAULT_50_DEGREES_VA);
+    p->half_0x2C = *GUEST(const float, GAME_FLOAT_HALF_VA);
+    p->thousand_0x30 = *GUEST(const float, DEFAULT_THOUSAND_VA);
+    p->zero_0x34 = 0.0f;
+    p->thirty_0x38 = *GUEST(const float, DEFAULT_THIRTY_VA);
+    p->one_0x3C = *GUEST(const float, GAME_FLOAT_1_VA);
+    p->zero_0x40 = 0.0f;
+    p->zero_0x44 = 0;
+    named_record_construct(&p->record);
+}
+
+/* thiscall, no arguments; eax = the block */
+void classes_glue_angle_parameters_construct(void)
+{
+    uint32_t self = g_ecx;
+    angle_parameters_construct(GUEST(AngleParameters, self), self);
+    g_eax = self;
+    guest_return(0);
+}
+
+int classes_writes_angle_parameters_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(AngleParameters));
+}
+
+/* 0x000DEC80: constructor of an object opened under a name: it keeps the name (bounded to
+ * 0x104 bytes) and two words from the caller, holds an inner object of the class at
+ * 0x00233980 with no handle yet (-1), and starts an empty circular list whose links point
+ * at the list itself. What the two words are is not known yet. */
+#define VTABLE_23402C      0x0023402Cu
+#define STR_COPY_BOUNDED_VA 0x000D52A0u    /* ecx = destination, edx = source, (size) */
+#define NAMED_OBJECT_NAME_MAX 0x104u
+
+typedef struct {
+    uint32_t  vtable;            /* +0x000 */
+    uint32_t  zero_0x04;
+    char      name[NAMED_OBJECT_NAME_MAX];  /* +0x008 */
+    uint32_t  word_0x10C;
+    uint32_t  word_0x110;
+    Obj233980 inner;             /* +0x114 */
+    int32_t   inner_handle;      /* +0x120  -1: none */
+    uint32_t  zero_0x124;
+    int32_t   handle_0x128;      /* -1: none */
+    uint32_t  list_next;         /* +0x12C  the list's own address when empty */
+    uint32_t  list_prev;         /* +0x130 */
+    uint32_t  list_count;        /* +0x134 */
+} NamedListObject;
+_Static_assert(offsetof(NamedListObject, word_0x10C) == 0x10C, "NamedListObject layout");
+_Static_assert(offsetof(NamedListObject, inner) == 0x114, "NamedListObject layout");
+_Static_assert(offsetof(NamedListObject, inner_handle) == 0x120, "NamedListObject layout");
+_Static_assert(offsetof(NamedListObject, list_next) == 0x12C, "NamedListObject layout");
+_Static_assert(sizeof(NamedListObject) == 0x138, "NamedListObject layout");
+
+static void named_list_object_construct(uint32_t self_va, uint32_t name_va, uint32_t word_10c,
+                                        uint32_t word_110)
+{
+    NamedListObject *o = GUEST(NamedListObject, self_va);
+    const uint32_t name_max = NAMED_OBJECT_NAME_MAX;
+    const uint32_t list_va = self_va + (uint32_t)offsetof(NamedListObject, list_next);
+
+    o->vtable = VTABLE_23402C;
+    o->zero_0x04 = 0;
+    guest_call(STR_COPY_BOUNDED_VA, self_va + (uint32_t)offsetof(NamedListObject, name), name_va,
+               1, &name_max);
+    o->word_0x110 = word_110;
+    o->word_0x10C = word_10c;
+    construct_233980(self_va + (uint32_t)offsetof(NamedListObject, inner));
+    o->inner_handle = -1;
+    o->handle_0x128 = -1;
+    o->zero_0x124 = 0;
+    o->list_next = list_va;
+    o->list_prev = list_va;
+    o->list_count = 0;
+}
+
+/* thiscall, (name, word, word); eax = the object */
+void classes_glue_named_list_object_construct(void)
+{
+    uint32_t self = g_ecx;
+    named_list_object_construct(self, guest_arg(0), guest_arg(1), guest_arg(2));
+    g_eax = self;
+    guest_return(12);
+}
+
+int classes_writes_named_list_object_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(NamedListObject));
 }

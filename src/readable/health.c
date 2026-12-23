@@ -47,6 +47,13 @@ static float health_set_clamped(HealthPool *pool, float value)
     return (float)h;
 }
 
+/* 0x000122E0 (a character's vtable). Set the character's health to `value`: its
+ * pool, clamped as health_set_clamped does. Returns the stored value. */
+static float character_set_health(Character *ch, float value)
+{
+    return health_set_clamped(&ch->damage.health, value);
+}
+
 /* 0x00106A00. Change a character's health by `amount`. A gain goes straight
  * onto the pool; a loss is sent as a damage record of -amount through the
  * damage component, the same way a hit or a fall arrives (so it counts as
@@ -136,6 +143,24 @@ void health_glue_set_clamped(void)
     *GUEST(float, g_esp + 4u) = stored;                        /* over the argument slot */
     g_eax = (max_bits & 0xFFFF0000u) | x87_status_word();      /* residue, as health_glue_change */
     guest_return(4);
+}
+
+/* A tail jump into 0x000122F0 with ecx moved on to the pool: the same stack, argument
+ * slot and residue as health_glue_set_clamped. */
+void health_glue_character_set_health(void)
+{
+    Character *ch = GUEST(Character, g_ecx);
+    uint32_t max_bits = GUEST_U32(g_ecx + (uint32_t)offsetof(Character, damage.health.max));
+    float stored = character_set_health(ch, *GUEST(float, g_esp + 4u));
+    *GUEST(float, g_esp + 4u) = stored;                        /* over the argument slot */
+    g_eax = (max_bits & 0xFFFF0000u) | x87_status_word();      /* residue, as health_glue_change */
+    guest_return(4);
+}
+
+int health_writes_character_set_health(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Character, damage.health), sizeof(HealthPool));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
 }
 
 /* ---- writes ---- */

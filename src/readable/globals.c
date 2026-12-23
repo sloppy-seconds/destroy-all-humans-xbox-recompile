@@ -167,6 +167,74 @@ void globals_glue_context_release(void)
     guest_return(0);
 }
 
+/* 0x000D9870: give a held block of memory back: when the holder has one, take its start and
+ * end out of it (0x000DA4A0, which clears them) and return the bytes between them to the
+ * context owner's span (0x000D81D0). Returns 0 when nothing was held, else what the release
+ * leaves in the result register. */
+#define TAKE_HELD_PAIR_VA   0x000DA4A0u
+#define CONTEXT_RELEASE_VA  0x000D81D0u
+
+typedef struct { uint32_t end, start; } HeldBlock;      /* the two locals the take fills in */
+typedef struct { uint32_t unknown_0x00; uint32_t start, end; } BlockHolder;
+_Static_assert(offsetof(BlockHolder, start) == 4, "BlockHolder layout");
+
+static uint32_t held_block_release(uint32_t holder, uint32_t block_va)
+{
+    const HeldBlock *block = GUEST(const HeldBlock, block_va);
+    uint32_t start_va = block_va + (uint32_t)offsetof(HeldBlock, start);
+    uint32_t args[3] = { start_va, block_va + (uint32_t)offsetof(HeldBlock, end), 1 };
+    uint32_t taken = guest_call(TAKE_HELD_PAIR_VA, holder, start_va, 3, args);
+
+    if ((taken & 0xFFu) == 0)
+        return taken;
+    return guest_call(CONTEXT_RELEASE_VA, block->start, block->end - block->start, 0, NULL);
+}
+
+/* thiscall, no arguments; plain ret. The two locals are the original's whole frame. */
+void globals_glue_held_block_release(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - (uint32_t)sizeof(HeldBlock);
+    g_eax = held_block_release(g_ecx, g_esp);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int globals_writes_held_block_release(GuestRange *out, int max)
+{
+    int n = globals_writes_context_range(out, max);
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(BlockHolder, start), 2 * sizeof(uint32_t));
+}
+
+/* 0x000DBAF0 (a virtual of the package loader): give a request's buffer back to the
+ * context owner's span (context_release), its size rounded up to whole 4 KB pages.
+ * Nothing when the request has no buffer. */
+#define CONTEXT_RELEASE_VA 0x000D81D0u
+#define PAGE_BYTES 0x1000u
+
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t buffer;             /* +0x08  may be 0 */
+    uint32_t size;               /* +0x0C  bytes */
+} BufferRequest;
+_Static_assert(offsetof(BufferRequest, buffer) == 0x08, "BufferRequest layout");
+_Static_assert(offsetof(BufferRequest, size) == 0x0C, "BufferRequest layout");
+
+static void request_buffer_release(const BufferRequest *r)
+{
+    if (r->buffer)
+        guest_call(CONTEXT_RELEASE_VA, r->buffer, (r->size + PAGE_BYTES - 1u) & ~(PAGE_BYTES - 1u), 0, NULL);
+}
+
+/* One argument (the request); ret 4; ecx is not read. eax holds the request from here
+ * on, unless the span's routine at the bottom of the call puts its own value there. */
+void globals_glue_request_buffer_release(void)
+{
+    g_eax = guest_arg(0);
+    request_buffer_release(GUEST(const BufferRequest, g_eax));
+    guest_return(4);
+}
+
 /* 0x0004C060: follow *0x0025FCEC -> +0x38 -> +0x30 to a value at +0x134; 0
  * when either of the first two links is null. */
 #define CHAIN_25FCEC_HOLDER 0x0025FCECu
@@ -341,3 +409,44 @@ static void select_285d18(uint32_t v)
 void globals_glue_select_285d18(void) { select_285d18(g_ecx); guest_return(0); }
 
 int globals_writes_select_285d18(GuestRange *out, int max) { return add_write_range(out, max, 0, SELECTED_285D18_VA, 8); }
+
+/* 0x000D9950: destructor of an allocator context that owns a stretch of memory: it hands
+ * the stretch it holds, if any, back to the context owner's span (context_release) and
+ * holds nothing afterwards. The argument (the "delete me too" flag of a destructor) is
+ * not read: the memory of the object itself stays. The vtable ends as the base class's. */
+#define VTABLE_2338D8 0x002338D8u
+#define VTABLE_23399C 0x0023399Cu
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t start;              /* +0x04  the stretch held; 0: none */
+    uint32_t end;                /* +0x08 */
+} StretchOwner;
+_Static_assert(offsetof(StretchOwner, end) == 0x08, "StretchOwner layout");
+
+static void stretch_owner_destruct(StretchOwner *o)
+{
+    o->vtable = VTABLE_2338D8;
+    if (o->start) {
+        uint32_t start = o->start, end = o->end;
+        o->start = 0;
+        o->end = 0;
+        context_release(start, end - start);
+    }
+    o->vtable = VTABLE_23399C;
+}
+
+/* thiscall, (unused flag); eax = the object */
+void globals_glue_stretch_owner_destruct(void)
+{
+    uint32_t self = g_ecx;
+    stretch_owner_destruct(GUEST(StretchOwner, self));
+    g_eax = self;
+    guest_return(4);
+}
+
+int globals_writes_stretch_owner_destruct(GuestRange *out, int max)
+{
+    int n = globals_writes_context_range(out, max);
+    return add_write_range(out, max, n, g_ecx, sizeof(StretchOwner));
+}

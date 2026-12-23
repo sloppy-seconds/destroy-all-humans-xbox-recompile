@@ -44,6 +44,24 @@ static const ResourceDatabase *resource_manager_database(const ResourceManager *
     return GUEST(ResourceDatabase, mgr->level_va);
 }
 
+/* 0x000DB1E0 (the manager's vtable +0x1C). Finds the resource (type, name) in the
+ * manager's other built-in database, the one at +0x1A18 in front of the shared one.
+ * When the game uses that database is not known. The argument slots are scratch, as
+ * in resource_find. */
+typedef struct {
+    uint8_t          unknown_0x0000[0x1A18];
+    ResourceDatabase first;      /* +0x1A18 */
+} ResourceManagerFirst;
+_Static_assert(offsetof(ResourceManagerFirst, first) == 0x1A18, "ResourceManagerFirst.first");
+_Static_assert(offsetof(ResourceManager, shared) - offsetof(ResourceManagerFirst, first) >= sizeof(ResourceDatabase),
+               "the first database ends before the shared one");
+
+static uint32_t resource_manager_find_first(const ResourceManagerFirst *mgr, uint32_t *type_slot,
+                                            uint32_t *name_slot)
+{
+    return resource_find(&mgr->first, type_slot, name_slot);
+}
+
 /* ---- the damage table ---- */
 
 /* A table of floats, `columns` wide, read row by row. */
@@ -159,6 +177,14 @@ void resources_glue_manager_find(void)
     const ResourceDatabase *db = resource_manager_database(mgr, guest_arg(0));
     uint32_t db_va = db == &mgr->shared ? g_ecx + (uint32_t)offsetof(ResourceManager, shared) : mgr->level_va;
     g_eax = resource_find(GUEST(ResourceDatabase, db_va), GUEST(uint32_t, g_esp + 4u), GUEST(uint32_t, g_esp + 8u));
+    guest_return(8);
+}
+
+/* a tail jump into 0x000DC6B0 with ecx moved on to the database; ret 8 */
+void resources_glue_manager_find_first(void)
+{
+    g_eax = resource_manager_find_first(GUEST(const ResourceManagerFirst, g_ecx),
+                                        GUEST(uint32_t, g_esp + 4u), GUEST(uint32_t, g_esp + 8u));
     guest_return(8);
 }
 

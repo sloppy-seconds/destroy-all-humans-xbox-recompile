@@ -1166,6 +1166,10 @@ void small_glue_is_message_11a110(void) { glue_is_one_of(k_ids_11a110, 2); }
 void small_glue_is_message_7f380(void)  { glue_is_one_of(k_ids_7f380, 5); }
 void small_glue_is_message_136380(void) { glue_is_one_of(k_ids_136380, 3); }
 
+/* 0x00136C90 (a virtual test): one more class's ids. */
+static const uint32_t k_ids_136c90[] = { 0xD12703CDu, 0x7E1FE4E4u, 0xFFEE9E41u };
+void small_glue_is_message_136c90(void) { glue_is_one_of(k_ids_136c90, 3); }
+
 /* ---------------------------------------------------------------- collision filters */
 
 /* 0x00135EA0: should two collision filters interact? Each filter word has
@@ -1579,6 +1583,82 @@ _Static_assert(offsetof(Global286884, field_0x10) == 0x10, "Global286884 layout"
 static float global_286884_field_10(void)
 {
     return GUEST(const Global286884, GUEST_U32(GLOBAL_286884_VA))->field_0x10;
+}
+
+/* 0x00081840: another float of the body: its height above what is under it (the
+ * abilities compare it with 0.3 to tell whether the character stands). */
+typedef struct { uint8_t unknown_0x00[0x20]; float height; } BodyHeight;    /* +0x20 */
+_Static_assert(offsetof(BodyHeight, height) == 0x20, "BodyHeight layout");
+
+static float body_height(const HasBody130 *o) { return GUEST(const BodyHeight, o->body)->height; }
+
+void small_glue_body_height(void)
+{ double r = body_height(GUEST(HasBody130, g_ecx)); guest_return(0); guest_return_st0(r); }
+
+/* 0x00109D30 (a virtual getter): the float at +0x0C of the first entry of the object's
+ * entry list, or 1 when it has no list. What the float scales: not yet known. */
+typedef struct { uint8_t unknown_0x00[0x98]; uint32_t entries; } HasEntries98;  /* +0x98: may be 0 */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t first; } EntryList98;        /* +0x08 */
+typedef struct { uint8_t unknown_0x00[0x0C]; float value; } Entry98;            /* +0x0C */
+_Static_assert(offsetof(HasEntries98, entries) == 0x98, "HasEntries98 layout");
+_Static_assert(offsetof(EntryList98, first) == 0x08, "EntryList98 layout");
+_Static_assert(offsetof(Entry98, value) == 0x0C, "Entry98 layout");
+
+static float first_entry_float_or_one(const HasEntries98 *o)
+{
+    if (!o->entries)
+        return *GUEST(const float, GAME_FLOAT_1_VA);
+    return GUEST(const Entry98, GUEST(const EntryList98, o->entries)->first)->value;
+}
+
+void small_glue_first_entry_float_or_one(void)
+{ double r = first_entry_float_or_one(GUEST(const HasEntries98, g_ecx)); guest_return(0); guest_return_st0(r); }
+
+/* 0x00043410 (a virtual getter of a part that sits 0x94 bytes into its owner, past the
+ * pointer it starts from): a float four links away. What it is: not yet known. */
+typedef struct { uint32_t source; uint8_t unknown_0x04[0x90]; } BeforePart94;   /* the part follows */
+typedef struct { uint32_t holder; } Link43410;                                  /* +0x00 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t record; } Holder43410;    /* +0x18 */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t data; } Record43410;      /* +0x14 */
+typedef struct { uint8_t unknown_0x00[0x50]; float value; } Data43410;          /* +0x50 */
+_Static_assert(sizeof(BeforePart94) == 0x94, "BeforePart94 layout");
+_Static_assert(offsetof(Holder43410, record) == 0x18, "Holder43410 layout");
+_Static_assert(offsetof(Record43410, data) == 0x14, "Record43410 layout");
+_Static_assert(offsetof(Data43410, value) == 0x50, "Data43410 layout");
+
+static float linked_float_43410(const BeforePart94 *before)
+{
+    const Link43410 *link = GUEST(const Link43410, before->source);
+    const Holder43410 *holder = GUEST(const Holder43410, link->holder);
+    const Record43410 *record = GUEST(const Record43410, holder->record);
+    return GUEST(const Data43410, record->data)->value;
+}
+
+void small_glue_linked_float_43410(void)
+{
+    double r = linked_float_43410(GUEST(const BeforePart94, g_ecx - (uint32_t)sizeof(BeforePart94)));
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+/* 0x0008C190: is bit 3 of the flags word (+0x198) of the object's type record (+0x1C)
+ * clear? What the bit marks: not yet known. */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t type_record; } HasTypeRecord1C;    /* +0x1C */
+typedef struct { uint8_t unknown_0x000[0x198]; uint32_t flags; } TypeFlags198;           /* +0x198 */
+_Static_assert(offsetof(HasTypeRecord1C, type_record) == 0x1C, "HasTypeRecord1C layout");
+_Static_assert(offsetof(TypeFlags198, flags) == 0x198, "TypeFlags198 layout");
+enum { TYPE_FLAG_BIT_3 = 1u << 3 };
+
+static bool type_flag_3_clear(const HasTypeRecord1C *o)
+{
+    return !(GUEST(const TypeFlags198, o->type_record)->flags & TYPE_FLAG_BIT_3);
+}
+
+/* the whole of eax is the answer, 0 or 1 */
+void small_glue_type_flag_3_clear(void)
+{
+    g_eax = type_flag_3_clear(GUEST(const HasTypeRecord1C, g_ecx));
+    guest_return(0);
 }
 
 void small_glue_global_286884_field_10(void)
@@ -4100,6 +4180,45 @@ int small_writes_clear_return_self(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, 4u);
 }
 
+/* 0x00163C70: construct an object that is a cleared header word (clear_return_self) and
+ * an empty growable array: no data, no elements, and a capacity of 0 with the top bit
+ * set, which marks storage the array does not own. Returns the object. */
+#define CLEAR_RETURN_SELF_VA 0x000B83C0u
+#define ARRAY_NOT_OWNED 0x80000000u
+
+typedef struct {
+    uint32_t header;             /* +0x00 */
+    uint32_t data;               /* +0x04 */
+    uint32_t size;               /* +0x08 */
+    uint32_t capacity;           /* +0x0C  and the not-owned bit */
+} HeadedArray;
+_Static_assert(sizeof(HeadedArray) == 0x10, "HeadedArray layout");
+
+static uint32_t headed_array_construct(uint32_t self)
+{
+    HeadedArray *a = GUEST(HeadedArray, self);
+    guest_thiscall(CLEAR_RETURN_SELF_VA, self, 0, NULL);
+    a->data = 0;
+    a->size = 0;
+    a->capacity = ARRAY_NOT_OWNED;
+    return self;
+}
+
+/* thiscall, no arguments; one saved register below the call; eax = the object */
+void small_glue_headed_array_construct(void)
+{
+    uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = headed_array_construct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int small_writes_headed_array_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(HeadedArray));
+}
+
 /* 0x000CFCD0: hand self to its child object: mode_object_set([self+4], self,
  * not held); eax = self with the low byte set (the callee's value|held, then
  * the original's own SET_LO8); ret 8. */
@@ -5404,6 +5523,65 @@ static uint32_t flags_any_nine(uint32_t obj)
     return guest_call(FLAGS_ANY_2DDE0_VA, obj, 0u, 1u, k_mask_nine_2ddee);
 }
 void small_glue_flags_any_nine(void) { g_eax = flags_any_nine(guest_arg(0)); guest_return(4); }
+
+/* 0x00081940: does nothing hold the object back? Its byte at +0x86 is clear, so is the byte at
+ * +0x5C of the object it refers to at +0x70, and its word at +0x14 is 0. A method of three
+ * classes; what the three mean is not known yet. */
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t word_14;            /* +0x14 */
+    uint8_t  unknown_0x18[0x58];
+    uint32_t other;              /* +0x70  HoldOther *, never 0 */
+    uint8_t  unknown_0x74[0x12];
+    uint8_t  byte_86;            /* +0x86 */
+} HeldBackObject;
+typedef struct { uint8_t unknown_0x00[0x5C]; uint8_t byte_5c; } HoldOther;
+_Static_assert(offsetof(HeldBackObject, word_14) == 0x14, "HeldBackObject layout");
+_Static_assert(offsetof(HeldBackObject, other) == 0x70, "HeldBackObject layout");
+_Static_assert(offsetof(HeldBackObject, byte_86) == 0x86, "HeldBackObject layout");
+_Static_assert(offsetof(HoldOther, byte_5c) == 0x5C, "HoldOther layout");
+
+static bool nothing_holds_back(const HeldBackObject *o)
+{
+    return !o->byte_86 && !GUEST(const HoldOther, o->other)->byte_5c && !o->word_14;
+}
+
+/* thiscall, no arguments; eax = 0 or 1 */
+void small_glue_nothing_holds_back(void)
+{
+    g_eax = nothing_holds_back(GUEST(const HeldBackObject, g_ecx));
+    guest_return(0);
+}
+
+/* 0x000508F0: is bit 9 of the linked object's flags set (the word at +0x08 of the object at
+ * +0x4C, as in linked_flag_bit1; no object counts as no flags), asked only once the float at
+ * +0x80 is down to 0 or below? A NaN there, like a positive value, answers no. */
+#define LINKED_FLAG_BIT9 0x200u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x4C];
+    uint32_t linked;             /* +0x4C  LinkedFlagWord *, may be 0 */
+    uint8_t  unknown_0x50[0x30];
+    float    remaining;          /* +0x80 */
+} FlagAfterCountdown;
+typedef struct { uint32_t unknown_0x00[2]; uint32_t flags; } LinkedFlagWord;       /* +0x08 */
+_Static_assert(offsetof(FlagAfterCountdown, linked) == 0x4C, "FlagAfterCountdown layout");
+_Static_assert(offsetof(FlagAfterCountdown, remaining) == 0x80, "FlagAfterCountdown layout");
+
+static bool linked_flag_bit9_when_run_out(const FlagAfterCountdown *o)
+{
+    uint16_t compare = x87_compare(o->remaining, *GUEST(const float, GAME_FLOAT_0_VA));
+    if ((compare & X87_C2) || !(compare & (X87_C0 | X87_C3)))
+        return false;                    /* unordered, or above 0 */
+    return o->linked && (GUEST(const LinkedFlagWord, o->linked)->flags & LINKED_FLAG_BIT9);
+}
+
+/* thiscall, no arguments; eax = 0 or 1 */
+void small_glue_linked_flag_bit9_when_run_out(void)
+{
+    g_eax = linked_flag_bit9_when_run_out(GUEST(const FlagAfterCountdown, g_ecx));
+    guest_return(0);
+}
 
 /* 0x000816A0: hand the linked successor to the empty routine: a tail
  * jump whose only visible effect is reading the link. */

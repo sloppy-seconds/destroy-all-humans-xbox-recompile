@@ -778,6 +778,62 @@ int hash_writes_probe_table_remove_masked(GuestRange *out, int max)
     return probe_table_ranges(out, max, g_ecx, 3);
 }
 
+/* 0x001A9A20: look a string up in the string-keyed table: the entry its slot has in the
+ * third per-slot array goes to *entry. Returns false, *entry untouched, when the string is
+ * not there. The slot is compared with the mask as a signed number (kept). */
+static bool string_table_lookup(const StringKeyedTable *t, uint32_t name_va, uint32_t *entry)
+{
+    uint32_t slot = string_table_find(t, name_va);
+    if ((int32_t)slot > (int32_t)t->mask)
+        return false;
+    *entry = string_table_third_array_entry(t, slot);
+    return true;
+}
+
+/* thiscall, (string pointer, where the entry goes); ret 8; eax = 0 when found, else 1 */
+void string_table_glue_lookup(void)
+{
+    uint32_t name_va = guest_arg(0), entry_va = guest_arg(1);
+    g_eax = string_table_lookup(GUEST(const StringKeyedTable, g_ecx), name_va, GUEST(uint32_t, entry_va)) ? 0u : 1u;
+    guest_return(8);
+}
+
+int string_table_writes_lookup(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(1), sizeof(uint32_t));
+}
+
+/* 0x001A9B30: take a string out of the string-keyed table: find its slot, empty it and
+ * close the gap behind it. Returns false when the string is not there. The string-keyed
+ * table and the probe table are the same object (hashes for keys, two value arrays). */
+_Static_assert(offsetof(StringKeyedTable, mask) == offsetof(ProbeTable, mask), "one table, two views");
+
+static bool string_table_remove(uint32_t table_va, uint32_t name_va)
+{
+    ProbeTable *t = GUEST(ProbeTable, table_va);
+    uint32_t slot = string_table_find(GUEST(const StringKeyedTable, table_va), name_va), scratch;
+    if ((int32_t)slot > (int32_t)t->mask)
+        return false;
+    probe_table_remove_masked(t, slot, &scratch);
+    return true;
+}
+
+/* thiscall, (string pointer); ret 4; eax = 0 when the string was taken out, else 1 */
+void string_table_glue_remove(void)
+{
+    g_eax = string_table_remove(g_ecx, guest_arg(0)) ? 0u : 1u;
+    guest_return(4);
+}
+
+/* The count and all three arrays, whether or not the string is there: finding out would
+ * mean calling the guest's string compare from here. */
+int string_table_writes_remove(GuestRange *out, int max)
+{
+    const ProbeTable *t = GUEST(const ProbeTable, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ProbeTable, used), sizeof t->used);
+    return add_write_range(out, max, n, t->slots, 3u * (t->mask + 1u) * (uint32_t)sizeof(uint32_t));
+}
+
 /* ---------------------------------------------------------------- erase through a (table, key) pair */
 
 /* 0x0011CC90: a small record holds a counted table's owner and a key; erase that key from
@@ -837,6 +893,30 @@ typedef struct {
     uint32_t condition_methods;  /* +0xBC  the condition part starts with its own table */
 } KeyedObject;
 _Static_assert(offsetof(KeyedObject, condition_methods) == 0xBC, "KeyedObject layout");
+
+/* 0x00063E30: the placement record of an object id, or 0 when there is none. `*entry`
+ * receives what the search of the table found (its "not found" marker included). */
+static uint32_t placement_record_of(const PlacementManager *m, uint32_t id, uint32_t *entry)
+{
+    *entry = hash_find(&m->placements, id);
+    if (*entry == HASH_NOT_FOUND)
+        return 0;
+    return GUEST(const HashEntry, *entry)->value;
+}
+
+/* thiscall, (pointer to the id); ret 4; eax = the record. The search result goes over the
+ * argument's own slot, as in the original. */
+void hash_glue_placement_record_of(void)
+{
+    uint32_t id = GUEST_U32(guest_arg(0));
+    g_eax = placement_record_of(GUEST(const PlacementManager, g_ecx), id, GUEST(uint32_t, g_esp + 4u));
+    guest_return(4);
+}
+
+int hash_writes_placement_record_of(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}
 
 #define PLACEMENT_MANAGER_PTR_VA 0x0025B164u  /* holds the PlacementManager's address */
 #define DESTRUCTIBLE_CLASS_ID    0x883240FCu

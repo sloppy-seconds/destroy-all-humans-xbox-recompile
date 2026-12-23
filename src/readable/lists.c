@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include "types/lists.h"
+#include "types/heap.h"
 
 /* 0x000FDB40: append a 20-byte value. The node comes off the free list
  * unchecked (an empty free list faults in the original too). Both counters
@@ -909,6 +910,32 @@ int lists_writes_release_08(GuestRange *out, int max) { return release_writes_at
 
 void lists_glue_release_to_free_list_44(void) { glue_release_at(0x44u); }
 int lists_writes_release_44(GuestRange *out, int max) { return release_writes_at(out, max, 0x44u); }
+
+/* 0x00116410: the same for objects whose next pointer is at +0x120. */
+typedef struct { uint8_t unknown_0x000[0x120]; uint32_t pool_next; } PooledObject120;   /* +0x120 */
+_Static_assert(offsetof(PooledObject120, pool_next) == 0x120, "PooledObject120 layout");
+
+static ReleaseResult release_to_free_list_120(ObjectPool *pool, uint32_t obj)
+{
+    uint32_t prev;
+    return release_to_free_list_at(pool, obj, offsetof(PooledObject120, pool_next), &prev);
+}
+
+/* thiscall, one argument; ret 4; eax = the object once released, 0 when it is not in the
+ * live list, the caller's value for a null argument */
+void lists_glue_release_to_free_list_120(void)
+{
+    const uint32_t obj = guest_arg(0);
+    const ReleaseResult result = release_to_free_list_120(GUEST(ObjectPool, g_ecx), obj);
+    if (result != RELEASE_NULL)
+        g_eax = result == RELEASE_DONE ? obj : 0;
+    guest_return(4);
+}
+
+int lists_writes_release_120(GuestRange *out, int max)
+{
+    return release_writes_at(out, max, (uint32_t)offsetof(PooledObject120, pool_next));
+}
 
 /* 0x00118000: the node of this circular list (its own sentinel) holding a
  * value, or the sentinel. */
@@ -1953,6 +1980,144 @@ int lists_writes_entry_list_take_chain(GuestRange *out, int max)
     return n;
 }
 
+/* 0x000E7B80: empty a placeable target: its point and scale become 0 and its placed matrix is
+ * set from them (0x000D6B40), then its chain of entries goes back to the list that owns them
+ * (0x000E7A30) and its entry count becomes 0. Returns what the last call returns. */
+#define PLACED_MATRIX_SET_VA 0x000D6B40u
+#define TAKE_CHAIN_VA        0x000E7A30u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x40];
+    uint32_t list;               /* +0x40  IndexedEntryList * */
+    uint32_t point[4];           /* +0x44  position, scale (float bits) */
+    uint32_t matrix[15];         /* +0x54  the placed matrix: rows of four, then three scales */
+    uint8_t  unknown_0x90[8];
+    int16_t  chain_first;        /* +0x98 */
+    int16_t  chain_end;          /* +0x9A */
+    uint16_t entry_count;        /* +0x9C */
+} ChainHolder;
+_Static_assert(offsetof(ChainHolder, point) == 0x44, "ChainHolder layout");
+_Static_assert(offsetof(ChainHolder, matrix) == 0x54, "ChainHolder layout");
+_Static_assert(offsetof(ChainHolder, chain_first) == 0x98, "ChainHolder layout");
+_Static_assert(offsetof(ChainHolder, entry_count) == 0x9C, "ChainHolder layout");
+
+static uint32_t chain_holder_empty(uint32_t self)
+{
+    ChainHolder *h = GUEST(ChainHolder, self);
+    uint32_t point_va = self + (uint32_t)offsetof(ChainHolder, point);
+    uint32_t chain[2] = { self + (uint32_t)offsetof(ChainHolder, chain_first),
+                          self + (uint32_t)offsetof(ChainHolder, chain_end) };
+    uint32_t result;
+
+    for (int i = 0; i < 4; i++)
+        h->point[i] = 0;
+    guest_thiscall(PLACED_MATRIX_SET_VA, self + (uint32_t)offsetof(ChainHolder, matrix), 1, &point_va);
+    result = guest_thiscall(TAKE_CHAIN_VA, h->list, 2, chain);
+    h->entry_count = 0;
+    return result;
+}
+
+/* thiscall, no arguments; plain ret; eax = the last call's. One saved register sits below the
+ * entry esp when the calls are made. */
+void lists_glue_chain_holder_empty(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = chain_holder_empty(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The holder from its point to its matrix's end and its three chain words; then what
+ * 0x000E7A30 writes for this list and chain: the list's count and head, the old head's
+ * previous link, and the payload and links of every entry of the chain (its own links,
+ * walked from the entry state; a chain longer than the harness holds gives -1). */
+int lists_writes_chain_holder_empty(GuestRange *out, int max)
+{
+    const ChainHolder *h = GUEST(const ChainHolder, g_ecx);
+    const IndexedEntryList *list = GUEST(const IndexedEntryList, h->list);
+    const IndexedEntry *entries = GUEST(const IndexedEntry, list->entries);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ChainHolder, point),
+                            sizeof h->point + sizeof h->matrix);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ChainHolder, chain_first), 3 * sizeof(uint16_t));
+    if (h->chain_first < 0)
+        return n;                        /* an empty chain: the list is not touched */
+    n = add_write_range(out, max, n, h->list + (uint32_t)offsetof(IndexedEntryList, count), 2 * sizeof(uint16_t));
+    if (list->head >= 0)
+        n = add_write_range(out, max, n, list->entries + (uint32_t)list->head * (uint32_t)sizeof(IndexedEntry)
+                                         + (uint32_t)offsetof(IndexedEntry, previous), sizeof(int16_t));
+    for (int16_t i = h->chain_first; i >= 0 && n >= 0; i = entries[i].next)
+        n = add_write_range(out, max, n, list->entries + (uint32_t)i * (uint32_t)sizeof(IndexedEntry)
+                                         + (uint32_t)offsetof(IndexedEntry, payload),
+                            (uint32_t)(sizeof(IndexedEntry) - offsetof(IndexedEntry, payload)));
+    return n;
+}
+
+/* 0x000E7B30: destructor of the class with the vtable at 0x00234F9C: hand the entries it
+ * still holds back to the list it took them from (0x000E7A30), free its own block, if any,
+ * and become the base class (vtable 0x0023407C). Returns what the free left, or the null
+ * pointer. */
+#define VTABLE_234F9C            0x00234F9Cu
+#define VTABLE_234F9C_BASE       0x0023407Cu
+#define ENTRY_LIST_TAKE_CHAIN_VA 0x000E7A30u
+
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x3C];
+    uint32_t entry_list;         /* +0x40  IndexedEntryList */
+    uint8_t  unknown_0x44[0x4C];
+    uint32_t block;              /* +0x90  owned */
+    uint32_t zero_0x94;          /* +0x94  cleared with it: a count or a size, not known */
+    int16_t  chain;              /* +0x98  first entry held, -1 for none */
+    int16_t  chain_end;          /* +0x9A */
+} EntryChainOwner;
+_Static_assert(offsetof(EntryChainOwner, entry_list) == 0x40, "EntryChainOwner layout");
+_Static_assert(offsetof(EntryChainOwner, block) == 0x90, "EntryChainOwner layout");
+_Static_assert(offsetof(EntryChainOwner, chain_end) == 0x9A, "EntryChainOwner layout");
+
+static uint32_t entry_chain_owner_destroy(uint32_t self)
+{
+    EntryChainOwner *o = GUEST(EntryChainOwner, self);
+    uint32_t chain_and_end[2] = { self + (uint32_t)offsetof(EntryChainOwner, chain),
+                                  self + (uint32_t)offsetof(EntryChainOwner, chain_end) };
+    uint32_t result = 0;
+    o->vtable = VTABLE_234F9C;
+    guest_thiscall(ENTRY_LIST_TAKE_CHAIN_VA, o->entry_list, 2, chain_and_end);
+    if (o->block)
+        result = game_free(o->block);
+    o->block = 0;
+    o->zero_0x94 = 0;
+    o->vtable = VTABLE_234F9C_BASE;
+    return result;
+}
+
+/* thiscall; plain ret */
+void lists_glue_entry_chain_owner_destroy(void)
+{
+    g_eax = entry_chain_owner_destroy(g_ecx);
+    guest_return(0);
+}
+
+/* The object's own words, the list and every entry handed back (the chain is walked as
+ * the entry state has it, which is what the move follows), then the free. */
+int lists_writes_entry_chain_owner_destroy(GuestRange *out, int max)
+{
+    const EntryChainOwner *o = GUEST(const EntryChainOwner, g_ecx);
+    const IndexedEntryList *list = GUEST(const IndexedEntryList, o->entry_list);
+    const uint32_t entry_size = (uint32_t)sizeof(IndexedEntry);
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(EntryChainOwner, block),
+                        (uint32_t)(sizeof *o - offsetof(EntryChainOwner, block)));
+    if (o->chain >= 0) {
+        n = add_write_range(out, max, n, o->entry_list, (uint32_t)sizeof *list);
+        if (list->head >= 0)
+            n = add_write_range(out, max, n, list->entries + (uint32_t)list->head * entry_size, entry_size);
+    }
+    for (int16_t i = o->chain; i >= 0 && n >= 0; i = GUEST(const IndexedEntry, list->entries)[i].next)
+        n = add_write_range(out, max, n, list->entries + (uint32_t)i * entry_size, entry_size);
+    return memory_free_writes(out, max, n, o->block);
+}
+
 /* 0x000D9120: sort a chain of 8-byte records by their first `passes` key bytes. The records
  * are linked by the 16-bit index at +0x06 (0xFFFF ends a chain) and the chain starts at
  * record 0. It is a stable radix sort, one byte per pass, byte 0 first (so the last byte
@@ -2573,6 +2738,37 @@ int lists_writes_named_pool_add(GuestRange *out, int max)
     return add_write_range(out, max, n, pool->ring.last, sizeof(uint32_t));
 }
 
+/* 0x000DEDA0: the index (+0x120) of the first entry in use with this name, ignoring case
+ * (0x000D5270), or -1 when the pool has none. */
+#define COMPARE_NAMES_VA 0x000D5270u   /* fastcall: zero when equal */
+
+typedef struct {
+    uint8_t unknown_0x000[0x120];
+    int32_t index;               /* +0x120  inside NamedEntry's unknown_0x114 */
+} NamedEntryIndex;
+_Static_assert(offsetof(NamedEntryIndex, index) == 0x120, "NamedEntryIndex layout");
+
+static int32_t named_pool_index_of(uint32_t self, uint32_t name)
+{
+    const uint32_t ring = self + (uint32_t)offsetof(NamedPool, ring);
+    uint32_t link = GUEST(const NamedPool, self)->ring.first;
+
+    for (; link != ring; link = GUEST(const PoolLink, link)->next) {
+        const uint32_t entry = GUEST(const PoolLink, link)->entry;
+        const uint32_t entry_name = entry + (uint32_t)offsetof(NamedEntry, name);
+        if (guest_call(COMPARE_NAMES_VA, name, entry_name, 0, NULL) == 0)
+            return GUEST(const NamedEntryIndex, entry)->index;
+    }
+    return -1;
+}
+
+/* thiscall, one argument (the name); ret 4; eax = the index */
+void lists_glue_named_pool_index_of(void)
+{
+    g_eax = (uint32_t)named_pool_index_of(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
 /* 0x0011D650: take a node from the pool given as the stack argument:
  * stamp self with the vtable and the pool pointer, zero the kind and out
  * slots, pool_ccc_take (called with ecx = the pool) fills kind=10 and the
@@ -3046,4 +3242,181 @@ int lists_writes_list_record_update(GuestRange *out, int max)
     uint32_t entry = g_esp;
     return list_record_update_ranges(out, max, 0, guest_arg(0), guest_arg(1), guest_arg(2),
                                      entry + 4u);
+}
+
+/* 0x0006B470: create the list of 20-byte records that 0x0006B4A0 walks, empty, and keep it at 0x0025B1C8:
+ * a zero dword, then a list head linked to itself. With no memory the global is set to
+ * null. (0x0006B410 adds the 28-byte links; 0x0006B650 tears the list down.) */
+#define RECORD_LIST_GLOBAL_VA 0x0025B1C8u
+
+typedef struct {
+    uint32_t unknown_0x00;       /* 0 */
+    uint32_t next;               /* +0x04  the head: the first link, or the head itself */
+    uint32_t prev;               /* +0x08 */
+    uint32_t count;              /* +0x0C */
+} RecordListOwner;
+_Static_assert(offsetof(RecordListOwner, next) == 0x04, "RecordListOwner layout");
+_Static_assert(sizeof(RecordListOwner) == 0x10, "RecordListOwner size");
+
+static uint32_t record_list_create(uint32_t passing)
+{
+    const uint32_t bytes = (uint32_t)sizeof(RecordListOwner);
+    uint32_t owner = guest_thiscall(HEAP_ALLOC_16_VA, passing, 1, &bytes);
+    if (owner) {
+        RecordListOwner *o = GUEST(RecordListOwner, owner);
+        uint32_t head = owner + (uint32_t)offsetof(RecordListOwner, next);
+        o->unknown_0x00 = 0;
+        o->next = head;
+        o->prev = head;
+        o->count = 0;
+    }
+    *GUEST(uint32_t, RECORD_LIST_GLOBAL_VA) = owner;
+    return owner;
+}
+
+/* no arguments; the new list or null is left as the result. The allocator is handed the
+ * caller's ecx, which it does not read. */
+void lists_glue_record_list_create(void)
+{
+    g_eax = record_list_create(g_ecx);
+    guest_return(0);
+}
+
+int lists_writes_record_list_create(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, RECORD_LIST_GLOBAL_VA, (uint32_t)sizeof(uint32_t));
+    return memory_alloc_16_object_writes(out, max, n, (uint32_t)sizeof(RecordListOwner));
+}
+
+/* 0x000F9F90: append a value to the global list at 0x002583D0. The two callers pass the
+ * address of a routine (0x0005E640, 0x000FEA90), so it is a list of callbacks. Returns the
+ * new count. The original first walks the list to its end and uses nothing of it. With no
+ * memory the links are set to null and the count still goes up (kept). */
+#define CALLBACK_LIST_VA 0x002583D0u
+
+typedef struct {
+    uint32_t next;               /* +0x00  the first node, or the list itself */
+    uint32_t prev;               /* +0x04  the last node, or the list itself */
+    uint32_t value;              /* +0x08  the callback; in the list itself, the count */
+} CallbackNode;
+_Static_assert(offsetof(CallbackNode, value) == 0x08, "CallbackNode layout");
+_Static_assert(sizeof(CallbackNode) == 0x0C, "CallbackNode size");
+
+static uint32_t callback_list_append(uint32_t callback)
+{
+    CallbackNode *list = GUEST(CallbackNode, CALLBACK_LIST_VA);
+    const uint32_t bytes = (uint32_t)sizeof(CallbackNode), last = list->prev;
+    uint32_t node = guest_thiscall(HEAP_ALLOC_16_VA, callback, 1, &bytes);
+    if (node)
+        *GUEST(CallbackNode, node) = (CallbackNode){ CALLBACK_LIST_VA, last, callback };
+    list->prev = node;
+    GUEST(CallbackNode, last)->next = node;
+    return ++list->value;
+}
+
+/* the callback comes in ecx; the count is the result; two registers saved before the call */
+void lists_glue_callback_list_append(void)
+{
+    uint32_t callback = g_ecx, entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = callback_list_append(callback);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int lists_writes_callback_list_append(GuestRange *out, int max)
+{
+    uint32_t last = GUEST(const CallbackNode, CALLBACK_LIST_VA)->prev;
+    int n = add_write_range(out, max, 0, CALLBACK_LIST_VA, (uint32_t)sizeof(CallbackNode));
+    n = add_write_range(out, max, n, last, (uint32_t)sizeof(uint32_t));
+    return memory_alloc_16_object_writes(out, max, n, (uint32_t)sizeof(CallbackNode));
+}
+
+/* 0x000E5220: for every member of a set whose kind is the one asked for, mark it (flag
+ * 0x20) and release its links (owner_release_links). The kind is the member's
+ * descriptor's; a descriptor of kind 7 stands for another one, whose kind counts instead.
+ * Members without a descriptor are passed over. */
+#define DESCRIPTOR_KIND_STANDS_FOR 7
+#define MEMBER_LINKS_RELEASED 0x20u
+
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t first_member; } MemberSet;        /* +0x0C */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t set; } MemberSetHolder;               /* +0x08 */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t next;               /* +0x10 */
+    uint8_t  unknown_0x14[4];
+    uint32_t descriptor;         /* +0x18  PoolDescriptor *, as PoolOwner has it */
+    uint8_t  unknown_0x1C[0x10];
+    uint32_t flags;              /* +0x2C */
+} SetMember;
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t stands_for; } StandInDescriptor;   /* +0x20 */
+_Static_assert(offsetof(MemberSet, first_member) == 0x0C, "MemberSet layout");
+_Static_assert(offsetof(SetMember, descriptor) == 0x18, "SetMember layout");
+_Static_assert(offsetof(SetMember, flags) == 0x2C, "SetMember layout");
+_Static_assert(offsetof(StandInDescriptor, stands_for) == 0x20, "StandInDescriptor layout");
+
+static bool member_has_kind(const SetMember *m, int32_t kind)
+{
+    int32_t own;
+    if (m->descriptor == 0)
+        return false;
+    own = GUEST(const PoolDescriptor, m->descriptor)->kind;
+    if (own == DESCRIPTOR_KIND_STANDS_FOR)
+        own = GUEST(const PoolDescriptor, GUEST(const StandInDescriptor, m->descriptor)->stands_for)->kind;
+    return own == kind;
+}
+
+/* Returns what the original leaves behind: the last member's descriptor, or what
+ * releasing that member returned; the set itself when it is empty. */
+static uint32_t set_release_links_of_kind(const MemberSetHolder *holder, int32_t kind)
+{
+    uint32_t left = holder->set;
+    uint32_t member_va = GUEST(const MemberSet, holder->set)->first_member;
+
+    while (member_va) {
+        SetMember *m = GUEST(SetMember, member_va);
+        left = m->descriptor;
+        if (member_has_kind(m, kind)) {
+            m->flags |= MEMBER_LINKS_RELEASED;
+            left = owner_release_links(member_va);
+        }
+        member_va = m->next;
+    }
+    return left;
+}
+
+/* thiscall, (kind); eax as described above */
+void lists_glue_set_release_links_of_kind(void)
+{
+    g_eax = set_release_links_of_kind(GUEST(const MemberSetHolder, g_ecx), (int32_t)guest_arg(0));
+    guest_return(4);
+}
+
+/* Each matching member's flags, and what releasing its links writes. The members' chains
+ * may share a pool, so a release can see neighbours an earlier one changed; the ranges
+ * from the entry state still cover it: a link's new neighbour is the one an earlier,
+ * removed link had, and that link's own removal already declared it (the same goes for the
+ * tail of its bucket). A set too large for the harness's ranges gives -1. */
+int lists_writes_set_release_links_of_kind(GuestRange *out, int max)
+{
+    const MemberSetHolder *holder = GUEST(const MemberSetHolder, g_ecx);
+    int32_t kind = (int32_t)guest_arg(0);
+    uint32_t member_va = GUEST(const MemberSet, holder->set)->first_member;
+    int n = 0;
+
+    while (member_va) {
+        const SetMember *m = GUEST(const SetMember, member_va);
+        if (member_has_kind(m, kind)) {
+            int more;
+            n = add_write_range(out, max, n, member_va + (uint32_t)offsetof(SetMember, flags), sizeof(uint32_t));
+            if (n < 0)
+                return -1;
+            more = release_links_ranges_for(out + n, max - n, member_va);
+            if (more < 0)
+                return -1;
+            n += more;
+        }
+        member_va = m->next;
+    }
+    return n;
 }

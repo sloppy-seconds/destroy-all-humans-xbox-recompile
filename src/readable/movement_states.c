@@ -821,6 +821,17 @@ void movement_glue_thrust_band_update(void)
     guest_return(0);
 }
 
+/* 0x0004F5B0: the movement object's thrust supply, 0 to 1 (a virtual getter). */
+static float movement_supply(const Movement *mv) { return mv->recharge; }
+
+/* thiscall, no arguments; the result is on the x87 stack */
+void movement_glue_supply(void)
+{
+    float supply = movement_supply(MOVEMENT(g_ecx));
+    guest_return(0);
+    guest_return_st0(supply);
+}
+
 /*
  * What 0x0004F5C0 writes: nothing when the band is unchanged and not 3 (+0x110 is
  * declared then all the same, which is what lets the comparison see the band);

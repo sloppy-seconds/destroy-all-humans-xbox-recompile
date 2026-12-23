@@ -1,19 +1,25 @@
 # Current state (2026-12-23)
 
-## Readable C: CF470 done, batches by subagents under way
+## Readable C: CF470 done, 171 new routines in, audit fixes next
 
-- **CF470 and 16 others are verified** on `farm_jetpack` (300 s a phase, 0 mismatches, every
-  control call caught, route finished): CF470, CBB30, CF390, CF080, CDDA0, CED40, and the new
-  63E60, 74000, E2630, 954D0, D1870, 110570, 112F0, BA420, B9CB0, 10D950, 10DFE0.
+- **CF470 and 14 others are verified** on `farm_jetpack` (300 s a phase, 0 mismatches, every
+  control call caught, route finished): CF470, CF390, CF080, CDDA0, CED40, and the new 63E60,
+  74000, 954D0, D1870, 110570, 112F0, BA420, B9CB0, 10D950, 10DFE0. CBB30 and E2630 were just
+  as clean, but a few of their calls were skipped (below).
   `farm_jetpack` plays all of `farm_from_title` first, so one gate covers both routes.
 - **The earlier clean CF470 figures are void** (2,132,905 shadow calls and the replays before
   it). Its writes function appended keys to guest memory before the snapshot, so both versions
   started from the altered state. Fixed; the same slip was in CBB30's.
-- **Skipped calls are calls never compared**: CBB30 3, E2630 1 (issue 058).
-- **Set back to `written`**: 0xE6430 and 0xE5FF0, whose teardown path was always skipped.
-  0xE37E0 and 0xE35F0 stay unwritten for the same reason (Paul's decision).
-- `readable_check.py` refuses while this file is modified: set it aside for the scope check.
-- Manifest: **1371 verified / 25 written / 1 claimed** (1397 total). Open findings: issue 058.
+- **171 new routines** from eight subagent batches, plus 0x8AEF0 rewritten: 140 pass the live gate
+  with nothing skipped. The other 32 stay `written`: 17 never called on `farm_jetpack`, 12 passed
+  with skipped calls, 3 failed on too many skipped calls. The manifest says which.
+- **A skipped call was never compared**, so a routine with any goes back to `written` (Paul's
+  decision, 2026-12-23): 0xCBB30, 0xE2630, and 0xE6430 / 0xE5FF0 before them. 0xE37E0 and
+  0xE35F0 stay unwritten for the same reason.
+- **"Verified" on a few calls means little.** An audit of the 230 routines with 3 or fewer calls
+  found 20 with wrong behaviour and 15 with a leftover register wrong or a blind check. All are
+  back to `written`; fixes are next. List and details: issue 058.
+- Manifest: **1473 verified / 94 written / 1 claimed** (1568 total).
 
 ## Previous current state
 

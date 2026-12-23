@@ -194,6 +194,47 @@ void matrix_glue_from_quat_scale_pos(void)
 int matrix_writes_vec3(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 12; return 1; }
 int matrix_writes_mat4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 64; return 1; }
 
+/* 0x0011A920: an object's world matrix. When the object is marked as moved by its own
+ * position and rotation, the matrix is rebuilt from them first, at scale 1 (the mark is
+ * not cleared here). Returns the matrix's address. */
+#define FLAG_OWN_PLACEMENT 2u
+
+typedef struct {
+    uint8_t unknown_0x00[0x20];
+    Mat4    world;               /* +0x20 */
+    uint8_t unknown_0x60[0x80];
+    Vec3    position;            /* +0xE0 */
+    Quat    rotation;            /* +0xEC */
+    uint8_t unknown_0xFC[0x14];
+    uint8_t flags;               /* +0x110 */
+} WorldPlaced;
+_Static_assert(offsetof(WorldPlaced, world) == 0x20, "WorldPlaced layout");
+_Static_assert(offsetof(WorldPlaced, position) == 0xE0, "WorldPlaced layout");
+_Static_assert(offsetof(WorldPlaced, rotation) == 0xEC, "WorldPlaced layout");
+_Static_assert(offsetof(WorldPlaced, flags) == 0x110, "WorldPlaced layout");
+
+static uint32_t world_matrix_refresh(uint32_t self)
+{
+    static const Vec3 unit_scale = { 1.0f, 1.0f, 1.0f };
+    WorldPlaced *o = GUEST(WorldPlaced, self);
+
+    if (o->flags & FLAG_OWN_PLACEMENT)
+        mat4_from_quat_scale_pos(&o->world, &o->rotation, &unit_scale, &o->position);
+    return self + (uint32_t)offsetof(WorldPlaced, world);
+}
+
+/* thiscall, no arguments; eax = the matrix */
+void matrix_glue_world_matrix_refresh(void)
+{
+    g_eax = world_matrix_refresh(g_ecx);
+    guest_return(0);
+}
+
+int matrix_writes_world_matrix_refresh(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(WorldPlaced, world), sizeof(Mat4));
+}
+
 /* 0x000D69B0: the inverse of a rigid transform (orthonormal rotation plus
  * translation): the 3x3 part transposed, the translation -(t . column),
  * the last column (0, 0, 0, 1). Built in an aligned temporary and copied
@@ -1125,6 +1166,33 @@ static bool point_in_matrix_cube(const Mat4 *M, const Vec3 *point)
 void matrix_glue_point_in_matrix_cube(void)
 {
     g_eax = point_in_matrix_cube(GUEST(const Mat4, g_ecx), GUEST(const Vec3, guest_arg(0)));
+    guest_return(4);
+}
+
+/* 0x00065E70: is a point outside all of up to eight box volumes? Each volume is a matrix
+ * that takes the box to the cube from -1 to +1 (point_in_matrix_cube); the list ends at the
+ * first null pointer. An empty list leaves every point outside. */
+enum { VOLUME_LIST_MAX = 8 };
+
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t volumes[VOLUME_LIST_MAX];   /* +0x04  Mat4 *, ended by a 0 */
+} VolumeList;
+_Static_assert(offsetof(VolumeList, volumes) == 4, "VolumeList layout");
+
+static bool point_outside_volumes(const VolumeList *list, const Vec3 *point)
+{
+    for (int i = 0; i < VOLUME_LIST_MAX && list->volumes[i]; i++)
+        if (point_in_matrix_cube(GUEST(const Mat4, list->volumes[i]), point))
+            return false;
+    return true;
+}
+
+/* thiscall, one argument (the point); ret 4; the caller reads al only */
+void matrix_glue_point_outside_volumes(void)
+{
+    const bool outside = point_outside_volumes(GUEST(const VolumeList, g_ecx), GUEST(const Vec3, guest_arg(0)));
+    g_eax = (g_eax & ~0xFFu) | (outside ? 1u : 0u);
     guest_return(4);
 }
 
@@ -3527,4 +3595,91 @@ static int placed_tree_ranges(GuestRange *out, int max, int n, uint32_t self)
 int matrix_writes_placed_tree_update(GuestRange *out, int max)
 {
     return placed_tree_ranges(out, max, 0, g_ecx);
+}
+
+/* 0x000C2860 and 0x000C0CB0: two classes built on the oriented object of 0x000BA090.
+ * Each runs that constructor on (vector, orientation), puts its own vtable in place and
+ * starts its own fields. What the fields mean is not known yet. */
+#define VTABLE_231D90 0x00231D90u
+#define VTABLE_231BD0 0x00231BD0u
+
+typedef struct {
+    OrientedObject base;         /* +0x000 */
+    Float4 zero_0xC0;
+    Float4 zero_0xD0;
+    Float4 ones_0xE0;
+    Float4 zero_0xF0;
+    Float4 zero_0x100;
+} OrientedObjectWithUnits;
+_Static_assert(offsetof(OrientedObjectWithUnits, ones_0xE0) == 0xE0, "OrientedObjectWithUnits layout");
+_Static_assert(sizeof(OrientedObjectWithUnits) == 0x110, "OrientedObjectWithUnits layout");
+
+typedef struct {
+    OrientedObject base;         /* +0x00 */
+    uint32_t zero_0xC0;
+} OrientedObjectPlain;
+_Static_assert(offsetof(OrientedObjectPlain, zero_0xC0) == 0xC0, "OrientedObjectPlain layout");
+
+/* 0x000C2860: the variant with four unit values, four zero vectors and -1 at +0x10. The
+ * game allocates 0x110 bytes for it (0x000BA4F0), which is what is laid out here. */
+static void oriented_object_with_units_construct(OrientedObjectWithUnits *o, const Float4 *vector,
+                                                 const Quat *orientation)
+{
+    static const Float4 zero;
+    static const Float4 ones = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+    const float minus_one = -1.0f;
+
+    oriented_object_construct(&o->base, vector, orientation);
+    o->base.vtable = VTABLE_231D90;
+    o->ones_0xE0 = ones;
+    o->zero_0xF0 = zero;
+    o->zero_0x100 = zero;
+    o->zero_0xC0 = zero;
+    o->zero_0xD0 = zero;
+    memcpy(&o->base.unknown_0x10, &minus_one, sizeof minus_one);
+}
+
+/* thiscall, (vector, orientation) both by pointer; eax = the object */
+void matrix_glue_oriented_object_with_units_construct(void)
+{
+    uint32_t self = g_ecx;
+    oriented_object_with_units_construct(GUEST(OrientedObjectWithUnits, self),
+                                         GUEST(const Float4, guest_arg(0)), GUEST(const Quat, guest_arg(1)));
+    g_eax = self;
+    guest_return(8);
+}
+
+int matrix_writes_oriented_object_with_units_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(OrientedObjectWithUnits));
+}
+
+/* 0x000C0CB0: the variant whose own word, the value at +0x10 and the one at +0x2C start
+ * at zero, and whose second vector copy has 1.0 in its fourth lane. (The original clears
+ * +0x2C through the setter 0x000C08F0, and registers an exception frame it takes down
+ * again.) */
+static void oriented_object_plain_construct(OrientedObjectPlain *o, const Float4 *vector,
+                                            const Quat *orientation)
+{
+    oriented_object_construct(&o->base, vector, orientation);
+    o->base.vtable = VTABLE_231BD0;
+    o->zero_0xC0 = 0;
+    o->base.unknown_0x10 = 0;
+    o->base.zero_0x20.lane[3] = 0.0f;
+    o->base.vector_0x70.lane[3] = 1.0f;
+}
+
+/* thiscall, (vector, orientation) both by pointer; eax = the object */
+void matrix_glue_oriented_object_plain_construct(void)
+{
+    uint32_t self = g_ecx;
+    oriented_object_plain_construct(GUEST(OrientedObjectPlain, self), GUEST(const Float4, guest_arg(0)),
+                                    GUEST(const Quat, guest_arg(1)));
+    g_eax = self;
+    guest_return(8);
+}
+
+int matrix_writes_oriented_object_plain_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(OrientedObjectPlain));
 }
