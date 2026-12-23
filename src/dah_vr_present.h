@@ -19,6 +19,8 @@ typedef struct {
 int  dah_gpu_draw_present_begin(DahPresentInfo *info);
 int  dah_gpu_draw_present_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target,
                               SDL_GPUTextureFormat fmt, uint32_t w, uint32_t h, int eye);
+int  dah_gpu_draw_present_menu(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target,
+                               SDL_GPUTextureFormat fmt, uint32_t w, uint32_t h);
 int  dah_gpu_draw_present(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *swap,
                           SDL_GPUTextureFormat fmt, uint32_t dw, uint32_t dh);
 void dah_gpu_draw_present_done(void);

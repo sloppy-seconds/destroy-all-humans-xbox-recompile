@@ -439,8 +439,9 @@ int dah_xr_put_eye(SDL_GPUCommandBuffer *cmd, int eye, SDL_GPUTexture *src, uint
     if (!pose_id || v->id != pose_id) {
         static int once;
         if (!once++)
-            XLOG("eye picture with pose %u, unknown or older than %d frames (now at %u): left out\n",
-                 pose_id, DAH_XR_POSES, s_pose_n);
+            XLOG("eye picture with pose %u, unknown or older than %d frames (now at %u): "
+                 "the last pair stays\n", pose_id, DAH_XR_POSES, s_pose_n);
+        s_eye_at[eye].show = s_eye[eye].filled;
         return 0;
     }
     if (!put(cmd, &s_eye[eye], src, s_eye_w, s_eye_h))

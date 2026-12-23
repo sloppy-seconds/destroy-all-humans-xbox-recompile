@@ -93,7 +93,8 @@ int main(int argc, char **argv)
     SDL_GPUTexture *eye[2] = { 0 }, *wall = NULL, *panel = NULL;
     float lo[3] = { 9, 9, 9 }, hi[3] = { -9, -9, -9 }, ipd_lo = 9, ipd_hi = 0;
     int focused = 0, touched = 0, stale_refused = -1, i;
-    DahXrFrame old[3] = { 0 };
+    DahXrFrame old[3] = { 0 }, first = { 0 };
+    uint32_t oldest = 0;
     int64_t period = 0;
     Uint64 t0, limit;
     pthread_t th;
@@ -144,14 +145,27 @@ int main(int argc, char **argv)
                 }
                 late += from != &f;
                 expect |= 1;
+            } else if (mode == 1 && rendered % 40 == 20) {
+                /* A pose nobody has: refused, and the last pair stays up. */
+                uint32_t no = f.pose_id > DAH_XR_POSES ? f.pose_id - DAH_XR_POSES : f.pose_id + 1;
+                stale_refused = !dah_xr_put_eye(cmd, 0, eye[0], no) && !dah_xr_put_eye(cmd, 1, eye[1], no);
+                expect |= 1;
+            } else if (mode == 1 && rendered % 40 == 22 && old[0].pose_id) {
+                /* The game stood still for a second: its pose is kept. */
+                const DahXrFrame *from = first.pose_id && f.pose_id - first.pose_id < DAH_XR_POSES
+                                         ? &first : &old[2];
+                for (i = 0; i < 2; i++) {
+                    draw_eye(cmd, from, i, eye[i], wall, 0);
+                    if (!dah_xr_put_eye(cmd, i, eye[i], from->pose_id)) wrong++;
+                }
+                oldest = SDL_max(oldest, f.pose_id - from->pose_id);
+                expect |= 1;
             } else if (mode == 1) {
                 for (i = 0; i < 2; i++)
                     dah_xr_put_eye(NULL, i, NULL, 0);
                 repeats++;
                 expect |= 1;
             }
-            if (mode == 2 && stale_refused < 0 && f.pose_id > DAH_XR_POSES + 1)
-                stale_refused = !dah_xr_put_eye(cmd, 0, eye[0], f.pose_id - DAH_XR_POSES);
             if (mode == 0 || mode == 2) {
                 if (rendered % 3 == 0 || rendered < 3) {
                     clear(cmd, panel, 0.8f, 0.2f, (float)(n % 60) / 60);
@@ -168,6 +182,7 @@ int main(int argc, char **argv)
             }
             ipd = sqrtf(ipd);
             ipd_lo = SDL_min(ipd_lo, ipd); ipd_hi = SDL_max(ipd_hi, ipd);
+            if (!first.pose_id) first = f;
             old[2] = old[1]; old[1] = old[0]; old[0] = f;
             rendered++;
         }
@@ -180,15 +195,19 @@ int main(int argc, char **argv)
            "controllers %d; other thread's submits %lu\n", n, rendered,
            (SDL_GetTicks() - t0) / 1000.0, period / 1e6, focused, touched, side_submits);
     printf("RESULT layers taken: none %lu, eyes %lu, panel %lu, both %lu; %lu not as asked; "
-           "%lu eye pairs from an old pose, %lu repeated; stale pose refused %d\n",
-           by_mode[0], by_mode[1], by_mode[2], by_mode[3], wrong, late, repeats, stale_refused);
+           "%lu eye pairs from an old pose (oldest %u frames), %lu repeated; unknown pose refused %d\n",
+           by_mode[0], by_mode[1], by_mode[2], by_mode[3], wrong, late, oldest, repeats, stale_refused);
     printf("RESULT head range in units: x %.3f y %.3f z %.3f; between the eyes %.4f..%.4f\n",
            hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], ipd_lo, ipd_hi);
     stop = 1;
     pthread_join(th, NULL);
     dah_xr_stop();
+    SDL_ReleaseGPUTexture(dev, eye[0]);
+    SDL_ReleaseGPUTexture(dev, eye[1]);
+    SDL_ReleaseGPUTexture(dev, wall);
+    SDL_ReleaseGPUTexture(dev, panel);
     SDL_DestroyGPUDevice(dev);
     dah_xr_quit();
     printf("RESULT clean end\n");
-    return !(focused && rendered && !wrong && hi[0] - lo[0] > 0.001f && ipd_lo > 0.01f);
+    return !(focused && rendered && !wrong && stale_refused != 0 && hi[0] - lo[0] > 0.001f && ipd_lo > 0.01f);
 }

@@ -179,8 +179,9 @@ Side by side in one window. The cheapest test of the riskiest idea.
 
 ### 3. OpenXR (issue 061)
 
-- [ ] SDL 3.6.0 has OpenXR support in its GPU API, and its XR notes cover a Quest build. We bundle
-      3.4.22 (`cmake/dah_bundled_deps.cmake`): upgrade first, on its own, with the usual checks.
+- [x] SDL's OpenXR support is in no release yet (2026-12-23): it is on the way to 3.6.0 and in the
+      preview 3.5.2, which `-DDAH_SDL3_XR=ON` takes. Off, the game keeps 3.4.22. One version for both
+      when 3.6.0 is out.
 - [ ] A session, one image per eye, head pose -> E, the runtime's own projection -> P_eye.
 - [ ] Redraw the last queue at the headset's rate. Depth to the runtime if it takes it.
 - [ ] Interface, movies and cutscenes on a panel. Recentre, pause when the headset comes off.

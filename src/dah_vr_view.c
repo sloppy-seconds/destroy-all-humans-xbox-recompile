@@ -288,6 +288,9 @@ int dah_vr_drawn_pose(uint32_t *pose_id)
 #define CAMERA_MANAGER_VA   0x00286788u
 #define ON_FOOT_CAMERA_VTABLE 0x002298B0u
 #define SAUCER_CAMERA_VTABLE  0x0022EF48u
+/* 0x0004C710 does not draw Crypto while a wall leaves the camera less than this part of its
+ * distance (0.3 at first). */
+#define HIDE_CRYPTO_BELOW_VA 0x0025ABBCu
 enum { MANAGER_CURRENT = 0x14, NODE_LENS = 0x18, LENS_TARGET = 0x1C };
 
 static float s_aim_view[16];            /* the player's place, the game's direction */
@@ -341,9 +344,11 @@ void dah_vr_view_setup(void)
                 tilt[i][j] = game[i][0] * level[j][0] + game[i][1] * level[j][1] + game[i][2] * level[j][2];
     }
     if (s_placed) {
-        if (s_first_person && kind == ON_FOOT_CAMERA_VTABLE)
+        if (s_first_person && kind == ON_FOOT_CAMERA_VTABLE) {
+            *GUEST(float, HIDE_CRYPTO_BELOW_VA) = 2.0f;     /* always: we are inside his head */
             memcpy(at, GUEST(const float, GUEST_U32(GUEST_U32(camera + CAMERA_NODE) + NODE_LENS) + LENS_TARGET),
                    sizeof at);
+        }
         view_from_axes((const float (*)[3])level, at, GUEST(float, camera + CAMERA_VIEW));
         view_from_axes((const float (*)[3])game, at, s_aim_view);
         for (int i = 0; i < 3; i++) {

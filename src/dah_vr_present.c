@@ -45,12 +45,17 @@ static int picture_size(Picture *p, uint32_t w, uint32_t h, SDL_GPUTextureFormat
 /* The controllers for the game, which looks 30 times a second: a press shorter than that counts. */
 static pthread_mutex_t s_touch_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned s_pressed;
+static uint64_t s_pressed_at;
 
 static void touch_gather(void)
 {
     DahTouchState t;
     dah_xr_touch(&t);
     pthread_mutex_lock(&s_touch_mu);
+    if (SDL_GetTicks() - s_pressed_at > 200)
+        s_pressed = 0;                  /* the game was not looking (a level load) */
+    if (t.buttons)
+        s_pressed_at = SDL_GetTicks();
     s_pressed |= t.buttons;
     pthread_mutex_unlock(&s_touch_mu);
 }
@@ -70,6 +75,7 @@ static void *xr_thread(void *unused)
     static Picture eye[2], panel;
     unsigned long frames = 0, pairs = 0, panels = 0, shown = 0;
     int eyes_up = 0;                    /* what the headset last got: eyes or the panel */
+    int menu_up = 0, asleep = 0, lost = 0;
     uint64_t t0;
 
     (void)unused;
@@ -91,10 +97,18 @@ static void *xr_thread(void *unused)
             dah_xr_recentre();
         dah_vr_get_motors(&low, &high);
         dah_xr_rumble((float)low / 65535.0f, (float)high / 65535.0f);
-        if (!dah_xr_frame_begin(&f))
+        if (!dah_xr_frame_begin(&f)) {
+            if (++asleep == 20)         /* the headset is off: the window has the game, flat */
+                dah_vr_set_eyes(NULL, 0);
             continue;
+        }
+        asleep = 0;
         touch_gather();
-        dah_vr_set_eyes(f.eyes ? f.eye : NULL, f.pose_id);
+        /* Tracking lost for a moment: the last place will do rather than a jump to the panel. */
+        if (f.eyes || ++lost > 72)
+            dah_vr_set_eyes(f.eyes ? f.eye : NULL, f.pose_id);
+        if (f.eyes)
+            lost = 0;
         if (!f.render) {
             dah_xr_frame_end(NULL);
             continue;
@@ -109,6 +123,10 @@ static void *xr_thread(void *unused)
                         dah_xr_put_eye(cmd, i, eye[i].t, p.pose_id);
                     }
                 pairs++;
+                menu_up = picture_size(&panel, p.w, p.h, f.format)
+                          && dah_gpu_draw_present_menu(cmd, panel.t, f.format, p.w, p.h);
+                if (menu_up)
+                    dah_xr_put_panel(cmd, panel.t, p.w, p.h, 1);
             } else if (picture_size(&panel, p.w, p.h, f.format)) {
                 dah_gpu_draw_present(cmd, panel.t, f.format, p.w, p.h);
                 dah_xr_put_panel(cmd, panel.t, p.w, p.h, 0);
@@ -118,8 +136,8 @@ static void *xr_thread(void *unused)
             if (eyes_up)
                 for (int i = 0; i < 2; i++)
                     dah_xr_put_eye(NULL, i, NULL, 0);
-            else
-                dah_xr_put_panel(NULL, NULL, 0, 0, 0);
+            if (!eyes_up || menu_up)
+                dah_xr_put_panel(NULL, NULL, 0, 0, eyes_up);
         }
         dah_xr_frame_end(cmd);
         dah_gpu_draw_present_done();

@@ -1493,7 +1493,12 @@ static int window_wanted(void)
 static void *guest_main_thread(void *arg)
 {
     (void)arg;
-    exit(s_guest_main());     /* the guest returning ends the process, as before */
+    const int code = s_guest_main();
+    if (s_xr) {                 /* a runtime's threads do not survive a normal exit */
+        fflush(NULL);
+        _exit(code);
+    }
+    exit(code);                 /* the guest returning ends the process, as before */
     return NULL;
 }
 #endif

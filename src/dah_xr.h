@@ -66,9 +66,12 @@ int  dah_xr_frame_begin(DahXrFrame *f);    /* [XR] 0: no frame now (it has waite
 /* [XR] Record the copy of a picture. The texture needs no special usage flags; it must stay
  * unchanged until dah_xr_frame_end. 0 on failure (the layer is left out of this frame).
  * pose_id: the frame whose eye[] the picture was drawn from, one of the last DAH_XR_POSES;
- * the same for both eyes. src NULL shows this eye's last picture again, at the pose it had,
- * however old: pose_id is then that picture's, or 0 for "whatever it was". */
-#define DAH_XR_POSES 32
+ * the same for both eyes. That is over ten seconds: the game may stop for a level load, and a
+ * picture of any age is right once the runtime has turned it. An id that is not there gives 0
+ * and shows the last pair instead, so the headset never blinks. src NULL shows this eye's last
+ * picture again, at the pose it had: pose_id is then that picture's, or 0 for "whatever it
+ * was". */
+#define DAH_XR_POSES 1024
 int  dah_xr_put_eye(SDL_GPUCommandBuffer *cmd, int eye, SDL_GPUTexture *src, uint32_t pose_id);
 /* [XR] src NULL shows the previous panel picture again. alpha: the panel is drawn over the
  * eyes with the picture's alpha (not premultiplied); 0: opaque. */
