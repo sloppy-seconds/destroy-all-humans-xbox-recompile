@@ -4,7 +4,7 @@ Goal: a standalone Quest 3S app that shows the game in stereo 3D with head track
 Third person first; first person is an option at the end. Written 2026-12-23.
 
 **Status (2026-12-23): stereo, a headset session, head culling and the controls are written and tried
-on the PC. Nothing has run on a real headset.** What was run is under "Results" below. "Read"
+on the PC, and the Android apps are built. Nothing has run on a real headset.** What was run is under "Results" below. "Read"
 means read in the disassembly; "expected" means it still has to be shown.
 
 Issues: 059 (stereo on the PC), 060 (Android, flat), 061 (OpenXR), 062 (first person),
@@ -87,14 +87,14 @@ download. The player copies their own disc image (or extracted folder) to the he
 Already done for the PC and reusable: reading an image in place without unpacking it, and
 checking that it is this game (`docs/release-builds-plan.md`, "Game and save locations").
 
-- [ ] **First run**: no disc found -> a page in the headset says what to copy and where, with a
+- [x] **First run**: no disc found -> a page in the headset says what to copy and where, with a
       "choose file" button (Android's own file picker, so the app needs no wide storage permission).
 - [ ] **By cable**: the image goes in the app's own storage folder or in Downloads. Find out on
       the device which of the two the headset shows to a PC over USB; newer Android versions hide
       `Android/data` from other apps. `adb push` works for developers either way.
-- [ ] The picker returns an open file, not a path. `kernel_disc.c` opens a path today: add an
-      entry that takes a file descriptor.
-- [ ] Remember the choice, and re-check it at start.
+- [x] The picker returns an open file, not a path: `xbox_disc_mount_fd`, on the PC `--game-disc-fd`.
+- [x] On Android only a disc image, not an extracted folder.
+- [x] Remember the choice, and re-check it at start.
 - [ ] Saves go in the app's private storage, with export and import: uninstalling deletes them.
 - Not used: Android expansion files (OBB). They are for a publisher's own data.
 
@@ -167,6 +167,8 @@ simulated one (its compositor shows nothing), or `DAH_VR_HEAD`, a head held stil
 | the session code alone | 300 s, 21,600 frames; start and stop 20 times | every frame showed the layers asked for |
 | Touch controllers as a pad | 1,319 checks; a script of controller states reaches the farm | same loops and place as the pad route |
 | gathered drawing (`DAH_GPU_GATHER`) | left eye the old way, right eye gathered, one picture | at most 0.005% differ; about 350 draws a submit |
+| the flat Android app | an emulator that translates arm64, about 2 frames a second | save loaded, farm reached |
+| the headset Android app | same emulator, no OpenXR there | starts, finds no runtime, goes flat |
 
 **Not checked, because it needs the headset:** comfort, scale to the eye, real controllers and
 vibration, taking the headset off, the lopsided fields of view of real lenses (unit-tested only),
@@ -199,11 +201,12 @@ Side by side in one window. The cheapest test of the riskiest idea.
 
 ### 2. The flat game on the Quest (issue 060)
 
-- [ ] Android NDK build. The arm64 work is done on Linux (`docs/macos-build-plan.md` phase 0).
+- [x] Android NDK build (`tools/android/apk.sh`, `android/README.md`). The arm64 work is done on Linux (`docs/macos-build-plan.md` phase 0).
       Expected trouble: signals and memory mapping in the toolkit's POSIX layer.
-- [ ] SDL3's Android project, Vulkan, a Bluetooth gamepad, audio. Whether Android passes the Touch
+- [x] SDL3's Android project and Vulkan: in an emulator the flat app loads a save and reaches the farm.
+- [ ] A Bluetooth gamepad and audible sound: not tried. Whether Android passes the Touch
       controllers to a flat app as a gamepad is not known: try it.
-- [ ] The disc, as above.
+- [x] The disc, as above.
 - [ ] **Measure**: the farm route for 300 s, time per frame on each thread, temperature. Go or no-go.
 
 ### 3. OpenXR (issue 061)
