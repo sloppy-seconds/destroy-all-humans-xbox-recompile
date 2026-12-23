@@ -34,6 +34,7 @@
   shadow cannot check, 4 from `powers.c` (above), and 0xC79D0, whose check was wrong, not its C (now
   by trace). Issue 058 lists them.
 - Manifest: **1492 verified / 75 written / 1 claimed** (1568 total).
+- **VR on the Quest 3S** is planned, nothing built: `docs/vr-plan.md`, issues 059 to 064.
 
 ## Previous current state
 

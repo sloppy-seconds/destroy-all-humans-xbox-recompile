@@ -1,0 +1,221 @@
+# VR plan: the game on a Meta Quest 3S
+
+Goal: a standalone Quest 3S app that shows the game in stereo 3D with head tracking.
+Third person first; first person is an option at the end. Written 2026-12-23.
+
+**Status: nothing here has been built or run.** "Read" below means read in the disassembly
+on that date; "expected" means it still has to be shown.
+
+Issues: 059 (stereo on the PC), 060 (Android, flat), 061 (OpenXR), 062 (first person),
+063 (the routines to rewrite first), 064 (controls).
+
+## Decisions
+
+- **Third person first.** The player sits behind Crypto and looks around. The game's camera
+  still follows Crypto; the head moves relative to it.
+- **The disc is never in the APK.** The app ships our code only, as every other release does
+  (`docs/release-builds-plan.md`). See "The player's disc" below.
+- **Every VR change is a switch, off = today's output** (`docs/graphics-improvement-plan.md`,
+  ground rule 1), so the comparison with the console keeps working.
+- **The game stays at its fixed 30 steps a second.** Running it faster speeds the game up.
+- Whether the translated code may be handed out at all is issue 028's question, not this plan's.
+
+## How a frame gets its camera (read)
+
+`cam` is the object at `[0x250E60]`, `queue` the one at `[0x251D6C]`. Vectors are rows.
+
+| step | routine | what it does |
+|---|---|---|
+| 1 | `0x113750` | a camera's message handler; one message makes its node the current one, `cam+0xEC` |
+| 2 | `0xE9650` | draws the world: begin frame, scene (`0xF6420`), hooks at `cam+0x278`, end frame |
+| 3 | `0xE0A40` | begin frame: calls `0xE9920`, then builds the **projection** at `cam+0x10` |
+| 4 | `0xE9920` | from the current camera node: the **view** matrix `cam+0x50`, its inverse `+0x90`, near/far `+0x108/+0x10C`, half-width and half-height at depth 1 `+0x100/+0x104`, the frustum's corners `+0x114` and side planes `+0x18C` |
+| 5 | `0xDFED0` (verified) | tests a sphere against those near/far limits and planes |
+| 6 | `0xEFF80`, `0xECA70`, `0xE86F0`, ... | each drawable multiplies its world-view matrix by `cam+0x10` (`0xD64A0`, verified) and stores the 64-byte result in the queue's array at `queue+0x58` |
+| 7 | `0xEAAE0` | runs the queue. For each item whose matrix index changed it uploads that matrix to vertex constants `0x24..0x27` |
+| 8 | `0xEA0D0` | runs the queue's command words: viewport, render targets, the sun-flare visibility test (which uploads a matrix to `0x24` too) |
+
+## Why stereo should be one matrix
+
+Every matrix in step 7 is (world x view) x P, with P the one projection at `cam+0x10`. For an eye
+whose view differs from the camera's by E and whose projection is P_eye:
+
+    M_eye = M x C,    C = inverse(P) x E x P_eye
+
+C is the same for every item drawn with the main camera. So the second eye should need no
+change to the code that builds matrices: run the queue once per eye, multiplying by that
+eye's C at the upload. It also gives head tracking between game steps: keep the last queue
+and run it again with a new E.
+
+To be shown, not assumed:
+
+- [ ] Every world item takes its position from `0x24..0x27`. Skinned meshes and particles are the
+      ones to check first.
+- [ ] Which items must NOT get C. Known: the 3D windows inside the interface. `0x1A02D0` saves
+      `cam+0x10` and `cam+0x50`, puts its own projection in, and `0x1A0160` puts the camera's
+      back; about 8 a frame on the farm. Then the flat HUD (`0xE9090`), shadow maps and full-screen
+      passes. The queue's byte `+0x92` goes up at every such change and is copied into each
+      item, so it can mark them.
+- [ ] Lighting, fog and reflections use other constants computed for one eye. Decide per effect
+      whether the error is visible.
+- [ ] The back end keeps what a queue refers to alive long enough to run it again.
+
+## The hard parts
+
+1. **Speed on the headset: unknown, and it decides the project.** An early profile on the
+   PC had the thread that decodes the GPU commands at about 95% of a core
+   (`docs/gpu-vertex-shaders-plan.md`); vertex programs have since moved to the GPU. Measure on the
+   Quest before building anything past phase 2. Running the second eye by replaying
+   decoded batches in our back end, rather than running the queue twice, would avoid decoding twice.
+2. **Things missing at the edges.** The game culls to its own view. The widened limits belong in
+   `0xE9920`, whose planes every test uses. The level of detail also depends on the camera
+   (`0xE2C90`, `0xF34D0`).
+3. **30 steps, 72 or more pictures.** The head must be sampled for every picture. Moving things
+   still step at 30; turning by the stick will judder unless we do it in the head transform.
+4. **The interface.** Drawn for a 640x480 screen. Put it on a panel in front of the player.
+5. **Cutscenes, movies and camera cuts.** Show them on the same kind of panel at first: a camera
+   the player does not control is the usual cause of sickness.
+6. **Scale.** Units per metre must come from the game's data, not by eye.
+
+## The player's disc
+
+The disc is 2.2 GB of someone else's work. It stays out of the APK, the repository and any
+download. The player copies their own disc image (or extracted folder) to the headset once.
+Already done for the PC and reusable: reading an image in place without unpacking it, and
+checking that it is this game (`docs/release-builds-plan.md`, "Game and save locations").
+
+- [ ] **First run**: no disc found -> a page in the headset says what to copy and where, with a
+      "choose file" button (Android's own file picker, so the app needs no wide storage permission).
+- [ ] **By cable**: the image goes in the app's own storage folder or in Downloads. Find out on
+      the device which of the two the headset shows to a PC over USB; newer Android versions hide
+      `Android/data` from other apps. `adb push` works for developers either way.
+- [ ] The picker returns an open file, not a path. `kernel_disc.c` opens a path today: add an
+      entry that takes a file descriptor.
+- [ ] Remember the choice, and re-check it at start.
+- [ ] Saves go in the app's private storage, with export and import: uninstalling deletes them.
+- Not used: Android expansion files (OBB). They are for a publisher's own data.
+
+## Controls
+
+What the game reads (its own binding table in the disc's scripts, and `docs/lua-api.md` § Input):
+
+| Xbox pad | on foot | with the target lock held | elsewhere |
+|---|---|---|---|
+| left stick | move | move | menus |
+| right stick | camera | flick to the next target | |
+| right stick click | camera behind Crypto | | |
+| left trigger | target lock | held | |
+| right trigger | fire | fire | saucer: fire |
+| A | jump, held: jetpack | read mind | menus: accept; saucer: take off, land |
+| B | | second ability; holding an object: move it away | menus: back |
+| X | next weapon | third ability; holding an object: pull it in | |
+| Y | secondary fire | psychokinesis; holding an object: throw | |
+| START, BACK | pause, select | | BACK also launches a mission |
+| d-pad | not known | not known | menus |
+| Black, White | only cheat codes and a debug menu | | |
+| left stick click | nothing | | |
+
+A pair of Touch controllers has two sticks with clicks, two triggers, two grips, A B X Y and one
+menu button. The other system button belongs to the headset. Missing against the pad: BACK, the
+d-pad, Black and White. First layout, third person:
+
+| Touch | gives |
+|---|---|
+| sticks, stick clicks (right), triggers, A B X Y | the same as on the pad |
+| menu button | START |
+| left stick click | BACK (the game does not use this click) |
+| left grip held + left stick | d-pad |
+| left grip held + X, Y | White, Black (cheat codes) |
+| right grip | free: recentre, or later a hand gesture |
+
+- [ ] One more input source that fills the same Xbox pad state as the SDL gamepad, so the game sees
+      an ordinary controller and routes and replays keep working. OpenXR actions, with bindings
+      suggested for Touch; the player can rebind through the headset's or our own settings.
+- [ ] No extra dead zone: the game applies its own (0.25). It counts a trigger as pressed past half.
+- [ ] The jump and the mind reading are both A. The game decides by whether the lock was already
+      up, so the lock and A must reach it in the order they were pressed.
+- [ ] Vibration: the game's setting and calls to the controllers' haptics.
+- [ ] Find out what the d-pad does outside menus, and whether the left stick alone can drive every
+      menu. If so the grip shift is only for cheats.
+- [ ] Button prompts on screen show Xbox buttons. A B X Y match by name but not by place: X and Y
+      are under the left thumb. Check that lock + X or Y and the left stick can be used together;
+      if not, offer a second layout.
+- [ ] Turning: smooth and snap. Whether the right stick may still tilt the camera is a comfort question.
+- [ ] A Bluetooth gamepad works too; phase 2 needs only that.
+- Pointing with a hand (aim, lock, throw) changes how the game picks targets: phase 4, after the
+  lock-on code is understood, and as an option.
+
+## Phases
+
+### 1. Stereo on the PC, no headset (issue 059)
+
+Side by side in one window. The cheapest test of the riskiest idea.
+
+- [ ] `DAH_STEREO=<mm between the eyes>`, off by default. In our back end, multiply constants
+      `0x24..0x27` by C for the main camera's items.
+- [ ] A check that does not depend on looks: with E and P_eye set to the camera's own, the
+      picture equals the normal one.
+- [ ] List every item drawn on the farm by whether it uses C, and why.
+- [ ] Widen the view in `0xE9920` and show that objects at the edge stay.
+- [ ] Frame time from `tools/bench_farm.sh`, before and after.
+
+### 2. The flat game on the Quest (issue 060)
+
+- [ ] Android NDK build. The arm64 work is done on Linux (`docs/macos-build-plan.md` phase 0).
+      Expected trouble: signals and memory mapping in the toolkit's POSIX layer.
+- [ ] SDL3's Android project, Vulkan, a Bluetooth gamepad, audio. Whether Android passes the Touch
+      controllers to a flat app as a gamepad is not known: try it.
+- [ ] The disc, as above.
+- [ ] **Measure**: the farm route for 300 s, time per frame on each thread, temperature. Go or no-go.
+
+### 3. OpenXR (issue 061)
+
+- [ ] SDL 3.6.0 has OpenXR support in its GPU API, and its XR notes cover a Quest build. We bundle
+      3.4.22 (`cmake/dah_bundled_deps.cmake`): upgrade first, on its own, with the usual checks.
+- [ ] A session, one image per eye, head pose -> E, the runtime's own projection -> P_eye.
+- [ ] Redraw the last queue at the headset's rate. Depth to the runtime if it takes it.
+- [ ] Interface, movies and cutscenes on a panel. Recentre, pause when the headset comes off.
+- [ ] The Touch controllers (issue 064, "Controls" above).
+
+### 4. First person, optional (issue 062)
+
+- [ ] The camera at Crypto's head; the head and what hangs on it not drawn.
+- [ ] Aiming: the lock-on (`src/readable/lockon.c`) scores targets around the camera's direction.
+      Decide whether head, hand or stick aims.
+- [ ] Jetpack, saucer and mind reading each move the camera: a comfort setting for each.
+
+## Routines to rewrite first (issue 063)
+
+Stereo can start without any of these: the hooks sit in our back end. Readable C makes them
+safe to **change**, and says what the fields mean. Order: what VR has to modify, then what
+it has to understand. Calls a frame are from `farm_jetpack` coverage, 9,289 frames. "Waits for"
+lists callees with no verified readable C.
+
+| # | routine | bytes | calls a frame | why | waits for |
+|---|---|---|---|---|---|
+| 1 | `0xE9920` view set-up | 1200 | 1 | position, field of view, culling planes: the routine VR changes most | nothing |
+| 2 | `0xE0A40` begin frame | 357 | 1 | builds the projection | `0xE9920`, `0xE8FF0`; D3D calls |
+| 3 | `0x1A02D0`, `0x1A0160` interface 3D window, begin and end | 896, 269 | 8 | must be left out of stereo. `0x1A0160` is written, not yet verified | `0x19FE80` |
+| 4 | `0x19FE80` window rectangle in pixels | 210 | 4 | needed by 3 | nothing |
+| 5 | `0x113750`, `0x1133E0`, `0x1138E0` current camera | 386, 100, 61 | 6 | who sets the camera, and when it cuts | each other |
+| 6 | `0xE03F0`, `0xE0300` viewport | 202, 99 | 10, 5 | viewport constants 1 and 2 | D3D calls |
+| 7 | `0xE9650` draw the world | 85 | 1 | the frame's order; where a second pass would go | `0xF6420` |
+| 8 | `0xEAAE0`, `0xEA0D0`, `0xEBB40` queue | 4034, 1513, 377 | 370, 120, 1 | uploads every matrix | 6, `0xE9E80`, `0xE6610`, others; many D3D calls |
+| 9 | `0xEFF80`, `0xECA70`, `0xEF570`, `0xEFAD0`, `0xE86F0` main drawables | 1284, 592, 799, 617, 1239 | 107, 61, 53, 20, 34 | confirm that all positions go through `cam+0x10` | `0xEF3B0`, `0xF7C90`, `0x19FDD0`, `0xE8290` |
+| 10 | `0xE2C90`, `0xE5150`, `0xF33B0` level of detail | 412, 199, 42 | 231, 1, 143 | detail by distance from the camera | `0xF30E0`, `0xF31F0`, `0xF2A40`, `0x139AF0` |
+| 11 | `0xF6420`, `0xDF0E0` scene and lights | 2489, 3565 | 1, 205 | what is drawn, shadow passes | `0xF2680`, `0xF2A40` |
+
+`0x139AF0` (float to integer) is called by many of these and is not ported: worth doing early.
+Rows 1, 4 and 5 are ready now and make a first batch. Rows 2, 6 and 8 call Direct3D: settle how
+such a routine is checked before starting them.
+
+Not found yet: the routine that moves the third-person camera (stick, following, collision).
+`0x113750` calls each camera's own update through its table; follow that. Needed for phase 4,
+useful for turning in phase 3.
+
+## Sources
+
+- Quest 3S: 1832x1920 per eye, 72/90/120 Hz, Snapdragon XR2 Gen 2, 8 GB
+  (https://www.meta.com/quest/compare/, https://developers.meta.com/horizon/resources/compare-devices/)
+- Touch controller inputs: https://docs.unity3d.com/Packages/com.unity.xr.openxr@1.17/manual/features/oculustouchcontrollerprofile.html
+- SDL and OpenXR: https://wiki.libsdl.org/SDL3/README-xr, https://wiki.libsdl.org/SDL3/SDL_CreateGPUXRSession
