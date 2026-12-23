@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DAH recomp</string>
+    <string name="need_disc">This app has no game in it. It needs your own copy of Destroy All Humans! for the Xbox (NTSC), as a disc image (.iso or .xiso).\n\nCopy the image to this device, for example to Download with a USB cable, then choose it here. It is read where it is, and the choice is remembered.</string>
+    <string name="have_disc">Disc image: %1$s</string>
+    <string name="lost_disc">The disc image chosen before cannot be opened any more (%1$s). Choose it again.</string>
+    <string name="not_disc">%1$s is not an Xbox disc image.</string>
+    <string name="cannot_read">Cannot read %1$s: %2$s</string>
+    <string name="needs_copy">%1$s is in a place that cannot be read directly. Copy it into the app instead.</string>
+    <string name="no_space">Not enough free space: the copy needs %1$d MB, %2$d MB are free.</string>
+    <string name="copying">Copying: %1$d of %2$d MB</string>
+    <string name="copied_name">the copy inside the app</string>
+    <string name="choose">Choose disc image\u2026</string>
+    <string name="copy">Copy an image into the app\u2026</string>
+    <string name="delete_copy">Delete the copy inside the app</string>
+    <string name="cancel">Cancel</string>
+    <string name="play">Play</string>
+</resources>

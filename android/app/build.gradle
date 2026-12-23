@@ -1,0 +1,46 @@
+plugins {
+    id 'com.android.application'
+}
+
+// SDL's own Java classes, taken from the SDL source the native build used, so the
+// two halves are always the same version (SDL refuses to start otherwise).
+def sdlJava = { dir ->
+    file("${rootDir}/../${dir}/_deps/dah_sdl3-src/android-project/app/src/main/java")
+}
+
+android {
+    namespace 'org.sloppyseconds.dah'          // placeholder name
+    compileSdk 36                              // SDL 3.5.2's Java code uses it
+    buildToolsVersion '35.0.0'
+    defaultConfig {
+        applicationId 'org.sloppyseconds.dah'
+        minSdk 29
+        targetSdk 34                           // Android 14, the Quest 3S's
+        versionCode 1
+        versionName '0.1'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    // flat: a window, on any Android device. vr: OpenXR, for a Quest. Both libraries
+    // come from tools/android/build.sh, into src/<flavour>/jniLibs.
+    flavorDimensions = ['display']
+    productFlavors {
+        flat { dimension 'display' }
+        vr {
+            dimension 'display'
+            applicationIdSuffix '.vr'          // so both can be installed
+        }
+    }
+    sourceSets.flat.java.srcDirs += sdlJava('build-android')
+    sourceSets.vr.java.srcDirs += sdlJava('build-android-vr')
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+    lint { abortOnError false }
+}
+
+dependencies {
+    // Khronos's OpenXR loader (Apache 2.0): SDL opens it at run time, and it finds the
+    // headset's own runtime. Its manifest adds the OpenXR permissions and queries.
+    vrImplementation 'org.khronos.openxr:openxr_loader_for_android:1.1.65'
+}

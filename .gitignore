@@ -5,6 +5,15 @@ build-win-rel/
 build-arm64/
 build-arm64-rel/
 build-msl/
+build-android/
+build-android-debug/
+build-android-vr/
+android/app/build/
+android/build/
+android/apk/
+android/.gradle/
+android/local.properties
+android/app/src/*/jniLibs/
 out/
 bin/
 .venv/

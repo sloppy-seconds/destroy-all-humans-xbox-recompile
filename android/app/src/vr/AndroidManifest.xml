@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What a Quest needs on top of src/main: from SDL's docs/README-xr.md. The disc page
+     stays an ordinary 2D panel and starts the game, the immersive part. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="android.hardware.vr.headtracking" android:version="1" android:required="true" />
+
+    <application>
+        <!-- The game goes on being shown, without input, under the system menu. -->
+        <meta-data android:name="com.oculus.vr.focusaware" android:value="true" />
+
+        <activity android:name=".GameActivity" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
+                <category android:name="com.oculus.intent.category.VR" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

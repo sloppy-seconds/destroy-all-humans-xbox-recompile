@@ -43,7 +43,10 @@
  * <xbox/xboxrecomp.h> -> xbox_memory_layout.h -> platform/xbox_winnt.h, so
  * BOOL/LONG/HANDLE/WINAPI all exist without windows.h. */
 #include <signal.h>
-#if !defined(__EMSCRIPTEN__)   /* wasm (tools/wasm_boot_build.sh): no host stack walk */
+#if defined(__ANDROID__)
+#include "dah_android.h"  /* a host stack walk (bionic's is API 33), the log */
+#include <SDL3/SDL_main.h>  /* main becomes SDL_main, which SDL's activity calls */
+#elif !defined(__EMSCRIPTEN__)   /* wasm (tools/wasm_boot_build.sh): no host stack walk */
 #include <execinfo.h>   /* backtrace: the fatal fault path needs a host stack walk */
 #endif
 
@@ -557,6 +560,10 @@ static inline void *uc_pc(const ucontext_t *uc)
 #endif
 }
 
+#if defined(__ANDROID__)
+static struct sigaction s_prev_fault[3];    /* SIGSEGV, SIGBUS, SIGILL */
+#endif
+
 static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
@@ -605,6 +612,17 @@ static void posix_fault_handler(int sig, siginfo_t *si, void *ucv)
     print_guest_context(rip);
     fflush(stderr);
 
+#if defined(__ANDROID__)
+    /* The report is still in the pipe to logcat, and the system's own handler,
+     * which was here first, writes the tombstone. Returning to the fault with
+     * it back in place gives it the real registers. */
+    dah_android_log_flush();
+    if (s_prev_fault[sig == SIGSEGV ? 0 : sig == SIGBUS ? 1 : 2].sa_sigaction) {
+        sigaction(sig, &s_prev_fault[sig == SIGSEGV ? 0 : sig == SIGBUS ? 1 : 2], NULL);
+        return;
+    }
+#endif
+
     /* Restore the default action and re-raise, so a debugger or core dump
      * still sees the real fault site instead of this handler's frame. */
     signal(sig, SIG_DFL);
@@ -648,9 +666,15 @@ static void install_crash_handler(void)
     sa.sa_sigaction = posix_fault_handler;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
+#if defined(__ANDROID__)
+    sigaction(SIGSEGV, &sa, &s_prev_fault[0]);
+    sigaction(SIGBUS,  &sa, &s_prev_fault[1]);
+    sigaction(SIGILL,  &sa, &s_prev_fault[2]);
+#else
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS,  &sa, NULL);
     sigaction(SIGILL,  &sa, NULL);
+#endif
 
     signal(SIGTERM, posix_terminate_handler);
     signal(SIGINT,  posix_terminate_handler);
@@ -1244,6 +1268,9 @@ static int dah_guest_main(void)
 
 int main(int argc, char **argv)
 {
+#if defined(__ANDROID__)
+    dah_android_start();        /* the log: an app's stderr goes nowhere */
+#endif
     /* First: where the game and the saves are. Nothing else can start
      * without them, and an error is best shown before the intro plays. */
     {

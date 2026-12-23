@@ -930,6 +930,9 @@ static int window_init(void)
 #endif
     s_win = SDL_CreateWindow("Destroy All Humans! (static recomp)",
                              (int)(s_fb_w * scale), (int)(s_fb_h * scale),
+#if defined(__ANDROID__)    /* the whole screen: no status bar over the game */
+                             SDL_WINDOW_FULLSCREEN |
+#endif
                              DAH_WINDOW_SURFACE | SDL_WINDOW_RESIZABLE);
     if (!s_win) {
         fprintf(stderr, "[GPU] SDL_CreateWindow failed (%s); no window\n",

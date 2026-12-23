@@ -4,7 +4,10 @@
  * The game: a disc image (.iso / .xiso), an extracted folder (default.xbe,
  * blocks/, movies/), or the path of default.xbe, standing for its folder.
  * Found in this order:
- *   1. --game-disc <path>  (or DAH_GAME_DISC)
+ *   1. --game-disc <path>  (or DAH_GAME_DISC), or --game-disc-fd <n>: a disc
+ *      image as an open descriptor inherited from the parent. Android's file
+ *      picker gives that and no path (android/README.md). Not remembered here:
+ *      the app remembers its own grant and opens the image again each start.
  *   2. the path remembered in settings.ini from an earlier run
  *   3. beside the binary: a folder holding default.xbe (the binary's own, or
  *      game_files/ or game/ next to it), or exactly one .iso/.xiso there
@@ -289,15 +292,19 @@ static int check_xbe_file(const char *path)
 
 /* ── disc images ───────────────────────────────────────────── */
 
+/* The path a disc given by descriptor is served under. Nothing is there. */
+#define FD_DISC_NAME "/chosen-disc-image"
+
 /* Mounts a disc image in the toolkit's file layer and checks its XBE. Nothing
- * is copied: the game reads its files out of the image. */
-static int use_disc_image(const char *iso)
+ * is copied: the game reads its files out of the image. fd < 0: open `iso`. */
+static int use_disc_image(const char *iso, int fd)
 {
     char err[512];
     void *xbe;
     size_t n;
 
-    if (!xbox_disc_mount(iso, err, sizeof err)) {
+    if (!(fd < 0 ? xbox_disc_mount(iso, err, sizeof err)
+                 : xbox_disc_mount_fd(fd, iso, err, sizeof err))) {
         report("%s: %s.", iso, err);
         return 0;
     }
@@ -422,7 +429,7 @@ static int try_game(const char *given)
         SDL_strlcpy(s_game_dir, p, PATH_LEN);
         return 1;
     }
-    if (!use_disc_image(p))
+    if (!use_disc_image(p, -1))
         return -1;
     SDL_strlcpy(s_game_dir, p, PATH_LEN);   /* the image is the game dir */
     return 1;
@@ -687,6 +694,7 @@ static void usage(const char *argv0)
            "                      Remembered for later runs. Default: what was\n"
            "                      remembered, then the folder of this program, then\n"
            "                      game_files/ in the working directory.\n"
+           "  --game-disc-fd <n>  a disc image as an open file descriptor.\n"
            "  --save-dir <path>   where saves go. Default: the per-user data folder,\n"
            "                      or beside this program when portable.txt is there.\n"
            "\n"
@@ -698,6 +706,7 @@ int dah_paths_resolve(int argc, char **argv)
 {
     const char *game_arg = getenv("DAH_GAME_DISC");
     const char *save_arg = getenv("DAH_SAVE_DIR");
+    const char *fd_arg = NULL;
     const char *bin = SDL_GetBasePath();       /* owned by SDL */
     char bin_dir[PATH_LEN] = "", portable[PATH_LEN], searched[4096] = "";
     int i;
@@ -710,6 +719,8 @@ int dah_paths_resolve(int argc, char **argv)
             game_arg = argv[++i];
         } else if (!strncmp(argv[i], "--game-disc=", 12)) {
             game_arg = argv[i] + 12;
+        } else if (!strcmp(argv[i], "--game-disc-fd") && i + 1 < argc) {
+            fd_arg = argv[++i];
         } else if (!strcmp(argv[i], "--save-dir") && i + 1 < argc) {
             save_arg = argv[++i];
         } else if (!strncmp(argv[i], "--save-dir=", 11)) {
@@ -750,7 +761,17 @@ int dah_paths_resolve(int argc, char **argv)
         return 1;
     }
 
-    if (!resolve_game(game_arg, bin_dir[0] ? bin_dir : NULL, searched, sizeof searched)) {
+    if (fd_arg) {
+        char *end;
+        long fd = strtol(fd_arg, &end, 10);
+        if (*end || end == fd_arg || fd < 0 || fd > INT32_MAX) {
+            report("--game-disc-fd %s: not a file descriptor.", fd_arg);
+            return 1;
+        }
+        if (!use_disc_image(FD_DISC_NAME, (int)fd))
+            return 1;                          /* reported there */
+        SDL_strlcpy(s_game_dir, FD_DISC_NAME, sizeof s_game_dir);
+    } else if (!resolve_game(game_arg, bin_dir[0] ? bin_dir : NULL, searched, sizeof searched)) {
         int asked;
         if (game_arg)
             return 1;                          /* reported by try_game */

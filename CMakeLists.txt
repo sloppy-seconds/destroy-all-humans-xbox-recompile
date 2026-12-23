@@ -38,6 +38,34 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
 endif()
 add_compile_options(-ffp-contract=off)
 
+# The app's library (Android). The guest's registers are thread-local, and lifted
+# code touches them in nearly every statement. In a library opened at run time
+# each one is reached by a call through a TLS descriptor, once per variable and
+# function: 2,135 such calls in recomp_0010.c. (Android's linker refuses the
+# models that need no call.) Local-dynamic makes that one call per function for
+# all of them (249), but clang keeps it behind a flag on arm64, and LLVM's
+# linker, the NDK's, does not know its relocations (checked: 19, 23). GNU ld
+# does, so it is used where the machine has one (tools/android/Containerfile);
+# without it, the slower code.
+if(ANDROID)
+    add_compile_options(-fvisibility=hidden)
+    find_program(DAH_ANDROID_GNU_LD NAMES aarch64-linux-gnu-ld.bfd NO_CMAKE_FIND_ROOT_PATH)
+    if(DAH_ANDROID_GNU_LD)
+        add_compile_options(-ftls-model=local-dynamic
+            "SHELL:-mllvm -aarch64-elf-ldtls-generation=1")
+        foreach(v CMAKE_SHARED_LINKER_FLAGS CMAKE_EXE_LINKER_FLAGS)
+            string(REPLACE "-Wl,--no-rosegment" "" ${v} "${${v}}")     # LLVM's own option
+        endforeach()
+    else()
+        message(WARNING "No aarch64-linux-gnu-ld.bfd: guest registers are reached by the slow TLS "
+                        "model. Build with tools/android/apk.sh for anything you want to time.")
+    endif()
+endif()
+# No paths of the build machine in what ships (assert and log strings).
+if(ANDROID)
+    add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}/= -ffile-prefix-map=${CMAKE_BINARY_DIR}/=)
+endif()
+
 # Common definitions
 add_compile_definitions(
     WIN32_LEAN_AND_MEAN
@@ -220,10 +248,34 @@ if(WIN32)
     list(REMOVE_ITEM GAME_SOURCES src/dah_intro.c)
 endif()
 
+if(ANDROID)
+    list(APPEND GAME_SOURCES src/dah_android.c)
+    # An Android app is a Java process that loads its native code as a library:
+    # SDL's activity loads libmain.so and calls SDL_main in it (android/README.md).
+    add_library(${PROJECT_NAME} SHARED
+        ${GAME_SOURCES}
+        ${RECOMP_GEN_SOURCES}
+    )
+    set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME main)
+    target_link_options(${PROJECT_NAME} PRIVATE -Wl,--no-undefined)
+    # Calls between our own functions go direct, not through the symbol table,
+    # which would let another library replace them: there are 10,000s of them.
+    target_link_options(${PROJECT_NAME} PRIVATE -Wl,-Bsymbolic)
+    if(DAH_ANDROID_GNU_LD)
+        target_link_options(${PROJECT_NAME} PRIVATE --ld-path=${DAH_ANDROID_GNU_LD})
+    endif()
+else()
 add_executable(${PROJECT_NAME} WIN32
     ${GAME_SOURCES}
     ${RECOMP_GEN_SOURCES}
 )
+endif()
+
+# objects.c has a struct that is only a flexible array. GCC takes it; clang
+# before 20 calls it an error unless Microsoft's extensions are on.
+if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 20)
+    set_source_files_properties(src/readable/objects.c PROPERTIES COMPILE_OPTIONS "-fms-extensions")
+endif()
 
 # Link against the xboxrecomp umbrella target (all 6 runtime libraries)
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
@@ -293,7 +345,7 @@ set(DAH_INTRO_SRC ${CMAKE_CURRENT_SOURCE_DIR}/assets/sloppy-seconds-intro.mp4)
 set(DAH_INTRO_MPG ${CMAKE_CURRENT_BINARY_DIR}/intro.mpg)
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pl_mpeg)
-if(FFMPEG_EXE AND EXISTS ${DAH_INTRO_SRC} AND NOT WIN32)
+if(FFMPEG_EXE AND EXISTS ${DAH_INTRO_SRC} AND NOT WIN32 AND NOT ANDROID)
     add_custom_command(OUTPUT ${DAH_INTRO_MPG}
         COMMAND ${FFMPEG_EXE} -v error -y -i ${DAH_INTRO_SRC}
                 -c:v mpeg1video -q:v 4 -s 1280x720 -r 24
