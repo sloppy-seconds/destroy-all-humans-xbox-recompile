@@ -151,9 +151,17 @@ void damage_glue_gauge_set(void)
     guest_return(4);
 }
 
-/* 0x0007E880: drain it by amount x drain_scale (through gauge_set). */
+/* 0x0007E880: drain it by amount x drain_scale (through gauge_set), unless it is
+ * locked or the global byte that stops all draining is set. */
+#define GAUGES_FROZEN_VA 0x002867ACu
+
 static uint32_t gauge_drain(Gauge *g, float amount)
 {
+    if (g->flags)
+        return g->flags;
+    const uint8_t frozen = *GUEST(const uint8_t, GAUGES_FROZEN_VA);
+    if (frozen)
+        return frozen;               /* flags are 0, so eax is just the byte */
     float v = (float)x87_sub(g->value, x87_mul(amount, g->drain_scale));
     return gauge_set(g, v);
 }

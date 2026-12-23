@@ -4958,7 +4958,7 @@ void small_glue_set_class_23d78c(void)
     guest_return(0);
 }
 
-/* 0x001A4250: store the class word 0x240120 into [ecx]; eax = the word. */
+/* 0x001A4250: store the class word 0x240120 into [ecx]; eax is left alone. */
 static void set_class_240120(uint32_t self)
 {
     *GUEST(uint32_t, self) = 0x00240120u;

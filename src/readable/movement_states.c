@@ -467,7 +467,7 @@ static bool clip_in_flight(uint32_t m)
         return false;
     const uint32_t zero = 0u;
     guest_thiscall(FN_ANIM_PROGRESS_VA, m, 1, &zero);
-    return !((float)guest_pop_st0() >= gf(F_ONE_VA));
+    return !(guest_pop_st0() >= gf(F_ONE_VA));
 }
 
 /*

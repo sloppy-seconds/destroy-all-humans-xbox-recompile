@@ -392,7 +392,7 @@ typedef struct {
 _Static_assert(sizeof(Record64) == 64, "Record64 size");
 _Static_assert(offsetof(Record64Vector, records) == 4, "Record64Vector layout");
 
-static uint32_t record64_erase(uint32_t self_va, uint32_t first, uint32_t last)
+static uint32_t record64_erase(uint32_t self_va, uint32_t first, uint32_t last, uint32_t dst_slot)
 {
     Record64Vector *v = GUEST(Record64Vector, self_va);
     const uint32_t base = self_va + (uint32_t)offsetof(Record64Vector, records);
@@ -403,13 +403,15 @@ static uint32_t record64_erase(uint32_t self_va, uint32_t first, uint32_t last)
     int32_t at = (int32_t)(first - base) >> 6;
     for (int32_t i = 0; i < n; i++)
         v->records[at + i] = v->records[at + removed + i];
+    if (n > 0)                   /* the destination pointer lives in the argument's slot */
+        GUEST_U32(dst_slot) = base + (uint32_t)(at + n) * (uint32_t)size;
     v->count -= (uint32_t)removed;
     return self_va;
 }
 
 void arrays_glue_record64_erase(void)
 {
-    g_eax = record64_erase(g_ecx, guest_arg(0), guest_arg(1));
+    g_eax = record64_erase(g_ecx, guest_arg(0), guest_arg(1), g_esp + 8u);
     guest_return(8);
 }
 
@@ -422,8 +424,7 @@ int arrays_writes_record64_erase(GuestRange *out, int max)
     int32_t at = (int32_t)(guest_arg(0) - base) >> 6;
     int k = add_write_range(out, max, 0, g_ecx, 4);
     if (n > 0) {
-        if (n > 512)                       /* 32 KB harness cap */
-            return -1;
+        k = add_write_range(out, max, k, g_esp + 8u, 4);
         k = add_write_range(out, max, k, base + (uint32_t)at * size, (uint32_t)n * size);
     }
     return k;
@@ -1662,72 +1663,68 @@ void arrays_glue_ring_slot_equal_to(void)
     guest_return(4);
 }
 
-/* 0x00069480: open a gap in a vector of 56-byte records: arg1/56 is the index
- * it opens at and (arg0-arg1)/56 the number of slots, so the records from
- * that index up slide down (higher) by the gap and the count grows by it.
- * The lifted code shifts the tail twice — once for the last `gap` records and
- * once for the whole tail, the second pass repeating the first where they
- * overlap — and both passes are reproduced. eax ends at the last source index
- * the tail pass stopped on. */
+/* 0x00069480: open a gap of (arg0 - arg1)/56 records at arg1, an address, in the
+ * inline vector of 56-byte records at self (count at +0, records at +4): the
+ * records from arg1 up move that many places higher, the last ones first, and the
+ * count grows by it. Two loops, head then tail records; the argument slots serve
+ * as the tail count and the source pointer. eax = the new count. */
 #define REC56 56u
 
-static int32_t vector56_open_gap(uint32_t self_va, int32_t arg0, int32_t arg1)
+typedef struct { int32_t gap, head, tail; } Gap56;
+
+static Gap56 gap56_split(uint32_t self_va, uint32_t arg0, uint32_t arg1)
 {
-    uint32_t *count_p = GUEST(uint32_t, self_va);
-    const int32_t count = (int32_t)*count_p;
-    const int32_t gap = ((int32_t)arg0 - arg1) / 56;
-    const int32_t at = arg1 / 56;
-    const int32_t span = (count - at > 0) ? (count - at) : 0;   /* the original's magic-divide gate */
-    int32_t tail = (count - at > 0) ? (count - at) - gap : 0;
-    int32_t eax = count - 1;
-    uint8_t *base = (uint8_t *)count_p + 4;
-    if (span > 0 && gap > 0) {
-        for (int32_t i = 0; i < gap; i++) {
-            uint8_t *dst = base + (uint32_t)(count - 1 + gap - i) * REC56;
-            if (dst)
-                memcpy(dst, base + (uint32_t)(count - 1 - i) * REC56, REC56);
-        }
-    }
-    if (tail > 0) {
-        for (int32_t j = 0; j < tail; j++) {
-            uint8_t *dst = base + (uint32_t)(count - 1 + gap - j) * REC56;
-            if (dst)
-                memcpy(dst, base + (uint32_t)(count - 1 - j) * REC56, REC56);
-        }
-        eax = count - 1 + gap - tail;
-    }
-    *count_p = (uint32_t)(count + gap);
-    return eax;
+    const int32_t gap = (int32_t)(arg0 - arg1) / (int32_t)REC56;
+    const int32_t n = (int32_t)(GUEST_U32(self_va) * REC56 - arg1 + self_va + 4u) / (int32_t)REC56;
+    return (Gap56){ gap, n > 0 ? gap : 0, n > 0 ? n - gap : 0 };
 }
 
-/* thiscall, (arg0, arg1) as byte offsets; ret 8 */
+static uint32_t vector56_open_gap(uint32_t self_va, Gap56 p)
+{
+    const int32_t count = (int32_t)GUEST_U32(self_va);
+    const int32_t moved = (p.head > 0 ? p.head : 0) + (p.tail > 0 ? p.tail : 0);
+    for (int32_t k = 0; k < moved; k++) {
+        const uint32_t src = self_va + 4u + (uint32_t)(count - 1 - k) * REC56;
+        const uint32_t dst = src + (uint32_t)p.gap * REC56;
+        if (k < p.head && dst == 0u)         /* only the first loop tests it */
+            continue;
+        for (uint32_t w = 0; w < REC56; w += 4u) {
+            const uint32_t v = GUEST_U32(src + w);
+            GUEST_U32(dst + w) = v;
+        }
+    }
+    GUEST_U32(self_va) = (uint32_t)(count + p.gap);
+    return (uint32_t)(count + p.gap);
+}
+
+/* thiscall, (arg0, arg1) as addresses; ret 8 */
 void arrays_glue_vector56_open_gap(void)
 {
-    g_eax = (uint32_t)vector56_open_gap(g_ecx, (int32_t)guest_arg(0), (int32_t)guest_arg(1));
+    const Gap56 p = gap56_split(g_ecx, guest_arg(0), guest_arg(1));
+    const uint32_t count = GUEST_U32(g_ecx);
+    g_eax = vector56_open_gap(g_ecx, p);
+    *GUEST(int32_t, g_esp + 4u) = p.tail > 0 ? 0 : p.tail;
+    if (p.head > 0)                          /* the source pointer after the head loop */
+        GUEST_U32(g_esp + 8u) = g_ecx + 4u + (count - 1u - (uint32_t)p.head) * REC56;
     guest_return(8);
 }
 
 int arrays_writes_vector56_open_gap(GuestRange *out, int max)
 {
-    const uint32_t *count_p = GUEST(const uint32_t, g_ecx);
-    const int32_t count = (int32_t)*count_p;
-    const int32_t gap = ((int32_t)guest_arg(0) - (int32_t)guest_arg(1)) / 56;
-    const int32_t at = (int32_t)guest_arg(1) / 56;
-    const int32_t tail = (count - at > 0) ? (count - at) - gap : 0;
-    const uint32_t base = g_ecx + 4u;
-    int n = add_write_range(out, max, 0, g_ecx, 4);
-    if (count - at > 0 && gap > 0)
-        n = add_write_range(out, max, n, base + (uint32_t)count * REC56, (uint32_t)gap * REC56);
-    if (tail > 0)
-        n = add_write_range(out, max, n,
-                            base + (uint32_t)(count + gap - tail) * REC56, (uint32_t)tail * REC56);
+    const Gap56 p = gap56_split(g_ecx, guest_arg(0), guest_arg(1));
+    const int32_t moved = (p.head > 0 ? p.head : 0) + (p.tail > 0 ? p.tail : 0);
+    int n = add_write_range(out, max, 0, g_ecx, 4u);
+    n = add_write_range(out, max, n, g_esp + 4u, 8u);
+    if (moved > 0)
+        n = add_write_range(out, max, n, g_ecx + 4u
+                            + (uint32_t)((int32_t)GUEST_U32(g_ecx) + p.gap - moved) * REC56, (uint32_t)moved * REC56);
     return n;
 }
 
 /* 0x0008A620: binary-search this sorted vector of 72-byte records (count at
  * +4, data at +0xC) for the key the caller points at. The output pointer gets
  * the matching record's address, or the vector's end when none matches; eax
- * returns that output pointer. The first argument is not read. */
+ * returns that output pointer. */
 typedef struct { uint32_t key; uint8_t unknown_0x04[68]; } Record72;
 typedef struct { uint8_t unknown_0x00[4]; uint32_t count; uint8_t unknown_0x08[4]; uint32_t data; } Vector72;
 _Static_assert(sizeof(Record72) == 72, "Record72 size");
@@ -1754,7 +1751,7 @@ static uint32_t record72_find(uint32_t self_va, uint32_t key_va, uint32_t out_va
     return out_va;
 }
 
-/* thiscall, (out *, key *, unused); ret 8; eax = the output pointer */
+/* thiscall, (out *, key *); ret 8; eax = the output pointer */
 void arrays_glue_record72_find(void)
 {
     g_eax = record72_find(g_ecx, guest_arg(1), guest_arg(0));
@@ -1774,7 +1771,7 @@ typedef struct { uint8_t bytes[12]; } Record12;
 typedef struct { uint8_t unknown_0x00[4]; uint32_t count; uint8_t unknown_0x08[4]; uint32_t data; } Vector12;
 _Static_assert(sizeof(Record12) == 12, "Record12 size");
 
-static uint32_t record12_erase(uint32_t self_va, uint32_t from, uint32_t to)
+static uint32_t record12_erase(uint32_t self_va, uint32_t from, uint32_t to, uint32_t ctr_slot)
 {
     Vector12 *v = GUEST(Vector12, self_va);
     Record12 *recs = GUEST(Record12, v->data);
@@ -1784,6 +1781,8 @@ static uint32_t record12_erase(uint32_t self_va, uint32_t from, uint32_t to)
     const int32_t tail = (int32_t)(v->count * (uint32_t)size + v->data - to) / size;
     for (int32_t i = 0; i < tail; i++)
         recs[at + i] = recs[at + n + i];
+    if (tail > 0)
+        GUEST_U32(ctr_slot) = 0;             /* the loop counts down in the argument's slot */
     v->count = (uint32_t)((int32_t)v->count - n);
     return v->count;
 }
@@ -1791,7 +1790,7 @@ static uint32_t record12_erase(uint32_t self_va, uint32_t from, uint32_t to)
 /* thiscall, (from, to) as data addresses; ret 8; eax = the new count */
 void arrays_glue_record12_erase(void)
 {
-    g_eax = record12_erase(g_ecx, guest_arg(0), guest_arg(1));
+    g_eax = record12_erase(g_ecx, guest_arg(0), guest_arg(1), g_esp + 8u);
     guest_return(8);
 }
 
@@ -1801,14 +1800,16 @@ int arrays_writes_record12_erase(GuestRange *out, int max)
     const int32_t at = (int32_t)(guest_arg(0) - v->data) / 12;
     const int32_t tail = (int32_t)(v->data + v->count * 12u - guest_arg(1)) / 12;
     int n = add_write_range(out, max, 0, g_ecx + 4u, 4);
-    if (tail > 0)
+    if (tail > 0) {
+        n = add_write_range(out, max, n, g_esp + 8u, 4u);
         n = add_write_range(out, max, n, v->data + (uint32_t)at * 12u, (uint32_t)tail * 12u);
+    }
     return n;
 }
 
 /* 0x00069660: append one 56-byte record to the vector whose data starts at
- * self+4: the element argument is a pointer to the last element, so the gap
- * call (0x00069480) opens one slot at the end; the source record is copied
+ * self+4: the element argument is the insertion position (the callers pass the
+ * end), where the gap call (0x00069480) opens one slot; the source record is copied
  * into the new slot, its address is written to the out pointer (arg 0), and
  * that pointer is the result. */
 #define VECTOR56_OPEN_GAP_VA 0x00069480u
@@ -1839,14 +1840,15 @@ void arrays_glue_vector56_append(void)
 
 int arrays_writes_vector56_append(GuestRange *out, int max)
 {
+    const uint32_t end = g_ecx + 4u + GUEST_U32(g_ecx) * REC56, elem = guest_arg(1);
     int n = add_write_range(out, max, 0, g_ecx, 4);              /* the gap call's count */
-    n = add_write_range(out, max, n, guest_arg(1), REC56);       /* the new slot */
+    n = add_write_range(out, max, n, elem, (elem < end ? end - elem : 0u) + REC56);  /* the new slot and what moves up */
     return add_write_range(out, max, n, guest_arg(0), 4);        /* the write-back */
 }
 
 /* 0x00059E50: append one 76-byte record to the vector whose data is at
- * [self+0x0C]: the element argument points at the last element, the gap call
- * (0x00059B40) opens one slot at the end, the source record is copied into
+ * [self+0x0C]: the element argument is the insertion position (the callers pass
+ * the end), the gap call (0x00059B40) opens one slot there, the source record is copied into
  * the new slot and its address is written to the out pointer (arg 0), which
  * is also the result. */
 #define VECTOR76_OPEN_GAP_VA 0x00059B40u
@@ -1878,8 +1880,10 @@ void arrays_glue_vector76_append(void)
 
 int arrays_writes_vector76_append(GuestRange *out, int max)
 {
-    int n = add_write_range(out, max, 0, g_ecx, 8);              /* [self] and the gap call's count */
-    n = add_write_range(out, max, n, guest_arg(1), REC76);       /* the new slot */
+    const uint32_t count = GUEST_U32(g_ecx + 4u), elem = guest_arg(1);
+    const uint32_t end = GUEST(const Vector76, g_ecx)->data_0x0C + count * REC76;
+    int n = add_write_range(out, max, 0, g_ecx + 4u, 4);         /* the gap call's count */
+    n = add_write_range(out, max, n, elem, (elem < end ? end - elem : 0u) + REC76);  /* the new slot and what moves up */
     return add_write_range(out, max, n, guest_arg(0), 4);        /* the write-back */
 }
 
@@ -2354,67 +2358,73 @@ int arrays_writes_shift_records(GuestRange *out, int max)
     return add_write_range(out, max, n, (uint32_t)(t3 * 24) + base, (uint32_t)t2 * 24u);
 }
 
-/* 0x0005AE00: gap-shift the 8-byte records of self (count at +0, records at
- * +4): the byte arguments turn into record counts by >>3, m records slide
- * down one gap backward, then s records slide up, and the count gains g.
- * thiscall, 2 stack args; ret 8; eax = new count. */
-static uint32_t gap_shift_records(uint32_t self, int32_t a0, int32_t a1, int32_t *saved)
+/* 0x0005AE00: open a gap of g = (arg0 - arg1)/8 records at arg1 in the inline
+ * array of 8-byte records at self (count at +0, records at +4): the n records
+ * from arg1 up move g places higher, the last ones first, and the count gains g.
+ * The original does it in two loops, m then s records, and leaves s in the first
+ * argument's slot. (Its first loop also tests the destination for null, which an
+ * address inside the array never is.) thiscall, 2 stack args; ret 8; eax = new count. */
+typedef struct { uint32_t word[2]; } Record8;
+typedef struct {
+    int32_t count;               /* +0x00 */
+    Record8 records[];           /* +0x04  inline, count of them */
+} Record8Vector;
+_Static_assert(sizeof(Record8) == 8, "Record8 size");
+_Static_assert(offsetof(Record8Vector, records) == 4, "Record8Vector layout");
+
+typedef struct {
+    int32_t gap;                 /* places to open */
+    int32_t head;                /* records the first loop moves */
+    int32_t tail;                /* records the second loop moves */
+} GapSplit8;
+
+static GapSplit8 gap8_split(uint32_t self, uint32_t new_end, uint32_t at)
 {
-    int32_t count = (int32_t)GUEST_U32(self);
-    const int32_t g = (a0 - a1) >> 3;
-    const int32_t n1 = (count * 8 - a1 + (int32_t)self + 4) >> 3;
-    const int32_t s = n1 > 0 ? n1 - g : 0;
-    const int32_t m = n1 > 0 ? g : 0;
-    int32_t idx = count - 1;
-    *saved = s;
-    if (m > 0) {
-        uint32_t src = self + (uint32_t)((idx + g) * 8) + 4u;
-        uint32_t dst = self + (uint32_t)(idx * 8) + 4u;
-        idx -= m;
-        for (int32_t i = 0; i < m; i++) {
-            if (src != 0u) {
-                const uint32_t *srec = GUEST(const uint32_t, src);
-                uint32_t *drec = GUEST(uint32_t, dst);
-                drec[0] = srec[0];
-                drec[1] = srec[1];
-            }
-            src -= 8u;
-            dst -= 8u;
-        }
-    }
-    if (s > 0) {
-        uint32_t src = self + (uint32_t)(idx * 8) + 4u;
-        uint32_t dst = self + (uint32_t)((idx + g) * 8) + 4u;
-        for (int32_t i = 0; i < s; i++) {
-            const uint32_t *srec = GUEST(const uint32_t, src);
-            uint32_t *drec = GUEST(uint32_t, dst);
-            drec[0] = srec[0];
-            drec[1] = srec[1];
-            src -= 8u;
-            dst -= 8u;
-        }
-    }
-    *GUEST(int32_t, self) = count + g;
-    return (uint32_t)(count + g);
+    const Record8Vector *v = GUEST(const Record8Vector, self);
+    const uint32_t first = self + (uint32_t)offsetof(Record8Vector, records);
+    const uint32_t end = first + (uint32_t)v->count * (uint32_t)sizeof(Record8);
+    const int32_t gap = (int32_t)(new_end - at) >> 3;      /* byte differences, shifted as the original does */
+    const int32_t above = (int32_t)(end - at) >> 3;
+    if (above <= 0)
+        return (GapSplit8){ gap, 0, 0 };
+    return (GapSplit8){ gap, gap, above - gap };
+}
+
+static int32_t gap8_moved(GapSplit8 split)
+{
+    return (split.head > 0 ? split.head : 0) + (split.tail > 0 ? split.tail : 0);
+}
+
+static uint32_t gap_shift_records(uint32_t self, GapSplit8 split)
+{
+    Record8Vector *v = GUEST(Record8Vector, self);
+    const int32_t moved = gap8_moved(split);
+    int32_t from = v->count - 1;
+    for (int32_t k = 0; k < moved; k++, from--)
+        v->records[from + split.gap] = v->records[from];
+    v->count += split.gap;
+    return (uint32_t)v->count;
 }
 
 void arrays_glue_gap_shift_records(void)
 {
-    int32_t saved = 0;
-    g_eax = gap_shift_records(g_ecx, (int32_t)guest_arg(0), (int32_t)guest_arg(1), &saved);
-    *GUEST(int32_t, g_esp + 4u) = saved;   /* the original parks s in the arg0 slot */
+    const GapSplit8 split = gap8_split(g_ecx, guest_arg(0), guest_arg(1));
+    g_eax = gap_shift_records(g_ecx, split);
+    *GUEST(int32_t, g_esp + 4u) = split.tail;
     guest_return(8);
 }
 
 int arrays_writes_gap_shift_records(GuestRange *out, int max)
 {
-    const int32_t count = (int32_t)GUEST_U32(g_ecx);
-    const int32_t g = ((int32_t)guest_arg(0) - (int32_t)guest_arg(1)) >> 3;
+    const GapSplit8 split = gap8_split(g_ecx, guest_arg(0), guest_arg(1));
+    const int32_t moved = gap8_moved(split);
+    const int32_t lowest = GUEST(const Record8Vector, g_ecx)->count + split.gap - moved;
     int n = add_write_range(out, max, 0, g_ecx, 4u);
     n = add_write_range(out, max, n, g_esp + 4u, 4u);
-    const int32_t total = count + g;
-    return add_write_range(out, max, n, g_ecx + 4u,
-                           (total > 0 ? (uint32_t)total : 0u) * 8u + 8u);
+    if (moved > 0)
+        n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(Record8Vector, records)
+                            + (uint32_t)lowest * (uint32_t)sizeof(Record8), (uint32_t)moved * (uint32_t)sizeof(Record8));
+    return n;
 }
 
 /* 0x00037EA0: binary-search self's sorted array of 0x1C-byte records (count
@@ -3076,11 +3086,10 @@ int arrays_writes_rebuild_spawn_vector(GuestRange *out, int max)
     const uint32_t sub_cnt_va = rec_va + 8u;
     const uint32_t sub_count = GUEST_U32(sub_cnt_va);
     const uint32_t vec = self + (uint32_t)offsetof(Self680E0, vec_count_0x6B0);
-    const uint32_t vec_count = GUEST_U32(vec);
-    int k = add_write_range(out, max, 0, vec, 4u + (vec_count + sub_count) * 64u);
+    int k = add_write_range(out, max, 0, vec, 4u + sub_count * 64u);   /* emptied, then refilled */
     k = add_write_range(out, max, k, self + 0x960u, 4u);
     k = add_write_range(out, max, k, self + 0x994u, 4u);
-    return add_write_range(out, max, k, SPAWN_RNG_GEN_680E0, 0x40u);
+    return add_write_range(out, max, k, SPAWN_RNG_GEN_680E0, 4u);
 }
 
 /* ---------------------------------------------------------------------
@@ -3205,60 +3214,53 @@ int arrays_writes_erase_range_28(GuestRange *out, int max)
  * the 0x4C-stride vector at self, shifting the elements above arg1 up by
  * n_ins (backwards, so the copies cannot overlap). The gap itself is
  * left for the caller to fill; the result is the new count. */
-static uint32_t insert_range_76(uint32_t self, uint32_t arg0, uint32_t arg1,
-                                uint32_t *tail_out, uint32_t *head_out)
+typedef struct { int32_t gap, head, tail; } Gap76_59B40;
+
+static Gap76_59B40 gap76_split(uint32_t self, uint32_t arg0, uint32_t arg1)
 {
     const VecHdr *v = GUEST(const VecHdr, self);
-    const uint32_t count = v->count_0x04;
+    const int32_t gap = (int32_t)(arg0 - arg1) / 76;
+    const int32_t n = (int32_t)(v->data_0x0C + v->count_0x04 * 76u - arg1) / 76;
+    return (Gap76_59B40){ gap, n > 0 ? gap : 0, n > 0 ? n - gap : 0 };
+}
+
+/* the original's two loops, head then tail records, the last record first */
+static uint32_t insert_range_76(uint32_t self, Gap76_59B40 p)
+{
+    VecHdr *v = GUEST(VecHdr, self);
     const uint32_t data = v->data_0x0C;
-    const uint32_t n_ins = (uint32_t)((int32_t)(arg0 - arg1) / 76);
-    const uint32_t n_after = (uint32_t)((int32_t)(data + count * 76u - arg1) / 76);
-    const uint32_t head = (n_after > 0u) ? n_ins : 0u;
-    const uint32_t tail = (n_after > 0u) ? (n_after - n_ins) : 0u;
-    uint32_t i = count - 1u;
-    uint32_t k;
-    if (head > 0u) {
-        for (k = 0; k < head; k++) {
-            const uint32_t dst = data + (i + n_ins - k) * 76u;
-            const uint32_t src = data + (i - k) * 76u;
-            if (dst != 0u)
-                copy_dwords_n(dst, src, 19u);
-        }
-        i -= head;
+    const int32_t count = (int32_t)v->count_0x04;
+    const int32_t moved = (p.head > 0 ? p.head : 0) + (p.tail > 0 ? p.tail : 0);
+    for (int32_t k = 0; k < moved; k++) {
+        const uint32_t src = data + (uint32_t)(count - 1 - k) * 76u;
+        const uint32_t dst = src + (uint32_t)p.gap * 76u;
+        if (k >= p.head || dst != 0u)        /* only the first loop tests it */
+            copy_dwords_n(dst, src, 19u);
     }
-    for (k = 0; k < tail; k++) {
-        const uint32_t dst = data + (i + n_ins - k) * 76u;
-        const uint32_t src = data + (i - k) * 76u;
-        copy_dwords_n(dst, src, 19u);
-    }
-    const uint32_t new_count = count + n_ins;
-    VecHdr *w = GUEST(VecHdr, self);
-    w->count_0x04 = new_count;
-    *tail_out = tail;
-    *head_out = head;
-    return new_count;
+    v->count_0x04 = (uint32_t)(count + p.gap);
+    return (uint32_t)(count + p.gap);
 }
 void arrays_glue_insert_range_76(void)
 {
-    uint32_t tail = 0u, head = 0u;
-    g_eax = insert_range_76(g_ecx, guest_arg(0), guest_arg(1), &tail, &head);
-    /* the original parks the two split counts in the caller's argument
-     * slots: [E+4] always gets the tail, [E+8] gets the head when non-zero */
-    *GUEST(uint32_t, g_esp + 4u) = tail;
-    if (head > 0u)
-        *GUEST(uint32_t, g_esp + 8u) = head;
+    const Gap76_59B40 p = gap76_split(g_ecx, guest_arg(0), guest_arg(1));
+    g_eax = insert_range_76(g_ecx, p);
+    /* the argument slots are the loop counters: 0 after a loop that ran */
+    *GUEST(int32_t, g_esp + 4u) = p.tail > 0 ? 0 : p.tail;
+    if (p.head > 0)
+        GUEST_U32(g_esp + 8u) = 0u;
     guest_return(8);
 }
 int arrays_writes_insert_range_76(GuestRange *out, int max)
 {
     const VecHdr *v = GUEST(const VecHdr, g_ecx);
-    const uint32_t count = v->count_0x04;
-    const uint32_t data = v->data_0x0C;
-    const uint32_t arg0 = guest_arg(0), arg1 = guest_arg(1);
-    const uint32_t n_ins = (uint32_t)((int32_t)(arg0 - arg1) / 76);
+    const Gap76_59B40 p = gap76_split(g_ecx, guest_arg(0), guest_arg(1));
+    const int32_t moved = (p.head > 0 ? p.head : 0) + (p.tail > 0 ? p.tail : 0);
     int n = add_write_range(out, max, 0, g_ecx + 4u, 4u);
     n = add_write_range(out, max, n, g_esp + 4u, 8u);
-    return add_write_range(out, max, n, data, (count + n_ins) * 76u);
+    if (moved > 0)
+        n = add_write_range(out, max, n, v->data_0x0C
+                            + (uint32_t)((int32_t)v->count_0x04 + p.gap - moved) * 76u, (uint32_t)moved * 76u);
+    return n;
 }
 
 /* 0x0010E370: binary search the sorted dword vector at self for *arg1;

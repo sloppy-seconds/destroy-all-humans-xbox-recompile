@@ -325,8 +325,8 @@ int vertex_writes_object_22ae78_set_fixed(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Object22AE78, fixed), sizeof(uint16_t[4]));
 }
 
-/* 0x0010DCA0: this buffer's vertex bytes: when the format flag's bit 0x400 is
- * set, vertex_size (0x0010DAC0) plus the dword at +4; zero when it is not. */
+/* 0x0010DCA0: the address just past this buffer's vertex parts (its base at +4 plus
+ * vertex_size, 0x0010DAC0) when the format flag's bit 0x400 is set; else zero. */
 #define VERTEX_SIZE_VA 0x0010DAC0u
 
 typedef struct { uint32_t flags; uint32_t extra_0x04; } VertexSized;

@@ -4151,7 +4151,13 @@ void objects_glue_update_used_slots(void)
 
 int objects_writes_update_used_slots(GuestRange *out, int max)
 {
-    return add_write_range(out, max, 0, g_ecx, SLOT_ARRAY_COUNT * SLOT_ARRAY_STRIDE);
+    int n = add_write_range(out, max, 0, g_ecx, SLOT_ARRAY_COUNT * SLOT_ARRAY_STRIDE);
+    for (uint32_t i = 0; i < SLOT_ARRAY_COUNT && n >= 0; i++) {
+        const uint32_t obj = GUEST_U32(g_ecx + i * SLOT_ARRAY_STRIDE + 4u);
+        if (obj != 0u)                       /* both callees update its word at +0x46 */
+            n = add_write_range(out, max, n, obj + 0x46u, 2u);
+    }
+    return n;
 }
 
 /* 0x0005FF10: refresh the selection cache of a big object. cfg = [self+0xB0],
@@ -4364,9 +4370,7 @@ static void flag_objects_table(uint32_t table, uint32_t count, uint32_t mask)
 {
     const uint32_t *slots = GUEST(const uint32_t, table);
     for (uint32_t i = 0; i < count; i++) {
-        const uint32_t obj = slots[i];
-        if (obj == 0u)
-            continue;
+        const uint32_t obj = slots[i];      /* no null test in the original either */
         if (GUEST(const ObjFlag46, obj)->state_0x44 == 0u)
             continue;
         const uint32_t mode = GUEST(const ObjMode40, obj)->mode_0x40;
@@ -4398,8 +4402,6 @@ int objects_writes_flag_objects(GuestRange *out, int max)
         const uint32_t count = t == 0u ? 0x100u : 0x10u;
         const uint32_t *slots = GUEST(const uint32_t, table);
         for (uint32_t i = 0; i < count; i++) {
-            if (slots[i] == 0u)
-                continue;
             n = add_write_range(out, max, n, slots[i] + 0x46u, 1u);
             if (n < 0) return n;
         }
@@ -5311,8 +5313,8 @@ int objects_writes_construct_controller(GuestRange *out, int max)
 
 /* 0x000677B0: construct the 0x144-byte physics descriptor at self: a
  * zeroed header and a lattice of 0x40-byte cells, each cell zero except
- * for a 0.1f at its head and a 0.5f at +0x44, with the cells' outer
- * holes left untouched. */
+ * for a 0.1f and a 0.5f next to each other (+0x24 / +0x28 in the first),
+ * with the cells' outer holes left untouched. */
 static uint32_t construct_physics_descriptor(uint32_t self)
 {
     static const uint32_t zero_offs[61] = {

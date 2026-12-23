@@ -4392,13 +4392,15 @@ int containers_writes_node_list_erase_self(GuestRange *out, int max)
     return n;
 }
 
-/* 0x000DDF10: erase the node list at each of six list heads inside self
+/* 0x000DDF10: destructor of the class 0x234014: set the class word, then
+ * erase the node list at each of six list heads inside self
  * (offsets 0xA8, 0x94, 0x80, 0x6C, 0x58, 0x44), each call shaped
  * node_list_erase(head, [head], head) with the result parked in a scratch
  * slot below the frame. thiscall, no stack args; ret. */
 static void erase_six_lists_impl(uint32_t self, uint32_t scratch)
 {
     static const uint32_t k_offs[6] = { 0xA8u, 0x94u, 0x80u, 0x6Cu, 0x58u, 0x44u };
+    GUEST_U32(self) = 0x00234014u;
     for (int i = 0; i < 6; i++) {
         const uint32_t head = self + k_offs[i];
         const uint32_t args[3] = { scratch, GUEST_U32(head), head };
@@ -4416,6 +4418,7 @@ int containers_writes_erase_six_lists(GuestRange *out, int max)
 {
     static const uint32_t k_offs[6] = { 0xA8u, 0x94u, 0x80u, 0x6Cu, 0x58u, 0x44u };
     int n = 0, steps = 0;
+    if (add_range(out, &n, max, g_ecx, 4u)) return -1;
     for (int i = 0; i < 6; i++) {
         const uint32_t head = g_ecx + k_offs[i];
         const uint32_t first = GUEST_U32(head), last = head;

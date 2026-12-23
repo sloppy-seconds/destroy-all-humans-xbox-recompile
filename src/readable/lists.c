@@ -2852,8 +2852,8 @@ int lists_writes_construct_thread_pool(GuestRange *out, int max)
 }
 
 /* 0x0004B610: mark the object's render subtree. With a populated holder
- * ([holder+4] != 0) the object at +0x10 gets its sub-object's and its own
- * +0x4C flag bit 0x20 set (only when the sub-object's bit 5 is clear), and
+ * ([holder+4] != 0) the object at +0x10 gets bit 8 in its +0x4C and its
+ * sub-object bit 0x20 in +0x2C (both only when that 0x20 is still clear), and
  * every item of its +0x20 array gets +0x2C |= 0x20; eax ends as the object.
  * With an empty holder the link owner at +0x3C gets +0x2C |= 0x20 and the
  * release 0x000E2800 runs as a tail call, whose eax the routine returns. */
@@ -2901,9 +2901,11 @@ static uint32_t mark_subtree_flag20(uint32_t self_va, uint32_t *tail_out)
     }
     uint32_t obj = s->obj_0x10;
     uint32_t sub = GUEST_U32(obj);
-    GUEST(Flagged_610, sub)->flags_0x2C |= 0x20u;
     Obj_4B610 *o = GUEST(Obj_4B610, obj);
-    o->flags_0x4C |= 8u;
+    if (!(GUEST(const Flagged_610, sub)->flags_0x2C & 0x20u)) {
+        GUEST(Flagged_610, sub)->flags_0x2C |= 0x20u;
+        o->flags_0x4C |= 8u;
+    }
     const uint32_t *items = GUEST(const uint32_t, o->items_0x20);
     for (int32_t i = 0; i < o->count_0x18; i++)
         GUEST(Flagged_610, items[i])->flags_0x2C |= 0x20u;

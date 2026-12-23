@@ -847,7 +847,7 @@ void classes_glue_init_18cb80(void)
 {
     init_18cb80(GUEST(Init18CB80, g_ecx));
     g_eax = g_ecx;
-    g_ecx = 0;                           /* residue: 1.0f's bits */
+    g_ecx = 0;                           /* residue */
     guest_return(0);
 }
 
