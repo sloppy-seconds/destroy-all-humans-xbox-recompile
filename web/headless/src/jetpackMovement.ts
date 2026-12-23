@@ -822,8 +822,9 @@ function fsmSend(g: Guest, rec: number, owner: number, msg: number, arg: number)
 
 export function fsmTick(g: Guest, fsm: number, owner: number, dtBits: number): void {
   if (g.u32(fsm + 0x10)) {
-    const cur = g.u32(fsm + 0xc), next = g.u32(fsm + 0x10);
+    const cur = g.u32(fsm + 0xc);
     if (cur && !g.u8(fsm + 0x14)) fsmSend(g, cur, owner, MSG.EXIT, 0);
+    const next = g.u32(fsm + 0x10);         // read now: leaving may have changed it
     g.setU32(fsm + 8, g.u32(fsm + 0xc));
     g.setU32(fsm + 0xc, next);
     g.setU8(fsm + 0x14, 0);

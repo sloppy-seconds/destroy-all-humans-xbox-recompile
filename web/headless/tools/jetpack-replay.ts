@@ -94,9 +94,11 @@ class ReplayGuest implements J.Guest {
     return b;
   }
   private wr(va: number, b: number): void {
-    const w = this.where(va);
-    if (!w) throw new Mismatch(`write outside the logged ranges: ${(va >>> 0).toString(16)}`);
-    w[0].bytes[w[1]] = b & 0xff;
+    va >>>= 0;
+    let logged = false;                      // every copy: one logged range may lie inside another
+    for (const r of this.rec.ranges)
+      if (va >= r.base && va < r.base + r.len) { r.bytes[va - r.base] = b & 0xff; logged = true; }
+    if (!logged) throw new Mismatch(`write outside the logged ranges: ${va.toString(16)}`);
   }
   u8(va: number) { return this.rd(va); }
   u32(va: number) { return (this.rd(va) | this.rd(va + 1) << 8 | this.rd(va + 2) << 16 | this.rd(va + 3) << 24) >>> 0; }
@@ -151,6 +153,7 @@ const ROUTINES: Record<number, [string, (g: J.Guest, r: Rec) => void]> = {
   0x54200: ["ownerApply", (g, r) => J.ownerApply(g, r.ecx, r.esp)],
   0x54590: ["ownerLift", (g, r) => { J.ownerLift(g, r.ecx, r.esp); }],
   0x51270: ["ownerUpdate", (g, r) => J.ownerUpdate(g, r.ecx, r.esp)],
+  0x991a0: ["fsmTick", (g, r) => J.fsmTick(g, r.ecx, r.args[0], r.args[1])],
 };
 
 function check(rec: Rec, image: Image): string | null {
