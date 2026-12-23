@@ -39,6 +39,7 @@ import argparse
 import os
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -120,6 +121,13 @@ def grade(va):
     text = (r.stdout + r.stderr).strip()
     m = re.search(r"grade (R1|R2|R3\?|R3)\b", text)
     return (m.group(1) if m else None), text
+
+
+def grade_all(vas):
+    """{va: grade(va)}. Each grade is a process of its own that only reads, so several run
+    at once; an exception in one is raised here, not lost."""
+    with ThreadPoolExecutor(max_workers=max(1, min(8, (os.cpu_count() or 2) // 2))) as pool:
+        return dict(zip(vas, pool.map(grade, vas)))
 
 
 def route_eval(route_txt):
@@ -244,6 +252,7 @@ def main():
 
     # 3. registry, 4. grade
     rows = registry_rows()
+    grades = grade_all([va for va in dict.fromkeys(vas) if va in rows])
     for va in vas:
         if va not in rows:
             fail(va, "no row in src/readable/registry.c k_routines (step 7 of the procedure)")
@@ -252,7 +261,7 @@ def main():
             fail(va, f"the row says RET_VOID but {rows[va][1]} sets g_eax: nothing compares that "
                      "eax. Make the row RET_INT so it is checked")
             continue
-        g, text = grade(va)
+        g, text = grades[va]
         if g is None or g == "R1":
             fail(va, f"routine_grade.py says {g or 'nothing'}: R1 is transliterated, not readable:\n"
                      + "\n".join("      " + l for l in text.splitlines()))
