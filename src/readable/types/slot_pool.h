@@ -55,8 +55,8 @@ typedef struct {
 } SlotBlock;
 _Static_assert(offsetof(SlotBlock, chunk) == 0x08, "SlotBlock layout");
 
-/* A block's storage: the slots begin at +0x0c, one dword each. Whatever the
- * pool keeps in the first three dwords is not touched by these routines. */
+/* A block's storage: +0x0c points at the slots, one dword each, an allocation of
+ * their own (0x000D8700 makes both). */
 #define SLOT_CHUNK_SLOTS 0x0cu
 
 /* The pair an object carries where it is hooked into the pool: the serial the

@@ -1777,7 +1777,7 @@ static void slot_pool_rebuild(SlotPool *pool, uint32_t pool_va)
         if (full)
             break;
         for (int32_t i = 0; i < (int32_t)pool->slots_per_block && !full; i++) {
-            uint32_t slot_va = blk->chunk + SLOT_CHUNK_SLOTS + 4u * (uint32_t)i;
+            uint32_t slot_va = GUEST_U32(blk->chunk + SLOT_CHUNK_SLOTS) + 4u * (uint32_t)i;
             if (GUEST_U32(slot_va) != 0)
                 continue;
             if (pool->free_count < pool->free_capacity)
