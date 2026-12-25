@@ -352,7 +352,7 @@ static bool reaction_running(uint32_t m)
      * path on its own, the first without looking at the second. An earlier version
      * of this had && - DAH_READABLE=trace caught it (2026-12-16). */
     return gf(m + offsetof(Movement, reaction)) > gf(F_EPS4_VA)
-        || gf(CHARACTER(MOVEMENT(m)->character)->reaction_allowed) > gf(F_EPS4_VA);
+        || CHARACTER(MOVEMENT(m)->character)->reaction_allowed > gf(F_EPS4_VA);
 }
 
 /*
@@ -364,7 +364,7 @@ static bool reaction_running(uint32_t m)
 static bool reaction_clear(uint32_t m)
 {
     return gf(m + offsetof(Movement, reaction)) < gf(F_EPS4_VA)
-        && gf(CHARACTER(MOVEMENT(m)->character)->reaction_allowed) < gf(F_EPS4_VA);
+        && CHARACTER(MOVEMENT(m)->character)->reaction_allowed < gf(F_EPS4_VA);
 }
 
 /*
