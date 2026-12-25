@@ -49,6 +49,10 @@ add_compile_options(-ffp-contract=off)
 # without it, the slower code.
 if(ANDROID)
     add_compile_options(-fvisibility=hidden)
+    # The headset app only runs on a Quest 2 (Cortex-A77 cores) or later (A78C).
+    if(DAH_SDL3_XR)
+        add_compile_options(-mcpu=cortex-a77)
+    endif()
     find_program(DAH_ANDROID_GNU_LD NAMES aarch64-linux-gnu-ld.bfd NO_CMAKE_FIND_ROOT_PATH)
     if(DAH_ANDROID_GNU_LD)
         add_compile_options(-ftls-model=local-dynamic

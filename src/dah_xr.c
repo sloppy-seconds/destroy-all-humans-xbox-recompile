@@ -176,7 +176,22 @@ SDL_GPUDevice *dah_xr_create_device(void)
     SDL_SetPointerProperty(p, SDL_PROP_GPU_DEVICE_CREATE_XR_INSTANCE_POINTER, &s_inst);
     SDL_SetPointerProperty(p, SDL_PROP_GPU_DEVICE_CREATE_XR_SYSTEM_ID_POINTER, &s_sys);
     SDL_SetStringProperty(p, SDL_PROP_GPU_DEVICE_CREATE_XR_APPLICATION_NAME_STRING, "dah_recomp");
+#ifdef __ANDROID__
+    /* For the clock speeds (clocks_ask). An instance is refused outright for an extension the
+     * runtime does not have, so then once more without. */
+    static const char *const names[] = { XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME };
+    SDL_SetPointerProperty(p, SDL_PROP_GPU_DEVICE_CREATE_XR_EXTENSION_NAMES_POINTER, (void *)names);
+    SDL_SetNumberProperty(p, SDL_PROP_GPU_DEVICE_CREATE_XR_EXTENSION_COUNT_NUMBER, 1);
     dev = SDL_CreateGPUDeviceWithProperties(p);
+    if (!dev) {
+        XLOG("not with " XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME " (%s)\n", SDL_GetError());
+        s_inst = XR_NULL_HANDLE;
+        SDL_SetNumberProperty(p, SDL_PROP_GPU_DEVICE_CREATE_XR_EXTENSION_COUNT_NUMBER, 0);
+        dev = SDL_CreateGPUDeviceWithProperties(p);
+    }
+#else
+    dev = SDL_CreateGPUDeviceWithProperties(p);
+#endif
     SDL_DestroyProperties(p);
     if (!dev || !s_inst) {
         XLOG("no OpenXR runtime or headset (%s); playing flat\n", SDL_GetError());
@@ -550,6 +565,20 @@ void dah_xr_quit(void)
     s_inst = XR_NULL_HANDLE;
 }
 
+/* Ask the headset for the highest clocks it can hold; it still lowers them when it gets hot. */
+static void clocks_ask(void)
+{
+#ifdef __ANDROID__
+    PFN_xrGetInstanceProcAddr gipa = (PFN_xrGetInstanceProcAddr)SDL_OpenXR_GetXrGetInstanceProcAddr();
+    PFN_xrPerfSettingsSetPerformanceLevelEXT set = NULL;
+    if (!gipa || XR_FAILED(gipa(s_inst, "xrPerfSettingsSetPerformanceLevelEXT", (PFN_xrVoidFunction *)&set)) || !set)
+        return;
+    const XrResult c = set(s_ses, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+    const XrResult g = set(s_ses, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+    XLOG("asked for high clocks: processor %s, graphics %s\n", XR_FAILED(c) ? "refused" : "yes", XR_FAILED(g) ? "refused" : "yes");
+#endif
+}
+
 static void state_changed(XrSessionState st)
 {
     switch (st) {
@@ -557,6 +586,8 @@ static void state_changed(XrSessionState st)
         XrSessionBeginInfo bi = { .type = XR_TYPE_SESSION_BEGIN_INFO,
             .primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO };
         s_running = !bad(p_xrBeginSession(s_ses, &bi), "xrBeginSession");
+        if (s_running)
+            clocks_ask();
         break;
     }
     case XR_SESSION_STATE_SYNCHRONIZED: set_state(DAH_XR_HIDDEN); break;

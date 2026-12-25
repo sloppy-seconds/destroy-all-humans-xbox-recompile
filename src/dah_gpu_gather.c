@@ -2,6 +2,7 @@
 #include "dah_gpu_gather.h"
 
 #include <SDL3/SDL.h>
+#include "dah_xr_gpu.h"        /* the queue lock: without it the submits here race the OpenXR calls */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

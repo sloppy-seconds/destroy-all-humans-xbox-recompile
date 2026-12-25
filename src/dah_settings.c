@@ -73,6 +73,13 @@ static const Setting k_set[] = {
 };
 #define N_SET ((int)(sizeof k_set / sizeof k_set[0]))
 
+/* A headset or a phone starts lower (option values; a saved or given one still wins). Its GPU has
+ * a small part of a PC's speed, and in VR draws everything twice: 4x and MSAA 4, which the
+ * display's height would choose, took 90 ms a frame on a Quest 2, 2x and MSAA 2 under 20. */
+static const struct { const char *key, *val; } k_mobile[] = {
+    { "resolution", "2" }, { "msaa", "2" }, { "anisotropic", "4" }, { "sharpening", "0" },
+};
+
 static int s_active;            /* startup applied: the menu is available */
 static int s_cur[N_SET];        /* chosen option */
 static int s_boot[N_SET];       /* option in force since start-up */
@@ -121,6 +128,13 @@ void dah_settings_startup(void)
             if (k < 0) {
                 k = s->dflt;
                 s_from_default[i] = 1;
+#ifdef __ANDROID__
+                for (size_t m = 0; m < sizeof k_mobile / sizeof k_mobile[0]; m++)
+                    if (!strcmp(k_mobile[m].key, s->key)) {
+                        k = option_of(s, k_mobile[m].val);
+                        s_from_default[i] = 0;      /* not the display's to choose */
+                    }
+#endif
             }
             setenv(s->env, s->val[k], 1);
         }

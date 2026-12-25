@@ -21,7 +21,7 @@
         android:largeHeap="true"
         android:theme="@style/AppTheme">
 
-        <meta-data android:name="com.oculus.supportedDevices" android:value="quest3|quest3s" />
+        <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|quest3|quest3s" />
 
         <!-- Read by SDL. Back would end the game without saving: leave with Home. -->
         <meta-data android:name="SDL_ENV.SDL_ORIENTATIONS" android:value="LandscapeLeft LandscapeRight" />
