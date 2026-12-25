@@ -307,3 +307,91 @@ void targeting_glue_target_within_range(void)
 }
 
 int targeting_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
+
+/* 0x001104A0: gather the targets around a point: go through a list of objects and append to
+ * another every one that is of the wanted sorts, may be a target, and is within range.
+ *
+ * The wanted sorts are bits in five groups, and an object needs one it shares in each. Two groups
+ * have a default when none of their bits is given; the last one is whether the object is dead. */
+#define SORTS_GROUP_1       0x300000FFu
+#define SORTS_GROUP_2       0x0000FF00u
+#define SORTS_GROUP_3       0x00FF0000u
+#define SORTS_GROUP_4       0x03000000u     /* default: both */
+#define SORTS_GROUP_LIFE    0x0C000000u
+#define SORT_DEAD           0x04000000u
+#define SORT_ALIVE          0x08000000u     /* default */
+#define TARGET_IN_RANGE_VA  0x001101D0u     /* registers: target, point; (range) -> bool */
+#define ARRAY_APPEND_VA     0x00110360u     /* thiscall on the array: (out place, value) */
+typedef struct {
+    uint8_t  unknown_0x00[0x38];
+    uint32_t sorts;              /* +0x38  () -> bits */
+    uint32_t unknown_0x3C;
+    uint32_t may_be_target;      /* +0x40  () -> bool */
+    uint32_t unknown_0x44;
+    uint32_t is_dead;            /* +0x48  () -> bool */
+} TargetSortVtable;
+_Static_assert(offsetof(TargetSortVtable, sorts) == 0x38, "TargetSortVtable layout");
+_Static_assert(offsetof(TargetSortVtable, is_dead) == 0x48, "TargetSortVtable layout");
+typedef struct { uint32_t unknown_0x00, count, capacity, items; } TargetArray;       /* +0x0C  uint32_t[] */
+typedef struct { uint32_t found, point, range, sorts; } GatherArguments;
+
+static const TargetSortVtable *target_sort_vtable(uint32_t target)
+{
+    return GUEST(const TargetSortVtable, GUEST_U32(target));
+}
+
+static bool target_sorts_match(uint32_t target, uint32_t wanted)
+{
+    uint32_t sorts = guest_thiscall(target_sort_vtable(target)->sorts, target, 0, NULL);
+    const bool dead = (uint8_t)guest_thiscall(target_sort_vtable(target)->is_dead, target, 0, NULL) != 0;
+    sorts = (sorts | (dead ? SORT_DEAD : SORT_ALIVE)) & wanted;
+    return (sorts & SORTS_GROUP_1) && (sorts & SORTS_GROUP_2) && (sorts & SORTS_GROUP_3)
+        && (sorts & SORTS_GROUP_4) && (sorts & SORTS_GROUP_LIFE);
+}
+
+/* `sorts_place` is where the last argument is: the append reports the new place into it (kept) */
+static void targets_gather(const TargetArray *objects, const GatherArguments *a, uint32_t sorts_place)
+{
+    uint32_t wanted = a->sorts;
+    if (!(wanted & SORTS_GROUP_4))
+        wanted |= SORTS_GROUP_4;
+    if (!(wanted & SORTS_GROUP_LIFE))
+        wanted |= SORT_ALIVE;
+    /* the end is worked out again after each object */
+    for (uint32_t at = objects->items; at != objects->items + objects->count * (uint32_t)sizeof(uint32_t);
+         at += (uint32_t)sizeof(uint32_t)) {
+        const uint32_t *item = GUEST(const uint32_t, at);
+        if (!target_sorts_match(*item, wanted)
+            || !(uint8_t)guest_thiscall(target_sort_vtable(*item)->may_be_target, *item, 0, NULL)
+            || !(uint8_t)guest_call(TARGET_IN_RANGE_VA, *item, a->point, 1, &a->range))
+            continue;
+        const uint32_t append[2] = { sorts_place, *item };
+        guest_thiscall(ARRAY_APPEND_VA, a->found, 2, append);
+    }
+}
+
+/* thiscall on the list, four arguments, ret 16, four saved registers; no result */
+void targeting_glue_targets_gather(void)
+{
+    const uint32_t entry = g_esp, arguments = entry + 4u;
+    g_esp = entry - 16u;
+    targets_gather(GUEST(const TargetArray, g_ecx), GUEST(const GatherArguments, arguments),
+                   arguments + (uint32_t)offsetof(GatherArguments, sorts));
+    g_esp = entry;
+    guest_return(16);
+}
+
+/* The found list's count and as many new places as there are objects, and the last argument. The
+ * append does not grow the list's memory, and the objects' methods only read. */
+int targeting_writes_targets_gather(GuestRange *out, int max)
+{
+    const GatherArguments *a = GUEST(const GatherArguments, g_esp + 4u);
+    const TargetArray *found = GUEST(const TargetArray, a->found);
+    const uint32_t objects = GUEST(const TargetArray, g_ecx)->count;
+    int n = add_write_range(out, max, 0, a->found + (uint32_t)offsetof(TargetArray, count), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_esp + 4u + (uint32_t)offsetof(GatherArguments, sorts), sizeof(uint32_t));
+    if (objects)
+        n = add_write_range(out, max, n, found->items + found->count * (uint32_t)sizeof(uint32_t),
+                            objects * (uint32_t)sizeof(uint32_t));
+    return n;
+}

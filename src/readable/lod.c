@@ -1078,3 +1078,102 @@ void lod_glue_placed_put_away(void)
     placed_put_away(g_ecx);
     guest_return(0);
 }
+
+/* ---- the levels' states, and nodes in arrays ---- */
+
+#define LEVEL_ALLOCATE_VA      0x0006B6F0u   /* (bytes) */
+#define LEVEL_FREE_VA          0x0006B710u   /* (block) */
+#define LEVEL_STATE_BASE_VA    0x000F25F0u   /* thiscall (): the base class's constructor */
+#define LEVEL_STATE_VTABLE     0x00234E6Cu
+#define LEVEL_STATE_FADE_VA    0x0022AD28u   /* 15.0f */
+typedef struct { uint32_t vtable, name; } LodNamed;
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t make_state; } LevelMakesStateClass;    /* +0x20  () */
+_Static_assert(offsetof(LevelMakesStateClass, make_state) == 0x20, "LevelMakesStateClass layout");
+typedef struct {
+    LevelState levels;
+    float      unknown_0x60;     /* +0x60  starts at 15 */
+} LevelStateNew;
+_Static_assert(offsetof(LevelStateNew, unknown_0x60) == 0x60, "LevelStateNew layout");
+_Static_assert(sizeof(LevelStateNew) == 0x64, "LevelStateNew size");
+
+static uint32_t level_state_allocate(void)
+{
+    const uint32_t bytes = sizeof(LevelStateNew);
+    const uint32_t state_va = guest_thiscall(LEVEL_ALLOCATE_VA, 0, 1, &bytes);
+    LevelStateNew *state = GUEST(LevelStateNew, state_va);
+    if (!state_va)
+        return 0;
+    guest_thiscall(LEVEL_STATE_BASE_VA, state_va, 0, NULL);
+    GUEST(LodNamed, state_va)->vtable = LEVEL_STATE_VTABLE;
+    state->levels.mesh_count = 0;
+    state->levels.ready = 0;
+    state->levels.missing = 0;
+    state->levels.checked_against = 0;
+    state->unknown_0x60 = *GUEST(const float, LEVEL_STATE_FADE_VA);
+    return state_va;
+}
+
+/* 0x000F3430 (in the vtable of the models with levels, at 0x00234CAC): make the state one drawn
+ * object keeps for such a model: a state from each level's own model, where a level that makes
+ * none shares the one before it. A failed allocation is not tested (kept). */
+static uint32_t level_model_make_state(uint32_t model_va)
+{
+    const LevelModel *model = GUEST(const LevelModel, model_va);
+    const uint32_t state_va = level_state_allocate();
+    LevelState *state = GUEST(LevelState, state_va);
+
+    state->mesh_count = (int16_t)model->levels;
+    for (int32_t i = 0; i < model->levels; i++) {
+        const uint32_t level = model->textures[i];
+        state->meshes[i] = guest_thiscall(GUEST(const LevelMakesStateClass, GUEST_U32(level))->make_state, level, 0, NULL);
+        if (i > 0 && !state->meshes[i])
+            state->meshes[i] = state->meshes[i - 1];
+    }
+    GUEST(LodNamed, state_va)->name = GUEST(const LodNamed, model_va)->name;
+    return state_va;
+}
+
+/* thiscall, no arguments; plain ret; the result is the state. The levels are of any class:
+ * lod_writes_decline. */
+void lod_glue_level_model_make_state(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    g_eax = level_model_make_state(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E1A90 (slot 0 of the vtable 0x00234308): destroy a scene node, or a whole array of them,
+ * last first, and free what holds them when asked. An array's block starts 16 bytes before its
+ * first node, with how many there are. Returns the block. */
+#define NODE_DESTROY_VA 0x000E23A0u          /* thiscall () */
+enum { NODES_FREE = 1, NODES_ARRAY = 2 };
+typedef struct { int32_t count; uint32_t unknown_0x04[3]; } NodeArrayHead;
+typedef struct { uint8_t bytes[0xF0]; } NodeInArray;
+
+static uint32_t nodes_delete(uint32_t node_va, uint8_t how)
+{
+    uint32_t block = node_va;
+    if (how & NODES_ARRAY) {
+        block = node_va - (uint32_t)sizeof(NodeArrayHead);
+        for (int32_t i = GUEST(const NodeArrayHead, block)->count - 1; i >= 0; i--)
+            guest_thiscall(NODE_DESTROY_VA, node_va + (uint32_t)i * (uint32_t)sizeof(NodeInArray), 0, NULL);
+    } else {
+        guest_thiscall(NODE_DESTROY_VA, node_va, 0, NULL);
+    }
+    if (how & NODES_FREE)
+        guest_thiscall(LEVEL_FREE_VA, 0, 1, &block);
+    return block;
+}
+
+/* thiscall (how); ret 4; the result is the block. lod_writes_decline, as for one node. */
+void lod_glue_nodes_delete(void)
+{
+    const uint32_t entry = g_esp;
+    const uint8_t how = (uint8_t)guest_arg(0);
+    g_esp = entry - (how & NODES_ARRAY ? 16u : 8u);
+    g_eax = nodes_delete(g_ecx, how);
+    g_esp = entry;
+    guest_return(4);
+}

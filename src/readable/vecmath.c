@@ -3609,3 +3609,201 @@ int vecmath_writes_look_tracks_sample(GuestRange *out, int max)
     n = add_write_range(out, max, n, guest_arg(2), sizeof(Vec4));
     return add_write_range(out, max, n, g_esp + 4u, sizeof(LookScratch));
 }
+
+/* 0x0010F880: what several sets of tracks give together at the game's time now: the offsets of the
+ * sets that move, averaged, and the colours of the ones that tint, multiplied. */
+#define LOOK_TRACKS_SAMPLE_VA 0x0010F100u    /* thiscall (time, offset out, colour out) */
+#define LOOK_VEC3_ADD_VA      0x000D4770u    /* registers: out, a; (b) */
+#define LOOK_VEC3_SCALE_VA    0x000D4A10u    /* registers: out, v; (float) */
+#define LOOK_VEC4_MULTIPLY_VA 0x000D4960u    /* registers: out, a; (b) */
+#define LOOK_GAME_GLOBAL_VA   0x00286768u
+enum { TRACKS_OFF = 0x01, TRACKS_MOVE = 0x10, TRACKS_TINT = 0x20 };
+typedef struct { uint8_t unknown_0x00[0x0C]; float time; } LookGame;         /* +0x0C */
+typedef struct {
+    int32_t  count;              /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t sets;               /* +0x08  LookTracks[] */
+} LookSets;
+typedef struct { int32_t moving, number; } LookSetsScratch;
+
+/* the original's locals, at its own addresses */
+typedef struct {
+    uint8_t unknown_0x00[0x14];
+    Vec3    offset;              /* +0x14 */
+    Vec4    colour;              /* +0x20 */
+} LookSetsFrame;
+_Static_assert(sizeof(LookSetsFrame) == 0x30, "LookSetsFrame layout");
+
+static void look_sets_sample(const LookSets *looks, uint32_t offset_va, uint32_t colour_va, LookSetsScratch *scratch,
+                             uint32_t frame_va)
+{
+    const uint32_t one_offset = frame_va + (uint32_t)offsetof(LookSetsFrame, offset);
+    const uint32_t one_colour = frame_va + (uint32_t)offsetof(LookSetsFrame, colour);
+    uint32_t arguments[3] = { 0, one_offset, one_colour };
+
+    *GUEST(Vec3, offset_va) = (Vec3){ 0.0f, 0.0f, 0.0f };
+    *GUEST(Vec4, colour_va) = (Vec4){ 1.0f, 1.0f, 1.0f, 1.0f };
+    if (looks->count <= 0)
+        return;
+    memcpy(&arguments[0], &GUEST(const LookGame, GUEST_U32(LOOK_GAME_GLOBAL_VA))->time, sizeof(float));
+    scratch->moving = 0;
+    for (scratch->number = 0; scratch->number < looks->count; scratch->number++) {
+        const uint32_t set_va = looks->sets + (uint32_t)scratch->number * (uint32_t)sizeof(LookTracks);
+        const LookTracks *set = GUEST(const LookTracks, set_va);
+        if (set->flags & TRACKS_OFF)
+            continue;
+        guest_thiscall(LOOK_TRACKS_SAMPLE_VA, set_va, 3, arguments);
+        if (set->flags & TRACKS_MOVE) {
+            guest_call(LOOK_VEC3_ADD_VA, offset_va, offset_va, 1, &one_offset);
+            scratch->moving++;
+        }
+        if (set->flags & TRACKS_TINT)
+            guest_call(LOOK_VEC4_MULTIPLY_VA, colour_va, colour_va, 1, &one_colour);
+    }
+    if (scratch->moving) {
+        const float share = (float)x87_div(1.0, scratch->moving);
+        uint32_t bits;
+        memcpy(&bits, &share, sizeof bits);
+        guest_call(LOOK_VEC3_SCALE_VA, offset_va, offset_va, 1, &bits);
+    }
+}
+
+/* thiscall (offset out, colour out); ret 8; its one caller (0x00109730) uses no result. The two
+ * arguments are reused, when there are sets: how many moved, and the number of the set. */
+void vecmath_glue_look_sets_sample(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(LookSetsFrame);
+    const uint32_t offset = guest_arg(0), colour = guest_arg(1);
+    g_esp = frame;
+    look_sets_sample(GUEST(const LookSets, g_ecx), offset, colour, GUEST(LookSetsScratch, entry + 4u), frame);
+    g_esp = entry;
+    guest_return(8);
+}
+
+int vecmath_writes_look_sets_sample(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(Vec3));
+    n = add_write_range(out, max, n, guest_arg(1), sizeof(Vec4));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(LookSetsScratch));
+}
+
+/* ---- how fast a vec3 curve moves ---- */
+
+#define CURVE_VEC3_ADD_VA        0x000D4770u /* registers: out, a; (b) */
+#define CURVE_VEC3_ADD_SCALED_VA 0x000D4B10u /* registers: to, v; (float) */
+#define CURVE_VEC3_SCALE_VA      0x000D4A10u /* registers: out, v; (float) */
+#define CURVE_VEC3_SCALE_BY_VA   0x000D4A90u /* thiscall (float) */
+#define CURVE_VEC3_ADD_TO_VA     0x000D47B0u /* registers: to, v */
+
+/* the original's locals, at its own addresses */
+typedef struct {
+    uint8_t unknown_0x00[8];
+    float   per_second;          /* +0x08  1 / the time between the two keys */
+    Vec3    square;              /* +0x0C  the coefficients of the slope: of u */
+    Vec3    slope_out;           /* +0x18  of the key before */
+    Vec3    slope_in;            /* +0x24  of the key after */
+    Vec3    to, from;            /* +0x30  the two values */
+    Vec3    cube;                /* +0x48  of u squared */
+} CurveSlopeFrame;
+_Static_assert(offsetof(CurveSlopeFrame, square) == 0x0C, "CurveSlopeFrame layout");
+_Static_assert(offsetof(CurveSlopeFrame, cube) == 0x48, "CurveSlopeFrame layout");
+_Static_assert(sizeof(CurveSlopeFrame) == 0x54, "CurveSlopeFrame layout");
+
+static void curve_add_scaled(uint32_t to_va, uint32_t v_va, float by)
+{
+    const uint32_t bits = float_bits(by);
+    guest_call(CURVE_VEC3_ADD_SCALED_VA, to_va, v_va, 1, &bits);
+}
+
+static void curve_scale_by(uint32_t v_va, float by)
+{
+    const uint32_t bits = float_bits(by);
+    guest_thiscall(CURVE_VEC3_SCALE_BY_VA, v_va, 1, &bits);
+}
+
+/* cube = 3 ((m0 + m1) - 2 p1 + 2 p0),   square = 2 (-m1 - 2 m0 + 3 p1 - 3 p0) */
+static void curve_slope_coefficients(uint32_t frame_va)
+{
+    const uint32_t cube = frame_va + (uint32_t)offsetof(CurveSlopeFrame, cube);
+    const uint32_t square = frame_va + (uint32_t)offsetof(CurveSlopeFrame, square);
+    const uint32_t from = frame_va + (uint32_t)offsetof(CurveSlopeFrame, from), to = frame_va + (uint32_t)offsetof(CurveSlopeFrame, to);
+    const uint32_t slope_out = frame_va + (uint32_t)offsetof(CurveSlopeFrame, slope_out);
+    const uint32_t slope_in = frame_va + (uint32_t)offsetof(CurveSlopeFrame, slope_in);
+    const uint32_t minus_one = float_bits(-1.0f);
+
+    guest_call(CURVE_VEC3_ADD_VA, cube, slope_out, 1, &slope_in);
+    curve_add_scaled(cube, to, -2.0f);
+    curve_add_scaled(cube, from, 2.0f);
+    curve_scale_by(cube, 3.0f);
+    guest_call(CURVE_VEC3_SCALE_VA, square, slope_in, 1, &minus_one);
+    curve_add_scaled(square, slope_out, -2.0f);
+    curve_add_scaled(square, to, 3.0f);
+    curve_add_scaled(square, from, -3.0f);
+    curve_scale_by(square, 2.0f);
+}
+
+static int32_t vec3_key_after(const KeyTrack *track, float t)
+{
+    const Vec3Key *k = GUEST(const Vec3Key, track->keys_va);
+    int32_t i;
+    for (i = 1; i < track->count; i++)
+        if (t >= tick_time(k[i - 1].tick) && tick_time(k[i].tick) > t)
+            break;
+    return i;
+}
+
+/* 0x000CD440: how fast the value of a vec3 curve (vec3_track_sample) changes at t, per second: with
+ * u and the two keys as there,
+ *     out = ((cube u + square) u + m0) / (time(i) - time(i-1))
+ * Past the last key it is that key's slope in, divided by its own time since the start and not by
+ * the time since the key before (kept). A track of one key gives that key's value (kept). u is left
+ * in the time argument's slot. */
+static void vec3_track_speed(const KeyTrack *track, float *t_slot, uint32_t out_va, uint32_t frame_va)
+{
+    const Vec3Key *k = GUEST(const Vec3Key, track->keys_va);
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    const uint32_t square_va = frame_va + (uint32_t)offsetof(CurveSlopeFrame, square);
+    CurveSlopeFrame *f = GUEST(CurveSlopeFrame, frame_va);
+
+    if (track->count == 1) {
+        *GUEST(Vec3, out_va) = vec3_key_unpack(k[0].value);
+        return;
+    }
+    const int32_t i = vec3_key_after(track, *t_slot);
+    if (i == track->count) {
+        *GUEST(Vec3, out_va) = vec3_key_unpack(k[i - 1].slope_in);
+        curve_scale_by(out_va, one / tick_time(k[i - 1].tick));
+        return;
+    }
+    f->from = vec3_key_unpack(k[i - 1].value);
+    f->slope_out = vec3_key_unpack(k[i - 1].slope_out);
+    f->to = vec3_key_unpack(k[i].value);
+    f->slope_in = vec3_key_unpack(k[i].slope_in);
+    curve_slope_coefficients(frame_va);
+
+    const float start = tick_time(k[i - 1].tick);
+    f->per_second = one / (tick_time(k[i].tick) - start);
+    *t_slot = (*t_slot - start) * f->per_second;
+    const uint32_t u = float_bits(*t_slot);
+    guest_call(CURVE_VEC3_SCALE_VA, out_va, frame_va + (uint32_t)offsetof(CurveSlopeFrame, cube), 1, &u);
+    guest_call(CURVE_VEC3_ADD_VA, out_va, out_va, 1, &square_va);
+    curve_scale_by(out_va, *t_slot);
+    guest_call(CURVE_VEC3_ADD_TO_VA, out_va, frame_va + (uint32_t)offsetof(CurveSlopeFrame, slope_out), 0, NULL);
+    curve_scale_by(out_va, f->per_second);
+}
+
+/* thiscall (time, out); ret 8; neither caller (0x0001A730, 0x000377F0) uses a result */
+void vecmath_glue_vec3_track_speed(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(CurveSlopeFrame), out = guest_arg(1);
+    g_esp = frame;
+    vec3_track_speed(GUEST(const KeyTrack, g_ecx), GUEST(float, entry + 4u), out, frame);
+    g_esp = entry;
+    guest_return(8);
+}
+
+int vecmath_writes_vec3_track_speed(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, guest_arg(1), sizeof(Vec3));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
+}

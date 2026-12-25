@@ -512,3 +512,136 @@ int anim_writes_curve_sample_next(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, GUEST_U32(g_esp + 8u) + 4u, 4u);
 }
+
+/* ---- a curve of two keys, from one value to another ---- */
+
+#define CURVE_KEYS_ALLOCATE_VA 0x000CF000u   /* thiscall (count) */
+#define CURVE_FLOOR_VA         0x000D41E0u   /* (float); on the x87 */
+#define CURVE_TO_INTEGER_VA    0x00139AF0u   /* argument on the x87 */
+#define CURVE_SAMPLE_VA        0x000CDF40u   /* thiscall (time, out, start) */
+#define TICKS_PER_SECOND_VA    0x002329CCu   /* 60.0f */
+#define CURVE_HALF_VA          0x00225C3Cu   /* 0.5f */
+
+typedef struct { uint32_t unknown_0x00; KeyTrack track; } CurveHolder;      /* +0x04 */
+_Static_assert(offsetof(CurveHolder, track) == 0x04, "CurveHolder layout");
+int memory_alloc_16_object_writes(GuestRange *out, int max, int n, uint32_t size);  /* memory.c */
+
+/* the arguments; the original reuses the first three */
+typedef struct {
+    union { uint32_t from; float value; };           /* a CurveKey *; then the value sampled */
+    union { uint32_t to; float slope_out; };         /* a CurveKey *; then the first key's slope */
+    union { uint32_t running; float slope_in; };     /* a CurveHolder *; then the running curve's slope */
+    uint32_t time;                                   /* a float */
+    float    seconds;
+} BlendCurveArgs;
+_Static_assert(sizeof(BlendCurveArgs) == 0x14, "BlendCurveArgs layout");
+
+/* the nearest tick; the runtime's own rounding */
+static int16_t curve_tick(float ticks_and_half)
+{
+    uint32_t bits;
+    memcpy(&bits, &ticks_and_half, sizeof bits);
+    guest_thiscall(CURVE_FLOOR_VA, 0, 1, &bits);             /* its result stays on the x87 */
+    return (int16_t)guest_thiscall(CURVE_TO_INTEGER_VA, 0, 0, NULL);
+}
+
+/* A key is made in a local and copied whole, with whatever is in its unused halfword (kept). */
+static void curve_key_store(uint32_t holder_va, int i, CurveKey *key, int16_t tick, float value, float slope_in, float slope_out)
+{
+    key->tick = tick;
+    key->value = value;
+    key->slope_in = slope_in;
+    key->slope_out = slope_out;
+    GUEST(CurveKey, GUEST(const CurveHolder, holder_va)->track.keys_va)[i] = *key;
+}
+
+/* 0x000CF0F0: make a curve from one value to another in some seconds. When a curve is running
+ * already, the new one starts from the first value at the slope (the running curve's first value
+ * less that), and ends at what the running one is at `time`, at the slope into its first key turned
+ * round (as written; the second value is not used). Otherwise both slopes are 0. */
+static void blend_curve_make(uint32_t holder_va, BlendCurveArgs *args, uint32_t args_va, CurveKey *key)
+{
+    const uint32_t track_va = holder_va + (uint32_t)offsetof(CurveHolder, track), keys = 2;
+    const float half = *GUEST(const float, CURVE_HALF_VA);
+
+    if (!GUEST(const CurveHolder, holder_va)->track.count)
+        guest_thiscall(CURVE_KEYS_ALLOCATE_VA, track_va, 1, &keys);
+    const KeyTrack *running = &GUEST(const CurveHolder, args->running)->track;
+    if (!running->count) {
+        curve_key_store(holder_va, 0, key, curve_tick(0.5f), GUEST(const CurveKey, args->from)->value, 0.0f, 0.0f);
+        const int16_t end = curve_tick(args->seconds * *GUEST(const float, TICKS_PER_SECOND_VA) + half);
+        curve_key_store(holder_va, 1, key, end, GUEST(const CurveKey, args->to)->value, 0.0f, 0.0f);
+        return;
+    }
+    const uint32_t running_va = args->running + (uint32_t)offsetof(CurveHolder, track);
+    const uint32_t sample[3] = { args->time, args_va, 1 };
+    const float from = GUEST(const CurveKey, args->from)->value;
+    const float running_first = GUEST(const CurveKey, running->keys_va)->value;
+    args->slope_out = running_first - from;
+    args->slope_in = from;
+    curve_key_store(holder_va, 0, key, curve_tick(0.5f), from, 0.0f, args->slope_out);
+    guest_thiscall(CURVE_SAMPLE_VA, running_va, 3, sample);
+    args->slope_in = GUEST(const CurveKey, running->keys_va)->slope_in;
+    const int16_t end = curve_tick(args->seconds * *GUEST(const float, TICKS_PER_SECOND_VA) + half);
+    curve_key_store(holder_va, 1, key, end, args->value, 0.0f - args->slope_in, 0.0f);
+}
+
+/* thiscall (from, to, running curve, time, seconds); ret 0x14; its one caller (0x000CC410) uses no
+ * result */
+void anim_glue_blend_curve_make(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x18u;
+    blend_curve_make(g_ecx, GUEST(BlendCurveArgs, entry + 4u), entry + 4u, GUEST(CurveKey, entry - (uint32_t)sizeof(CurveKey)));
+    g_esp = entry;
+    guest_return(20);
+}
+
+/* the keys, allocated first when there are none yet, and the three arguments reused */
+int anim_writes_blend_curve_make(GuestRange *out, int max)
+{
+    const uint32_t two_keys = 2 * (uint32_t)sizeof(CurveKey);
+    const CurveHolder *holder = GUEST(const CurveHolder, g_ecx);
+    int n = add_write_range(out, max, 0, g_esp + 4u, (uint32_t)offsetof(BlendCurveArgs, time));
+    if (holder->track.count)
+        return add_write_range(out, max, n, holder->track.keys_va, two_keys);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(CurveHolder, track), sizeof(KeyTrack));
+    return memory_alloc_16_object_writes(out, max, n, two_keys);
+}
+
+/* ---- the messages a texture animation's player is given ---- */
+
+#define MATERIAL_ANIM_PLAY_VA 0x0011DAC0u    /* thiscall (dt) */
+#define LIST_MESSAGE_VA       0x00111650u    /* thiscall (message) */
+#define MESSAGE_SIMULATE      0xD2EB1B81u    /* every frame, with the seconds */
+typedef struct { uint32_t unknown_0x00, id, seconds; } AnimMessage;
+int containers_writes_list_message(GuestRange *out, int max);                       /* containers.c */
+
+/* 0x0011DC50 (slot 0 of the vtable 0x00235F40): play on when it is told that time has passed; then
+ * what its base class does with any message: enter or leave the list of what is played. */
+static uint32_t material_anim_message(uint32_t player_va, uint32_t message_va)
+{
+    const AnimMessage *message = GUEST(const AnimMessage, message_va);
+    if (message->id == MESSAGE_SIMULATE) {
+        const uint32_t seconds = message->seconds;
+        guest_thiscall(MATERIAL_ANIM_PLAY_VA, player_va, 1, &seconds);
+    }
+    return guest_thiscall(LIST_MESSAGE_VA, player_va, 1, &message_va);
+}
+
+/* thiscall (message); ret 4; the base class's result is handed on */
+void anim_glue_material_anim_message(void)
+{
+    const uint32_t entry = g_esp, message = guest_arg(0);
+    g_esp = entry - 8u;
+    g_eax = material_anim_message(g_ecx, message);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* one or the other: the base class does nothing with the message that time has passed */
+int anim_writes_material_anim_message(GuestRange *out, int max)
+{
+    return GUEST(const AnimMessage, guest_arg(0))->id == MESSAGE_SIMULATE ? anim_writes_material_anim_play(out, max)
+                                                                          : containers_writes_list_message(out, max);
+}

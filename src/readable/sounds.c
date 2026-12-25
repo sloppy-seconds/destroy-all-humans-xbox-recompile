@@ -557,3 +557,256 @@ void sounds_glue_streamed_sound_goes_on(void)
 /* The stream's methods are the sound library's: checked with DAH_READABLE=trace, never by
  * running them twice. */
 int sounds_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* ---- a sound played again and again ---- */
+
+int objects_slot_setup_ranges(GuestRange *, int, int, uint32_t setup, const uint32_t *requests, uint32_t count);  /* objects.c */
+
+#define SLOT_SETUP_VA 0x000D3D70u            /* thiscall (sound, volume?, float, spread); al */
+
+/* The first fields of the object 0x000D3D70 sets a slot up for (SlotSetup in objects.c). */
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    float    wait_least, wait_most;          /* +0x08  seconds */
+    float    wait;                           /* +0x10  until it plays next */
+    float    second_value, first_value;      /* +0x14  to use instead of the sound's own; 0: do not */
+    uint8_t  unknown_0x1C[4];
+    uint32_t cue;                            /* +0x20  CuePick *, or 0 */
+} RepeatingSound;
+_Static_assert(offsetof(RepeatingSound, cue) == 0x20, "RepeatingSound layout");
+typedef struct { int16_t first_value, second_value; } SoundRecordHead;
+
+/* 0x000D3FC0: count down; when the time is up play one of the cue's sounds and wait again:
+ *     wait = u (most - least) + least
+ * `slot` is the argument's place: the original puts the second value there, then most - least. */
+static void repeating_sound_update(uint32_t self_va, float dt, float *slot)
+{
+    RepeatingSound *self = GUEST(RepeatingSound, self_va);
+    float first;
+
+    if (!self->cue)
+        return;
+    self->wait = self->wait - dt;
+    if (!(0.0f >= self->wait))
+        return;
+    const uint32_t sound = guest_thiscall(CUE_PICK_VA, self->cue, 0, NULL);
+    first = (float)GUEST(const SoundRecordHead, sound)->first_value;
+    *slot = (float)GUEST(const SoundRecordHead, sound)->second_value;
+    if (self->second_value != 0.0f)
+        *slot = self->second_value;
+    if (self->first_value != 0.0f)
+        first = self->first_value;
+    guest_thiscall(CUE_SPREAD_VA, self->cue, 0, NULL);
+    const float spread = (float)guest_pop_st0();
+    uint32_t arguments[4] = { sound };
+    memcpy(&arguments[1], &first, sizeof first);
+    memcpy(&arguments[2], slot, sizeof *slot);
+    memcpy(&arguments[3], &spread, sizeof spread);
+    guest_thiscall(SLOT_SETUP_VA, self_va, 4, arguments);
+    *slot = (float)x87_sub(self->wait_most, self->wait_least);
+    self->wait = (float)x87_add(x87_mul(draw_unit(), *slot), self->wait_least);
+}
+
+/* thiscall (dt); ret 4; its one caller (0x000D38CC) uses no result */
+void sounds_glue_repeating_sound_update(void)
+{
+    const uint32_t entry = g_esp;
+    float *slot = GUEST(float, entry + 4u);
+    g_esp = entry - 12u;
+    repeating_sound_update(g_ecx, *slot, slot);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The time, and the argument; when it plays also the cue's state, the generator, and the slot's
+ * set-up for any sound the cue may pick (as cue_claim_ranges: the no-repeat pick breaks down at a
+ * multiple of 32 sounds, which is declined). */
+int sounds_writes_repeating_sound_update(GuestRange *out, int max)
+{
+    const RepeatingSound *self = GUEST(const RepeatingSound, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(RepeatingSound, wait), sizeof(float));
+    n = add_write_range(out, max, n, g_esp + 4u, sizeof(float));
+    if (!self->cue || !(0.0f >= self->wait - *GUEST(const float, g_esp + 4u)))
+        return n;
+
+    const CuePick *cue = GUEST(const CuePick, self->cue);
+    const uint32_t count = cue->count_mode >> 2, mode = cue->count_mode & 3u;
+    uint32_t first = 0, sounds = 1;
+    if (count > 1 && mode == MODE_IN_ORDER)
+        first = cue->next;
+    else if (count > 1 && (mode == MODE_RANDOM || mode == MODE_NO_REPEAT))
+        sounds = count;
+    if (sounds > 1 && mode == MODE_NO_REPEAT && count % 32u == 0)
+        return -1;
+    n = add_write_range(out, max, n, self->cue, sizeof(uint32_t));
+    n = add_write_range(out, max, n, self->cue + (uint32_t)offsetof(CuePick, next), sizeof(uint8_t));
+    n = add_write_range(out, max, n, RNG_VA, sizeof(uint32_t));
+    return objects_slot_setup_ranges(out, max, n, g_ecx, &GUEST(const uint32_t, cue->sounds)[first], sounds);
+}
+
+/* ---- how loud a sound is by its distance ---- */
+
+#define FADE_CURVE_VA     0x00232A28u        /* 1, 0.338, 0.197, 0.133, 0.061, 0 */
+#define FADE_STEPS_INV_VA 0x00228B00u        /* 0.2f */
+#define FADE_FLOOR_VA     0x000D41E0u        /* (float); on the x87 */
+typedef struct {
+    uint8_t unknown_0x00[0x48];
+    float   near_distance, far_distance;     /* +0x48 */
+} FadedSound;
+_Static_assert(offsetof(FadedSound, near_distance) == 0x48, "FadedSound layout");
+
+/* 0x000CFF20: what part of a sound is heard at a distance: all of it up to the near distance, none
+ * from the far one on, and in between a curve of five straight pieces:
+ *     step = (far - near) / 5,   k = floor((d - near) / step),   x = (d - near - k step) / step
+ *     (1 - x) curve[k] + x curve[k + 1]
+ * x is left in the argument's slot. */
+static float distance_fade(const FadedSound *sound, float *slot)
+{
+    const float distance = *slot, one = *GUEST(const float, GAME_FLOAT_1_VA);
+    const float *curve = GUEST(const float, FADE_CURVE_VA);
+    float step, per_step, whole, at;
+    uint32_t bits;
+
+    if (sound->near_distance >= distance)
+        return one;
+    if (!(sound->far_distance > distance))
+        return 0.0f;
+    step = (sound->far_distance - sound->near_distance) * *GUEST(const float, FADE_STEPS_INV_VA);
+    per_step = one / step;
+    at = (distance - sound->near_distance) * per_step;
+    memcpy(&bits, &at, sizeof bits);
+    guest_thiscall(FADE_FLOOR_VA, 0, 1, &bits);
+    whole = (float)guest_pop_st0();
+    *slot = ((distance - sound->near_distance) - whole * step) * per_step;
+    guest_push_st0(whole);
+    const int32_t k = (int32_t)guest_thiscall(CRT_FTOL_VA, 0, 0, NULL);
+    return (one - *slot) * curve[k] + curve[k + 1] * *slot;
+}
+
+/* thiscall (distance); ret 4; the result is on the x87 */
+void sounds_glue_distance_fade(void)
+{
+    const uint32_t entry = g_esp;
+    float heard;
+    g_esp = entry - 0x14u;
+    heard = distance_fade(GUEST(const FadedSound, g_ecx), GUEST(float, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+    guest_return_st0(heard);
+}
+
+int sounds_writes_distance_fade(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(float));
+}
+
+/* ---- places that sound different inside ---- */
+
+#define ZONE_POINT_TRANSFORM_VA 0x000D68C0u  /* registers: out, point; (matrix) */
+#define CHANNELS_RETARGET_VA    0x000D1DC0u  /* thiscall (channels: a bit each, volume, seconds) */
+#define CHANNEL_NAMES_VA        0x00233568u  /* uint32_t[8]: name CRCs */
+#define ZONE_CHANNEL_NAME       0x826CBF75u
+#define ZONE_FADE_SECONDS       0.5f
+#define SOUND_ZONES             64
+#define ZONE_CORNER_VA          0x002262E8u  /* -1.0f */
+enum { SOUND_CHANNELS = 8 };
+
+typedef struct {
+    float    into[4][4];         /* +0x00  world to a box from -1 to 1 each way */
+    float    volume;             /* +0x40  below 0: not in use */
+    uint32_t reverb;             /* +0x44  its settings, or 0: the usual ones */
+    uint8_t  unknown_0x48[8];
+} SoundZone;
+_Static_assert(sizeof(SoundZone) == 0x50, "SoundZone size");
+typedef struct {
+    uint8_t   unknown_0x0000[0x2400];
+    SoundZone zones[SOUND_ZONES];            /* +0x2400 */
+    uint8_t   inside;                        /* +0x3800 */
+} SoundZones;
+_Static_assert(offsetof(SoundZones, inside) == 0x3800, "SoundZones layout");
+typedef struct {
+    uint32_t vtable;
+    float    ear[3];             /* +0x04 */
+    uint8_t  unknown_0x10[0xA00 - 0x10];
+    uint32_t usual_reverb;       /* +0xA00  the settings themselves */
+} SoundManager;
+_Static_assert(offsetof(SoundManager, usual_reverb) == 0xA00, "SoundManager layout");
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t set_reverb; } SoundManagerClass;       /* +0x18  (settings) */
+
+/* the original's locals, at its own addresses */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint8_t  channels;           /* +0x10  passed as a whole word, the rest as the stack had it (kept) */
+    uint8_t  rest_of_word[3];
+    float    ear[3];             /* +0x14 */
+} ZonesFrame;
+_Static_assert(offsetof(ZonesFrame, channels) == 0x10, "ZonesFrame layout");
+_Static_assert(sizeof(ZonesFrame) == 0x20, "ZonesFrame layout");
+
+/* Fade the one channel the zones act on to `volume`, and give the manager reverb settings, 0 for
+ * the usual ones. No channel of that name: none is faded. */
+static void zone_apply(uint32_t frame_va, float volume, uint32_t reverb)
+{
+    const float seconds = ZONE_FADE_SECONDS;
+    const uint32_t channels_va = frame_va + (uint32_t)offsetof(ZonesFrame, channels);
+    uint32_t arguments[3], manager;
+    int channel = 0;
+
+    while (channel < SOUND_CHANNELS && GUEST(const uint32_t, CHANNEL_NAMES_VA)[channel] != ZONE_CHANNEL_NAME)
+        channel++;
+    GUEST(ZonesFrame, frame_va)->channels = channel < SOUND_CHANNELS ? (uint8_t)(1u << channel) : 0;
+    arguments[0] = GUEST_U32(channels_va);
+    memcpy(&arguments[1], &volume, sizeof volume);
+    memcpy(&arguments[2], &seconds, sizeof seconds);
+    guest_thiscall(CHANNELS_RETARGET_VA, GUEST_U32(CUE_MANAGER_GLOBAL_VA), 3, arguments);
+    manager = GUEST_U32(CUE_MANAGER_GLOBAL_VA);
+    if (!reverb)
+        reverb = manager + (uint32_t)offsetof(SoundManager, usual_reverb);
+    guest_thiscall(GUEST(const SoundManagerClass, GUEST_U32(manager))->set_reverb, manager, 1, &reverb);
+}
+
+static bool zone_holds_ear(uint32_t zone_va, uint32_t frame_va)
+{
+    const float least = *GUEST(const float, ZONE_CORNER_VA), most = *GUEST(const float, GAME_FLOAT_1_VA);
+    const float *ear = GUEST(const ZonesFrame, frame_va)->ear;
+
+    guest_call(ZONE_POINT_TRANSFORM_VA, frame_va + (uint32_t)offsetof(ZonesFrame, ear),
+               GUEST_U32(CUE_MANAGER_GLOBAL_VA) + (uint32_t)offsetof(SoundManager, ear), 1, &zone_va);
+    for (int axis = 0; axis < 3; axis++)
+        if (!(ear[axis] >= least) || !(most >= ear[axis]))
+            return false;
+    return true;
+}
+
+/* 0x000D3730: the sound zones, once a frame: each that the listener is in sets the volume of its
+ * channel and the reverb (the last one stays); on leaving the last of them both go back. */
+static void sound_zones_update(uint32_t self_va, uint32_t frame_va)
+{
+    SoundZones *self = GUEST(SoundZones, self_va);
+    bool inside = false;
+
+    for (uint32_t i = 0; i < SOUND_ZONES; i++) {
+        const SoundZone *zone = &self->zones[i];
+        const uint32_t zone_va = self_va + (uint32_t)offsetof(SoundZones, zones) + i * (uint32_t)sizeof(SoundZone);
+        if (!(zone->volume >= *GUEST(const float, GAME_FLOAT_0_VA)) || !zone_holds_ear(zone_va, frame_va))
+            continue;
+        zone_apply(frame_va, zone->volume, zone->reverb);
+        inside = true;
+        self->inside = true;
+    }
+    if (inside || !self->inside)
+        return;
+    zone_apply(frame_va, *GUEST(const float, GAME_FLOAT_1_VA), 0);
+    self->inside = false;
+}
+
+/* thiscall, no arguments; plain ret; its one caller (0x000D38A0) uses no result. The manager passes
+ * the reverb on to the sound hardware: sounds_writes_decline. */
+void sounds_glue_sound_zones_update(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(ZonesFrame);
+    g_esp = frame;
+    sound_zones_update(g_ecx, frame);
+    g_esp = entry;
+    guest_return(0);
+}

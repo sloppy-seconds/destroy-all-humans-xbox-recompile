@@ -932,3 +932,146 @@ void powers_glue_pk_ability_target(void)
     g_eax = handle;
     guest_return(8);
 }
+
+/* 0x000A0480: has the player done something with an ability lately? True for a character whose
+ * mover answers to the id F149B6B8 while
+ *     now - activity_stamp < type.activity_time
+ * where asking for the stamp (0x0009E0A0) first renews it if an ability is active. */
+#define KIND_WALKING_MOVER   0xF149B6B8u
+#define ACTIVITY_STAMP_VA    0x0009E0A0u   /* thiscall () -> float */
+#define GAME_WORLD_VA        0x00286768u   /* World * */
+typedef struct { uint32_t is_kind; } MoverKindVtable;                                    /* +0x00: (id) -> bool */
+typedef struct {
+    uint32_t vtable;             /* +0x00  MoverKindVtable * */
+    uint8_t  unknown_0x04[0x68];
+    uint32_t character;          /* +0x6C  ActiveCharacter * */
+} ActiveMover;
+_Static_assert(offsetof(ActiveMover, character) == 0x6C, "ActiveMover layout");
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t type; } ActiveCharacter;           /* +0x1C  ActiveType * */
+typedef struct { uint8_t unknown_0x00[0x218]; float activity_time; } ActiveType;         /* +0x218 */
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t character;          /* +0x03C Character * */
+    uint8_t  unknown_0x40[0x184];
+    float    activity_stamp;     /* +0x1C4 */
+} ActivityLock;
+_Static_assert(offsetof(ActivityLock, character) == 0x3C, "ActivityLock layout");
+_Static_assert(offsetof(ActivityLock, activity_stamp) == 0x1C4, "ActivityLock layout");
+typedef struct { uint8_t unknown_0x00[0x0C]; float now; } ClockWorld;                    /* +0x0C */
+
+static bool lock_recently_active(uint32_t lock)
+{
+    const uint32_t mover_va = GUEST(const Character, GUEST(const ActivityLock, lock)->character)->body;
+    const uint32_t kind = KIND_WALKING_MOVER;
+    if (!mover_va)
+        return false;
+    const ActiveMover *mover = GUEST(const ActiveMover, mover_va);
+    if (!(uint8_t)guest_thiscall(GUEST(const MoverKindVtable, mover->vtable)->is_kind, mover_va, 1, &kind))
+        return false;
+    const float now = GUEST(const ClockWorld, GUEST_U32(GAME_WORLD_VA))->now;
+    const ActiveType *type = GUEST(const ActiveType, GUEST(const ActiveCharacter, mover->character)->type);
+    guest_thiscall(ACTIVITY_STAMP_VA, lock, 0, NULL);
+    return x87_sub(now, guest_pop_st0()) < type->activity_time;
+}
+
+/* thiscall, plain ret, one local and two saved registers; the callers read al only */
+void powers_glue_lock_recently_active(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    g_eax = lock_recently_active(g_ecx) ? 1u : 0u;
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the stamp, on every path */
+int powers_writes_lock_recently_active(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ActivityLock, activity_stamp), sizeof(float));
+}
+
+/* 0x00082310: the heading the player should face, as its lock component gives it (0x000A0550):
+ * towards what is locked on, or its own. */
+#define LOCK_HEADING_VA      0x000A0550u   /* thiscall () -> float; not readable yet */
+typedef struct { uint32_t unknown_0x00, session; } HeadingMover;                         /* +0x04  HeadingSession * */
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t player; } HeadingSession;          /* +0x30  Character * */
+
+static uint32_t mover_player_lock(const HeadingMover *mover)
+{
+    return GUEST(const Character, GUEST(const HeadingSession, mover->session)->player)->lock;
+}
+
+static double mover_wanted_heading(const HeadingMover *mover)
+{
+    guest_thiscall(LOCK_HEADING_VA, mover_player_lock(mover), 0, NULL);
+    return guest_pop_st0();
+}
+
+/* thiscall, a tail jump, plain ret; the result is the float the target leaves */
+void powers_glue_mover_wanted_heading(void)
+{
+    guest_return_st0(mover_wanted_heading(GUEST(const HeadingMover, g_ecx)));
+    guest_return(0);
+}
+
+/* The lock's activity stamp, which 0x000A0550 may renew through lock_recently_active; the rest
+ * of what it does is on its own stack. */
+int powers_writes_mover_wanted_heading(GuestRange *out, int max)
+{
+    const uint32_t lock = mover_player_lock(GUEST(const HeadingMover, g_ecx));
+    return add_write_range(out, max, 0, lock + (uint32_t)offsetof(ActivityLock, activity_stamp), sizeof(float));
+}
+
+/* 0x0009D230: what an ability that runs on a charge (vtable 0x0022F6D0) does with a message. The
+ * frame's update runs it, and a recharge fills it while it is not in use:
+ *     charge = clamp(config.recharge_rate * amount + charge, 0, 1)
+ * Every message then goes on to what all abilities do with it (0x000980E0). */
+#define MESSAGE_PRESIMULATE  0xBD7A6353u   /* "presimulate", with the frame time */
+#define MESSAGE_RECHARGE     0xCFB61F0Bu   /* "Recharge", with the amount */
+#define ABILITY_MESSAGE_VA   0x000980E0u   /* thiscall (message) */
+#define CLAMP_FLOAT_VA       0x00017EA0u   /* (least, value, most) -> float */
+typedef struct { uint32_t vtable, kind; uint32_t amount; } AbilityMessage;               /* +0x08: a float */
+typedef struct { uint8_t unknown_0x00[0x80]; uint32_t update; } ChargedAbilityVtable;    /* +0x80: (dt) */
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint8_t  unknown_0x04[0x0C];
+    uint32_t config;             /* +0x10  ChargeConfig * */
+    uint32_t unknown_0x14;
+    float    charge;             /* +0x18 */
+    uint8_t  unknown_0x1C[0x18];
+    uint8_t  in_use;             /* +0x34 */
+} ChargedAbility;
+_Static_assert(offsetof(ChargedAbility, charge) == 0x18, "ChargedAbility layout");
+_Static_assert(offsetof(ChargedAbility, in_use) == 0x34, "ChargedAbility layout");
+typedef struct { uint8_t unknown_0x00[0x44]; float recharge_rate; } ChargeConfig;        /* +0x44 */
+
+static void charged_ability_recharge(ChargedAbility *ability, float amount)
+{
+    const union { float f; uint32_t bits; } least = { 0.0f }, most = { 1.0f };
+    union { float f; uint32_t bits; } charge;
+    charge.f = (float)x87_add(x87_mul(GUEST(const ChargeConfig, ability->config)->recharge_rate, amount), ability->charge);
+    const uint32_t arguments[3] = { least.bits, charge.bits, most.bits };
+    guest_call(CLAMP_FLOAT_VA, 0, 0, 3, arguments);
+    ability->charge = (float)guest_pop_st0();
+}
+
+static void charged_ability_message(uint32_t ability_va, uint32_t message_va)
+{
+    ChargedAbility *ability = GUEST(ChargedAbility, ability_va);
+    const AbilityMessage *message = GUEST(const AbilityMessage, message_va);
+    if (message->kind == MESSAGE_PRESIMULATE)
+        guest_thiscall(GUEST(const ChargedAbilityVtable, ability->vtable)->update, ability_va, 1, &message->amount);
+    else if (message->kind == MESSAGE_RECHARGE && !ability->in_use && ability->charge < 1.0f)
+        charged_ability_recharge(ability, *GUEST(const float, message_va + (uint32_t)offsetof(AbilityMessage, amount)));
+    guest_thiscall(ABILITY_MESSAGE_VA, ability_va, 1, &message_va);
+}
+
+/* thiscall, one argument, ret 4, two saved registers; no result */
+void powers_glue_charged_ability_message(void)
+{
+    const uint32_t entry = g_esp, message = guest_arg(0);
+    g_esp = entry - 8u;
+    charged_ability_message(g_ecx, message);
+    g_esp = entry;
+    guest_return(4);
+}

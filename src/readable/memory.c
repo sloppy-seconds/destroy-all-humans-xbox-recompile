@@ -4987,3 +4987,1051 @@ int memory_writes_triple_vector_ensure_capacity(GuestRange *out, int max)
     n = add_write_range(out, max, n, g_ecx, sizeof(TripleVector));
     return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
 }
+
+/* ---- room in the middle of a vector ----
+ * 0x000CBDC0, 0x000CBE80: open a gap at `at` in a vector of 8-byte or 18-byte elements, as wide
+ * as `past` is beyond `at`, moving what follows up from the last. The callers fill the gap. When
+ * fewer elements follow than the gap is wide, as many are moved as the gap is wide all the same,
+ * so some from below `at` too (kept). */
+#define VECTOR8_RESERVE_VA  0x000CB8E0u      /* thiscall (add) */
+#define VECTOR18_RESERVE_VA 0x000CB970u
+typedef struct { uint32_t past, at; } GapSlots;              /* the arguments, reused below */
+typedef struct {
+    int32_t added;               /* how wide the gap is */
+    int32_t outside, inside;     /* how many moved past the old end, and how many more */
+} GapSizes;
+
+static GapSizes counted_gap_sizes(const CountedVector *v, uint32_t past, uint32_t at, uint32_t element)
+{
+    const int32_t each = (int32_t)element;
+    const int32_t added = (int32_t)(past - at) / each;
+    const int32_t after = (int32_t)((uint32_t)v->count * element - at + v->block) / each;
+    const int32_t inside = after > 0 ? after - added : 0;
+    return (GapSizes){ added, after > 0 ? after - inside : 0, inside };
+}
+
+static GapSizes vector_gap_open(uint32_t vector_va, const GapSlots *slots, uint32_t element, uint32_t reserve_va)
+{
+    CountedVector *v = GUEST(CountedVector, vector_va);
+    const GapSizes gap = counted_gap_sizes(v, slots->past, slots->at, element);
+    const uint32_t up = (uint32_t)gap.added * element, added = (uint32_t)gap.added;
+    uint32_t from;
+
+    guest_thiscall(reserve_va, vector_va, 1, &added);
+    from = (uint32_t)(v->count - 1) * element;
+    for (int32_t i = 0; i < gap.outside; i++, from -= element)
+        if (v->block + from + up)
+            memmove(GUEST(uint8_t, v->block + from + up), GUEST(const uint8_t, v->block + from), element);
+    for (int32_t i = 0; i < gap.inside; i++, from -= element)
+        memmove(GUEST(uint8_t, v->block + from + up), GUEST(const uint8_t, v->block + from), element);
+    v->count += gap.added;
+    return gap;
+}
+
+/* The original counts in its arguments' slots, and leaves there: how many were moved within the
+ * old end, and 0 once any was moved past it. */
+static void vector8_gap_open(uint32_t vector_va, GapSlots *slots)
+{
+    const GapSizes gap = vector_gap_open(vector_va, slots, (uint32_t)sizeof(VectorElement8), VECTOR8_RESERVE_VA);
+    slots->past = (uint32_t)gap.inside;
+    if (gap.outside > 0)
+        slots->at = 0;
+}
+
+/* The same, but that the first is counted down to 0 and the second is how far into the block the
+ * first of the elements not moved past the end is. */
+static void vector18_gap_open(uint32_t vector_va, GapSlots *slots)
+{
+    const uint32_t last = (uint32_t)GUEST(const CountedVector, vector_va)->count - 1u;
+    const GapSizes gap = vector_gap_open(vector_va, slots, (uint32_t)sizeof(VectorElement18), VECTOR18_RESERVE_VA);
+    slots->past = gap.inside > 0 ? 0u : (uint32_t)gap.inside;
+    if (gap.outside > 0)
+        slots->at = (last - (uint32_t)gap.outside) * (uint32_t)sizeof(VectorElement18);
+}
+
+/* both: thiscall (past, at); ret 8; their one caller (0x000CC180) uses no result */
+void memory_glue_vector8_gap_open(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x10u;
+    vector8_gap_open(g_ecx, GUEST(GapSlots, entry + 4u));
+    g_esp = entry;
+    guest_return(8);
+}
+
+void memory_glue_vector18_gap_open(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    vector18_gap_open(g_ecx, GUEST(GapSlots, entry + 4u));
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* What making room writes, the count, the two argument slots, and the elements where they are
+ * moved to: in the vector's block, or in the new one, whose place first fit names. */
+static int vector_gap_ranges(GuestRange *out, int max, uint32_t element)
+{
+    const CountedVector *v = GUEST(const CountedVector, g_ecx);
+    const GapSizes gap = counted_gap_sizes(v, guest_arg(0), guest_arg(1), element);
+    const int32_t moved = (gap.outside > 0 ? gap.outside : 0) + (gap.inside > 0 ? gap.inside : 0);
+    const uint32_t need = (uint32_t)(v->count + gap.added);
+    uint32_t block = v->block;
+    int n = gap.added < 0 ? -1 : counted_vector_grow_ranges(out, max, g_ecx, (uint32_t)gap.added, element);
+
+    if (n < 0)
+        return -1;
+    n = add_write_range(out, max, n, g_ecx, sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_esp + 4u, sizeof(GapSlots));
+    if (moved == 0)
+        return n;
+    if (v->capacity < (int32_t)need
+        && !heap_alloc_user_ptr(GUEST(const Heap, context_stack()->current),
+                                vector_grown_capacity((uint32_t)v->capacity, need) * element, 0x10u, &block))
+        return n;                        /* the heap's first region, declared whole */
+    return add_write_range(out, max, n, block + (need - (uint32_t)moved) * element, (uint32_t)moved * element);
+}
+
+int memory_writes_vector8_gap_open(GuestRange *out, int max)
+{
+    return vector_gap_ranges(out, max, (uint32_t)sizeof(VectorElement8));
+}
+
+int memory_writes_vector18_gap_open(GuestRange *out, int max)
+{
+    return vector_gap_ranges(out, max, (uint32_t)sizeof(VectorElement18));
+}
+
+/* 0x000E6D90 (in the vtable at 0x0023485C): give back everything a resource has loaded: its parts
+ * (0x000E6B90), then the pair of blocks it may have besides, each marked as not loaded with where
+ * it came from. */
+#define PARTS_UNLOAD_VA 0x000E6B90u          /* thiscall () */
+typedef struct {
+    uint8_t  unknown_0x00[0x4C];
+    uint32_t parts;              /* +0x4C */
+    int32_t  part_count;         /* +0x50 */
+    uint32_t pair;               /* +0x54  uint32_t[2]: LoadedBlock *, or 0 */
+} PairedResource;
+_Static_assert(offsetof(PairedResource, pair) == 0x54, "PairedResource layout");
+
+static void resource_unload(uint32_t resource_va)
+{
+    PairedResource *resource = GUEST(PairedResource, resource_va);
+    if (resource->parts)
+        guest_thiscall(PARTS_UNLOAD_VA, resource_va, 0, NULL);
+    if (!resource->pair)
+        return;
+    part_block_unload(&GUEST(uint32_t, resource->pair)[0]);
+    part_block_unload(&GUEST(uint32_t, resource->pair)[1]);
+    resource->pair = 0;
+}
+
+/* thiscall, no arguments; plain ret; no result (whatever the last free leaves) */
+void memory_glue_resource_unload(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    resource_unload(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* every free worked out in turn on one sketch, as memory_writes_resource_parts_unload has it */
+int memory_writes_resource_unload(GuestRange *out, int max)
+{
+    const PairedResource *resource = GUEST(const PairedResource, g_ecx);
+    const uint32_t *pair = GUEST(const uint32_t, resource->pair);
+    const int32_t part_count = resource->parts && resource->part_count > 0 ? resource->part_count : 0;
+    HeapSketch s = { .count = 0 };
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PairedResource, parts), 3 * sizeof(uint32_t));
+
+    if (part_count == 0 && !resource->pair)
+        return n;
+    if (heap_dealloc_target() != HEAP_FREE_VA)
+        return -1;
+    for (int32_t i = 0; i < part_count; i++) {
+        const ResourcePart *part = &GUEST(const ResourcePart, resource->parts)[i];
+        if (!sketch_free_next(&s, part->first) || !sketch_free_next(&s, part->third)
+            || !sketch_free_next(&s, part->optional))
+            return -1;
+    }
+    if (part_count)
+        n = add_write_range(out, max, n, resource->parts, (uint32_t)part_count * (uint32_t)sizeof(ResourcePart));
+    if (resource->pair) {
+        if (!sketch_free_next(&s, pair[0]) || !sketch_free_next(&s, pair[1]))
+            return -1;
+        n = add_write_range(out, max, n, resource->pair, 2 * sizeof(uint32_t));
+    }
+    return sketch_ranges(out, max, n, &s);
+}
+
+/* 0x000F8250: unpack a run of bytes. The packed data is a bit stream, least bit first: 16 bits, how
+ * many bytes come out; then runs, each a bit that says which kind:
+ *     1: 5 bits, the length less 4, and 15 bits, how far into a dictionary the bytes are
+ *     0: 5 bits, the length less 1, and the bytes themselves
+ * Returns how many bytes came out, which may be more than it said (a run is never cut for that,
+ * only for the room), or -2 when there is no room for them; -1, too long, cannot happen (kept). */
+#define BIT_STREAM_READ_VA       0x000F8110u /* thiscall (bits) */
+#define BIT_STREAM_READ_BYTES_VA 0x000F8160u /* thiscall (out, count) */
+#define UNPACK_COPY_VA           0x000D5200u /* registers: out, from; (count) */
+enum { UNPACK_SIZE_BITS = 16, UNPACK_LENGTH_BITS = 5, UNPACK_PLACE_BITS = 15,
+       UNPACK_LEAST_COPY = 4, UNPACK_LEAST_PLAIN = 1, UNPACK_LONGEST = 35 };
+typedef struct { uint32_t out; int32_t room; } UnpackSlots;  /* the arguments, moved on as it goes */
+
+static int32_t runs_unpack(uint32_t dictionary, uint32_t stream_va, UnpackSlots *to)
+{
+    const uint32_t size_bits = UNPACK_SIZE_BITS;
+    const int32_t size = (int32_t)guest_thiscall(BIT_STREAM_READ_VA, stream_va, 1, &size_bits);
+    BitStream *stream = GUEST(BitStream, stream_va);
+    int32_t done = 0;
+
+    if (size > 0xFFFF)
+        return -1;
+    if (size > to->room)
+        return -2;
+    while (done < size && to->room > 0) {
+        const bool copied = bitstream_read(stream, 1) != 0;
+        const int32_t length = (int32_t)bitstream_read(stream, UNPACK_LENGTH_BITS)
+            + (copied ? UNPACK_LEAST_COPY : UNPACK_LEAST_PLAIN);
+        const uint32_t count = (uint32_t)(length <= to->room ? length : to->room);
+        if (copied) {
+            guest_call(UNPACK_COPY_VA, to->out, dictionary + bitstream_read(stream, UNPACK_PLACE_BITS), 1, &count);
+        } else {
+            const uint32_t plain[2] = { to->out, count };
+            guest_thiscall(BIT_STREAM_READ_BYTES_VA, stream_va, 2, plain);
+        }
+        to->out += (uint32_t)length;
+        done += length;
+        to->room -= length;
+    }
+    return done;
+}
+
+/* registers: the dictionary, the packed bytes; stack (out, room); ret 8. The stream is a local
+ * under the return address. */
+void memory_glue_runs_unpack(void)
+{
+    const uint32_t entry = g_esp, stream_va = entry - (uint32_t)sizeof(BitStream);
+    *GUEST(BitStream, stream_va) = (BitStream){ .byte = g_edx, .mask = 1 };
+    g_esp = entry - 0x24u;
+    g_eax = (uint32_t)runs_unpack(g_ecx, stream_va, GUEST(UnpackSlots, entry + 4u));
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* the two arguments, and the bytes: never past the room, nor past the size and one run more */
+int memory_writes_runs_unpack(GuestRange *out, int max)
+{
+    const uint8_t *packed = GUEST(const uint8_t, g_edx);
+    const int32_t size = packed[0] | packed[1] << 8, room = (int32_t)guest_arg(1);
+    const int32_t most = size + UNPACK_LONGEST - 1;
+    const int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(UnpackSlots));
+    if (size == 0 || size > room)
+        return n;
+    return add_write_range(out, max, n, guest_arg(0), (uint32_t)(most < room ? most : room));
+}
+
+/* What a run of allocations writes, one after another, each block filled by the caller; the
+ * addresses they will hand out go to `made` (0: refused). For routines that make an object and then
+ * a record of it. */
+int memory_alloc_run_writes(GuestRange *out, int max, int n, const uint32_t *bytes, int count, uint32_t *made);
+int memory_alloc_run_writes(GuestRange *out, int max, int n, const uint32_t *bytes, int count, uint32_t *made)
+{
+    HeapPreview p = n < 0 ? (HeapPreview){ .n = -1 } : heap_preview_begin(out, max, n);
+    for (int i = 0; i < count; i++)
+        made[i] = heap_preview_alloc_object(&p, bytes[i]);
+    return p.n;
+}
+
+/* 0x00129840: vector_shift_insert (0x0005C370) again, for the vectors of owned objects: it asks their own
+ * ensure step for the room. Everything from `from` to the end moves up so that it starts at `to`. */
+#define OWNED_VECTOR_ENSURE_VA 0x000E46F0u   /* thiscall (add) */
+typedef struct { int32_t gap, constructed, assigned; } VectorGap;
+
+/* The original counts the elements moved past the old end and those moved over old ones apart; a gap
+ * wider than the tail makes the second number negative and still moves a whole gap's worth (kept). */
+static VectorGap vector_gap_sizes(uint32_t end, uint32_t to, uint32_t from, int32_t element)
+{
+    const int32_t gap = (int32_t)(to - from) / element, tail = (int32_t)(end - from) / element;
+    const int32_t assigned = tail > 0 ? tail - gap : 0;
+    return (VectorGap){ gap, tail > 0 ? tail - assigned : 0, assigned };
+}
+
+static int32_t vector_gap_moved(VectorGap g) { return g.constructed + (g.assigned > 0 ? g.assigned : 0); }
+
+static VectorGap owned_vector_gap(const StoredVector *v, uint32_t to, uint32_t from)
+{
+    return vector_gap_sizes(v->block + v->count * (uint32_t)sizeof(uint32_t), to, from, (int32_t)sizeof(uint32_t));
+}
+
+static void owned_vector_open_gap(StoredVector *v, uint32_t vector_va, VectorGap gap)
+{
+    const uint32_t add = (uint32_t)gap.gap;
+    guest_thiscall(OWNED_VECTOR_ENSURE_VA, vector_va, 1, &add);
+    const int32_t last = (int32_t)v->count - 1;
+    for (int32_t i = 0; i < vector_gap_moved(gap); i++) {
+        uint32_t *element = GUEST(uint32_t, v->block);
+        element[last - i + gap.gap] = element[last - i];
+    }
+    v->count += add;
+}
+
+/* thiscall (to, from); ret 8; four saved registers; its callers read no result. The number of elements
+ * moved over old ones is kept in the first argument's slot. The test of each new place for address 0 is
+ * left out: a place inside the block is never there. */
+void memory_glue_owned_vector_open_gap(void)
+{
+    const uint32_t entry = g_esp;
+    StoredVector *v = GUEST(StoredVector, g_ecx);
+    const VectorGap gap = owned_vector_gap(v, guest_arg(0), guest_arg(1));
+    GUEST_U32(entry + 4u) = (uint32_t)gap.assigned;
+    g_esp = entry - 0x10u;
+    owned_vector_open_gap(v, g_ecx, gap);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* the same arguments, vector and slot as 0x0005C370 */
+int memory_writes_owned_vector_open_gap(GuestRange *out, int max) { return memory_writes_vector_shift_insert(out, max); }
+
+/* 0x00064270: the same for 12-byte elements (room from triple_vector_ensure_capacity). */
+#define TRIPLE_VECTOR_ENSURE_VA 0x00063B40u  /* thiscall (add) */
+
+static VectorGap triple_vector_gap(const TripleVector *v, uint32_t to, uint32_t from)
+{
+    return vector_gap_sizes(v->block + (uint32_t)v->count * (uint32_t)sizeof(VectorTriple), to, from, (int32_t)sizeof(VectorTriple));
+}
+
+static void triple_vector_open_gap(TripleVector *v, uint32_t vector_va, VectorGap gap)
+{
+    const uint32_t add = (uint32_t)gap.gap;
+    guest_thiscall(TRIPLE_VECTOR_ENSURE_VA, vector_va, 1, &add);
+    const int32_t last = v->count - 1;
+    for (int32_t i = 0; i < vector_gap_moved(gap); i++) {
+        VectorTriple *element = GUEST(VectorTriple, v->block);
+        memmove(&element[last - i + gap.gap], &element[last - i], sizeof *element);
+    }
+    v->count += gap.gap;
+}
+
+/* thiscall (to, from); ret 8; a local and four saved registers; the caller reads no result. Left in the
+ * argument slots: in the first the turns the second loop still has to make (0 after it ran, else the
+ * number it was given), in the second the byte offset the first loop ended at, if it ran. */
+void memory_glue_triple_vector_open_gap(void)
+{
+    const uint32_t entry = g_esp;
+    TripleVector *v = GUEST(TripleVector, g_ecx);
+    const VectorGap gap = triple_vector_gap(v, guest_arg(0), guest_arg(1));
+    const int32_t before_last = v->count - 1 - gap.constructed;
+    g_esp = entry - 0x14u;
+    triple_vector_open_gap(v, g_ecx, gap);
+    g_esp = entry;
+    GUEST_U32(entry + 4u) = gap.assigned > 0 ? 0u : (uint32_t)gap.assigned;
+    if (gap.constructed > 0)
+        GUEST_U32(entry + 8u) = (uint32_t)before_last * (uint32_t)sizeof(VectorTriple);
+    guest_return(8);
+}
+
+/* The vector, the two slots, what making room writes (counted_vector_grow_ranges has it for any element
+ * size, and -1 where the block cannot be named), and the elements moved, in the block they end up in. */
+int memory_writes_triple_vector_open_gap(GuestRange *out, int max)
+{
+    const uint32_t size = (uint32_t)sizeof(VectorTriple);
+    const TripleVector *v = GUEST(const TripleVector, g_ecx);
+    const VectorGap gap = triple_vector_gap(v, guest_arg(0), guest_arg(1));
+    const uint32_t need = (uint32_t)(v->count + gap.gap);
+    const int32_t moved = vector_gap_moved(gap);
+    uint32_t block = v->block;
+    int n = counted_vector_grow_ranges(out, max, g_ecx, (uint32_t)gap.gap, size);
+    n = add_write_range(out, max, n, g_ecx, sizeof(TripleVector));
+    n = add_write_range(out, max, n, g_esp + 4u, 2 * sizeof(uint32_t));
+    if (n < 0 || moved <= 0)
+        return n;
+    if (v->capacity < (int32_t)need
+        && !heap_alloc_user_ptr(GUEST(const Heap, context_stack()->current),
+                                vector_grown_capacity((uint32_t)v->capacity, need) * size, 0x10u, &block))
+        return n;                        /* the heap's first region, declared whole */
+    return add_write_range(out, max, n, block + (uint32_t)(v->count - moved + gap.gap) * size, (uint32_t)moved * size);
+}
+
+/* 0x000D8970: the same for a vector of 16-byte elements whose block has the room already (its owner sees
+ * to that before). */
+typedef struct { uint32_t word[4]; } VectorQuad;
+typedef struct { uint32_t unknown_0x00; int32_t count; uint32_t unknown_0x08, block; } QuadVector;      /* +0x04, +0x0C */
+_Static_assert(sizeof(VectorQuad) == 16, "VectorQuad size");
+_Static_assert(offsetof(QuadVector, block) == 0x0C, "QuadVector layout");
+
+static VectorGap quad_vector_gap(const QuadVector *v, uint32_t to, uint32_t from)
+{
+    return vector_gap_sizes(v->block + (uint32_t)v->count * (uint32_t)sizeof(VectorQuad), to, from, (int32_t)sizeof(VectorQuad));
+}
+
+static void quad_vector_open_gap(QuadVector *v, VectorGap gap)
+{
+    const int32_t last = v->count - 1;
+    VectorQuad *element = GUEST(VectorQuad, v->block);
+    for (int32_t i = 0; i < vector_gap_moved(gap); i++)
+        memmove(&element[last - i + gap.gap], &element[last - i], sizeof *element);
+    v->count += gap.gap;
+}
+
+/* thiscall (to, from); ret 8; the caller reads no result. The original keeps the number of elements moved
+ * over old ones in the first argument's slot and the gap in the second's. */
+void memory_glue_quad_vector_open_gap(void)
+{
+    QuadVector *v = GUEST(QuadVector, g_ecx);
+    const VectorGap gap = quad_vector_gap(v, guest_arg(0), guest_arg(1));
+    quad_vector_open_gap(v, gap);
+    GUEST_U32(g_esp + 4u) = (uint32_t)gap.assigned;
+    GUEST_U32(g_esp + 8u) = (uint32_t)gap.gap;
+    guest_return(8);
+}
+
+int memory_writes_quad_vector_open_gap(GuestRange *out, int max)
+{
+    const QuadVector *v = GUEST(const QuadVector, g_ecx);
+    const VectorGap gap = quad_vector_gap(v, guest_arg(0), guest_arg(1));
+    const int32_t moved = vector_gap_moved(gap);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(QuadVector, count), sizeof(int32_t));
+    n = add_write_range(out, max, n, g_esp + 4u, 2 * sizeof(uint32_t));
+    return moved > 0 ? add_write_range(out, max, n, v->block + (uint32_t)(v->count - moved + gap.gap) * (uint32_t)sizeof(VectorQuad),
+                                       (uint32_t)moved * (uint32_t)sizeof(VectorQuad)) : n;
+}
+
+/* 0x000CBA30: room for `add` more 16-bit elements, as counted_vector_grow's other two users. */
+static void vector2_ensure_capacity(CountedVector *v, uint32_t add) { counted_vector_grow(v, add, (uint32_t)sizeof(uint16_t)); }
+
+/* thiscall (add); ret 4; three saved registers; no caller reads a result */
+void memory_glue_vector2_ensure_capacity(void)
+{
+    const uint32_t entry = g_esp, add = guest_arg(0);
+    g_esp = entry - 0x0Cu;
+    vector2_ensure_capacity(GUEST(CountedVector, g_ecx), add);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int memory_writes_vector2_ensure_capacity(GuestRange *out, int max)
+{
+    return counted_vector_grow_ranges(out, max, g_ecx, guest_arg(0), (uint32_t)sizeof(uint16_t));
+}
+
+/* 0x000CC0D0: construct the three arrays three_arrays_destroy (0x000CC390) takes down, each with room for
+ * seven elements, and then erase everything in them, which is nothing. A refused allocation leaves a null
+ * block beside the full capacity (kept). */
+typedef struct { StoredVector entries8, records18, values16; } ThreeNewArrays;       /* +0x00, +0x0C, +0x18 */
+_Static_assert(sizeof(ThreeNewArrays) == sizeof(ThreeArrays), "ThreeNewArrays layout");
+#define SEVEN_ELEMENTS(type) (VECTOR_FIRST_CAPACITY * (uint32_t)sizeof(type))
+
+/* `bytes`: this array's request, then those of the arrays before it: the original pops the three together */
+static void new_array_allocate(StoredVector *v, uint32_t passing, unsigned nargs, const uint32_t *bytes)
+{
+    v->count = 0;
+    v->capacity = VECTOR_FIRST_CAPACITY;
+    v->block = guest_thiscall(HEAP_ALLOC_16_VA, passing, nargs, bytes);
+}
+
+static void new_array_erase_all(const StoredVector *v, uint32_t vector_va, uint32_t element, uint32_t erase_va)
+{
+    const uint32_t args[2] = { v->block, v->block + v->count * element };
+    guest_thiscall(erase_va, vector_va, 2, args);
+}
+
+static uint32_t three_arrays_construct(uint32_t self)
+{
+    const uint32_t bytes[3] = { SEVEN_ELEMENTS(uint16_t), SEVEN_ELEMENTS(ArrayEntry18), SEVEN_ELEMENTS(ArrayEntry8) };
+    ThreeNewArrays *a = GUEST(ThreeNewArrays, self);
+    new_array_allocate(&a->entries8, self, 1, bytes + 2);
+    new_array_allocate(&a->records18, NO_PASSING_VALUE, 2, bytes + 1);
+    new_array_allocate(&a->values16, NO_PASSING_VALUE, 3, bytes);
+    new_array_erase_all(&a->entries8, self + (uint32_t)offsetof(ThreeNewArrays, entries8), (uint32_t)sizeof(ArrayEntry8), QWORD_ARRAY_ERASE_VA);
+    new_array_erase_all(&a->records18, self + (uint32_t)offsetof(ThreeNewArrays, records18), (uint32_t)sizeof(ArrayEntry18), RECORD18_ERASE_VA);
+    new_array_erase_all(&a->values16, self + (uint32_t)offsetof(ThreeNewArrays, values16), (uint32_t)sizeof(uint16_t), U16_ARRAY_ERASE_VA);
+    return self;
+}
+
+/* thiscall; three saved registers; plain ret; the result is the object */
+void memory_glue_three_arrays_construct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x0Cu;
+    g_eax = three_arrays_construct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The object and the three allocations, played forward: nothing is stored into the new blocks. */
+int memory_writes_three_arrays_construct(GuestRange *out, int max)
+{
+    HeapPreview p = heap_preview_begin(out, max, add_write_range(out, max, 0, g_ecx, sizeof(ThreeNewArrays)));
+    heap_preview_alloc(&p, SEVEN_ELEMENTS(ArrayEntry8));
+    heap_preview_alloc(&p, SEVEN_ELEMENTS(ArrayEntry18));
+    heap_preview_alloc(&p, SEVEN_ELEMENTS(uint16_t));
+    return p.n;
+}
+
+/* ------------------------------------------------ the simulation's lists
+ *
+ * More {block, count, capacity} vectors (see word_vector_append), of words and of pairs of words. */
+typedef struct { uint32_t word[2]; } VectorPair;
+
+static void pair_vector_append(uint32_t vector_va, uint32_t first, uint32_t second)
+{
+    WordVector *v = GUEST(WordVector, vector_va);
+    if (word_vector_full(v)) {
+        const uint32_t args[2] = { vector_va, (uint32_t)sizeof(VectorPair) };
+        guest_thiscall(VECTOR_RESERVE_DOUBLE_VA, v->count, 2, args);
+    }
+    GUEST(VectorPair, v->block)[v->count] = (VectorPair){ { first, second } };
+    v->count++;
+}
+
+/* the new element and the count of a vector that has room, whose block is or will be `block` */
+static int vector_append_place_ranges(GuestRange *out, int max, int n, uint32_t vector_va, uint32_t block, uint32_t element)
+{
+    const WordVector *v = GUEST(const WordVector, vector_va);
+    n = add_write_range(out, max, n, block + v->count * element, element);
+    return add_write_range(out, max, n, vector_va + (uint32_t)offsetof(WordVector, count), sizeof(uint32_t));
+}
+
+/* word_vector_append_ranges for any element size, with its limits */
+static int vector_append_ranges(GuestRange *out, int max, uint32_t vector_va, uint32_t element)
+{
+    const WordVector *v = GUEST(const WordVector, vector_va);
+    uint32_t block = v->block;
+    int n = 0;
+    if (word_vector_full(v)) {
+        const uint32_t capacity = v->count ? 2u * v->count : 1u;
+        n = memory_reserve_writes(out, max, vector_va, capacity, element);
+        block = n < 0 ? 0 : vector_new_block(capacity * element);
+        if (!block)
+            return -1;
+    }
+    return vector_append_place_ranges(out, max, n, vector_va, block, element);
+}
+
+/* A vector that is doubled without giving a block back, after other allocations: the whole vector, and
+ * the old elements copied into the new block. */
+static void vector_append_preview(HeapPreview *p, uint32_t vector_va, uint32_t element)
+{
+    const WordVector *v = GUEST(const WordVector, vector_va);
+    const uint32_t bytes = (v->count ? 2u * v->count : 1u) * element;
+    const uint32_t block = heap_preview_alloc(p, bytes + VECTOR_BLOCK_EXTRA);
+    if (!block)
+        p->n = -1;                       /* refused: the elements would go to the bottom of memory */
+    p->n = add_write_range(p->out, p->max, p->n, block, (v->count + 1u) * element);
+    p->n = add_write_range(p->out, p->max, p->n, vector_va, sizeof(WordVector));
+}
+
+/* One append to each of two vectors. When one of them is full, its growth is named from the entry state;
+ * when both are, the two allocations are played forward, which works while neither gives a block back
+ * (the usual case: two vectors that never had one). Both full with a block of their own: -1. */
+static int two_vector_append_ranges(GuestRange *out, int max, uint32_t first_va, uint32_t first_element,
+                                    uint32_t second_va, uint32_t second_element)
+{
+    const WordVector *first = GUEST(const WordVector, first_va), *second = GUEST(const WordVector, second_va);
+    if (!word_vector_full(second)) {
+        const int n = vector_append_ranges(out, max, first_va, first_element);
+        return vector_append_place_ranges(out, max, n, second_va, second->block, second_element);
+    }
+    if (!word_vector_full(first)) {
+        const int n = vector_append_ranges(out, max, second_va, second_element);
+        return vector_append_place_ranges(out, max, n, first_va, first->block, first_element);
+    }
+    const ScratchManagerVtable *manager = GUEST(const ScratchManagerVtable, GUEST_U32(GUEST_U32(VECTOR_MGR_VA)));
+    if ((int32_t)first->capacity >= 0 || (int32_t)second->capacity >= 0 || manager->allocate != VECTOR_ALLOC_VA)
+        return -1;
+    HeapPreview p = heap_preview_begin(out, max, 0);
+    vector_append_preview(&p, first_va, first_element);
+    vector_append_preview(&p, second_va, second_element);
+    return p.n;
+}
+
+/* 0x000BBC50: close up three of the four lists of an entity (third_list_close_up, above): the one at +0x7C
+ * here, then those at +0x88 (0x000BBB70) and +0x94 (0x000BBBE0, not readable yet). */
+#define THIRD_LIST_CLOSE_UP_VA  0x000BBB70u  /* thiscall () */
+#define FOURTH_LIST_CLOSE_UP_VA 0x000BBBE0u  /* thiscall () */
+
+static void word_vector_close_up(uint32_t list_va)
+{
+    WordVector *list = GUEST(WordVector, list_va);
+    const int32_t count = (int32_t)list->count;
+    int32_t kept = 0;
+    while (kept < count && GUEST(const uint32_t, list->block)[kept])
+        kept++;
+    for (int32_t i = kept + 1; i < count; i++) {
+        const uint32_t entry = GUEST(const uint32_t, list->block)[i];
+        if (entry)
+            GUEST(uint32_t, list->block)[kept++] = entry;
+    }
+    const int32_t capacity = (int32_t)(list->capacity & VECTOR_CAPACITY_MASK);
+    if (capacity < kept) {
+        const int32_t twice = (int32_t)(2u * (uint32_t)capacity);
+        const uint32_t args[3] = { list_va, (uint32_t)(kept >= twice ? kept : twice), sizeof(uint32_t) };
+        guest_call(VECTOR_RESERVE_VA, args[1], list_va, 3, args);
+    }
+    list->count = (uint32_t)kept;
+}
+
+static void second_and_third_list_close_up(uint32_t self_va)
+{
+    word_vector_close_up(self_va + (uint32_t)offsetof(FourListOwner, list_0x7C));
+    guest_thiscall(THIRD_LIST_CLOSE_UP_VA, self_va, 0, NULL);
+}
+
+static void fourth_list_close_up(uint32_t self_va) { guest_thiscall(FOURTH_LIST_CLOSE_UP_VA, self_va, 0, NULL); }
+
+/* thiscall; four saved registers, off the stack again before the last list (a tail jump); plain ret; no
+ * caller reads a result */
+void memory_glue_three_lists_close_up(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 0x10u;
+    second_and_third_list_close_up(self);
+    g_esp = entry;
+    fourth_list_close_up(self);
+    guest_return(0);
+}
+
+/* as memory_writes_third_list_close_up, for each of the three */
+int memory_writes_three_lists_close_up(GuestRange *out, int max)
+{
+    const FourListOwner *owner = GUEST(const FourListOwner, g_ecx);
+    const WordVector *list[3] = { &owner->list_0x7C, &owner->list_0x88, &owner->list_0x94 };
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(FourListOwner, list_0x7C), 3 * sizeof(WordVector));
+    for (int i = 0; i < 3; i++) {
+        const int32_t count = (int32_t)list[i]->count;
+        if (count > (int32_t)(list[i]->capacity & VECTOR_CAPACITY_MASK))
+            return -1;
+        if (count > 0)
+            n = add_write_range(out, max, n, list[i]->block, (uint32_t)count * (uint32_t)sizeof(uint32_t));
+    }
+    return n;
+}
+
+/* 0x00132310: a body's entity (+0x20) takes a listener, also under the address of its second part (+0x04):
+ * into the lists at +0x60 and +0x7C. A null listener is appended too (as written: kept). */
+#define FIRST_LIST_APPEND_VA  0x000BB220u    /* thiscall (value) */
+#define SECOND_LIST_APPEND_VA 0x000BB1E0u    /* thiscall (value) */
+#define LISTENER_SECOND_PART  4u
+typedef struct {
+    uint8_t  unknown_0x00[0x20];
+    uint32_t entity;             /* +0x20  FourListOwner * */
+    uint8_t  unknown_0x24[0x30];
+    uint32_t listener;           /* +0x54 */
+} ListenedEntityHolder;
+_Static_assert(offsetof(ListenedEntityHolder, entity) == 0x20, "ListenedEntityHolder layout");
+_Static_assert(offsetof(ListenedEntityHolder, listener) == 0x54, "ListenedEntityHolder layout");
+
+static void entity_holder_take_listener(ListenedEntityHolder *holder, uint32_t listener)
+{
+    const uint32_t second_part = listener ? listener + LISTENER_SECOND_PART : 0;
+    const uint32_t entity = holder->entity;
+    holder->listener = listener;
+    guest_thiscall(FIRST_LIST_APPEND_VA, entity, 1, &listener);
+    guest_thiscall(SECOND_LIST_APPEND_VA, holder->entity, 1, &second_part);
+}
+
+/* thiscall (listener); ret 4; two saved registers; the caller reads no result */
+void memory_glue_entity_holder_take_listener(void)
+{
+    const uint32_t entry = g_esp, listener = guest_arg(0);
+    g_esp = entry - 8u;
+    entity_holder_take_listener(GUEST(ListenedEntityHolder, g_ecx), listener);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int memory_writes_entity_holder_take_listener(GuestRange *out, int max)
+{
+    const uint32_t entity = GUEST(const ListenedEntityHolder, g_ecx)->entity, word = (uint32_t)sizeof(uint32_t);
+    const int n = two_vector_append_ranges(out, max, entity + (uint32_t)offsetof(FourListOwner, list_0x60), word,
+                                           entity + (uint32_t)offsetof(FourListOwner, list_0x7C), word);
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ListenedEntityHolder, listener), word);
+}
+
+/* 0x000C35C0: note a value under a key, unless the key is there already. */
+typedef struct {
+    uint8_t    unknown_0x00[0x28];
+    uint32_t   unknown_0x28;     /* +0x28 */
+    uint32_t   unknown_0x2C;
+    WordVector pairs;            /* +0x30  VectorPair[]: key, value */
+} KeyedPairOwner;
+_Static_assert(offsetof(KeyedPairOwner, pairs) == 0x30, "KeyedPairOwner layout");
+
+static void keyed_pairs_add(uint32_t owner_va, uint32_t key, uint32_t value)
+{
+    const WordVector *pairs = &GUEST(const KeyedPairOwner, owner_va)->pairs;
+    const VectorPair *pair = GUEST(const VectorPair, pairs->block);
+    for (int32_t i = 0; i < (int32_t)pairs->count; i++)
+        if (pair[i].word[0] == key)
+            return;
+    pair_vector_append(owner_va + (uint32_t)offsetof(KeyedPairOwner, pairs), key, value);
+}
+
+/* thiscall (key, value); ret 8; three saved registers; no caller reads a result */
+void memory_glue_keyed_pairs_add(void)
+{
+    const uint32_t entry = g_esp, key = guest_arg(0), value = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    keyed_pairs_add(g_ecx, key, value);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* as if the key were new: more than is written when it is not */
+int memory_writes_keyed_pairs_add(GuestRange *out, int max)
+{
+    return vector_append_ranges(out, max, g_ecx + (uint32_t)offsetof(KeyedPairOwner, pairs), (uint32_t)sizeof(VectorPair));
+}
+
+/* 0x000C3550: take over the pairs, and the word at +0x28, from a description of the object. The old pairs
+ * are written over; the list only grows. */
+typedef struct {
+    uint32_t value_0x28;         /* +0x00  for the object's +0x28 */
+    uint8_t  unknown_0x04[8];
+    uint32_t pairs;              /* +0x0C  VectorPair[] */
+    int32_t  pair_count;         /* +0x10 */
+} KeyedPairSource;
+_Static_assert(offsetof(KeyedPairSource, pairs) == 0x0C, "KeyedPairSource layout");
+_Static_assert(offsetof(KeyedPairSource, pair_count) == 0x10, "KeyedPairSource layout");
+
+/* the capacity to ask for, or 0 when there is room */
+static int32_t keyed_pairs_new_capacity(const WordVector *pairs, int32_t count)
+{
+    const int32_t capacity = (int32_t)(pairs->capacity & VECTOR_CAPACITY_MASK);
+    const int32_t twice = (int32_t)(2u * (uint32_t)capacity);
+    if (capacity >= count)
+        return 0;
+    return count < twice ? twice : count;
+}
+
+static void keyed_pairs_copy(uint32_t owner_va, const KeyedPairSource *source)
+{
+    KeyedPairOwner *owner = GUEST(KeyedPairOwner, owner_va);
+    const uint32_t pairs_va = owner_va + (uint32_t)offsetof(KeyedPairOwner, pairs);
+    owner->unknown_0x28 = source->value_0x28;
+    const int32_t count = source->pair_count, capacity = keyed_pairs_new_capacity(&owner->pairs, count);
+    if (capacity) {
+        const uint32_t args[3] = { pairs_va, (uint32_t)capacity, sizeof(VectorPair) };
+        guest_thiscall(VECTOR_RESERVE_VA, owner_va, 3, args);
+    }
+    owner->pairs.count = (uint32_t)count;
+    for (int32_t i = 0; i < source->pair_count; i++)
+        GUEST(VectorPair, owner->pairs.block)[i] = GUEST(const VectorPair, source->pairs)[i];
+}
+
+/* thiscall (source); ret 4; three saved registers; no caller reads a result. The original leaves the word
+ * at +0x28 alone when it is the same already. */
+void memory_glue_keyed_pairs_copy(void)
+{
+    const uint32_t entry = g_esp, source = guest_arg(0);
+    g_esp = entry - 0x0Cu;
+    keyed_pairs_copy(g_ecx, GUEST(const KeyedPairSource, source));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The word, the vector and the pairs; to grow, what memory_reserve_writes names, with its limits. */
+int memory_writes_keyed_pairs_copy(GuestRange *out, int max)
+{
+    const WordVector *pairs = &GUEST(const KeyedPairOwner, g_ecx)->pairs;
+    const int32_t count = GUEST(const KeyedPairSource, guest_arg(0))->pair_count;
+    const int32_t capacity = keyed_pairs_new_capacity(pairs, count);
+    const uint32_t pairs_va = g_ecx + (uint32_t)offsetof(KeyedPairOwner, pairs);
+    uint32_t block = pairs->block;
+    int n = 0;
+    if (capacity) {
+        n = memory_reserve_writes(out, max, pairs_va, (uint32_t)capacity, (uint32_t)sizeof(VectorPair));
+        block = n < 0 ? 0 : vector_new_block((uint32_t)capacity * (uint32_t)sizeof(VectorPair));
+        if (!block)
+            return -1;
+    }
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(KeyedPairOwner, unknown_0x28), sizeof(uint32_t));
+    n = add_write_range(out, max, n, pairs_va, sizeof(WordVector));
+    return count > 0 ? add_write_range(out, max, n, block, (uint32_t)count * (uint32_t)sizeof(VectorPair)) : n;
+}
+
+/* 0x000C4640: put a body in a group of bodies that wake and sleep together (contact.c, SleepGroup): the
+ * body remembers the group and its place in it, and what its motion counts for (0x80 in every class of
+ * motion, 0x000C2850) is added to the group's size. */
+#define MOTION_SIZE_VA    0x000C2850u        /* () -> 0x80 */
+#define GROUP_ADD_SIZE_VA 0x000C3A10u        /* thiscall (size): +0x14 grows by it */
+typedef struct {
+    uint32_t   vtable;           /* +0x00  BodyGroupVtable * */
+    uint8_t    unknown_0x04[0x10];
+    uint32_t   size;             /* +0x14 */
+    uint8_t    unknown_0x18[0x24];
+    WordVector bodies;           /* +0x3C  GroupedBody *[] */
+} BodyGroup;
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t motion;             /* +0x3C */
+    uint32_t left_out;           /* +0x40  the low byte: not 0: its pairs go to no group */
+    uint32_t group;              /* +0x44  BodyGroup * */
+    uint8_t  unknown_0x48[0x10];
+    uint32_t place;              /* +0x58  in the group's list */
+} GroupedBody;
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t add_size; } BodyGroupVtable;    /* +0x10  (size) */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t size; } BodyMotionVtable;       /* +0x14  () */
+_Static_assert(offsetof(BodyGroup, size) == 0x14, "BodyGroup layout");
+_Static_assert(offsetof(BodyGroup, bodies) == 0x3C, "BodyGroup layout");
+_Static_assert(offsetof(GroupedBody, group) == 0x44, "GroupedBody layout");
+_Static_assert(offsetof(GroupedBody, place) == 0x58, "GroupedBody layout");
+_Static_assert(offsetof(BodyGroupVtable, add_size) == 0x10, "BodyGroupVtable layout");
+_Static_assert(offsetof(BodyMotionVtable, size) == 0x14, "BodyMotionVtable layout");
+
+static void body_group_add(uint32_t group_va, uint32_t body_va)
+{
+    const BodyGroup *group = GUEST(const BodyGroup, group_va);
+    GroupedBody *body = GUEST(GroupedBody, body_va);
+    body->group = group_va;
+    word_vector_append(group_va + (uint32_t)offsetof(BodyGroup, bodies), body_va);
+    const uint32_t motion = body->motion;
+    body->place = group->bodies.count - 1u;
+    const BodyGroupVtable *methods = GUEST(const BodyGroupVtable, group->vtable);
+    const uint32_t size = guest_thiscall(GUEST(const BodyMotionVtable, GUEST_U32(motion))->size, motion, 0, NULL);
+    guest_thiscall(methods->add_size, group_va, 1, &size);
+}
+
+/* thiscall (body); ret 4; three saved registers; no caller reads a result */
+void memory_glue_body_group_add(void)
+{
+    const uint32_t entry = g_esp, body = guest_arg(0);
+    g_esp = entry - 0x0Cu;
+    body_group_add(g_ecx, body);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The body's two words, the append and the size; -1 for a class of motion or group whose methods are not
+ * the known ones. */
+int memory_writes_body_group_add(GuestRange *out, int max)
+{
+    const uint32_t body = guest_arg(0), motion = GUEST(const GroupedBody, body)->motion;
+    if (GUEST(const BodyMotionVtable, GUEST_U32(motion))->size != MOTION_SIZE_VA
+        || GUEST(const BodyGroupVtable, GUEST_U32(g_ecx))->add_size != GROUP_ADD_SIZE_VA)
+        return -1;
+    int n = word_vector_append_ranges(out, max, g_ecx + (uint32_t)offsetof(BodyGroup, bodies));
+    n = add_write_range(out, max, n, body + (uint32_t)offsetof(GroupedBody, group), sizeof(uint32_t));
+    n = add_write_range(out, max, n, body + (uint32_t)offsetof(GroupedBody, place), sizeof(uint32_t));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(BodyGroup, size), sizeof(uint32_t));
+}
+
+/* 0x000BCE10 (slot +0x04 of the vtable 0x002316B4): a body's own thing came near another. Its group of
+ * bodies is given the pair to deal with, and noted here as one that has pairs waiting, once. */
+#define WORLD_LINK_OFFSET 0x10u              /* a pair names a thing by its part at +0x10 */
+typedef struct {
+    uint32_t   vtable;           /* +0x00 */
+    uint32_t   own;              /* +0x04  the thing whose pairs these are */
+    WordVector groups;           /* +0x08  WaitingGroup *[] */
+} PairGroupCollector;
+typedef struct { uint8_t unknown_0x00[0x80]; WordVector pairs; } WaitingGroup;        /* +0x80  VectorPair[] */
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t body; } ThingWithBody;          /* +0x20  GroupedBody * */
+_Static_assert(offsetof(PairGroupCollector, groups) == 0x08, "PairGroupCollector layout");
+_Static_assert(offsetof(WaitingGroup, pairs) == 0x80, "WaitingGroup layout");
+
+/* The body of the pair's other thing. Without one the original reads as if the thing were at address 0
+ * (kept). */
+static uint32_t collector_other_body(const PairGroupCollector *c, const VectorPair *pair)
+{
+    const uint32_t own = c->own ? c->own + WORLD_LINK_OFFSET : 0;
+    const uint32_t other = pair->word[0] == own ? pair->word[1] : pair->word[0];
+    return GUEST(const ThingWithBody, other ? other - WORLD_LINK_OFFSET : 0)->body;
+}
+
+static bool word_vector_has(const WordVector *v, uint32_t value)
+{
+    const uint32_t *entry = GUEST(const uint32_t, v->block);
+    for (int32_t i = 0; i < (int32_t)v->count; i++)
+        if (entry[i] == value)
+            return true;
+    return false;
+}
+
+static void collector_take_pair(uint32_t collector_va, const VectorPair *pair)
+{
+    const PairGroupCollector *c = GUEST(const PairGroupCollector, collector_va);
+    const GroupedBody *body = GUEST(const GroupedBody, collector_other_body(c, pair));
+    if (body->left_out & 0xFFu)
+        return;
+    const uint32_t group = body->group;
+    pair_vector_append(group + (uint32_t)offsetof(WaitingGroup, pairs), pair->word[0], pair->word[1]);
+    if (!word_vector_has(&c->groups, group))
+        word_vector_append(collector_va + (uint32_t)offsetof(PairGroupCollector, groups), group);
+}
+
+/* thiscall (pair); ret 4; four saved registers by the time anything is called. What is left in eax is a
+ * piece of the search or an address, not an answer. */
+void memory_glue_collector_take_pair(void)
+{
+    const uint32_t entry = g_esp, pair = guest_arg(0);
+    g_esp = entry - 0x10u;
+    collector_take_pair(g_ecx, GUEST(const VectorPair, pair));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The collector's vector on every path; the pair, and the group when it is new. -1 as
+ * two_vector_append_ranges has it. */
+int memory_writes_collector_take_pair(GuestRange *out, int max)
+{
+    const PairGroupCollector *c = GUEST(const PairGroupCollector, g_ecx);
+    const GroupedBody *body = GUEST(const GroupedBody, collector_other_body(c, GUEST(const VectorPair, guest_arg(0))));
+    const uint32_t groups_va = g_ecx + (uint32_t)offsetof(PairGroupCollector, groups);
+    const uint32_t pairs_va = body->group + (uint32_t)offsetof(WaitingGroup, pairs);
+    int n = 0;
+    if (!(body->left_out & 0xFFu))
+        n = word_vector_has(&c->groups, body->group)
+            ? vector_append_ranges(out, max, pairs_va, (uint32_t)sizeof(VectorPair))
+            : two_vector_append_ranges(out, max, pairs_va, (uint32_t)sizeof(VectorPair), groups_va, (uint32_t)sizeof(uint32_t));
+    return add_write_range(out, max, n, groups_va, sizeof(WordVector));
+}
+
+/* 0x000BCFC0: destroy such a collector: give its list back to the memory manager, unless the capacity's
+ * top bit says the block is not its own, and leave the object as its base class. */
+#define PAIR_COLLECTOR_HANDLER_VA  0x001AB328u
+#define PAIR_COLLECTOR_BASE_VTABLE 0x00231630u
+
+static void pair_collector_destroy(PairGroupCollector *c)
+{
+    if ((int32_t)c->groups.capacity >= 0) {
+        const uint32_t manager = GUEST_U32(VECTOR_MGR_VA), vtable = GUEST_U32(manager);
+        const uint32_t bytes = (c->groups.capacity & VECTOR_CAPACITY_MASK) * (uint32_t)sizeof(uint32_t);
+        const uint32_t args[3] = { c->groups.block, bytes, VECTOR_TAG };
+        guest_call(GUEST(const MemoryManagerVtable, vtable)->release, manager, vtable, 3, args);
+    }
+    c->vtable = PAIR_COLLECTOR_BASE_VTABLE;
+}
+
+/* thiscall; plain ret; no result. The exception record is laid out as the scratch arrays', with another
+ * handler and one saved register below it. */
+void memory_glue_pair_collector_destroy(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const uint32_t chain = glue_scratch_frame_enter(entry, self);
+    GUEST_U32(entry - 0x08u) = PAIR_COLLECTOR_HANDLER_VA;
+    g_esp = entry - 0x14u;
+    pair_collector_destroy(GUEST(PairGroupCollector, self));
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* as memory_writes_hit_collector_destroy */
+int memory_writes_pair_collector_destroy(GuestRange *out, int max)
+{
+    const PairGroupCollector *c = GUEST(const PairGroupCollector, g_ecx);
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+    if ((int32_t)c->groups.capacity < 0)
+        return n;
+    if (GUEST(const MemoryManagerVtable, GUEST_U32(GUEST_U32(VECTOR_MGR_VA)))->release != VECTOR_FREE_VA)
+        return -1;
+    return memory_free_writes(out, max, n, c->groups.block);
+}
+
+/* 0x000B9C70: a copy of a string in a block of its own from the memory manager. A refused allocation is
+ * not looked for: the copy would go to address 0 (kept). */
+typedef struct { uint32_t allocate_string; } StringManagerVtable;                    /* +0x00  (size, tag) */
+
+static uint32_t string_duplicate(uint32_t string_va)
+{
+    const char *string = GUEST(const char, string_va);
+    const uint32_t bytes = (uint32_t)strlen(string) + 1u, args[2] = { bytes, SHARED_STRING_TAG };
+    const uint32_t manager = GUEST_U32(VECTOR_MGR_VA), vtable = GUEST_U32(manager);
+    const uint32_t copy = guest_call(GUEST(const StringManagerVtable, vtable)->allocate_string, manager, vtable, 2, args);
+    memcpy(GUEST(char, copy), string, bytes);
+    return copy;
+}
+
+/* cdecl (string); two saved registers; plain ret; the result is the copy */
+void memory_glue_string_duplicate(void)
+{
+    const uint32_t entry = g_esp, string = guest_arg(0);
+    g_esp = entry - 8u;
+    g_eax = string_duplicate(string);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The allocation and the copy; -1 for another manager and when no free block fits. */
+int memory_writes_string_duplicate(GuestRange *out, int max)
+{
+    const uint32_t bytes = (uint32_t)strlen(GUEST(const char, guest_arg(0))) + 1u + VECTOR_BLOCK_EXTRA;
+    const uint32_t heap = context_stack()->current;
+    uint32_t bucket, block;
+    if (GUEST(const StringManagerVtable, GUEST_U32(GUEST_U32(VECTOR_MGR_VA)))->allocate_string != VECTOR_ALLOC_VA || !heap)
+        return -1;
+    const Heap *h = GUEST(const Heap, heap);
+    if (!h->first_block || !heap_find_fit(h, heap_request_size(bytes, 0x10u), &bucket, &block))
+        return -1;
+    return memory_alloc_16_object_writes(out, max, 0, bytes);
+}
+
+/* 0x00095D50: insert a run of words into a vector before `position`. Each word goes in on its own,
+ * and is read before room is made for it; the place is found again from its number each time,
+ * for the vector may have moved. *out gets the place after the last one. */
+typedef struct { uint32_t count, capacity, data; } InsertVector;           /* +0x08  uint32_t[] */
+
+static void word_vector_insert_run(uint32_t vector_va, uint32_t out, uint32_t position, uint32_t first, uint32_t last)
+{
+    const uint32_t word = (uint32_t)sizeof(uint32_t);
+    const InsertVector *vector = GUEST(const InsertVector, vector_va);
+    for (uint32_t from = first; from != last; from += word) {
+        const uint32_t offset = (uint32_t)((int32_t)(position - vector->data) >> 2) * word;
+        const uint32_t value = GUEST_U32(from), room[2] = { position + word, position };
+        guest_thiscall(VECTOR_SHIFT_INSERT_VA, vector_va, 2, room);
+        if (vector->data + offset)               /* placement construct: skips address 0 */
+            GUEST_U32(vector->data + offset) = value;
+        position = vector->data + offset + word;
+    }
+    GUEST_U32(out) = position;
+}
+
+/* thiscall (out, position, first, last), ret 16, four saved registers; the result is `out` */
+void memory_glue_word_vector_insert_run(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0);
+    const uint32_t position = guest_arg(1), first = guest_arg(2), last = guest_arg(3);
+    g_esp = entry - 16u;
+    word_vector_insert_run(g_ecx, out, position, first, last);
+    g_esp = entry;
+    g_eax = out;
+    guest_return(16);
+}
+
+/* 0x00095EE0: keep a copy of a 24-byte record: a new block holding it is added to the list at
+ * +0x08, unless the keeper is closed (+0x14). When there is no memory, 0 is added (kept). */
+#define RECORD_ALLOC_VA  0x0006B6F0u   /* cdecl (bytes) -> the block, or 0 */
+#define RECORD_APPEND_VA 0x00095DC0u   /* thiscall on the vector: (place out, value): vector_append_at */
+typedef struct { uint32_t word[6]; } KeptRecord;
+typedef struct {
+    uint8_t    unknown_0x00[8];
+    InsertVector records;          /* +0x08  KeptRecord *[] */
+    uint8_t    is_closed;        /* +0x14 */
+} RecordKeeper;
+_Static_assert(offsetof(RecordKeeper, records) == 0x08, "RecordKeeper layout");
+_Static_assert(offsetof(RecordKeeper, is_closed) == 0x14, "RecordKeeper layout");
+
+/* `argument` is the argument's place, which the append reports the new place into (kept) */
+static void record_keeper_add(uint32_t keeper, uint32_t record, uint32_t argument)
+{
+    const uint32_t bytes = (uint32_t)sizeof(KeptRecord);
+    if (GUEST(const RecordKeeper, keeper)->is_closed)
+        return;
+    const uint32_t copy = guest_call(RECORD_ALLOC_VA, 0, 0, 1, &bytes);
+    if (copy)
+        *GUEST(KeptRecord, copy) = *GUEST(const KeptRecord, record);
+    const uint32_t append[2] = { argument, copy };
+    guest_thiscall(RECORD_APPEND_VA, keeper + (uint32_t)offsetof(RecordKeeper, records), 2, append);
+}
+
+/* thiscall, one argument, ret 4, one saved register; no result */
+void memory_glue_record_keeper_add(void)
+{
+    const uint32_t entry = g_esp, record = guest_arg(0);
+    g_esp = entry - 4u;
+    record_keeper_add(g_ecx, record, entry + 4u);
+    g_esp = entry;
+    guest_return(4);
+}

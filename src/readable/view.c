@@ -1550,3 +1550,233 @@ void view_glue_round_map_mark(void)
     g_esp = entry;
     guest_return(12);
 }
+
+/* ---- parts of the HUD ---- */
+
+/* 0x0005FA40: move the brightness of a bar's 40 segments towards lit or dark, once a frame:
+ *     brightness += (target - brightness) * rate,   target = segment < round(value) ? 1 : 0
+ * The frame time it is given is not used. */
+#define ROUND_TO_INT_VA      0x000D4110u   /* (float) -> int, to the nearest */
+#define ROUND_SCRATCH_VA     0x00278A54u   /* where that keeps the x87 control word */
+enum { BAR_SEGMENTS = 40 };
+typedef struct {
+    uint8_t  unknown_0x000[0x3F0];
+    uint32_t value;              /* +0x3F0  a float: how many segments are lit */
+    uint32_t unknown_0x3F4;
+    float    rate;               /* +0x3F8 */
+    uint8_t  unknown_0x3FC[0x60];
+    float    brightness[BAR_SEGMENTS];   /* +0x45C */
+} SegmentBar;
+_Static_assert(offsetof(SegmentBar, value) == 0x3F0, "SegmentBar layout");
+_Static_assert(offsetof(SegmentBar, rate) == 0x3F8, "SegmentBar layout");
+_Static_assert(offsetof(SegmentBar, brightness) == 0x45C, "SegmentBar layout");
+
+static void segment_bar_step(SegmentBar *bar)
+{
+    const int32_t lit = (int32_t)guest_call(ROUND_TO_INT_VA, 0, 0, 1, &bar->value);
+    for (int32_t i = 0; i < BAR_SEGMENTS; i++) {
+        const double now = bar->brightness[i], missing = lit > i ? x87_sub(1.0, now) : -now;
+        bar->brightness[i] = (float)x87_add(x87_mul(missing, bar->rate), now);
+    }
+}
+
+/* thiscall, one argument (not read), ret 4, two saved registers; no result */
+void view_glue_segment_bar_step(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    segment_bar_step(GUEST(SegmentBar, g_ecx));
+    g_esp = entry;
+    guest_return(4);
+}
+
+int view_writes_segment_bar_step(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, ROUND_SCRATCH_VA, sizeof(uint16_t));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SegmentBar, brightness), BAR_SEGMENTS * (uint32_t)sizeof(float));
+}
+
+/* 0x00061D90: put a HUD marker over a point of the world. In the mode B50FDF9F (the only one that
+ * follows a point) it goes where the camera shows the point, or to (-100, -100), off the screen,
+ * when that is behind; in every mode the marker is then sent its two events, 6 and 13. */
+#define MARKER_FOLLOWS_POINT 0xB50FDF9Fu
+#define VIEW_CAMERA_PLACE_VA 0x00250E60u   /* the address of the camera */
+#define VIEW_PROJECT_VA      0x000E1660u   /* thiscall (out, point) -> is it in front: view_project_point */
+#define OFF_THE_SCREEN       -100.0f
+enum { MARKER_EVENT_PLACED = 6, MARKER_EVENT_LAST = 13 };
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t hear; } MarkerVtable;              /* +0x10: (event) */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x004[0x6C];
+    float    x, y;               /* +0x070 */
+    uint8_t  unknown_0x078[0x380];
+    uint32_t mode;               /* +0x3F8 */
+} WorldMarker;
+_Static_assert(offsetof(WorldMarker, x) == 0x70, "WorldMarker layout");
+_Static_assert(offsetof(WorldMarker, mode) == 0x3F8, "WorldMarker layout");
+/* one place in the original's frame serves for the point on the screen and then for the events */
+typedef union { struct { float x, y; } point; struct { uint32_t sender, event; } sent; } MarkerLocal;
+
+static void marker_send(uint32_t marker, uint32_t event, uint32_t local_va)
+{
+    MarkerLocal *local = GUEST(MarkerLocal, local_va);
+    local->sent.sender = marker;
+    local->sent.event = event;
+    guest_thiscall(GUEST(const MarkerVtable, GUEST(const WorldMarker, marker)->vtable)->hear, marker, 1, &local_va);
+}
+
+static void marker_put_over(uint32_t marker_va, uint32_t point, uint32_t local_va)
+{
+    WorldMarker *marker = GUEST(WorldMarker, marker_va);
+    if (marker->mode == MARKER_FOLLOWS_POINT) {
+        const uint32_t arguments[2] = { local_va, point };
+        const MarkerLocal *local = GUEST(const MarkerLocal, local_va);
+        const bool in_front = (uint8_t)guest_thiscall(VIEW_PROJECT_VA, GUEST_U32(VIEW_CAMERA_PLACE_VA), 2, arguments) != 0;
+        marker->x = in_front ? local->point.x : OFF_THE_SCREEN;
+        marker->y = in_front ? local->point.y : OFF_THE_SCREEN;
+    }
+    marker_send(marker_va, MARKER_EVENT_PLACED, local_va);
+    marker_send(marker_va, MARKER_EVENT_LAST, local_va);
+}
+
+/* thiscall, one argument, ret 4, one saved register; no result */
+void view_glue_marker_put_over(void)
+{
+    const uint32_t entry = g_esp, point = guest_arg(0);
+    g_esp = entry - 12u;
+    marker_put_over(g_ecx, point, entry - 8u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* what the two routines below read of the game: the players' side of it */
+#define HUD_GAME_PLACE_VA    0x0025FCECu   /* the address of an object that holds it at +0x38 */
+typedef struct { uint8_t unknown_0x00[0x38]; uint32_t players; } HudGame;                /* +0x38, may be 0 */
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t player, third, second; } HudPlayers;   /* +0x30, +0x34, +0x38 */
+typedef struct {
+    uint8_t  unknown_0x000[0xBC];
+    uint32_t health;             /* +0x0BC  the interface of its health; slot +0x08 is how much */
+    uint8_t  unknown_0x0C0[0x78];
+    uint32_t lock;               /* +0x138  HudLock * */
+} HudPlayer;
+_Static_assert(offsetof(HudPlayer, health) == 0xBC, "HudPlayer layout");
+_Static_assert(offsetof(HudPlayer, lock) == 0x138, "HudPlayer layout");
+typedef struct { uint8_t unknown_0x00[0x58]; uint32_t ability; } HudLock;                /* +0x58  HudAbility *, may be 0 */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x0C];
+    uint32_t config;             /* +0x10 */
+    uint32_t ammunition;         /* +0x14 */
+    uint8_t  unknown_0x18[0x24];
+    uint32_t reticle;            /* +0x3C  the id of its part of the HUD */
+} HudAbility;
+_Static_assert(offsetof(HudAbility, ammunition) == 0x14, "HudAbility layout");
+_Static_assert(offsetof(HudAbility, reticle) == 0x3C, "HudAbility layout");
+
+static uint32_t hud_players(void) { return GUEST(const HudGame, GUEST_U32(HUD_GAME_PLACE_VA))->players; }
+static uint32_t hud_ability(uint32_t player)
+{
+    return GUEST(const HudLock, GUEST(const HudPlayer, player)->lock)->ability;
+}
+
+/* 0x00063000: the reticle a HUD page shows now: the one of the player's ability, if that has one
+ * out (its slot +0x6C); otherwise, while what 0x0006BD30 looks for is active, the part A293FAEB;
+ * otherwise none. */
+#define HUD_FIND_PART_VA     0x000FD630u   /* thiscall (id) -> the part, or 0 */
+#define HUD_ACTIVE_OBJECT_VA 0x0006BD30u   /* () -> the object, or 0: active_object_3c */
+#define HUD_PART_FOR_ACTIVE  0xA293FAEBu
+typedef struct { uint8_t unknown_0x00[0x6C]; uint32_t shows_reticle; } HudAbilityVtable; /* +0x6C: () -> bool */
+_Static_assert(offsetof(HudAbilityVtable, shows_reticle) == 0x6C, "HudAbilityVtable layout");
+
+static uint32_t hud_present_reticle(uint32_t page)
+{
+    const uint32_t players = hud_players(), for_active = HUD_PART_FOR_ACTIVE;
+    if (!players)
+        return 0;
+    const uint32_t ability_va = hud_ability(GUEST(const HudPlayers, players)->player);
+    const HudAbility *ability = GUEST(const HudAbility, ability_va);
+    if (ability_va
+        && (uint8_t)guest_thiscall(GUEST(const HudAbilityVtable, ability->vtable)->shows_reticle, ability_va, 0, NULL))
+        return guest_thiscall(HUD_FIND_PART_VA, page, 1, &ability->reticle);
+    if (!guest_call(HUD_ACTIVE_OBJECT_VA, 0, 0, 0, NULL))
+        return 0;
+    return guest_thiscall(HUD_FIND_PART_VA, page, 1, &for_active);
+}
+
+/* thiscall, plain ret, two saved registers. It writes nothing: the methods and the search read. */
+void view_glue_hud_present_reticle(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = hud_present_reticle(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int view_writes_nothing(GuestRange *out, int max) { (void)out; (void)max; return 0; }
+
+/* 0x0006F440: should a part of the HUD show, by a comparison of one of the players' numbers with
+ * one it holds? 2 for yes, 1 for no. The number is the player's health (D567B431) or the
+ * ammunition of its ability (72572773; ammunition is a guess), unless a byte of the ability's
+ * config says otherwise. */
+#define COMPARE_FLOAT_VA     0x0006F340u   /* thiscall (float *) -> bool: stored_float_compare */
+#define COMPARE_INT_VA       0x0006E2F0u   /* thiscall (int *) -> bool: stored_compare */
+#define WATCHES_HEALTH       0xD567B431u
+#define WATCHES_AMMUNITION   0x72572773u
+enum { HUD_PART_HIDDEN = 1, HUD_PART_SHOWN = 2 };
+typedef struct {
+    uint8_t  unknown_0x00[0x9C];
+    uint32_t watches;            /* +0x9C */
+    uint32_t whose;              /* +0xA0  0, 1 or 2 */
+    uint8_t  health_test[8];     /* +0xA4  a number and which comparison */
+    uint8_t  ammunition_test[8]; /* +0xAC */
+} HudCondition;
+_Static_assert(offsetof(HudCondition, health_test) == 0xA4, "HudCondition layout");
+_Static_assert(offsetof(HudCondition, ammunition_test) == 0xAC, "HudCondition layout");
+typedef struct { uint8_t unknown_0x00[0x18]; uint8_t is_endless; } HudAbilityConfig;     /* +0x18 */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t amount; } HudHealthVtable;            /* +0x08: () -> float */
+
+static uint32_t hud_condition_player(const HudCondition *condition)
+{
+    const uint32_t players_va = hud_players();
+    const HudPlayers *players = GUEST(const HudPlayers, players_va);
+    if (!players_va)
+        return 0;
+    return condition->whose == 0 ? players->player : condition->whose == 1 ? players->second
+         : condition->whose == 2 ? players->third : 0;
+}
+
+static bool hud_condition_holds(uint32_t condition_va, uint32_t local_va)
+{
+    const HudCondition *condition = GUEST(const HudCondition, condition_va);
+    const uint32_t player = hud_condition_player(condition);
+    if (!player)
+        return false;
+    if (condition->watches == WATCHES_HEALTH) {
+        const uint32_t health = player + (uint32_t)offsetof(HudPlayer, health);
+        guest_thiscall(GUEST(const HudHealthVtable, GUEST_U32(health))->amount, health, 0, NULL);
+        *GUEST(float, local_va) = (float)guest_pop_st0();
+        return (uint8_t)guest_thiscall(COMPARE_FLOAT_VA, condition_va + (uint32_t)offsetof(HudCondition, health_test), 1, &local_va) != 0;
+    }
+    const uint32_t ability = condition->watches == WATCHES_AMMUNITION ? hud_ability(player) : 0;
+    if (!ability || GUEST(const HudAbilityConfig, GUEST(const HudAbility, ability)->config)->is_endless)
+        return false;
+    GUEST_U32(local_va) = GUEST(const HudAbility, ability)->ammunition;
+    return (uint8_t)guest_thiscall(COMPARE_INT_VA, condition_va + (uint32_t)offsetof(HudCondition, ammunition_test), 1, &local_va) != 0;
+}
+
+static uint32_t hud_condition_shows(uint32_t condition, uint32_t local_va)
+{
+    return hud_condition_holds(condition, local_va) ? HUD_PART_SHOWN : HUD_PART_HIDDEN;
+}
+
+/* thiscall, plain ret; the number is the only local, one saved register below it. It writes
+ * nothing but that: what it calls only reads. */
+void view_glue_hud_condition_shows(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = hud_condition_shows(g_ecx, entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}

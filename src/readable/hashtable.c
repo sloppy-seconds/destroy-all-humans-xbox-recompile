@@ -1127,3 +1127,95 @@ int hash_writes_target_ref_copy(GuestRange *out, int max)
     const int n = add_write_range(out, max, 0, g_ecx, sizeof(TargetRef));
     return add_write_range(out, max, n, guest_arg(0) + (uint32_t)offsetof(TargetRef, radius), sizeof(float));
 }
+
+/* 0x000A7490: a reference to what an object is after: the one it keeps while it has a target, else
+ * a reference to a mere place. */
+#define TARGET_REF_COPY_VA  0x000A70E0u      /* thiscall (from) */
+#define TARGET_REF_PLACE_VA 0x000A6FA0u      /* thiscall (position) */
+typedef struct {
+    uint8_t   unknown_0x00[0x1C];
+    float     place[3];          /* +0x1C */
+    uint8_t   unknown_0x28[0x14];
+    TargetRef target;            /* +0x3C */
+    uint8_t   unknown_0x50[0x34];
+    uint32_t  targets;           /* +0x84  0: only the place */
+} TargetHolder;
+_Static_assert(offsetof(TargetHolder, target) == 0x3C, "TargetHolder layout");
+_Static_assert(offsetof(TargetHolder, targets) == 0x84, "TargetHolder layout");
+
+static void target_holder_ref(uint32_t holder_va, uint32_t out_va)
+{
+    const bool has = GUEST(const TargetHolder, holder_va)->targets > 0;
+    const uint32_t from = holder_va + (uint32_t)(has ? offsetof(TargetHolder, target) : offsetof(TargetHolder, place));
+    guest_thiscall(has ? TARGET_REF_COPY_VA : TARGET_REF_PLACE_VA, out_va, 1, &from);
+}
+
+/* thiscall (out); ret 4; the result is out */
+void hash_glue_target_holder_ref(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0);
+    g_esp = entry - 4u;
+    target_holder_ref(g_ecx, out);
+    g_esp = entry;
+    g_eax = out;
+    guest_return(4);
+}
+
+/* the copy; and the radius in the one copied from, as hash_writes_target_ref_copy */
+int hash_writes_target_holder_ref(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, guest_arg(0), sizeof(TargetRef));
+    if (GUEST(const TargetHolder, g_ecx)->targets == 0)
+        return n;
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(TargetHolder, target.radius), sizeof(float));
+}
+
+/* 0x000A6FD0, 0x000A7010: make a reference to an object: where it is now, its radius and its id.
+ * The second is given the position instead of asking for it. */
+typedef struct { uint8_t unknown_0x00[0x44]; uint32_t id; } TargetIdVtable;              /* +0x44: () -> the object's id */
+_Static_assert(offsetof(TargetIdVtable, id) == 0x44, "TargetIdVtable layout");
+
+static void target_ref_set_at(uint32_t ref, uint32_t object, uint32_t place_va)
+{
+    TargetRef *r = GUEST(TargetRef, ref);
+    const TargetPlace *place = GUEST(const TargetPlace, place_va);
+    r->x = place->x;
+    r->y = place->y;
+    r->z = place->z;
+    guest_thiscall(target_place_vtable(object)->radius, object, 0, NULL);
+    r->radius = (float)guest_pop_st0();
+    r->id = guest_thiscall(GUEST(const TargetIdVtable, GUEST_U32(object))->id, object, 0, NULL);
+}
+
+static void target_ref_set(uint32_t ref, uint32_t object)
+{
+    target_ref_set_at(ref, object, guest_thiscall(target_place_vtable(object)->position, object, 0, NULL));
+}
+
+/* thiscall (object), ret 4, two saved registers; the result is the reference */
+void hash_glue_target_ref_set(void)
+{
+    const uint32_t entry = g_esp, ref = g_ecx, object = guest_arg(0);
+    g_esp = entry - 8u;
+    target_ref_set(ref, object);
+    g_esp = entry;
+    g_eax = ref;
+    guest_return(4);
+}
+
+/* thiscall (object, position), ret 8, two saved registers; the result is the reference */
+void hash_glue_target_ref_set_at(void)
+{
+    const uint32_t entry = g_esp, ref = g_ecx, object = guest_arg(0), place = guest_arg(1);
+    g_esp = entry - 8u;
+    target_ref_set_at(ref, object, place);
+    g_esp = entry;
+    g_eax = ref;
+    guest_return(8);
+}
+
+/* the reference; the object's methods in these slots are getters */
+int hash_writes_target_ref_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(TargetRef));
+}

@@ -3309,3 +3309,360 @@ void draw_glue_scene_draw(void)
     g_esp = entry;
     guest_return(0);
 }
+
+/* ------------------------------------------------- the picture */
+
+#define SCENE_DRAW_VA            0x000F6420u /* thiscall () */
+typedef struct { uint32_t begin, finish; } PictureCameraClass;       /* +0x00, both () */
+typedef struct { uint32_t stage; } PictureHooksClass;                /* +0x00  (PICTURE_...) */
+enum { PICTURE_BEFORE_SCENE = 0, PICTURE_AFTER_SCENE = 1, PICTURE_LAST = 2 };
+
+static void picture_hook_call(const SharedCamera *camera, uint32_t stage)
+{
+    if (camera->draw_hooks)
+        guest_thiscall(GUEST(const PictureHooksClass, GUEST_U32(camera->draw_hooks))->stage, camera->draw_hooks, 1, &stage);
+}
+
+/* 0x000E9650: draw one picture of the world: start it (0x000E0A40: the camera's matrices), the
+ * scene, what the game hangs before and after it, and finish it (0x000E0C00). Without a scene the
+ * first hook and the last still run. A second eye goes between the start and the end: the
+ * matrices are made in the first call and the buffers turned over in the last. */
+static void picture_draw(uint32_t camera_va)
+{
+    SharedCamera *camera = GUEST(SharedCamera, camera_va);
+    guest_thiscall(GUEST(const PictureCameraClass, camera->vtable)->begin, camera_va, 0, NULL);
+    picture_hook_call(camera, PICTURE_BEFORE_SCENE);
+    if (camera->scene) {
+        guest_thiscall(SCENE_DRAW_VA, camera->scene, 0, NULL);
+        picture_hook_call(camera, PICTURE_AFTER_SCENE);
+    }
+    picture_hook_call(camera, PICTURE_LAST);
+    guest_thiscall(GUEST(const PictureCameraClass, camera->vtable)->finish, camera_va, 0, NULL);
+    camera->frames_drawn++;
+}
+
+/* thiscall, no arguments; plain ret; its one caller (0x00104960) uses no result. It draws:
+ * draw_writes_decline. */
+void draw_glue_picture_draw(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    picture_draw(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ------------------------------------------------- skinned meshes into the depth buffer */
+
+/* 0x000EE790: queue a skinned mesh into the depth buffer only, before it is drawn half
+ * transparent: to skin_draw what mesh_draw_depth is to mesh_draw. */
+static void skin_draw_depth(const SkinMesh *skin, const RenderItem *item, uint32_t *flags, uint32_t pass, uint32_t *part_slot)
+{
+    uint32_t weights_va;
+
+    render_queue()->keep_write_off = 1;
+    render_queue()->write_off = 1;
+    item_state_set(item);
+    weights_va = render_queue()->placements + (render_queue()->placement_count - 1u) * (uint32_t)sizeof(RenderPlacement)
+        + (uint32_t)offsetof(RenderPlacement, morph_weights);
+    *flags |= RENDER_FLAG_1;                 /* the original keeps it in its own second argument */
+    if (skin->part_count > 0)
+        *part_slot = 0;                      /* and how far the part is into the list in its first (kept) */
+    for (int32_t p = 0; p < skin->part_count; p++) {
+        const SkinPart *part = &GUEST(const SkinPart, skin->parts)[p];
+        uint32_t variant;
+        buffers_set(part->vertices, part->vertex_stride, part->indices);
+        variant = skin_morphs_set(part, GUEST(const SkinState, item->model_state), weights_va);
+        for (int32_t s = 0; s < part->strip_count; s++) {
+            const uint32_t strip_va = part->strips + (uint32_t)s * (uint32_t)sizeof(SkinStrip);
+            const SkinStrip *strip = GUEST(const SkinStrip, strip_va);
+            const uint32_t material = GUEST(const uint32_t, GUEST(const SkinState, item->model_state)->materials)[strip->material];
+            const EntrySpan span = { strip->first_vertex, strip->vertex_count, strip->first_index, (uint16_t)(strip->index_count - 2) };
+            if (material_hidden(material))
+                continue;
+            skin_bones_queue(strip_va, GUEST(const SkinnedPose, item->model_state));
+            material_register(material, RENDER_LAYER_SOLID);
+            entry_add(GUEST(const uint32_t, SHADERS_SKIN_VA)[variant], *flags, span, pass);
+        }
+        *part_slot += (uint32_t)sizeof(SkinPart);
+        render_queue()->morph_vertices[0] = 0;
+    }
+    render_queue()->entry_commands = 0;
+    render_queue()->keep_write_off = 0;
+}
+
+/* thiscall (item, flags, pass); ret 12; its one caller (0x000EEBC0) uses no result */
+void draw_glue_skin_draw_depth(void)
+{
+    const uint32_t entry = g_esp, item = guest_arg(0), pass = guest_arg(2);
+    g_esp = entry - 0x3Cu;
+    skin_draw_depth(GUEST(const SkinMesh, g_ecx), GUEST(const RenderItem, item), GUEST(uint32_t, entry + 8u), pass,
+                    GUEST(uint32_t, entry + 4u));
+    g_esp = entry;
+    guest_return(12);
+}
+
+/* What skin_draw writes for the same item and mesh, and the first argument. */
+int draw_writes_skin_draw_depth(GuestRange *out, int max)
+{
+    return add_write_range(out, max, draw_writes_skin_draw(out, max), g_esp + 4u, sizeof(uint32_t));
+}
+
+/* ------------------------------------------------- the effects' loose quads, a whole effect at a time */
+
+/* The buffer at 0x00270904 holds one effect's quads, corners in the world; when they are all in it
+ * is drawn (0x000B0F90) through the shared camera's 0x000E9250: this moment's view x projection. */
+#define LOOSE_QUADS_START_VA     0x000B0DC0u /* registers: how many corners will come (unused) */
+#define LOOSE_QUADS_OPACITY_VA   0x000B0DB0u /* (float) */
+#define LOOSE_QUADS_DRAW_VA      0x000B0F90u /* registers: material */
+#define STALK_DRAW_FOOT_VA       0x000AD420u /* these three: thiscall () */
+#define STALK_DRAW_STEM_VA       0x000ADB70u
+#define STALK_DRAW_STREAK_VA     0x000AD520u
+#define STALKS_MATERIAL_VA       0x00267EA8u
+#define INSECT_DRAW_VA           0x000AB6E0u /* thiscall (stroke) */
+#define INSECTS_MATERIAL_VA      0x00265CC8u
+#define VEC3_DOT_VA              0x000D4DD0u /* registers: a, b; on the x87 */
+#define SORT_PUT_VA              0x000AC230u /* thiscall (place, value *, key) */
+#define SORT_TAKE_VA             0x000AC190u /* thiscall () */
+#define GAME_ALLOCATE_VA         0x0006B6F0u /* (bytes) */
+#define GAME_FREE_VA             0x0006B710u /* (block) */
+
+#define STALKS_AT_MOST 24
+typedef struct {
+    uint8_t  unknown_0x00[0x28];
+    uint32_t opacity;            /* +0x28  a float */
+    uint8_t  unknown_0x2C[4];
+    uint32_t stalks[STALKS_AT_MOST];         /* +0x30  Streak *[] */
+    int32_t  stalk_count;        /* +0x90 */
+} StalkField;
+_Static_assert(offsetof(StalkField, stalks) == 0x30, "StalkField layout");
+_Static_assert(offsetof(StalkField, stalk_count) == 0x90, "StalkField layout");
+
+/* a queue that gives the largest key first (Heap in containers.c); its entry 0 stops the search */
+typedef struct { float key; uint32_t value; } SortEntry;
+typedef struct {
+    int32_t  count, capacity;    /* +0x00 */
+    uint32_t entries;            /* +0x08  SortEntry[] */
+    uint8_t  owned;              /* +0x0C */
+    uint8_t  unknown_0x0D[3];
+} SortQueue;
+#define SORT_KEY_ABOVE_ALL 100000.0f
+
+/* the original's locals, at its own addresses */
+typedef struct {
+    uint8_t   unknown_0x00[0x10];
+    int32_t   number;            /* +0x10 */
+    SortQueue queue;             /* +0x14 */
+    float     depth;             /* +0x24 */
+    ViewVec3  forward;           /* +0x28 */
+    uint32_t  order[STALKS_AT_MOST];         /* +0x34 */
+} StalksFrame;
+_Static_assert(offsetof(StalksFrame, queue) == 0x14, "StalksFrame layout");
+_Static_assert(offsetof(StalksFrame, order) == 0x34, "StalksFrame layout");
+_Static_assert(sizeof(StalksFrame) == 0x94, "StalksFrame layout");
+
+/* Put the stalks in order of depth, farthest first. The drawing does not use it (kept, for what
+ * it does to the heap). */
+static void stalks_sort(const StalkField *field, uint32_t frame_va)
+{
+    const uint32_t queue_va = frame_va + (uint32_t)offsetof(StalksFrame, queue), forward_va = frame_va + (uint32_t)offsetof(StalksFrame, forward);
+    StalksFrame *f = GUEST(StalksFrame, frame_va);
+    SortQueue *queue = &f->queue;
+    uint32_t *order = f->order;
+
+    for (f->number = 0; f->number < field->stalk_count; f->number++) {
+        const uint32_t start_va = field->stalks[f->number] + (uint32_t)offsetof(Streak, start);
+        guest_call(VEC3_DOT_VA, start_va, forward_va, 0, NULL);
+        f->depth = (float)guest_pop_st0();
+        queue->count++;
+        const uint32_t put[3] = { (uint32_t)queue->count, frame_va + (uint32_t)offsetof(StalksFrame, number),
+                                  draw_float_bits(f->depth) };
+        guest_thiscall(SORT_PUT_VA, queue_va, 3, put);
+    }
+    while (queue->count != 0) {
+        *order++ = GUEST(const SortEntry, queue->entries)[1].value;
+        guest_thiscall(SORT_TAKE_VA, queue_va, 0, NULL);
+    }
+}
+
+static void stalks_draw_each(const StalkField *field, uint32_t draw_va)
+{
+    for (int32_t i = 0; i < field->stalk_count; i++)
+        guest_thiscall(draw_va, field->stalks[i], 0, NULL);
+}
+
+/* 0x000ADD60 (slot +0x10 of the vtable 0x00230490): draw a field of stalks: all the feet, then
+ * all the stems, then all the streaks. */
+static void stalks_draw(uint32_t field_va, uint32_t frame_va)
+{
+    const StalkField *field = GUEST(const StalkField, field_va);
+    const uint32_t bytes = (STALKS_AT_MOST + 1) * (uint32_t)sizeof(SortEntry);
+    StalksFrame *f = GUEST(StalksFrame, frame_va);
+    uint32_t entries;
+
+    if (field->stalk_count == 0)
+        return;
+    f->forward = GUEST(const EffectsView, GUEST_U32(EFFECTS_VIEW_GLOBAL_VA))->forward;
+    entries = guest_thiscall(GAME_ALLOCATE_VA, 0, 1, &bytes);              /* not tested (kept) */
+    GUEST(SortEntry, entries)->key = SORT_KEY_ABOVE_ALL;
+    f->queue.count = 0;
+    f->queue.capacity = STALKS_AT_MOST;
+    f->queue.entries = entries;
+    f->queue.owned = 1;
+    stalks_sort(field, frame_va);
+    guest_thiscall(LOOSE_QUADS_START_VA, (uint32_t)field->stalk_count * 3u * 4u, 0, NULL);
+    guest_thiscall(LOOSE_QUADS_OPACITY_VA, field->opacity, 1, &field->opacity);
+    stalks_draw_each(field, STALK_DRAW_FOOT_VA);
+    stalks_draw_each(field, STALK_DRAW_STEM_VA);
+    stalks_draw_each(field, STALK_DRAW_STREAK_VA);
+    guest_thiscall(LOOSE_QUADS_DRAW_VA, GUEST_U32(STALKS_MATERIAL_VA), 0, NULL);
+    if (f->queue.owned)
+        guest_thiscall(GAME_FREE_VA, 0, 1, &entries);
+}
+
+#define SWARM_INSECTS 3
+typedef struct {
+    uint8_t  unknown_0x00[0x28];
+    uint32_t opacity;            /* +0x28  a float */
+    uint8_t  unknown_0x2C[4];
+    uint32_t insects[SWARM_INSECTS];         /* +0x30  DrawnInsect *[] */
+    int32_t  insect_count;       /* +0x3C */
+    uint32_t wing_angle;         /* +0x40  a float */
+} InsectSwarm;
+_Static_assert(offsetof(InsectSwarm, insect_count) == 0x3C, "InsectSwarm layout");
+
+/* 0x000AB9C0 (slot +0x10 of the vtable 0x002303CC): draw a swarm of insects, all beating their
+ * wings together: stroke = (sin a, 0, cos a). */
+static void swarm_draw(const InsectSwarm *swarm, uint32_t stroke_va)
+{
+    ViewVec3 *stroke = GUEST(ViewVec3, stroke_va);
+    if (swarm->insect_count == 0)
+        return;
+    guest_thiscall(SCALAR_SIN_VA, 0, 1, &swarm->wing_angle);
+    stroke->x = (float)guest_pop_st0();
+    stroke->y = 0.0f;
+    guest_thiscall(SCALAR_COS_VA, swarm->wing_angle, 1, &swarm->wing_angle);
+    stroke->z = (float)guest_pop_st0();
+    guest_thiscall(LOOSE_QUADS_START_VA, (uint32_t)swarm->insect_count * 2u * 4u, 0, NULL);
+    guest_thiscall(LOOSE_QUADS_OPACITY_VA, 0, 1, &swarm->opacity);
+    for (int32_t i = 0; i < swarm->insect_count; i++)
+        guest_thiscall(INSECT_DRAW_VA, swarm->insects[i], 1, &stroke_va);
+    guest_thiscall(LOOSE_QUADS_DRAW_VA, GUEST_U32(INSECTS_MATERIAL_VA), 0, NULL);
+}
+
+/* both: thiscall, no arguments; plain ret; no result (whatever the last call leaves). They draw:
+ * draw_writes_decline. */
+void draw_glue_stalks_draw(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(StalksFrame);
+    g_esp = frame;
+    stalks_draw(g_ecx, frame);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void draw_glue_swarm_draw(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    swarm_draw(GUEST(const InsectSwarm, g_ecx), entry - (uint32_t)sizeof(ViewVec3));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ------------------------------------------------- a model made of others, before it is drawn */
+
+/* what the callers of slot +0x28 hand it */
+typedef struct {
+    uint32_t item;               /* +0x00  RenderItem *; taken away here */
+    uint32_t state;              /* +0x04  the item's model_state */
+} PrepareRequest;
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t prepare; } PreparedClass;     /* +0x28  (request, picture); al */
+_Static_assert(offsetof(PreparedClass, prepare) == 0x28, "PreparedClass layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t parts;              /* +0x1C  BonePart[] */
+    int32_t  part_count;         /* +0x20 */
+    uint32_t prepared;           /* +0x24  the number of the last picture asked for; the top bit: the answer */
+} PreparedPartsModel;
+_Static_assert(offsetof(PreparedPartsModel, prepared) == 0x24, "PreparedPartsModel layout");
+#define PREPARED_READY 0x80000000u
+
+/* 0x000F72A0 (slot +0x28 of the vtable 0x00234CBC): is every part ready to be drawn in this
+ * picture? Asked once a picture, the first part that is not ends it; after that the answer is the
+ * one kept. */
+static bool bone_parts_prepare(uint32_t model_va, uint32_t request_va, uint32_t picture)
+{
+    const uint32_t arguments[2] = { request_va, picture };
+    PreparedPartsModel *model = GUEST(PreparedPartsModel, model_va);
+    PrepareRequest *request = GUEST(PrepareRequest, request_va);
+    const RenderItem *item = GUEST(const RenderItem, request->item);
+
+    request->item = 0;
+    request->state = item->model_state;
+    if ((model->prepared & ~PREPARED_READY) == picture)
+        return (model->prepared & PREPARED_READY) != 0;
+    model->prepared = (model->prepared & PREPARED_READY) | (picture & ~PREPARED_READY);
+    for (int32_t i = 0; i < model->part_count; i++) {
+        const uint32_t part = GUEST(const BonePart, model->parts)[i].model;
+        if (!(guest_thiscall(GUEST(const PreparedClass, GUEST_U32(part))->prepare, part, 2, arguments) & 0xFFu)) {
+            model->prepared &= ~PREPARED_READY;
+            return false;
+        }
+    }
+    model->prepared |= PREPARED_READY;
+    return true;
+}
+
+/* thiscall (request, picture); ret 8; al, which is all 0x000F6F70 and the other callers of the
+ * slot test. The parts' own methods are of any class: draw_writes_decline. */
+void draw_glue_bone_parts_prepare(void)
+{
+    const uint32_t entry = g_esp, request = guest_arg(0), picture = guest_arg(1);
+    bool ready;
+    g_esp = entry - 16u;
+    ready = bone_parts_prepare(g_ecx, request, picture);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (ready ? 1u : 0u);
+    guest_return(8);
+}
+
+/* ------------------------------------------------- the bone matrices of a pose */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x44];
+    int32_t  copies;             /* +0x44  how many of the below are in turn */
+    uint16_t bone_count;         /* +0x48 */
+    uint8_t  unknown_0x4A[0x0A];
+    uint32_t bone_matrices[2];   /* +0x54  ViewMat4[bone_count] each */
+} PoseMatrices;
+_Static_assert(offsetof(PoseMatrices, bone_count) == 0x48, "PoseMatrices layout");
+_Static_assert(offsetof(PoseMatrices, bone_matrices) == 0x54, "PoseMatrices layout");
+
+/* 0x000E1900: give a pose this many copies of its bones' matrices (2: this picture's and the last
+ * one's): the old ones are freed and new ones allocated, empty. */
+static void pose_matrices_allocate(PoseMatrices *pose, int32_t copies)
+{
+    for (int32_t i = 0; i < pose->copies; i++) {
+        const uint32_t block = pose->bone_matrices[i];
+        guest_thiscall(GAME_FREE_VA, 0, 1, &block);
+    }
+    pose->copies = copies;
+    for (int32_t i = 0; i < pose->copies; i++) {
+        const uint32_t bytes = pose->bone_count * (uint32_t)sizeof(ViewMat4);
+        pose->bone_matrices[i] = guest_thiscall(GAME_ALLOCATE_VA, 0, 1, &bytes);
+    }
+}
+
+/* thiscall (copies); ret 4; no caller reads a result. Several frees and then several allocations of
+ * one heap: draw_writes_decline. */
+void draw_glue_pose_matrices_allocate(void)
+{
+    const uint32_t entry = g_esp;
+    const int32_t copies = (int32_t)guest_arg(0);
+    g_esp = entry - 12u;
+    pose_matrices_allocate(GUEST(PoseMatrices, g_ecx), copies);
+    g_esp = entry;
+    guest_return(4);
+}

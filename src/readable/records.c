@@ -603,3 +603,74 @@ int records_writes_retire_record_node(GuestRange *out, int max)
         return add_write_range(out, max, n2, rec + 0x246u, 1u);
     }
 }
+
+/* 0x001146D0: step the pairs of curves that play for a controller by dt, and give their sum to the
+ * record with the key 9495435D as its floats 0 and 1 (the two motors of a pad, it seems). */
+#define MOTOR_RECORD_KEY      0x9495435Du
+#define RECORD_BY_KEY_VA      0x000FEF00u   /* ecx = the key: the record, or 0 */
+#define RECORD_SET_FLOAT_VA   0x000FF1E0u   /* thiscall (number, value) */
+#define MOTOR_SUM_CLEAR_VA    0x00114740u   /* thiscall: two zeros */
+#define CURVE_PLAYER_STEP_VA  0x001147E0u   /* thiscall (dt, sum): adds what it plays to the sum */
+enum { MOTOR_CURVE_ON = 1, MOTORS = 2 };
+typedef struct { uint8_t flags; uint8_t unknown_0x01[3]; uint32_t curve; float time; uint32_t key; uint8_t unknown_0x10[0x0C]; } MotorCurve;
+_Static_assert(sizeof(MotorCurve) == 0x1C, "MotorCurve size");
+typedef struct {
+    uint32_t unknown_0x00;
+    int32_t  count;              /* +0x04 */
+    uint32_t capacity;
+    uint32_t curves;             /* +0x0C  MotorCurve[] */
+    uint32_t sum[MOTORS];        /* +0x10  floats, moved as bits */
+} MotorCurves;
+_Static_assert(offsetof(MotorCurves, sum) == 0x10, "MotorCurves layout");
+
+static void motor_curves_step(uint32_t set_va, uint32_t dt)
+{
+    const MotorCurves *set = GUEST(const MotorCurves, set_va);
+    const uint32_t step[2] = { dt, set_va + (uint32_t)offsetof(MotorCurves, sum) };
+    guest_thiscall(MOTOR_SUM_CLEAR_VA, step[1], 0, NULL);
+    for (int32_t i = 0; i < set->count; i++)
+        if (GUEST(const MotorCurve, set->curves)[i].flags & MOTOR_CURVE_ON)
+            guest_thiscall(CURVE_PLAYER_STEP_VA, set->curves + (uint32_t)i * (uint32_t)sizeof(MotorCurve), 2, step);
+
+    const uint32_t record = guest_thiscall(RECORD_BY_KEY_VA, MOTOR_RECORD_KEY, 0, NULL);
+    for (uint32_t motor = 0; record && motor < MOTORS; motor++) {
+        const uint32_t value[2] = { motor, set->sum[motor] };
+        guest_thiscall(RECORD_SET_FLOAT_VA, record, 2, value);
+    }
+}
+
+/* thiscall, one argument, ret 4, four saved registers; the caller reads no result */
+void records_glue_motor_curves_step(void)
+{
+    const uint32_t entry = g_esp, dt = guest_arg(0);
+    g_esp = entry - 16u;
+    motor_curves_step(g_ecx, dt);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The sum, each playing curve's place, and in the record the two floats and the byte that says
+ * they changed. The record is looked for as 0x000FEF00 does. */
+typedef struct { uint32_t next, prev, key, index; } MotorKeyNode;
+#define RECORD_KEYS_VA        0x00258474u   /* the address of the list's head */
+
+int records_writes_motor_curves_step(GuestRange *out, int max)
+{
+    const MotorCurves *set = GUEST(const MotorCurves, g_ecx);
+    const uint32_t head = GUEST_U32(RECORD_KEYS_VA);
+    uint32_t node = GUEST(const MotorKeyNode, head)->next;
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(MotorCurves, sum), sizeof set->sum);
+    for (int32_t i = 0; i < set->count && n >= 0; i++)
+        if (GUEST(const MotorCurve, set->curves)[i].flags & MOTOR_CURVE_ON)
+            n = add_write_range(out, max, n, set->curves + (uint32_t)i * (uint32_t)sizeof(MotorCurve), sizeof(MotorCurve));
+    while (node != head && GUEST(const MotorKeyNode, node)->key != MOTOR_RECORD_KEY)
+        node = GUEST(const MotorKeyNode, node)->next;
+    if (node == head || n < 0)
+        return n;
+    const Record248Handle *handle = GUEST(const Record248Handle, record_248_address(GUEST(const MotorKeyNode, node)->index));
+    if (!handle->live)
+        return n;
+    const uint32_t record = record_248_address(handle->index);
+    n = add_write_range(out, max, n, record + (uint32_t)offsetof(Record248, tail.at_1f8.value), MOTORS * (uint32_t)sizeof(float));
+    return add_write_range(out, max, n, record + (uint32_t)offsetof(Record248, tail.at_1f8.dirty), sizeof(uint8_t));
+}

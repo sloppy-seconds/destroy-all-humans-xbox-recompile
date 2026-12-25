@@ -1509,3 +1509,833 @@ int movement_writes_mover_velocity(GuestRange *out, int max)
                                3u * (uint32_t)sizeof(float));
     return velocity == VELOCITY_A_VA || velocity == VELOCITY_B_VA || velocity == VELOCITY_C_VA ? n : -1;
 }
+
+/* 0x00082270: the setter beside mover_velocity: give the character's physical body a velocity.
+ * Slot +0x20 of two of those movers (vtables 0x0022D5E8, 0x0022EE38). */
+typedef struct { uint8_t unknown_0x00[0x90]; uint32_t set_velocity; } PushedBodyVtable;        /* +0x90: (vec3) */
+_Static_assert(offsetof(PushedBodyVtable, set_velocity) == 0x90, "PushedBodyVtable layout");
+
+static void mover_set_velocity(const CharacterMover *mover, uint32_t velocity)
+{
+    const uint32_t owner = mover->character + (uint32_t)offsetof(MovedCharacter, body_owner);
+    const uint32_t body = guest_thiscall(GUEST(const BodyOwnerVtable, GUEST_U32(owner))->body, owner, 0, NULL);
+    guest_thiscall(GUEST(const PushedBodyVtable, GUEST_U32(body))->set_velocity, body, 1, &velocity);
+}
+
+/* thiscall, one argument, popped by the target of the original's tail jump: ret 4; no result */
+void movement_glue_mover_set_velocity(void)
+{
+    mover_set_velocity(GUEST(const CharacterMover, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* What reading a body's velocity writes besides the vector itself, by the four methods listed
+ * above mover_velocity's ranges: nothing, or the copy the character proxy keeps. */
+static int body_velocity_ranges(GuestRange *out, int max, int n, uint32_t body)
+{
+    const uint32_t method = GUEST(const MovedBodyVtable, GUEST_U32(body))->velocity;
+    if (method == VELOCITY_KEPT_VA)
+        return add_write_range(out, max, n, body + (uint32_t)offsetof(BodyKeepingVelocity, velocity),
+                               3u * (uint32_t)sizeof(float));
+    return method == VELOCITY_A_VA || method == VELOCITY_B_VA || method == VELOCITY_C_VA ? n : -1;
+}
+
+/* 0x00012130: the velocity of the body behind a body-owner interface (its slot +0x18). */
+static void body_owner_velocity(const BodyOwner *owner, uint32_t out)
+{
+    guest_thiscall(GUEST(const MovedBodyVtable, GUEST_U32(owner->body_0x50))->velocity, owner->body_0x50, 1, &out);
+}
+
+/* thiscall, one argument (where the velocity goes), popped by the target of the original's
+ * tail jump: ret 4; no result */
+void movement_glue_body_owner_velocity(void)
+{
+    body_owner_velocity(GUEST(const BodyOwner, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+int movement_writes_body_owner_velocity(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, guest_arg(0), 3u * (uint32_t)sizeof(float));
+    return body_velocity_ranges(out, max, n, GUEST(const BodyOwner, g_ecx)->body_0x50);
+}
+
+/* 0x0008E320: measure how fast a mover's character goes over the ground:
+ *     ground_speed = sqrt(v.y * v.y + v.x * v.x)
+ * The frame time it is given is not used. */
+typedef struct {
+    uint32_t vtable;
+    uint32_t unknown_0x04;
+    uint32_t character;          /* +0x08 */
+    uint32_t unknown_0x0C;
+    float    ground_speed;       /* +0x10 */
+} GroundSpeedMover;
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t velocity; uint32_t set_velocity; } GroundSpeedMoverVtable;
+_Static_assert(offsetof(GroundSpeedMover, ground_speed) == 0x10, "GroundSpeedMover layout");
+_Static_assert(offsetof(GroundSpeedMoverVtable, velocity) == 0x1C, "GroundSpeedMoverVtable layout");
+typedef struct { float x, y, z; } MoverVector;
+#define MOVER_VELOCITY_VA    0x00082250u
+
+static void mover_measure_ground_speed(uint32_t mover_va, uint32_t velocity_va)
+{
+    GroundSpeedMover *mover = GUEST(GroundSpeedMover, mover_va);
+    const MoverVector *v = GUEST(const MoverVector, velocity_va);
+    guest_thiscall(GUEST(const GroundSpeedMoverVtable, mover->vtable)->velocity, mover_va, 1, &velocity_va);
+    const uint32_t square = bits_of_float((float)x87_add(x87_mul(v->y, v->y), x87_mul(v->x, v->x)));
+    guest_call(FN_SQRTF, 0, 0, 1, &square);
+    mover->ground_speed = (float)guest_pop_st0();
+}
+
+/* thiscall, one argument, ret 4; no result. The frame is the velocity, with one saved
+ * register below it. */
+void movement_glue_mover_measure_ground_speed(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    mover_measure_ground_speed(g_ecx, entry - 12u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The speed, and what asking the velocity keeps when the method is mover_velocity (the only
+ * one in that slot of the classes that use this). */
+int movement_writes_mover_measure_ground_speed(GuestRange *out, int max)
+{
+    const GroundSpeedMover *mover = GUEST(const GroundSpeedMover, g_ecx);
+    const uint32_t owner = mover->character + (uint32_t)offsetof(MovedCharacter, body_owner);
+    if (GUEST(const GroundSpeedMoverVtable, mover->vtable)->velocity != MOVER_VELOCITY_VA)   /* mover_velocity, 0x00082250 */
+        return -1;
+    const uint32_t body_method = GUEST(const BodyOwnerVtable, GUEST_U32(owner))->body;
+    const int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(GroundSpeedMover, ground_speed), sizeof(float));
+    if (body_method == BODY_AT_50_VA)
+        return body_velocity_ranges(out, max, n, GUEST(const BodyOwner, owner)->body_0x50);
+    if (body_method == BODY_AT_48_VA)
+        return body_velocity_ranges(out, max, n, GUEST(const BodyOwner, owner)->body_0x48);
+    return -1;
+}
+
+/* 0x000818B0: move a character: handed on, with its four arguments, to the mover the character
+ * holds (movement_owner_move, 0x00054680, for the player's). */
+typedef struct { uint8_t unknown_0x00[0x130]; uint32_t mover; } CharacterWithMover;            /* +0x130 */
+typedef struct { uint8_t unknown_0x00[0x50]; uint32_t move; } CharacterMoverVtable;            /* +0x50: (4 arguments) */
+_Static_assert(offsetof(CharacterWithMover, mover) == 0x130, "CharacterWithMover layout");
+_Static_assert(offsetof(CharacterMoverVtable, move) == 0x50, "CharacterMoverVtable layout");
+
+static void character_move(const CharacterWithMover *character, const uint32_t arguments[4])
+{
+    guest_thiscall(GUEST(const CharacterMoverVtable, GUEST_U32(character->mover))->move, character->mover, 4, arguments);
+}
+
+/* thiscall, four arguments, popped by the target of the original's tail jump: ret 0x10 */
+void movement_glue_character_move(void)
+{
+    const uint32_t arguments[4] = { guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3) };
+    character_move(GUEST(const CharacterWithMover, g_ecx), arguments);
+    guest_return(16);
+}
+
+/* 0x00050B80: hold a character in place, and let it go again, once a frame.
+ *
+ * The character has a flag for being held (+0x140, with a small state machine behind it). When
+ * the mover asks for it (+0x2D; what sets that is not known) and the flag is off, it goes on,
+ * and the stamp at +0x24 is put back so far that the wait below is already over. When the mover
+ * no longer asks and the flag is on, the character is let go once
+ *     speed < type.slow_speed  and  now - stamp > type.release_delay
+ * and until then it loses its velocity over the ground (the vertical one stays) and its input. */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x20 - 0x04];
+    float    speed;             /* +0x20 */
+    float    stamp;             /* +0x24 */
+    uint8_t  unknown_0x28[5];
+    uint8_t  wants_hold;        /* +0x2D */
+    uint8_t  unknown_0x2E[0x6C - 0x2E];
+    uint32_t character;         /* +0x6C  SlowCheckCharacter * */
+} HoldingOwner;
+_Static_assert(offsetof(HoldingOwner, stamp) == 0x24, "HoldingOwner layout");
+_Static_assert(offsetof(HoldingOwner, wants_hold) == 0x2D, "HoldingOwner layout");
+_Static_assert(offsetof(HoldingOwner, character) == 0x6C, "HoldingOwner layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t velocity, set_velocity;     /* +0x1C (out vec3), +0x20 (vec3) */
+    uint32_t unknown_0x24;
+    uint32_t set_input;                  /* +0x28 (vec3) */
+} HoldingOwnerVtable;
+_Static_assert(offsetof(HoldingOwnerVtable, set_input) == 0x28, "HoldingOwnerVtable layout");
+typedef struct {
+    uint8_t  unknown_0x00[0xDC];
+    uint32_t is_held;                    /* +0xDC: () -> bool */
+    uint8_t  unknown_0xE0[0x108 - 0xE0];
+    uint32_t hold, let_go;               /* +0x108, +0x10C */
+} HeldCharacterVtable;
+_Static_assert(offsetof(HeldCharacterVtable, is_held) == 0xDC, "HeldCharacterVtable layout");
+_Static_assert(offsetof(HeldCharacterVtable, let_go) == 0x10C, "HeldCharacterVtable layout");
+typedef struct {
+    uint8_t unknown_0x00[0x1C4];
+    float   release_delay;      /* +0x1C4 */
+    uint8_t unknown_0x1C8[0x1E4 - 0x1C8];
+    float   slow_speed;         /* +0x1E4 */
+} HoldingType;
+_Static_assert(offsetof(HoldingType, release_delay) == 0x1C4, "HoldingType layout");
+_Static_assert(offsetof(HoldingType, slow_speed) == 0x1E4, "HoldingType layout");
+
+static const HeldCharacterVtable *held_character_vtable(uint32_t character)
+{
+    return GUEST(const HeldCharacterVtable, GUEST_U32(character));
+}
+
+static void owner_hold_still(uint32_t owner_va, uint32_t velocity_va)
+{
+    const HoldingOwnerVtable *methods = GUEST(const HoldingOwnerVtable, GUEST(const HoldingOwner, owner_va)->vtable);
+    const uint32_t nothing = ZERO_VEC3;
+    guest_thiscall(methods->velocity, owner_va, 1, &velocity_va);
+    methods = GUEST(const HoldingOwnerVtable, GUEST(const HoldingOwner, owner_va)->vtable);
+    GUEST(MoverVector, velocity_va)->x = 0.0f;
+    GUEST(MoverVector, velocity_va)->y = 0.0f;
+    guest_thiscall(methods->set_velocity, owner_va, 1, &velocity_va);
+    methods = GUEST(const HoldingOwnerVtable, GUEST(const HoldingOwner, owner_va)->vtable);
+    guest_thiscall(methods->set_input, owner_va, 1, &nothing);
+}
+
+static void owner_hold_update(uint32_t owner_va, uint32_t velocity_va)
+{
+    HoldingOwner *owner = GUEST(HoldingOwner, owner_va);
+    const float now = engine()->clock;
+    const uint32_t character = owner->character;
+    const HoldingType *type = GUEST(const HoldingType, GUEST(const SlowCheckCharacter, character)->type);
+    const uint8_t wants_hold = owner->wants_hold;
+    const bool held = (uint8_t)guest_thiscall(held_character_vtable(character)->is_held, character, 0, NULL) != 0;
+
+    if (wants_hold) {
+        if (held)
+            return;
+        owner->stamp = -type->release_delay;
+        guest_thiscall(held_character_vtable(owner->character)->hold, owner->character, 0, NULL);
+    } else if (held) {
+        if (owner->speed < type->slow_speed && x87_sub(now, owner->stamp) > type->release_delay)
+            guest_thiscall(held_character_vtable(owner->character)->let_go, owner->character, 0, NULL);
+        else
+            owner_hold_still(owner_va, velocity_va);
+    }
+}
+
+/* thiscall, plain ret; no result. The frame is the time and the velocity (its last 12 bytes),
+ * with two saved registers below it. */
+void movement_glue_owner_hold_update(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 24u;
+    owner_hold_update(g_ecx, entry - 12u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0008E4E0: the engine sound of a character that hovers: start it if it should be heard, and
+ * set its pitch, place and volume by how hard the engine works.
+ *
+ *     effort = clamp(amount, 0, type.full_effort) / type.full_effort
+ *     pitch  = type.pitch_idle + (type.pitch_full - type.pitch_idle) * effort
+ *     volume = clamp(effort + 0.4, 0, 1.5)
+ *
+ * It is only started while the player's object is of class 684CEB37 (which that is, is not
+ * known) and the mover's state number is below 600. A type whose two pitches are
+ * the wrong way round keeps the pitch and volume the sound started with. */
+#define FN_IS_KIND_684CEB37  0x00081A30u   /* ecx = the object: bool */
+#define FN_CUE_PLAY_FROM     0x00107C40u   /* thiscall on the sound set; (voice, cue, 0) */
+#define FN_VOICE_SET_PLACE   0x000CFD00u   /* thiscall on the voice; (vec3) */
+#define FN_VOICE_SET_VOLUME  0x000CFE90u   /* thiscall on what the voice plays; (volume, 0, 0) */
+#define HOVER_VOLUME_BASE    0x002279D4u   /* 0.4f */
+#define HOVER_VOLUME_MOST    1.5f
+#define HOVER_STATE_LIMIT    600u
+enum { VOICE_PITCH_CHANGED = 2 };
+
+typedef struct { uint32_t unknown_0x00, playing; } HoverVoice;        /* +0x04: 0 when silent */
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    float    pitch;             /* +0x1C */
+    uint8_t  unknown_0x20[0x46 - 0x20];
+    uint8_t  changed;           /* +0x46 */
+} HoverPlaying;
+_Static_assert(offsetof(HoverPlaying, pitch) == 0x1C, "HoverPlaying layout");
+_Static_assert(offsetof(HoverPlaying, changed) == 0x46, "HoverPlaying layout");
+typedef struct {
+    uint8_t    unknown_0x00[0x18];
+    uint32_t   place;           /* +0x18: an interface; its first method gives the position */
+    uint32_t   type;            /* +0x1C  HoverType * */
+    uint8_t    unknown_0x20[8];
+    uint32_t   sounds;          /* +0x28 */
+    uint8_t    unknown_0x2C[0x143 - 0x2C];
+    uint8_t    engine_muted;    /* +0x143 */
+    uint8_t    unknown_0x144[0x250 - 0x144];
+    HoverVoice engine_voice;    /* +0x250 */
+} HoverCharacter;
+_Static_assert(offsetof(HoverCharacter, place) == 0x18, "HoverCharacter layout");
+_Static_assert(offsetof(HoverCharacter, sounds) == 0x28, "HoverCharacter layout");
+_Static_assert(offsetof(HoverCharacter, engine_muted) == 0x143, "HoverCharacter layout");
+_Static_assert(offsetof(HoverCharacter, engine_voice) == 0x250, "HoverCharacter layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x194];
+    float    full_effort;       /* +0x194 */
+    uint8_t  unknown_0x198[0x1D4 - 0x198];
+    uint32_t engine_cue;        /* +0x1D4 */
+    float    pitch_idle, pitch_full;   /* +0x1D8, +0x1DC */
+} HoverType;
+_Static_assert(offsetof(HoverType, full_effort) == 0x194, "HoverType layout");
+_Static_assert(offsetof(HoverType, engine_cue) == 0x1D4, "HoverType layout");
+_Static_assert(offsetof(HoverType, pitch_full) == 0x1DC, "HoverType layout");
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t player; } HoverSession;                  /* +0x30 */
+
+static void hover_engine_start(uint32_t owner_va, const HoverType *type)
+{
+    const Owner *owner = GUEST(const Owner, owner_va);
+    const uint32_t state = owner->mode;
+    const bool is_kind = (uint8_t)guest_thiscall(FN_IS_KIND_684CEB37,
+                                                 GUEST(const HoverSession, owner->session)->player, 0, NULL) != 0;
+    const HoverCharacter *c = GUEST(const HoverCharacter, owner->character);
+    if (c->engine_voice.playing || c->engine_muted || !is_kind || state >= HOVER_STATE_LIMIT)
+        return;
+    const uint32_t arguments[3] = { owner->character + (uint32_t)offsetof(HoverCharacter, engine_voice), type->engine_cue, 0 };
+    guest_thiscall(FN_CUE_PLAY_FROM, c->sounds, 3, arguments);
+}
+
+static float hover_effort(const HoverType *type, float amount)
+{
+    const float zero = *GUEST(const float, FLOAT_ZERO);
+    float used = zero < amount ? amount : zero;
+    if (used > type->full_effort)
+        used = type->full_effort;
+    return (float)x87_div(used, type->full_effort);
+}
+
+static float hover_volume(float effort)
+{
+    const float zero = *GUEST(const float, FLOAT_ZERO);
+    const float volume = (float)x87_add(effort, *GUEST(const float, HOVER_VOLUME_BASE));
+    if (!(zero < volume))
+        return zero;
+    return volume > *GUEST(const float, SPEED_SCALE) ? HOVER_VOLUME_MOST : volume;
+}
+
+static void hover_engine_follow(const Owner *owner, const HoverType *type, float *amount)
+{
+    HoverPlaying *playing = GUEST(HoverPlaying, GUEST(const HoverCharacter, owner->character)->engine_voice.playing);
+    playing->changed |= VOICE_PITCH_CHANGED;
+    playing->pitch = (float)x87_add(x87_mul(x87_sub(type->pitch_full, type->pitch_idle), *amount), type->pitch_idle);
+
+    const uint32_t character = owner->character, place = character + (uint32_t)offsetof(HoverCharacter, place);
+    const uint32_t position = guest_thiscall(GUEST_U32(GUEST_U32(place)), place, 0, NULL);
+    guest_thiscall(FN_VOICE_SET_PLACE, character + (uint32_t)offsetof(HoverCharacter, engine_voice), 1, &position);
+    *amount = hover_volume(*amount);
+    const uint32_t arguments[3] = { bits_of_float(*amount), 0, 0 };
+    guest_thiscall(FN_VOICE_SET_VOLUME, GUEST(const HoverCharacter, owner->character)->engine_voice.playing, 3, arguments);
+}
+
+/* `amount` is where the original keeps the argument; it reuses it for the effort and the volume (kept) */
+static void hover_engine_sound(uint32_t owner_va, float *amount)
+{
+    const Owner *owner = GUEST(const Owner, owner_va);
+    const HoverType *type = GUEST(const HoverType, GUEST(const HoverCharacter, owner->character)->type);
+    if (!type->engine_cue)
+        return;
+    hover_engine_start(owner_va, type);
+    *amount = hover_effort(type, *amount);
+    if (type->pitch_full >= type->pitch_idle && GUEST(const HoverCharacter, owner->character)->engine_voice.playing)
+        hover_engine_follow(owner, type, amount);
+}
+
+/* thiscall, one float, ret 4; no result. One local and two saved registers; the third that the
+ * first two calls have below them is not kept apart here. */
+void movement_glue_hover_engine_sound(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    hover_engine_sound(g_ecx, GUEST(float, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00052950: what a character over a surface shows: four states by its measured height over it,
+ * a cue when one is left and another when one is entered, and the effect of the state it is in
+ * kept in its place. The states and cues are ids whose names are not known; the names here say
+ * only what the code tells of them:
+ *
+ *     UNDER  9A3F1252   any other height (and FLT_MAX, "not measured")
+ *     FAR    F5BBA0A3   height below minus the character's own float (0x0022C87C)
+ *     FAST   49A6B176   height below -0.0001, and speed above the type's +0x238
+ *     SLOW   15F65338   height below -0.0001, and not
+ *
+ * Coming from UNDER, a fall or a speed above the type's +0x234 also plays an impact cue. The
+ * effects of FAST and SLOW are turned with the character (its heading plus a quarter turn); that
+ * of FAR is only placed. A mover that never had a state enters FAR without its cue (kept). */
+#define SURFACE_UNDER  0x9A3F1252u
+#define SURFACE_FAR    0xF5BBA0A3u
+#define SURFACE_FAST   0x49A6B176u
+#define SURFACE_SLOW   0x15F65338u
+#define CUE_IMPACT     0x43B9083Cu
+#define CUE_FAR        0x28D0BCC1u
+#define CUE_FAST       0xD0F8F892u
+#define CUE_SLOW       0x1F8CFDFFu
+#define CUE_LEAVE_FAR  0x9ED9E01Du
+#define CUE_LEAVE_FAST 0x11708B04u
+#define CUE_LEAVE_SLOW 0xED034B67u
+#define FN_SURFACE_DEPTH     0x0007E0D0u   /* the float at 0x0022C87C */
+#define FN_CHARACTER_HEADING 0x00081800u   /* thiscall on the character: float */
+#define FN_QUAT_AXIS_ANGLE   0x000D55D0u   /* ecx = out quat, edx = axis, (angle) */
+#define FN_MATRIX_PLACE      0x000D5FD0u   /* ecx = matrix; (position, quat, scale) */
+#define SURFACE_NEAR_LIMIT   0x00228EE0u   /* -0.0001f */
+#define QUARTER_TURN         0x00247A34u
+
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t velocity; uint8_t unknown_0x20[0x18]; uint32_t speed; } SurfaceOwnerVtable;
+_Static_assert(offsetof(SurfaceOwnerVtable, speed) == 0x38, "SurfaceOwnerVtable layout");   /* () -> float */
+typedef struct { uint8_t unknown_0x00[0x234]; float impact_speed, fast_speed; } SurfaceType;
+_Static_assert(offsetof(SurfaceType, fast_speed) == 0x238, "SurfaceType layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x7C];
+    uint32_t effect_of_cue;     /* +0x7C: (cue, 1) -> the effect's matrix, or 0 */
+    uint8_t  unknown_0x80[0x140 - 0x80];
+    uint32_t play_cue;          /* +0x140: (cue, 0, position, 0, stop) */
+} SurfaceCharacterVtable;
+_Static_assert(offsetof(SurfaceCharacterVtable, effect_of_cue) == 0x7C, "SurfaceCharacterVtable layout");
+_Static_assert(offsetof(SurfaceCharacterVtable, play_cue) == 0x140, "SurfaceCharacterVtable layout");
+typedef struct { uint8_t unknown_0x00[0x30]; float position[4]; } EffectMatrix;                /* +0x30 */
+
+/* The original's frame: everything in it is given to a callee by address or outlives the calls. */
+typedef struct {
+    float       height;         /* later the angle the effect is turned to */
+    MoverVector position;       /* on the surface */
+    MoverVector vector;         /* the velocity, the axis, then the scale */
+    union { float quat[4]; } turn;
+} SurfaceFrame;
+_Static_assert(sizeof(SurfaceFrame) == 0x2C, "SurfaceFrame layout");
+
+static uint32_t surface_classify(uint32_t owner_va, const SurfaceFrame *frame)
+{
+    const Owner *owner = GUEST(const Owner, owner_va);
+    guest_thiscall(FN_SURFACE_DEPTH, owner->character, 0, NULL);
+    if (-guest_pop_st0() > frame->height)
+        return SURFACE_FAR;
+    if (!(frame->height < *GUEST(const float, SURFACE_NEAR_LIMIT)))
+        return SURFACE_UNDER;
+    const SurfaceType *type = GUEST(const SurfaceType, GUEST(const Character, owner->character)->type_record);
+    guest_thiscall(GUEST(const SurfaceOwnerVtable, owner->vtable)->speed, owner_va, 0, NULL);
+    return guest_pop_st0() > type->fast_speed ? SURFACE_FAST : SURFACE_SLOW;
+}
+
+static void surface_cue(const Owner *owner, uint32_t cue, uint32_t position_va, uint32_t stop)
+{
+    const uint32_t arguments[5] = { cue, 0, position_va, 0, stop };
+    guest_thiscall(GUEST(const SurfaceCharacterVtable, GUEST_U32(owner->character))->play_cue, owner->character, 5, arguments);
+}
+
+static void surface_impact(uint32_t owner_va, uint32_t position_va, uint32_t velocity_va)
+{
+    const Owner *owner = GUEST(const Owner, owner_va);
+    guest_thiscall(GUEST(const SurfaceOwnerVtable, owner->vtable)->velocity, owner_va, 1, &velocity_va);
+    const SurfaceType *type = GUEST(const SurfaceType, GUEST(const Character, owner->character)->type_record);
+    if (!(-(double)GUEST(const MoverVector, velocity_va)->z > type->impact_speed)) {
+        guest_thiscall(GUEST(const SurfaceOwnerVtable, owner->vtable)->speed, owner_va, 0, NULL);
+        if (!(guest_pop_st0() > type->impact_speed))
+            return;
+    }
+    surface_cue(owner, CUE_IMPACT, position_va, 0);
+}
+
+static void surface_change(uint32_t owner_va, uint32_t was, uint32_t now, uint32_t position_va, uint32_t velocity_va)
+{
+    const Owner *owner = GUEST(const Owner, owner_va);
+    if (was == SURFACE_UNDER) {
+        surface_impact(owner_va, position_va, velocity_va);
+    } else {
+        surface_cue(owner, was == SURFACE_SLOW ? CUE_LEAVE_SLOW : was == SURFACE_FAST ? CUE_LEAVE_FAST : CUE_LEAVE_FAR, 0, 1);
+    }
+    if (now == SURFACE_SLOW)
+        surface_cue(owner, CUE_SLOW, position_va, 0);
+    else if (now == SURFACE_FAST)
+        surface_cue(owner, CUE_FAST, position_va, 0);
+    else if (now == SURFACE_FAR && (was == SURFACE_UNDER || was == SURFACE_SLOW || was == SURFACE_FAST))
+        surface_cue(owner, CUE_FAR, position_va, 0);
+}
+
+static uint32_t surface_effect(const Owner *owner, uint32_t cue)
+{
+    const uint32_t arguments[2] = { cue, 1 };
+    return guest_thiscall(GUEST(const SurfaceCharacterVtable, GUEST_U32(owner->character))->effect_of_cue, owner->character, 2, arguments);
+}
+
+/* matrix = place at the position on the surface, turned about the vertical by heading + pi/2 */
+static void surface_effect_turned(const Owner *owner, uint32_t cue, uint32_t frame_va)
+{
+    SurfaceFrame *frame = GUEST(SurfaceFrame, frame_va);
+    const uint32_t vector_va = frame_va + (uint32_t)offsetof(SurfaceFrame, vector);
+    const uint32_t turn_va = frame_va + (uint32_t)offsetof(SurfaceFrame, turn);
+    const uint32_t effect = surface_effect(owner, cue);
+    if (!effect)
+        return;
+    frame->vector = (MoverVector){ 0.0f, 0.0f, 1.0f };
+    guest_thiscall(FN_CHARACTER_HEADING, owner->character, 0, NULL);
+    frame->height = (float)x87_add(guest_pop_st0(), *GUEST(const float, QUARTER_TURN));
+    const uint32_t angle = bits_of_float(frame->height);
+    guest_call(FN_QUAT_AXIS_ANGLE, turn_va, vector_va, 1, &angle);
+    frame->vector = (MoverVector){ 1.0f, 1.0f, 1.0f };
+    const uint32_t place[3] = { frame_va + (uint32_t)offsetof(SurfaceFrame, position), turn_va, vector_va };
+    guest_thiscall(FN_MATRIX_PLACE, effect, 3, place);
+}
+
+/* position.z = depth + position.z + height: the character's own height again, plus the depth */
+static void surface_effect_far(const Owner *owner, SurfaceFrame *frame)
+{
+    const uint32_t effect = surface_effect(owner, CUE_FAR);
+    if (!effect)
+        return;
+    guest_thiscall(FN_SURFACE_DEPTH, owner->character, 0, NULL);
+    frame->position.z = (float)x87_add(x87_add(guest_pop_st0(), frame->position.z), frame->height);
+    EffectMatrix *matrix = GUEST(EffectMatrix, effect);
+    matrix->position[0] = frame->position.x;
+    matrix->position[1] = frame->position.y;
+    matrix->position[2] = frame->position.z;
+    matrix->position[3] = 1.0f;
+}
+
+static void surface_effects_update(uint32_t owner_va, uint32_t frame_va)
+{
+    Owner *owner = GUEST(Owner, owner_va);
+    SurfaceFrame *frame = GUEST(SurfaceFrame, frame_va);
+    frame->height = owner->height;
+    const uint32_t now = surface_classify(owner_va, frame);
+    const uint32_t place = owner->character + (uint32_t)offsetof(Character, notifier);
+    const MoverVector *position = GUEST(const MoverVector, guest_thiscall(GUEST_U32(GUEST_U32(place)), place, 0, NULL));
+    frame->position.x = position->x;
+    frame->position.y = position->y;
+    frame->position.z = (float)x87_sub(position->z, frame->height);
+
+    if (now != owner->state_id) {
+        surface_change(owner_va, owner->state_id, now, frame_va + (uint32_t)offsetof(SurfaceFrame, position),
+                       frame_va + (uint32_t)offsetof(SurfaceFrame, vector));
+        owner->state_id = now;
+    }
+    if (owner->state_id == SURFACE_SLOW)
+        surface_effect_turned(owner, CUE_SLOW, frame_va);
+    else if (owner->state_id == SURFACE_FAST)
+        surface_effect_turned(owner, CUE_FAST, frame_va);
+    else if (owner->state_id == SURFACE_FAR)
+        surface_effect_far(owner, frame);
+}
+
+/* thiscall, plain ret; no result; two saved registers below the frame. (The original has a third
+ * under the calls of surface_impact; those calls get the frame's addresses, not their own place.) */
+void movement_glue_surface_effects_update(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(SurfaceFrame);
+    g_esp = frame - 8u;
+    surface_effects_update(g_ecx, frame);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00057D50: turn up to three bones of an animated body about their own x axis, sharing a turn
+ * between them.
+ *
+ *     middle = turn * 0.6,  first = turn - middle            (three bones)
+ *     without a second bone the first share is halved and that half goes to the middle one:
+ *         middle = turn * 0.6 + first / 2,  extra = first / 2 + extra
+ * The first bone named gets `middle`, the second `first`, the third `extra` (the second argument).
+ * What the bones had is kept in the owner, with a flag that it is there. Nothing is turned when
+ * the owner does not turn bones (+0x292) or for a turn of 0.0001 or less. Either way a body with
+ * a table of records has its pose marked as changed. */
+#define FN_OBJECT_RECORD     0x001078C0u   /* thiscall on the body; (bone key): its record */
+#define FN_QUAT_MULTIPLY     0x000D5A00u   /* ecx = out, edx = a; (b) */
+#define TWIST_LEAST          0x00229EF4u   /* 0.0001f */
+#define TWIST_MIDDLE_SHARE   0x00247E08u   /* 0.6f */
+#define TWIST_HALF           0x00225C3Cu   /* 0.5f */
+enum { TWISTED_POSE_CHANGED = 0x10 };
+
+typedef struct { uint32_t x, y, z, w; } TwistQuat;                       /* four floats, moved as bits */
+typedef struct {
+    uint8_t   unknown_0x00[0x25C];
+    TwistQuat before[3];        /* +0x25C, +0x26C, +0x27C */
+    uint8_t   has_before;       /* +0x28C */
+    uint8_t   unknown_0x28D[5];
+    uint8_t   turns_bones;      /* +0x292 */
+} TwistOwner;
+_Static_assert(offsetof(TwistOwner, has_before) == 0x28C, "TwistOwner layout");
+_Static_assert(offsetof(TwistOwner, turns_bones) == 0x292, "TwistOwner layout");
+typedef struct {
+    uint32_t root;              /* +0x00  TwistNode * */
+    uint8_t  unknown_0x04[0x24];
+    uint32_t records;           /* +0x28 */
+    uint8_t  unknown_0x2C[0x20];
+    uint32_t flags;             /* +0x4C */
+} TwistBody;
+_Static_assert(offsetof(TwistBody, records) == 0x28, "TwistBody layout");
+_Static_assert(offsetof(TwistBody, flags) == 0x4C, "TwistBody layout");
+typedef struct { uint8_t unknown_0x00[0x40]; TwistQuat rotation; } TwistRecord;               /* +0x40 */
+typedef struct {
+    float    turn, extra;       /* the first is reused for the first bone's share, */
+    uint32_t bones[3];
+    union { uint32_t body; float middle; } last;   /* and the last for the middle share (kept) */
+} TwistArguments;
+_Static_assert(sizeof(TwistArguments) == 0x18, "TwistArguments layout");
+/* The original's frame, all of it given to callees by address but the first float. */
+typedef struct { float extra; float axis[3]; TwistQuat result, turn; } TwistFrame;
+_Static_assert(sizeof(TwistFrame) == 0x30, "TwistFrame layout");
+
+static void twist_bone(TwistQuat *before, uint32_t before_va, uint32_t body, uint32_t bone, float angle, uint32_t frame_va)
+{
+    TwistFrame *frame = GUEST(TwistFrame, frame_va);
+    const uint32_t turn_va = frame_va + (uint32_t)offsetof(TwistFrame, turn);
+    TwistRecord *record = GUEST(TwistRecord, guest_thiscall(FN_OBJECT_RECORD, body, 1, &bone));
+    const uint32_t angle_bits = bits_of_float(angle);
+    *before = record->rotation;
+    frame->axis[0] = 1.0f;
+    frame->axis[1] = 0.0f;
+    frame->axis[2] = 0.0f;
+    guest_call(FN_QUAT_AXIS_ANGLE, turn_va, frame_va + (uint32_t)offsetof(TwistFrame, axis), 1, &angle_bits);
+    guest_call(FN_QUAT_MULTIPLY, frame_va + (uint32_t)offsetof(TwistFrame, result), before_va, 1, &turn_va);
+    record->rotation = frame->result;
+}
+
+/* `arguments` is where the original keeps them; it works in the first and the last (kept) */
+static void twist_bones(TwistOwner *owner, uint32_t before_va, TwistArguments *arguments, uint32_t frame_va)
+{
+    const float turn = arguments->turn, half = *GUEST(const float, TWIST_HALF);
+    TwistFrame *frame = GUEST(TwistFrame, frame_va);
+    const uint32_t body = arguments->last.body, stride = (uint32_t)sizeof(TwistQuat);
+
+    arguments->last.middle = (float)x87_mul(*GUEST(const float, TWIST_MIDDLE_SHARE), turn);
+    arguments->turn = (float)x87_sub(turn, arguments->last.middle);
+    frame->extra = arguments->extra;
+    if (!arguments->bones[1]) {
+        arguments->turn = (float)x87_mul(arguments->turn, half);
+        arguments->last.middle = (float)x87_add(arguments->turn, arguments->last.middle);
+        frame->extra = (float)x87_add(arguments->turn, arguments->extra);
+    }
+    if (arguments->bones[0])
+        twist_bone(&owner->before[0], before_va, body, arguments->bones[0], arguments->last.middle, frame_va);
+    if (arguments->bones[1])
+        twist_bone(&owner->before[1], before_va + stride, body, arguments->bones[1], arguments->turn, frame_va);
+    if (arguments->bones[2])
+        twist_bone(&owner->before[2], before_va + 2u * stride, body, arguments->bones[2], frame->extra, frame_va);
+    owner->has_before = 1;
+}
+
+static bool twist_wanted(const TwistOwner *owner, float turn)
+{
+    const uint32_t bits = bits_of_float(turn);
+    if (!owner->turns_bones)
+        return false;
+    guest_call(FN_ABS_F, 0, 0, 1, &bits);
+    return guest_pop_st0() > *GUEST(const float, TWIST_LEAST);
+}
+
+/* thiscall, six arguments (turn, extra, three bone keys, the body), ret 0x18; no result. Two
+ * saved registers below the frame while it decides, four while it turns the bones. */
+void movement_glue_twist_bones(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(TwistFrame), owner_va = g_ecx;
+    TwistOwner *owner = GUEST(TwistOwner, owner_va);
+    TwistArguments *arguments = GUEST(TwistArguments, entry + 4u);
+    TwistBody *body = GUEST(TwistBody, arguments->last.body);
+    g_esp = frame - 8u;
+    if (twist_wanted(owner, arguments->turn)) {
+        g_esp = frame - 16u;
+        twist_bones(owner, owner_va + (uint32_t)offsetof(TwistOwner, before), arguments, frame);
+    }
+    if (body->records)
+        body->flags |= TWISTED_POSE_CHANGED;
+    g_esp = entry;
+    guest_return(24);
+}
+
+/* The record a bone key names, found the way 0x001078C0 finds it: the root for its own key, a
+ * record of the table, or a node of the tree below the root. */
+typedef struct { uint32_t unknown_0x00, key, parent, child, sibling; } TwistNode;
+typedef struct { uint8_t unknown_0x00[0x48]; uint16_t count; uint16_t unknown_0x4A; uint32_t records; } TwistRecordTable;
+typedef struct { uint32_t unknown_0x00, key; uint8_t unknown_0x08[0xE8]; } TwistTableRecord;
+_Static_assert(offsetof(TwistRecordTable, records) == 0x4C, "TwistRecordTable layout");
+_Static_assert(sizeof(TwistTableRecord) == 0xF0, "TwistTableRecord layout");
+
+static uint32_t twist_find_node(uint32_t node_va, uint32_t key)
+{
+    const TwistNode *node = GUEST(const TwistNode, node_va);
+    uint32_t child, found;
+    if (node->key == key)
+        return node_va;
+    for (child = node->child; child; child = GUEST(const TwistNode, child)->sibling)
+        if ((found = twist_find_node(child, key)) != 0)
+            return found;
+    return 0;
+}
+
+static uint32_t twist_find_record(const TwistBody *body, uint32_t key)
+{
+    if (body->records && GUEST(const TwistNode, body->root)->key != key) {
+        const TwistRecordTable *table = GUEST(const TwistRecordTable, body->records);
+        for (uint32_t i = 0; i < table->count; i++)
+            if (GUEST(const TwistTableRecord, table->records)[i].key == key)
+                return table->records + i * (uint32_t)sizeof(TwistTableRecord);
+    }
+    return twist_find_node(body->root, key);
+}
+
+/* The two argument slots it works in, each bone's rotation and where the old one is kept, the
+ * flag, and the body's flags. */
+int movement_writes_twist_bones(GuestRange *out, int max)
+{
+    const TwistOwner *owner = GUEST(const TwistOwner, g_ecx);
+    const TwistArguments *arguments = GUEST(const TwistArguments, g_esp + 4u);
+    const TwistBody *body = GUEST(const TwistBody, arguments->last.body);
+    int n = add_write_range(out, max, 0, arguments->last.body + (uint32_t)offsetof(TwistBody, flags), sizeof(uint32_t));
+    if (!owner->turns_bones)
+        return n;
+    n = add_write_range(out, max, n, g_esp + 4u + (uint32_t)offsetof(TwistArguments, turn), sizeof(float));
+    n = add_write_range(out, max, n, g_esp + 4u + (uint32_t)offsetof(TwistArguments, last), sizeof(float));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(TwistOwner, before),
+                        (uint32_t)(sizeof owner->before + sizeof owner->has_before));
+    for (int i = 0; i < 3; i++)
+        if (arguments->bones[i])
+            n = add_write_range(out, max, n, twist_find_record(body, arguments->bones[i])
+                                + (uint32_t)offsetof(TwistRecord, rotation), sizeof(TwistQuat));
+    return n;
+}
+
+/* ---- what stands behind the hold of owner_hold_update: a small object in the player (+0x308) with
+ * two states, D6741D30 (let go) and 5EB76DCD (held), which 0x00058D20 switches ---- */
+typedef struct {
+    uint32_t player;             /* +0x00 */
+    uint32_t body;               /* +0x04  the physical body used while held */
+    uint32_t unknown_0x08;
+    uint8_t  states[0x18];       /* +0x0C  the state machine */
+    uint8_t  unknown_0x24[0x1C];
+    uint32_t phase;              /* +0x40  1 and 2: the body is told of each step */
+} HoldStates;
+_Static_assert(offsetof(HoldStates, states) == 0x0C, "HoldStates layout");
+_Static_assert(offsetof(HoldStates, phase) == 0x40, "HoldStates layout");
+enum { HOLD_PHASE_1 = 1, HOLD_PHASE_2 = 2 };
+typedef struct {
+    uint8_t  unknown_0x00[0x5C];
+    uint32_t before_step;        /* +0x5C  () */
+    uint32_t step;               /* +0x60  (dt) */
+    uint8_t  unknown_0x64[0x64];
+    uint32_t is_supported;       /* +0xC8  () -> bool: bit 1 of the byte at +0xB3 of the proxy */
+} HoldBodyVtable;
+_Static_assert(offsetof(HoldBodyVtable, step) == 0x60, "HoldBodyVtable layout");
+_Static_assert(offsetof(HoldBodyVtable, is_supported) == 0xC8, "HoldBodyVtable layout");
+#define STATES_STEP_VA        0x0004C920u    /* thiscall on the state machine: (owner, dt) */
+#define PROXY_BIT_VA          0x0012B840u    /* the character proxy's method in slot +0xC8 */
+
+static bool hold_body_steps(const HoldStates *hold)
+{
+    return hold->phase == HOLD_PHASE_1 || hold->phase == HOLD_PHASE_2;
+}
+
+/* 0x00058750: does the player use that body now, and does the body say yes to its question in
+ * slot +0xC8 (a bit whose meaning is not known; the name "supported" is a guess)? */
+static uint32_t hold_body_is_supported(const HoldStates *hold)
+{
+    const uint32_t owner = hold->player + (uint32_t)offsetof(MovedCharacter, body_owner);
+    const uint32_t body = guest_thiscall(GUEST(const BodyOwnerVtable, GUEST_U32(owner))->body, owner, 0, NULL);
+    if (body != hold->body)
+        return 0;
+    return guest_thiscall(GUEST(const HoldBodyVtable, GUEST_U32(body))->is_supported, body, 0, NULL);
+}
+
+/* thiscall, plain ret, one saved register while it asks for the body; the caller reads al */
+void movement_glue_hold_body_is_supported(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = hold_body_is_supported(GUEST(const HoldStates, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* nothing, for the proxy; another kind of body is not declared (the player's is one) */
+int movement_writes_hold_body_is_supported(GuestRange *out, int max)
+{
+    const uint32_t body = GUEST(const HoldStates, g_ecx)->body;
+    (void)out; (void)max;
+    return GUEST(const HoldBodyVtable, GUEST_U32(body))->is_supported == PROXY_BIT_VA ? 0 : -1;
+}
+
+/* 0x00058730: get the held body ready for the physics step. */
+static void hold_body_before_step(const HoldStates *hold)
+{
+    if (hold_body_steps(hold))
+        guest_thiscall(GUEST(const HoldBodyVtable, GUEST_U32(hold->body))->before_step, hold->body, 0, NULL);
+}
+
+/* thiscall, plain ret (the call is a tail jump); the caller reads no result */
+void movement_glue_hold_body_before_step(void)
+{
+    hold_body_before_step(GUEST(const HoldStates, g_ecx));
+    guest_return(0);
+}
+
+/* 0x00058B80: step the states by dt and then the body. */
+static void hold_states_step(uint32_t hold_va, uint32_t dt)
+{
+    const HoldStates *hold = GUEST(const HoldStates, hold_va);
+    const uint32_t arguments[2] = { hold_va, dt };
+    guest_thiscall(STATES_STEP_VA, hold_va + (uint32_t)offsetof(HoldStates, states), 2, arguments);
+    if (hold_body_steps(hold))
+        guest_thiscall(GUEST(const HoldBodyVtable, GUEST_U32(hold->body))->step, hold->body, 1, &dt);
+}
+
+/* thiscall, one argument, ret 4, two saved registers; no result */
+void movement_glue_hold_states_step(void)
+{
+    const uint32_t entry = g_esp, dt = guest_arg(0);
+    g_esp = entry - 8u;
+    hold_states_step(g_ecx, dt);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0004EE40: bring along what goes with a character (the link at the player's +0x2E8), when
+ * there is something: put it at a position, turn it as the character is turned, and tell it. */
+typedef struct {
+    uint32_t position;           /* +0x00  () -> vec3 * */
+    uint32_t rotation;           /* +0x04  (1) -> quaternion * */
+    uint32_t set_position;       /* +0x08  (vec3, 1) */
+    uint32_t set_rotation;       /* +0x0C  (quaternion, 1) */
+} CompanionPlaceVtable;
+_Static_assert(sizeof(CompanionPlaceVtable) == 0x10, "CompanionPlaceVtable layout");
+typedef struct { uint8_t unknown_0x00[0x98]; uint32_t moved; } CompanionVtable;                /* +0x98  () */
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0x14]; uint32_t place; } CompanionObject;   /* +0x18 */
+_Static_assert(offsetof(CompanionObject, place) == 0x18, "CompanionObject layout");
+typedef struct {
+    uint32_t leader, companion;  /* +0x00, +0x04  CompanionObject * */
+    uint8_t  unknown_0x08[0x0C];
+    uint32_t attached;           /* +0x14 */
+} CompanionLink;
+_Static_assert(offsetof(CompanionLink, attached) == 0x14, "CompanionLink layout");
+
+static uint32_t companion_place(uint32_t object) { return object + (uint32_t)offsetof(CompanionObject, place); }
+static const CompanionPlaceVtable *companion_place_vtable(uint32_t object)
+{
+    return GUEST(const CompanionPlaceVtable, GUEST(const CompanionObject, object)->place);
+}
+
+static void companion_follow(const CompanionLink *link, uint32_t position)
+{
+    const uint32_t yes = 1, where[2] = { position, yes };
+    if (!link->attached)
+        return;
+    guest_thiscall(companion_place_vtable(link->companion)->set_position, companion_place(link->companion), 2, where);
+    const CompanionPlaceVtable *methods = companion_place_vtable(link->companion);
+    const uint32_t turn[2] = {
+        guest_thiscall(companion_place_vtable(link->leader)->rotation, companion_place(link->leader), 1, &yes), yes };
+    guest_thiscall(methods->set_rotation, companion_place(link->companion), 2, turn);
+    guest_thiscall(GUEST(const CompanionVtable, GUEST(const CompanionObject, link->companion)->vtable)->moved,
+                   link->companion, 0, NULL);
+}
+
+/* thiscall, one argument, ret 4, two saved registers; no result */
+void movement_glue_companion_follow(void)
+{
+    const uint32_t entry = g_esp, position = guest_arg(0);
+    g_esp = entry - 8u;
+    companion_follow(GUEST(const CompanionLink, g_ecx), position);
+    g_esp = entry;
+    guest_return(4);
+}

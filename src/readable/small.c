@@ -6365,3 +6365,210 @@ void small_glue_base_take_message(void)
     base_take_message(g_ecx, guest_arg(0));
     guest_return(4);
 }
+
+/* The routines below are methods of the pair of bodies (BodyPair, above) and of the physics bodies
+ * themselves. The first body of a pair is left alone while it is not in the simulation. */
+#define BODY_SET_KEYFRAMED_VA 0x00132710u        /* thiscall (yes): a byte */
+typedef struct {
+    uint8_t  unknown_0x00[0x38];
+    uint32_t note_value;         /* +0x38  (value, key) */
+    uint8_t  unknown_0x3C[0x10];
+    uint32_t set_in_world;       /* +0x4C  (yes, x) */
+    uint8_t  unknown_0x50[0x18];
+    uint32_t set_layer;          /* +0x68  (id) */
+    uint8_t  unknown_0x6C[0x20];
+    uint32_t create;             /* +0x8C  (shape, five more) */
+    uint8_t  unknown_0x90[0x10];
+    uint32_t shape;              /* +0xA0  () -> its shape */
+} BodySetupVtable;
+_Static_assert(offsetof(BodySetupVtable, note_value) == 0x38, "BodySetupVtable layout");
+_Static_assert(offsetof(BodySetupVtable, set_in_world) == 0x4C, "BodySetupVtable layout");
+_Static_assert(offsetof(BodySetupVtable, set_layer) == 0x68, "BodySetupVtable layout");
+_Static_assert(offsetof(BodySetupVtable, create) == 0x8C, "BodySetupVtable layout");
+_Static_assert(offsetof(BodySetupVtable, shape) == 0xA0, "BodySetupVtable layout");
+
+static const BodySetupVtable *body_setup_vtable(uint32_t body_va)
+{
+    return GUEST(const BodySetupVtable, GUEST(const PhysicsBodyHead, body_va)->vtable);
+}
+
+static bool pair_first_simulated(const BodyPair *pair) { return GUEST(const SimulatedBody, pair->body)->simulated != 0; }
+
+/* 0x00124F40 (slot +0x40 of 0x00235CA8 and 0x002371E0): put both bodies into the world, or take them out.
+ * Returns what the second body's method leaves, 0 without a second one. */
+static uint32_t body_set_in_world(uint32_t body_va, uint32_t yes)
+{
+    const uint32_t args[2] = { yes, 0 };
+    return guest_thiscall(body_setup_vtable(body_va)->set_in_world, body_va, 2, args);
+}
+
+static uint32_t body_pair_set_in_world(const BodyPair *pair, uint32_t yes)
+{
+    if (pair_first_simulated(pair))
+        body_set_in_world(pair->body, yes);
+    return pair->second ? body_set_in_world(pair->second, yes) : 0;
+}
+
+/* thiscall (yes, a second one that is not read); ret 8; two saved registers */
+void small_glue_body_pair_set_in_world(void)
+{
+    const uint32_t entry = g_esp, yes = guest_arg(0);
+    g_esp = entry - 8u;
+    g_eax = body_pair_set_in_world(GUEST(const BodyPair, g_ecx), yes);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x00124AE0 (slot +0x18 of the same): note whose bodies they are (the value under key 1) and put both in
+ * the collision layer an id stands for. */
+#define BODY_VALUE_OWNER 1u
+
+static uint32_t body_set_owner_and_layer(const uint32_t *body_slot, uint32_t owner, uint32_t layer_id)
+{
+    const uint32_t note[2] = { owner, BODY_VALUE_OWNER };
+    guest_thiscall(body_setup_vtable(*body_slot)->note_value, *body_slot, 2, note);
+    return guest_thiscall(body_setup_vtable(*body_slot)->set_layer, *body_slot, 1, &layer_id);
+}
+
+static uint32_t body_pair_set_owner_and_layer(const BodyPair *pair, uint32_t owner, uint32_t layer_id)
+{
+    if (pair_first_simulated(pair))
+        body_set_owner_and_layer(&pair->body, owner, layer_id);
+    return pair->second ? body_set_owner_and_layer(&pair->second, owner, layer_id) : 0;
+}
+
+/* thiscall (owner, layer id); ret 8; three saved registers; eax as above */
+void small_glue_body_pair_set_owner_and_layer(void)
+{
+    const uint32_t entry = g_esp, owner = guest_arg(0), layer_id = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    g_eax = body_pair_set_owner_and_layer(GUEST(const BodyPair, g_ecx), owner, layer_id);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x00124910 (slot +0x68 of the same): have the first body moved by the simulation, or keyframed.
+ * `argument` (its low byte: free or not) is given the word handed on, whose upper bytes are left from the
+ * body's word at +0x04. */
+static uint32_t body_pair_set_free(const BodyPair *pair, uint32_t *argument)
+{
+    const uint32_t simulated = GUEST(const SimulatedBody, pair->body)->simulated;
+    if (!simulated)
+        return 0;
+    *argument = (simulated & ~0xFFu) | ((*argument & 0xFFu) == 0 ? 1u : 0u);
+    return guest_thiscall(BODY_SET_KEYFRAMED_VA, pair->body, 1, argument);
+}
+
+/* thiscall (a dword whose low byte counts); a tail jump whose target pops the argument: ret 4 */
+void small_glue_body_pair_set_free(void)
+{
+    g_eax = body_pair_set_free(GUEST(const BodyPair, g_ecx), GUEST(uint32_t, g_esp + 4u));
+    guest_return(4);
+}
+
+/* 0x0012AB10 (slot +0x68 of the 15 physics-body vtables): put the body in the collision layer an id stands
+ * for: the layer's number is the low five bits of its filter word, and the rest stays. */
+#define PHYSICS_LAYERS_VA  0x00132050u           /* () -> the table of layers */
+#define LAYER_NUMBER_VA    0x001361F0u           /* thiscall (id) -> number */
+enum { FILTER_LAYER_BITS = 0x1F };
+
+static uint32_t body_set_layer(uint32_t body, uint32_t id)
+{
+    const uint32_t old = guest_thiscall(wrapped_body_vtable(body)->filter, body, 0, NULL);
+    const uint32_t layers = guest_thiscall(PHYSICS_LAYERS_VA, id, 0, NULL);
+    const uint32_t layer = guest_thiscall(LAYER_NUMBER_VA, layers, 1, &id);
+    const uint32_t filter = (old & ~(uint32_t)FILTER_LAYER_BITS) | (layer & FILTER_LAYER_BITS);
+    return guest_thiscall(wrapped_body_vtable(body)->set_filter, body, 1, &filter);
+}
+
+/* thiscall (id); ret 4; two saved registers; eax is what the last method leaves. The id is on the stack
+ * already when the table is asked for. */
+void small_glue_body_set_layer(void)
+{
+    const uint32_t entry = g_esp, id = guest_arg(0);
+    g_esp = entry - 8u;
+    g_eax = body_set_layer(g_ecx, id);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00132530 (slot +0x98 of the physics-body vtables that build their own shape): create the body with
+ * that shape. The five values are handed on as they are: what 0x00108260 gives here are 2, a layer's id, a
+ * word of the resource, 1.0 and 0. */
+typedef struct { uint32_t value[5]; } BodyCreateValues;
+
+static uint32_t body_create_with_own_shape(uint32_t body, const BodyCreateValues *v)
+{
+    const uint32_t shape = guest_thiscall(body_setup_vtable(body)->shape, body, 0, NULL);
+    const uint32_t args[6] = { shape, v->value[0], v->value[1], v->value[2], v->value[3], v->value[4] };
+    return guest_thiscall(body_setup_vtable(body)->create, body, 6, args);
+}
+
+/* thiscall, five arguments, ret 0x14; one saved register; eax is what the last method leaves */
+void small_glue_body_create_with_own_shape(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = body_create_with_own_shape(g_ecx, GUEST(const BodyCreateValues, entry + 4u));
+    g_esp = entry;
+    guest_return((uint32_t)sizeof(BodyCreateValues));
+}
+
+/* 0x000B9250, 0x000B9210 (slots +0x24 and +0x20 of the vtable 0x0023109C): a class description: how many
+ * members a class has with those it inherits, and the i-th of them, the inherited ones first. */
+typedef struct { uint32_t word[4]; } ClassMember;
+typedef struct {
+    uint32_t vtable;             /* +0x00  ClassDescriptionVtable * */
+    uint8_t  unknown_0x04[8];
+    uint32_t parent;             /* +0x0C  ClassDescription *, or 0 */
+    uint8_t  unknown_0x10[0x10];
+    uint32_t members;            /* +0x20  ClassMember[] */
+    int32_t  member_count;       /* +0x24  its own */
+} ClassDescription;
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t member_at, count_members; } ClassDescriptionVtable; /* (i); () */
+_Static_assert(sizeof(ClassMember) == 16, "ClassMember size");
+_Static_assert(offsetof(ClassDescription, parent) == 0x0C, "ClassDescription layout");
+_Static_assert(offsetof(ClassDescription, members) == 0x20, "ClassDescription layout");
+_Static_assert(offsetof(ClassDescriptionVtable, count_members) == 0x24, "ClassDescriptionVtable layout");
+
+static const ClassDescriptionVtable *class_description_vtable(uint32_t class_va)
+{
+    return GUEST(const ClassDescriptionVtable, GUEST(const ClassDescription, class_va)->vtable);
+}
+
+static int32_t class_inherited_members(const ClassDescription *c)
+{
+    return c->parent ? (int32_t)guest_thiscall(class_description_vtable(c->parent)->count_members, c->parent, 0, NULL) : 0;
+}
+
+static int32_t class_count_members(const ClassDescription *c) { return class_inherited_members(c) + c->member_count; }
+
+static uint32_t class_member_at(const ClassDescription *c, int32_t index)
+{
+    const int32_t inherited = class_inherited_members(c);
+    const uint32_t wanted = (uint32_t)index;
+    if (index < inherited)
+        return guest_thiscall(class_description_vtable(c->parent)->member_at, c->parent, 1, &wanted);
+    return c->members + (uint32_t)(index - inherited) * (uint32_t)sizeof(ClassMember);
+}
+
+/* Both: thiscall; one saved register; they write nothing, nor do the parent's. */
+void small_glue_class_count_members(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = (uint32_t)class_count_members(GUEST(const ClassDescription, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* (index); ret 4. The parent is asked by a tail jump, with the index put back into the argument's slot as
+ * it was. */
+void small_glue_class_member_at(void)
+{
+    const uint32_t entry = g_esp, index = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = class_member_at(GUEST(const ClassDescription, g_ecx), (int32_t)index);
+    g_esp = entry;
+    guest_return(4);
+}

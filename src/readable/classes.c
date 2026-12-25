@@ -4553,3 +4553,59 @@ void classes_glue_steering_take_stock(void)
     g_esp = entry;
     guest_return(0);
 }
+
+/* 0x000E0090, 0x000E00B0: two of the makers in the table of 0x000E3430, a routine for each type of
+ * resource: a new empty state of a drawn object (type 0x716B9B7F, vtable 0x002347E8) and a new
+ * empty resource of parts (0x9805A0A6, vtable 0x00234854: what 0x000E6D90 unloads), or 0 with no
+ * memory. */
+#define DRAWN_STATE_CONSTRUCT_VA 0x000E6890u         /* both: thiscall (); not readable yet */
+#define PARTED_MESH_CONSTRUCT_VA 0x000E6C40u
+enum { DRAWN_STATE_BYTES = 0x48, PARTED_MESH_BYTES = 0x5C };
+
+static uint32_t class_make(uint32_t passing, uint32_t bytes, uint32_t construct_va)
+{
+    const uint32_t object = object_allocate(passing, bytes);
+    return object ? guest_thiscall(construct_va, object, 0, NULL) : 0;
+}
+
+/* both: no arguments; plain ret; the result is the object. The constructors store in the object and
+ * nowhere else. */
+void classes_glue_drawn_state_make(void)
+{
+    g_eax = class_make(g_ecx, DRAWN_STATE_BYTES, DRAWN_STATE_CONSTRUCT_VA);
+    guest_return(0);
+}
+
+int classes_writes_drawn_state_make(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, DRAWN_STATE_BYTES);
+}
+
+void classes_glue_parted_mesh_make(void)
+{
+    g_eax = class_make(g_ecx, PARTED_MESH_BYTES, PARTED_MESH_CONSTRUCT_VA);
+    guest_return(0);
+}
+
+int classes_writes_parted_mesh_make(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, PARTED_MESH_BYTES);
+}
+
+/* 0x000F86E0: destroy an object of the class with the vtable at 0x002350A4, which adds nothing of its
+ * own to destroy: its base class's destructor does it all. */
+#define VTABLE_2350A4           0x002350A4u
+#define CLASS_235104_DESTROY_VA 0x000FBF40u  /* thiscall (); not readable yet */
+
+static void class_2350a4_destroy(uint32_t object_va)
+{
+    GUEST_U32(object_va) = VTABLE_2350A4;
+    guest_thiscall(CLASS_235104_DESTROY_VA, object_va, 0, NULL);
+}
+
+/* thiscall; plain ret; no result. The base leaves two containers of any size: classes_writes_decline. */
+void classes_glue_class_2350a4_destroy(void)
+{
+    class_2350a4_destroy(g_ecx);
+    guest_return(0);
+}

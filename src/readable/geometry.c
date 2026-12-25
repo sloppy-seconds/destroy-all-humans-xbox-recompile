@@ -2387,7 +2387,9 @@ enum { RIPPLE_SIZE = 16, RIPPLE_FRAMES = 2 };
 typedef struct {
     uint8_t  unknown_0x00[0x70];
     float    height[RIPPLE_FRAMES][RIPPLE_SIZE][RIPPLE_SIZE];   /* +0x70  [frame][row][column] */
-    uint8_t  unknown_0x870[0x880 - 0x870];
+    uint32_t step;               /* +0x870  which layer comes in, mod 8 */
+    float    into_step;          /* +0x874  how far, 0 to 1; its owner adds the time */
+    uint8_t  unknown_0x878[8];
     float    scale;              /* +0x880  repeats per unit of distance */
     uint8_t  unknown_0x884[4];
     uint32_t frame;              /* +0x888  the grid in use */
@@ -3729,4 +3731,160 @@ int geometry_writes_insect_update(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx, sizeof(Insect));
     n = add_write_range(out, max, n, INSECT_RNG_VA, sizeof(uint32_t));
     return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
+}
+
+/* 0x000F4380: move a rippling surface (ripple_height above) on to now. The heights are a mix of three
+ * of eight fixed layers, each coming in and going out in turn: with i = 0, 1, 2
+ *     weight(i) = sin((2 - i + into_step) pi/3) ^ 2                               (x87)
+ *     height = layer(step) w(0) + layer(step + 1) w(1) + layer(step + 2) w(2)
+ * Then each height is to be smoothed with three neighbours, but every result is stored over the
+ * very first height, not its own (kept: the surface is not smoothed, and the first height ends as
+ * the mean round the last corner). */
+#define RIPPLE_SIN_VA    0x000D44D0u         /* (float); on the x87 */
+#define RIPPLE_LAYERS_VA 0x00283908u         /* float[8][16][16] */
+#define RIPPLE_THIRD_VA  0x00234EFCu         /* pi/3 */
+#define RIPPLE_MEAN_VA   0x00228ED8u         /* 0.25f */
+enum { RIPPLE_LAYERS = 8, RIPPLE_MIXED = 3, RIPPLE_CELLS = RIPPLE_SIZE * RIPPLE_SIZE };
+
+static float ripple_weight(int age, float into_step)
+{
+    const float angle = (float)x87_mul(x87_add((double)age, into_step), *GUEST(const float, RIPPLE_THIRD_VA));
+    const uint32_t bits = angle_bits(angle);
+    const double s = geometry_call_st0(RIPPLE_SIN_VA, bits, 1, &bits);
+    return (float)x87_mul(s, s);
+}
+
+static void ripple_first_height_smooth(float *height)
+{
+    const float mean = *GUEST(const float, RIPPLE_MEAN_VA);
+    for (int row = 0; row < RIPPLE_SIZE; row++) {
+        const float *here = &height[row * RIPPLE_SIZE], *below = &height[(row + 1) % RIPPLE_SIZE * RIPPLE_SIZE];
+        for (int col = 0; col < RIPPLE_SIZE; col++) {
+            const int next = (col + 1) % RIPPLE_SIZE;
+            height[0] = (((here[next] + below[next]) + below[col]) + here[col]) * mean;
+        }
+    }
+}
+
+static void ripple_update(RippleSurface *surface)
+{
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    const float *layer[RIPPLE_MIXED];
+    float weight[RIPPLE_MIXED];
+    float *height;
+
+    while (surface->into_step > one) {
+        surface->step++;
+        surface->into_step = surface->into_step - one;
+    }
+    for (int i = 0; i < RIPPLE_MIXED; i++) {
+        weight[i] = ripple_weight(RIPPLE_MIXED - 1 - i, surface->into_step);
+        layer[i] = &GUEST(const float, RIPPLE_LAYERS_VA)[(surface->step + (uint32_t)i) % RIPPLE_LAYERS * RIPPLE_CELLS];
+    }
+    height = &surface->height[surface->frame][0][0];
+    for (int i = 0; i < RIPPLE_CELLS; i++)
+        height[i] = (layer[0][i] * weight[0] + layer[1][i] * weight[1]) + layer[2][i] * weight[2];
+    ripple_first_height_smooth(height);
+}
+
+/* thiscall, no arguments; plain ret; neither caller (0x000ECD20, 0x000F4980) uses a result */
+void geometry_glue_ripple_update(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x38u;
+    ripple_update(GUEST(RippleSurface, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+int geometry_writes_ripple_update(GuestRange *out, int max)
+{
+    const RippleSurface *surface = GUEST(const RippleSurface, g_ecx);
+    const uint32_t grid = (uint32_t)sizeof surface->height[0];
+    const int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(RippleSurface, step), 2 * sizeof(uint32_t));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(RippleSurface, height) + surface->frame * grid, grid);
+}
+
+/* 0x0005F840: work out a flat screen in the world from the box it is fixed to: the box is carried
+ * by its node and by the matrix given, and the screen's place is
+ *     box centre + x axis * (half width * -0.5)
+ * with the box's x and y axes beside it and its half width and height. Nothing while it is off. */
+#define MATRIX_MULTIPLY_VA     0x000D6480u   /* ecx = out, edx = a; (b): mat4_multiply_to_this */
+#define BOX_TRANSFORM_VA       0x000D6DA0u   /* ecx = out, edx = box; (matrix): oriented_box_transform */
+#define BOX_AXIS_VA            0x000D7900u   /* ecx = out, edx = vector; (box): mat3_transpose_mul */
+#define VECTOR_ADD_SCALED_VA   0x000D4B10u   /* ecx = v, edx = a; (s): v += a * s */
+#define SCREEN_SHIFT_VA        0x002262FCu   /* -0.5f */
+typedef struct { uint32_t x, y, z; } ScreenVector;                       /* three floats, moved as bits */
+typedef struct {
+    uint32_t     node;           /* +0x00  its matrix is at +0x50 */
+    uint32_t     shape;          /* +0x04  its OrientedBox is at +0x08 */
+    ScreenVector place;          /* +0x08 */
+    ScreenVector axis_x, axis_y; /* +0x14, +0x20 */
+    uint32_t     half_width, half_height;   /* +0x2C, +0x30 */
+    uint8_t      is_on;          /* +0x34 */
+} BoxScreen;
+_Static_assert(offsetof(BoxScreen, half_width) == 0x2C, "BoxScreen layout");
+_Static_assert(offsetof(BoxScreen, is_on) == 0x34, "BoxScreen layout");
+typedef struct { uint8_t unknown_0x00[0x50]; float matrix[16]; } ScreenNode;
+typedef struct { uint8_t unknown_0x00[8]; OrientedBox box; } ScreenShape;
+_Static_assert(offsetof(ScreenShape, box) == 0x08, "ScreenShape layout");
+/* the locals the callees are given; the frame is aligned to 16 bytes */
+typedef struct {
+    float       axis[3];         /* +0x18 of the original's frame */
+    OrientedBox box;             /* +0x24 */
+    float       matrix[16];      /* +0x60 */
+} BoxScreenFrame;
+_Static_assert(offsetof(BoxScreenFrame, box) == 0x0C, "BoxScreenFrame layout");
+_Static_assert(offsetof(BoxScreenFrame, matrix) == 0x48, "BoxScreenFrame layout");
+
+static void box_screen_axis(uint32_t frame_va, uint32_t out, float x, float y)
+{
+    const uint32_t box = frame_va + (uint32_t)offsetof(BoxScreenFrame, box);
+    float *axis = GUEST(BoxScreenFrame, frame_va)->axis;
+    axis[0] = x;
+    axis[1] = y;
+    axis[2] = 0.0f;
+    guest_call(BOX_AXIS_VA, out, frame_va + (uint32_t)offsetof(BoxScreenFrame, axis), 1, &box);
+}
+
+static void box_screen_place(uint32_t screen_va, uint32_t matrix, uint32_t frame_va)
+{
+    BoxScreen *screen = GUEST(BoxScreen, screen_va);
+    const OrientedBox *box = &GUEST(const BoxScreenFrame, frame_va)->box;
+    if (!screen->is_on)
+        return;
+    const uint32_t node_matrix = screen->node + (uint32_t)offsetof(ScreenNode, matrix);
+    const uint32_t carried = frame_va + (uint32_t)offsetof(BoxScreenFrame, matrix);
+    guest_call(MATRIX_MULTIPLY_VA, carried, matrix, 1, &node_matrix);
+    guest_call(BOX_TRANSFORM_VA, frame_va + (uint32_t)offsetof(BoxScreenFrame, box),
+               screen->shape + (uint32_t)offsetof(ScreenShape, box), 1, &carried);
+    screen->place = (ScreenVector){ box->row[0].centre, box->row[1].centre, box->row[2].centre };
+
+    const uint32_t axis_x = screen_va + (uint32_t)offsetof(BoxScreen, axis_x);
+    box_screen_axis(frame_va, axis_x, 1.0f, 0.0f);
+    box_screen_axis(frame_va, screen_va + (uint32_t)offsetof(BoxScreen, axis_y), 0.0f, 1.0f);
+    const union { float f; uint32_t bits; } shift = {
+        (float)x87_mul(box->half_extent[0], *GUEST(const float, SCREEN_SHIFT_VA)) };
+    guest_call(VECTOR_ADD_SCALED_VA, screen_va + (uint32_t)offsetof(BoxScreen, place), axis_x, 1, &shift.bits);
+    memcpy(&screen->half_width, &box->half_extent[0], sizeof(uint32_t));
+    memcpy(&screen->half_height, &box->half_extent[1], sizeof(uint32_t));
+}
+
+/* thiscall, one argument, ret 4; no result. The original saves one register, aligns the stack to
+ * 16 bytes, and has 0x94 bytes of locals and three more registers below that. */
+void geometry_glue_box_screen_place(void)
+{
+    const uint32_t entry = g_esp, matrix = guest_arg(0);
+    const uint32_t bottom = ((entry - 4u) & ~15u) - 0xA0u;
+    g_esp = bottom;
+    box_screen_place(g_ecx, matrix, bottom + 0x18u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* everything from the place to the half height, on the path that does nothing as well */
+int geometry_writes_box_screen_place(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(BoxScreen, place),
+                           (uint32_t)(offsetof(BoxScreen, is_on) - offsetof(BoxScreen, place)));
 }

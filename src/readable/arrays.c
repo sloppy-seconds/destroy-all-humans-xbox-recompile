@@ -3995,3 +3995,40 @@ void arrays_glue_owned_vector_erase(void)
     g_esp = entry;
     guest_return(8);
 }
+
+/* Things to destroy later: three such vectors in turn, so that what is put in one is destroyed two
+ * pictures after, when nothing being drawn uses it any more. */
+#define DOOMED_NUMBER_VA  0x0027DEE0u        /* int32_t: the vector to empty next */
+#define DOOMED_FILLING_VA 0x0027DEE4u        /* int32_t: the one being filled, two ahead */
+#define DOOMED_VECTORS_VA 0x0027DEE8u        /* OwnedVector *[3] */
+#define DOOMED_VECTORS    3
+#define OWNED_VECTOR_ERASE_VA 0x000E47D0u    /* thiscall (first, last) */
+
+static void doomed_turn(uint32_t number_va)
+{
+    int32_t *number = GUEST(int32_t, number_va);
+    if (++*number == DOOMED_VECTORS)
+        *number = 0;
+}
+
+/* 0x000E4850: destroy everything in the oldest of the three, and turn to the next. */
+static void doomed_destroy(void)
+{
+    const uint32_t vector_va = GUEST(const uint32_t, DOOMED_VECTORS_VA)[*GUEST(const int32_t, DOOMED_NUMBER_VA)];
+    const OwnedVector *vector = GUEST(const OwnedVector, vector_va);
+    const uint32_t span[2] = { vector->data, vector->data + (uint32_t)vector->count * (uint32_t)sizeof(uint32_t) };
+    guest_thiscall(OWNED_VECTOR_ERASE_VA, vector_va, 2, span);
+    doomed_turn(DOOMED_NUMBER_VA);
+    doomed_turn(DOOMED_FILLING_VA);
+}
+
+/* no arguments, not even ecx; plain ret; its caller (0x000E32C1) uses no result. Destroying has no
+ * bound: lod_writes_decline. */
+void arrays_glue_doomed_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    doomed_destroy();
+    g_esp = entry;
+    guest_return(0);
+}

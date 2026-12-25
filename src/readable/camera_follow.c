@@ -2484,3 +2484,149 @@ void camera_follow_glue_noted_states_step(void)
     g_esp = entry;
     guest_return(4);
 }
+
+/* 0x0009F450: the message handler of the part of an object that 0x0009F490 above steps (vtable
+ * 0x0022DF90): when the property it waits for is set on its owner, to B2C53B91, its present state
+ * is told at once, with the same message. */
+#define MESSAGE_PROPERTY_SET  0xCEE59BD2u
+#define NOTED_PROPERTY_VALUE  0xB2C53B91u
+typedef struct {
+    uint32_t vtable, id;             /* +0x04 */
+    uint32_t unknown_0x08;
+    uint32_t property;               /* +0x0C */
+    uint32_t value;                  /* +0x10 */
+    uint8_t  unknown_0x14[0x18];
+    uint32_t owner;                  /* +0x2C */
+} PropertySetMessage;
+_Static_assert(offsetof(PropertySetMessage, owner) == 0x2C, "PropertySetMessage layout");
+typedef struct {
+    uint32_t vtable, owner;          /* +0x04 */
+    uint8_t  unknown_0x08[0x10];
+    uint32_t awaited_property;       /* +0x18 */
+} NotedStatesWaiting;                /* the same object as NotedStates */
+_Static_assert(offsetof(NotedStatesWaiting, awaited_property) == 0x18, "NotedStatesWaiting layout");
+
+static void noted_states_message(uint32_t object, uint32_t message_va)
+{
+    const NotedStatesWaiting *waiting = GUEST(const NotedStatesWaiting, object);
+    const PropertySetMessage *message = GUEST(const PropertySetMessage, message_va);
+    if (message->id == MESSAGE_PROPERTY_SET && message->owner == waiting->owner
+        && message->property == waiting->awaited_property && message->value == NOTED_PROPERTY_VALUE)
+        state_send(GUEST(const NotedStates, object)->states.current, object, MESSAGE_NOTED, 0);
+}
+
+/* thiscall, one argument; ret 4; no result */
+void camera_follow_glue_noted_states_message(void)
+{
+    noted_states_message(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x00080880: the player asks for a way of looking (slot +0x134 of his vtable 0x0022C9F8; what a
+ * script's focus and the end of it come down to): a target and a mode, or neither to go back.
+ *
+ *     mode 2   the camera goes to FOCUS_2
+ *     mode 3   to FOCUS, and the player's mover to its state 250 (any phase), unless its flag 0x40
+ *              is set
+ *     mode 4   to FOCUS
+ *     mode 0 or no target   to FOLLOW, and a mover in one of the focus states leaves it:
+ *              252 for 31, 253 for 35, 250 and 251 for 254
+ *
+ * With a target the player must agree to it (slot +0x110), and while the camera is in WATCH
+ * nothing is changed at all. */
+enum { FOCUS_MODE_SECOND = 2, FOCUS_MODE_WITH_MOVER = 3, FOCUS_MODE_CAMERA_ONLY = 4 };
+enum { MOVER_FOCUS = 250, MOVER_FOCUS_2 = 251, MOVER_FOCUS_3 = 252, MOVER_FOCUS_4 = 253,
+       MOVER_FOCUS_END = 254, MOVER_AFTER_FOCUS_3 = 31, MOVER_AFTER_FOCUS_4 = 35 };
+#define MOVER_ANY_PHASE        ((uint32_t)-2)
+enum { MOVER_KEEPS_STATE = 0x40 };
+typedef struct {
+    uint8_t  unknown_0x00[0x110];
+    uint32_t agrees_to_focus;        /* +0x110  (target) -> bool */
+} FocusPlayerClass;
+_Static_assert(offsetof(FocusPlayerClass, agrees_to_focus) == 0x110, "FocusPlayerClass layout");
+typedef struct {
+    uint32_t vtable;                 /* +0x000  FocusPlayerClass * */
+    uint8_t  unknown_0x04[0x12C];
+    uint32_t mover;                  /* +0x130  FocusMover * */
+    uint32_t camera;                 /* +0x134  FollowCamera * */
+} FocusPlayer;
+_Static_assert(offsetof(FocusPlayer, mover) == 0x130, "FocusPlayer layout");
+typedef struct {
+    uint32_t vtable;                 /* +0x00  FocusMoverClass * */
+    uint8_t  unknown_0x04[0x44];
+    uint32_t state;                  /* +0x48 */
+    uint32_t flags;                  /* +0x4C  FocusMoverFlags *, may be 0 */
+} FocusMover;
+_Static_assert(offsetof(FocusMover, state) == 0x48, "FocusMover layout");
+typedef struct { uint8_t unknown_0x00[0x4C]; uint32_t set_state; } FocusMoverClass;      /* +0x4C  (state, phase) */
+typedef struct { uint8_t unknown_0x00[0x08]; uint32_t bits; } FocusMoverFlags;           /* +0x08 */
+/* the arguments' place, where the original leaves those of its last call (kept) */
+typedef struct { uint32_t first, second; } FocusRequest;
+
+static void focus_ask_camera_last(uint32_t camera, uint32_t state, FocusRequest *request)
+{
+    *request = (FocusRequest){ state, 0 };
+    const uint32_t arguments[2] = { state, 0 };
+    guest_thiscall(CAMERA_STATE_ASK_VA, camera, 2, arguments);
+}
+
+static void focus_mover_state(uint32_t mover_va, uint32_t state, FocusRequest *request)
+{
+    *request = (FocusRequest){ state, MOVER_ANY_PHASE };
+    const uint32_t arguments[2] = { state, MOVER_ANY_PHASE };
+    guest_thiscall(GUEST(const FocusMoverClass, GUEST(const FocusMover, mover_va)->vtable)->set_state, mover_va, 2, arguments);
+}
+
+static void focus_end(const FocusPlayer *player, FocusRequest *request)
+{
+    const uint32_t arguments[2] = { CAMERA_STATE_FOLLOW, 0 };
+    guest_thiscall(CAMERA_STATE_ASK_VA, player->camera, 2, arguments);
+    const uint32_t mover = player->mover, state = GUEST(const FocusMover, mover)->state;
+    if (state == MOVER_FOCUS_3)
+        focus_mover_state(mover, MOVER_AFTER_FOCUS_3, request);
+    else if (state == MOVER_FOCUS_4)
+        focus_mover_state(mover, MOVER_AFTER_FOCUS_4, request);
+    else if (state == MOVER_FOCUS || state == MOVER_FOCUS_2)
+        focus_mover_state(mover, MOVER_FOCUS_END, request);
+}
+
+static void focus_with_mover(const FocusPlayer *player, FocusRequest *request)
+{
+    const uint32_t arguments[2] = { CAMERA_STATE_FOCUS, 0 };
+    guest_thiscall(CAMERA_STATE_ASK_VA, player->camera, 2, arguments);
+    const uint32_t mover = player->mover, flags = GUEST(const FocusMover, mover)->flags;
+    if (!flags || !(GUEST(const FocusMoverFlags, flags)->bits & MOVER_KEEPS_STATE))
+        focus_mover_state(mover, MOVER_FOCUS, request);
+}
+
+static void player_focus(uint32_t player_va, FocusRequest *request)
+{
+    const FocusPlayer *player = GUEST(const FocusPlayer, player_va);
+    const uint32_t target = request->first, mode = request->second;
+    const uint32_t current = GUEST(const FollowCamera, player->camera)->states.current;
+    if (GUEST(const CameraState, current)->name == CAMERA_STATE_WATCH)
+        return;
+    if (!mode || !target) {
+        focus_end(player, request);
+        return;
+    }
+    if (!(uint8_t)guest_thiscall(GUEST(const FocusPlayerClass, player->vtable)->agrees_to_focus, player_va, 1, &target))
+        return;
+    if (mode == FOCUS_MODE_SECOND)
+        focus_ask_camera_last(player->camera, CAMERA_STATE_FOCUS_2, request);
+    else if (mode == FOCUS_MODE_WITH_MOVER)
+        focus_with_mover(player, request);
+    else if (mode == FOCUS_MODE_CAMERA_ONLY)
+        focus_ask_camera_last(player->camera, CAMERA_STATE_FOCUS, request);
+}
+
+/* thiscall, two arguments; ret 8 (some paths are tail jumps, whose targets pop the same two);
+ * two registers saved; no result */
+void camera_follow_glue_player_focus(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    player_focus(g_ecx, GUEST(FocusRequest, entry + 4u));
+    g_esp = entry;
+    guest_return(8);
+}

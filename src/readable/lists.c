@@ -3932,3 +3932,162 @@ int lists_writes_keyed_record_get(GuestRange *out, int max)
     n = add_write_range(out, max, n, list->prev, sizeof(uint32_t));
     return memory_alloc_16_object_writes(out, max, n, KEYED_RECORD_BYTES);
 }
+
+/* ---- a scene node's place in the scene's two maps */
+
+#define NODE_SPHERE_TRANSFORM_VA 0x00093310u /* registers: out, sphere; (matrix) */
+#define CELL_MAP_PLACE_VA        0x000F2CE0u /* thiscall (sphere, object, span) */
+#define PLACED_CAMERA_GLOBAL_VA  0x00250E60u
+typedef struct { uint8_t unknown_0x00[0xF0]; uint32_t scene; } PlacedCamera;             /* +0xF0 */
+typedef struct { uint8_t unknown_0x00[0x44]; uint32_t drawn_cells, lamp_cells; } PlacedScene;    /* +0x44  CellMap * */
+typedef struct { uint8_t unknown_0x00[0x44]; PlacedSphere sphere; } PlacedBounds;        /* +0x44 */
+enum { PLACED_THING_MOVES = 3, PLACED_LAMP = 6 };
+enum { PLACED_THING_DRAWN = 0x08 };
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t kind;               /* +0x10  PLACED_... */
+    uint32_t bounds;             /* +0x14  PlacedBounds * */
+    uint8_t  flags;              /* +0x18 */
+} PlacedThing;
+enum { PLACED_NODE_IN_NO_MAP = 0x40000 };
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t thing;              /* +0x18  PlacedThing *: what hangs on it, a model or a lamp */
+    uint32_t state;              /* +0x1C  the instance's own, with a PlacedBounds' sphere in it */
+    uint8_t  unknown_0x20[0x0C];
+    uint32_t flags;              /* +0x2C */
+    uint8_t  unknown_0x30[0x20];
+    float    world[4][4];        /* +0x50 */
+    uint8_t  unknown_0x90[0x44];
+    CellSpan span;               /* +0xD4 */
+} PlacedNode;
+_Static_assert(offsetof(PlacedNode, world) == 0x50, "PlacedNode layout");
+_Static_assert(offsetof(PlacedNode, span) == 0xD4, "PlacedNode layout");
+
+/* Whether a node belongs in a map, which, and where its sphere is kept. */
+static bool node_cell_map(const PlacedNode *node, uint32_t *map_va, uint32_t *sphere_va)
+{
+    const uint32_t scene_va = GUEST(const PlacedCamera, GUEST_U32(PLACED_CAMERA_GLOBAL_VA))->scene;
+    const PlacedThing *thing = GUEST(const PlacedThing, node->thing);
+    uint32_t bounds;
+
+    if (node->flags & PLACED_NODE_IN_NO_MAP || !scene_va || !node->thing)
+        return false;
+    bounds = thing->bounds;
+    if (thing->flags & PLACED_THING_DRAWN) {
+        if (thing->kind == PLACED_THING_MOVES && node->state)
+            bounds = node->state;
+    } else if (thing->kind != PLACED_LAMP) {
+        return false;
+    }
+    *sphere_va = bounds + (uint32_t)offsetof(PlacedBounds, sphere);
+    *map_va = thing->flags & PLACED_THING_DRAWN ? GUEST(const PlacedScene, scene_va)->drawn_cells
+                                                : GUEST(const PlacedScene, scene_va)->lamp_cells;
+    return true;
+}
+
+/* 0x000E2AB0: put a node that has moved into the cells its sphere touches now: a drawn thing into
+ * the map of those, a lamp into the lamps'. Anything else is in neither. */
+static void node_cells_place(uint32_t node_va, uint32_t moved_va)
+{
+    const uint32_t world_va = node_va + (uint32_t)offsetof(PlacedNode, world);
+    const uint32_t arguments[3] = { moved_va, node_va, node_va + (uint32_t)offsetof(PlacedNode, span) };
+    uint32_t sphere_va, map_va;
+
+    if (!node_cell_map(GUEST(const PlacedNode, node_va), &map_va, &sphere_va))
+        return;
+    guest_call(NODE_SPHERE_TRANSFORM_VA, moved_va, sphere_va, 1, &world_va);
+    guest_thiscall(CELL_MAP_PLACE_VA, map_va, 3, arguments);
+}
+
+/* thiscall, no arguments; plain ret; no caller reads a result */
+void lists_glue_node_cells_place(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x18u;
+    node_cells_place(g_ecx, entry - (uint32_t)sizeof(PlacedSphere));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* As 0x00093310 works it out: v x M with the translation, and the radius times the length of M's
+ * first row. */
+static PlacedSphere node_sphere_moved(const PlacedSphere *s, const float m[4][4])
+{
+    const double x = m[0][0], y = m[0][1], z = m[0][2];
+    const float square = (float)x87_add(x87_add(x87_mul(x, x), x87_mul(y, y)), x87_mul(z, z));
+    return (PlacedSphere){ ((m[2][0] * s->z + m[1][0] * s->y) + s->x * m[0][0]) + m[3][0],
+                           ((m[2][1] * s->z + m[0][1] * s->x) + m[1][1] * s->y) + m[3][1],
+                           ((m[2][2] * s->z + m[0][2] * s->x) + m[1][2] * s->y) + m[3][2],
+                           (float)x87_mul(x87_round(sqrt((double)square)), s->radius) };
+}
+
+/* The node's own span always; what lists_writes_cell_map_place says, for the sphere it will be
+ * handed. */
+int lists_writes_node_cells_place(GuestRange *out, int max)
+{
+    const PlacedNode *node = GUEST(const PlacedNode, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacedNode, span), sizeof(CellSpan));
+    uint32_t sphere_va, map_va;
+
+    if (!node_cell_map(node, &map_va, &sphere_va))
+        return n;
+    const CellMap *map = GUEST(const CellMap, map_va);
+    const CellMapSize *size = GUEST(const CellMapSize, map_va);
+    const PlacedSphere s = node_sphere_moved(GUEST(const PlacedSphere, sphere_va), node->world);
+    const float scale = map->cells_per_unit;
+    CellRect r = {
+        cell_integer(floor((double)(((s.x - s.radius) - map->origin_x) * scale))),
+        cell_integer(floor((double)(((s.y - s.radius) - map->origin_y) * scale))),
+        cell_integer(ceil((double)(((s.x + s.radius) - map->origin_x) * scale))),
+        cell_integer(ceil((double)(((s.radius + s.y) - map->origin_y) * scale))),
+    };
+    r = cell_rect_clamp(&r, size);
+    if (cell_span_is(&node->span, &r))
+        return n;
+    n = add_write_range(out, max, n, map_va + (uint32_t)offsetof(CellMap, pool.free_head), 2);
+    return cell_map_place_ranges(out, max, n, map, size, node->span.first, &r);
+}
+
+/* 0x000FDAC0: deliver every message waiting in the global queue, oldest first. Each is taken out of
+ * the queue, and its node given back, before the object it is for (its first word) hears it in slot
+ * +0x10; what that queues in turn is delivered too. */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t deliver; } QueueOwnerVtable;       /* +0x10: (record) */
+_Static_assert(offsetof(QueueOwnerVtable, deliver) == 0x10, "QueueOwnerVtable layout");
+typedef struct { uint32_t value[5]; } QueueRecord;
+
+static void queue_take_first(uint32_t queue_va, QueueRecord *record)
+{
+    List20 *queue = GUEST(List20, queue_va);
+    const uint32_t node_va = queue->next;
+    ListNode20 *node = GUEST(ListNode20, node_va);
+    memcpy(record, node->value, sizeof *record);
+    GUEST(ListNode20, node->prev)->next = node->next;
+    GUEST(ListNode20, node->next)->prev = node->prev;
+    node->next = 0;
+    node->prev = 0;
+    queue->length--;
+    node->next = queue->free_list;
+    queue->free_list = node_va;
+    queue->count--;
+}
+
+static void queue_deliver_all(uint32_t record_va)
+{
+    while (GUEST(const List20, GUEST_U32(QUEUE_VA))->count) {
+        QueueRecord *record = GUEST(QueueRecord, record_va);
+        queue_take_first(GUEST_U32(QUEUE_VA), record);
+        const uint32_t owner = record->value[0];
+        guest_thiscall(GUEST(const QueueOwnerVtable, GUEST_U32(owner))->deliver, owner, 1, &record_va);
+    }
+}
+
+/* no arguments, plain ret; no result. The record is the frame, one saved register below it. */
+void lists_glue_queue_deliver_all(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 24u;
+    queue_deliver_all(entry - 20u);
+    g_esp = entry;
+    guest_return(0);
+}

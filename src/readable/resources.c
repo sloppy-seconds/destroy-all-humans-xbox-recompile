@@ -459,3 +459,363 @@ int resources_touch_ranges(GuestRange *out, int max, int n, uint32_t handle_va)
 }
 
 int resources_writes_touch_current(GuestRange *out, int max) { return resources_touch_ranges(out, max, 0, g_ecx); }
+
+/* ------------------------------------------------- objects made from resources
+ *
+ * The object at *0x00250EF8 turns resources (materials, models, animations...) into the objects
+ * that use them. A resource starts with its type; a table gives the routine that makes an empty
+ * object for each type. A second table remembers what has been made of each resource already, so
+ * that it is made once and counted; a third does the same for objects that are copies. */
+#define RESOURCE_HASH_FIND_VA    0x0010E290u /* thiscall (entry out, key *) */
+#define RESOURCE_HASH_INSERT_VA  0x00110270u /* thiscall (entry out, key *, value) */
+#define RESOURCE_ALLOCATE_VA     0x0006B6F0u /* (bytes) */
+#define RESOURCE_HASH_NOT_FOUND  0xA00FA00Fu
+
+typedef struct { uint32_t words[4]; } MakerTable;
+typedef struct {
+    MakerTable makers;           /* +0x00  type -> routine () */
+    MakerTable made;             /* +0x10  resource -> MadeObject * */
+    MakerTable unknown_0x20;
+    MakerTable copies;           /* +0x30  object -> CopyRecord * */
+} ObjectMaker;
+_Static_assert(offsetof(ObjectMaker, copies) == 0x30, "ObjectMaker layout");
+typedef struct { uint32_t type, name; } MadeFrom;            /* the start of a resource */
+typedef struct { uint32_t vtable, name; } MadeThing;
+typedef struct {
+    uint32_t object;             /* +0x00 */
+    uint32_t resource;           /* +0x04 */
+    uint16_t uses;               /* +0x08 */
+    uint16_t unknown_0x0A;
+} MadeObject;
+_Static_assert(sizeof(MadeObject) == 12, "MadeObject size");
+typedef struct {
+    uint32_t vtable;
+    uint32_t object;             /* +0x04 */
+    uint16_t uses;               /* +0x08 */
+} CopyRecord;
+typedef struct { uint32_t unknown_0x00, load; } MadeThingClass;      /* +0x04  (resource) */
+typedef struct { uint32_t unknown_0x00, copy; } CopyRecordClass;     /* +0x04  (); a new CopyRecord */
+typedef struct { uint32_t unknown_0x00[3], copy; } StateClass;       /* +0x0C  () */
+
+/* The original's scratch: its two argument slots, for keys and what the tables answer. */
+typedef struct { uint32_t first, second; } MakerSlots;
+
+/* 0x000E3430: the object made of a resource, with one more use. *found says whether it was there;
+ * when it was not it is made here, still empty, and the caller has it load the resource. A type
+ * no routine is known for is not tested for (kept), nor is a failed allocation of the record. */
+static uint32_t resource_object_share(uint32_t maker_va, uint32_t resource_va, uint32_t found_va, uint32_t slots_va,
+                                      uint32_t answer_va)
+{
+    const uint32_t made_va = maker_va + (uint32_t)offsetof(ObjectMaker, made), bytes = sizeof(MadeObject);
+    const uint32_t first_va = slots_va, second_va = slots_va + (uint32_t)offsetof(MakerSlots, second);
+    const uint32_t find_made[2] = { answer_va, first_va }, find_maker[2] = { first_va, second_va };
+    MakerSlots *slots = GUEST(MakerSlots, slots_va);
+    uint32_t object, record;
+
+    if (!resource_va)
+        return 0;
+    slots->first = resource_va;
+    guest_thiscall(RESOURCE_HASH_FIND_VA, made_va, 2, find_made);
+    const uint32_t hit = GUEST_U32(answer_va);
+    *GUEST(uint8_t, found_va) = hit != RESOURCE_HASH_NOT_FOUND;
+    if (hit != RESOURCE_HASH_NOT_FOUND) {
+        MadeObject *made = GUEST(MadeObject, GUEST(const KeyValuePair, hit)->value);
+        made->uses++;
+        return made->object;
+    }
+    slots->second = GUEST(const MadeFrom, resource_va)->type;
+    guest_thiscall(RESOURCE_HASH_FIND_VA, maker_va, 2, find_maker);
+    object = guest_thiscall(GUEST(const KeyValuePair, slots->first)->value, 0, 0, NULL);
+    if (!object)
+        return 0;
+    GUEST(MadeThing, object)->name = GUEST(const MadeFrom, resource_va)->name;
+    record = guest_thiscall(RESOURCE_ALLOCATE_VA, 0, 1, &bytes);
+    if (record) {
+        GUEST(MadeObject, record)->resource = resource_va;
+        GUEST(MadeObject, record)->uses = 0;
+        GUEST(MadeObject, record)->object = object;
+    }
+    GUEST(MadeObject, record)->uses++;
+    slots->second = resource_va;
+    const uint32_t insert[3] = { first_va, second_va, record };
+    guest_thiscall(RESOURCE_HASH_INSERT_VA, made_va, 3, insert);
+    return object;
+}
+
+/* thiscall (resource, found out); ret 8; the result is the object. The first answer is a local
+ * under the return address. */
+void resources_glue_object_share(void)
+{
+    const uint32_t entry = g_esp, resource = guest_arg(0), found = guest_arg(1);
+    g_esp = entry - 16u;
+    g_eax = resource_object_share(g_ecx, resource, found, entry + 4u, entry - 4u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x000E3540: an object of its own made of a resource, shared with nobody, and loaded. */
+static uint32_t resource_object_make(uint32_t maker_va, uint32_t resource_va, uint32_t type_slot_va, uint32_t answer_va)
+{
+    const uint32_t find[2] = { answer_va, type_slot_va };
+    uint32_t object;
+
+    if (!resource_va)
+        return 0;
+    GUEST_U32(type_slot_va) = GUEST(const MadeFrom, resource_va)->type;
+    guest_thiscall(RESOURCE_HASH_FIND_VA, maker_va, 2, find);
+    object = guest_thiscall(GUEST(const KeyValuePair, GUEST_U32(answer_va))->value, 0, 0, NULL);
+    if (object) {
+        GUEST(MadeThing, object)->name = GUEST(const MadeFrom, resource_va)->name;
+        guest_thiscall(GUEST(const MadeThingClass, GUEST_U32(object))->load, object, 1, &resource_va);
+    }
+    return object;
+}
+
+/* thiscall (resource); ret 4; the result is the object. It loads itself, whatever that takes:
+ * resources_writes_decline. */
+void resources_glue_object_make(void)
+{
+    const uint32_t entry = g_esp, resource = guest_arg(0);
+    g_esp = entry - 12u;
+    g_eax = resource_object_make(g_ecx, resource, entry + 4u, entry - 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000E3650: a copy of a shared object that one user may change: its record makes the copy's
+ * record, which is remembered under the copy, with one use. That the object is in the table is
+ * not tested (kept). */
+static uint32_t shared_object_copy(uint32_t maker_va, uint32_t object_va, uint32_t key_slot_va, uint32_t answer_va)
+{
+    const uint32_t copies_va = maker_va + (uint32_t)offsetof(ObjectMaker, copies);
+    const uint32_t inserted_va = answer_va + (uint32_t)sizeof(uint32_t);
+    const uint32_t find[2] = { answer_va, key_slot_va };
+    uint32_t record, copy;
+
+    if (!object_va)
+        return 0;
+    guest_thiscall(RESOURCE_HASH_FIND_VA, copies_va, 2, find);
+    record = GUEST(const KeyValuePair, GUEST_U32(answer_va))->value;
+    copy = guest_thiscall(GUEST(const CopyRecordClass, GUEST_U32(record))->copy, record, 0, NULL);
+    GUEST_U32(key_slot_va) = GUEST(const CopyRecord, copy)->object;
+    const uint32_t insert[3] = { inserted_va, key_slot_va, copy };
+    guest_thiscall(RESOURCE_HASH_INSERT_VA, copies_va, 3, insert);
+    GUEST(CopyRecord, copy)->uses++;
+    return GUEST(const CopyRecord, copy)->object;
+}
+
+/* thiscall (object); ret 4; the result is the copy; two locals under the return address. */
+void resources_glue_shared_object_copy(void)
+{
+    const uint32_t entry = g_esp, object = guest_arg(0);
+    g_esp = entry - 16u;
+    g_eax = shared_object_copy(g_ecx, object, entry + 4u, entry - 8u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000E3320: a copy of one drawn object's own state: the state makes it. The maker itself is not
+ * used. */
+static uint32_t object_state_copy(uint32_t state_va)
+{
+    return guest_thiscall(GUEST(const StateClass, GUEST_U32(state_va))->copy, state_va, 0, NULL);
+}
+
+/* thiscall (state); ret 4; the result is the copy. States are of many classes:
+ * resources_writes_decline. */
+void resources_glue_object_state_copy(void)
+{
+    g_eax = object_state_copy(guest_arg(0));
+    guest_return(4);
+}
+
+/* ---- what 0x000E3430 and 0x000E3650 write ---- */
+
+int memory_alloc_run_writes(GuestRange *out, int max, int n, const uint32_t *bytes, int count, uint32_t *made);  /* memory.c */
+int handles_add_use_ranges(GuestRange *out, int max, int n, int16_t handle);                                     /* handles.c */
+
+/* The makers registered by 0x000E1300 and 0x000E9800 whose objects are one block, set up in place and
+ * nothing else. The other two (0x000E01E0, 0x000E0200) also make buffers in the graphics library. */
+typedef struct { uint32_t maker, bytes; } MakerSize;
+static const MakerSize k_maker_sizes[] = {
+    { 0x000E00B0u, 0x5C }, { 0x000E1240u, 0x3C }, { 0x000E0090u, 0x48 }, { 0x000E1290u, 0x30 }, { 0x000E00F0u, 0x8C },
+    { 0x000E0C60u, 0x28 }, { 0x000E12D0u, 0x44 }, { 0x000E00D0u, 0x34 }, { 0x000E0220u, 0x9C }, { 0x000E0CF0u, 0x78 },
+    { 0x000E9590u, 0xF8 }, { 0x000E95B0u, 0x30 }, { 0x000E9530u, 0xFC }, { 0x000E9550u, 0x150 }, { 0x000E96B0u, 0x30 },
+    { 0x000E96F0u, 0x5C }, { 0x000E9570u, 0x64 }, { 0x000E9740u, 0x28 }, { 0x000E95D0u, 0x30 }, { 0x000E97D0u, 0x28 },
+};
+
+static uint32_t maker_bytes(uint32_t maker)
+{
+    for (unsigned i = 0; i < sizeof k_maker_sizes / sizeof k_maker_sizes[0]; i++)
+        if (k_maker_sizes[i].maker == maker)
+            return k_maker_sizes[i].bytes;
+    return 0;
+}
+
+/* The value kept under a key, or 0 when it is not there: what 0x0010E290 finds. */
+enum { PLACE_TAKEN = 0, PLACE_NEVER_USED = 2 };
+typedef struct { uint32_t mask, pairs, is_free, count; } MakerTableParts;     /* is_free: PLACE_... each */
+static uint32_t maker_table_value(uint32_t table_va, uint32_t key)
+{
+    const MakerTableParts *table = GUEST(const MakerTableParts, table_va);
+    uint32_t place = key & table->mask;
+
+    for (int32_t i = 0; i <= (int32_t)table->mask; i++, place = (place + 1u) & table->mask) {
+        const uint32_t state = GUEST(const uint32_t, table->is_free)[place];
+        const KeyValuePair *pair = &GUEST(const KeyValuePair, table->pairs)[place];
+        if (state == PLACE_NEVER_USED)
+            break;
+        if (state == PLACE_TAKEN && pair->key == key)
+            return pair->value;
+    }
+    return 0;
+}
+
+/* a pair put into a table: its count, and the first free place from the key's own */
+static int maker_insert_ranges(GuestRange *out, int max, int n, uint32_t table_va, uint32_t key)
+{
+    const MakerTableParts *table = GUEST(const MakerTableParts, table_va);
+    uint32_t place = key & table->mask;
+
+    if (n < 0)
+        return -1;
+    while (!GUEST(const uint32_t, table->is_free)[place])
+        place = (place + 1u) & table->mask;
+    n = add_write_range(out, max, n, table_va + (uint32_t)offsetof(MakerTableParts, count), sizeof(uint32_t));
+    n = add_write_range(out, max, n, table->is_free + place * (uint32_t)sizeof(uint32_t), sizeof(uint32_t));
+    return add_write_range(out, max, n, table->pairs + place * (uint32_t)sizeof(KeyValuePair), sizeof(KeyValuePair));
+}
+
+/* The two arguments and the answer; then a use more of what is there already, or the object, its
+ * record and the table. -1 for the two makers left out above. */
+int resources_writes_object_share(GuestRange *out, int max)
+{
+    const uint32_t made_va = g_ecx + (uint32_t)offsetof(ObjectMaker, made), resource = guest_arg(0);
+    uint32_t bytes[2] = { 0, sizeof(MadeObject) }, made[2];
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(MakerSlots));
+
+    if (!resource)
+        return n;
+    n = add_write_range(out, max, n, guest_arg(1), sizeof(uint8_t));
+    if (maker_table_value(made_va, resource))
+        return add_write_range(out, max, n, maker_table_value(made_va, resource) + (uint32_t)offsetof(MadeObject, uses),
+                               sizeof(uint16_t));
+    bytes[0] = maker_bytes(maker_table_value(g_ecx, GUEST(const MadeFrom, resource)->type));
+    if (!bytes[0])
+        return -1;
+    n = memory_alloc_run_writes(out, max, n, bytes, 2, made);
+    return maker_insert_ranges(out, max, n, made_va, resource);
+}
+
+/* The argument, and for a render state's record (the only class of these seen): a new record and
+ * state, a use more of each of the state's four handles, and the table, under the new state. */
+#define STATE_RECORD_CLASS   0x002347A0u
+#define RENDER_STATE_BYTES   0x8Cu
+#define RENDER_STATE_HANDLES 4
+typedef struct { uint8_t unknown_0x00[0x6C]; int32_t handles[RENDER_STATE_HANDLES]; } HandledState;     /* +0x6C */
+_Static_assert(offsetof(HandledState, handles) == 0x6C, "HandledState layout");
+
+int resources_writes_shared_object_copy(GuestRange *out, int max)
+{
+    const uint32_t copies_va = g_ecx + (uint32_t)offsetof(ObjectMaker, copies), object = guest_arg(0);
+    const uint32_t bytes[2] = { sizeof(MadeObject), RENDER_STATE_BYTES };
+    uint32_t made[2];
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+
+    if (!object)
+        return n;
+    const uint32_t record = maker_table_value(copies_va, object);
+    if (!record || GUEST_U32(record) != STATE_RECORD_CLASS)
+        return -1;
+    n = memory_alloc_run_writes(out, max, n, bytes, 2, made);
+    for (int i = 0; i < RENDER_STATE_HANDLES && n >= 0; i++)
+        n = handles_add_use_ranges(out, max, n,
+                                   (int16_t)GUEST(const HandledState, GUEST(const CopyRecord, record)->object)->handles[i]);
+    return maker_insert_ranges(out, max, n, copies_va, made[1]);
+}
+
+/* 0x000DB1A0 (slot +0x14 of the vtables 0x0022B510 and 0x00233B18): the data of the resource with this type
+ * and name for a waiter: its address, or 0 when there is none or it has to be read first (resource_touch). */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t find_handle; } HandleFinderVtable;      /* +0x18  (type, name) */
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0x4A24]; uint32_t level; } TouchManager;      /* +0x4A28 */
+typedef struct { uint8_t unknown_0x00[0x4B4]; uint32_t cache; } TouchLevel;                   /* +0x4B4 */
+_Static_assert(offsetof(HandleFinderVtable, find_handle) == 0x18, "HandleFinderVtable layout");
+_Static_assert(offsetof(TouchManager, level) == 0x4A28, "TouchManager layout");
+_Static_assert(offsetof(TouchLevel, cache) == 0x4B4, "TouchLevel layout");
+
+static uint32_t resource_data_for(uint32_t manager_va, uint32_t type, uint32_t name, uint32_t waiter)
+{
+    const TouchManager *manager = GUEST(const TouchManager, manager_va);
+    const uint32_t wanted[2] = { type, name };
+    const uint32_t handle = guest_thiscall(GUEST(const HandleFinderVtable, manager->vtable)->find_handle, manager_va, 2, wanted);
+    if (!handle)
+        return 0;
+    const uint32_t args[2] = { handle, waiter };
+    return guest_thiscall(RESOURCE_TOUCH_VA, GUEST(const TouchLevel, manager->level)->cache, 2, args);
+}
+
+/* thiscall (type, name, waiter or 0); ret 0xC; one saved register */
+void resources_glue_data_for(void)
+{
+    const uint32_t entry = g_esp, type = guest_arg(0), name = guest_arg(1), waiter = guest_arg(2);
+    g_esp = entry - 4u;
+    g_eax = resource_data_for(g_ecx, type, name, waiter);
+    g_esp = entry;
+    guest_return(12);
+}
+
+/* 0x000DCDE0 (the only slot of the vtable 0x00233BBC, an interface at +0x08 of a resource file): a read has
+ * ended. A block's read goes to the cache's own routine; one of the file's header parts, marked by a bit of
+ * the last argument, to the routine for the state the file is in, or straight to the state after it. */
+#define FILE_READ_OF_HEADER   0x08000000u
+#define FILE_FROM_READER      8u                 /* the interface's place in the file */
+#define FILE_READ_BLOCK_VA    0x000DE690u        /* all five: thiscall (the four arguments) */
+#define FILE_READ_STATE_3_VA  0x000DC050u
+#define FILE_READ_STATE_7_VA  0x000DC970u
+#define FILE_READ_STATE_8_VA  0x000DC090u
+#define FILE_READ_STATE_12_VA 0x000DC0C0u
+enum { FILE_STATE_10 = 0x0A, FILE_STATE_17 = 0x11, FILE_STATE_FAILED = 0x15 };
+typedef struct {
+    uint32_t vtable;
+    uint32_t unknown_0x04;
+    uint32_t state;              /* +0x08 */
+    uint8_t  unknown_0x0C[0x4A0];
+    uint32_t cache;              /* +0x4AC */
+} FileReader;
+typedef struct { uint32_t unknown_0x00[2]; int32_t result; uint32_t what; } FileReadEnd;      /* what the reader is told */
+_Static_assert(offsetof(FileReader, state) == 0x08, "FileReader layout");
+_Static_assert(offsetof(FileReader, cache) == 0x4AC, "FileReader layout");
+
+static uint32_t file_header_read_routine(uint32_t state)
+{
+    switch (state) {
+    case 3:  return FILE_READ_STATE_3_VA;
+    case 7:  return FILE_READ_STATE_7_VA;
+    case 8:  return FILE_READ_STATE_8_VA;
+    case 12: return FILE_READ_STATE_12_VA;
+    default: return 0;
+    }
+}
+
+static void file_read_ended(uint32_t reader_va, const FileReadEnd *end)
+{
+    FileReader *reader = GUEST(FileReader, reader_va);
+    const uint32_t args[4] = { end->unknown_0x00[0], end->unknown_0x00[1], (uint32_t)end->result, end->what };
+    if (!(end->what & FILE_READ_OF_HEADER)) {
+        guest_thiscall(FILE_READ_BLOCK_VA, reader->cache, 4, args);
+        return;
+    }
+    const uint32_t routine = file_header_read_routine(reader->state);
+    if (routine)
+        guest_thiscall(routine, reader_va - FILE_FROM_READER, 4, args);
+    else if (reader->state == FILE_STATE_17)
+        reader->state = end->result >= 0 ? FILE_STATE_10 : FILE_STATE_FAILED;
+}
+
+/* thiscall, four arguments; tail jumps whose targets pop them: ret 0x10; no result: eax is left from the
+ * test or by the routine called. The last argument's slot is written back as it was. */
+void resources_glue_file_read_ended(void)
+{
+    file_read_ended(g_ecx, GUEST(const FileReadEnd, g_esp + 4u));
+    guest_return((uint32_t)sizeof(FileReadEnd));
+}

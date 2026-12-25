@@ -842,3 +842,182 @@ int handles_writes_handle_release_use(GuestRange *out, int max)
 {
     return handle_release_use_ranges(out, max, (int16_t)(g_ecx & 0xFFFFu));
 }
+
+/* ---- a render state shared by count ---- */
+
+#define STATE_RECORD_VTABLE      0x002347A0u
+#define STATE_COPY_VTABLE        0x002347C0u
+#define STATE_RECORD_BASE_VTABLE 0x002347B8u
+#define STATE_ALLOCATE_VA        0x0006B6F0u /* (bytes) */
+#define STATE_COPY_VA            0x000E5F30u /* thiscall (from) */
+#define STATE_HANDLE_RELEASE_VA  0x000E6430u /* registers: handle */
+int memory_alloc_16_object_writes(GuestRange *out, int max, int n, uint32_t size);  /* memory.c */
+int memory_free_writes(GuestRange *out, int max, int n, uint32_t block);
+
+typedef struct {
+    uint32_t vtable;
+    uint32_t state;              /* +0x04  OwnedState * */
+    uint16_t uses;               /* +0x08 */
+    uint16_t owned;              /* +0x0A  the state is this record's to free */
+} StateRecord;
+typedef struct {
+    SharedState shared;
+    uint32_t    unknown_0x80;
+    uint32_t    unknown_0x84;    /* +0x84  copied with the rest */
+    uint16_t    number;          /* +0x88  none yet: 0xFFFF */
+    uint16_t    unknown_0x8A;
+} OwnedState;
+_Static_assert(offsetof(OwnedState, unknown_0x84) == 0x84, "OwnedState layout");
+_Static_assert(sizeof(OwnedState) == 0x8C, "OwnedState size");
+
+/* 0x000E5B70: construct the record of a render state of its own: a copy of another record's, with no
+ * use yet. No memory leaves it without one. */
+static void state_record_copy_construct(uint32_t record_va, uint32_t from_va)
+{
+    const uint32_t bytes = sizeof(OwnedState);
+    StateRecord *record = GUEST(StateRecord, record_va);
+    uint32_t state_va;
+
+    record->uses = 0;
+    record->owned = 1;
+    record->vtable = STATE_RECORD_VTABLE;
+    state_va = guest_thiscall(STATE_ALLOCATE_VA, 0, 1, &bytes);
+    if (state_va) {
+        const uint32_t from_state = GUEST(const StateRecord, from_va)->state;
+        guest_thiscall(STATE_COPY_VA, state_va, 1, &from_state);
+        GUEST(OwnedState, state_va)->number = 0xFFFFu;
+        GUEST(OwnedState, state_va)->unknown_0x84 = GUEST(const OwnedState, from_state)->unknown_0x84;
+    }
+    record->state = state_va;
+}
+
+/* thiscall (from: a record); ret 4; the result is the record */
+void handles_glue_state_record_copy_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, from = guest_arg(0);
+    g_esp = entry - 12u;
+    state_record_copy_construct(self, from);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* the record, the state allocated, and a use more of each of its handles */
+int handles_writes_state_record_copy_construct(GuestRange *out, int max)
+{
+    const SharedState *from = GUEST(const SharedState, GUEST(const StateRecord, guest_arg(0))->state);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(StateRecord));
+    n = memory_alloc_16_object_writes(out, max, n, sizeof(OwnedState));
+    for (int i = 0; i < STATE_HANDLES && n >= 0; i++)
+        n = handles_add_use_ranges(out, max, n, (int16_t)from->handles[i]);
+    return n;
+}
+
+/* 0x000E60E0: destroy such a record: a use less of each of the state's handles, whose slot takes what
+ * the release answers, and the state freed if it is the record's own. */
+static void state_record_destroy(uint32_t record_va)
+{
+    StateRecord *record = GUEST(StateRecord, record_va);
+    SharedState *state = GUEST(SharedState, record->state);
+
+    record->vtable = STATE_COPY_VTABLE;
+    for (int i = 0; i < STATE_HANDLES; i++)
+        state->handles[i] = (int32_t)guest_thiscall(STATE_HANDLE_RELEASE_VA, (uint32_t)state->handles[i] & 0xFFFFu, 0, NULL);
+    record->vtable = STATE_RECORD_BASE_VTABLE;
+    if (record->owned) {
+        const uint32_t owned = record->state;
+        guest_thiscall(HANDLE_FREE_VA, 0, 1, &owned);
+    }
+}
+
+/* thiscall; plain ret; its one caller (0x000E5BE0) uses no result */
+void handles_glue_state_record_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    state_record_destroy(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* What giving up one use of each of the state's handles writes: as handle_release_use_ranges, but the
+ * same handle may be there twice, and each last use pushes the next free number. -1 where that has
+ * it: a last use that stops a stream or frees a buffer. */
+static int state_handles_release_ranges(GuestRange *out, int max, int n, const SharedState *state)
+{
+    const uint32_t free_count = GUEST_U32(HANDLE_FREE_COUNT_VA);
+    uint32_t pushed = 0;
+
+    for (int i = 0; i < STATE_HANDLES; i++) {
+        const int32_t handle = (int16_t)state->handles[i];
+        const uint32_t entry = HANDLE_TABLE_VA + (uint32_t)(handle & ~0x4000) * (uint32_t)sizeof(HandleEntry);
+        uint32_t before = 0;
+        if (handle < 0)
+            continue;
+        for (int j = 0; j < i; j++)
+            before += (int16_t)state->handles[j] >= 0
+                && (((int16_t)state->handles[j] ^ handle) & ~0x4000) == 0;
+        n = add_write_range(out, max, n, entry, sizeof(HandleEntry));
+        if (GUEST_U32(entry) != before + 1u)
+            continue;
+        if (!((uint32_t)handle & HANDLE_ISSUED)) {
+            if (GUEST_U32(entry + 8u) != 0)
+                return -1;
+            n = add_write_range(out, max, n, GUEST_U32(entry + 4u) + 0x14u, sizeof(uint16_t));
+        }
+        n = add_write_range(out, max, n, HANDLE_FREE_STACK_VA + (free_count + pushed++) * 2u, sizeof(uint16_t));
+    }
+    return pushed ? add_write_range(out, max, n, HANDLE_FREE_COUNT_VA, sizeof(uint32_t)) : n;
+}
+
+int handles_writes_state_record_destroy(GuestRange *out, int max)
+{
+    const StateRecord *record = GUEST(const StateRecord, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+    n = add_write_range(out, max, n, record->state + (uint32_t)offsetof(SharedState, handles),
+                        STATE_HANDLES * (uint32_t)sizeof(int32_t));
+    n = state_handles_release_ranges(out, max, n, GUEST(const SharedState, record->state));
+    return record->owned ? memory_free_writes(out, max, n, record->state) : n;
+}
+
+/* 0x000CE9A0: while the owner's entries still hold handles, put in place of each the object it stands for,
+ * and give up the use of the handle (0x000E6430 answers with the object; a handle that is none, or one
+ * issued elsewhere, gives 0). Done once: the byte at +0x4C says so. */
+typedef struct { uint32_t unknown_0x00; uint32_t handle_or_object; } HeldEntry;                /* +0x04 */
+typedef struct {
+    uint8_t  unknown_0x00[0x44];
+    uint32_t entries;            /* +0x44  HeldEntry[] */
+    int32_t  count;              /* +0x48 */
+    uint8_t  hold_handles;       /* +0x4C */
+} HeldEntryOwner;
+_Static_assert(offsetof(HeldEntryOwner, entries) == 0x44, "HeldEntryOwner layout");
+_Static_assert(offsetof(HeldEntryOwner, hold_handles) == 0x4C, "HeldEntryOwner layout");
+
+/* `passing`: what goes along above the 16 bits of a handle, which the release does not read */
+static void held_entries_resolve(HeldEntryOwner *owner, uint32_t passing)
+{
+    if (!owner->hold_handles)
+        return;
+    for (int32_t i = 0; i < owner->count; i++) {
+        HeldEntry *entry = &GUEST(HeldEntry, owner->entries)[i];
+        const uint32_t handle = (passing & ~0xFFFFu) | (entry->handle_or_object & 0xFFFFu);
+        entry->handle_or_object = guest_thiscall(HANDLE_SUB_USE_VA, handle, 0, NULL);
+    }
+    owner->hold_handles = 0;
+}
+
+/* thiscall; plain ret; three saved registers; no caller reads a result. The handle is put into the low half
+ * of a register that held the owner's address; a release that frees something leaves another upper half
+ * there for the next call, which is not reproduced. */
+void handles_glue_held_entries_resolve(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x0Cu;
+    held_entries_resolve(GUEST(HeldEntryOwner, g_ecx), g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* Several handles may reach their last use in one call, and one that owns a buffer or a stream gives it
+ * back: checked with DAH_READABLE=trace. */
+int handles_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }

@@ -4102,6 +4102,32 @@ int objects_writes_slot_object_setup(GuestRange *out, int max)
     return n;
 }
 
+/* What 0x000D3D70 writes at most, whichever of these requests (guest addresses) it is handed, from
+ * n on. Of a request only the pool it asks for matters, and whether the held object is let go; both
+ * are declared. */
+int objects_slot_setup_ranges(GuestRange *out, int max, int n, uint32_t setup_va, const uint32_t *requests, uint32_t count);
+int objects_slot_setup_ranges(GuestRange *out, int max, int n, uint32_t setup_va, const uint32_t *requests, uint32_t count)
+{
+    const SlotSetup *setup = GUEST(const SlotSetup, setup_va);
+    bool seen[2] = { false, false };
+
+    n = add_write_range(out, max, n, setup_va + (uint32_t)offsetof(SlotSetup, object), sizeof(uint32_t));
+    n = add_write_range(out, max, n, setup_va + (uint32_t)offsetof(SlotSetup, request), 4u * sizeof(uint32_t));
+    n = add_write_range(out, max, n, setup_va + (uint32_t)offsetof(SlotSetup, flags), sizeof(uint8_t));
+    if (!(setup->flags & 2u))
+        return n;
+    if (setup->object)
+        n = add_write_range(out, max, n, setup->object + (uint32_t)offsetof(SetupObjectHead, at_0x04),
+                            (uint32_t)(sizeof(SetupObjectTail) - offsetof(SetupObjectHead, at_0x04)));
+    for (uint32_t i = 0; i < count; i++) {
+        const bool flagged = (GUEST(const PoolRequest, requests[i])->flags >> 1) & 1;
+        if (!seen[flagged])
+            n = object_pool_construct_ranges(out, max, n, GUEST_U32(OBJECT_POOL_GLOBAL_VA), requests[i]);
+        seen[flagged] = true;
+    }
+    return n;
+}
+
 /* 0x0007B9C0: when the global byte at 0x258B48 is set, mark the tree node at
  * +0x10 with the child-changed mask (0x000E27D0) and hand the object to the
  * holder stored at +0x304C of the object the global at 0x286768 points at
@@ -7385,4 +7411,1506 @@ void objects_glue_behaviour_actor_description(void)   /* thiscall, a tail jump, 
 {
     g_eax = behaviour_actor_description(GUEST(const ActorBehaviour, g_ecx));
     guest_return(0);
+}
+
+/* 0x0011D060: the end of an effect's frame: unless its kind says to leave it alone, start
+ * what was put off (slot +0x20), or else, when it has nothing at +0x28, its slot +0x14; then bring
+ * the scene nodes of all its parts up to date. What is walked is kept in the effect itself, so a
+ * part may be taken out on the way. (The names of the two slots are guesses.) */
+#define EFFECT_PART_UPDATE_VA 0x0011F020u    /* thiscall () */
+enum { EFFECT_LEFT_ALONE = 0x80000 };
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t flags; } EffectKind;                   /* +0x0C */
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t unknown_0x04;
+    uint32_t kind;               /* +0x08  EffectKind * */
+    uint8_t  unknown_0x0C[0x10];
+    uint32_t parts, walking;     /* +0x1C  EffectPart * */
+    uint8_t  unknown_0x24[4];
+    uint32_t unknown_0x28;       /* +0x28 */
+    uint8_t  unknown_0x2C[0x14];
+    uint8_t  put_off;            /* +0x40 */
+} SteppedEffect;
+_Static_assert(offsetof(SteppedEffect, parts) == 0x1C, "SteppedEffect layout");
+_Static_assert(offsetof(SteppedEffect, unknown_0x28) == 0x28, "SteppedEffect layout");
+_Static_assert(offsetof(SteppedEffect, put_off) == 0x40, "SteppedEffect layout");
+typedef struct { uint32_t object, next; } EffectPart;
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t with_nothing;       /* +0x14  () */
+    uint8_t  unknown_0x18[8];
+    uint32_t start_put_off;      /* +0x20  () */
+} SteppedEffectClass;
+_Static_assert(offsetof(SteppedEffectClass, start_put_off) == 0x20, "SteppedEffectClass layout");
+
+static void effect_parts_update(uint32_t effect_va)
+{
+    SteppedEffect *effect = GUEST(SteppedEffect, effect_va);
+
+    if (!(GUEST(const EffectKind, effect->kind)->flags & EFFECT_LEFT_ALONE)) {
+        if (effect->put_off) {
+            guest_thiscall(GUEST(const SteppedEffectClass, effect->vtable)->start_put_off, effect_va, 0, NULL);
+            effect->put_off = 0;
+        } else if (!effect->unknown_0x28) {
+            guest_thiscall(GUEST(const SteppedEffectClass, effect->vtable)->with_nothing, effect_va, 0, NULL);
+        }
+    }
+    for (effect->walking = effect->parts; effect->walking; effect->walking = GUEST(const EffectPart, effect->walking)->next) {
+        const uint32_t object = GUEST(const EffectPart, effect->walking)->object;
+        if (object)
+            guest_thiscall(EFFECT_PART_UPDATE_VA, object, 0, NULL);
+    }
+}
+
+/* thiscall, no arguments; plain ret; its one caller (0x0011B0C9) uses no result. The slots and the
+ * nodes' own updates write what they write: objects_writes_decline. */
+void objects_glue_effect_parts_update(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    effect_parts_update(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0010C0F0: go through the effects attached to an object (AttachedNode, above) and have those that are
+ * there make one more call of the object they hold (0x001047D0). An entry whose word at +0x50 is negative
+ * is passed over unless it hangs on a bone. */
+#define HANDLE_CALL_11BE20_VA 0x001047D0u        /* thiscall (handle), () */
+typedef struct { uint32_t next; } AttachedHead;  /* the list's own node: the walk ends there */
+typedef struct { uint32_t unknown_0x00; AttachedHead head; } AttachedItemsOwner;                  /* +0x04 */
+typedef struct { uint8_t unknown_0x00[0x50]; int32_t order; } AttachedItemTail;               /* +0x50 */
+_Static_assert(offsetof(AttachedItemTail, order) == 0x50, "AttachedItemTail layout");
+
+static void attached_item_call(uint32_t item_va)
+{
+    const uint32_t handle = item_va + (uint32_t)offsetof(AttachedItem, object), mask = ATTACHED_NOT_THERE;
+    if (guest_thiscall(HANDLE_INHERITED_FLAGS_VA, handle, 1, &mask) == ATTACHED_NOT_THERE)
+        return;
+    if (GUEST(const AttachedItemTail, item_va)->order >= 0 || GUEST(const AttachedItem, item_va)->bone)
+        guest_thiscall(HANDLE_CALL_11BE20_VA, handle, 0, NULL);
+}
+
+static void attached_items_call(uint32_t holder_va)
+{
+    const uint32_t head = holder_va + (uint32_t)offsetof(AttachedItemsOwner, head);
+    for (uint32_t node = GUEST_U32(head); node != head; node = GUEST(const AttachedNode, node)->next)
+        attached_item_call(GUEST(const AttachedNode, node)->item);
+}
+
+/* thiscall; plain ret; four saved registers when the list is not empty; the caller reads no result */
+void objects_glue_attached_items_call(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x10u;
+    attached_items_call(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000D2E50: a checked cast to a resource manager: the object itself if its first virtual method, asked
+ * with the id the manager classes accept, says yes; else 0. */
+#define KIND_RESOURCE_MANAGER 0xE60EE861u
+typedef struct { uint32_t is_kind; } ManagerKindVtable;                                       /* +0x00: (id) -> bool */
+
+static uint32_t as_resource_manager(uint32_t object)
+{
+    const uint32_t kind = KIND_RESOURCE_MANAGER;
+    if (!object)
+        return 0;
+    return (uint8_t)guest_thiscall(GUEST(const ManagerKindVtable, GUEST_U32(object))->is_kind, object, 1, &kind) ? object : 0;
+}
+
+/* thiscall, plain ret, one saved register */
+void objects_glue_as_resource_manager(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = as_resource_manager(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000D2480: a sound's voice is gone: forget it, and once none of the three voices is left tell the
+ * object (its method at +0x04). */
+#define NO_VOICE 0xFFFFFFFFu
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0x54]; uint32_t voice[3]; } ThreeVoices;       /* +0x58 */
+typedef struct { uint32_t unknown_0x00, all_gone; } ThreeVoicesVtable;                        /* +0x04: () */
+_Static_assert(offsetof(ThreeVoices, voice) == 0x58, "ThreeVoices layout");
+
+static void voice_forget(uint32_t self, uint32_t gone)
+{
+    ThreeVoices *v = GUEST(ThreeVoices, self);
+    int left = 0;
+    for (int i = 0; i < 3; i++) {
+        if (v->voice[i] == gone)
+            v->voice[i] = NO_VOICE;
+        if (v->voice[i] != NO_VOICE)
+            left++;
+    }
+    if (left == 0)
+        guest_thiscall(GUEST(const ThreeVoicesVtable, v->vtable)->all_gone, self, 0, NULL);
+}
+
+/* thiscall (voice); ret 4; the two saved registers are off the stack again at the call; no result */
+void objects_glue_voice_forget(void)
+{
+    voice_forget(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x000D2410 (slot +0x04 of the vtable 0x00233428): this class's own copy of a routine of its base, which
+ * tells the object's owner and gives it back to the pool (0x000CFE20, not readable yet). */
+#define SOUND_OBJECT_FINISH_VA 0x000CFE20u       /* thiscall () */
+static void sound_object_finish(uint32_t self) { guest_thiscall(SOUND_OBJECT_FINISH_VA, self, 0, NULL); }
+
+void objects_glue_sound_object_finish(void)      /* thiscall, a tail jump, plain ret; no result */
+{
+    sound_object_finish(g_ecx);
+    guest_return(0);
+}
+
+/* 0x000DB450 (the routine 0x000DB5E0 puts at +0x1C of the resource manager, called there by
+ * kept_routine_call): the manager's step while it changes what is loaded. In the change (flag 2) it is
+ * announced once (flag 4) and the database told; when the manager says it is through, that is announced,
+ * both flags fall and the routine kept at +0x20 runs, once. Outside a change the database is stepped, and
+ * whoever waits at +0x18 is handed the time step. */
+#define DATABASE_FLAG_VA    0x000DB940u          /* thiscall () */
+#define DATABASE_BUSY_VA    0x000DBA30u          /* thiscall () */
+#define DATABASE_STEP_VA    0x000DB9C0u          /* thiscall () */
+#define CHANGE_STARTED      0xA4FF6B0Cu
+#define CHANGE_DONE         0x4BED1273u
+enum { MANAGER_CHANGING = 2, MANAGER_ANNOUNCED = 4 };
+typedef struct {
+    uint32_t vtable;             /* +0x0000  StepManagerVtable * */
+    uint8_t  unknown_0x0004[0x14];
+    uint32_t waiting;            /* +0x0018  0 when there is none */
+    uint32_t unknown_0x001C;
+    uint32_t when_done;          /* +0x0020  thiscall (), or 0 */
+    uint8_t  unknown_0x0024[0x4A28 - 0x24];
+    uint32_t database;           /* +0x4A28  StepDatabase *, or 0 */
+    uint32_t unknown_0x4A2C;
+    uint32_t flags;              /* +0x4A30 */
+} StepManager;
+typedef struct {
+    uint8_t  unknown_0x00[0x38];
+    uint32_t announce;           /* +0x38  (message, 0) */
+    uint8_t  unknown_0x3C[0x24];
+    uint32_t is_through;         /* +0x60  () -> bool */
+} StepManagerVtable;
+typedef struct { uint8_t unknown_0x000[0x4B4]; uint32_t cache; } StepDatabase;                /* +0x4B4 */
+typedef struct { uint8_t unknown_0x00[0xA4]; int32_t wanted; } StepDatabaseCache;             /* +0xA4 */
+typedef struct { uint32_t unknown_0x00, step; } StepWaitingVtable;                            /* +0x04: (dt) */
+_Static_assert(offsetof(StepManager, when_done) == 0x20, "StepManager layout");
+_Static_assert(offsetof(StepManager, database) == 0x4A28, "StepManager layout");
+_Static_assert(offsetof(StepManager, flags) == 0x4A30, "StepManager layout");
+_Static_assert(offsetof(StepManagerVtable, is_through) == 0x60, "StepManagerVtable layout");
+_Static_assert(offsetof(StepDatabase, cache) == 0x4B4, "StepDatabase layout");
+_Static_assert(offsetof(StepDatabaseCache, wanted) == 0xA4, "StepDatabaseCache layout");
+
+static void manager_announce(uint32_t self, uint32_t message)
+{
+    const uint32_t args[2] = { message, 0 };
+    guest_thiscall(GUEST(const StepManagerVtable, GUEST(const StepManager, self)->vtable)->announce, self, 2, args);
+}
+
+static void manager_change_step(uint32_t self)
+{
+    StepManager *m = GUEST(StepManager, self);
+    if (!(m->flags & MANAGER_ANNOUNCED)) {
+        m->flags |= MANAGER_ANNOUNCED;
+        manager_announce(self, CHANGE_STARTED);
+    }
+    if (m->database)
+        guest_thiscall(DATABASE_FLAG_VA, m->database, 0, NULL);
+    if (!(uint8_t)guest_thiscall(GUEST(const StepManagerVtable, m->vtable)->is_through, self, 0, NULL))
+        return;
+    manager_announce(self, CHANGE_DONE);
+    const uint32_t when_done = m->when_done;
+    m->flags &= ~(uint32_t)(MANAGER_CHANGING | MANAGER_ANNOUNCED);
+    if (when_done) {
+        guest_thiscall(when_done, self, 0, NULL);
+        m->when_done = 0;
+    }
+}
+
+static void manager_database_step(const StepManager *m)
+{
+    const uint32_t database = m->database;
+    if (!database)
+        return;
+    if (GUEST(const StepDatabaseCache, GUEST(const StepDatabase, database)->cache)->wanted > 0)
+        guest_thiscall(DATABASE_BUSY_VA, database, 0, NULL);
+    guest_thiscall(DATABASE_STEP_VA, m->database, 0, NULL);
+}
+
+static void manager_waiting_step(const StepManager *m, uint32_t dt_bits)
+{
+    const uint32_t waiting = m->waiting;
+    if (waiting)
+        guest_thiscall(GUEST(const StepWaitingVtable, GUEST_U32(waiting))->step, waiting, 1, &dt_bits);
+}
+
+/* thiscall (dt); ret 4; one saved register, off the stack again for the last call, a tail jump that pops
+ * the argument; no result (kept_routine_call's caller reads none) */
+void objects_glue_manager_step(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, dt = guest_arg(0);
+    const bool changing = (GUEST(const StepManager, self)->flags & MANAGER_CHANGING) != 0;
+    g_esp = entry - 4u;
+    if (changing)
+        manager_change_step(self);
+    else
+        manager_database_step(GUEST(const StepManager, self));
+    g_esp = entry;
+    if (!changing)
+        manager_waiting_step(GUEST(const StepManager, self), dt);
+    guest_return(4);
+}
+
+/* 0x000DAA50, 0x000DAA70: the two routines the game's lua_dofile (0x00192B90) reads its files with
+ * (0x000DAA90 hands their addresses to 0x00138D40): open a file by name, through the resource manager's
+ * methods at +0x48 and +0x4C, and close it. The second method does nothing in either manager class. */
+#define LUA_MANAGER_HOLDER_VA 0x00250B6Cu
+#define FILE_CLOSE_NOTHING_VA    0x000C7E80u
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t manager; } LuaManagerHolder;         /* +0x24 */
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t open_file, close_file; } LuaFileVtable;  /* +0x48, +0x4C */
+_Static_assert(offsetof(LuaManagerHolder, manager) == 0x24, "LuaManagerHolder layout");
+_Static_assert(offsetof(LuaFileVtable, close_file) == 0x4C, "LuaFileVtable layout");
+
+static uint32_t lua_file_manager(void) { return GUEST(const LuaManagerHolder, GUEST_U32(LUA_MANAGER_HOLDER_VA))->manager; }
+
+/* the file's contents; its length goes to `length_out` */
+static uint32_t lua_file_open(uint32_t name, uint32_t length_out)
+{
+    const uint32_t manager = lua_file_manager(), args[2] = { name, length_out };
+    return guest_thiscall(GUEST(const LuaFileVtable, GUEST_U32(manager))->open_file, manager, 2, args);
+}
+
+static uint32_t lua_file_close(uint32_t contents)
+{
+    const uint32_t manager = lua_file_manager();
+    return guest_thiscall(GUEST(const LuaFileVtable, GUEST_U32(manager))->close_file, manager, 1, &contents);
+}
+
+/* registers: ecx = the name, edx = where the length goes; one saved register; plain ret */
+void objects_glue_lua_file_open(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = lua_file_open(g_ecx, g_edx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* register: ecx = the contents; plain ret. eax: the manager's address, which the empty method leaves. */
+void objects_glue_lua_file_close(void)
+{
+    g_eax = lua_file_manager();
+    g_eax = lua_file_close(g_ecx);
+    guest_return(0);
+}
+
+int objects_writes_lua_file_close(GuestRange *out, int max)
+{
+    (void)out; (void)max;
+    return GUEST(const LuaFileVtable, GUEST_U32(lua_file_manager()))->close_file == FILE_CLOSE_NOTHING_VA ? 0 : -1;
+}
+
+/* 0x00108260: make the physics body of a prop whose model has a shape of kind 12, directly or inside one of
+ * kind 7: with `second` from the shape's second description, else from its first. The body is put where the
+ * prop's node is and into the world. Returns it, or 0 when the model has no such shape. */
+#define PROP_BODY_BYTES        0xC8u
+#define PROP_BODY_ALLOC_VA     0x0006B6F0u       /* cdecl (bytes) */
+#define PROP_BODY_CONSTRUCT_VA 0x001363C0u       /* thiscall, seven arguments (construct_2380c0) */
+#define PROP_BODY_OWNER_VA     0x00107960u       /* thiscall () */
+#define PROP_BODY_LAYER        0x9805A0A6u
+#define PROP_BODY_ONE          0x3F800000u       /* 1.0f */
+enum { SHAPE_KIND_WRAPPER = 7, SHAPE_KIND_BODY = 12, PROP_BODY_MODE = 2 };
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t kind;               /* +0x10 */
+    uint8_t  unknown_0x14[0x0C];
+    uint32_t first;              /* +0x20  of a wrapper, the shape inside; else a ShapedBodyDescription * */
+    uint8_t  unknown_0x24[8];
+    uint32_t second;             /* +0x2C  ShapedBodyDescription * */
+} BodyShapeRecord;
+typedef struct {
+    uint32_t value_0x00;         /* +0x00 */
+    uint16_t value_0x04;         /* +0x04 */
+    uint16_t unknown_0x06;
+    uint32_t value_0x08[3];      /* +0x08 */
+    uint32_t unknown_0x14;
+    uint32_t value_0x18[2];      /* +0x18 */
+    uint32_t value_0x20;         /* +0x20  handed to the body when it is created */
+} ShapedBodyDescription;
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t shape;              /* +0x18  BodyShapeRecord *, or 0 */
+    uint8_t  unknown_0x1C[4];
+    Vec3     position;           /* +0x20 */
+    uint8_t  unknown_0x2C[0x14];
+    Orientation4 orientation;    /* +0x40 */
+} ShapedBodyNode;
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0xC0]; uint32_t owner; } ShapedBody;     /* +0xC4 */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t set_position;       /* +0x18  (position) */
+    uint8_t  unknown_0x1C[0x10];
+    uint32_t set_orientation;    /* +0x2C  (orientation) */
+    uint8_t  unknown_0x30[0x1C];
+    uint32_t set_in_world;       /* +0x4C  (yes, 0) */
+    uint8_t  unknown_0x50[0x48];
+    uint32_t create;             /* +0x98  (mode, layer, x, 1.0, 0) */
+} ShapedBodyVtable;
+_Static_assert(offsetof(BodyShapeRecord, second) == 0x2C, "BodyShapeRecord layout");
+_Static_assert(offsetof(ShapedBodyDescription, value_0x20) == 0x20, "ShapedBodyDescription layout");
+_Static_assert(offsetof(ShapedBodyNode, position) == 0x20, "ShapedBodyNode layout");
+_Static_assert(offsetof(ShapedBodyNode, orientation) == 0x40, "ShapedBodyNode layout");
+_Static_assert(offsetof(ShapedBody, owner) == 0xC4, "ShapedBody layout");
+_Static_assert(offsetof(ShapedBodyVtable, set_orientation) == 0x2C, "ShapedBodyVtable layout");
+_Static_assert(offsetof(ShapedBodyVtable, set_in_world) == 0x4C, "ShapedBodyVtable layout");
+_Static_assert(offsetof(ShapedBodyVtable, create) == 0x98, "ShapedBodyVtable layout");
+
+/* the description to build from, or 0 */
+static uint32_t prop_body_description(uint32_t node_va, bool second)
+{
+    uint32_t shape_va = GUEST(const ShapedBodyNode, node_va)->shape;
+    if (shape_va && GUEST(const BodyShapeRecord, shape_va)->kind == SHAPE_KIND_WRAPPER)
+        shape_va = GUEST(const BodyShapeRecord, shape_va)->first;
+    if (!shape_va || GUEST(const BodyShapeRecord, shape_va)->kind != SHAPE_KIND_BODY)
+        return 0;
+    return second ? GUEST(const BodyShapeRecord, shape_va)->second : GUEST(const BodyShapeRecord, shape_va)->first;
+}
+
+static uint32_t prop_body_allocate(const ShapedBodyDescription *d)
+{
+    const uint32_t bytes = PROP_BODY_BYTES;
+    const uint32_t body = guest_thiscall(PROP_BODY_ALLOC_VA, 0, 1, &bytes);
+    if (!body)
+        return 0;
+    const uint32_t args[7] = { d->value_0x08[0], d->value_0x08[1], d->value_0x08[2], d->value_0x04,
+                               d->value_0x00, d->value_0x18[0], d->value_0x18[1] };
+    return guest_thiscall(PROP_BODY_CONSTRUCT_VA, body, 7, args);
+}
+
+/* `prop_va`: a word with the address of the prop's node. `position_va`: room for a copy of the position. A
+ * refused allocation is not looked for: the body would then be at address 0 (kept). */
+static uint32_t prop_body_make(uint32_t prop_va, const ShapedBodyDescription *d, uint32_t position_va)
+{
+    static const uint32_t k_in_world[2] = { 1, 0 };
+    const uint32_t body_va = prop_body_allocate(d);
+    ShapedBody *body = GUEST(ShapedBody, body_va);
+    body->owner = guest_thiscall(PROP_BODY_OWNER_VA, prop_va, 0, NULL);
+    *GUEST(Vec3, position_va) = GUEST(const ShapedBodyNode, GUEST_U32(prop_va))->position;
+    guest_thiscall(GUEST(const ShapedBodyVtable, body->vtable)->set_position, body_va, 1, &position_va);
+    const uint32_t orientation = GUEST_U32(prop_va) + (uint32_t)offsetof(ShapedBodyNode, orientation);
+    guest_thiscall(GUEST(const ShapedBodyVtable, body->vtable)->set_orientation, body_va, 1, &orientation);
+    const uint32_t create[5] = { PROP_BODY_MODE, PROP_BODY_LAYER, d->value_0x20, PROP_BODY_ONE, 0 };
+    guest_thiscall(GUEST(const ShapedBodyVtable, body->vtable)->create, body_va, 5, create);
+    guest_thiscall(GUEST(const ShapedBodyVtable, body->vtable)->set_in_world, body_va, 2, k_in_world);
+    return body_va;
+}
+
+/* thiscall (a dword whose low byte counts); ret 4; three words of locals, the position, and three saved
+ * registers */
+void objects_glue_prop_body_make(void)
+{
+    const uint32_t entry = g_esp, prop = g_ecx;
+    const uint32_t description = prop_body_description(GUEST_U32(prop), (uint8_t)guest_arg(0) != 0);
+    g_esp = entry - 0x18u;
+    g_eax = description ? prop_body_make(prop, GUEST(const ShapedBodyDescription, description), entry - 0x0Cu) : 0;
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000A7790: aim the ray a targeting ability looks along: where it starts, which way it goes and
+ * one more vector, which is only kept. The first two are kept as well, and given to the ray's
+ * shape. */
+#define SHAPE_SET_DIRECTION_VA 0x0009D4B0u   /* thiscall (vec3): set_point_scaled in leaves.c */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t shape;              /* +0x10 */
+    uint8_t  unknown_0x14[8];
+    uint32_t kept[3];            /* +0x1C  a vector, moved as bits like the other two */
+    uint8_t  unknown_0x28[0x40];
+    uint32_t start[3];           /* +0x68 */
+    uint32_t direction[3];       /* +0x74 */
+} AimedRay;
+_Static_assert(offsetof(AimedRay, kept) == 0x1C, "AimedRay layout");
+_Static_assert(offsetof(AimedRay, start) == 0x68, "AimedRay layout");
+_Static_assert(offsetof(AimedRay, direction) == 0x74, "AimedRay layout");
+
+static void ray_vector_copy(uint32_t to[3], uint32_t from_va)
+{
+    const uint32_t *from = GUEST(const uint32_t, from_va);
+    to[0] = from[0];
+    to[1] = from[1];
+    to[2] = from[2];
+}
+
+static void ray_aim(uint32_t ray_va, uint32_t start, uint32_t direction, uint32_t kept)
+{
+    AimedRay *ray = GUEST(AimedRay, ray_va);
+    const uint32_t own_start = ray_va + (uint32_t)offsetof(AimedRay, start);
+    const uint32_t own_direction = ray_va + (uint32_t)offsetof(AimedRay, direction);
+    ray_vector_copy(ray->start, start);
+    ray_vector_copy(ray->direction, direction);
+    guest_thiscall(GUEST(const ProbeShapeVtable, GUEST_U32(ray->shape))->set_position, ray->shape, 1, &own_start);
+    guest_thiscall(SHAPE_SET_DIRECTION_VA, ray->shape, 1, &own_direction);
+    ray_vector_copy(ray->kept, kept);
+}
+
+/* thiscall, three arguments, ret 12, two saved registers; no result */
+void objects_glue_ray_aim(void)
+{
+    const uint32_t entry = g_esp, start = guest_arg(0), direction = guest_arg(1), kept = guest_arg(2);
+    g_esp = entry - 8u;
+    ray_aim(g_ecx, start, direction, kept);
+    g_esp = entry;
+    guest_return(12);
+}
+
+/* 0x0009B7E0: step a weapon's looks by dt, while either of its two flags asks for it: the model at
+ * +0x10, and with a third flag the model at +0x0C, the parts that spin and an animated texture. */
+#define SPIN_ANGLES_ADVANCE_VA  0x00092C90u   /* thiscall (dt) */
+#define TEXTURE_ANIM_UPDATE_VA  0x000933E0u   /* thiscall (dt) */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t effect_model;       /* +0x00C  ScaleOwner *, may be 0 */
+    uint32_t model;              /* +0x010  ScaleOwner *, may be 0 */
+    uint8_t  unknown_0x14[0x10];
+    uint32_t spinning;           /* +0x024  the spinning parts start here */
+    uint8_t  unknown_0x28[0xA4];
+    uint32_t texture_anim;       /* +0x0CC  the texture animation player starts here */
+    uint8_t  unknown_0xD0[0x44];
+    uint8_t  is_shown;           /* +0x114 */
+    uint8_t  effect_is_on;       /* +0x115 */
+    uint8_t  unknown_0x116[0x12];
+    uint8_t  keeps_moving;       /* +0x128 */
+} WeaponLooks;
+_Static_assert(offsetof(WeaponLooks, spinning) == 0x24, "WeaponLooks layout");
+_Static_assert(offsetof(WeaponLooks, texture_anim) == 0xCC, "WeaponLooks layout");
+_Static_assert(offsetof(WeaponLooks, effect_is_on) == 0x115, "WeaponLooks layout");
+_Static_assert(offsetof(WeaponLooks, keeps_moving) == 0x128, "WeaponLooks layout");
+
+static void weapon_looks_step(uint32_t weapon_va, uint32_t dt)
+{
+    const WeaponLooks *weapon = GUEST(const WeaponLooks, weapon_va);
+    if (!weapon->is_shown && !weapon->keeps_moving)
+        return;
+    if (weapon->model)
+        owner_animator_tick(GUEST(ScaleOwner, weapon->model), dt);
+    if (!weapon->effect_is_on)
+        return;
+    if (weapon->effect_model)
+        owner_animator_tick(GUEST(ScaleOwner, weapon->effect_model), dt);
+    guest_thiscall(SPIN_ANGLES_ADVANCE_VA, weapon_va + (uint32_t)offsetof(WeaponLooks, spinning), 1, &dt);
+    guest_thiscall(TEXTURE_ANIM_UPDATE_VA, weapon_va + (uint32_t)offsetof(WeaponLooks, texture_anim), 1, &dt);
+}
+
+/* thiscall, one argument, ret 4, three saved registers; no result */
+void objects_glue_weapon_looks_step(void)
+{
+    const uint32_t entry = g_esp, dt = guest_arg(0);
+    g_esp = entry - 12u;
+    weapon_looks_step(g_ecx, dt);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0006AF20: once a frame (message D2EB1B81, "simulate"), which of a set of places in the level
+ * are open and which open one is nearest to the player; that one is switched on.
+ *
+ * A place is open when the set's own condition and the place's hold: each is an id that must be in
+ * the table of 0x00089840, or none. Every place is told whether it is open. While the set as a
+ * whole is on (+0x40) only the nearest place is switched on; otherwise every one is switched
+ * off. The nearest so far starts at the distance of the last nearest (kept), so another must be
+ * at least as near to take over; a NaN never is. When no open place is, the nearest is none. */
+#define MESSAGE_SIMULATE_PLACES 0xD2EB1B81u
+#define PLACES_CONDITION_VA     0x002487A8u   /* the address of the object whose +0x3C is the set's condition */
+#define CONDITION_TABLE_VA      0x00089840u   /* () -> the table */
+#define CONDITION_FIND_VA       0x0008AD10u   /* thiscall (id) -> the entry, or 0 */
+#define PLACE_SWITCH_VA         0x0006B280u   /* thiscall (on): switched_object_set */
+#define DISTANCE_NONE           3.40282347e38f
+typedef struct { uint32_t vtable, kind, seconds; } FrameMessage;             /* +0x08: a float, moved as bits */
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t listener;           /* +0x14: an interface; its first method hears whether it is open */
+    uint8_t  unknown_0x18[0xA8];
+    uint8_t  is_open;            /* +0xC0 */
+    uint8_t  unknown_0xC1[3];
+    float    distance;           /* +0xC4  to the player */
+    uint8_t  unknown_0xC8[8];
+    uint32_t condition;          /* +0xD0 */
+} LevelPlace;
+_Static_assert(offsetof(LevelPlace, listener) == 0x14, "LevelPlace layout");
+_Static_assert(offsetof(LevelPlace, is_open) == 0xC0, "LevelPlace layout");
+_Static_assert(offsetof(LevelPlace, distance) == 0xC4, "LevelPlace layout");
+_Static_assert(offsetof(LevelPlace, condition) == 0xD0, "LevelPlace layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t first;              /* +0x10: the head of a ring of GroupLink */
+    uint8_t  unknown_0x14[0x28];
+    uint32_t condition;          /* +0x3C */
+    uint8_t  is_on;              /* +0x40 */
+    uint8_t  unknown_0x41[3];
+    uint32_t nearest;            /* +0x44  LevelPlace *, 0 for none */
+} LevelPlaces;
+_Static_assert(offsetof(LevelPlaces, first) == 0x10, "LevelPlaces layout");
+_Static_assert(offsetof(LevelPlaces, condition) == 0x3C, "LevelPlaces layout");
+_Static_assert(offsetof(LevelPlaces, nearest) == 0x44, "LevelPlaces layout");
+
+static bool condition_holds(uint32_t id)
+{
+    if (!id)
+        return true;
+    /* the id is already waiting for the search when the table is asked for */
+    const uint32_t table = guest_call(CONDITION_TABLE_VA, 0, 0, 1, &id);
+    return guest_thiscall(CONDITION_FIND_VA, table, 1, &id) != 0;
+}
+
+static void place_tell_open(uint32_t place, uint32_t open)
+{
+    const uint32_t listener = place + (uint32_t)offsetof(LevelPlace, listener);
+    guest_thiscall(GUEST_U32(GUEST_U32(listener)), listener, 1, &open);
+}
+
+static void place_switch(uint32_t place, uint32_t on) { guest_thiscall(PLACE_SWITCH_VA, place, 1, &on); }
+
+/* the nearest open place; every place told, and switched off where that is due */
+static uint32_t places_open_and_nearest(const LevelPlaces *places, uint32_t head, bool set_holds)
+{
+    uint32_t nearest = 0;
+    float best = places->nearest ? GUEST(const LevelPlace, places->nearest)->distance : DISTANCE_NONE;
+    for (uint32_t link = GUEST(const GroupLink, head)->next; link != head; link = GUEST(const GroupLink, link)->next) {
+        const uint32_t place_va = GUEST(const GroupLink, link)->member;
+        LevelPlace *place = GUEST(LevelPlace, place_va);
+        const bool open = set_holds && condition_holds(place->condition);
+        place_tell_open(place_va, open);
+        if (open && place->distance <= best) {
+            best = place->distance;
+            nearest = place_va;
+        }
+        place->is_open = open;
+        if (!open || !places->is_on)
+            place_switch(place_va, 0);
+    }
+    return nearest;
+}
+
+/* The argument's place holds whether the set's condition holds (its low byte) and, when the
+ * nearest is switched on at the end, the 1 for that (kept). */
+typedef union { uint32_t message, on; uint8_t set_holds; } PlacesArgument;
+
+static void places_message(uint32_t places_va, PlacesArgument *argument)
+{
+    LevelPlaces *places = GUEST(LevelPlaces, places_va);
+    if (GUEST(const FrameMessage, argument->message)->kind != MESSAGE_SIMULATE_PLACES)
+        return;
+    argument->set_holds = condition_holds(GUEST(const LevelPlaces, GUEST_U32(PLACES_CONDITION_VA))->condition);
+    const uint32_t nearest = places_open_and_nearest(places, places_va + (uint32_t)offsetof(LevelPlaces, first),
+                                                     argument->set_holds);
+    if (places->nearest != nearest) {
+        if (places->nearest && places->is_on)
+            place_switch(places->nearest, 1);     /* the old one, on (kept) */
+        places->nearest = nearest;
+    }
+    if (places->nearest && places->is_on) {
+        argument->on = 1;
+        place_switch(places->nearest, 1);
+    }
+}
+
+/* thiscall, one argument, ret 4 (the last switch is a tail jump that pops the same); no result.
+ * Two locals and four saved registers while it goes through the places. */
+void objects_glue_places_message(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 24u;
+    places_message(g_ecx, GUEST(PlacesArgument, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000428F0: step the looks of a prop by dt: its own model's animation, then every effect its
+ * description lists, then every separate part that is not turned off. */
+#define EFFECT_MODEL_STEP_VA 0x0004B5B0u   /* thiscall (dt): effect_model_step */
+#define PART_IS_OFF_VA       0x0004A330u   /* thiscall () -> bool: the byte at +0x5C */
+typedef struct { uint8_t unknown_0x00[0xA8]; } PropEffect;                               /* a ModelEffect starts it */
+typedef struct { int32_t count; } PropEffectList;
+typedef struct {
+    uint8_t  unknown_0x00[0x7C];
+    uint32_t effects;            /* +0x7C  PropEffectList * */
+    uint32_t unknown_0x80;
+    uint32_t parts;              /* +0x84  PropEffectList *, may be 0 */
+} PropDescription;
+_Static_assert(offsetof(PropDescription, effects) == 0x7C, "PropDescription layout");
+_Static_assert(offsetof(PropDescription, parts) == 0x84, "PropDescription layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x28];
+    uint32_t instance;           /* +0x28  ScaleOwner * */
+    uint8_t  unknown_0x2C[0xB4];
+    uint32_t description;        /* +0xE0  PropDescription * */
+    uint32_t unknown_0xE4;
+    uint32_t effects;            /* +0xE8  PropEffect[] */
+    uint8_t  unknown_0xEC[0x14];
+    uint32_t parts;              /* +0x100  guest addresses of ModelEffects, some 0 */
+} PropWithEffects;
+_Static_assert(offsetof(PropWithEffects, instance) == 0x28, "PropWithEffects layout");
+_Static_assert(offsetof(PropWithEffects, description) == 0xE0, "PropWithEffects layout");
+_Static_assert(offsetof(PropWithEffects, effects) == 0xE8, "PropWithEffects layout");
+_Static_assert(offsetof(PropWithEffects, parts) == 0x100, "PropWithEffects layout");
+
+static int32_t prop_effect_count(const PropWithEffects *prop)
+{
+    return GUEST(const PropEffectList, GUEST(const PropDescription, prop->description)->effects)->count;
+}
+
+static int32_t prop_part_count(const PropWithEffects *prop)
+{
+    const uint32_t list = GUEST(const PropDescription, prop->description)->parts;
+    return list ? GUEST(const PropEffectList, list)->count : 0;
+}
+
+static bool prop_model_plays(const PropWithEffects *prop)
+{
+    const uint32_t records = GUEST(const ScaleOwner, prop->instance)->records;
+    return records && GUEST(const AnimatorSwitch, records)->running && GUEST(const ScaleRecord70, records)->obj;
+}
+
+static void prop_looks_step(const PropWithEffects *prop, uint32_t dt)
+{
+    if (prop_model_plays(prop))
+        owner_animator_tick(GUEST(ScaleOwner, prop->instance), dt);
+    for (int32_t i = 0; i < prop_effect_count(prop); i++)
+        guest_thiscall(EFFECT_MODEL_STEP_VA, prop->effects + (uint32_t)i * (uint32_t)sizeof(PropEffect), 1, &dt);
+    for (int32_t i = 0; i < prop_part_count(prop); i++) {
+        const uint32_t part = GUEST(const uint32_t, prop->parts)[i];
+        if (part && !(uint8_t)guest_thiscall(PART_IS_OFF_VA, part, 0, NULL))
+            guest_thiscall(EFFECT_MODEL_STEP_VA, GUEST(const uint32_t, prop->parts)[i], 1, &dt);
+    }
+}
+
+/* thiscall, one argument, ret 4; no result. Three saved registers (a fourth, not kept apart here,
+ * while the effects are stepped). */
+void objects_glue_prop_looks_step(void)
+{
+    const uint32_t entry = g_esp, dt = guest_arg(0);
+    g_esp = entry - 12u;
+    prop_looks_step(GUEST(const PropWithEffects, g_ecx), dt);
+    g_esp = entry;
+    guest_return(4);
+}
+
+static int effect_model_ranges(GuestRange *out, int max, int n, uint32_t effect_va, uint32_t dt)
+{
+    const ModelEffect *effect = GUEST(const ModelEffect, effect_va);
+    if (n < 0 || !GUEST(const EffectSource, effect->source)->content)
+        return n;
+    return owner_animator_ranges(out, max, n, effect->model, dt);
+}
+
+/* what each model's step writes; the prop's own is declared whether it plays or not */
+int objects_writes_prop_looks_step(GuestRange *out, int max)
+{
+    const PropWithEffects *prop = GUEST(const PropWithEffects, g_ecx);
+    const uint32_t dt = guest_arg(0);
+    int n = owner_animator_ranges(out, max, 0, prop->instance, dt);
+    for (int32_t i = 0; i < prop_effect_count(prop) && n >= 0; i++)
+        n = effect_model_ranges(out, max, n, prop->effects + (uint32_t)i * (uint32_t)sizeof(PropEffect), dt);
+    for (int32_t i = 0; i < prop_part_count(prop) && n >= 0; i++)
+        if (GUEST(const uint32_t, prop->parts)[i])
+            n = effect_model_ranges(out, max, n, GUEST(const uint32_t, prop->parts)[i], dt);
+    return n;
+}
+
+/* 0x000685A0: once a second, which paths of the level have an end within 200 of where this object
+ * looks for them (+0x998, only over the ground): the numbers of those that are open are collected.
+ * Nothing is done, and the second is not started again, without either of the two things that use
+ * the list (+0x6B0, +0x808). A distance that is not a number counts as near for the first end. */
+#define LEVEL_PATHS_VA       0x0025AB64u   /* the address of the level's paths, may be 0 */
+#define PATH_NEAR_SQUARE_VA  0x0024875Cu   /* 40000.0f */
+#define NUMBERS_ERASE_VA     0x00011C50u   /* thiscall on the list: (first, last) */
+#define NUMBERS_APPEND_VA    0x0002FDD0u   /* thiscall on the list: (place out, number) */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t point_count; Vec3 points[1]; } PathCourse;   /* +0x20 */
+_Static_assert(offsetof(PathCourse, points) == 0x20, "PathCourse layout");
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint8_t  is_closed;          /* +0x08 */
+    int8_t   users;              /* +0x09  these two names are guesses: what matters is the test below */
+    uint8_t  unknown_0x0A[6];
+    int32_t  users_wanted;       /* +0x10 */
+    uint32_t course;             /* +0x14  PathCourse * */
+} LevelPath;
+_Static_assert(offsetof(LevelPath, users_wanted) == 0x10, "LevelPath layout");
+typedef struct { int32_t count; uint32_t paths[1]; } LevelPathList;                      /* LevelPath * */
+typedef struct { uint32_t unknown_0x00, list; } LevelPathHolder;                         /* +0x04 */
+typedef struct { uint32_t count, capacity, numbers; } NumberList;                        /* +0x08  uint32_t[] */
+typedef struct {
+    uint8_t    unknown_0x000[0x6B0];
+    uint32_t   user_a;           /* +0x6B0 */
+    uint8_t    unknown_0x6B4[0x154];
+    uint32_t   user_b;           /* +0x808 */
+    uint8_t    unknown_0x80C[0x148];
+    NumberList near_paths;       /* +0x954 */
+    float      until_next;       /* +0x960  seconds */
+    uint8_t    unknown_0x964[0x34];
+    float      x, y;             /* +0x998 */
+} PathSeeker;
+_Static_assert(offsetof(PathSeeker, user_a) == 0x6B0, "PathSeeker layout");
+_Static_assert(offsetof(PathSeeker, user_b) == 0x808, "PathSeeker layout");
+_Static_assert(offsetof(PathSeeker, near_paths) == 0x954, "PathSeeker layout");
+_Static_assert(offsetof(PathSeeker, until_next) == 0x960, "PathSeeker layout");
+_Static_assert(offsetof(PathSeeker, x) == 0x998, "PathSeeker layout");
+
+/* (y - p.y)^2 + (x - p.x)^2 */
+static double ground_square(const PathSeeker *seeker, const Vec3 *p)
+{
+    const double dx = x87_sub(seeker->x, p->x), dy = x87_sub(seeker->y, p->y);
+    return x87_add(x87_mul(dy, dy), x87_mul(dx, dx));
+}
+
+static bool path_end_is_near(const PathSeeker *seeker, uint32_t path_va)
+{
+    const LevelPath *path = GUEST(const LevelPath, path_va);
+    const float limit = *GUEST(const float, PATH_NEAR_SQUARE_VA);
+    if (path->is_closed || !(path->users > 0 || path->users_wanted - path->users > 0))
+        return false;
+    const PathCourse *course = GUEST(const PathCourse, path->course);
+    if (!(ground_square(seeker, &course->points[0]) > limit))
+        return true;
+    return !(ground_square(seeker, course->points + (int32_t)course->point_count - 1) > limit);
+}
+
+/* `number` is the argument's place, where the original counts (kept); `place` is a local */
+static void near_paths_collect(PathSeeker *seeker, uint32_t list_va, uint32_t number, uint32_t place)
+{
+    const uint32_t paths = GUEST_U32(LEVEL_PATHS_VA);
+    if (!paths)
+        return;
+    const LevelPathHolder *holder = GUEST(const LevelPathHolder, GUEST_U32(paths));
+    const int32_t count = GUEST(const LevelPathList, holder->list)->count;
+    const uint32_t append[2] = { place, number };
+    int32_t *i = GUEST(int32_t, number);
+    for (*i = 0; *i < count; ++*i)
+        if (path_end_is_near(seeker, GUEST(const LevelPathList, holder->list)->paths[*i]))
+            guest_thiscall(NUMBERS_APPEND_VA, list_va, 2, append);
+}
+
+static void near_paths_update(uint32_t seeker_va, uint32_t argument, uint32_t place)
+{
+    PathSeeker *seeker = GUEST(PathSeeker, seeker_va);
+    const uint32_t list_va = seeker_va + (uint32_t)offsetof(PathSeeker, near_paths);
+    seeker->until_next = (float)x87_sub(seeker->until_next, *GUEST(const float, argument));
+    if (!(seeker->until_next < 0.0f) || (!seeker->user_a && !seeker->user_b))
+        return;
+    const uint32_t first = seeker->near_paths.numbers;
+    const uint32_t all[2] = { first, first + seeker->near_paths.count * (uint32_t)sizeof(uint32_t) };
+    guest_thiscall(NUMBERS_ERASE_VA, list_va, 2, all);
+    near_paths_collect(seeker, list_va, argument, place);
+    seeker->until_next = 1.0f;
+}
+
+/* thiscall, one float, ret 4; no result. Two locals, then four saved registers. */
+void objects_glue_near_paths_update(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 24u;
+    near_paths_update(g_ecx, entry + 4u, entry - 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0008D650: update a group of characters for a frame. Unless the world is frozen, those of its
+ * second list whose node was drawn get message FAA22138 with the frame time; then every member of
+ * the first is updated. With the debug switch at the world's +0x3046, each one's body, if it is a
+ * character proxy (0947788C), is handed a white colour, for a routine that does nothing in this
+ * build (0x0009F2F0). */
+#define GAME_WORLD_PLACE_VA     0x00286768u
+#define MESSAGE_DRAWN_STEP      0xFAA22138u
+#define MESSAGE_CONSTRUCT_VA    0x00111440u   /* thiscall (kind) */
+#define MESSAGE_CLASS_VA        0x00229C38u
+#define KIND_CHARACTER_PROXY    0x0947788Cu
+#define PROXY_DRAW_DEBUG_VA     0x0009F2F0u   /* thiscall (colour, 1): only returns */
+typedef struct { uint8_t unknown_0x00[0x303C]; uint8_t frozen; uint8_t unknown_0x303D[9]; uint8_t shows_proxies; } GroupWorld;
+_Static_assert(offsetof(GroupWorld, shows_proxies) == 0x3046, "GroupWorld layout");
+typedef struct { uint32_t count, capacity, members; } MemberArray;                       /* +0x08  uint32_t[] */
+typedef struct {
+    uint32_t    unknown_0x00;
+    MemberArray updated;         /* +0x04 */
+    MemberArray drawn;           /* +0x10 */
+} CharacterGroup;
+_Static_assert(offsetof(CharacterGroup, drawn) == 0x10, "CharacterGroup layout");
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t hear;               /* +0x08  (message) */
+    uint8_t  unknown_0x0C[0x74];
+    uint32_t update;             /* +0x80  (dt) */
+} GroupedCharacterVtable;
+_Static_assert(offsetof(GroupedCharacterVtable, update) == 0x80, "GroupedCharacterVtable layout");
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x24];
+    uint32_t instance;           /* +0x28  GroupedInstance * */
+    uint8_t  unknown_0x2C[0x94];
+    uint32_t body_owner;         /* +0xC0: an interface */
+} GroupedCharacter;
+_Static_assert(offsetof(GroupedCharacter, instance) == 0x28, "GroupedCharacter layout");
+_Static_assert(offsetof(GroupedCharacter, body_owner) == 0xC0, "GroupedCharacter layout");
+typedef struct { uint32_t node; } GroupedInstance;
+typedef struct { uint8_t unknown_0x00[0x2C]; uint32_t flags; } GroupedNode;              /* +0x2C */
+enum { GROUPED_NODE_DRAWN = 0x40 };
+typedef struct { uint32_t unknown_0x00, proxy; } GroupedBodyVtable;                      /* +0x04: () -> body */
+typedef struct { float value[4]; } GroupColour;
+
+/* the array's end is worked out again after each member, as the original does */
+static bool member_array_more(const MemberArray *array, uint32_t at)
+{
+    return at != array->members + array->count * (uint32_t)sizeof(uint32_t);
+}
+
+static void group_tell_drawn(const CharacterGroup *group, uint32_t dt, uint32_t message_va)
+{
+    const uint32_t kind = MESSAGE_DRAWN_STEP;
+    guest_thiscall(MESSAGE_CONSTRUCT_VA, message_va, 1, &kind);
+    GUEST(FrameMessage, message_va)->seconds = dt;
+    GUEST(FrameMessage, message_va)->vtable = MESSAGE_CLASS_VA;
+    for (uint32_t at = group->drawn.members; member_array_more(&group->drawn, at); at += (uint32_t)sizeof(uint32_t)) {
+        const uint32_t member = GUEST_U32(at);
+        const GroupedCharacter *c = GUEST(const GroupedCharacter, member);
+        const uint32_t node = GUEST(const GroupedInstance, c->instance)->node;
+        if (GUEST(const GroupedNode, node)->flags & GROUPED_NODE_DRAWN)
+            guest_thiscall(GUEST(const GroupedCharacterVtable, c->vtable)->hear, member, 1, &message_va);
+    }
+}
+
+static void member_show_proxy(uint32_t member, uint32_t colour_va)
+{
+    const uint32_t owner = member + (uint32_t)offsetof(GroupedCharacter, body_owner), kind = KIND_CHARACTER_PROXY;
+    const uint32_t show[2] = { colour_va, 1 };
+    *GUEST(GroupColour, colour_va) = (GroupColour){ { 1.0f, 1.0f, 1.0f, 1.0f } };
+    uint32_t body = guest_thiscall(GUEST(const GroupedBodyVtable, GUEST_U32(owner))->proxy, owner, 0, NULL);
+    if (body && !(uint8_t)guest_thiscall(GUEST_U32(GUEST_U32(body)), body, 1, &kind))
+        body = 0;
+    guest_thiscall(PROXY_DRAW_DEBUG_VA, body, 2, show);
+}
+
+/* the message and the colour share one place in the original's frame */
+static void character_group_update(const CharacterGroup *group, uint32_t dt, uint32_t local_va)
+{
+    if (!GUEST(const GroupWorld, GUEST_U32(GAME_WORLD_PLACE_VA))->frozen)
+        group_tell_drawn(group, dt, local_va);
+    for (uint32_t at = group->updated.members; member_array_more(&group->updated, at); at += (uint32_t)sizeof(uint32_t)) {
+        const uint32_t member = GUEST_U32(at);
+        guest_thiscall(GUEST(const GroupedCharacterVtable, GUEST_U32(member))->update, member, 1, &dt);
+    }
+    if (!GUEST(const GroupWorld, GUEST_U32(GAME_WORLD_PLACE_VA))->shows_proxies)
+        return;
+    for (uint32_t at = group->updated.members; member_array_more(&group->updated, at); at += (uint32_t)sizeof(uint32_t))
+        member_show_proxy(GUEST_U32(at), local_va);
+}
+
+/* thiscall, one argument, ret 4; no result. Four words of locals, three saved registers. */
+void objects_glue_character_group_update(void)
+{
+    const uint32_t entry = g_esp, dt = guest_arg(0);
+    g_esp = entry - 28u;
+    character_group_update(GUEST(const CharacterGroup, g_ecx), dt, entry - 16u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0008D200: the message handler of a creature (class 6E347C52). All but one kind go to the handler its class is
+ * derived from; 12A7C3AB goes to what it holds at +0x13C, if that is there, and otherwise to a
+ * routine of its own (0x0008D110). */
+#define MESSAGE_FOR_HELD          0x12A7C3ABu
+#define CREATURE_BASE_MESSAGE_VA   0x001062F0u   /* thiscall (message) */
+#define CREATURE_OWN_MESSAGE_VA    0x0008D110u   /* thiscall (message) */
+typedef struct { uint8_t unknown_0x00[0x13C]; uint32_t held; } MessagedCreature;          /* +0x13C */
+_Static_assert(offsetof(MessagedCreature, held) == 0x13C, "MessagedCreature layout");
+
+static void creature_message(uint32_t creature, uint32_t message)
+{
+    const uint32_t held = GUEST(const MessagedCreature, creature)->held;
+    if (GUEST(const FrameMessage, message)->kind != MESSAGE_FOR_HELD)
+        guest_thiscall(CREATURE_BASE_MESSAGE_VA, creature, 1, &message);
+    else if (held)
+        guest_thiscall(GUEST(const GroupMemberVtable, GUEST_U32(held))->message, held, 1, &message);
+    else
+        guest_thiscall(CREATURE_OWN_MESSAGE_VA, creature, 1, &message);
+}
+
+/* thiscall, one argument; each way is a tail jump whose target pops it: ret 4; no result */
+void objects_glue_creature_message(void)
+{
+    creature_message(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x0002EBB0, 0x0002EBE0, 0x0002EC20: what a group (a ring of members from +0x1C) does with
+ * three of the frame's messages (0x0002F950). After the physics (BEEFED9E), slot +0x98 of each
+ * member; with FAA22138, slot +0xEC with the frame time times a rate; with "simulate", slot +0x80
+ * with the frame time, after the clock of the level's paths was moved on. The next link is read
+ * after the member was called. */
+#define FRAME_RATE_SCALE_VA    0x00246A70u   /* 1.0f */
+#define LEVEL_CLOCK_ADVANCE_VA 0x00037C60u   /* thiscall (dt): add_float_4, on the level's paths */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t first; } FrameGroup;               /* +0x1C: the head */
+_Static_assert(offsetof(FrameGroup, first) == 0x1C, "FrameGroup layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x80];
+    uint32_t update;             /* +0x80  (dt) */
+    uint8_t  unknown_0x84[0x14];
+    uint32_t after_physics;        /* +0x98  () */
+    uint8_t  unknown_0x9C[0x50];
+    uint32_t step;               /* +0xEC  (dt) */
+} FrameMemberVtable;
+_Static_assert(offsetof(FrameMemberVtable, after_physics) == 0x98, "FrameMemberVtable layout");
+_Static_assert(offsetof(FrameMemberVtable, step) == 0xEC, "FrameMemberVtable layout");
+
+static uint32_t frame_group_head(uint32_t group) { return group + (uint32_t)offsetof(FrameGroup, first); }
+static const FrameMemberVtable *frame_member_vtable(uint32_t link)
+{
+    return GUEST(const FrameMemberVtable, GUEST_U32(GUEST(const GroupLink, link)->member));
+}
+
+static void frame_group_after_physics(uint32_t group)
+{
+    const uint32_t head = frame_group_head(group);
+    for (uint32_t link = GUEST(const GroupLink, head)->next; link != head; link = GUEST(const GroupLink, link)->next)
+        guest_thiscall(frame_member_vtable(link)->after_physics, GUEST(const GroupLink, link)->member, 0, NULL);
+}
+
+static void frame_group_step(uint32_t group, float dt)
+{
+    const uint32_t head = frame_group_head(group);
+    for (uint32_t link = GUEST(const GroupLink, head)->next; link != head; link = GUEST(const GroupLink, link)->next) {
+        const union { float f; uint32_t bits; } scaled = { (float)x87_mul(*GUEST(const float, FRAME_RATE_SCALE_VA), dt) };
+        guest_thiscall(frame_member_vtable(link)->step, GUEST(const GroupLink, link)->member, 1, &scaled.bits);
+    }
+}
+
+static void frame_group_update(uint32_t group, uint32_t dt)
+{
+    const uint32_t head = frame_group_head(group);
+    guest_thiscall(LEVEL_CLOCK_ADVANCE_VA, GUEST_U32(LEVEL_PATHS_VA), 1, &dt);
+    for (uint32_t link = GUEST(const GroupLink, head)->next; link != head; link = GUEST(const GroupLink, link)->next)
+        guest_thiscall(frame_member_vtable(link)->update, GUEST(const GroupLink, link)->member, 1, &dt);
+}
+
+/* thiscall, plain ret, two saved registers; no result */
+void objects_glue_frame_group_after_physics(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    frame_group_after_physics(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* thiscall, one float, ret 4, two saved registers; no result */
+void objects_glue_frame_group_step(void)
+{
+    const uint32_t entry = g_esp;
+    const float dt = *GUEST(const float, entry + 4u);
+    g_esp = entry - 8u;
+    frame_group_step(g_ecx, dt);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* thiscall, one argument, ret 4, three saved registers; no result */
+void objects_glue_frame_group_update(void)
+{
+    const uint32_t entry = g_esp, dt = guest_arg(0);
+    g_esp = entry - 12u;
+    frame_group_update(g_ecx, dt);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000760C0: call slot +0x30 of every object in an array (count at +0x10, data at +0x18; the end
+ * is worked out again after each). What the slot does is not known. */
+typedef struct { uint8_t unknown_0x00[0x10]; MemberArray objects; } PolledObjects;       /* +0x10 */
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t poll; } PolledObjectVtable;        /* +0x30: () */
+_Static_assert(offsetof(PolledObjectVtable, poll) == 0x30, "PolledObjectVtable layout");
+
+static void polled_objects_poll(const PolledObjects *set)
+{
+    for (uint32_t at = set->objects.members; member_array_more(&set->objects, at); at += (uint32_t)sizeof(uint32_t)) {
+        const uint32_t object = GUEST_U32(at);
+        guest_thiscall(GUEST(const PolledObjectVtable, GUEST_U32(object))->poll, object, 0, NULL);
+    }
+}
+
+/* thiscall, plain ret, two saved registers; no result */
+void objects_glue_polled_objects_poll(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    polled_objects_poll(GUEST(const PolledObjects, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00043C20: note when an object comes into view or goes out of it (the drawn bit of its node
+ * against the byte at +0x12D), and tell its present state (97AAB26A). The argument, the frame
+ * time, is not used. */
+#define MESSAGE_VIEW_CHANGED 0x97AAB26Au
+typedef struct { uint32_t name, unknown_0x04, handler, owner_adjust; } AdjustedState;     /* handler: (message, 0) */
+typedef struct {
+    uint8_t  unknown_0x00[0x28];
+    uint32_t instance;           /* +0x28  GroupedInstance * */
+    uint8_t  unknown_0x2C[0xA8];
+    uint32_t state;              /* +0xD4  AdjustedState * */
+    uint8_t  unknown_0xD8[0x55];
+    uint8_t  was_drawn;          /* +0x12D */
+} ViewNotedObject;
+_Static_assert(offsetof(ViewNotedObject, state) == 0xD4, "ViewNotedObject layout");
+_Static_assert(offsetof(ViewNotedObject, was_drawn) == 0x12D, "ViewNotedObject layout");
+
+static void view_change_note(uint32_t object_va)
+{
+    ViewNotedObject *object = GUEST(ViewNotedObject, object_va);
+    const uint32_t node = GUEST(const GroupedInstance, object->instance)->node;
+    const uint8_t drawn = (GUEST(const GroupedNode, node)->flags & GROUPED_NODE_DRAWN) != 0;
+    if (drawn == object->was_drawn)
+        return;
+    const AdjustedState *state = GUEST(const AdjustedState, object->state);
+    const uint32_t arguments[2] = { MESSAGE_VIEW_CHANGED, 0 };
+    object->was_drawn = drawn;
+    guest_thiscall(state->handler, object_va + state->owner_adjust, 2, arguments);
+}
+
+/* thiscall, one argument (not read), ret 4; no result */
+void objects_glue_view_change_note(void)
+{
+    view_change_note(g_ecx);
+    guest_return(4);
+}
+
+/* 0x001095A0: play what an object's class has for an event (slot +0x6C of most classes): false when
+ * the class is the empty one or has no such list. The six arguments go on to 0x0010CD40 as they
+ * are; the first is the event's id. */
+#define EMPTY_CLASS_PLACE_VA  0x002588D0u   /* the address of the class of objects without one */
+#define EVENT_EFFECTS_PLAY_VA 0x0010CD40u   /* thiscall (6 arguments) -> bool; not readable yet */
+enum { EVENT_ARGUMENTS = 6 };
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t object_class;       /* +0x1C  EventClass * */
+    uint8_t  unknown_0x20[0x0C];
+    uint32_t effects;            /* +0x2C  what is playing starts here */
+} EventObject;
+_Static_assert(offsetof(EventObject, object_class) == 0x1C, "EventObject layout");
+_Static_assert(offsetof(EventObject, effects) == 0x2C, "EventObject layout");
+typedef struct { uint8_t unknown_0x00[0x38]; uint32_t event_effects; } EventClass;       /* +0x38 */
+
+static bool object_event_play(uint32_t object, const uint32_t arguments[EVENT_ARGUMENTS])
+{
+    const uint32_t object_class = GUEST(const EventObject, object)->object_class;
+    if (object_class == GUEST_U32(EMPTY_CLASS_PLACE_VA) || !GUEST(const EventClass, object_class)->event_effects)
+        return false;
+    return (uint8_t)guest_thiscall(EVENT_EFFECTS_PLAY_VA, object + (uint32_t)offsetof(EventObject, effects),
+                                   EVENT_ARGUMENTS, arguments) != 0;
+}
+
+/* thiscall, six arguments, ret 24 (popped by the target when it is called: a tail jump); al */
+void objects_glue_object_event_play(void)
+{
+    uint32_t arguments[EVENT_ARGUMENTS];
+    for (unsigned i = 0; i < EVENT_ARGUMENTS; i++)
+        arguments[i] = guest_arg(i);
+    g_eax = object_event_play(g_ecx, arguments) ? 1u : 0u;
+    guest_return(24);
+}
+
+/* 0x00111520: give an object (its slot +0x08) a value counted from the world's own at +0x2018. What
+ * the two stand for is not known. */
+typedef struct { uint8_t unknown_0x00[0x2018]; uint32_t base; } BasedWorld;              /* +0x2018 */
+typedef struct { uint32_t unknown_0x00, target, offset; } BasedValue;                    /* +0x04, +0x08 */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t take; } BasedTargetVtable;            /* +0x08: (value) */
+
+static void based_value_give(const BasedValue *value)
+{
+    const uint32_t given = GUEST(const BasedWorld, GUEST_U32(GAME_WORLD_PLACE_VA))->base + value->offset;
+    guest_thiscall(GUEST(const BasedTargetVtable, GUEST_U32(value->target))->take, value->target, 1, &given);
+}
+
+/* thiscall, plain ret, one saved register; no result */
+void objects_glue_based_value_give(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    based_value_give(GUEST(const BasedValue, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00101730: call slot +0x0C of every object on the ring at 0x002585AC. */
+#define DEVICE_RING_VA 0x002585ACu
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t tick; } RingObjectVtable;          /* +0x0C: () */
+
+static void ring_objects_tick(void)
+{
+    for (uint32_t link = GUEST(const GroupLink, DEVICE_RING_VA)->next; link != DEVICE_RING_VA;
+         link = GUEST(const GroupLink, link)->next) {
+        const uint32_t object = GUEST(const GroupLink, link)->member;
+        guest_thiscall(GUEST(const RingObjectVtable, GUEST_U32(object))->tick, object, 0, NULL);
+    }
+}
+
+/* no arguments, plain ret, one saved register; no result */
+void objects_glue_ring_objects_tick(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    ring_objects_tick();
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x001048E0: send the game step (FAEBB4DC, with its seconds): to the world's own listeners unless
+ * the world is frozen, and always to the object at +0x304C of the game's world. */
+#define MESSAGE_GAME_STEP_SENT 0xFAEBB4DCu
+typedef struct {
+    uint8_t  unknown_0x0000[0x303C];
+    uint8_t  frozen;             /* +0x303C */
+    uint8_t  unknown_0x303D[0x0F];
+    uint32_t always;             /* +0x304C  an object that hears even when frozen */
+    uint8_t  unknown_0x3050[0xC0];
+    uint32_t listeners;          /* +0x3110  a message list: this is its vtable */
+} SteppedWorld;
+_Static_assert(offsetof(SteppedWorld, always) == 0x304C, "SteppedWorld layout");
+_Static_assert(offsetof(SteppedWorld, listeners) == 0x3110, "SteppedWorld layout");
+
+static void game_step_send(uint32_t to, uint32_t seconds, uint32_t message_va)
+{
+    const uint32_t kind = MESSAGE_GAME_STEP_SENT;
+    FrameMessage *message = GUEST(FrameMessage, message_va);
+    guest_thiscall(MESSAGE_CONSTRUCT_VA, message_va, 1, &kind);
+    message->vtable = MESSAGE_CLASS_VA;
+    message->seconds = seconds;
+    guest_thiscall(GUEST(const GroupMemberVtable, GUEST_U32(to))->message, to, 1, &message_va);
+}
+
+static void world_game_step(uint32_t world, uint32_t seconds, uint32_t message_va)
+{
+    if (!GUEST(const SteppedWorld, world)->frozen)
+        game_step_send(world + (uint32_t)offsetof(SteppedWorld, listeners), seconds, message_va);
+    game_step_send(GUEST(const SteppedWorld, GUEST_U32(GAME_WORLD_PLACE_VA))->always, seconds, message_va);
+}
+
+/* thiscall, one argument, ret 4; no result. The message is the frame, one saved register below. */
+void objects_glue_world_game_step(void)
+{
+    const uint32_t entry = g_esp, seconds = guest_arg(0);
+    g_esp = entry - 16u;
+    world_game_step(g_ecx, seconds, entry - 12u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* ---- a character's clip sequence (+0x230 of a character), and the interface before it (+0x228)
+ * through which it asks the character's present behaviour ---- */
+typedef struct {
+    uint32_t clip;               /* +0x00 */
+    float    blend_in;           /* +0x04  seconds */
+    float    blend_out;          /* +0x08 */
+    float    speed_range[2];     /* +0x0C  the clip's speed is picked at random in it */
+} SequenceStep;
+_Static_assert(offsetof(SequenceStep, speed_range) == 0x0C, "SequenceStep layout");
+typedef struct {
+    uint32_t host;               /* +0x00  the interface; its vtable is SequenceHostVtable */
+    uint32_t place;              /* +0x04  handed to the animator */
+    uint32_t unknown_0x08;
+    uint32_t animator;           /* +0x0C  SequenceAnimator * */
+    uint32_t name;               /* +0x10  the sequence playing, 0 for none */
+    uint8_t  unknown_0x14[0x18];
+    uint32_t step;               /* +0x2C  SequenceStep * */
+    uint8_t  unknown_0x30[8];
+    float    blend_out;          /* +0x38  of the step before, until the next starts */
+    uint32_t unknown_0x3C;
+    float    duration;           /* +0x40  what the host says: its use is not known */
+} ClipSequence;
+_Static_assert(offsetof(ClipSequence, name) == 0x10, "ClipSequence layout");
+_Static_assert(offsetof(ClipSequence, step) == 0x2C, "ClipSequence layout");
+_Static_assert(offsetof(ClipSequence, blend_out) == 0x38, "ClipSequence layout");
+_Static_assert(offsetof(ClipSequence, duration) == 0x40, "ClipSequence layout");
+typedef struct { uint32_t hear, clip_missing, duration; } SequenceHostVtable;   /* (out, message), (), () -> float */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t channel; } SequenceAnimator;          /* +0x08, 0 when idle */
+typedef struct { uint8_t unknown_0x00[0x10]; float speed; } SequenceChannel;             /* +0x10 */
+#define SEQUENCE_CLIP_START_VA 0x00108EA0u   /* thiscall (clip, place, 0, blend, 0) -> bool */
+#define RANDOM_IN_RANGE_VA     0x000D4300u   /* thiscall (float[2]) -> float */
+#define GAME_RANDOM_VA         0x00278A58u
+
+static const SequenceHostVtable *sequence_host(const ClipSequence *sequence)
+{
+    return GUEST(const SequenceHostVtable, GUEST_U32(sequence->host));
+}
+
+/* 0x0001AA10: start a step of the sequence: its clip, blended over the longer of its own blend in
+ * and the blend out of the step before (which wins over a NaN), then a random speed. `argument` is
+ * the argument's place, where the original keeps the blend (kept). */
+static void clip_sequence_start_step(ClipSequence *sequence, uint32_t step_va, float *argument)
+{
+    const SequenceStep *step = GUEST(const SequenceStep, step_va);
+    union { float f; uint32_t bits; } blend;
+    sequence->step = step_va;
+    blend.f = sequence->blend_out < step->blend_in ? step->blend_in : sequence->blend_out;
+    *argument = blend.f;
+    sequence->blend_out = step->blend_out;
+    const uint32_t start[5] = { step->clip, sequence->place, 0, blend.bits, 0 };
+    if (!(uint8_t)guest_thiscall(SEQUENCE_CLIP_START_VA, sequence->animator, 5, start))
+        guest_thiscall(sequence_host(sequence)->clip_missing, sequence->host, 0, NULL);
+    guest_thiscall(sequence_host(sequence)->duration, sequence->host, 0, NULL);
+    sequence->duration = (float)guest_pop_st0();
+
+    const uint32_t range = step_va + (uint32_t)offsetof(SequenceStep, speed_range);
+    guest_thiscall(RANDOM_IN_RANGE_VA, GAME_RANDOM_VA, 1, &range);
+    const float speed = (float)guest_pop_st0();
+    const uint32_t channel = GUEST(const SequenceAnimator, sequence->animator)->channel;
+    if (channel)
+        GUEST(SequenceChannel, channel)->speed = speed;
+}
+
+/* thiscall, one argument, ret 4, two saved registers; no result */
+void objects_glue_clip_sequence_start_step(void)
+{
+    const uint32_t entry = g_esp, step = guest_arg(0);
+    g_esp = entry - 8u;
+    clip_sequence_start_step(GUEST(ClipSequence, g_ecx), step, GUEST(float, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0001A880: forget which sequence plays and hand a message to the host, with a place for its
+ * answer that nothing reads. */
+static void clip_sequence_message(ClipSequence *sequence, uint32_t message, uint32_t answer)
+{
+    const uint32_t arguments[2] = { answer, message };
+    sequence->name = 0;
+    GUEST_U32(answer) = 0;
+    guest_thiscall(sequence_host(sequence)->hear, sequence->host, 2, arguments);
+}
+
+/* thiscall, one argument, ret 4, the answer's place the only local; no result */
+void objects_glue_clip_sequence_message(void)
+{
+    const uint32_t entry = g_esp, message = guest_arg(0);
+    g_esp = entry - 4u;
+    clip_sequence_message(GUEST(ClipSequence, g_ecx), message, entry - 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00018AC0: the host's side of that, in a character: its present behaviour hears the message. */
+#define CHARACTER_BEHAVIOUR_VA 0x000112E0u   /* thiscall () -> the behaviour */
+typedef struct {
+    uint8_t  unknown_0x00[0x228];
+    uint32_t sequence_host;      /* +0x228 */
+    uint32_t unknown_0x22C;
+    uint32_t sequence;           /* +0x230  the ClipSequence starts here */
+} SequencedCharacter;
+_Static_assert(offsetof(SequencedCharacter, sequence_host) == 0x228, "SequencedCharacter layout");
+_Static_assert(offsetof(SequencedCharacter, sequence) == 0x230, "SequencedCharacter layout");
+
+static void sequence_host_hear(uint32_t host, const uint32_t arguments[2])
+{
+    const uint32_t character = host - (uint32_t)offsetof(SequencedCharacter, sequence_host);
+    const uint32_t behaviour = guest_thiscall(CHARACTER_BEHAVIOUR_VA, character, 0, NULL);
+    guest_thiscall(GUEST_U32(GUEST_U32(behaviour)), behaviour, 2, arguments);
+}
+
+/* thiscall, two arguments, popped by the target of the original's tail jump (every behaviour's
+ * first method pops two): ret 8; no result */
+void objects_glue_sequence_host_hear(void)
+{
+    const uint32_t arguments[2] = { guest_arg(0), guest_arg(1) };
+    sequence_host_hear(g_ecx, arguments);
+    guest_return(8);
+}
+
+/* 0x00018A40: play a clip sequence on a character, by name (0x0001ACF0). */
+#define CLIP_SEQUENCE_PLAY_VA 0x0001ACF0u   /* thiscall (name) -> bool; not readable yet */
+
+static bool character_play_sequence(uint32_t character, uint32_t name)
+{
+    return (uint8_t)guest_thiscall(CLIP_SEQUENCE_PLAY_VA, character + (uint32_t)offsetof(SequencedCharacter, sequence),
+                                   1, &name) != 0;
+}
+
+/* thiscall, one argument, popped by the target of the original's tail jump: ret 4; al */
+void objects_glue_character_play_sequence(void)
+{
+    g_eax = character_play_sequence(g_ecx, guest_arg(0)) ? 1u : 0u;
+    guest_return(4);
+}
+
+/* 0x0001BFE0: a behaviour made of numbered parts goes on to part 1 when its time is up, and also
+ * while its actor's description has bit 0x10 set. Both can ask for it. */
+#define BEHAVIOUR_PART_ASK_VA 0x0003A390u   /* thiscall on the parts: (number) */
+enum { TIMED_LAST_PART = 1, DESCRIPTION_ENDS_IT = 0x10 };
+typedef struct {
+    uint32_t vtable;             /* +0x00  TimedBehaviourVtable * */
+    uint32_t actor;              /* +0x04 */
+    uint8_t  unknown_0x08[0x40];
+    struct {
+        uint8_t  unknown_0x00[0x0C];
+        uint32_t wanted;         /* +0x54 */
+        uint8_t  is_asked;       /* +0x58 */
+        uint8_t  unknown_0x11[7];
+    } parts;                     /* +0x48 */
+    float    time_left;          /* +0x60  seconds */
+} TimedBehaviour;
+_Static_assert(offsetof(TimedBehaviour, parts.wanted) == 0x54, "TimedBehaviour layout");
+_Static_assert(offsetof(TimedBehaviour, parts.is_asked) == 0x58, "TimedBehaviour layout");
+_Static_assert(offsetof(TimedBehaviour, time_left) == 0x60, "TimedBehaviour layout");
+typedef struct { uint8_t unknown_0x00[0x34]; uint32_t description; } TimedBehaviourVtable;   /* +0x34: () */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t flags; } TimedDescription;             /* +0x14 */
+
+static void timed_behaviour_step(uint32_t behaviour_va, float dt)
+{
+    TimedBehaviour *behaviour = GUEST(TimedBehaviour, behaviour_va);
+    const uint32_t parts = behaviour_va + (uint32_t)offsetof(TimedBehaviour, parts), last = TIMED_LAST_PART;
+    behaviour->time_left = (float)x87_sub(behaviour->time_left, dt);
+    if (behaviour->time_left < 0.0f)
+        guest_thiscall(BEHAVIOUR_PART_ASK_VA, parts, 1, &last);
+    const uint32_t description = guest_thiscall(GUEST(const TimedBehaviourVtable, behaviour->vtable)->description,
+                                                behaviour_va, 0, NULL);
+    if (GUEST(const TimedDescription, description)->flags & DESCRIPTION_ENDS_IT)
+        guest_thiscall(BEHAVIOUR_PART_ASK_VA, parts, 1, &last);
+}
+
+/* thiscall, one float, ret 4, one saved register; no result */
+void objects_glue_timed_behaviour_step(void)
+{
+    const uint32_t entry = g_esp;
+    const float dt = *GUEST(const float, entry + 4u);
+    g_esp = entry - 4u;
+    timed_behaviour_step(g_ecx, dt);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the time, and the request; the description is only asked for */
+int objects_writes_timed_behaviour_step(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(TimedBehaviour, time_left), sizeof(float));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(TimedBehaviour, parts.wanted), sizeof(uint32_t));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(TimedBehaviour, parts.is_asked), sizeof(uint8_t));
+}
+
+/* 0x00113CB0: is something that object_event_play started still going on? It depends on what kind
+ * of thing it was: a sound, until its voice has ended; a clip, while it is the one on its channel;
+ * an object, while there is one; a particle emitter of the object, or a light, while its place
+ * in its table is not marked ended or empty; and one more kind, by a bit of its own. Any other
+ * kind always is. The names of the kinds are read off the tests, not known. */
+#define VOICE_ENDED_VA      0x001046E0u   /* thiscall on a handle -> bool: handle_top_flag_set */
+#define CLIP_ON_CHANNEL_VA  0x00052ED0u   /* thiscall on the object: (channel) -> the clip's name */
+#define EVENT_LIGHTS_VA     0x002867A4u   /* the address of what holds the lights' table */
+enum { STARTED_SOUND = 1, STARTED_CLIP, STARTED_OBJECT, STARTED_EMITTER, STARTED_LIGHT, STARTED_OTHER };
+enum { STARTED_KIND_BITS = 0x0F, STARTED_CHANNEL_SHIFT = 10, STARTED_CHANNEL_BITS = 3 };
+enum { EMITTER_ENDED = 1, OTHER_ENDED = 4 };
+typedef struct {
+    uint8_t  unknown_0x00[0x44];
+    uint32_t bits;               /* +0x44  the kind, and a clip's channel */
+    uint32_t clip;               /* +0x48 */
+    uint8_t  unknown_0x4C[8];
+    uint32_t voice;              /* +0x54  a handle */
+    uint32_t unknown_0x58;
+    uint32_t object;             /* +0x5C */
+    uint32_t unknown_0x60;
+    int16_t  emitter;            /* +0x64  negative for none */
+    int16_t  light;              /* +0x66  the same */
+    uint32_t other;              /* +0x68  StartedOther * */
+} StartedEffect;
+_Static_assert(offsetof(StartedEffect, voice) == 0x54, "StartedEffect layout");
+_Static_assert(offsetof(StartedEffect, emitter) == 0x64, "StartedEffect layout");
+_Static_assert(offsetof(StartedEffect, other) == 0x68, "StartedEffect layout");
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t flags; uint32_t unknown_0x2C; } EmitterEntry;
+_Static_assert(sizeof(EmitterEntry) == 0x30, "EmitterEntry size");
+typedef struct { uint8_t unknown_0x00[8]; uint32_t entries; } EmitterTable;              /* +0x08  EmitterEntry[] */
+typedef struct { uint8_t unknown_0x00[0x98]; uint32_t emitters; } EmitterOwner;          /* +0x98  EmitterTable *, may be 0 */
+_Static_assert(offsetof(EmitterOwner, emitters) == 0x98, "EmitterOwner layout");
+typedef struct { uint32_t unknown_0x00, in_use; uint8_t unknown_0x08[0x14]; } LightEntry;
+_Static_assert(sizeof(LightEntry) == 0x1C, "LightEntry size");
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t entries; } LightTable;             /* +0x0C  LightEntry[] */
+typedef struct { uint32_t unknown_0x00, flags; } StartedOther;                           /* +0x04 */
+
+static bool started_emitter_runs(int16_t number, uint32_t owner)
+{
+    const uint32_t table = number >= 0 ? GUEST(const EmitterOwner, owner)->emitters : 0;
+    return table && !(GUEST(const EmitterEntry, GUEST(const EmitterTable, table)->entries)[number].flags & EMITTER_ENDED);
+}
+
+static bool started_light_is_on(int16_t number)
+{
+    if (number < 0)
+        return false;
+    const LightTable *table = GUEST(const LightTable, GUEST_U32(EVENT_LIGHTS_VA));
+    return GUEST(const LightEntry, table->entries)[number].in_use != 0;
+}
+
+static bool started_effect_goes_on(uint32_t effect_va, uint32_t owner)
+{
+    const StartedEffect *effect = GUEST(const StartedEffect, effect_va);
+    const uint32_t channel = effect->bits >> STARTED_CHANNEL_SHIFT & STARTED_CHANNEL_BITS;
+    switch (effect->bits & STARTED_KIND_BITS) {
+    case STARTED_SOUND:
+        return !(uint8_t)guest_thiscall(VOICE_ENDED_VA, effect_va + (uint32_t)offsetof(StartedEffect, voice), 0, NULL);
+    case STARTED_CLIP:
+        return guest_thiscall(CLIP_ON_CHANNEL_VA, owner, 1, &channel) == effect->clip;
+    case STARTED_OBJECT:
+        return effect->object != 0;
+    case STARTED_EMITTER:
+        return started_emitter_runs(effect->emitter, owner);
+    case STARTED_LIGHT:
+        return started_light_is_on(effect->light);
+    case STARTED_OTHER:
+        return effect->other && !(GUEST(const StartedOther, effect->other)->flags & OTHER_ENDED);
+    default:
+        return true;
+    }
+}
+
+/* thiscall, one argument, ret 4, one saved register; al */
+void objects_glue_started_effect_goes_on(void)
+{
+    const uint32_t entry = g_esp, owner = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = started_effect_goes_on(g_ecx, owner) ? 1u : 0u;
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* Asking the voice brings its flags up to date with those of what it belongs to (the word at
+ * +0xAC, as small_writes_handle_ac_4 has it); the other kinds only read. */
+typedef struct { uint8_t unknown_0x00[0xAC]; uint32_t flags; } StartedVoice;
+int objects_writes_started_effect_goes_on(GuestRange *out, int max)
+{
+    const StartedEffect *effect = GUEST(const StartedEffect, g_ecx);
+    if ((effect->bits & STARTED_KIND_BITS) != STARTED_SOUND || !effect->voice)
+        return 0;
+    return add_write_range(out, max, 0, effect->voice + (uint32_t)offsetof(StartedVoice, flags), sizeof(uint32_t));
+}
+
+/* 0x00113E00: the name of a mode, for a message. What the modes are of is not said. */
+#define MODE_NAME_SILENT_VA     0x0023625Cu   /* "Silent" */
+#define MODE_NAME_DEFAULT_VA    0x00229B74u   /* "Default" */
+#define MODE_NAME_STEALTH_VA    0x00236254u   /* "Stealth" */
+#define MODE_NAME_ENGAGED_VA    0x0023624Cu   /* "Engaged" */
+#define MODE_NAME_OVERRIDDEN_VA 0x00236240u   /* "Overridden" */
+#define MODE_NAME_UNKNOWN_VA    0x00236238u   /* "Unknown" */
+
+static uint32_t mode_name(uint32_t mode)
+{
+    static const uint32_t names[] = { MODE_NAME_SILENT_VA, MODE_NAME_DEFAULT_VA, MODE_NAME_STEALTH_VA,
+                                      MODE_NAME_ENGAGED_VA, MODE_NAME_OVERRIDDEN_VA };
+    return mode < sizeof names / sizeof names[0] ? names[mode] : MODE_NAME_UNKNOWN_VA;
+}
+
+void objects_glue_mode_name(void)   /* one argument, ret 4; the string's address */
+{
+    g_eax = mode_name(guest_arg(0));
+    guest_return(4);
 }

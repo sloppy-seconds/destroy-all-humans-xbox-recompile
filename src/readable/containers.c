@@ -4841,3 +4841,189 @@ int containers_writes_lookup_flag(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_esp + 4u, 4u);
 }
+
+/* 0x000F9020: empty the global pair set, first pair first: each is taken out and its node given back
+ * before its a is told (slot +0x10 of a's vtable, with the pair), so what that adds is met too. */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t pair_event; } PairOwnerClass;          /* +0x10  (pair) */
+_Static_assert(offsetof(PairOwnerClass, pair_event) == 0x10, "PairOwnerClass layout");
+typedef struct { uint32_t a, b; } PairTaken;
+
+static void pair_set_take_first(PairSet *set, PairTaken *pair)
+{
+    const uint32_t node_va = set->next;
+    PairNode *node = GUEST(PairNode, node_va);
+
+    pair->a = node->a;
+    pair->b = node->b;
+    GUEST(PairNode, node->prev)->next = node->next;
+    GUEST(PairNode, node->next)->prev = node->prev;
+    node->prev = 0;
+    set->used--;
+    node->next = set->free_list;
+    set->free_list = node_va;
+    set->count--;
+}
+
+static void pair_set_drain(uint32_t pair_va)
+{
+    const PairTaken *pair = GUEST(const PairTaken, pair_va);
+    while (GUEST(const PairSet, GUEST_U32(PAIR_SET_HOLDER))->count != 0) {
+        pair_set_take_first(GUEST(PairSet, GUEST_U32(PAIR_SET_HOLDER)), GUEST(PairTaken, pair_va));
+        guest_thiscall(GUEST(const PairOwnerClass, GUEST_U32(pair->a))->pair_event, pair->a, 1, &pair_va);
+    }
+}
+
+/* no arguments, not even ecx; plain ret; no caller reads a result. The pair is a local under the
+ * return address. What the owners write is not known: small_writes_decline. */
+void containers_glue_pair_set_drain(void)
+{
+    const uint32_t entry = g_esp, pair = entry - (uint32_t)sizeof(PairTaken);
+    g_esp = entry - 12u;
+    pair_set_drain(pair);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00136E70: give a compound object one more part: its shape at the end of the list at +0x88, and a word
+ * that goes with it at the end of an array made with the first one. Returns the number of parts. */
+#define COMPOUND_ALLOC_VA     0x0006B6F0u            /* cdecl (bytes) */
+#define INLINE_ARRAY_ROOM_VA  0x001342B0u            /* thiscall (to, from): inline_dword_array_make_room */
+enum { COMPOUND_PARTS_MOST = 50 };
+typedef struct { int32_t count; uint32_t word[COMPOUND_PARTS_MOST]; } CompoundWords;          /* +0x04 */
+typedef struct {
+    uint8_t  unknown_0x00[0x88];
+    uint32_t shapes;             /* +0x88  addresses */
+    uint32_t count;              /* +0x8C */
+    uint32_t words;              /* +0x90  CompoundWords *, 0 until the first part */
+} CompoundParts;
+_Static_assert(sizeof(CompoundWords) == 0xCC, "CompoundWords size");
+_Static_assert(offsetof(CompoundParts, shapes) == 0x88, "CompoundParts layout");
+_Static_assert(offsetof(CompoundParts, words) == 0x90, "CompoundParts layout");
+
+/* what an allocation and a free write (memory.c, types/heap.h) */
+int memory_alloc_16_writes(GuestRange *out, int max, int n, uint32_t size);
+int memory_alloc_16_object_writes(GuestRange *out, int max, int n, uint32_t size);
+int memory_free_writes(GuestRange *out, int max, int n, uint32_t block);
+
+static uint32_t compound_words_create(uint32_t passing)
+{
+    const uint32_t bytes = (uint32_t)sizeof(CompoundWords);
+    const uint32_t words = guest_thiscall(COMPOUND_ALLOC_VA, passing, 1, &bytes);
+    if (words)
+        GUEST(CompoundWords, words)->count = 0;
+    return words;
+}
+
+static uint32_t compound_words_at(uint32_t words_va, int32_t index)
+{
+    return words_va + (uint32_t)offsetof(CompoundWords, word) + (uint32_t)index * (uint32_t)sizeof(uint32_t);
+}
+
+static uint32_t compound_add_part(CompoundParts *c, uint32_t shape, uint32_t word)
+{
+    GUEST(uint32_t, c->shapes)[c->count] = shape;
+    c->count++;
+    if (!c->words)
+        c->words = compound_words_create(c->count);
+    const uint32_t words = c->words;
+    const int32_t index = GUEST(const CompoundWords, words)->count;
+    const uint32_t room[2] = { compound_words_at(words, index + 1), compound_words_at(words, index) };
+    guest_thiscall(INLINE_ARRAY_ROOM_VA, words, 2, room);
+    const uint32_t place = compound_words_at(words, index);
+    if (place)
+        *GUEST(uint32_t, place) = word;
+    return c->count;
+}
+
+/* thiscall (shape, word); ret 8; three saved registers */
+void containers_glue_compound_add_part(void)
+{
+    const uint32_t entry = g_esp, shape = guest_arg(0), word = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    g_eax = compound_add_part(GUEST(CompoundParts, g_ecx), shape, word);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* The shape's place, the count and the array's address, and the array's count and new word; for the first
+ * part the allocation, whose block holds the array. -1 when no free block fits: the original would go on
+ * with an array at address 0. */
+int containers_writes_compound_add_part(GuestRange *out, int max)
+{
+    const CompoundParts *c = GUEST(const CompoundParts, g_ecx);
+    int n = add_write_range(out, max, 0, c->shapes + c->count * (uint32_t)sizeof(uint32_t), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(CompoundParts, count), 2 * sizeof(uint32_t));
+    if (c->words) {
+        n = add_write_range(out, max, n, c->words, sizeof(int32_t));
+        return add_write_range(out, max, n, compound_words_at(c->words, GUEST(const CompoundWords, c->words)->count),
+                               sizeof(uint32_t));
+    }
+    const int allocated = memory_alloc_16_writes(out, max, n, (uint32_t)sizeof(CompoundWords));
+    n = memory_alloc_16_object_writes(out, max, n, (uint32_t)sizeof(CompoundWords));
+    return allocated < 0 || n == allocated ? -1 : n;         /* the block is one range more when there is one */
+}
+
+/* 0x00094D40: make the array hold one entry for each name of a list that names a resource which is there
+ * (inline_array24_set_only's entries, above), and free the list. A name of 0 ends it at once: the list is
+ * emptied first then. */
+#define NAMED_RESOURCE_FIND_VA 0x000954D0u           /* thiscall (name) -> resource, or 0 */
+#define NAME_LIST_ERASE_VA     0x00011C50u           /* thiscall (first, last) */
+#define NAME_LIST_FREE_VA      0x0006B710u           /* cdecl (block) */
+typedef struct { uint32_t count, capacity, names; } NameList;                                  /* checksums */
+_Static_assert(offsetof(NameList, names) == 8, "NameList layout");
+
+static void inline_array24_append_resource(uint32_t self, uint32_t resource, uint32_t value, uint32_t element_va,
+                                           uint32_t result_va)
+{
+    ObjectElement24 *element = GUEST(ObjectElement24, element_va);
+    element->object = resource;
+    element->value = value;
+    element->zero[0] = element->zero[1] = element->zero[2] = 0;
+    element->object_field_0x10 = GUEST(const ArrayEntrySource, resource)->field_0x10;
+    const uint32_t args[3] = { result_va, inline_array24_at(self, GUEST(const InlineArray24, self)->count), element_va };
+    guest_thiscall(INLINE_ARRAY24_INSERT_VA, self, 3, args);
+}
+
+/* `list_va`: the caller's list, passed by value; `element_va` and `result_va`: room for an entry and for the
+ * address it is put at */
+static void inline_array24_set_named(uint32_t self, uint32_t list_va, uint32_t value, uint32_t element_va, uint32_t result_va)
+{
+    const NameList *list = GUEST(const NameList, list_va);
+    const uint32_t all[2] = { inline_array24_at(self, 0), inline_array24_at(self, GUEST(const InlineArray24, self)->count) };
+    guest_thiscall(INLINE_ARRAY24_ERASE_VA, self, 2, all);
+    const uint32_t names[2] = { list->names, list->names + list->count * (uint32_t)sizeof(uint32_t) };
+    for (uint32_t at = names[0]; at != names[1]; at += (uint32_t)sizeof(uint32_t)) {
+        const uint32_t name = GUEST_U32(at);
+        if (!name) {
+            guest_thiscall(NAME_LIST_ERASE_VA, list_va, 2, names);
+            break;
+        }
+        const uint32_t resource = guest_thiscall(NAMED_RESOURCE_FIND_VA, name, 0, NULL);
+        if (resource)
+            inline_array24_append_resource(self, resource, value, element_va, result_va);
+    }
+    guest_thiscall(NAME_LIST_FREE_VA, 0, 1, &list->names);
+}
+
+/* thiscall (count, capacity, block, value), ret 0x10: the list by value, then what each entry is given.
+ * Eight words of locals, among them where the insert puts an entry's address and then the entry itself, and
+ * four saved registers. After the walk the original also closes an empty gap in the list, which does nothing. No
+ * caller reads a result. */
+void containers_glue_inline_array24_set_named(void)
+{
+    const uint32_t entry = g_esp, value = guest_arg(3);
+    g_esp = entry - 0x30u;
+    inline_array24_set_named(g_ecx, entry + 4u, value, entry - 0x18u, entry - 0x1Cu);
+    g_esp = entry;
+    guest_return(16);
+}
+
+/* The array with an entry for every name (more than is written when some are not there), the list's count,
+ * and the free of its block. */
+int containers_writes_inline_array24_set_named(GuestRange *out, int max)
+{
+    const uint32_t count = guest_arg(0);
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)offsetof(InlineArray24, elements) + count * (uint32_t)sizeof(Element24));
+    n = add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+    return n < 0 ? -1 : memory_free_writes(out, max, n, guest_arg(2));
+}

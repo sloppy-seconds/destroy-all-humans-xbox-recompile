@@ -350,3 +350,77 @@ void abilities_glue_is_of_kind_00679937(void)   /* the same */
     g_esp = entry;
     guest_return(0);
 }
+
+/* 0x0005C260, 0x00062530, 0x00053FB0, 0x00053FD0: four more of the engine's checked casts: the
+ * object itself when it answers to the class id, else 0; and 0 stays 0. Their ids are B405C7B6
+ * (what the third-person camera calls a lockable object), 9D4EA2E9 (one of psychokinesis' own
+ * ids), F762918F (the ability the player's Move hands its first argument to) and 38082939 (the
+ * mover that gets the stick). */
+#define KIND_LOCKABLE_OBJECT 0xB405C7B6u
+#define KIND_PK_ABILITY      0x9D4EA2E9u
+#define KIND_STEERED_ABILITY 0xF762918Fu
+#define KIND_STICK_MOVER     0x38082939u
+
+static uint32_t object_as_kind(uint32_t object, uint32_t kind) { return object_is_of_kind(object, kind) ? object : 0; }
+static uint32_t as_lockable_object(uint32_t object) { return object_as_kind(object, KIND_LOCKABLE_OBJECT); }
+static uint32_t as_pk_ability(uint32_t object)      { return object_as_kind(object, KIND_PK_ABILITY); }
+static uint32_t as_steered_ability(uint32_t object) { return object_as_kind(object, KIND_STEERED_ABILITY); }
+static uint32_t as_stick_mover(uint32_t object)     { return object_as_kind(object, KIND_STICK_MOVER); }
+
+/* thiscall, plain ret, one saved register, all four */
+void abilities_glue_as_lockable_object(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = as_lockable_object(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void abilities_glue_as_pk_ability(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = as_pk_ability(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void abilities_glue_as_steered_ability(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = as_steered_ability(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void abilities_glue_as_stick_mover(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = as_stick_mover(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00061A90: the cast of as_rigid_body (the class check is the first virtual method) to a class
+ * of the HUD, 92102CE7: the marker the HUD puts on the current target (0x00061B20). */
+#define KIND_TARGET_RETICLE 0x92102CE7u
+
+static uint32_t as_target_reticle(uint32_t object)
+{
+    const uint32_t kind = KIND_TARGET_RETICLE;
+    if (!object)
+        return 0;
+    return (uint8_t)guest_thiscall(GUEST(const KindCheckVtable, GUEST_U32(object))->is_kind, object, 1, &kind) ? object : 0;
+}
+
+void abilities_glue_as_target_reticle(void)   /* thiscall, plain ret, one saved register */
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = as_target_reticle(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
