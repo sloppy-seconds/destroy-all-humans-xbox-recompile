@@ -17322,9 +17322,9 @@ static void music_mode_set(uint32_t keeper_va, uint32_t mode, uint32_t *slots)
  * caller reads no result */
 void objects_glue_music_mode_set(void)
 {
-    const uint32_t entry = g_esp;
+    const uint32_t entry = g_esp, mode = guest_arg(0);
     g_esp = entry - 0x14u;
-    music_mode_set(g_ecx, guest_arg(0), GUEST(uint32_t, entry + 4u));
+    music_mode_set(g_ecx, mode, GUEST(uint32_t, entry + 4u));
     g_esp = entry;
     guest_return(8);
 }
