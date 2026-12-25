@@ -2848,6 +2848,31 @@ int lists_writes_tracked_object_init(GuestRange *out, int max)
     return add_write_range(out, max, n, l->prev, sizeof(uint32_t));
 }
 
+/* 0x00093B30: go through the same list and draw (0x00093480) the ones whose byte at +0x40 is set; it is read here and
+ * again there. What the objects show is not known. */
+#define TRACKED_OBJECT_DRAW_VA 0x00093480u   /* thiscall on the object (); not readable yet */
+typedef struct { uint32_t next, prev, object; } TrackedNode;        /* the list itself is the first two */
+
+static void tracked_objects_draw(uint32_t list)
+{
+    for (uint32_t at = GUEST(const TrackedNode, list)->next; at != list; at = GUEST(const TrackedNode, at)->next) {
+        const uint32_t object = GUEST(const TrackedNode, at)->object;
+        if (GUEST(const TrackedObject, object)->zero_0x40)
+            guest_thiscall(TRACKED_OBJECT_DRAW_VA, object, 0, NULL);
+    }
+}
+
+/* thiscall on the list; plain ret; two saved registers; no result. Drawing writes what cannot be told beforehand:
+ * lists_writes_decline */
+void lists_glue_tracked_objects_draw(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    tracked_objects_draw(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
 /* 0x00116AF0: give an object back to the pool the game's manager keeps for a
  * kind of object. The kind arrives as a name hash; a hash the manager has no
  * pool for releases nothing. */

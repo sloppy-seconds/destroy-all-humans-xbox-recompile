@@ -361,6 +361,52 @@ int records_writes_record_mark_unlisted_slots(GuestRange *out, int max)
                                       - offsetof(Record248Slots, slot)));
 }
 
+/* ---------------------------------------------------------------- a control held down repeats */
+
+/* The controller's analog controls in its record: how far each is pressed now and was before, and when it
+ * counts as pressed again. (0x000FFA70 clears the last word of the first four: `cleared` above.) */
+typedef struct { float now, before; uint32_t repeat_at; } HeldControl;
+typedef struct { uint8_t unknown_0x000[0x14C]; HeldControl control[4]; } ControllerRecord;
+_Static_assert(offsetof(ControllerRecord, control[0].repeat_at) == 0x154, "ControllerRecord layout");
+_Static_assert(sizeof(HeldControl) == 0x0C, "HeldControl size");
+#define CONTROLLER_CLOCK_VA 0x000D83E0u      /* () -> milliseconds, from the processor's counter */
+enum { REPEAT_AFTER_MS = 500, REPEAT_EVERY_MS = 100 };
+
+static uint32_t controller_clock(void) { return guest_thiscall(CONTROLLER_CLOCK_VA, 0, 0, NULL); }
+
+/* 0x000FF090: does a control count as pressed in this step: it passes one half now, or has been past it for
+ * half a second and then every tenth of a second. A control let go never does. */
+static bool control_pressed_or_repeats(HeldControl *control, float now, float before)
+{
+    const float half = *GUEST(const float, 0x0023524Cu);     /* 0.5 */
+    if (!(now >= half))
+        return false;
+    if (half > before) {
+        control->repeat_at = controller_clock() + REPEAT_AFTER_MS;
+        return true;
+    }
+    if (!control->repeat_at || controller_clock() <= control->repeat_at)
+        return false;
+    control->repeat_at = controller_clock() + REPEAT_EVERY_MS;
+    return true;
+}
+
+/* It reads the clock, which gives a second run another answer: this one always declines. */
+int records_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* thiscall (which control, now, before), ret 0xC, one saved register; al is the result */
+void records_glue_control_pressed_or_repeats(void)
+{
+    const uint32_t entry = g_esp, which = guest_arg(0);
+    HeldControl *control = &GUEST(ControllerRecord, g_ecx)->control[which];
+    const float now = *GUEST(const float, entry + 8u), before = *GUEST(const float, entry + 12u);
+    g_esp = entry - 4u;
+    const bool pressed = control_pressed_or_repeats(control, now, before);
+    g_eax = (g_eax & ~0xFFu) | (pressed ? 1u : 0u);
+    g_esp = entry;
+    guest_return(12);
+}
+
 /* 0x000FEFD0: note that `self` uses record `index`: zero the record's first
  * two float entries (marking it dirty when it is live), then register the
  * pair in the global registry at *0x00258474 — an object already listed gets
@@ -786,14 +832,14 @@ typedef struct {
     ControllerEvent events[CONTROLLER_EVENTS];   /* +0x180 */
     uint8_t         unknown_0x1F8[0x246 - 0x1F8];
     uint8_t         changed;         /* +0x246 */
-} ControllerRecord;
-_Static_assert(offsetof(ControllerRecord, events) == 0x180, "ControllerRecord layout");
-_Static_assert(offsetof(ControllerRecord, changed) == 0x246, "ControllerRecord layout");
-_Static_assert(sizeof(ControllerRecord) == sizeof(Record248), "ControllerRecord size");
+} PortRecord;
+_Static_assert(offsetof(PortRecord, events) == 0x180, "PortRecord layout");
+_Static_assert(offsetof(PortRecord, changed) == 0x246, "PortRecord layout");
+_Static_assert(sizeof(PortRecord) == sizeof(Record248), "PortRecord size");
 
 static void controller_open(uint32_t record_va)
 {
-    ControllerRecord *c = GUEST(ControllerRecord, record_va);
+    PortRecord *c = GUEST(PortRecord, record_va);
     const uint32_t open[4] = { XDEVICE_TYPE_GAMEPAD_VA, c->port, 0, 0 }, what = CONTROLLER_CAME;
     c->handle = guest_call(XINPUT_OPEN_VA, 0, 0, 4, open);
     if (!c->handle)
@@ -804,7 +850,7 @@ static void controller_open(uint32_t record_va)
 
 static void controller_close(uint32_t record_va)
 {
-    ControllerRecord *c = GUEST(ControllerRecord, record_va);
+    PortRecord *c = GUEST(PortRecord, record_va);
     const uint32_t handle = c->handle;
     guest_call(XINPUT_CLOSE_VA, 0, 0, 1, &handle);
     c->handle = 0;
@@ -821,7 +867,7 @@ static void controllers_open_close(uint32_t ports, bool open)
         if (!(ports & 1u << i))
             continue;
         const uint32_t record_va = record_248_address(i);
-        const bool is_open = GUEST(const ControllerRecord, record_va)->handle != 0;
+        const bool is_open = GUEST(const PortRecord, record_va)->handle != 0;
         if (open && !is_open)
             controller_open(record_va);
         else if (!open && is_open)
@@ -839,9 +885,6 @@ void records_glue_controllers_open_close(void)
     g_esp = entry;
     guest_return(8);
 }
-
-int records_writes_decline(GuestRange *out, int max);
-int records_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
 
 /* 0x000F8580: start the controllers: tell the system there may be four, wait until it has looked for
  * them, and open those it found. */

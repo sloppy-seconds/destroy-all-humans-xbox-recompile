@@ -164,6 +164,17 @@ static inline uint32_t guest_call(uint32_t va, uint32_t ecx, uint32_t edx,
     return guest_call_raw(va, ecx, edx, nargs, args);
 }
 
+/* A call to one of the routines that also take an argument in edi, which the title's compiler gives
+ * some functions used in one file only. edi is put back afterwards. */
+static inline uint32_t guest_call_edi(uint32_t va, uint32_t ecx, uint32_t edi, unsigned nargs, const uint32_t *args)
+{
+    const uint32_t saved = g_edi;
+    g_edi = edi;
+    const uint32_t result = guest_call(va, ecx, 0, nargs, args);
+    g_edi = saved;
+    return result;
+}
+
 /* A thiscall: ecx = the object and edx left exactly as the caller left it. The
  * title's code does not set edx for a thiscall, so whatever it happens to hold is
  * an input to the callee; this says so once instead of every readable file
@@ -172,6 +183,19 @@ static inline uint32_t guest_thiscall(uint32_t va, uint32_t ecx, unsigned nargs,
                                       const uint32_t *args)
 {
     return guest_call(va, ecx, g_edx, nargs, args);
+}
+
+/* A local array whose size is only known while the routine runs (`_alloca`): the title's
+ * stack probe (0x00139D50, bytes in eax) touches the pages and moves esp down. It is called
+ * for real, so DAH_READABLE=trace sees the call the original made, and as guest_call puts esp
+ * back, esp is moved here. Returns the array's guest address; the glue restores esp. */
+#define GUEST_STACK_PROBE_VA 0x00139D50u
+static inline uint32_t guest_stack_alloc(uint32_t bytes)
+{
+    g_eax = bytes;
+    guest_thiscall(GUEST_STACK_PROBE_VA, 0, 0, NULL);
+    g_esp -= bytes;
+    return g_esp;
 }
 
 /* A float moved through the x87 (fld then fstp): bit-exact, except that a

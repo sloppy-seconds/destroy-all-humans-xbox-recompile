@@ -767,3 +767,78 @@ void movie_glue_film_pictures_release(void)
     g_esp = entry;
     guest_return(0);
 }
+
+
+/* 0x00122D70: one frame of player 2's film (RAD's Bink): wait until it is due, decode it and copy it into the
+ * texture that is not on the screen, then show that one. After the last frame the film is closed, and the last
+ * texture stays for two more calls before both are let go. Whether the film goes on. */
+#define P2_FILM_VA          0x0028681Cu      /* -> the Bink handle */
+#define P2_FRAMES_LEFT_VA   0x00286804u      /* calls left after the film's end */
+#define P2_COPY_RESULT_VA   0x00286820u      /* not 0: the copy was skipped */
+#define P2_TEXTURES_VA      0x00286810u      /* two, and their handles */
+#define P2_HANDLES_VA       0x00286808u      /* int16 */
+#define P2_SHOWN_VA         0x002591C8u      /* the holder of the texture shown */
+#define P2_LET_GO_VA        0x00122D20u      /* () */
+#define P2_HOLD_HANDLE_VA   0x000E5FF0u      /* thiscall (unit, handle) */
+#define BINK_WAIT_VA        0x0020C950u      /* stdcall (film): not 0 while it is too early */
+#define BINK_DO_FRAME_VA    0x0020CE60u      /* stdcall (film) */
+#define BINK_COPY_VA        0x0020CE20u      /* stdcall (film, to, pitch, height, x, y, flags) */
+#define BINK_NEXT_FRAME_VA  0x0020D460u      /* stdcall (film) */
+#define TEXTURE_LOCK_VA     0x001DC8D0u      /* stdcall (texture, level, out, rectangle, flags) */
+#define BINK_COPY_FLAGS     0x80000003u
+typedef struct { uint32_t width, height, frames, frame; } BinkFilm;
+typedef struct { uint32_t pitch, bits; } LockedTexture;
+
+static uint32_t film_call(uint32_t va)
+{
+    const uint32_t film = GUEST_U32(P2_FILM_VA);
+    return guest_call(va, 0, 0, 1, &film);
+}
+
+static void film_frame_copy(uint32_t locked_va)
+{
+    int16_t *channel = GUEST(int16_t, MOVIE_P2_CHANNEL_VA);
+    const uint32_t lock[5] = { GUEST(const uint32_t, P2_TEXTURES_VA)[*channel], 0, locked_va, 0, 0 };
+    guest_call(TEXTURE_LOCK_VA, 0, 0, 5, lock);
+    const LockedTexture *locked = GUEST(const LockedTexture, locked_va);
+    const uint32_t film = GUEST_U32(P2_FILM_VA);
+    const uint32_t copy[7] = { film, locked->bits, locked->pitch, GUEST(const BinkFilm, film)->height, 0, 0, BINK_COPY_FLAGS };
+    const uint32_t skipped = guest_call(BINK_COPY_VA, 0, 0, 7, copy);
+    GUEST_U32(P2_COPY_RESULT_VA) = skipped;
+    if (skipped)
+        return;
+    const uint32_t show[2] = { 0, (uint32_t)(int32_t)GUEST(const int16_t, P2_HANDLES_VA)[*channel] };
+    guest_thiscall(P2_HOLD_HANDLE_VA, P2_SHOWN_VA, 2, show);
+    *channel = (int16_t)((*channel - 1) & 1);
+}
+
+static bool film_step(uint32_t locked_va)
+{
+    if (GUEST_U32(P2_FRAMES_LEFT_VA)) {
+        if (--GUEST_U32(P2_FRAMES_LEFT_VA))
+            return true;
+        guest_call(P2_LET_GO_VA, 0, 0, 0, NULL);
+        return false;
+    }
+    while (film_call(BINK_WAIT_VA)) { }
+    film_call(BINK_DO_FRAME_VA);
+    film_frame_copy(locked_va);
+    film_call(BINK_NEXT_FRAME_VA);
+    const BinkFilm *film = GUEST(const BinkFilm, GUEST_U32(P2_FILM_VA));
+    if (film->frame != film->frames)
+        return true;
+    guest_call(P2_STOP_VA, 0, 0, 0, NULL);
+    return false;
+}
+
+/* no arguments; plain ret; the locked texture at entry - 8; the callers read al. The film's own buffers and the
+ * clock: movie_writes_decline. */
+void movie_glue_film_step(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    const bool goes_on = film_step(entry - 8u);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (goes_on ? 1u : 0u);
+    guest_return(0);
+}

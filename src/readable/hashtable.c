@@ -22,6 +22,7 @@
 #include "readable.h"
 #include "types/heap.h"
 #include <stdbool.h>
+#include <string.h>
 
 enum { SLOT_IN_USE = 0, SLOT_DELETED = 1, SLOT_NEVER_USED = 2 };
 #define HASH_NOT_FOUND 0xA00FA00Fu
@@ -1760,4 +1761,462 @@ int hash_writes_keyed_objects_add(GuestRange *out, int max)
     n = keyed_objects_table_ranges(out, max, n, &set->by_key);
     return add_write_range(out, max, n, set->by_key.entries,
                            (uint32_t)sizeof(HashEntry) * ((uint32_t)set->by_key.mask + 1u));
+}
+
+/* 0x000A77F0 (from 0x000A0120): may the thing be seen from the place the second of the nearest-target keepers measures from?
+ * The ray goes to the thing's place; whatever it hits is offered to that keeper, and unless that leaves something other than
+ * the thing there, it is seen. So is a thing right at the place. */
+#define SIGHT_VEC3_SUB_VA        0x000D4820u /* ecx = out, edx = a; (b): out = a - b */
+#define SIGHT_VEC3_LENGTH_VA     0x000D4E40u /* ecx -> float */
+#define SIGHT_VEC3_SCALE_VA      0x000D4A10u /* ecx = out, edx = in; (float) */
+#define SIGHT_SET_DIRECTION_VA   0x0009D4B0u /* thiscall (direction): set_point_scaled */
+#define SIGHT_SET_LENGTH_VA      0x00016950u /* thiscall (length): rescale_point */
+#define SIGHT_CAST_VA            0x001242E0u /* thiscall (hit out) -> hit anything? not readable yet */
+#define SIGHT_OFFER_VA           0x000A74D0u /* nearest_target_offer (above) */
+#define SIGHT_REF_RESOLVE_VA     0x000A6F60u /* thiscall () -> the object, or 0 */
+#define SIGHT_CLOSE_VA           0x00230174u
+#define SIGHT_ONE_VA             0x00225C28u /* 1.0f */
+enum { SORT_IN_SIGHT = 1 };
+typedef struct {
+    uint8_t     unknown_0x00[0x14];
+    uint32_t    ray;             /* +0x14 */
+    uint8_t     unknown_0x18[0x1C];
+    uint32_t    filter;          /* +0x34  what the ray goes through, passed on */
+    uint8_t     unknown_0x38[4];
+    NearestTarget nearest[3];    /* +0x3C */
+    uint32_t    sort;            /* +0x120 */
+} SightTargets;
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t set_position; uint8_t unknown_0x1C[0x44]; uint32_t set_filter; } SightRayVtable;
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t place; uint8_t unknown_0x20[0x28]; uint32_t object; } SeenVtable;
+typedef struct {                 /* a cast's result, in the original's locals */
+    TargetPlace place, normal;   /* +0x00 */
+    float       fraction;        /* +0x18 */
+    uint32_t    ray, thing;      /* +0x1C  whose ray; what was hit */
+    uint16_t    field_0x24, unknown_0x26;
+    uint32_t    field_0x28[4];
+} SightHit;
+_Static_assert(offsetof(SightTargets, ray) == 0x14 && offsetof(SightTargets, filter) == 0x34, "SightTargets layout");
+_Static_assert(offsetof(SightTargets, nearest) == 0x3C && offsetof(SightTargets, sort) == 0x120, "SightTargets layout");
+_Static_assert(offsetof(SightRayVtable, set_filter) == 0x60 && offsetof(SeenVtable, object) == 0x48, "sight vtables");
+_Static_assert(offsetof(NearestTarget, unknown_0x38) == 0x38, "NearestTarget: the direction");
+_Static_assert(offsetof(SightHit, thing) == 0x20 && sizeof(SightHit) == 0x38, "SightHit layout");
+
+static bool sight_ray_hits(const SightTargets *targets, uint32_t from_va, uint32_t direction_va, float distance, uint32_t hit_va)
+{
+    const uint32_t ray = targets->ray;
+    const union { float f; uint32_t bits; } length = { distance };
+    guest_thiscall(GUEST(const SightRayVtable, GUEST_U32(ray))->set_filter, ray, 1, &targets->filter);
+    guest_thiscall(GUEST(const SightRayVtable, GUEST_U32(ray))->set_position, ray, 1, &from_va);
+    guest_thiscall(SIGHT_SET_DIRECTION_VA, ray, 1, &direction_va);
+    guest_thiscall(SIGHT_SET_LENGTH_VA, ray, 1, &length.bits);
+    SightHit *hit = GUEST(SightHit, hit_va);
+    hit->fraction = 0.0f;
+    hit->ray = 0;
+    hit->thing = 0;
+    hit->field_0x24 = 0;
+    memset(hit->field_0x28, 0, sizeof hit->field_0x28);
+    return (guest_thiscall(SIGHT_CAST_VA, ray, 1, &hit_va) & 0xFFu) != 0;
+}
+
+static bool target_in_sight(uint32_t targets_va, uint32_t thing, uint32_t hit_va)
+{
+    SightTargets *targets = GUEST(SightTargets, targets_va);
+    const uint32_t keeper_va = targets_va + (uint32_t)(offsetof(SightTargets, nearest) + SORT_IN_SIGHT * sizeof(NearestTarget));
+    NearestTarget *keeper = GUEST(NearestTarget, keeper_va);
+    const uint32_t from_va = targets_va + (uint32_t)(offsetof(SightTargets, nearest) + offsetof(NearestTarget, point));
+    const uint32_t point_va = keeper_va + (uint32_t)offsetof(NearestTarget, point);
+    const uint32_t direction_va = keeper_va + (uint32_t)offsetof(NearestTarget, unknown_0x38);
+    keeper->point = targets->nearest[0].point;
+    const uint32_t place = guest_thiscall(GUEST(const SeenVtable, GUEST_U32(thing))->place, thing, 0, NULL);
+    guest_call(SIGHT_VEC3_SUB_VA, direction_va, place, 1, &from_va);
+    guest_thiscall(SIGHT_VEC3_LENGTH_VA, direction_va, 0, NULL);
+    const double distance = guest_pop_st0();
+    if (distance < *GUEST(const float, SIGHT_CLOSE_VA))
+        return true;
+    const union { float f; uint32_t bits; } unit = { (float)x87_div(*GUEST(const float, SIGHT_ONE_VA), (float)distance) };
+    guest_call(SIGHT_VEC3_SCALE_VA, direction_va, direction_va, 1, &unit.bits);
+    keeper->taken = 0;
+    targets->sort = SORT_IN_SIGHT;
+    if (sight_ray_hits(targets, point_va, direction_va, (float)distance, hit_va)) {
+        const uint32_t hit_thing = GUEST(const SightHit, hit_va)->thing;
+        const uint32_t offer[3] = { guest_thiscall(GUEST(const SeenVtable, GUEST_U32(hit_thing))->object, hit_thing, 0, NULL),
+                                    hit_va, hit_va + (uint32_t)offsetof(SightHit, normal) };
+        guest_thiscall(SIGHT_OFFER_VA, targets_va, 3, offer);
+    }
+    const bool seen = !keeper->taken || guest_thiscall(SIGHT_REF_RESOLVE_VA, keeper_va, 0, NULL) == thing;
+    targets->sort = 0;
+    return seen;
+}
+
+/* thiscall (thing); ret 4; al is the result; 0x3C bytes of locals, the hit last, and four saved registers. The ray's own
+ * routines keep what they hit: hash_writes_decline. */
+void hash_glue_target_in_sight(void)
+{
+    const uint32_t entry = g_esp, thing = guest_arg(0);
+    g_esp = entry - 0x4Cu;
+    const bool seen = target_in_sight(g_ecx, thing, entry - (uint32_t)sizeof(SightHit));
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (seen ? 1u : 0u);
+    guest_return(4);
+}
+
+/* 0x0009D710 (from the message handler 0x0009ECF0): work out where a body aims. First what is looked at: a ray from the
+ * camera along the look. Then from where and which way to shoot: at the target that is forced, or as the body faces, or by the
+ * general rule (0x0009FDC0), or, for an ability that asks for it, at what the holder is after. Both the place aimed at and
+ * the place aimed from ease towards what comes out, and the holder's ray is pointed. */
+#define AIM_LOOK_VA            0x0009D620u   /* thiscall (direction out): tilted_look_direction */
+#define AIM_SOLVE_VA           0x0009FDC0u   /* thiscall (direction and start out, yaw, 0); not readable yet */
+#define AIM_YAW_VA             0x00081800u   /* thiscall () -> float */
+#define AIM_PITCH_VA           0x00081820u
+#define AIM_AS_IT_FACES_VA     0x00081A50u   /* thiscall () -> al: is_of_kind_00679937 */
+#define AIM_ON_FOOT_VA         0x00082550u   /* thiscall () -> al: fields_30_34_equal */
+#define AIM_NOT_FLAGGED_VA     0x0008C190u   /* thiscall () -> al: type_flag_3_clear */
+#define AIM_HOLDER_REF_VA      0x000A7490u   /* thiscall (out) -> out: target_holder_ref */
+#define AIM_HOLDER_POINT_VA    0x000A7460u   /* thiscall (out) -> al: whether it has one */
+#define AIM_REF_COPY_VA        0x000A7050u   /* thiscall (from): all 20 bytes */
+#define AIM_REF_PLACE_VA       0x000A7080u   /* thiscall (from): the place only */
+#define AIM_REF_LIVE_VA        0x000A6F50u   /* thiscall () -> al */
+#define AIM_REF_REFRESH_VA     0x000A70A0u   /* thiscall () -> its place, as it is now */
+#define AIM_RAY_VA             0x000A7790u   /* thiscall (start, direction, place): ray_aim */
+#define AIM_EASE_VA            0x0005BC30u   /* thiscall (target, rate times seconds): blend_toward */
+#define AIM_CLOCK_USER_VA      0x000C7E80u   /* thiscall (seconds): does nothing */
+#define AIM_VEC3_ADD_VA        0x000D4770u   /* ecx = out, edx = a; (b) */
+#define AIM_VEC3_ADD_SCALED_VA 0x000D4B10u   /* ecx = in place, edx = b; (scale) */
+#define AIM_VEC3_NORMALIZE_VA  0x000D5010u
+#define AIM_SIN_VA             0x000D44D0u
+#define AIM_COS_VA             0x000D4420u
+#define AIM_CLOCK_PTR_VA       0x00286768u
+#define AIM_EASE_RATE_VA       0x0024A658u   /* 6.0f */
+#define AIM_EASE_LEAST_VA      0x0022F774u
+#define AIM_ZERO_PLACE_VA      0x00250A30u
+#define AIM_HALF_VA            0x00225C3Cu
+#define KIND_OF_CREATURE       0x6E347C52u
+enum { NOTHING_HIT = -1, NODE_KEEPS_FROM = 2 };
+typedef struct { uint32_t word[3]; } PlaceBits;                                            /* a place, moved as it is */
+typedef struct { PlaceBits place; uint32_t radius, id; } AimRef;                           /* TargetRef */
+typedef struct { float value, weight, scale; } AimEased;
+typedef struct { uint8_t unknown_0x00[0x20]; PlaceBits place; uint8_t flags, unknown_0x2D[0x33]; PlaceBits forward; } AimNode;
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t node; } AimNodeHolder;               /* +0x10 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t placed[1]; uint8_t unknown_0x1C[0x118]; uint32_t node_holder; } AimBody;
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t body, unknown_0x34, carrier; } AimLink;
+typedef struct {
+    uint8_t  unknown_0x00[0xC0];
+    uint8_t  from_camera;        /* +0xC0 */
+    uint8_t  unknown_0xC1[0x47];
+    uint32_t reach;              /* +0x108  float */
+    float    range;              /* +0x10C */
+} AimAbilityKind;
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0x0C]; uint32_t kind; uint8_t unknown_0x14[0x20]; uint8_t own_reach; } AimAbility;
+typedef struct { uint8_t unknown_0x00[0x40]; PlaceBits start; uint32_t start_w; uint8_t unknown_0x50[0x71]; uint8_t takes_all; } AimLookRay;
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t ray; uint8_t unknown_0x14[0x18]; uint32_t lead; } AimHolder;   /* lead: float */
+typedef struct {
+    uint8_t   unknown_0x00[0x38];
+    uint32_t  link;              /* +0x38  AimLink * */
+    uint32_t  body;              /* +0x3C  AimBody * */
+    uint32_t  holder;            /* +0x40  AimHolder * */
+    uint32_t  look_ray;          /* +0x44  AimLookRay * */
+    uint8_t   looks_at_thing;    /* +0x48 */
+    uint8_t   unknown_0x49[0x0F];
+    uint32_t  ability;           /* +0x58  AimAbility *, or 0 */
+    PlaceBits aim;               /* +0x5C */
+    PlaceBits from;              /* +0x68 */
+    uint8_t   unknown_0x74[8];
+    PlaceBits aim_kept;          /* +0x7C */
+    AimEased  aim_eased[3];      /* +0x88 */
+    uint8_t   unknown_0xAC[0x0C];
+    AimEased  from_eased[3];     /* +0xB8 */
+    uint8_t   unknown_0xDC[0x2C];
+    AimRef    forced;            /* +0x108 */
+    AimRef    from_ref;          /* +0x11C */
+    AimRef    aimed;             /* +0x130 */
+    AimRef    looked_at;         /* +0x144 */
+    uint32_t  clock_user[1];     /* +0x158 */
+} AimingPart;
+_Static_assert(offsetof(AimNode, flags) == 0x2C && offsetof(AimNode, forward) == 0x60, "AimNode layout");
+_Static_assert(offsetof(AimBody, node_holder) == 0x134 && offsetof(AimLink, carrier) == 0x38, "AimBody layout");
+_Static_assert(offsetof(AimAbilityKind, reach) == 0x108 && offsetof(AimAbility, own_reach) == 0x34, "AimAbility layout");
+_Static_assert(offsetof(AimLookRay, takes_all) == 0xC1 && offsetof(AimHolder, lead) == 0x2C, "AimHolder layout");
+_Static_assert(offsetof(AimingPart, ability) == 0x58 && offsetof(AimingPart, aim_eased) == 0x88, "AimingPart layout");
+_Static_assert(offsetof(AimingPart, from_eased) == 0xB8 && offsetof(AimingPart, forced) == 0x108, "AimingPart layout");
+_Static_assert(offsetof(AimingPart, looked_at) == 0x144 && offsetof(AimingPart, clock_user) == 0x158, "AimingPart layout");
+/* The virtual functions used here, of a thing hit, of what it is, of the body, of its place, of a carrier, of an ability. */
+typedef struct {
+    uint32_t place;              /* +0x00  () -> place: of the part of a body at +0x18 */
+    uint8_t  unknown_0x04[0x0C];
+    uint32_t damaged;            /* +0x10  () -> what can be damaged, or 0 */
+    uint32_t unknown_0x14;
+    uint32_t reference;          /* +0x18  () */
+    uint32_t is_of_kind;         /* +0x1C  (kind) -> al */
+    uint8_t  unknown_0x20[0x24];
+    uint32_t id;                 /* +0x44  () */
+    uint32_t object;             /* +0x48  () */
+    uint8_t  unknown_0x4C[0x1C];
+    uint32_t carried_place;      /* +0x68  (out) -> place */
+    uint8_t  unknown_0x6C[8];
+    uint32_t aims_at_holders;    /* +0x74  () -> al */
+    uint8_t  unknown_0x78[0xC4];
+    uint32_t muzzle;             /* +0x13C  (out) */
+} AimVtable;
+_Static_assert(offsetof(AimVtable, id) == 0x44 && offsetof(AimVtable, carried_place) == 0x68, "AimVtable layout");
+_Static_assert(offsetof(AimVtable, aims_at_holders) == 0x74 && offsetof(AimVtable, muzzle) == 0x13C, "AimVtable layout");
+typedef struct {                 /* the original's locals from its frame's bottom on */
+    uint8_t   registers[0x14];
+    PlaceBits direction;         /* +0x14  these two are also filled by 0x0009FDC0 as one */
+    PlaceBits start;             /* +0x20 */
+    union { PlaceBits place; AimRef ref; };          /* +0x2C */
+    PlaceBits look_start, look;  /* +0x40, +0x4C */
+    SightHit  hit;               /* +0x58 */
+    PlaceBits holder_point;      /* +0x90 */
+} AimFrame;
+_Static_assert(offsetof(AimFrame, place) == 0x2C && offsetof(AimFrame, look) == 0x4C, "AimFrame layout");
+_Static_assert(offsetof(AimFrame, hit) == 0x58 && sizeof(AimFrame) == 0x9C, "AimFrame layout");
+#define AIM_LOCAL(frame_va, name) ((frame_va) + (uint32_t)offsetof(AimFrame, name))
+#define AIM_PART(self, name)      ((self) + (uint32_t)offsetof(AimingPart, name))
+
+static const AimVtable *aim_vtable(uint32_t object) { return GUEST(const AimVtable, GUEST_U32(object)); }
+static bool aim_asks(uint32_t va, uint32_t object) { return (guest_thiscall(va, object, 0, NULL) & 0xFFu) != 0; }
+static uint32_t aim_bits(float f) { const union { float f; uint32_t bits; } u = { f }; return u.bits; }
+static float aim_angle(uint32_t va, uint32_t body) { guest_thiscall(va, body, 0, NULL); return (float)guest_pop_st0(); }
+
+static float aim_of_angle(uint32_t va, float angle)
+{
+    const uint32_t bits = aim_bits(angle);
+    guest_call(va, 0, 0, 1, &bits);
+    return (float)guest_pop_st0();
+}
+
+static void aim_add_scaled(uint32_t place_va, uint32_t by_va, float scale)
+{
+    const uint32_t bits = aim_bits(scale);
+    guest_call(AIM_VEC3_ADD_SCALED_VA, place_va, by_va, 1, &bits);
+}
+
+static const AimNode *aim_camera(const AimingPart *part)
+{
+    const AimBody *body = GUEST(const AimBody, GUEST(const AimLink, part->link)->body);
+    return GUEST(const AimNode, GUEST(const AimNodeHolder, body->node_holder)->node);
+}
+
+static PlaceBits aim_body_place(const AimingPart *part)
+{
+    const uint32_t placed = part->body + (uint32_t)offsetof(AimBody, placed);
+    return *GUEST(const PlaceBits, guest_thiscall(aim_vtable(placed)->place, placed, 0, NULL));
+}
+
+/* point the look's ray from the camera and one unit along the look, and cast it */
+static bool aim_look_cast(AimingPart *part, uint32_t self, uint32_t frame_va)
+{
+    AimFrame *frame = GUEST(AimFrame, frame_va);
+    const uint32_t look_start = AIM_LOCAL(frame_va, look_start), place = AIM_LOCAL(frame_va, place);
+    const uint32_t look = AIM_LOCAL(frame_va, look), hit = AIM_LOCAL(frame_va, hit);
+    uint32_t reach = aim_bits(200.0f);
+    if (part->ability && GUEST(const AimAbility, part->ability)->own_reach)
+        reach = GUEST(const AimAbilityKind, GUEST(const AimAbility, part->ability)->kind)->reach;
+    guest_thiscall(AIM_LOOK_VA, self, 1, &look);
+    frame->look_start = aim_camera(part)->place;
+    frame->place = frame->look;
+    guest_call(AIM_VEC3_ADD_VA, look_start, look_start, 1, &place);
+    AimLookRay *ray = GUEST(AimLookRay, part->look_ray);
+    ray->start = frame->look_start;
+    ray->start_w = 0;
+    guest_thiscall(SIGHT_SET_DIRECTION_VA, part->look_ray, 1, &look);
+    part->looked_at.id = (uint32_t)NOTHING_HIT;
+    guest_thiscall(SIGHT_SET_LENGTH_VA, part->look_ray, 1, &reach);
+    frame->hit.fraction = 0.0f;
+    frame->hit.ray = 0;
+    frame->hit.thing = 0;
+    frame->hit.field_0x24 = 0;
+    memset(frame->hit.field_0x28, 0, sizeof frame->hit.field_0x28);
+    return (guest_thiscall(SIGHT_CAST_VA, part->look_ray, 1, &hit) & 0xFFu) != 0;
+}
+
+/* nothing to look at: a place 20 along the look */
+static void aim_look_far(AimingPart *part, uint32_t self, uint32_t frame_va)
+{
+    const uint32_t place = AIM_LOCAL(frame_va, place);
+    GUEST(AimFrame, frame_va)->place = aim_camera(part)->place;
+    aim_add_scaled(place, AIM_LOCAL(frame_va, look), 20.0f);
+    guest_thiscall(AIM_REF_PLACE_VA, AIM_PART(self, looked_at), 1, &place);
+    part->looks_at_thing = 0;
+}
+
+static void aim_look(AimingPart *part, uint32_t self, uint32_t frame_va)
+{
+    static const uint32_t k_creature = KIND_OF_CREATURE;
+    const uint32_t hit = AIM_LOCAL(frame_va, hit);
+    if (!aim_look_cast(part, self, frame_va)) {
+        aim_look_far(part, self, frame_va);
+        return;
+    }
+    const uint32_t thing = GUEST(const SightHit, hit)->thing, object = guest_thiscall(aim_vtable(thing)->object, thing, 0, NULL);
+    const uint32_t damaged = guest_thiscall(aim_vtable(object)->damaged, object, 0, NULL);
+    if (!damaged)
+        return;                  /* what was looked at before stays (kept) */
+    if ((guest_thiscall(aim_vtable(damaged)->is_of_kind, damaged, 1, &k_creature) & 0xFFu) && !aim_asks(AIM_NOT_FLAGGED_VA, damaged)) {
+        aim_look_far(part, self, frame_va);
+        return;
+    }
+    guest_thiscall(AIM_REF_PLACE_VA, AIM_PART(self, looked_at), 1, &hit);
+    if (guest_thiscall(aim_vtable(damaged)->reference, damaged, 0, NULL)) {
+        const uint32_t reference = guest_thiscall(aim_vtable(damaged)->reference, damaged, 0, NULL);
+        part->looked_at.id = guest_thiscall(aim_vtable(reference)->id, reference, 0, NULL);
+    }
+    part->looks_at_thing = 1;
+}
+
+/* what the holder is after, to begin with */
+static void aim_at_holders(const AimingPart *part, uint32_t self, uint32_t frame_va)
+{
+    const uint32_t ref = AIM_LOCAL(frame_va, ref), point = AIM_LOCAL(frame_va, holder_point), aimed = AIM_PART(self, aimed);
+    const uint32_t from = guest_thiscall(AIM_HOLDER_REF_VA, part->holder, 1, &ref);
+    guest_thiscall(AIM_REF_COPY_VA, aimed, 1, &from);
+    if (guest_thiscall(AIM_HOLDER_POINT_VA, part->holder, 1, &point) & 0xFFu)
+        guest_thiscall(AIM_REF_PLACE_VA, aimed, 1, &point);
+}
+
+/* where a shot starts */
+static void aim_start(const AimingPart *part, uint32_t frame_va)
+{
+    AimFrame *frame = GUEST(AimFrame, frame_va);
+    const uint32_t ability = part->ability, place = AIM_LOCAL(frame_va, place), start = AIM_LOCAL(frame_va, start);
+    if (ability && GUEST(const AimAbilityKind, GUEST(const AimAbility, ability)->kind)->from_camera) {
+        frame->start = aim_camera(part)->place;
+    } else if (!aim_asks(AIM_ON_FOOT_VA, part->link)) {
+        const uint32_t carrier = GUEST(const AimLink, part->link)->carrier;
+        frame->start = *GUEST(const PlaceBits, guest_thiscall(aim_vtable(carrier)->carried_place, carrier, 1, &place));
+    } else {
+        guest_thiscall(aim_vtable(part->body)->muzzle, part->body, 1, &start);
+    }
+}
+
+static void aim_at_forced(AimingPart *part, uint32_t self, uint32_t frame_va)
+{
+    const uint32_t forced = AIM_PART(self, forced), aim = AIM_PART(self, aim);
+    const uint32_t start = AIM_LOCAL(frame_va, start), direction = AIM_LOCAL(frame_va, direction), ref = AIM_LOCAL(frame_va, ref);
+    part->aim = *GUEST(const PlaceBits, guest_thiscall(AIM_REF_REFRESH_VA, forced, 0, NULL));
+    guest_call(SIGHT_VEC3_SUB_VA, direction, aim, 1, &start);
+    guest_call(AIM_VEC3_NORMALIZE_VA, direction, 0, 0, NULL);
+    const uint32_t holders = guest_thiscall(AIM_HOLDER_REF_VA, part->holder, 1, &ref);
+    const uint32_t after = guest_thiscall(SIGHT_REF_RESOLVE_VA, holders, 0, NULL);
+    if (after == guest_thiscall(SIGHT_REF_RESOLVE_VA, forced, 0, NULL))
+        guest_thiscall(AIM_HOLDER_POINT_VA, part->holder, 1, &aim);
+}
+
+/* straight ahead, half the ability's range or 10 */
+static void aim_as_it_faces(AimingPart *part, uint32_t self, uint32_t frame_va)
+{
+    static const uint32_t k_zero_place = AIM_ZERO_PLACE_VA;
+    const uint32_t direction = AIM_LOCAL(frame_va, direction);
+    guest_thiscall(AIM_REF_PLACE_VA, AIM_PART(self, aimed), 1, &k_zero_place);
+    const float yaw = aim_angle(AIM_YAW_VA, part->body), pitch = aim_angle(AIM_PITCH_VA, part->body);
+    const float up = aim_of_angle(AIM_SIN_VA, pitch), side = aim_of_angle(AIM_SIN_VA, yaw), ahead = aim_of_angle(AIM_COS_VA, yaw);
+    GUEST(AimFrame, frame_va)->direction = (PlaceBits){ { aim_bits(ahead), aim_bits(side), aim_bits(up) } };
+    guest_call(AIM_VEC3_NORMALIZE_VA, direction, 0, 0, NULL);
+    part->aim = aim_body_place(part);
+    float distance = 10.0f;
+    if (part->ability)
+        distance = (float)x87_mul(GUEST(const AimAbilityKind, GUEST(const AimAbility, part->ability)->kind)->range,
+                                  *GUEST(const float, AIM_HALF_VA));
+    aim_add_scaled(AIM_PART(self, aim), direction, distance);
+}
+
+static void aim_by_rule(AimingPart *part, uint32_t self, uint32_t frame_va, float yaw)
+{
+    const uint32_t direction = AIM_LOCAL(frame_va, direction), aim = AIM_PART(self, aim);
+    const uint32_t solve[3] = { direction, aim_bits(yaw), 0 };
+    guest_thiscall(AIM_SOLVE_VA, self, 3, solve);
+    part->aim = GUEST(const AimFrame, frame_va)->start;
+    guest_call(AIM_VEC3_ADD_SCALED_VA, aim, direction, 1, &GUEST(const AimHolder, part->holder)->lead);
+    guest_thiscall(AIM_HOLDER_POINT_VA, part->holder, 1, &aim);
+}
+
+static void aim_direction(AimingPart *part, uint32_t self, uint32_t frame_va, float yaw)
+{
+    const uint32_t ability = part->ability, aim = AIM_PART(self, aim);
+    const bool at_holders = ability && aim_asks(aim_vtable(ability)->aims_at_holders, ability);
+    GUEST(AimLookRay, GUEST(const AimHolder, part->holder)->ray)->takes_all = at_holders;
+    if (at_holders) {
+        guest_thiscall(AIM_HOLDER_POINT_VA, part->holder, 1, &aim);
+        GUEST(AimFrame, frame_va)->direction = (PlaceBits){ { 0, 0, aim_bits(-1.0f) } };
+    } else if (aim_asks(AIM_REF_LIVE_VA, AIM_PART(self, forced))) {
+        aim_at_forced(part, self, frame_va);
+    } else if (aim_asks(AIM_AS_IT_FACES_VA, part->body)) {
+        aim_as_it_faces(part, self, frame_va);
+    } else {
+        aim_by_rule(part, self, frame_va, yaw);
+    }
+}
+
+static void aim_ease(uint32_t eased_va, const PlaceBits *to, float amount)
+{
+    for (uint32_t i = 0; i < 3; i++) {
+        const uint32_t ease[2] = { to->word[i], aim_bits(amount) };
+        guest_thiscall(AIM_EASE_VA, eased_va + i * (uint32_t)sizeof(AimEased), 2, ease);
+    }
+}
+
+static void aim_place_ease(AimingPart *part, uint32_t self, float seconds)
+{
+    const float rate = *GUEST(const float, AIM_EASE_RATE_VA);
+    if (rate > *GUEST(const float, AIM_EASE_LEAST_VA)) {
+        aim_ease(AIM_PART(self, aim_eased), &part->aim, (float)x87_mul(seconds, rate));
+        return;
+    }
+    part->aim_kept = part->aim;
+    for (int i = 0; i < 3; i++) {
+        memcpy(&part->aim_eased[i].value, &part->aim.word[i], sizeof(float));
+        part->aim_eased[i].weight = 1.0f;
+    }
+}
+
+static void aim_from_update(AimingPart *part, uint32_t self)
+{
+    const uint32_t from_ref = AIM_PART(self, from_ref);
+    if (aim_asks(AIM_REF_LIVE_VA, from_ref)) {
+        part->from = *GUEST(const PlaceBits, guest_thiscall(AIM_REF_REFRESH_VA, from_ref, 0, NULL));
+        return;
+    }
+    if (aim_asks(AIM_REF_LIVE_VA, from_ref))           /* asked twice (kept) */
+        return;
+    const uint32_t node = GUEST(const AimNodeHolder, GUEST(const AimBody, part->body)->node_holder)->node;
+    if (GUEST(const AimNode, node)->flags & NODE_KEEPS_FROM)
+        return;
+    part->from = aim_body_place(part);
+    aim_add_scaled(AIM_PART(self, from), node + (uint32_t)offsetof(AimNode, forward), -10.0f);
+}
+
+typedef struct { uint8_t unknown_0x00[0x10]; float seconds; } AimClock;                    /* +0x10 */
+
+static void aim_update(uint32_t self, uint32_t frame_va)
+{
+    AimingPart *part = GUEST(AimingPart, self);
+    const uint32_t aim = AIM_PART(self, aim);
+    if (GUEST(const AimLink, part->link)->body != part->body)
+        return;
+    aim_look(part, self, frame_va);
+    aim_at_holders(part, self, frame_va);
+    const float yaw = aim_angle(AIM_YAW_VA, part->body);
+    aim_start(part, frame_va);
+    aim_direction(part, self, frame_va, yaw);
+    guest_thiscall(AIM_REF_PLACE_VA, AIM_PART(self, aimed), 1, &aim);
+
+    const float seconds = GUEST(const AimClock, GUEST_U32(AIM_CLOCK_PTR_VA))->seconds;
+    aim_place_ease(part, self, seconds);
+    aim_from_update(part, self);
+    aim_ease(AIM_PART(self, from_eased), &part->from, (float)x87_mul(seconds, *GUEST(const float, AIM_EASE_RATE_VA)));
+    const uint32_t seconds_bits = aim_bits(seconds);
+    guest_thiscall(AIM_CLOCK_USER_VA, AIM_PART(self, clock_user), 1, &seconds_bits);
+    const uint32_t point[3] = { AIM_LOCAL(frame_va, start), AIM_LOCAL(frame_va, direction), aim };
+    guest_thiscall(AIM_RAY_VA, part->holder, 3, point);
+}
+
+/* thiscall; plain ret; 0x90 bytes of locals and three saved registers; no result read. The rays keep what they hit, and
+ * virtual functions of the ability and the body: hash_writes_decline. */
+void hash_glue_aim_update(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - (uint32_t)sizeof(AimFrame);
+    aim_update(g_ecx, entry - (uint32_t)sizeof(AimFrame));
+    g_esp = entry;
+    guest_return(0);
 }

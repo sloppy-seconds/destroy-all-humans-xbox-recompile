@@ -2705,3 +2705,640 @@ void powers_glue_ability_holder_put_named(void)
     g_esp = entry;
     guest_return(12);
 }
+
+
+/* ---- the lock's four abilities, and what the ones used on a target do with messages ---- */
+
+/* more of the abilities' virtual functions */
+typedef struct {
+    uint8_t  unknown_0x00[0x44];
+    uint32_t put_in_slot;        /* +0x44  () */
+    uint8_t  unknown_0x48[0x48];
+    uint32_t use_on;             /* +0x90  (target's handle, candidate) */
+    uint32_t target_handle;      /* +0x94  (candidate, out) */
+    uint32_t used_on;            /* +0x98  (target, or 0 for one of another kind) */
+} LockedAbilityVtable;
+_Static_assert(offsetof(LockedAbilityVtable, put_in_slot) == 0x44, "LockedAbilityVtable layout");
+_Static_assert(offsetof(LockedAbilityVtable, use_on) == 0x90, "LockedAbilityVtable layout");
+_Static_assert(offsetof(LockedAbilityVtable, target_handle) == offsetof(SlotAbilityVtable, target_handle), "LockedAbilityVtable layout");
+_Static_assert(offsetof(LockedAbilityVtable, used_on) == 0x98, "LockedAbilityVtable layout");
+typedef struct { uint8_t unknown_0x00[0x6C]; uint32_t start_effect; } LockTargetVtable;            /* +0x6C  (effect, 0, 0, 0, 1, 0) */
+typedef struct { uint8_t unknown_0x000[0x140]; uint32_t show_effect; } LockCharacterVtable;        /* +0x140 (effect, 0, 0, 0, 1) */
+_Static_assert(offsetof(LockTargetVtable, start_effect) == 0x6C, "LockTargetVtable layout");
+_Static_assert(offsetof(LockCharacterVtable, show_effect) == 0x140, "LockCharacterVtable layout");
+typedef struct { uint32_t ability; uint8_t enabled, unknown_0x05[3]; uint32_t found; } LockSlotFound;   /* a LockSlot */
+_Static_assert(sizeof(LockSlotFound) == sizeof(LockSlot) && offsetof(LockSlotFound, found) == 8, "LockSlotFound layout");
+typedef struct {                 /* the same object as LockAbility */
+    uint8_t       unknown_0x00[offsetof(LockAbility, slots)];
+    LockSlotFound slots[LOCK_SLOTS];     /* +0x68 */
+    uint32_t      candidate;     /* +0x98  what the slots' abilities were last asked about, 0 for none */
+} LockChoice;
+_Static_assert(offsetof(LockChoice, slots) == 0x68, "LockChoice layout");
+_Static_assert(offsetof(LockChoice, candidate) == offsetof(LockAbility, unknown_0x98), "LockChoice layout");
+typedef struct { uint8_t unknown_0x000[0x1E0]; uint32_t ability_key[LOCK_SLOTS]; } LockConfig;           /* +0x1E0 */
+_Static_assert(offsetof(LockConfig, ability_key) == 0x1E0, "LockConfig layout");
+typedef struct {                 /* the start of ScanAbility, as the lock fills it in */
+    uint8_t  unknown_0x00[0x44];
+    uint32_t number_in_lock;     /* +0x44 */
+    uint8_t  unknown_0x48[8];
+    uint32_t parent;             /* +0x50 */
+    uint32_t candidate;          /* +0x54 */
+} LockedAbility;
+_Static_assert(offsetof(LockedAbility, number_in_lock) == 0x44, "LockedAbility layout");
+_Static_assert(offsetof(LockedAbility, parent) == offsetof(ScanAbility, parent), "LockedAbility layout");
+_Static_assert(offsetof(LockedAbility, candidate) == offsetof(ScanAbility, unknown_0x54), "LockedAbility layout");
+#define ABILITY_TARGET_SET_VA  0x00097E60u   /* thiscall (handle, or NO_HANDLE); not readable yet */
+#define ABILITY_BY_KEY_VA      0x0009DDF0u   /* thiscall on the character's holder (key): list_10_find_3c */
+#define CHARACTER_STATE_ASK_VA 0x000817E0u   /* thiscall on the character (state) */
+#define EFFECT_OF_THE_LOCK     0x4C7F489Cu   /* on the target */
+#define EFFECT_LOCK_OVER       0x75E36B90u   /* on the character */
+enum { CHARACTER_STATE_USES_ABILITY = 0xFA };
+
+static const LockedAbilityVtable *locked_ability_vtable(uint32_t ability)
+{
+    return GUEST(const LockedAbilityVtable, GUEST_U32(ability));
+}
+static void ability_target_set(uint32_t ability, uint32_t handle) { guest_thiscall(ABILITY_TARGET_SET_VA, ability, 1, &handle); }
+static void ability_end_forced(uint32_t ability)
+{
+    static const uint32_t forced = 1;
+    guest_thiscall(ability_vtable(ability)->end, ability, 1, &forced);
+}
+static void ability_refusal_sound(uint32_t ability_va)
+{
+    const Ability *ability = GUEST(const Ability, ability_va);
+    const union { float f; uint32_t bits; } full_volume = { 1.0f };
+    const uint32_t play[2] = { GUEST(const AbilityConfig, ability->config)->refusal_sound, full_volume.bits };
+    guest_thiscall(PLAY_SOUND_VA, GUEST(const Character, ability->character)->sounds, 2, play);
+}
+
+/* what the target and the character show when the lock is on or over */
+static void target_shows_lock(uint32_t target)
+{
+    static const uint32_t start[6] = { EFFECT_OF_THE_LOCK, 0, 0, 0, 1, 0 };
+    guest_thiscall(GUEST(const LockTargetVtable, GUEST_U32(target))->start_effect, target, 6, start);
+}
+static void character_shows_lock_over(uint32_t character)
+{
+    static const uint32_t show[5] = { EFFECT_LOCK_OVER, 0, 0, 0, 1 };
+    guest_thiscall(SCAN_OVER_VA, character, 0, NULL);
+    guest_thiscall(GUEST(const LockCharacterVtable, GUEST_U32(character))->show_effect, character, 5, show);
+}
+
+/* 0x00098EE0: slot +0x9C of the ability with the vtable 0x0022FF50, and the end of another's (0x000998F0): the use on a
+ * target is over. */
+static void locked_ability_target_done(uint32_t ability, uint32_t target)
+{
+    if (!target)
+        return;
+    target_shows_lock(target);
+    character_shows_lock_over(GUEST(const Ability, ability)->character);
+}
+
+/* thiscall (target, not used); ret 8; one saved register; no caller of the slot reads a result: powers_writes_decline */
+void powers_glue_locked_ability_target_done(void)
+{
+    const uint32_t entry = g_esp, target = guest_arg(0);
+    g_esp = entry - 4u;
+    locked_ability_target_done(g_ecx, target);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x00098F30: slot +0x90 of five abilities used through the lock: take the target and begin, or let it go again. */
+static bool locked_ability_use_on(uint32_t ability_va, uint32_t handle, uint32_t candidate)
+{
+    LockedAbility *ability = GUEST(LockedAbility, ability_va);
+    ability_target_set(ability_va, handle);
+    ability->candidate = candidate;
+    if (!(uint8_t)guest_thiscall(ability_vtable(ability_va)->try_begin, ability_va, 0, NULL)) {
+        ability_target_set(ability_va, NO_HANDLE);
+        ability->candidate = 0;
+        return false;
+    }
+    const uint32_t target = ability_target(ability_va);
+    const uint32_t scanned = target && target_is_kind(target, KIND_SCANNED) ? target : 0;
+    guest_thiscall(locked_ability_vtable(ability_va)->used_on, ability_va, 1, &scanned);
+    return true;
+}
+
+/* thiscall (handle, candidate); ret 8; two saved registers; al, which the slot's one caller (0x0009A380) does not even
+ * read: powers_writes_decline */
+void powers_glue_locked_ability_use_on(void)
+{
+    const uint32_t entry = g_esp, handle = guest_arg(0), candidate = guest_arg(1);
+    g_esp = entry - 8u;
+    const bool begun = locked_ability_use_on(g_ecx, handle, candidate);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (begun ? 1u : 0u);
+    guest_return(8);
+}
+
+/* 0x0009A290: slot +0x44 of the lock ability: find the four abilities its configuration names among the character's, and
+ * tell each it is one of the lock's. One that is not there is not expected (kept). */
+static void lock_slots_fill(uint32_t lock_va)
+{
+    LockChoice *lock = GUEST(LockChoice, lock_va);
+    const Ability *base = GUEST(const Ability, lock_va);
+    guest_thiscall(ABILITY_PUT_IN_SLOT_VA, lock_va, 0, NULL);
+    const Character *character = GUEST(const Character, base->character);
+    for (uint32_t i = 0; i < LOCK_SLOTS; i++) {
+        const uint32_t key = GUEST(const LockConfig, base->config)->ability_key[i];
+        const uint32_t ability = guest_thiscall(ABILITY_BY_KEY_VA, character->lock, 1, &key);
+        lock->slots[i].ability = ability;
+        GUEST(LockedAbility, ability)->parent = lock_va;
+        GUEST(LockedAbility, ability)->number_in_lock = i;
+        guest_thiscall(locked_ability_vtable(ability)->put_in_slot, ability, 0, NULL);
+    }
+}
+
+/* thiscall; plain ret; a local and four saved registers; no caller of the slot reads a result: powers_writes_decline */
+void powers_glue_lock_slots_fill(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    lock_slots_fill(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0009A2F0: ask each of the four whether it has something to act on in the candidate: the answers are what the lock
+ * offers. The last one that has gives the lock its target. `counter` is the argument's slot, where the original counts. */
+static bool lock_candidate_take(uint32_t lock_va, uint32_t candidate, uint32_t *counter)
+{
+    LockChoice *lock = GUEST(LockChoice, lock_va);
+    uint32_t target = NO_HANDLE;
+    if (!candidate) {
+        for (int i = 0; i < LOCK_SLOTS; i++)
+            lock->slots[i].enabled = 0;
+        return false;
+    }
+    *counter = LOCK_SLOTS;
+    for (uint32_t i = 0; i < LOCK_SLOTS; i++) {
+        LockSlotFound *slot = &lock->slots[i];
+        if (slot->ability) {
+            const uint32_t ask[2] = { candidate, lock_va + (uint32_t)(offsetof(LockChoice, slots) + i * sizeof *slot
+                                                                      + offsetof(LockSlotFound, found)) };
+            const uint32_t handle = guest_thiscall(locked_ability_vtable(slot->ability)->target_handle, slot->ability, 2, ask);
+            slot->enabled = handle != NO_HANDLE;
+            if (handle != NO_HANDLE)
+                target = handle;
+        }
+        *counter = LOCK_SLOTS - 1 - i;
+    }
+    if (target == NO_HANDLE)
+        return false;
+    ability_target_set(lock_va, target);
+    lock->candidate = candidate;
+    return true;
+}
+
+/* thiscall (candidate); ret 4; four saved registers; al (its one caller, 0x0009A5A0, reads no more):
+ * powers_writes_decline */
+void powers_glue_lock_candidate_take(void)
+{
+    const uint32_t entry = g_esp, candidate = guest_arg(0);
+    g_esp = entry - 0x10u;
+    const bool taken = lock_candidate_take(g_ecx, candidate, GUEST(uint32_t, entry + 4u));
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (taken ? 1u : 0u);
+    guest_return(4);
+}
+
+/* 0x0009A380: use one of the four on the lock's target: it gets the lock and the target, and the lock ends. One with
+ * nothing to act on, or without a target, only makes the refusal's sound. `copy_va`: the argument's slot, where the
+ * original puts a copy of the target's handle. */
+static void lock_ability_use(uint32_t lock_va, uint32_t number, uint32_t copy_va)
+{
+    const Ability *base = GUEST(const Ability, lock_va);
+    const LockChoice *lock = GUEST(const LockChoice, lock_va);
+    const LockSlotFound *slot = &lock->slots[number];
+    GUEST_U32(copy_va) = base->target;
+    const bool has_target = guest_thiscall(HANDLE_GET_VA, copy_va, 0, NULL) != 0;
+    if (!slot->ability || !slot->enabled || !has_target) {
+        ability_refusal_sound(lock_va);
+        return;
+    }
+    const uint32_t character = base->character, ability = slot->ability, state = CHARACTER_STATE_USES_ABILITY;
+    guest_thiscall(SET_LOCK_OWNER_VA, GUEST(const Character, character)->lock, 1, &ability);
+    const uint32_t use[2] = { base->target, lock->candidate };
+    guest_thiscall(locked_ability_vtable(slot->ability)->use_on, slot->ability, 2, use);
+    ability_target_set(lock_va, NO_HANDLE);
+    ability_end_forced(lock_va);
+    guest_thiscall(CHARACTER_STATE_ASK_VA, character, 1, &state);
+}
+
+/* thiscall (number, 0 to 3); ret 4; three saved registers; its one caller reads no result: powers_writes_decline */
+void powers_glue_lock_ability_use(void)
+{
+    const uint32_t entry = g_esp, number = guest_arg(0);
+    g_esp = entry - 0x0Cu;
+    lock_ability_use(g_ecx, number, entry + 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0009A510: a state's handler, the lock's idle one: on entering, nothing is offered and the target and the character
+ * show that the lock is over. */
+static void lock_state_idle(uint32_t lock_va, uint32_t message)
+{
+    LockChoice *lock = GUEST(LockChoice, lock_va);
+    if (message != MSG_ENTER)
+        return;
+    for (int i = 0; i < LOCK_SLOTS; i++)
+        lock->slots[i].enabled = 0;
+    lock->candidate = 0;
+    const uint32_t target = ability_target(lock_va);
+    if (target && target_is_kind(target, KIND_SCANNED))
+        target_shows_lock(target);
+    character_shows_lock_over(GUEST(const Ability, lock_va)->character);
+}
+
+/* thiscall (message, argument); ret 8; two saved registers; the machine reads no result: powers_writes_decline */
+void powers_glue_lock_state_idle(void)
+{
+    const uint32_t entry = g_esp, message = guest_arg(0);
+    g_esp = entry - 8u;
+    lock_state_idle(g_ecx, message);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x000A5680 and 0x000A7B60: slot +0x44 of two abilities with models: put in a slot, each hangs its model on
+ * the parts (+0x68) of what holds it; the second has four more. */
+#define WEAPON_MODEL_SHOW_VA   0x0009B7C0u   /* thiscall on the model (): weapon_model_show */
+#define WEAPON_MODEL_HANG_VA   0x0009B6E0u   /* thiscall on the model (place); not readable yet */
+enum { MODELS_AT_ONCE = 4 };
+typedef struct { uint8_t unknown_0x00[0x6C]; uint8_t model[4]; } AbilityWithModel;           /* +0x6C  where it starts */
+_Static_assert(offsetof(AbilityWithModel, model) == 0x6C, "AbilityWithModel layout");
+typedef struct {
+    uint8_t  unknown_0x000[0x2C];
+    uint32_t holder;             /* +0x02C */
+    uint8_t  unknown_0x030[0x14];
+    uint8_t  model[4];           /* +0x044  where it starts */
+    uint8_t  unknown_0x048[0x6D0];
+    uint32_t more[MODELS_AT_ONCE];       /* +0x718 */
+} AbilityWithModels;
+_Static_assert(offsetof(AbilityWithModels, model) == 0x44, "AbilityWithModels layout");
+_Static_assert(offsetof(AbilityWithModels, more) == 0x718, "AbilityWithModels layout");
+typedef struct { uint8_t unknown_0x00[0x68]; uint8_t parts[4]; } ModelHolder;                /* +0x68 */
+_Static_assert(offsetof(ModelHolder, parts) == 0x68, "ModelHolder layout");
+
+static void model_ability_put_in_slot(uint32_t ability)
+{
+    guest_thiscall(ABILITY_PUT_IN_SLOT_VA, ability, 0, NULL);
+    guest_thiscall(WEAPON_MODEL_SHOW_VA, ability + (uint32_t)offsetof(AbilityWithModel, model), 0, NULL);
+}
+
+static void model_hang(uint32_t model, const AbilityWithModels *ability)
+{
+    const uint32_t parts = ability->holder + (uint32_t)offsetof(ModelHolder, parts);
+    guest_thiscall(WEAPON_MODEL_HANG_VA, model, 1, &parts);
+}
+
+static void models_ability_put_in_slot(uint32_t ability_va)
+{
+    const AbilityWithModels *ability = GUEST(const AbilityWithModels, ability_va);
+    guest_thiscall(ABILITY_PUT_IN_SLOT_VA, ability_va, 0, NULL);
+    model_hang(ability_va + (uint32_t)offsetof(AbilityWithModels, model), ability);
+    for (int i = 0; i < MODELS_AT_ONCE; i++)
+        model_hang(ability->more[i], ability);
+}
+
+/* thiscall; the first ends in a tail jump, one saved register before it; no caller of the slot reads a result. Both:
+ * powers_writes_decline */
+void powers_glue_model_ability_put_in_slot(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    model_ability_put_in_slot(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void powers_glue_models_ability_put_in_slot(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x0Cu;
+    models_ability_put_in_slot(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0009C570, 0x000A1510 and 0x000A4B10: slot +0x08 of the three abilities that work on a target for a while: their
+ * messages. The frame's "simulate" steps the states as long as there is something to work on, else the use is refused;
+ * "firePressAbility" makes a pulse; the third takes the player's choice of a thought. Every message then goes on to what
+ * the lock's abilities all do (0x0009A150). */
+#define LOCKED_MESSAGE_VA      0x0009A150u   /* thiscall (message); not readable yet */
+#define SCANNED_TARGET_VA      0x0009C410u   /* thiscall () -> the target if it is of the kind B405C7B6, or 0; not readable yet */
+#define CREATURE_TARGET_VA     0x00099860u   /* thiscall () -> the target if it is a creature, or 0; not readable yet */
+#define LOOKED_AT_PLACE_VA     0x000221A0u   /* thiscall on the character's holder () -> TargetRef *: live_target_ref */
+#define LOOKED_AT_VA           0x000A6F60u   /* thiscall on it () -> candidate, or 0: target_ref_resolve */
+#define THOUGHTS_STEP_VA       0x000A4190u   /* thiscall (dt); not readable yet */
+#define MESSAGE_INPUT          0x1E8B523Cu
+#define MESSAGE_SIMULATE       0xD2EB1B81u
+#define MESSAGE_UPDATE         0xBEEFED9Eu
+#define MESSAGE_ANIMATE        0xFAA22138u
+#define INPUT_FIRE_PRESS       0x998414B8u   /* "firePressAbility" */
+#define INPUT_FIRE_RELEASE     0x37D3BB78u   /* "fireReleaseAbility" */
+#define INPUT_SET_THOUGHT      0x7A34DD75u   /* "SetThoughtSelection" */
+#define INPUT_CANCEL_THOUGHT   0xED9FE23Au   /* "CancelThoughtSelection" */
+#define ST_THOUGHT             0xB2333EBFu   /* the state after the choice; its name is not known */
+#define NO_PULSE_TO_COME       0xBF800000u   /* -1.0f */
+enum { TARGET_TAKES_NO_PULSE = 0x100, THOUGHT_FIRST = 1, THOUGHT_SECOND = 2 };
+typedef struct { uint32_t vtable, kind, name, number; } InputMessage;                            /* +0x08, +0x0C */
+typedef struct { uint8_t unknown_0x00[0xD0]; uint32_t flags; } PulsedTarget;                 /* +0xD0 */
+_Static_assert(offsetof(PulsedTarget, flags) == 0xD0, "PulsedTarget layout");
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t scanned; } LookedAtVtable;              /* +0x14  () -> the object it stands for */
+_Static_assert(offsetof(LookedAtVtable, scanned) == 0x14, "LookedAtVtable layout");
+typedef struct { uint8_t unknown_0x00[8]; uint32_t message; } HearingVtable;                 /* +0x08  (message) */
+typedef struct { uint8_t unknown_0x00[0xE0]; uint32_t beam; } BeamAbility;                   /* +0xE0  an object that hears messages */
+_Static_assert(offsetof(BeamAbility, beam) == 0xE0, "BeamAbility layout");
+typedef struct { uint32_t object; uint8_t unknown_0x04[0x18]; } ThoughtRow;                  /* what one of them is shown by */
+_Static_assert(sizeof(ThoughtRow) == 0x1C, "ThoughtRow size");
+typedef struct {
+    uint8_t  unknown_0x000[0x138];
+    int32_t  row_count;          /* +0x138 */
+    uint32_t unknown_0x13C;
+    uint32_t rows;               /* +0x140  ThoughtRow[] */
+    uint32_t chosen_object;      /* +0x144  or 0 */
+    uint8_t  unknown_0x148[0x2C];
+    uint8_t  chose_second;       /* +0x174 */
+    uint8_t  unknown_0x175[0x0B];
+    uint32_t choice;             /* +0x180  0, THOUGHT_FIRST or THOUGHT_SECOND */
+} ThoughtAbility;
+_Static_assert(offsetof(ThoughtAbility, rows) == 0x140, "ThoughtAbility layout");
+_Static_assert(offsetof(ThoughtAbility, chose_second) == 0x174, "ThoughtAbility layout");
+_Static_assert(offsetof(ThoughtAbility, choice) == 0x180, "ThoughtAbility layout");
+
+static uint32_t ability_state(uint32_t ability) { return guest_thiscall(ability_vtable(ability)->state, ability, 0, NULL); }
+static uint32_t scanned_target(uint32_t ability) { return guest_thiscall(SCANNED_TARGET_VA, ability, 0, NULL); }
+static uint32_t creature_target(uint32_t ability) { return guest_thiscall(CREATURE_TARGET_VA, ability, 0, NULL); }
+static void message_hear(uint32_t object, uint32_t message_va)
+{
+    guest_thiscall(GUEST(const HearingVtable, GUEST_U32(object))->message, object, 1, &message_va);
+}
+
+static void ability_step(uint32_t ability, uint32_t machine_offset, uint32_t dt)
+{
+    const uint32_t step[2] = { ability, dt };
+    guest_thiscall(STATE_TICK_VA, ability + machine_offset, 2, step);
+}
+
+static void ability_refuse(uint32_t ability)
+{
+    ability_end_forced(ability);
+    ability_refusal_sound(ability);
+}
+
+/* a pulse, unless the target takes none, and the countdown to the next */
+static void ability_fire(uint32_t ability)
+{
+    if (!(GUEST(const PulsedTarget, scanned_target(ability))->flags & TARGET_TAKES_NO_PULSE))
+        guest_thiscall(ability_vtable(ability)->pulse, ability, 0, NULL);
+    ScanAbility *scan = GUEST(ScanAbility, ability);
+    scan->pulse_countdown = GUEST(const AbilityConfig, scan->base.config)->pulse_countdown;
+}
+
+/* the object the character looks at, or 0 */
+static uint32_t looked_at_candidate(uint32_t ability)
+{
+    const uint32_t holder = GUEST(const Character, GUEST(const Ability, ability)->character)->lock;
+    return guest_thiscall(LOOKED_AT_VA, guest_thiscall(LOOKED_AT_PLACE_VA, holder, 0, NULL), 0, NULL);
+}
+
+/* the target may still be worked on: in the state `sure` anyway, else only while it is looked at; and its mind allows it */
+static bool ability_keeps_target(uint32_t ability, uint32_t target, uint32_t sure)
+{
+    const uint32_t looked_at = looked_at_candidate(ability);
+    if (ability_state(ability) != sure
+        && (!looked_at || guest_thiscall(GUEST(const LookedAtVtable, GUEST_U32(looked_at))->scanned, looked_at, 0, NULL) != target))
+        return false;
+    return target && !target_refuses_scan(target);
+}
+
+static void later_scan_hear(uint32_t ability, uint32_t message_va)
+{
+    const InputMessage *message = GUEST(const InputMessage, message_va);
+    if (message->kind == MESSAGE_SIMULATE) {
+        if (ability_state(ability) == ST_IDLE)
+            return;
+        if (scanned_target(ability))
+            ability_step(ability, (uint32_t)offsetof(LaterScanAbility, machine), message->name);
+        else
+            ability_refuse(ability);
+    } else if (message->kind == MESSAGE_INPUT) {
+        if (ability_state(ability) == ST_ACTIVE && message->name == INPUT_FIRE_PRESS)
+            ability_fire(ability);
+    }
+}
+
+static void beam_ability_hear(uint32_t ability, uint32_t message_va)
+{
+    const InputMessage *message = GUEST(const InputMessage, message_va);
+    switch (message->kind) {
+    case MESSAGE_SIMULATE:
+        if (ability_state(ability) == ST_IDLE)
+            return;
+        if (ability_keeps_target(ability, scanned_target(ability), ST_READ))
+            ability_step(ability, (uint32_t)offsetof(ScanAbility, machine), message->name);
+        else
+            ability_refuse(ability);
+        return;
+    case MESSAGE_INPUT:
+        if (ability_state(ability) != ST_ACTIVE)
+            return;
+        if (message->name == INPUT_FIRE_PRESS)
+            ability_fire(ability);
+        else if (message->name == INPUT_FIRE_RELEASE)
+            GUEST(ScanAbility, ability)->pulse_countdown = NO_PULSE_TO_COME;
+        return;
+    case MESSAGE_UPDATE:
+    case MESSAGE_ANIMATE:
+        if (ability_state(ability) != ST_IDLE)
+            message_hear(GUEST(const BeamAbility, ability)->beam, message_va);
+        return;
+    default:
+        return;
+    }
+}
+
+static void thought_choose(uint32_t ability, uint32_t choice)
+{
+    ThoughtAbility *thought = GUEST(ThoughtAbility, ability);
+    thought->choice = choice == THOUGHT_FIRST || choice == THOUGHT_SECOND ? choice : 0;
+    if (choice == THOUGHT_SECOND)
+        thought->chose_second = 1;
+    state_change_unless_in(ability + (uint32_t)offsetof(ScanAbility, machine), ability, ST_THOUGHT);
+}
+
+static void thought_input(uint32_t ability, const InputMessage *message)
+{
+    if (ability_state(ability) == ST_ACTIVE) {
+        if (message->name == INPUT_FIRE_PRESS)
+            ability_fire(ability);
+        return;
+    }
+    if (ability_state(ability) != ST_READ)
+        return;
+    const uint32_t target = creature_target(ability);
+    if (!target || target_refuses_scan(target))
+        ability_end_forced(ability);
+    else if (message->name == INPUT_SET_THOUGHT)
+        thought_choose(ability, message->number);
+    else if (message->name == INPUT_CANCEL_THOUGHT)
+        ability_end_forced(ability);
+}
+
+/* the rows hear it while the thoughts are shown, and the chosen one's object after the choice */
+static void thought_objects_hear(uint32_t ability, uint32_t message_va)
+{
+    const ThoughtAbility *thought = GUEST(const ThoughtAbility, ability);
+    const uint32_t state = ability_state(ability);
+    if (state == ST_READ) {
+        for (int32_t i = 0; i < thought->row_count; i++)
+            message_hear(GUEST(const ThoughtRow, thought->rows)[i].object, message_va);
+    } else if (state == ST_THOUGHT && thought->chosen_object) {
+        message_hear(thought->chosen_object, message_va);
+    }
+}
+
+static void thought_ability_hear(uint32_t ability, uint32_t message_va)
+{
+    const InputMessage *message = GUEST(const InputMessage, message_va);
+    switch (message->kind) {
+    case MESSAGE_SIMULATE:
+        if (ability_state(ability) == ST_IDLE)
+            return;
+        if (ability_keeps_target(ability, creature_target(ability), ST_THOUGHT))
+            ability_step(ability, (uint32_t)offsetof(ScanAbility, machine), message->name);
+        else
+            ability_refuse(ability);
+        guest_thiscall(THOUGHTS_STEP_VA, ability, 1, &message->name);
+        return;
+    case MESSAGE_INPUT:
+        thought_input(ability, message);
+        return;
+    case MESSAGE_UPDATE:
+    case MESSAGE_ANIMATE:
+        thought_objects_hear(ability, message_va);
+        return;
+    default:
+        return;
+    }
+}
+
+static bool ability_is_in_use(uint32_t ability) { return GUEST(const Ability, ability)->targeting != 0; }
+static void locked_message_pass_on(uint32_t ability, uint32_t message_va)
+{
+    guest_thiscall(LOCKED_MESSAGE_VA, ability, 1, &message_va);
+}
+
+static void later_scan_message(uint32_t ability, uint32_t message_va)
+{
+    if (ability_is_in_use(ability))
+        later_scan_hear(ability, message_va);
+    locked_message_pass_on(ability, message_va);
+}
+
+static void beam_ability_message(uint32_t ability, uint32_t message_va)
+{
+    if (ability_is_in_use(ability))
+        beam_ability_hear(ability, message_va);
+    locked_message_pass_on(ability, message_va);
+}
+
+static void thought_ability_message(uint32_t ability, uint32_t message_va)
+{
+    if (ability_is_in_use(ability))
+        thought_ability_hear(ability, message_va);
+    locked_message_pass_on(ability, message_va);
+}
+
+/* all three: thiscall (message), ret 4; two saved registers, or four; message handlers, no result. What the states do is
+ * not bounded: powers_writes_decline. */
+void powers_glue_later_scan_message(void)
+{
+    const uint32_t entry = g_esp, message = guest_arg(0);
+    g_esp = entry - 8u;
+    later_scan_message(g_ecx, message);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void powers_glue_beam_ability_message(void)
+{
+    const uint32_t entry = g_esp, message = guest_arg(0);
+    g_esp = entry - 0x10u;
+    beam_ability_message(g_ecx, message);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void powers_glue_thought_ability_message(void)
+{
+    const uint32_t entry = g_esp, message = guest_arg(0);
+    g_esp = entry - 0x10u;
+    thought_ability_message(g_ecx, message);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0009F850: the idle state of such a part (the table at 0x0024A730 names it 0x10): entering it shows the configuration's
+ * clip and starts the effect "<name>_idle_activate" on the character, each step gives that effect a value, and leaving it
+ * starts "<name>_idle_deactivate". Without a configured name there are no effects; without a configuration the entering
+ * reads address 0x19C (kept). */
+#define ACTION_NAME_CRC_VA      0x000D54A0u  /* registers (text, the hash so far) -> the hash */
+#define ACTION_EFFECT_VALUE_VA  0x0010BDB0u  /* thiscall on the character's effects (effect, value); not readable yet */
+#define TEXT_IDLE_ACTIVATE_VA   0x0022F874u
+#define TEXT_IDLE_DEACTIVATE_VA 0x0022F860u
+typedef struct { uint8_t unknown_0x000[0x19C]; uint32_t idle_clip; uint8_t unknown_0x1A0[0x30]; uint32_t name; } ActionConfig;  /* +0x1D0 a hash */
+_Static_assert(offsetof(ActionConfig, idle_clip) == 0x19C && offsetof(ActionConfig, name) == 0x1D0, "ActionConfig layout");
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t config; uint8_t unknown_0x14[8]; uint32_t effect_value; } ActionIdle;     /* an ActionPlayer */
+_Static_assert(offsetof(ActionIdle, config) == 0x10 && offsetof(ActionIdle, effect_value) == 0x1C, "ActionIdle layout");
+typedef struct { uint8_t unknown_0x00[0x2C]; uint8_t effects[4]; } ActionCharacter;          /* +0x2C  where they start */
+_Static_assert(offsetof(ActionCharacter, effects) == 0x2C, "ActionCharacter layout");
+
+/* false without a name */
+static bool action_effect_name(const ActionIdle *part, uint32_t ending_va, uint32_t *effect)
+{
+    if (!part->config || !GUEST(const ActionConfig, part->config)->name)
+        return false;
+    *effect = guest_call(ACTION_NAME_CRC_VA, ending_va, GUEST(const ActionConfig, part->config)->name, 0, NULL);
+    return true;
+}
+
+static void action_effect_start(uint32_t part_va, uint32_t ending_va)
+{
+    uint32_t effect;
+    if (!action_effect_name(GUEST(const ActionIdle, part_va), ending_va, &effect))
+        return;
+    const uint32_t character = GUEST(const ActionPlayer, part_va)->character, start[6] = { effect, 0, 0, 0, 1, 0 };
+    guest_thiscall(GUEST(const LockTargetVtable, GUEST_U32(character))->start_effect, character, 6, start);
+}
+
+static void action_state_idle(uint32_t part_va, uint32_t message)
+{
+    ActionPlayer *player = GUEST(ActionPlayer, part_va);
+    const ActionIdle *part = GUEST(const ActionIdle, part_va);
+    uint32_t effect;
+    if (message == MSG_EXIT) {
+        action_effect_start(part_va, TEXT_IDLE_DEACTIVATE_VA);
+    } else if (message == MSG_ENTER) {
+        action_clip_start(player, GUEST(const ActionConfig, part->config)->idle_clip);
+        action_effect_start(part_va, TEXT_IDLE_ACTIVATE_VA);
+    } else if (message == MSG_UPDATE && action_effect_name(part, TEXT_IDLE_ACTIVATE_VA, &effect)) {
+        const uint32_t give[2] = { effect, part->effect_value };
+        guest_thiscall(ACTION_EFFECT_VALUE_VA, player->character + (uint32_t)offsetof(ActionCharacter, effects), 2, give);
+    }
+}
+
+/* thiscall (message, argument); ret 8; one saved register; the machine reads no result: powers_writes_decline */
+void powers_glue_action_state_idle(void)
+{
+    const uint32_t entry = g_esp, message = guest_arg(0);
+    g_esp = entry - 4u;
+    action_state_idle(g_ecx, message);
+    g_esp = entry;
+    guest_return(8);
+}

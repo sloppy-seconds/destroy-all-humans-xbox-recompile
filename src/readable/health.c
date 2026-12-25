@@ -471,6 +471,134 @@ void health_glue_mending_update(void)
     guest_return(0);
 }
 
+/* The states' owner is the player's health: it mends by itself once nothing has hit him for a while. */
+#define HEALTH_WORLD_VA         0x00286768u
+#define MENDING_WAIT_VA         0x0022DD54u   /* 7.0 seconds */
+#define MENDING_FRACTION_VA     GAME_FLOAT_HALF_VA /* of the most he can have, a second */
+#define PLAYER_TELL_HIT_VA      0x000825A0u   /* thiscall on the script's player (text) */
+#define PLAYER_TELL_BAR_VA      0x00082620u   /* the same */
+#define TEXT_HIT_VA             0x0022DF1Cu   /* "hit" */
+#define TEXT_NOFLASH_VA         0x0022DF50u   /* "noflash" */
+#define EFFECT_LOW_HEALTH       0x6442A9DCu   /* what is ended when the bar stops flashing; its name is not known */
+typedef struct { uint8_t unknown_0x00[0x0C]; float now; } HealthWorld;                   /* +0x0C */
+typedef struct {
+    HealthStates base;
+    uint32_t     mending;        /* +0x1C  the state while health comes back */
+    float        hit_at;         /* +0x20  the world's clock */
+} PlayerHealthStates;
+_Static_assert(offsetof(PlayerHealthStates, mending) == 0x1C, "PlayerHealthStates layout");
+_Static_assert(offsetof(PlayerHealthStates, hit_at) == 0x20, "PlayerHealthStates layout");
+typedef struct {
+    uint8_t         unknown_0x00[0xBC];
+    DamageComponent damage;      /* +0xBC */
+    uint8_t         unknown_0xE0[0x4C];
+    uint32_t        script;      /* +0x12C  the script's player */
+    uint8_t         unknown_0x130[0x28];
+    float           health_most; /* +0x158 */
+} HealthPlayer;
+_Static_assert(offsetof(HealthPlayer, script) == 0x12C, "HealthPlayer layout");
+_Static_assert(offsetof(HealthPlayer, health_most) == 0x158, "HealthPlayer layout");
+typedef struct { uint8_t unknown_0x00[0x6C]; uint32_t effect; } HealthPlayerVtable;      /* +0x6C  (six words) */
+_Static_assert(offsetof(HealthPlayerVtable, effect) == 0x6C, "HealthPlayerVtable layout");
+
+static float health_clock(void) { return GUEST(const HealthWorld, GUEST_U32(HEALTH_WORLD_VA))->now; }
+
+/* 0x00085720 (slot +0x0C of the vtable 0x0022DF20, whatever the message): the player was hit: tell the script,
+ * and wait again before his health comes back. */
+static void player_health_hit(const HealthState *state)
+{
+    static const uint32_t k_word = TEXT_HIT_VA;
+    const uint32_t player = GUEST(const HealthStates, state->states)->object;
+    guest_thiscall(PLAYER_TELL_HIT_VA, GUEST(const HealthPlayer, player)->script, 1, &k_word);
+    const float now = health_clock();
+    GUEST(PlayerHealthStates, state->states)->hit_at = now;
+}
+
+/* thiscall (message, not read), ret 4, one saved register; its slot has no result. A script runs:
+ * health_writes_decline. */
+void health_glue_player_health_hit(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    player_health_hit(GUEST(const HealthState, g_ecx));
+    g_esp = entry;
+    guest_return(4);
+}
+
+static uint32_t player_damage_component(const PlayerHealthStates *states)
+{
+    return states->base.object + (uint32_t)offsetof(Character, damage);
+}
+static double player_health_most(uint32_t component)
+{
+    guest_thiscall(GUEST(const HealthRangeVtable, GUEST_U32(component))->most, component, 0, NULL);
+    return guest_pop_st0();
+}
+static bool player_health_may_mend(const PlayerHealthStates *states)
+{
+    const float most = (float)player_health_most(player_damage_component(states));
+    const uint32_t component = player_damage_component(states);
+    guest_thiscall(GUEST(const HealthRangeVtable, GUEST_U32(component))->value, component, 0, NULL);
+    if (!(guest_pop_st0() < most))
+        return false;
+    return x87_sub(health_clock(), states->hit_at) > *GUEST(const float, MENDING_WAIT_VA);
+}
+
+/* 0x00085A60: mend the player's health for a frame: when it is not full and the wait is over, go into the
+ * mending state, and give back (most * dt) * 0.5 as damage below zero. */
+static void player_health_mend(PlayerHealthStates *states, float dt, uint32_t record_va)
+{
+    if (!player_health_may_mend(states))
+        return;
+    const uint32_t mending = states->mending, current = states->base.current;
+    if (current != mending) {
+        guest_thiscall(GUEST(const HealthStateVtable, GUEST_U32(current))->leave, current, 0, NULL);
+        states->base.current = mending;
+        guest_thiscall(GUEST(const HealthStateVtable, GUEST_U32(mending))->enter, mending, 0, NULL);
+    }
+    const double most = player_health_most(player_damage_component(states));
+    const float amount = (float)-x87_mul(x87_mul(most, dt), *GUEST(const float, MENDING_FRACTION_VA));
+    uint32_t record[5] = { 0, 0, 0, 0xFFFFFFFFu, 0 };     /* amount, source, handle, kind, flag */
+    memcpy(&record[0], &amount, sizeof record[0]);
+    guest_thiscall(DAMAGE_RECORD_INIT_VA, record_va, 5, record);
+    const uint32_t component = player_damage_component(states);
+    guest_thiscall(GUEST_U32(GUEST_U32(component)), component, 1, &record_va);     /* its first slot: take the record */
+}
+
+/* thiscall (seconds), ret 4; the record is the highest local, with a float and two saved registers below; the
+ * caller reads no result. The states' methods and the damage component's: health_writes_decline. */
+void health_glue_player_health_mend(void)
+{
+    const uint32_t entry = g_esp;
+    const float dt = *GUEST(const float, entry + 4u);
+    g_esp = entry - 0x5Cu;
+    player_health_mend(GUEST(PlayerHealthStates, g_ecx), dt, entry - 0x50u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00086250: the player's health bar does not flash any more: end the effect that goes with it, tell the
+ * script, and note the most health he can have. */
+static void player_health_bar_reset(uint32_t player)
+{
+    static const uint32_t k_effect[6] = { EFFECT_LOW_HEALTH, 0, 0, 0, 1, 0 };
+    static const uint32_t k_word = TEXT_NOFLASH_VA;
+    guest_thiscall(GUEST(const HealthPlayerVtable, GUEST_U32(player))->effect, player, 6, k_effect);
+    guest_thiscall(PLAYER_TELL_BAR_VA, GUEST(const HealthPlayer, player)->script, 1, &k_word);
+    const float most = (float)player_health_most(player + (uint32_t)offsetof(HealthPlayer, damage));
+    GUEST(HealthPlayer, player)->health_most = most;
+}
+
+/* thiscall, plain ret, one saved register; neither caller reads a result. health_writes_decline */
+void health_glue_player_health_bar_reset(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    player_health_bar_reset(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
 
 /* 0x000433B0 (vtable 0x00229328, slot +0x50): how much of its health something has left, from 0 to 1:
  * its damage component's value over its maximum. */

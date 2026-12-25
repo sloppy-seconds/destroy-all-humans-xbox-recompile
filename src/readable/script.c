@@ -1910,6 +1910,189 @@ void script_glue_objective_stop(void)
     guest_return(12);
 }
 
+/* 0x0006F500 (vtable 0x0022BA0C, over the one with a mode): property SetTest: two tests of the same kind, the
+ * number of the first a float and that of the second whole; and a property (0x453E25CC, its name is not known)
+ * that says which of the player's forms the objective is about. */
+#define PROPERTY_SET_FORM  0x453E25CCu
+#define FORM_NAME_ACTIVE   0x65E86346u       /* "active" */
+#define FORM_NAME_UFO      0x0E4C7BD2u       /* "ufo" */
+#define FORM_NAME_ALIEN    0x6E7886A9u       /* "alien" */
+enum { FORM_ACTIVE = 0, FORM_ALIEN = 1, FORM_UFO = 2 };
+typedef struct { float number; uint32_t kind; } FloatTest;
+typedef struct { int32_t number; uint32_t kind; } IntegerTest;
+typedef struct {
+    ModeObjective base;
+    uint32_t      form;          /* +0xA0 */
+    FloatTest     first;         /* +0xA4 */
+    IntegerTest   second;        /* +0xAC */
+} TwoTestObjective;
+_Static_assert(offsetof(TwoTestObjective, form) == 0xA0, "TwoTestObjective layout");
+_Static_assert(offsetof(TwoTestObjective, second) == 0xAC, "TwoTestObjective layout");
+
+static void objective_set_two_tests(uint32_t self, int32_t index)
+{
+    TwoTestObjective *objective = GUEST(TwoTestObjective, self);
+    const Objective *base = &objective->base.base;
+    const uint32_t first_name = script_string(base->script, index);
+    guest_thiscall(TEST_CLASSIFY_VA, self + (uint32_t)offsetof(TwoTestObjective, first), 1, &first_name);
+    const uint32_t second_name = script_string(base->script, index);
+    guest_thiscall(TEST_CLASSIFY_VA, self + (uint32_t)offsetof(TwoTestObjective, second), 1, &second_name);
+    objective->first.number = script_number(base->script, index + 1);
+    objective->second.number = script_integer(base->script, index + 1);
+}
+static void objective_set_form(uint32_t self, int32_t index)
+{
+    TwoTestObjective *objective = GUEST(TwoTestObjective, self);
+    switch (script_hash(objective->base.base.script, index)) {
+    case FORM_NAME_ALIEN:  objective->form = FORM_ALIEN; break;
+    case FORM_NAME_ACTIVE: objective->form = FORM_ACTIVE; break;
+    case FORM_NAME_UFO:    objective->form = FORM_UFO; break;
+    default: break;
+    }
+}
+#define MODE_OBJECTIVE_SET_VA 0x0006F2F0u    /* thiscall (name, index): objective_set_mode */
+
+static int32_t two_test_objective_set(uint32_t self, uint32_t name, int32_t index)
+{
+    const uint32_t arguments[2] = { name, (uint32_t)index };
+    if (name == PROPERTY_SET_TEST)
+        objective_set_two_tests(self, index);
+    else if (name == PROPERTY_SET_FORM)
+        objective_set_form(self, index);
+    else
+        return (int32_t)guest_thiscall(MODE_OBJECTIVE_SET_VA, self, 2, arguments);
+    return 0;
+}
+
+/* thiscall (name's hash, index), ret 8; 0 or what the class below answers; one saved register, for the tests four */
+void script_glue_two_test_objective_set(void)
+{
+    const uint32_t entry = g_esp, name = guest_arg(0), index = guest_arg(1);
+    g_esp = entry - 16u;
+    g_eax = (uint32_t)two_test_objective_set(g_ecx, name, (int32_t)index);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x0006F650, 0x0006F800, 0x000705E0: the constructors of the objectives about a tag, about regions and about a
+ * delay: the base's, then nothing chosen yet. */
+#define OBJECTIVE_INIT_VA        0x0006DC10u /* thiscall (state, record, index): objective_init */
+#define TAG_OBJECTIVE_VTABLE     0x0022BA34u
+#define REGION_OBJECTIVE_VTABLE  0x0022BA64u
+#define DELAY_OBJECTIVE_VTABLE   0x0022BAD4u
+#define OBJECTIVE_NONE_0x60      0xFFFFFFFFu /* what the word at +0x60 starts with; its use is not known */
+typedef struct { TagObjective base; uint32_t unknown_0x60; } TagObjectiveWhole;
+typedef struct { RegionObjective base; uint32_t test_kind; } RegionObjectiveWhole;               /* +0x90 */
+_Static_assert(sizeof(TagObjectiveWhole) == 0x64, "TagObjectiveWhole size");
+_Static_assert(offsetof(RegionObjectiveWhole, test_kind) == 0x90, "RegionObjectiveWhole layout");
+
+static uint32_t tag_objective_construct(uint32_t self, const uint32_t arguments[3])
+{
+    TagObjectiveWhole *objective = GUEST(TagObjectiveWhole, self);
+    guest_thiscall(OBJECTIVE_INIT_VA, self, 3, arguments);
+    objective->base.tag = 0;
+    objective->unknown_0x60 = OBJECTIVE_NONE_0x60;
+    objective->base.base.vtable = TAG_OBJECTIVE_VTABLE;
+    return self;
+}
+static uint32_t region_objective_construct(uint32_t self, const uint32_t arguments[3])
+{
+    RegionObjectiveWhole *objective = GUEST(RegionObjectiveWhole, self);
+    guest_thiscall(OBJECTIVE_INIT_VA, self, 3, arguments);
+    objective->base.tag = 0;
+    objective->base.check_out = 0;
+    objective->base.unknown_0x60 = OBJECTIVE_NONE_0x60;
+    objective->base.base.vtable = REGION_OBJECTIVE_VTABLE;
+    objective->base.test_number = 0;
+    objective->test_kind = 0;
+    objective_regions_clear(&objective->base);
+    return self;
+}
+static uint32_t delay_objective_construct(uint32_t self, const uint32_t arguments[3])
+{
+    DelayObjective *objective = GUEST(DelayObjective, self);
+    guest_thiscall(OBJECTIVE_INIT_VA, self, 3, arguments);
+    objective->unknown_0x5C = 0;
+    objective->delay = 0.0f;
+    objective->notify = 0;
+    objective->base.vtable = DELAY_OBJECTIVE_VTABLE;
+    return self;
+}
+
+/* all three: thiscall (state, record, index), ret 0xC, one saved register; the object */
+void script_glue_tag_objective_construct(void)
+{
+    const uint32_t entry = g_esp, arguments[3] = { guest_arg(0), guest_arg(1), guest_arg(2) };
+    g_esp = entry - 4u;
+    g_eax = tag_objective_construct(g_ecx, arguments);
+    g_esp = entry;
+    guest_return(12);
+}
+void script_glue_region_objective_construct(void)
+{
+    const uint32_t entry = g_esp, arguments[3] = { guest_arg(0), guest_arg(1), guest_arg(2) };
+    g_esp = entry - 4u;
+    g_eax = region_objective_construct(g_ecx, arguments);
+    g_esp = entry;
+    guest_return(12);
+}
+void script_glue_delay_objective_construct(void)
+{
+    const uint32_t entry = g_esp, arguments[3] = { guest_arg(0), guest_arg(1), guest_arg(2) };
+    g_esp = entry - 4u;
+    g_eax = delay_objective_construct(g_ecx, arguments);
+    g_esp = entry;
+    guest_return(12);
+}
+
+/* 0x00089360: the natives of the power-ups' library: Add(type, x, y, z), GetNum(), RemoveAll() and
+ * SetPowerupEventFunc(function). */
+#define POWERUPS_VA                0x0025FD00u   /* -> the object that keeps the power-ups */
+#define POWERUP_ADD_VA             0x000891F0u   /* registers: the type's hash, a vec3's address */
+#define POWERUPS_REMOVE_ALL_VA     0x00089050u   /* thiscall on the power-ups () */
+#define POWERUPS_SET_FUNCTION_VA   0x00089020u   /* thiscall on the power-ups (index) */
+#define NAME_POWERUP_GET_NUM       0xDC1EF531u
+#define NAME_POWERUP_ADD           0x9F1D54D0u
+#define NAME_POWERUP_REMOVE_ALL    0xA172908Fu
+#define NAME_POWERUP_SET_FUNCTION  0x4DDC5582u
+typedef struct { uint32_t unknown_0x00; int32_t count; } PowerupList;     /* +0x04 */
+
+static int32_t powerup_natives(uint32_t L, uint32_t place_va)
+{
+    const uint32_t powerups = GUEST_U32(POWERUPS_VA);
+    switch (script_called_name(L)) {
+    case NAME_POWERUP_ADD: {
+        const uint32_t type = script_hash(L, 1);
+        float *place = GUEST(float, place_va);
+        for (int axis = 0; axis < 3; axis++)
+            place[axis] = script_number(L, axis + 2);
+        guest_call(POWERUP_ADD_VA, type, place_va, 0, NULL);
+        return 0;
+    }
+    case NAME_POWERUP_SET_FUNCTION:
+        script_ask(POWERUPS_SET_FUNCTION_VA, powerups, 1);
+        return 0;
+    case NAME_POWERUP_REMOVE_ALL:
+        guest_thiscall(POWERUPS_REMOVE_ALL_VA, powerups, 0, NULL);
+        return 0;
+    case NAME_POWERUP_GET_NUM:
+        script_push_integer(L, GUEST(const PowerupList, powerups)->count);
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* the state in ecx, plain ret; a vec3 and three saved registers; the number of results */
+void script_glue_powerup_natives(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x18u;
+    g_eax = (uint32_t)powerup_natives(g_ecx, entry - 0x0Cu);
+    g_esp = entry;
+    guest_return(0);
+}
+
 /* ---------------------------------------------------------------- missions */
 typedef struct {
     uint8_t  unknown_0x00[0x08];
@@ -2016,6 +2199,124 @@ void script_glue_mission_switch(void)
     mission_switch(g_ecx, on);
     g_esp = entry;
     guest_return(4);
+}
+
+/* ---------------------------------------------------------------- functions of the front end's parts
+ * A part of the front end, or of the controls, has a table of script functions. The two kinds are called the
+ * same way by two routines: (name, first argument's index, not used), natives of the part first; the arguments
+ * are those from the index to the top of the front end's stack, the result how many results are left there. */
+#define FRONT_END_STATE_VA       0x000FBCB0u /* () -> the front end's script state */
+#define SCREEN_PART_RUNNING_VA   0x000F8DC0u /* () -> the part whose script now runs, or 0 */
+#define SCREEN_PART_CALL_VA      0x000F8E50u
+#define SCREEN_PART_REMOTE_VA    0x000FE730u /* the native `CallRemote`: (path of the part, name, ...) */
+#define CONTROL_PART_RUNNING_VA  0x000FD780u
+#define CONTROL_PART_CALL_VA     0x000FD8F0u
+#define CONTROL_PART_REMOTE_VA   0x000FFBD0u
+
+static uint32_t front_end_script(void) { return guest_thiscall(FRONT_END_STATE_VA, 0, 0, NULL); }
+
+/* 0x000FDA50: call a function of a part of the controls with the `count` values on top of the stack, and have
+ * exactly `wanted` results of it: those too many are taken off, those missing are nil. */
+static void control_part_call(uint32_t part, uint32_t name, uint32_t unused, int32_t count, int32_t wanted)
+{
+    const int32_t first = script_top(front_end_script()) + (1 - count);
+    const uint32_t arguments[3] = { name, (uint32_t)first, unused };
+    int32_t results = (int32_t)guest_thiscall(CONTROL_PART_CALL_VA, part, 3, arguments);
+    for (; results > wanted; results--)
+        script_pop_one(front_end_script());
+    for (; results < wanted; results++)
+        script_push_nil(front_end_script());
+}
+
+/* thiscall (name, not used, how many arguments, how many results), ret 0x10; three saved registers; no caller
+ * reads a result */
+void script_glue_control_part_call(void)
+{
+    const uint32_t entry = g_esp, name = guest_arg(0), unused = guest_arg(1);
+    const int32_t count = (int32_t)guest_arg(2), wanted = (int32_t)guest_arg(3);
+    g_esp = entry - 12u;
+    control_part_call(g_ecx, name, unused, count, wanted);
+    g_esp = entry;
+    guest_return(16);
+}
+
+/* 0x000FE780, 0x000FFC30: the native `Call`(name, ...) of the front end's library and of the controls': a
+ * function of the part whose script now runs, with the arguments after the name. Without such a part it goes on
+ * as `CallRemote`, whose first argument is a part's path. */
+static int32_t script_call_own_part(uint32_t L, uint32_t running_va, uint32_t call_va, uint32_t remote_va)
+{
+    const uint32_t part = guest_thiscall(running_va, 0, 0, NULL);
+    if (!part)
+        return (int32_t)guest_thiscall(remote_va, L, 0, NULL);
+    const uint32_t arguments[3] = { script_string(L, 1), 2, 1 };
+    return (int32_t)guest_thiscall(call_va, part, 3, arguments);
+}
+
+/* both: the state in ecx, plain ret, two saved registers; the number of results */
+void script_glue_screen_call(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = (uint32_t)script_call_own_part(g_ecx, SCREEN_PART_RUNNING_VA, SCREEN_PART_CALL_VA, SCREEN_PART_REMOTE_VA);
+    g_esp = entry;
+    guest_return(0);
+}
+void script_glue_control_call(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = (uint32_t)script_call_own_part(g_ecx, CONTROL_PART_RUNNING_VA, CONTROL_PART_CALL_VA, CONTROL_PART_REMOTE_VA);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00114B40: tell the scripts of something that happens to an object ("Fired", "abducted", "holobobed"): the
+ * function they registered for it gets the event's name, the object's name and one thing more, or -1 for
+ * nothing. */
+#define SCRIPT_EVENT_LISTENER_VA 0x002867A0u  /* -> the reference of that function */
+#define SCRIPT_EVENT_TELL_VA     0x00114570u  /* thiscall (event, name, what else) */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t description; } EventObject;             /* +0x10 */
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t name; } EventObjectDescription;         /* +0x0C  a string */
+_Static_assert(offsetof(EventObject, description) == 0x10, "EventObject layout");
+_Static_assert(offsetof(EventObjectDescription, name) == 0x0C, "EventObjectDescription layout");
+
+static void named_event_tell(const EventObject *object, uint32_t event, uint32_t what_else)
+{
+    const uint32_t name = GUEST(const EventObjectDescription, object->description)->name;
+    const uint32_t args[3] = { event, name, what_else };
+    guest_thiscall(SCRIPT_EVENT_TELL_VA, GUEST_U32(SCRIPT_EVENT_LISTENER_VA), 3, args);
+}
+
+/* thiscall, (event, what else); ret 8; nothing saved; the callers read no result. A script runs:
+ * script_writes_decline. */
+void script_glue_named_event_tell(void)
+{
+    const uint32_t entry = g_esp, event = guest_arg(0), what_else = guest_arg(1);
+    named_event_tell(GUEST(const EventObject, g_ecx), event, what_else);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x001063E0: bind the natives of every object (0x0010B660) and the six of one that has health to a library. */
+#define OBJECT_NATIVES_BIND_VA  0x0010B660u  /* registers: state, library */
+#define HEALTH_BINDINGS_VA      0x00235820u  /* GetHealth, GetHealthFrac, SetHealth, IsActor, Set...Immunity */
+enum { HEALTH_BINDINGS = 6 };
+
+static void health_natives_bind(uint32_t L, uint32_t library)
+{
+    const uint32_t arguments[3] = { library, HEALTH_BINDINGS_VA, HEALTH_BINDINGS };
+    guest_call(OBJECT_NATIVES_BIND_VA, L, library, 0, NULL);
+    guest_thiscall(SCRIPT_BIND_ALL_VA, L, 3, arguments);
+}
+
+/* registers: the state in ecx, the library's name in edx; plain ret, two saved registers; the one caller reads no result */
+void script_glue_health_natives_bind(void)
+{
+    const uint32_t entry = g_esp, library = g_edx;
+    g_esp = entry - 8u;
+    health_natives_bind(g_ecx, library);
+    g_esp = entry;
+    guest_return(0);
 }
 
 /* 0x00070F90: mission.RemoveRegionMarker(region) */

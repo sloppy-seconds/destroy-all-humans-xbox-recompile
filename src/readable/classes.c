@@ -5505,6 +5505,34 @@ void classes_glue_class_2350a4_delete(void)
     guest_return(4);
 }
 
+/* 0x00101010: the deleting destructor of a front-end item with a block of its own (vtable 0x00235498, slot
+ * +0x08): free the block, destroy the picture item it is built on, then free the object if asked. */
+#define VTABLE_235498           0x00235498u
+#define PICTURE_ITEM_DESTROY_VA 0x00100090u  /* thiscall () */
+typedef struct { uint32_t vtable; uint8_t unknown_0x004[0x148]; uint32_t block; } BlockPictureItem;       /* +0x14C */
+_Static_assert(offsetof(BlockPictureItem, block) == 0x14C, "BlockPictureItem layout");
+
+static uint32_t block_picture_item_delete(uint32_t self, uint32_t flags)
+{
+    BlockPictureItem *item = GUEST(BlockPictureItem, self);
+    const uint32_t block = item->block;
+    item->vtable = VTABLE_235498;
+    guest_thiscall(GAME_FREE_VA, 0, 1, &block);
+    guest_thiscall(PICTURE_ITEM_DESTROY_VA, self, 0, NULL);
+    return memory_finish_delete(self, flags);
+}
+
+/* thiscall, one stack argument (the delete flags), ret 4, one saved register; the object. The base leaves
+ * containers of any size: classes_writes_decline. */
+void classes_glue_block_picture_item_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = block_picture_item_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* 0x0005C8F0, 0x0006DB80: the deleting destructors of two more classes (vtables 0x0022A6B0, slot +0x08, and
  * 0x0022B848, slot +0x24): destroy it, then free the object if asked. */
 #define DESTROY_23611C_VA 0x00112C40u
@@ -6658,6 +6686,192 @@ int classes_writes_attachment_make_solid(GuestRange *out, int max)
     return memory_alloc_16_object_writes(out, max, n, sizeof(Class2380C0));
 }
 
+/* ---- An object's solid parts. A set of them (vtable 0x00235CA8, on the base 0x00124E40 constructs) makes
+ * them from the object's description: a ball, a box or a capsule each. */
+
+/* 0x0010D020: construct one. */
+#define SOLID_PARTS_CLASS_VA          0x00235CA8u
+#define SOLID_PARTS_BASE_CONSTRUCT_VA 0x00124E40u  /* thiscall (fixed) */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x20];
+    uint8_t  fixed;              /* +0x24  the base keeps its argument here */
+    uint8_t  unknown_0x25[3];
+    uint32_t value_0x28;
+    uint32_t owner;              /* +0x2C */
+    uint32_t record_a, record_b; /* +0x30  what the names tables keep under `key` */
+    uint32_t key;                /* +0x38 */
+    uint32_t value_0x3C;         /* +0x3C  handed on with a box */
+} SolidParts;
+_Static_assert(offsetof(SolidParts, fixed) == 0x24, "SolidParts layout");
+_Static_assert(offsetof(SolidParts, owner) == offsetof(SolidAttachment, owner), "SolidParts layout");
+_Static_assert(offsetof(SolidParts, value_0x3C) == 0x3C, "SolidParts layout");
+
+static void solid_parts_construct(uint32_t parts_va, uint32_t value, uint32_t owner, uint32_t fixed)
+{
+    guest_thiscall(SOLID_PARTS_BASE_CONSTRUCT_VA, parts_va, 1, &fixed);
+    SolidParts *parts = GUEST(SolidParts, parts_va);
+    parts->record_a = parts->record_b = parts->key = parts->value_0x3C = 0;
+    parts->vtable = SOLID_PARTS_CLASS_VA;
+    parts->value_0x28 = value;
+    parts->owner = owner;
+}
+
+/* thiscall, (value, owner, fixed); ret 0xC; one saved register; the result is the object. The base makes two
+ * more objects: classes_writes_decline. */
+void classes_glue_solid_parts_construct(void)
+{
+    const uint32_t entry = g_esp, parts = g_ecx;
+    const uint32_t value = guest_arg(0), owner = guest_arg(1), fixed = guest_arg(2);
+    g_esp = entry - 4u;
+    solid_parts_construct(parts, value, owner, fixed);
+    g_esp = entry;
+    g_eax = parts;
+    guest_return(12);
+}
+
+/* 0x0010D4D0: make the parts: those whose numbers are given, or all of them. Unless told to make them anyway,
+ * first look whether the tables of names know the object (and its variant) already; then only what the tables
+ * do not have is made. */
+#define PARTS_NUMBER_TEXT_VA      0x000D5440u  /* registers: number, out; (base) */
+#define PARTS_STRING_CRC_VA       0x000D54A0u  /* registers: string, seed */
+#define PARTS_RECORD_A_VA         0x00115D50u  /* thiscall on the key */
+#define PARTS_RECORD_B_VA         0x00115DB0u
+#define PARTS_ATTACHMENT_SOLID_VA 0x0010D410u  /* thiscall () */
+#define PARTS_OWNER_COUNT_VA      0x001083F0u  /* thiscall () */
+#define PARTS_OWNER_PLACES_VA     0x00108A80u  /* thiscall (out, numbers, room, variant) -> how many */
+#define PARTS_FIXED_TO_BONE_VA    0x00107F70u  /* thiscall (owner) */
+#define PARTS_ADD_BALL_VA         0x001319A0u  /* registers: solid, place; (turn, radius, flags, name) */
+#define PARTS_ADD_BOX_VA          0x0012AFE0u  /* registers: solid, place; (turn, sides, 0, flags, name, value) */
+#define PARTS_ADD_CAPSULE_VA      0x00134C70u  /* registers: solid, place; (turn, radius, length, flags, name) */
+enum { PART_BALL = 0, PART_BOX = 1, PART_CAPSULE = 2 };
+enum { PART_FLAGS_WANTED = 0x260, PARTS_NUMBER_BASE = 10 };
+
+typedef struct { uint8_t unknown_0x00[0x78]; uint32_t solid_get; } SolidPartsVtable;                /* +0x78  (0) */
+_Static_assert(offsetof(SolidPartsVtable, solid_get) == 0x78, "SolidPartsVtable layout");
+typedef struct { uint32_t unknown_0x00, name; } PartsDescription;
+typedef struct { uint32_t description; } PartsOwner;
+
+/* The same entry as SolidPlacement in geometry.c, where they are filled in. */
+typedef struct {
+    uint32_t name;
+    int32_t  bone;
+    uint16_t flags;              /* +0x08 */
+    uint16_t unknown_0x0A;
+    uint32_t kind;               /* +0x0C  PART_... */
+    float    place[3];           /* +0x10 */
+    float    turn[4];            /* +0x1C */
+    float    size[3];            /* +0x2C  a radius, three sides, or a radius and the whole length */
+} PartPlacement;
+_Static_assert(offsetof(PartPlacement, turn) == 0x1C, "PartPlacement layout");
+_Static_assert(sizeof(PartPlacement) == 0x38, "PartPlacement size");
+
+/* The original has the next call's arguments on the stack already when it asks. */
+static uint32_t solid_parts_solid(uint32_t parts_va)
+{
+    static const uint32_t none = 0;
+    return guest_thiscall(GUEST(const SolidPartsVtable, GUEST_U32(parts_va))->solid_get, parts_va, 1, &none);
+}
+
+static uint32_t part_size_bits(float size) { uint32_t bits; memcpy(&bits, &size, sizeof bits); return bits; }
+
+static void solid_parts_add(uint32_t parts_va, uint32_t entry_va, uint32_t sides_va)
+{
+    const PartPlacement *entry = GUEST(const PartPlacement, entry_va);
+    const uint32_t place = entry_va + (uint32_t)offsetof(PartPlacement, place);
+    const uint32_t turn = entry_va + (uint32_t)offsetof(PartPlacement, turn);
+    const uint32_t flags = entry->flags, name = entry->name;
+    const float radius = entry->size[0], length = entry->size[1];
+
+    if (entry->kind == PART_BOX) {
+        memcpy(GUEST(float, sides_va), entry->size, sizeof entry->size);
+        const uint32_t box[6] = { turn, sides_va, 0, flags, name, GUEST(const SolidParts, parts_va)->value_0x3C };
+        guest_call(PARTS_ADD_BOX_VA, solid_parts_solid(parts_va), place, 6, box);
+    } else if (entry->kind == PART_CAPSULE && x87_add(radius, radius) < (double)length) {
+        const float between = (float)x87_sub(length, x87_add(radius, radius));
+        const uint32_t capsule[5] = { turn, part_size_bits(radius), part_size_bits(between), flags, name };
+        guest_call(PARTS_ADD_CAPSULE_VA, solid_parts_solid(parts_va), place, 5, capsule);
+    } else if (entry->kind == PART_BALL || entry->kind == PART_CAPSULE) {
+        const uint32_t ball[4] = { turn, part_size_bits(radius), flags, name };
+        guest_call(PARTS_ADD_BALL_VA, solid_parts_solid(parts_va), place, 4, ball);
+    }
+}
+
+/* Whether the tables of names have the object. */
+static bool solid_parts_known(uint32_t parts_va, int32_t variant, uint32_t text_va)
+{
+    SolidParts *parts = GUEST(SolidParts, parts_va);
+    parts->key = GUEST(const PartsDescription, GUEST(const PartsOwner, parts->owner)->description)->name;
+    if (variant >= 0) {
+        static const uint32_t base = PARTS_NUMBER_BASE;
+        guest_call(PARTS_NUMBER_TEXT_VA, (uint32_t)variant, text_va, 1, &base);
+        parts->key = guest_call(PARTS_STRING_CRC_VA, text_va, parts->key, 0, NULL);
+    }
+    parts->record_a = guest_thiscall(PARTS_RECORD_A_VA, parts->key, 0, NULL);
+    parts->record_b = guest_thiscall(PARTS_RECORD_B_VA, parts->key, 0, NULL);
+    if (!parts->record_b)
+        guest_thiscall(PARTS_ATTACHMENT_SOLID_VA, parts_va, 0, NULL);
+    return parts->record_a != 0;
+}
+
+/* `slot`: the first argument's own place. It is cleared when there are no numbers, and counts the entries that
+ * are left (kept). */
+static void solid_parts_make(uint32_t parts_va, uint32_t *slot, int32_t count, uint32_t variant, bool fix_to_bones,
+                             bool anyway, uint32_t text_va, uint32_t sides_va)
+{
+    const SolidParts *parts = GUEST(const SolidParts, parts_va);
+    if (!anyway && !parts->fixed && solid_parts_known(parts_va, (int32_t)variant, text_va))
+        return;
+    if (!*slot || count <= 0) {
+        count = (int32_t)guest_thiscall(PARTS_OWNER_COUNT_VA, parts->owner, 0, NULL);
+        *slot = 0;
+        if (!count)
+            return;
+    }
+    uint32_t entry_va = guest_stack_alloc((uint32_t)count * (uint32_t)sizeof(PartPlacement));
+    const uint32_t ask[4] = { entry_va, *slot, (uint32_t)count, variant };
+    const int32_t made = (int32_t)guest_thiscall(PARTS_OWNER_PLACES_VA, parts->owner, 4, ask);
+    if (made <= 0)
+        return;
+    for (*slot = (uint32_t)made; *slot; --*slot, entry_va += (uint32_t)sizeof(PartPlacement)) {
+        if (!anyway && !(GUEST(const PartPlacement, entry_va)->flags & PART_FLAGS_WANTED))
+            continue;
+        if (fix_to_bones)
+            guest_thiscall(PARTS_FIXED_TO_BONE_VA, entry_va, 1, &parts->owner);
+        solid_parts_add(parts_va, entry_va, sides_va);
+    }
+}
+
+/* thiscall, (numbers, count, variant, byte: fix to bones, byte: anyway); ret 0x14; no result. A frame on ebp
+ * with the text at entry - 0x30 and a box's sides at entry - 0x10, three saved registers, then the entries.
+ * Solids are allocated: classes_writes_decline. */
+void classes_glue_solid_parts_make(void)
+{
+    const uint32_t entry = g_esp;
+    const int32_t count = (int32_t)guest_arg(1);
+    const uint32_t variant = guest_arg(2);
+    const bool fix_to_bones = (guest_arg(3) & 0xFFu) != 0, anyway = (guest_arg(4) & 0xFFu) != 0;
+    g_esp = entry - 0x3Cu;
+    solid_parts_make(g_ecx, GUEST(uint32_t, entry + 4u), count, variant, fix_to_bones, anyway, entry - 0x30u, entry - 0x10u);
+    g_esp = entry;
+    guest_return(20);
+}
+
+/* 0x0011A140: the deleting destructor (its own slot of the vtable 0x00236910) of the keeper of resources
+ * by name that 0x0011A060 takes down. */
+#define NAMED_KEEPER_DESTROY_VA 0x0011A060u  /* thiscall () */
+
+/* thiscall, (flags); ret 4; one saved register; the object's address. All the things kept are deleted:
+ * classes_writes_decline. */
+void classes_glue_named_keeper_delete(void)
+{
+    const uint32_t entry = g_esp, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = destroy_and_delete(NAMED_KEEPER_DESTROY_VA, g_ecx, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
 
 /* 0x0011D6D0: set an object of CountersC4's class going the other way: the counters as 0x0011D740 leaves
  * them, bit 2 of the flags set, the value given kept, and the object's own classes told: one method with 0,
@@ -6699,6 +6913,127 @@ void classes_glue_counted_object_finish(void)
     const uint32_t entry = g_esp, value = guest_arg(0);
     g_esp = entry - 12u;
     counted_object_finish(g_ecx, value, entry - 8u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0011D930 (slot +0x98 of the vtable 0x00236C08): what an event of a clip or a script asks of an object of
+ * that class: play a clip, show or hide it, play an effect or a cue, or start its counters again. */
+#define PROP_CLIP_PLAY_VA       0x0004F4A0u  /* thiscall, four arguments: character_play_clip */
+#define PROP_CUE_PLAY_VA        0x00108960u  /* thiscall on the node (cue, level) */
+#define PROP_EVENT_SET_ANIM     0x7879B5B4u  /* "SetAnim" */
+#define PROP_EVENT_SHOW         0x55B18329u  /* our names, but for the next and "Stop" */
+#define PROP_EVENT_HIDE         0x2769C38Au  /* "Hide" */
+#define PROP_EVENT_EFFECT       0x96AE7AC4u
+#define PROP_EVENT_CUE          0xD890A634u
+#define PROP_EVENT_STOP         0xFF62DA04u  /* "Stop" */
+#define PROP_CUE_LEVEL          0x3F800000u  /* 1.0f */
+typedef struct { uint32_t kind, words[3]; } PropEvent;
+typedef struct { uint8_t unknown_0x00[0x6C]; uint32_t effect_play; } PropVtable;               /* +0x6C, six */
+_Static_assert(offsetof(PropVtable, effect_play) == 0x6C, "PropVtable layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t switched;           /* +0x14  a base of its own: its first method is (on) */
+    uint8_t  unknown_0x18[0x10];
+    uint32_t node;               /* +0x28 */
+    uint8_t  unknown_0x2C[0x90];
+    float    length;             /* +0xBC */
+    uint8_t  unknown_0xC0[4];
+    uint16_t counter[4];         /* +0xC4  as CountersC4 */
+    float    time;               /* +0xCC */
+    uint32_t flags;              /* +0xD0 */
+    uint32_t track;              /* +0xD4 */
+} CountedProp;
+_Static_assert(offsetof(CountedProp, node) == 0x28, "CountedProp layout");
+_Static_assert(offsetof(CountedProp, length) == 0xBC, "CountedProp layout");
+_Static_assert(offsetof(CountedProp, counter) == offsetof(CountersC4, counter), "CountedProp layout");
+_Static_assert(offsetof(CountedProp, flags) == offsetof(CountersC4, flags), "CountedProp layout");
+
+/* `slot`: the argument's own place, which goes on to the method as its argument (kept) */
+static void prop_switch(uint32_t prop_va, uint32_t on, uint32_t *slot)
+{
+    const uint32_t base = prop_va + (uint32_t)offsetof(CountedProp, switched);
+    *slot = on;
+    guest_thiscall(GUEST_U32(GUEST_U32(base)), base, 1, &on);
+}
+
+static void prop_event_do(uint32_t prop_va, uint32_t event_va, uint32_t *slot)
+{
+    const PropEvent *event = GUEST(const PropEvent, event_va);
+    switch (event->kind) {
+    case PROP_EVENT_SET_ANIM: {
+        const uint32_t args[4] = { event->words[0], event->words[1], event->words[2], 0 };
+        guest_thiscall(PROP_CLIP_PLAY_VA, prop_va, 4, args);
+        break;
+    }
+    case PROP_EVENT_SHOW: prop_switch(prop_va, 1, slot); break;
+    case PROP_EVENT_HIDE: prop_switch(prop_va, 0, slot); break;
+    case PROP_EVENT_EFFECT: {
+        const uint32_t args[6] = { event->words[0], 0, 0, 0, 1, 0 };
+        guest_thiscall(GUEST(const PropVtable, GUEST_U32(prop_va))->effect_play, prop_va, 6, args);
+        break;
+    }
+    case PROP_EVENT_CUE: {
+        const uint32_t args[2] = { event->words[0], PROP_CUE_LEVEL };
+        guest_thiscall(PROP_CUE_PLAY_VA, GUEST(const CountedProp, prop_va)->node, 2, args);
+        break;
+    }
+    case PROP_EVENT_STOP: reset_c4(GUEST(CountersC4, prop_va)); break;
+    default: break;
+    }
+}
+
+/* thiscall, (event); ret 4; nothing saved; showing and hiding are tail jumps; its caller (0x0011DA80) reads no
+ * result. Clips, effects and sounds start: classes_writes_decline. */
+void classes_glue_prop_event_do(void)
+{
+    const uint32_t entry = g_esp, event = guest_arg(0);
+    prop_event_do(g_ecx, event, GUEST(uint32_t, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0011DA00 (slot +0x80 of the vtable 0x00236CA8): the step of a thing whose node holds a camera or a light: the
+ * step of its base, then, while its counters run, what its track says goes to what the node holds. The track is
+ * read at one time only. */
+#define PROP_BASE_STEP_VA     0x0011D770u    /* thiscall (seconds) */
+#define PROP_CAMERA_TRACK_VA  0x0019E4D0u    /* thiscall on the track (from, to, length, camera) */
+#define PROP_OTHER_TRACK_VA   0x0019E640u    /* thiscall on the track, the same four */
+enum { PROP_HOLDS_CAMERA = 2, PROP_HOLDS_KIND_6 = 6 };
+typedef struct { uint32_t held; } PropNodeHolder;                                              /* a node's list */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t content; } PropNode;                     /* +0x18 */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t kind; } PropContent;                     /* +0x10 */
+_Static_assert(offsetof(PropNode, content) == 0x18, "PropNode layout");
+_Static_assert(offsetof(PropContent, kind) == 0x10, "PropContent layout");
+
+static void prop_track_step(uint32_t prop_va, uint32_t seconds)
+{
+    const CountedProp *prop = GUEST(const CountedProp, prop_va);
+    if (!(prop->flags & COUNTERS_C4_GOING))
+        return;
+    guest_thiscall(PROP_BASE_STEP_VA, prop_va, 1, &seconds);
+    if (!prop->track)
+        return;
+    const uint32_t content = GUEST(const PropNode, GUEST(const PropNodeHolder, prop->node)->held)->content;
+    if (!content)
+        return;
+    const uint32_t kind = GUEST(const PropContent, content)->kind;
+    if (kind != PROP_HOLDS_CAMERA && kind != PROP_HOLDS_KIND_6)
+        return;
+    uint32_t args[4] = { 0, 0, 0, content };
+    memcpy(&args[0], &prop->time, sizeof args[0]);
+    memcpy(&args[1], &prop->time, sizeof args[1]);
+    memcpy(&args[2], &prop->length, sizeof args[2]);
+    guest_thiscall(kind == PROP_HOLDS_CAMERA ? PROP_CAMERA_TRACK_VA : PROP_OTHER_TRACK_VA, prop->track, 4, args);
+}
+
+/* thiscall, (seconds); ret 4; one saved register; a step's callers read no result. The base passes events on:
+ * classes_writes_decline. */
+void classes_glue_prop_track_step(void)
+{
+    const uint32_t entry = g_esp, seconds = guest_arg(0);
+    g_esp = entry - 4u;
+    prop_track_step(g_ecx, seconds);
     g_esp = entry;
     guest_return(4);
 }
@@ -7096,6 +7431,72 @@ void classes_glue_owner_of_parts_delete(void)
     const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
     g_esp = entry - 4u;
     g_eax = owner_of_parts_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000764C0, 0x00089720, 0x0008DB10, 0x00092120: the deleting destructors (slot +0x00) of four of the level's
+ * keepers: the polled objects (vtable 0x0022C26C), the power-ups (0x0022E970), the characters (0x0022EE00) and
+ * one that keeps records of 24 bytes and an object it owns (0x0022F014; what they are is not known). And
+ * 0x0007B150 (slot +0x08 of the vtable 0x0022C5D4): the same for the part a character has while something acts on him. */
+#define POLLED_SET_DESTRUCT_VA      0x00076240u  /* all: thiscall () */
+#define POWERUP_KEEPER_DESTRUCT_VA  0x000894E0u
+#define CHARACTER_GROUP_DESTRUCT_VA 0x0008D880u
+#define CLASS_22EFF0_DESTRUCT_VA    0x00092060u  /* not readable yet */
+#define ACTING_PART_LEAVE_VA        0x0007A810u  /* acting_part_end */
+#define VTABLE_OF_ACTING_PART       0x0022C5D4u
+#define CLASS_235D8C_LEAVE_VA       0x0010D710u  /* class_235d8c_destroy: the base class */
+
+static uint32_t polled_set_delete(uint32_t self, uint32_t flags) { return destroy_and_free(POLLED_SET_DESTRUCT_VA, self, flags); }
+static uint32_t powerup_keeper_delete(uint32_t self, uint32_t flags) { return destroy_and_free(POWERUP_KEEPER_DESTRUCT_VA, self, flags); }
+static uint32_t character_group_delete(uint32_t self, uint32_t flags) { return destroy_and_free(CHARACTER_GROUP_DESTRUCT_VA, self, flags); }
+static uint32_t class_22eff0_delete(uint32_t self, uint32_t flags) { return destroy_and_free(CLASS_22EFF0_DESTRUCT_VA, self, flags); }
+static uint32_t acting_part_delete(uint32_t self, uint32_t flags)
+{
+    GUEST_U32(self) = VTABLE_OF_ACTING_PART;
+    guest_thiscall(ACTING_PART_LEAVE_VA, self, 0, NULL);
+    return destroy_and_free(CLASS_235D8C_LEAVE_VA, self, flags);
+}
+
+/* All five: thiscall, one stack argument (the delete flags), ret 4, one saved register; the object. As for
+ * the destructors: classes_writes_decline. */
+void classes_glue_polled_set_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = polled_set_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+void classes_glue_powerup_keeper_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = powerup_keeper_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+void classes_glue_character_group_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = character_group_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+void classes_glue_class_22eff0_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = class_22eff0_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+void classes_glue_acting_part_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = acting_part_delete(self, flags);
     g_esp = entry;
     guest_return(4);
 }

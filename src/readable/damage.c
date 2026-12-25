@@ -706,3 +706,119 @@ void damage_glue_ability_change(void)
     g_esp = entry;
     guest_return(12);
 }
+
+
+/* ---------------------------------------------------------------- a blast */
+
+/* 0x00079B50, 0x00079BF0: a blast reaches something: a damage record with the blast's centre and the thing's
+ * place goes to its damage component, unless the thing is of the kind B405C7B6 and has a flag set. The first
+ * takes health and does not push; the second pushes and turns it, away from the centre, and takes none. */
+#define BLAST_LEAST_DISTANCE_VA 0x0022C55Cu  /* 1e-6 */
+#define BLAST_VEC3_SUB_VA       0x000D4820u  /* registers: out, a; (b): a - b */
+#define BLAST_VEC3_LENGTH_VA    0x000D4E40u  /* register: a vec3; -> ST0 */
+#define BLAST_RECORD_INIT_VA    0x00015820u  /* thiscall on the record: (amount, source, handle, kind, flag) */
+#define BLAST_KIND_WITH_FLAG    0xB405C7B6u
+#define BLAST_FLAG_SPARED       0x100u
+#define BLAST_KIND_NONE         0xFFFFFFFFu
+typedef struct {
+    uint32_t take_record;        /* +0x00  (record) */
+    uint8_t  unknown_0x04[0x10];
+    uint32_t object;             /* +0x14  () -> what it is the damage component of, or 0 */
+} BlastTargetVtable;
+_Static_assert(offsetof(BlastTargetVtable, object) == 0x14, "BlastTargetVtable layout");
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t is_kind; } BlastedObjectVtable;    /* +0x1C  (kind) -> al */
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0xCC]; uint32_t flags; } BlastedObject;   /* +0xD0 */
+_Static_assert(offsetof(BlastedObject, flags) == 0xD0, "BlastedObject layout");
+typedef struct {
+    uint8_t unknown_0x00[0x38];
+    float   push_out, push_up;   /* +0x38 */
+    float   turn_out, turn_up;   /* +0x40 */
+} Blast;
+_Static_assert(offsetof(Blast, push_out) == 0x38, "Blast layout");
+_Static_assert(offsetof(Blast, turn_up) == 0x44, "Blast layout");
+/* what both are given: the thing's place and damage component (registers), and the stack arguments */
+typedef struct { uint32_t place, target, blast, amount, centre, handle; uint8_t flag_0x40; } BlastHit;
+
+static void blast_record_begin(const BlastHit *hit, uint32_t record_va, uint32_t amount)
+{
+    const uint32_t arguments[5] = { amount, hit->blast, hit->handle, BLAST_KIND_NONE, 0 };
+    DamageRecord *record = GUEST(DamageRecord, record_va);
+    guest_thiscall(BLAST_RECORD_INIT_VA, record_va, 5, arguments);
+    record->vec_0x0C = *GUEST(const DamageVec3, hit->centre);
+    record->vec_0x18 = *GUEST(const DamageVec3, hit->place);
+    record->flag_0x40 = hit->flag_0x40;
+}
+
+static void blast_record_give(uint32_t target, uint32_t record_va)
+{
+    static const uint32_t k_kind = BLAST_KIND_WITH_FLAG;
+    const uint32_t object = guest_thiscall(GUEST(const BlastTargetVtable, GUEST_U32(target))->object, target, 0, NULL);
+    if (object && (uint8_t)guest_thiscall(GUEST(const BlastedObjectVtable, GUEST_U32(object))->is_kind, object, 1, &k_kind)
+        && (GUEST(const BlastedObject, object)->flags & BLAST_FLAG_SPARED))
+        return;
+    guest_thiscall(GUEST(const BlastTargetVtable, GUEST_U32(target))->take_record, target, 1, &record_va);
+}
+
+static void blast_hurt(const BlastHit *hit, uint32_t record_va)
+{
+    blast_record_begin(hit, record_va, hit->amount);
+    blast_record_give(hit->target, record_va);
+}
+
+/* With d = place - centre and r = 1 / |d|: push = (d.x r out, d.y r out, up), turn = (-d.y r out, d.x r out, up),
+ * each with its own out and up. Nothing for a thing that stands at the centre. The two products r out are made
+ * at `scratch`, the original's last argument, one after the other. */
+static void blast_push(const BlastHit *hit, uint32_t record_va, uint32_t away_va, float *scratch)
+{
+    const uint32_t centre = record_va + (uint32_t)offsetof(DamageRecord, vec_0x0C);
+    const Blast *blast = GUEST(const Blast, hit->blast);
+    const DamageVec3 *away = GUEST(const DamageVec3, away_va);
+    DamageRecord *record = GUEST(DamageRecord, record_va);
+    blast_record_begin(hit, record_va, 0);
+    guest_call(BLAST_VEC3_SUB_VA, away_va, record_va + (uint32_t)offsetof(DamageRecord, vec_0x18), 1, &centre);
+    guest_thiscall(BLAST_VEC3_LENGTH_VA, away_va, 0, NULL);
+    const double distance = guest_pop_st0();
+    if (!(distance > *GUEST(const float, BLAST_LEAST_DISTANCE_VA)))
+        return;
+    const double per_distance = x87_div(*GUEST(const float, GAME_FLOAT_1_VA), distance);
+    record->flag_0x24 = 1;
+    *scratch = (float)x87_mul(per_distance, blast->push_out);
+    record->vec_0x28.x = (float)x87_mul(away->x, *scratch);
+    record->vec_0x28.y = (float)x87_mul(away->y, *scratch);
+    record->vec_0x28.z = blast->push_up;
+    *scratch = (float)x87_mul(per_distance, blast->turn_out);
+    record->vec_0x34.x = (float)-x87_mul(away->y, *scratch);
+    record->vec_0x34.y = (float)x87_mul(away->x, *scratch);
+    record->vec_0x34.z = blast->turn_up;
+    blast_record_give(hit->target, record_va);
+}
+
+static BlastHit blast_hit_arguments(uint32_t place, uint32_t target, const uint32_t arguments[5])
+{
+    return (BlastHit){ place, target, arguments[0], arguments[1], arguments[2], arguments[3], (uint8_t)arguments[4] };
+}
+
+/* Both: registers (place, damage component), five stack arguments (blast, amount, centre, handle, a flag's byte),
+ * ret 0x14; the record is the highest local, and the callers read no result. What takes the record may be of any
+ * class: damage_writes_blast declines. */
+void damage_glue_blast_hurt(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t arguments[5] = { guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3), guest_arg(4) };
+    const BlastHit hit = blast_hit_arguments(g_ecx, g_edx, arguments);
+    g_esp = entry - 0x58u;
+    blast_hurt(&hit, entry - (uint32_t)sizeof(DamageRecord));
+    g_esp = entry;
+    guest_return(20);
+}
+void damage_glue_blast_push(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t arguments[5] = { guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3), guest_arg(4) };
+    const BlastHit hit = blast_hit_arguments(g_ecx, g_edx, arguments);
+    g_esp = entry - 0x74u;
+    blast_push(&hit, entry - (uint32_t)sizeof(DamageRecord), entry - 0x68u, GUEST(float, entry + 0x14u));
+    g_esp = entry;
+    guest_return(20);
+}
+int damage_writes_blast(GuestRange *out, int max) { (void)out; (void)max; return -1; }

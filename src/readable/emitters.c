@@ -1819,6 +1819,85 @@ int emitters_writes_effect_stream_construct(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, (uint32_t)offsetof(EffectStream, source_number));
 }
 
+/* 0x0011EEC0 (slot +0x10 of a stream's class): give a stream its emitter and its description, and put its node into
+ * the scene: not turned, under the scene's root, with the description's object to draw. Its cloud is made the
+ * first time, and is the node's instance of that object. */
+#define EFFECT_NODE_ATTACH_VA     0x000E2970u  /* thiscall on the parent (node, stays where it is) */
+#define EFFECT_RESOURCES_VA       0x00250EF8u  /* -> the resource manager */
+#define EFFECT_RESOURCE_OBJECT_VA 0x000E3500u  /* thiscall (resource) -> its object */
+#define EFFECT_CLOUD_START_VA     0x000E79F0u  /* thiscall (byte) */
+#define EFFECT_PUSHING_FOR_VA     0x001173B0u  /* registers: class name, description -> it, or 0 */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t root; } EffectScene;                        /* +0x08 */
+_Static_assert(offsetof(EffectScene, root) == 8, "EffectScene layout");
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t instance_make; } EffectObjectClass;      /* +0x20 () */
+_Static_assert(offsetof(EffectObjectClass, instance_make) == 0x20, "EffectObjectClass layout");
+typedef struct { uint32_t unknown_0x00, class_name; } EffectPushingDef;
+typedef struct {
+    uint8_t  unknown_0x000[0xB8];
+    uint32_t flags;              /* +0x0B8 */
+    int32_t  most;               /* +0x0BC  particles */
+    uint32_t cloud_byte;         /* +0x0C0 */
+    uint8_t  unknown_0x0C4[0x20];
+    float    seconds;            /* +0x0E4 */
+    uint8_t  unknown_0x0E8[0x28];
+    uint32_t pushing;            /* +0x110  EffectPushingDef *, or 0 */
+} StreamStartDef;
+_Static_assert(offsetof(StreamStartDef, cloud_byte) == 0x0C0, "StreamStartDef layout");
+_Static_assert(offsetof(StreamStartDef, seconds) == 0x0E4, "StreamStartDef layout");
+_Static_assert(offsetof(StreamStartDef, pushing) == 0x110, "StreamStartDef layout");
+typedef struct {
+    uint8_t  unknown_0x000[0x3C];
+    uint32_t node_instance;      /* +0x03C */
+    uint8_t  unknown_0x040[0xE4];
+    float    rate;               /* +0x124  particles in a second */
+} StreamStarted;
+_Static_assert(offsetof(StreamStarted, node_instance) == 0x3C, "StreamStarted layout");
+_Static_assert(offsetof(StreamStarted, rate) == offsetof(EffectStream, unknown_0x124), "StreamStarted layout");
+
+static void effect_stream_node_reset(EffectStream *stream, uint32_t node)
+{
+    const uint32_t mark = EFFECT_NODE_MARK, attach[2] = { node, 0 };
+    guest_thiscall(EFFECT_NODE_UPDATE_VA, node, 0, NULL);
+    memcpy(stream->orientation, GUEST(const uint32_t, EFFECT_NOT_TURNED_VA), sizeof stream->orientation);
+    guest_thiscall(EFFECT_NODE_MARK_UP_VA, node, 1, &mark);
+    const uint32_t subject = GUEST(const EffectGameWorld, GUEST_U32(EFFECT_GAME_WORLD_VA))->subject;
+    guest_thiscall(EFFECT_NODE_ATTACH_VA, GUEST(const EffectScene, GUEST_U32(subject))->root, 2, attach);
+}
+
+static void effect_stream_start(uint32_t stream_va, uint32_t emitter, uint32_t def_va)
+{
+    EffectStream *stream = GUEST(EffectStream, stream_va);
+    const StreamStartDef *def = GUEST(const StreamStartDef, def_va);
+    effect_stream_node_reset(stream, effect_node_va(stream_va));
+    stream->emitter = emitter;
+    stream->def = def_va;
+    stream->flags = def->flags;
+    stream->node_model = guest_thiscall(EFFECT_RESOURCE_OBJECT_VA, GUEST_U32(EFFECT_RESOURCES_VA), 1, &def_va);
+    if (!stream->cloud) {
+        const uint32_t object = stream->node_model;
+        stream->cloud = guest_thiscall(GUEST(const EffectObjectClass, GUEST_U32(object))->instance_make, object, 0, NULL);
+    }
+    GUEST(StreamStarted, stream_va)->node_instance = stream->cloud;
+    const uint32_t cloud_byte = GUEST(const StreamStartDef, stream->def)->cloud_byte;
+    guest_thiscall(EFFECT_CLOUD_START_VA, stream->cloud, 1, &cloud_byte);
+    const uint32_t pushing = GUEST(const StreamStartDef, stream->def)->pushing;
+    if (pushing)
+        stream->pushing = guest_call(EFFECT_PUSHING_FOR_VA, GUEST(const EffectPushingDef, pushing)->class_name, pushing, 0, NULL);
+    def = GUEST(const StreamStartDef, stream->def);
+    GUEST(StreamStarted, stream_va)->rate = (float)x87_div(def->most, def->seconds);
+}
+
+/* thiscall, (emitter, description); ret 8; two saved registers; 0x00117330, which calls the slot, reads no
+ * result. Objects are shared or made: emitters_writes_decline. */
+void emitters_glue_effect_stream_start(void)
+{
+    const uint32_t entry = g_esp, emitter = guest_arg(0), def = guest_arg(1);
+    g_esp = entry - 8u;
+    effect_stream_start(g_ecx, emitter, def);
+    g_esp = entry;
+    guest_return(8);
+}
+
 
 /* 0x0011F220: how many particles a stream owes for the time gone by, and the making of them. Its definition gives
  * so many in a period (a random part shorter each time); the part of a particle left over waits for the next

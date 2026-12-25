@@ -202,6 +202,8 @@ void sub_000AF5B0(void); void objects_glue_construct_ptr_array_af5b0(void); int 
 void sub_000AA4F0(void); void objects_glue_object_rotation(void);
 void sub_000A9AA0(void); void objects_glue_watched_handles_drop(void);
 void sub_000AF9C0(void); void objects_glue_reused_object_start(void);
+void sub_000AF7B0(void); void objects_glue_level_effects_take_down(void);
+void sub_000AFA60(void); void objects_glue_level_effects_construct(void);
 void sub_000CE8A0(void); void containers_glue_lookup_flag(void); int containers_writes_lookup_flag(GuestRange *, int);
 void sub_000E36C0(void); void arrays_glue_map_insert_via_slots(void); int arrays_writes_map_insert_via_slots(GuestRange *, int);
 void sub_0008A8E0(void); void arrays_glue_find_record_slot(void); int arrays_writes_find_record_slot(GuestRange *, int);
@@ -540,7 +542,10 @@ void sub_00114630(void); void objects_glue_lua_weapon_set_event_func(void);
 void sub_0011C130(void); void objects_glue_script_task_set_function(void);
 void sub_0011C180(void); void objects_glue_script_task_message(void);
 void sub_0011C2A0(void); void objects_glue_script_task_find(void);
+void sub_0011C320(void); void objects_glue_script_timer_start(void);
 void sub_00114330(void); void objects_glue_mode_keeper_forget_asked(void);
+void sub_00113FF0(void); void objects_glue_music_mode_set(void);
+void sub_00114160(void); void objects_glue_music_override(void);
 void sub_00013F60(void);
 void sub_000D41B0(void);
 void sub_000D4200(void); void vecmath_glue_pow(void);
@@ -560,6 +565,7 @@ void sub_00112B90(void); void containers_glue_owning_intrusive_list_erase(void);
 void sub_00110C70(void); void containers_glue_owning_short_array_erase(void);
 void sub_0011B640(void); void containers_glue_owning_array_erase(void);
 void sub_00111230(void); void containers_glue_owning_holder_construct(void);
+void sub_001112C0(void); void containers_glue_owning_holder_destroy(void);
 void sub_00011C50(void);
 void sub_0001A1F0(void); void containers_glue_owned_objects_erase(void);
 void sub_0001A320(void); void containers_glue_character_owned_objects_clear(void);
@@ -592,6 +598,7 @@ void sub_00104980(void); void containers_glue_game_slot_pool_delete(void);
 void sub_000D88A0(void); void containers_glue_slot_pool_construct(void); int containers_writes_decline_slot_pool_life(GuestRange *, int);
 void sub_00167810(void); void matrix_glue_line_pair_closest(void); int matrix_writes_line_pair_closest(GuestRange *, int);
 void sub_00093C10(void); void lists_glue_tracked_object_init(void); int lists_writes_tracked_object_init(GuestRange *, int);
+void sub_00093B30(void); void lists_glue_tracked_objects_draw(void);
 void sub_000B9840(void); void hash_glue_probe_table_remove_shifted(void); int hash_writes_probe_table_remove_shifted(GuestRange *, int);
 void sub_000B9900(void); void hash_glue_probe_table_erase_key(void); int hash_writes_probe_table_erase_key(GuestRange *, int);
 void sub_001A9A60(void); void hash_glue_probe_table_remove_masked(void); int hash_writes_probe_table_remove_masked(GuestRange *, int);
@@ -851,6 +858,8 @@ void sub_0007EEB0(void); void objects_glue_character_name_remove(void); int obje
 void sub_0007E0E0(void); void objects_glue_character_aim_place(void);
 void sub_00082660(void); void objects_glue_player_tune(void);
 void sub_0008A020(void); void objects_glue_saves_step(void);
+void sub_00089F00(void); void objects_glue_save_block_read(void);
+void sub_00089C80(void); void objects_glue_save_slots_read(void);
 void sub_00089B80(void); void objects_glue_signed_block_read(void);
 void sub_0008DCD0(void); void objects_glue_ship_flight_script_call(void);
 void sub_00088A90(void); void objects_glue_ship_delete(void);
@@ -861,9 +870,11 @@ void sub_000882E0(void); void objects_glue_ship_hang_first(void);
 void sub_00085FA0(void); void objects_glue_carried_choice_hide(void);
 void sub_00080770(void); void objects_glue_player_may_act_on(void);
 void sub_00080510(void); void objects_glue_player_stagger(void);
+void sub_00080F00(void); void objects_glue_player_is_untouched(void);
 void sub_0007F130(void); void objects_glue_effect_shown_keep(void);
 void sub_0007F040(void); void objects_glue_third_kept_effect_end(void);
 void sub_0007EF90(void); void objects_glue_sorted_names_add(void); int objects_writes_sorted_names_add(GuestRange *, int);
+void sub_0007F070(void); void objects_glue_character_name_add(void); int objects_writes_character_name_add(GuestRange *, int);
 void sub_0007DD30(void); void objects_glue_character_stop_and_wait(void);
 void sub_000885C0(void); void objects_glue_spoken_line_say(void);
 void sub_00089740(void); void objects_glue_saves_start(void);
@@ -904,6 +915,11 @@ void sub_0010D690(void); void objects_glue_body_follower_construct(void); int ob
 void sub_0010D720(void); void objects_glue_body_follower_step(void);
 void sub_0010D870(void); void objects_glue_body_follower_start(void);
 void sub_0010D8E0(void); void objects_glue_body_follower_stop(void);
+void sub_001061D0(void); void objects_glue_object_follow_body(void);
+void sub_001059B0(void); void objects_glue_object_step_sounds(void);
+void sub_001066F0(void); void objects_glue_object_step(void);
+void sub_00106E30(void); void objects_glue_object_reach_update(void);
+void sub_00107240(void); void objects_glue_object_destroyed(void);
 void sub_001048E0(void); void objects_glue_world_game_step(void);
 void sub_001048C0(void); void objects_glue_game_world_delete(void);
 void sub_00104960(void); void objects_glue_world_draw_picture(void);
@@ -916,12 +932,14 @@ void sub_00105460(void); void objects_glue_world_construct(void);
 void sub_00106100(void); void objects_glue_object_mode_set(void);
 void sub_0009B7E0(void); void objects_glue_weapon_looks_step(void);
 void sub_0009BDB0(void); void objects_glue_weapon_effect_off(void);
+void sub_0009B7C0(void); void objects_glue_weapon_model_show(void);
 void sub_0009BD40(void); void objects_glue_weapon_effect_on(void);
 void sub_0009BE20(void); void objects_glue_weapon_looks_aim_point(void); int objects_writes_decline(GuestRange *, int);
 void sub_0009B6E0(void); void objects_glue_weapon_looks_show(void); int objects_writes_decline(GuestRange *, int);
 void sub_0001E300(void); void objects_glue_body_after_physics(void);
 void sub_00111A80(void); void objects_glue_probe_move(void);
 void sub_001119D0(void); void objects_glue_probe_put_in_world(void);
+void sub_001119F0(void); void objects_glue_probe_ask(void);
 void sub_001119B0(void); void objects_glue_probe_destroy(void);
 void sub_000A7790(void); void objects_glue_ray_aim(void);
 void sub_00081B70(void); void objects_glue_placement_turn(void);
@@ -959,6 +977,7 @@ void sub_001065C0(void); void objects_glue_prop_spots_step(void);
 void sub_00106C30(void); void objects_glue_prop_spots_make(void);
 void sub_00107F10(void); void objects_glue_instance_look_any(void);
 void sub_0008C240(void); void objects_glue_object_do_b4_while_alive(void);
+void sub_0008C1E0(void); void objects_glue_object_effect_with_controller(void);
 void sub_0003A3C0(void); void objects_glue_behaviours_begin(void);
 void sub_000520C0(void); void objects_glue_group_message(void);
 void sub_00065E50(void); void objects_glue_simulate_65e00(void);
@@ -1020,7 +1039,10 @@ void sub_000D01D0(void); void objects_glue_three_part_sound_start(void); int obj
 void sub_000E27D0(void);
 void sub_0011F020(void); void objects_glue_object_nodes_update(void); int objects_writes_decline(GuestRange *, int);
 void sub_0011D060(void); void objects_glue_effect_parts_update(void);
+void sub_0011CF30(void); void objects_glue_effect_step(void);
+void sub_0011D350(void); void objects_glue_effect_make(void);
 void sub_0011D0C0(void); void objects_glue_effect_parts_set_flags(void);
+void sub_0011CEA0(void); void objects_glue_effect_parts_hand(void);
 void sub_000CFB50(void);
 void sub_0003A510(void);
 void sub_000B8320(void);
@@ -1377,6 +1399,8 @@ void sub_000CC780(void);
 void sub_000FA080(void); void animation_glue_clip_keeper_put_away(void); int animation_writes_decline(GuestRange *, int);
 void sub_000FA100(void); void animation_glue_clip_keeper_take_up(void);
 void sub_000FA2E0(void); void animation_glue_clip_event_pass(void);
+void sub_00108B90(void); void animation_glue_clip_event_do(void);
+void sub_00111CE0(void); void animation_glue_scripted_scene_step(void);
 void animation_glue_clip_start(void); int animation_writes_clip_start(GuestRange *, int);
 void sub_000CF570(void); void animation_glue_track_entry_pose(void);
 void sub_000CF670(void); void animation_glue_blend_tracks_make(void);
@@ -1430,6 +1454,8 @@ void sub_0001E9B0(void); void damage_glue_ability_keeper_step(void);
 void sub_000595B0(void); void damage_glue_filling_gauge_construct(void); int damage_writes_filling_gauge_construct(GuestRange *, int);
 void sub_00059510(void); void damage_glue_filling_gauge_wait(void); int damage_writes_filling_gauge_wait(GuestRange *, int);
 void sub_00015820(void); void damage_glue_damage_record_init(void); int damage_writes_damage_record_init(GuestRange *, int);
+void sub_00079BF0(void); void damage_glue_blast_push(void);
+void sub_00079B50(void); void damage_glue_blast_hurt(void); int damage_writes_blast(GuestRange *, int);
 void damage_glue_tagged_reset(void); int damage_writes_tagged_reset(GuestRange *, int);
 void sub_0001E6D0(void); void damage_glue_best_slot_forget_offered(void); int damage_writes_best_slot_forget_offered(GuestRange *, int);
 void sub_000DA4D0(void); void memory_glue_heap_alloc(void); int memory_writes_heap_alloc(GuestRange *, int);
@@ -1466,6 +1492,7 @@ void sub_00113AA0(void); void memory_glue_words_and_table_destroy(void); int mem
 void sub_00115F60(void); void memory_glue_record_tables_open(void); int memory_writes_record_tables_open(GuestRange *, int);
 void sub_00110030(void); void memory_glue_vector48_destroy(void); int memory_writes_vector48_destroy(GuestRange *, int);
 void sub_0010FED0(void); void memory_glue_vector48_insert(void); int memory_writes_vector48_insert(GuestRange *, int);
+void sub_0010FF70(void); void memory_glue_track_vector48_construct(void);
 void sub_00110800(void); void memory_glue_texture_animation_delete(void);
 void sub_00111AB0(void); void memory_glue_probe_delete(void);
 void sub_00090A30(void); void memory_glue_key_table16_construct(void); int memory_writes_key_table16_construct(GuestRange *, int);
@@ -1490,6 +1517,8 @@ void sub_000971A0(void); void memory_glue_triple_vector_pair_destroy(void); int 
 void sub_000918D0(void); void memory_glue_start_up_tables_destroy(void);
 void sub_00091870(void); void memory_glue_start_up_tables_construct(void); int memory_writes_start_up_tables_construct(GuestRange *, int);
 void sub_00096130(void); void memory_glue_record_keeper_construct(void); int memory_writes_record_keeper_construct(GuestRange *, int);
+void sub_00096660(void); void memory_glue_record_keeper_destruct(void);
+void sub_00096400(void); void memory_glue_record_keeper_hand_out(void);
 void sub_00097570(void); void memory_glue_triple_vector_pair_release(void); int memory_writes_triple_vector_pair_release(GuestRange *, int);
 void sub_000E4770(void); void memory_glue_vector_table_init(void); int memory_writes_vector_table_init(GuestRange *, int);
 void sub_00108F20(void); void memory_glue_object_108f20_init(void); int memory_writes_object_108f20_init(GuestRange *, int);
@@ -1518,6 +1547,7 @@ void sub_00125640(void); void memory_glue_ragdoll_list_find(void); int memory_wr
 void sub_00125680(void); void memory_glue_ragdoll_list_has(void);
 void sub_001256C0(void); void memory_glue_ragdoll_list_erase_at(void); int memory_writes_ragdoll_list_erase_at(GuestRange *, int);
 void sub_00125A70(void); void memory_glue_ragdoll_keeper_destroy(void);
+void sub_00125C10(void); void ragdoll_glue_keeper_take_back(void);
 void sub_00125C70(void); void memory_glue_ragdoll_keeper_construct(void);
 void sub_00011D50(void); void memory_glue_four_arrays_delete(void);
 void sub_00036710(void); void memory_glue_flagged_twenty_insert(void);
@@ -1545,6 +1575,7 @@ void sub_000C4710(void); void memory_glue_island_action_add(void); int memory_wr
 void sub_000C46A0(void); void memory_glue_island_constraint_add(void); int memory_writes_island_constraint_add(GuestRange *, int);
 void sub_000C4BE0(void); void memory_glue_island_destroy(void); int memory_writes_island_destroy(GuestRange *, int);
 void sub_000C5780(void); void memory_glue_island_delete(void); int memory_writes_decline_island_delete(GuestRange *, int);
+void sub_000B8FE0(void); void memory_glue_block_table_object_delete(void);
 void sub_000C7DE0(void); void memory_glue_constraint_set_first_body(void); int memory_writes_constraint_set_first_body(GuestRange *, int);
 void sub_000C7E30(void); void memory_glue_constraint_set_second_body(void); int memory_writes_constraint_set_second_body(GuestRange *, int);
 void sub_000C7E90(void); void memory_glue_constraint_construct(void); int memory_writes_constraint_construct(GuestRange *, int);
@@ -1599,6 +1630,7 @@ void sub_00089640(void); void memory_glue_vector_04_append(void); int memory_wri
 void sub_00095DC0(void); void memory_glue_vector_append_at(void); int memory_writes_vector_append_at(GuestRange *, int);
 void sub_0008DB30(void); void memory_glue_group_member_add(void);
 void sub_00095EE0(void); void memory_glue_record_keeper_add(void);
+void sub_0009E360(void); void memory_glue_message_vector_insert(void);
 void sub_0002FDD0(void); void memory_glue_vector_append_from(void);
 void sub_00038A20(void); void memory_glue_vector_insert_at(void); int memory_writes_vector_insert_at(GuestRange *, int);
 void sub_0003A8C0(void); void memory_glue_vector_append_by_insert(void);
@@ -1641,8 +1673,13 @@ void sub_00069B70(void); void script_glue_object_event_tell(void);
 void sub_00069C30(void); void script_glue_object_destroyed_tell(void);
 void sub_0006A130(void); void script_glue_object_listen(void);
 void sub_0006DC10(void); void script_glue_objective_init(void);
+void sub_000705E0(void); void script_glue_delay_objective_construct(void);
+void sub_0006F800(void); void script_glue_region_objective_construct(void);
+void sub_0006F650(void); void script_glue_tag_objective_construct(void);
 void sub_0006DD60(void); void script_glue_objective_call(void);
 void sub_0006F2F0(void); void script_glue_objective_set_mode(void);
+void sub_00089360(void); void script_glue_powerup_natives(void);
+void sub_0006F500(void); void script_glue_two_test_objective_set(void);
 void sub_0006F5E0(void); void script_glue_objective_set_tag(void);
 void sub_0006F870(void); void script_glue_region_objective_set(void);
 void sub_000DABD0(void); void script_glue_title_told(void);
@@ -1660,6 +1697,11 @@ void sub_00070880(void); void script_glue_mission_switch(void);
 void sub_00070610(void); void script_glue_delay_objective_set(void);
 void sub_00070740(void); void script_glue_mission_push_table(void);
 void sub_00070750(void); void script_glue_mission_call(void);
+void sub_000FDA50(void); void script_glue_control_part_call(void);
+void sub_000FE780(void); void script_glue_screen_call(void);
+void sub_000FFC30(void); void script_glue_control_call(void);
+void sub_00114B40(void); void script_glue_named_event_tell(void);
+void sub_001063E0(void); void script_glue_health_natives_bind(void);
 void sub_00070F90(void); void script_glue_mission_remove_region_marker(void);
 void sub_00122890(void); void movie_glue_step(void);
 void sub_00122950(void); void movie_glue_lua_set_volume(void);
@@ -1675,6 +1717,7 @@ void sub_00112D80(void); void movie_glue_cinematic_library_construct(void);
 void sub_00111B60(void); void movie_glue_cinematic_callback_push(void);
 void sub_00111C40(void); void movie_glue_cinematic_models_loaded(void);
 void sub_00112890(void); void movie_glue_cinematic_destroy(void);
+void sub_00122D70(void); void movie_glue_film_step(void);
 void sub_00122970(void); void movie_glue_stop_from_game(void);
 void movie_glue_is_playing(void); void movie_glue_lua_is_playing(void); void movie_glue_full_screen(void); void movie_glue_lua_full_screen(void);
 void movie_glue_stop(void); void movie_glue_lua_stop(void);
@@ -1699,6 +1742,7 @@ void sub_00082310(void); void powers_glue_mover_wanted_heading(void); int powers
 void sub_00057D20(void); void powers_glue_mover_heading_gap(void);
 void sub_0009D230(void); void powers_glue_charged_ability_message(void);
 void sub_0009F680(void); void powers_glue_action_clip_finish(void);
+void sub_0009F850(void); void powers_glue_action_state_idle(void);
 void sub_0009F640(void); void powers_glue_action_clip_start(void);
 void sub_0009F300(void); void powers_glue_action_state_enter(void);
 void sub_000A2B00(void); void powers_glue_ability_action_change(void);
@@ -1721,9 +1765,20 @@ void sub_0009D3E0(void); void powers_glue_ability_slot_may_change(void);
 void sub_0009D380(void); void powers_glue_ability_holder_refresh(void);
 void sub_0009D2D0(void); void powers_glue_slot_rates_take(void); int powers_writes_slot_rates_take(GuestRange *, int);
 void sub_000A3710(void); void powers_glue_ability_put_in_slot(void);
+void sub_000A7B60(void); void powers_glue_models_ability_put_in_slot(void);
+void sub_000A5680(void); void powers_glue_model_ability_put_in_slot(void);
 void sub_000A36C0(void); void powers_glue_ability_step_if_in_use(void);
 void sub_0009C9E0(void); void powers_glue_later_scan_end(void);
 void sub_0009AAE0(void); void powers_glue_stepped_weapon_message(void);
+void sub_000A4B10(void); void powers_glue_thought_ability_message(void);
+void sub_000A1510(void); void powers_glue_beam_ability_message(void);
+void sub_0009C570(void); void powers_glue_later_scan_message(void);
+void sub_0009A510(void); void powers_glue_lock_state_idle(void);
+void sub_0009A380(void); void powers_glue_lock_ability_use(void);
+void sub_0009A2F0(void); void powers_glue_lock_candidate_take(void);
+void sub_0009A290(void); void powers_glue_lock_slots_fill(void);
+void sub_00098F30(void); void powers_glue_locked_ability_use_on(void);
+void sub_00098EE0(void); void powers_glue_locked_ability_target_done(void);
 void sub_0009A670(void); void powers_glue_lock_ability_reset(void);
 void sub_000A1320(void); void powers_glue_scan_target_handle(void); int powers_writes_scan_target_handle(GuestRange *, int);
 void sub_000A3750(void); void powers_glue_creature_ability_target(void);
@@ -1821,6 +1876,7 @@ void sub_0011FA30(void); void emitters_glue_quad_particles_step(void); int emitt
 void sub_0011E8E0(void); void emitters_glue_solid_particles_step(void); int emitters_writes_solid_particles_step(GuestRange *, int);
 void sub_0011E590(void); void emitters_glue_solid_particles_make(void); int emitters_writes_solid_particles_make(GuestRange *, int);
 void sub_0011EDC0(void); void emitters_glue_effect_stream_construct(void); int emitters_writes_effect_stream_construct(GuestRange *, int);
+void sub_0011EEC0(void); void emitters_glue_effect_stream_start(void);
 void sub_0011F5E0(void); void emitters_glue_quad_particles_make(void); int emitters_writes_quad_particles_make(GuestRange *, int);
 void sub_0011F040(void); void emitters_glue_effect_stream_make(void); int emitters_writes_decline(GuestRange *, int);
 void sub_0011F3F0(void); void emitters_glue_effect_stream_flags_set(void);
@@ -2045,6 +2101,9 @@ void sub_0010E9E0(void); void health_glue_pool_from_range(void); int health_writ
 void sub_00085750(void); void health_glue_state_until_spent(void); int health_writes_decline(GuestRange *, int);
 void sub_00085710(void); void health_glue_states_message(void);
 void sub_000857F0(void); void health_glue_mending_update(void);
+void sub_00086250(void); void health_glue_player_health_bar_reset(void);
+void sub_00085A60(void); void health_glue_player_health_mend(void);
+void sub_00085720(void); void health_glue_player_health_hit(void);
 void sub_00085E90(void); void health_glue_mending_leave(void);
 void sub_00085FE0(void); void health_glue_mending_enter(void);
 void sub_00011270(void); void health_glue_character_do_away(void);
@@ -2324,6 +2383,7 @@ void sub_000FE7C0(void); void widgets_glue_script_screen_size(void); int widgets
 void sub_000FE810(void); void widgets_glue_script_screen_height(void); int widgets_writes_one_push(GuestRange *, int);
 void sub_000FE830(void); void widgets_glue_script_safe_area(void);
 void sub_000FE860(void); void widgets_glue_script_safe_area_x(void);
+void sub_00100110(void); void objects_glue_picture_place_from_script(void); int objects_writes_picture_place_from_script(GuestRange *, int);
 void sub_0006DCB0(void); void objects_glue_holder_set_property(void); int objects_writes_holder_set_property(GuestRange *, int);
 void sub_0006E110(void); void objects_glue_number_chooser_set_property(void); int objects_writes_number_chooser_set_property(GuestRange *, int);
 void sub_00111540(void); void objects_glue_variant_set_pick(void); int objects_writes_variant_set_pick(GuestRange *, int);
@@ -2338,6 +2398,7 @@ void sub_00107D50(void); void animation_glue_kind_has_entry(void);
 void sub_0001A730(void); void animation_glue_channel_root_speed(void); int animation_writes_channel_root_speed(GuestRange *, int);
 void sub_0001A920(void); void animation_glue_channel_world_speed(void); int animation_writes_channel_world_speed(GuestRange *, int);
 void sub_0010F680(void); void animation_glue_driven_track_set_position(void); int animation_writes_driven_track_set_position(GuestRange *, int);
+void sub_0010F850(void); void animation_glue_track_vector_step(void);
 void sub_000221A0(void); void hash_glue_live_target_ref(void);
 void sub_001392C0(void); void objects_glue_lua_pop_one(void); int objects_writes_lua_pop_one(GuestRange *, int);
 void sub_001392D0(void); void objects_glue_lua_pop(void); int objects_writes_lua_pop(GuestRange *, int);
@@ -2843,6 +2904,8 @@ void sub_00061A80(void); void classes_glue_script_method_of_base(void);
 void sub_00059480(void); void classes_glue_class_229fb4_create(void);
 void sub_0005DCA0(void); void classes_glue_system_object_delete_from_third(void);
 void sub_000624B0(void); void classes_glue_class_2350a4_delete(void);
+void sub_00101010(void); void classes_glue_block_picture_item_delete(void);
+void sub_0011A140(void); void classes_glue_named_keeper_delete(void);
 void sub_0005C8F0(void); void classes_glue_class_22a6b0_delete(void);
 void sub_0006DB80(void); void classes_glue_class_22b848_delete(void);
 void sub_001012C0(void); void classes_glue_class_2354bc_delete(void);
@@ -2861,6 +2924,11 @@ void sub_0008C2B0(void); void classes_glue_class_22ecd8_destroy(void);
 void sub_00066610(void); void classes_glue_class_22ae78_copy(void); int classes_writes_class_22ae78_copy(GuestRange *, int);
 void sub_00063970(void); void classes_glue_class_vtables_sample(void);
 void sub_000838F0(void); void classes_glue_owner_of_parts_delete(void);
+void sub_0007B150(void); void classes_glue_acting_part_delete(void);
+void sub_00092120(void); void classes_glue_class_22eff0_delete(void);
+void sub_0008DB10(void); void classes_glue_character_group_delete(void);
+void sub_00089720(void); void classes_glue_powerup_keeper_delete(void);
+void sub_000764C0(void); void classes_glue_polled_set_delete(void);
 void sub_00081490(void); void classes_glue_listener_with_list_delete(void);
 void sub_0007BF60(void); void classes_glue_class_22c738_delete(void);
 void sub_0010D4A0(void); void classes_glue_class_235ca8_delete(void);
@@ -2878,6 +2946,7 @@ int lists_writes_list_move_to_tail(GuestRange *, int);
 
 void sub_000F8160(void);
 void sub_000F83D0(void); void memory_glue_text_stored_bytes(void); int memory_writes_text_stored_bytes(GuestRange *, int);
+void sub_001013E0(void); void memory_glue_text_with_values(void);
 void sub_000F8250(void); void memory_glue_runs_unpack(void); int memory_writes_runs_unpack(GuestRange *, int);
 void sub_000F84A0(void); void memory_glue_text_get(void); int memory_writes_text_get(GuestRange *, int);
 void sub_000F7FC0(void); void memory_glue_particle_pool_construct(void);
@@ -3192,6 +3261,8 @@ void leaves_glue_mode16_handlers(void);
 int leaves_writes_mode16_handlers(GuestRange *, int);
 void sub_0011D740(void);
 void sub_0011D6D0(void); void classes_glue_counted_object_finish(void);
+void sub_0011D930(void); void classes_glue_prop_event_do(void);
+void sub_0011DA00(void); void classes_glue_prop_track_step(void);
 void classes_glue_reset_c4(void);
 int classes_writes_ecx_c4_16(GuestRange *, int);
 void sub_00188840(void);
@@ -3722,6 +3793,9 @@ void sub_00128A40(void); void contact_glue_box_body_destroy(void);
 void sub_00128A90(void); void contact_glue_box_body_shape(void); int contact_writes_box_body_shape(GuestRange *, int);
 void sub_00128DE0(void); void contact_glue_phantom_body_touches(void);
 void sub_00128E60(void); void contact_glue_phantom_body_release(void);
+void sub_00128F50(void); void contact_glue_phantom_body_set_in_world(void);
+void sub_0012A970(void); void contact_glue_body_make_from_shape(void);
+void sub_0012A9A0(void); void contact_glue_body_make_from_shape_with_classes(void);
 void sub_00129930(void); void contact_glue_phantom_body_construct(void); int contact_writes_phantom_body_construct(GuestRange *, int);
 void sub_00128950(void); void contact_glue_box_body_construct(void); int contact_writes_box_body_construct(GuestRange *, int);
 void sub_001289F0(void); void contact_glue_box_body_construct_from(void);
@@ -3741,6 +3815,9 @@ void sub_0012B690(void); void contact_glue_proxy_set_owner_layer(void);
 void sub_0012C4E0(void); void contact_glue_entity_body_mass(void);
 void sub_000755B0(void); void contact_glue_entity_wake_and_set_velocity(void);
 void sub_0012C6F0(void); void contact_glue_limb_destroy(void);
+void sub_0012C790(void); void contact_glue_limb_push(void);
+void sub_0012C9E0(void); void contact_glue_limb_move_to(void);
+void sub_0012CC50(void); void contact_glue_limb_turn_to(void);
 void sub_0012CE60(void); void contact_glue_limb_set_entity(void);
 void sub_0012C340(void); void contact_glue_limb_note_position(void); int contact_writes_limb_note_position(GuestRange *, int);
 void sub_0012C480(void); void contact_glue_limb_orientation(void); int contact_writes_limb_orientation(GuestRange *, int);
@@ -3762,6 +3839,10 @@ void sub_00135190(void); void contact_glue_held_limb_set_mass(void);
 void sub_00135670(void); void contact_glue_one_body_set_owner(void);
 void sub_0012D3D0(void); void contact_glue_limb_constraint_count(void);
 void sub_0012E960(void); void contact_glue_ragdoll_set_owner_layer(void);
+void sub_0012EE90(void); void ragdoll_glue_plain_set_position(void);
+void sub_0012EF10(void); void ragdoll_glue_plain_set_orientation(void);
+void sub_0012F7D0(void); void ragdoll_glue_set_velocity(void);
+void sub_0012F890(void); void ragdoll_glue_set_spin(void);
 void sub_0012EE70(void); void contact_glue_ragdoll_is_in_world(void);
 void sub_0012EC20(void); void contact_glue_ragdoll_set_filter_group(void);
 void sub_0012F950(void); void ragdoll_glue_set_entity_4c(void); int ragdoll_writes_set_entity_4c(GuestRange *, int);
@@ -3782,6 +3863,9 @@ void sub_001276F0(void); void ragdoll_glue_bone_pose_assign(void);
 void sub_00127B80(void); void ragdoll_glue_short_lived_pose_construct(void); int ragdoll_writes_short_lived_pose_construct(GuestRange *, int);
 void sub_00127BF0(void); void ragdoll_glue_short_lived_pose_destroy(void); int ragdoll_writes_short_lived_pose_destroy(GuestRange *, int);
 void sub_00126190(void); void ragdoll_glue_put_owner_back(void);
+void sub_001266A0(void); void ragdoll_glue_set_position(void);
+void sub_00126720(void); void ragdoll_glue_set_orientation(void);
+void sub_00126C10(void); void ragdoll_glue_hear_contact(void);
 void sub_001261E0(void); void ragdoll_glue_limb_pose(void);
 void sub_001261F0(void); void ragdoll_glue_bones_to_limbs(void);
 void sub_00126200(void); void ragdoll_glue_limbs_to_bones(void);
@@ -3794,6 +3878,8 @@ void sub_00127790(void); void ragdoll_glue_find_corrections(void);
 void sub_00128040(void); void ragdoll_glue_make_maps(void);
 void sub_00130650(void); void ragdoll_glue_limbed_ragdoll_construct(void);
 void sub_0012D960(void); void ragdoll_glue_saved_simulation_read(void);
+void sub_00127260(void); void ragdoll_glue_construct(void);
+void sub_001287A0(void); void ragdoll_glue_set_owner(void);
 void sub_001337D0(void); void ragdoll_glue_reset_pulls(void); int ragdoll_writes_reset_pulls(GuestRange *, int);
 void sub_00133900(void); void ragdoll_glue_enter_state(void);
 void sub_001339E0(void); void ragdoll_glue_leave_state(void);
@@ -3804,7 +3890,9 @@ void sub_00133B70(void); void ragdoll_glue_pulled_follow(void);
 void sub_0012E630(void); void ragdoll_glue_boned_follow(void);
 void sub_0012D7F0(void); void ragdoll_glue_is_made(void); int ragdoll_writes_none(GuestRange *, int);
 void sub_0012FE80(void); void ragdoll_glue_has_entity(void);
+void sub_00130D80(void); void ragdoll_glue_from_file(void);
 void sub_00135520(void); void ragdoll_glue_one_body_follow(void);
+void sub_00135BF0(void); void ragdoll_glue_one_body_from_file(void);
 void sub_00135690(void); void ragdoll_glue_one_body_is_made(void);
 void sub_00135A90(void); void ragdoll_glue_one_body_construct(void);
 void sub_00131630(void); void contact_glue_capsule_body_shape(void); int contact_writes_capsule_body_shape(GuestRange *, int);
@@ -3814,6 +3902,10 @@ void sub_00132180(void); void contact_glue_ragdoll_keeper_delete(void);
 void sub_00132150(void); void contact_glue_ragdoll_keeper_make(void);
 void sub_001324F0(void); void contact_glue_body_make_with_classes(void);
 void sub_00132770(void); void contact_glue_entity_body_place(void); int contact_writes_entity_body_place(GuestRange *, int);
+void sub_00132E90(void); void contact_glue_entity_body_put_at(void);
+void sub_00132F60(void); void contact_glue_entity_body_move_to(void);
+void sub_00133100(void); void contact_glue_entity_body_set_orientation(void);
+void sub_00133180(void); void contact_glue_entity_body_turn_to(void);
 void sub_00132B00(void); void contact_glue_shape_pair_make(void); int contact_writes_shape_pair_make(GuestRange *, int);
 void sub_00133270(void); void contact_glue_entity_body_destroy(void);
 void sub_00133E50(void); void contact_glue_contact_list_release(void);
@@ -3872,6 +3964,7 @@ void sub_000C3720(void); void contact_glue_body_tell_destroyed(void);
 void sub_000C37B0(void); void contact_glue_body_tell_removed(void);
 void sub_00123EE0(void); void contact_glue_swept_mover_fit_phantom(void);
 void sub_001242E0(void); void contact_glue_mover_find_hit(void);
+void sub_00124460(void); void contact_glue_swept_mover_make_phantom(void);
 void sub_0012AC30(void); void contact_glue_shape_hit_user_data(void); int contact_writes_none(GuestRange *, int);
 void sub_0012BE00(void); void contact_glue_body_touched(void); int contact_writes_body_touched(GuestRange *, int);
 void sub_00157FA0(void); void contact_glue_box_pair_construct(void); int contact_writes_box_pair_construct(GuestRange *, int);
@@ -3928,6 +4021,7 @@ void sub_000CF2F0(void); void arrays_glue_vec3_keys_allocate(void); int arrays_w
 void sub_000CC060(void); void arrays_glue_track_entries_allocate(void); int arrays_writes_track_entries_allocate(GuestRange *, int);
 void sub_000E7C90(void); void arrays_glue_indexed_entries_allocate(void); int arrays_writes_indexed_entries_allocate(GuestRange *, int);
 void sub_00123CC0(void); void classes_glue_object_123cc0_init(void); int classes_writes_object_123cc0_init(GuestRange *, int);
+void sub_00123DC0(void); void contact_glue_swept_mover_destroy(void);
 void sub_0012A9E0(void); void small_glue_target_field_0c(void); int small_writes_none(GuestRange *, int);
 void sub_00038750(void); void arrays_glue_dword_array_clear(void); int arrays_writes_dword_array_clear(GuestRange *, int);
 void sub_001210B0(void); void classes_glue_init_1210b0(void); int classes_writes_init_1210b0(GuestRange *, int);
@@ -4045,6 +4139,8 @@ void sub_00035380(void); void classes_glue_steering_take_stock(void);
 void sub_000329F0(void); void classes_glue_timed_state_update(void); int classes_writes_decline(GuestRange *, int);
 void sub_001363C0(void); void classes_glue_construct_2380c0(void); int classes_writes_construct_2380c0(GuestRange *, int);
 void sub_0010D410(void); void classes_glue_attachment_make_solid(void); int classes_writes_attachment_make_solid(GuestRange *, int);
+void sub_0010D020(void); void classes_glue_solid_parts_construct(void);
+void sub_0010D4D0(void); void classes_glue_solid_parts_make(void);
 void sub_00094B20(void); void containers_glue_inline_array24_insert(void); int containers_writes_inline_array24_insert(GuestRange *, int);
 void sub_00094750(void); void containers_glue_inline_array24_open_gap(void); int containers_writes_inline_array24_open_gap(GuestRange *, int);
 void sub_00136E70(void); void containers_glue_compound_add_part(void); int containers_writes_compound_add_part(GuestRange *, int);
@@ -4213,6 +4309,8 @@ void sub_0004D140(void); void camera_follow_glue_common_step(void);
 void sub_0004DAC0(void); void camera_follow_glue_control_reset(void);
 void sub_0004EAB0(void); void camera_follow_glue_state_follow(void);
 void sub_0007B7C0(void); void camera_follow_glue_start_pose(void); int camera_follow_writes_start_pose(GuestRange *, int);
+void sub_0007D0B0(void); void camera_follow_glue_machine_camera_construct(void);
+void sub_0007B610(void); void camera_follow_glue_subject_camera_construct(void);
 void sub_000900F0(void); void camera_follow_glue_other_camera_start(void);
 void sub_0004DCF0(void); void camera_follow_glue_state_initial(void);
 void sub_0007DDB0(void); void camera_follow_glue_player_heading(void);
@@ -4352,6 +4450,8 @@ void sub_0011AB50(void); void objects_glue_object_group_place(void); int objects
 void sub_0011AA00(void); void objects_glue_part_group_move(void);
 void sub_0011AC20(void); void objects_glue_part_group_switch(void);
 void sub_0011B720(void); void objects_glue_part_group_take_apart(void);
+void sub_0011B560(void); void objects_glue_part_group_start_anew(void);
+void sub_0011BE30(void); void objects_glue_effect_group_set(void);
 void sub_0011D2C0(void); void objects_glue_part_base_destroy(void);
 void sub_0011BA80(void); void objects_glue_resource_user_ask(void);
 void sub_0011DD80(void); void objects_glue_class_235f38_destroy(void);
@@ -4368,10 +4468,13 @@ void sub_000AD790(void); void geometry_glue_stalk_plant(void); int geometry_writ
 void sub_000ADEF0(void); void geometry_glue_stalks_push_from(void); int geometry_writes_stalks_push_from(GuestRange *, int);
 void sub_000ABA40(void); void geometry_glue_insect_update(void); int geometry_writes_insect_update(GuestRange *, int);
 void sub_000ABDE0(void); void geometry_glue_swarm_update(void);
+void sub_000ADC80(void); void geometry_glue_stalk_patch_update(void);
 void sub_000ADA70(void); void geometry_glue_stalk_step(void); int geometry_writes_stalk_step(GuestRange *, int);
 void sub_0010BCB0(void); void containers_glue_search_table_find(void);
 void sub_000740F0(void); void containers_glue_state_range_find(void);
 void sub_00074A00(void); void containers_glue_state_machine_ask(void);
+void sub_00074530(void); void containers_glue_waiting_states_step_at_once(void);
+void sub_00074290(void); void containers_glue_waiting_state_step(void); int containers_writes_waiting_state_step(GuestRange *, int);
 void sub_00012040(void); void small_glue_owner_of_sub_98_first_word(void);
 void sub_00171F90(void); void hull_glue_search_visible(void); int hull_writes_search_visible(GuestRange *, int);
 void sub_001722F0(void); void hull_glue_search_from_face(void);
@@ -4385,6 +4488,7 @@ void sub_0001ED30(void); void arrays_glue_value_key_table_lower_bound(void); int
 void sub_00110A70(void); void lists_glue_listed_kind_flag_or_absent(void);
 void sub_001109F0(void); void lists_glue_listed_kind_finish(void);
 void sub_000FFA70(void); void records_glue_record_mark_unlisted_slots(void); int records_writes_record_mark_unlisted_slots(GuestRange *, int);
+void sub_000FF090(void); void records_glue_control_pressed_or_repeats(void); int records_writes_decline(GuestRange *, int);
 void sub_0008A7D0(void); void containers_glue_sorted_key_lower_bound(void); int containers_writes_sorted_key_lower_bound(GuestRange *, int);
 void sub_00115D50(void); void hash_glue_record_acquire_a(void); int hash_writes_record_acquire_a(GuestRange *, int);
 void sub_00115DB0(void); void hash_glue_record_acquire_b(void); int hash_writes_record_acquire_b(GuestRange *, int);
@@ -4444,6 +4548,20 @@ void sub_00068BB0(void); void memory_glue_kept_kinds_step(void);
 void sub_00068D10(void); void memory_glue_kept_orders_step(void);
 void sub_00068DC0(void); void memory_glue_kept_places_step(void);
 void sub_00068A20(void); void memory_glue_class_22afa4_init(void); int memory_writes_class_22afa4_init(GuestRange *, int);
+void sub_0009D710(void); void hash_glue_aim_update(void);
+void sub_000C9810(void); void matrix_glue_capsule_mass_properties(void);
+void sub_000A77F0(void); void hash_glue_target_in_sight(void);
+void sub_000CC410(void); void animation_glue_channel_blend_make(void);
+void sub_000C4F40(void); void memory_glue_group_search_move(void);
+void sub_000C4430(void); void memory_glue_group_step(void);
+void sub_000BE910(void); void memory_glue_world_groups_join(void);
+void sub_000BD480(void); void memory_glue_world_search_leave(void);
+void sub_000BD2C0(void); void memory_glue_world_search_enter(void);
+void sub_000BAB10(void); void memory_glue_body_motion_kind_set(void);
+void sub_000BA750(void); void memory_glue_body_construct_full(void);
+void sub_000C70F0(void); void memory_glue_phantom_destruct(void);
+void sub_000C6B60(void); void memory_glue_three_list_object_destruct(void);
+void sub_000BB3F0(void); void memory_glue_rigid_body_destruct(void);
 void sub_000FDF40(void); void lists_glue_queue_push_message(void); int lists_writes_queue_push_message(GuestRange *, int);
 void sub_000DA360(void); void classes_glue_construct_2339c0(void); int classes_writes_construct_2339c0(GuestRange *, int);
 void sub_00121A70(void); void classes_glue_init_121a70(void);
@@ -4797,6 +4915,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000FA080u, "clip_keeper_put_away", sub_000FA080, animation_glue_clip_keeper_put_away, RET_VOID, animation_writes_decline },
     { 0x000FA100u, "clip_keeper_take_up", sub_000FA100, animation_glue_clip_keeper_take_up, RET_VOID, animation_writes_decline },
     { 0x000FA2E0u, "clip_event_pass", sub_000FA2E0, animation_glue_clip_event_pass, RET_VOID, animation_writes_decline },
+    { 0x00108B90u, "clip_event_do", sub_00108B90, animation_glue_clip_event_do, RET_VOID, animation_writes_decline },
+    { 0x00111CE0u, "scripted_scene_step", sub_00111CE0, animation_glue_scripted_scene_step, RET_AL, animation_writes_decline },
     { 0x000CF570u, "track_entry_pose", sub_000CF570, animation_glue_track_entry_pose, RET_VOID, movement_state_writes_decline },
     { 0x000CF670u, "blend_tracks_make", sub_000CF670, animation_glue_blend_tracks_make, RET_VOID, lod_writes_decline },
     { 0x000CB490u, "channel_pose_at", sub_000CB490, animation_glue_channel_pose_at, RET_VOID, movement_state_writes_decline },
@@ -4846,6 +4966,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000595B0u, "filling_gauge_construct", sub_000595B0, damage_glue_filling_gauge_construct, RET_INT, damage_writes_filling_gauge_construct },
     { 0x00059510u, "filling_gauge_wait", sub_00059510, damage_glue_filling_gauge_wait, RET_VOID, damage_writes_filling_gauge_wait },
     { 0x00015820u, "damage_record_init", sub_00015820, damage_glue_damage_record_init, RET_INT, damage_writes_damage_record_init },
+    { 0x00079BF0u, "blast_push", sub_00079BF0, damage_glue_blast_push, RET_VOID, damage_writes_blast },
+    { 0x00079B50u, "blast_hurt", sub_00079B50, damage_glue_blast_hurt, RET_VOID, damage_writes_blast },
     { 0x0001E6D0u, "best_slot_forget_offered", sub_0001E6D0, damage_glue_best_slot_forget_offered, RET_VOID, damage_writes_best_slot_forget_offered },
     { 0x001226A0u, "movie_is_playing", sub_001226A0, movie_glue_is_playing, RET_INT, movie_writes_none },
     { 0x00122760u, "movie_draw", sub_00122760, movie_glue_draw, RET_VOID, movie_writes_decline },
@@ -4857,6 +4979,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00111B60u, "cinematic_callback_push", sub_00111B60, movie_glue_cinematic_callback_push, RET_INT, movie_writes_decline },
     { 0x00111C40u, "cinematic_models_loaded", sub_00111C40, movie_glue_cinematic_models_loaded, RET_INT, movie_writes_decline },
     { 0x00112890u, "cinematic_destroy", sub_00112890, movie_glue_cinematic_destroy, RET_VOID, movie_writes_decline },
+    { 0x00122D70u, "film_step", sub_00122D70, movie_glue_film_step, RET_AL, movie_writes_decline },
     { 0x00122970u, "movie_stop_from_game", sub_00122970, movie_glue_stop_from_game, RET_VOID, movie_writes_decline },
     { 0x00122910u, "lua_movie_is_playing", sub_00122910, movie_glue_lua_is_playing, RET_INT, movie_writes_lua_push },
     { 0x00122780u, "movie_full_screen", sub_00122780, movie_glue_full_screen, RET_AL, movie_writes_decline },
@@ -4897,8 +5020,13 @@ static const ReadableRoutine k_routines[] = {
     { 0x00069C30u, "object_destroyed_tell", sub_00069C30, script_glue_object_destroyed_tell, RET_VOID, script_writes_decline },
     { 0x0006A130u, "object_listen", sub_0006A130, script_glue_object_listen, RET_VOID, script_writes_decline },
     { 0x0006DC10u, "objective_init", sub_0006DC10, script_glue_objective_init, RET_INT, script_writes_decline },
+    { 0x000705E0u, "delay_objective_construct", sub_000705E0, script_glue_delay_objective_construct, RET_INT, script_writes_decline },
+    { 0x0006F800u, "region_objective_construct", sub_0006F800, script_glue_region_objective_construct, RET_INT, script_writes_decline },
+    { 0x0006F650u, "tag_objective_construct", sub_0006F650, script_glue_tag_objective_construct, RET_INT, script_writes_decline },
     { 0x0006DD60u, "objective_call", sub_0006DD60, script_glue_objective_call, RET_INT, script_writes_decline },
     { 0x0006F2F0u, "objective_set_mode", sub_0006F2F0, script_glue_objective_set_mode, RET_INT, script_writes_decline },
+    { 0x00089360u, "powerup_natives", sub_00089360, script_glue_powerup_natives, RET_INT, script_writes_decline },
+    { 0x0006F500u, "two_test_objective_set", sub_0006F500, script_glue_two_test_objective_set, RET_INT, script_writes_decline },
     { 0x0006F5E0u, "objective_set_tag", sub_0006F5E0, script_glue_objective_set_tag, RET_INT, script_writes_decline },
     { 0x0006F870u, "region_objective_set", sub_0006F870, script_glue_region_objective_set, RET_INT, script_writes_decline },
     { 0x000DABD0u, "title_told", sub_000DABD0, script_glue_title_told, RET_INT, script_writes_decline },
@@ -4916,6 +5044,11 @@ static const ReadableRoutine k_routines[] = {
     { 0x00070610u, "delay_objective_set", sub_00070610, script_glue_delay_objective_set, RET_INT, script_writes_decline },
     { 0x00070740u, "mission_push_table", sub_00070740, script_glue_mission_push_table, RET_VOID, script_writes_decline },
     { 0x00070750u, "mission_call", sub_00070750, script_glue_mission_call, RET_VOID, script_writes_decline },
+    { 0x000FDA50u, "control_part_call", sub_000FDA50, script_glue_control_part_call, RET_VOID, script_writes_decline },
+    { 0x000FE780u, "screen_call", sub_000FE780, script_glue_screen_call, RET_INT, script_writes_decline },
+    { 0x000FFC30u, "control_call", sub_000FFC30, script_glue_control_call, RET_INT, script_writes_decline },
+    { 0x00114B40u, "named_event_tell", sub_00114B40, script_glue_named_event_tell, RET_VOID, script_writes_decline },
+    { 0x001063E0u, "health_natives_bind", sub_001063E0, script_glue_health_natives_bind, RET_VOID, script_writes_decline },
     { 0x00070F90u, "mission_remove_region_marker", sub_00070F90, script_glue_mission_remove_region_marker, RET_INT, script_writes_decline },
     { 0x00122890u, "movie_step", sub_00122890, movie_glue_step, RET_AL, movie_writes_decline },
     { 0x00122950u, "lua_movie_set_volume", sub_00122950, movie_glue_lua_set_volume, RET_INT, movie_writes_decline },
@@ -4996,6 +5129,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0011E8E0u, "solid_particles_step", sub_0011E8E0, emitters_glue_solid_particles_step, RET_VOID, emitters_writes_solid_particles_step },
     { 0x0011E590u, "solid_particles_make", sub_0011E590, emitters_glue_solid_particles_make, RET_VOID, emitters_writes_solid_particles_make },
     { 0x0011EDC0u, "effect_stream_construct", sub_0011EDC0, emitters_glue_effect_stream_construct, RET_INT, emitters_writes_effect_stream_construct },
+    { 0x0011EEC0u, "effect_stream_start", sub_0011EEC0, emitters_glue_effect_stream_start, RET_VOID, emitters_writes_decline },
     { 0x0011F5E0u, "quad_particles_make", sub_0011F5E0, emitters_glue_quad_particles_make, RET_VOID, emitters_writes_quad_particles_make },
     { 0x0011F040u, "effect_stream_make", sub_0011F040, emitters_glue_effect_stream_make, RET_VOID, emitters_writes_decline },
     { 0x0011F3F0u, "effect_stream_flags_set", sub_0011F3F0, emitters_glue_effect_stream_flags_set, RET_VOID, emitters_writes_decline },
@@ -5039,6 +5173,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00057D20u, "mover_heading_gap", sub_00057D20, powers_glue_mover_heading_gap, RET_ST0, powers_writes_mover_wanted_heading },
     { 0x0009D230u, "charged_ability_message", sub_0009D230, powers_glue_charged_ability_message, RET_VOID, powers_writes_decline },
     { 0x0009F680u, "action_clip_finish", sub_0009F680, powers_glue_action_clip_finish, RET_VOID, powers_writes_decline },
+    { 0x0009F850u, "action_state_idle", sub_0009F850, powers_glue_action_state_idle, RET_VOID, powers_writes_decline },
     { 0x0009F640u, "action_clip_start", sub_0009F640, powers_glue_action_clip_start, RET_VOID, powers_writes_decline },
     { 0x0009F300u, "action_state_enter", sub_0009F300, powers_glue_action_state_enter, RET_AL, powers_writes_decline },
     { 0x000A2B00u, "ability_action_change", sub_000A2B00, powers_glue_ability_action_change, RET_VOID, powers_writes_decline },
@@ -5065,9 +5200,20 @@ static const ReadableRoutine k_routines[] = {
     { 0x0009D380u, "ability_holder_refresh", sub_0009D380, powers_glue_ability_holder_refresh, RET_VOID, powers_writes_decline },
     { 0x0009D2D0u, "slot_rates_take", sub_0009D2D0, powers_glue_slot_rates_take, RET_VOID, powers_writes_slot_rates_take },
     { 0x000A3710u, "ability_put_in_slot", sub_000A3710, powers_glue_ability_put_in_slot, RET_VOID, powers_writes_decline },
+    { 0x000A7B60u, "models_ability_put_in_slot", sub_000A7B60, powers_glue_models_ability_put_in_slot, RET_VOID, powers_writes_decline },
+    { 0x000A5680u, "model_ability_put_in_slot", sub_000A5680, powers_glue_model_ability_put_in_slot, RET_VOID, powers_writes_decline },
     { 0x000A36C0u, "ability_step_if_in_use", sub_000A36C0, powers_glue_ability_step_if_in_use, RET_VOID, powers_writes_decline },
     { 0x0009C9E0u, "later_scan_end", sub_0009C9E0, powers_glue_later_scan_end, RET_VOID, powers_writes_decline },
     { 0x0009AAE0u, "stepped_weapon_message", sub_0009AAE0, powers_glue_stepped_weapon_message, RET_VOID, powers_writes_decline },
+    { 0x000A4B10u, "thought_ability_message", sub_000A4B10, powers_glue_thought_ability_message, RET_VOID, powers_writes_decline },
+    { 0x000A1510u, "beam_ability_message", sub_000A1510, powers_glue_beam_ability_message, RET_VOID, powers_writes_decline },
+    { 0x0009C570u, "later_scan_message", sub_0009C570, powers_glue_later_scan_message, RET_VOID, powers_writes_decline },
+    { 0x0009A510u, "lock_state_idle", sub_0009A510, powers_glue_lock_state_idle, RET_VOID, powers_writes_decline },
+    { 0x0009A380u, "lock_ability_use", sub_0009A380, powers_glue_lock_ability_use, RET_VOID, powers_writes_decline },
+    { 0x0009A2F0u, "lock_candidate_take", sub_0009A2F0, powers_glue_lock_candidate_take, RET_AL, powers_writes_decline },
+    { 0x0009A290u, "lock_slots_fill", sub_0009A290, powers_glue_lock_slots_fill, RET_VOID, powers_writes_decline },
+    { 0x00098F30u, "locked_ability_use_on", sub_00098F30, powers_glue_locked_ability_use_on, RET_AL, powers_writes_decline },
+    { 0x00098EE0u, "locked_ability_target_done", sub_00098EE0, powers_glue_locked_ability_target_done, RET_VOID, powers_writes_decline },
     { 0x0009A670u, "lock_ability_reset", sub_0009A670, powers_glue_lock_ability_reset, RET_VOID, powers_writes_decline },
     { 0x000A1A30u, "scan_end", sub_000A1A30, powers_glue_scan_end, RET_VOID, powers_writes_decline },
     { 0x000A3C90u, "scan_try_begin", sub_000A3C90, powers_glue_scan_try_begin, RET_AL, powers_writes_decline },
@@ -5085,6 +5231,9 @@ static const ReadableRoutine k_routines[] = {
     { 0x00085750u, "health_state_until_spent", sub_00085750, health_glue_state_until_spent, RET_VOID, health_writes_decline },
     { 0x00085710u, "health_states_message", sub_00085710, health_glue_states_message, RET_VOID, health_writes_decline },
     { 0x000857F0u, "health_mending_update", sub_000857F0, health_glue_mending_update, RET_VOID, health_writes_decline },
+    { 0x00086250u, "player_health_bar_reset", sub_00086250, health_glue_player_health_bar_reset, RET_VOID, health_writes_decline },
+    { 0x00085A60u, "player_health_mend", sub_00085A60, health_glue_player_health_mend, RET_VOID, health_writes_decline },
+    { 0x00085720u, "player_health_hit", sub_00085720, health_glue_player_health_hit, RET_VOID, health_writes_decline },
     { 0x00085E90u, "health_mending_leave", sub_00085E90, health_glue_mending_leave, RET_VOID, health_writes_decline },
     { 0x00085FE0u, "health_mending_enter", sub_00085FE0, health_glue_mending_enter, RET_VOID, health_writes_decline },
     { 0x00011270u, "character_do_away", sub_00011270, health_glue_character_do_away, RET_INT, health_writes_decline },
@@ -5369,6 +5518,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x0007E0E0u, "character_aim_place", sub_0007E0E0, objects_glue_character_aim_place, RET_INT, objects_writes_decline },
     { 0x00082660u, "player_tune", sub_00082660, objects_glue_player_tune, RET_VOID, objects_writes_decline },
     { 0x0008A020u, "saves_step", sub_0008A020, objects_glue_saves_step, RET_INT, objects_writes_decline },
+    { 0x00089F00u, "save_block_read", sub_00089F00, objects_glue_save_block_read, RET_VOID, objects_writes_decline },
+    { 0x00089C80u, "save_slots_read", sub_00089C80, objects_glue_save_slots_read, RET_VOID, objects_writes_decline },
     { 0x00089B80u, "signed_block_read", sub_00089B80, objects_glue_signed_block_read, RET_AL, objects_writes_decline },
     { 0x0008DCD0u, "ship_flight_script_call", sub_0008DCD0, objects_glue_ship_flight_script_call, RET_INT, objects_writes_decline },
     { 0x00088A90u, "ship_delete", sub_00088A90, objects_glue_ship_delete, RET_INT, objects_writes_decline },
@@ -5379,9 +5530,11 @@ static const ReadableRoutine k_routines[] = {
     { 0x00085FA0u, "carried_choice_hide", sub_00085FA0, objects_glue_carried_choice_hide, RET_VOID, objects_writes_decline },
     { 0x00080770u, "player_may_act_on", sub_00080770, objects_glue_player_may_act_on, RET_AL, objects_writes_decline },
     { 0x00080510u, "player_stagger", sub_00080510, objects_glue_player_stagger, RET_VOID, objects_writes_decline },
+    { 0x00080F00u, "player_is_untouched", sub_00080F00, objects_glue_player_is_untouched, RET_AL, objects_writes_decline },
     { 0x0007F130u, "effect_shown_keep", sub_0007F130, objects_glue_effect_shown_keep, RET_VOID, objects_writes_decline },
     { 0x0007F040u, "third_kept_effect_end", sub_0007F040, objects_glue_third_kept_effect_end, RET_VOID, objects_writes_decline },
     { 0x0007EF90u, "sorted_names_add", sub_0007EF90, objects_glue_sorted_names_add, RET_VOID, objects_writes_sorted_names_add },
+    { 0x0007F070u, "character_name_add", sub_0007F070, objects_glue_character_name_add, RET_VOID, objects_writes_character_name_add },
     { 0x0007DD30u, "character_stop_and_wait", sub_0007DD30, objects_glue_character_stop_and_wait, RET_VOID, objects_writes_decline },
     { 0x000885C0u, "spoken_line_say", sub_000885C0, objects_glue_spoken_line_say, RET_AL, objects_writes_decline },
     { 0x00089740u, "saves_start", sub_00089740, objects_glue_saves_start, RET_VOID, objects_writes_decline },
@@ -5423,6 +5576,11 @@ static const ReadableRoutine k_routines[] = {
     { 0x0010D720u, "body_follower_step", sub_0010D720, objects_glue_body_follower_step, RET_VOID, objects_writes_decline },
     { 0x0010D870u, "body_follower_start", sub_0010D870, objects_glue_body_follower_start, RET_VOID, objects_writes_decline },
     { 0x0010D8E0u, "body_follower_stop", sub_0010D8E0, objects_glue_body_follower_stop, RET_VOID, objects_writes_decline },
+    { 0x001061D0u, "object_follow_body", sub_001061D0, objects_glue_object_follow_body, RET_VOID, objects_writes_decline },
+    { 0x001059B0u, "object_step_sounds", sub_001059B0, objects_glue_object_step_sounds, RET_VOID, objects_writes_decline },
+    { 0x001066F0u, "object_step", sub_001066F0, objects_glue_object_step, RET_VOID, objects_writes_decline },
+    { 0x00106E30u, "object_reach_update", sub_00106E30, objects_glue_object_reach_update, RET_VOID, objects_writes_decline },
+    { 0x00107240u, "object_destroyed", sub_00107240, objects_glue_object_destroyed, RET_VOID, objects_writes_decline },
     { 0x001048E0u, "world_game_step", sub_001048E0, objects_glue_world_game_step, RET_VOID, objects_writes_decline },
     { 0x001048C0u, "game_world_delete", sub_001048C0, objects_glue_game_world_delete, RET_VOID, objects_writes_decline },
     { 0x00104960u, "world_draw_picture", sub_00104960, objects_glue_world_draw_picture, RET_VOID, objects_writes_decline },
@@ -5435,12 +5593,14 @@ static const ReadableRoutine k_routines[] = {
     { 0x00106100u, "object_mode_set", sub_00106100, objects_glue_object_mode_set, RET_VOID, objects_writes_decline },
     { 0x0009B7E0u, "weapon_looks_step", sub_0009B7E0, objects_glue_weapon_looks_step, RET_VOID, objects_writes_decline },
     { 0x0009BDB0u, "weapon_effect_off", sub_0009BDB0, objects_glue_weapon_effect_off, RET_VOID, objects_writes_decline },
+    { 0x0009B7C0u, "weapon_model_show", sub_0009B7C0, objects_glue_weapon_model_show, RET_VOID, objects_writes_decline },
     { 0x0009BD40u, "weapon_effect_on", sub_0009BD40, objects_glue_weapon_effect_on, RET_VOID, objects_writes_decline },
     { 0x0009BE20u, "weapon_looks_aim_point", sub_0009BE20, objects_glue_weapon_looks_aim_point, RET_VOID, objects_writes_decline },
     { 0x0009B6E0u, "weapon_looks_show", sub_0009B6E0, objects_glue_weapon_looks_show, RET_VOID, objects_writes_decline },
     { 0x0001E300u, "body_after_physics", sub_0001E300, objects_glue_body_after_physics, RET_VOID, objects_writes_decline },
     { 0x00111A80u, "probe_move", sub_00111A80, objects_glue_probe_move, RET_VOID, objects_writes_decline },
     { 0x001119D0u, "probe_put_in_world", sub_001119D0, objects_glue_probe_put_in_world, RET_VOID, objects_writes_decline },
+    { 0x001119F0u, "probe_ask", sub_001119F0, objects_glue_probe_ask, RET_VOID, objects_writes_decline },
     { 0x001119B0u, "probe_destroy", sub_001119B0, objects_glue_probe_destroy, RET_VOID, objects_writes_decline },
     { 0x000A7790u, "ray_aim", sub_000A7790, objects_glue_ray_aim, RET_VOID, objects_writes_decline },
     { 0x00081B70u, "placement_turn", sub_00081B70, objects_glue_placement_turn, RET_VOID, objects_writes_decline },
@@ -5478,6 +5638,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00106C30u, "prop_spots_make", sub_00106C30, objects_glue_prop_spots_make, RET_INT, objects_writes_decline },
     { 0x00107F10u, "instance_look_any", sub_00107F10, objects_glue_instance_look_any, RET_VOID, objects_writes_decline },
     { 0x0008C240u, "object_do_b4_while_alive", sub_0008C240, objects_glue_object_do_b4_while_alive, RET_VOID, objects_writes_decline },
+    { 0x0008C1E0u, "object_effect_with_controller", sub_0008C1E0, objects_glue_object_effect_with_controller, RET_VOID, objects_writes_decline },
     { 0x0003A3C0u, "behaviours_begin", sub_0003A3C0, objects_glue_behaviours_begin, RET_VOID, objects_writes_decline },
     { 0x000520C0u, "group_message", sub_000520C0, objects_glue_group_message, RET_VOID, objects_writes_decline },
     { 0x00065E50u, "simulate_65e00", sub_00065E50, objects_glue_simulate_65e00, RET_VOID, objects_writes_decline },
@@ -5543,9 +5704,12 @@ static const ReadableRoutine k_routines[] = {
     { 0x000E27D0u, "mark_up_tree", sub_000E27D0, objects_glue_mark_up_tree, RET_INT, objects_writes_mark_up_tree },
     { 0x0011F020u, "object_nodes_update", sub_0011F020, objects_glue_object_nodes_update, RET_VOID, objects_writes_decline },
     { 0x0011D060u, "effect_parts_update", sub_0011D060, objects_glue_effect_parts_update, RET_VOID, objects_writes_decline },
+    { 0x0011CF30u, "effect_step", sub_0011CF30, objects_glue_effect_step, RET_INT, objects_writes_decline },
+    { 0x0011D350u, "effect_make", sub_0011D350, objects_glue_effect_make, RET_VOID, objects_writes_decline },
     { 0x0011D0C0u, "effect_parts_set_flags", sub_0011D0C0, objects_glue_effect_parts_set_flags, RET_VOID, objects_writes_decline },
     { 0x00067040u, "nearest_keep", sub_00067040, objects_glue_nearest_keep, RET_VOID, objects_writes_decline },
     { 0x00035170u, "carried_step", sub_00035170, objects_glue_carried_step, RET_VOID, objects_writes_decline },
+    { 0x0011CEA0u, "effect_parts_hand", sub_0011CEA0, objects_glue_effect_parts_hand, RET_VOID, objects_writes_decline },
     { 0x000CFB50u, "construct_232a14", sub_000CFB50, objects_glue_construct_232a14, RET_INT, objects_writes_ecx_8 },
     { 0x0003A510u, "set_vtable_228a60", sub_0003A510, objects_glue_set_vtable_228a60, RET_VOID, objects_writes_ecx_4 },
     { 0x000B8320u, "construct_230f20", sub_000B8320, objects_glue_construct_230f20, RET_INT, objects_writes_ecx_16 },
@@ -5574,6 +5738,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00110C70u, "owning_short_array_erase", sub_00110C70, containers_glue_owning_short_array_erase, RET_VOID, small_writes_decline },
     { 0x0011B640u, "owning_array_erase", sub_0011B640, containers_glue_owning_array_erase, RET_VOID, small_writes_decline },
     { 0x00111230u, "owning_holder_construct", sub_00111230, containers_glue_owning_holder_construct, RET_INT, small_writes_decline },
+    { 0x001112C0u, "owning_holder_destroy", sub_001112C0, containers_glue_owning_holder_destroy, RET_VOID, small_writes_decline },
     { 0x00011C50u, "dword_array_erase_b", sub_00011C50, containers_glue_erase_11c50, RET_INT, containers_writes_erase_11c50 },
     { 0x0001A1F0u, "owned_objects_erase", sub_0001A1F0, containers_glue_owned_objects_erase, RET_VOID, objects_writes_decline },
     { 0x0001A320u, "character_owned_objects_clear", sub_0001A320, containers_glue_character_owned_objects_clear, RET_VOID, objects_writes_decline },
@@ -5686,7 +5851,10 @@ static const ReadableRoutine k_routines[] = {
     { 0x0011C130u, "script_task_set_function", sub_0011C130, objects_glue_script_task_set_function, RET_VOID, objects_writes_decline },
     { 0x0011C180u, "script_task_message", sub_0011C180, objects_glue_script_task_message, RET_INT, objects_writes_decline },
     { 0x0011C2A0u, "script_task_find", sub_0011C2A0, objects_glue_script_task_find, RET_INT, objects_writes_decline },
+    { 0x0011C320u, "script_timer_start", sub_0011C320, objects_glue_script_timer_start, RET_VOID, objects_writes_decline },
     { 0x00114330u, "mode_keeper_forget_asked", sub_00114330, objects_glue_mode_keeper_forget_asked, RET_VOID, objects_writes_decline },
+    { 0x00113FF0u, "music_mode_set", sub_00113FF0, objects_glue_music_mode_set, RET_VOID, objects_writes_decline },
+    { 0x00114160u, "music_override", sub_00114160, objects_glue_music_override, RET_VOID, objects_writes_decline },
     { 0x00133F50u, "dword_array_erase_inline", sub_00133F50, containers_glue_erase_133f50, RET_INT, containers_writes_erase_133f50 },
     { 0x0019E6E0u, "probe_table_find", sub_0019E6E0, containers_glue_probe_table_find, RET_INT, containers_writes_arg0_dword },
     { 0x001A1690u, "record_table_find", sub_001A1690, containers_glue_record_table_find, RET_INT, containers_writes_arg0_dword },
@@ -5785,6 +5953,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000A9AA0u, "watched_handles_drop", sub_000A9AA0, objects_glue_watched_handles_drop, RET_VOID, objects_writes_decline },
     { 0x0005AAC0u, "watching_table_message", sub_0005AAC0, objects_glue_watching_table_message, RET_VOID, objects_writes_decline },
     { 0x000AF9C0u, "reused_object_start", sub_000AF9C0, objects_glue_reused_object_start, RET_VOID, objects_writes_decline },
+    { 0x000AF7B0u, "level_effects_take_down", sub_000AF7B0, objects_glue_level_effects_take_down, RET_VOID, objects_writes_decline },
+    { 0x000AFA60u, "level_effects_construct", sub_000AFA60, objects_glue_level_effects_construct, RET_INT, objects_writes_decline },
     { 0x000CE8A0u, "lookup_flag", sub_000CE8A0, containers_glue_lookup_flag, RET_INT, containers_writes_lookup_flag },
     { 0x000E36C0u, "map_insert_via_slots", sub_000E36C0, arrays_glue_map_insert_via_slots, RET_INT, arrays_writes_map_insert_via_slots },
     { 0x0008A8E0u, "find_record_slot", sub_0008A8E0, arrays_glue_find_record_slot, RET_INT, arrays_writes_find_record_slot },
@@ -6193,6 +6363,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00115F60u, "record_tables_open", sub_00115F60, memory_glue_record_tables_open, RET_VOID, memory_writes_record_tables_open },
     { 0x00110030u, "vector48_destroy", sub_00110030, memory_glue_vector48_destroy, RET_VOID, memory_writes_vector48_destroy },
     { 0x0010FED0u, "vector48_insert", sub_0010FED0, memory_glue_vector48_insert, RET_INT, memory_writes_vector48_insert },
+    { 0x0010FF70u, "track_vector48_construct", sub_0010FF70, memory_glue_track_vector48_construct, RET_INT, memory_writes_decline },
     { 0x00110800u, "texture_animation_delete", sub_00110800, memory_glue_texture_animation_delete, RET_INT, memory_writes_decline },
     { 0x00111AB0u, "probe_delete", sub_00111AB0, memory_glue_probe_delete, RET_INT, memory_writes_decline },
     { 0x00090A30u, "key_table16_construct", sub_00090A30, memory_glue_key_table16_construct, RET_INT, memory_writes_key_table16_construct },
@@ -6217,6 +6388,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000918D0u, "start_up_tables_destroy", sub_000918D0, memory_glue_start_up_tables_destroy, RET_VOID, objects_writes_decline },
     { 0x00091870u, "start_up_tables_construct", sub_00091870, memory_glue_start_up_tables_construct, RET_INT, memory_writes_start_up_tables_construct },
     { 0x00096130u, "record_keeper_construct", sub_00096130, memory_glue_record_keeper_construct, RET_INT, memory_writes_record_keeper_construct },
+    { 0x00096660u, "record_keeper_destruct", sub_00096660, memory_glue_record_keeper_destruct, RET_VOID, memory_writes_decline },
+    { 0x00096400u, "record_keeper_hand_out", sub_00096400, memory_glue_record_keeper_hand_out, RET_VOID, memory_writes_decline },
     { 0x00097570u, "triple_vector_pair_release", sub_00097570, memory_glue_triple_vector_pair_release, RET_VOID, memory_writes_triple_vector_pair_release },
     { 0x000E4770u, "vector_table_init", sub_000E4770, memory_glue_vector_table_init, RET_INT, memory_writes_vector_table_init },
     { 0x00108F20u, "object_108f20_init", sub_00108F20, memory_glue_object_108f20_init, RET_INT, memory_writes_object_108f20_init },
@@ -6245,6 +6418,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00125680u, "ragdoll_list_has", sub_00125680, memory_glue_ragdoll_list_has, RET_INT, small_writes_none },
     { 0x001256C0u, "ragdoll_list_erase_at", sub_001256C0, memory_glue_ragdoll_list_erase_at, RET_INT, memory_writes_ragdoll_list_erase_at },
     { 0x00125A70u, "ragdoll_keeper_destroy", sub_00125A70, memory_glue_ragdoll_keeper_destroy, RET_VOID, memory_writes_decline },
+    { 0x00125C10u, "ragdoll_keeper_take_back", sub_00125C10, ragdoll_glue_keeper_take_back, RET_VOID, ragdoll_writes_decline },
     { 0x00125C70u, "ragdoll_keeper_construct", sub_00125C70, memory_glue_ragdoll_keeper_construct, RET_INT, memory_writes_decline },
     { 0x00011D50u, "four_arrays_delete", sub_00011D50, memory_glue_four_arrays_delete, RET_INT, memory_writes_decline },
     { 0x00036710u, "flagged_twenty_insert", sub_00036710, memory_glue_flagged_twenty_insert, RET_INT, memory_writes_decline },
@@ -6272,6 +6446,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000C46A0u, "island_constraint_add", sub_000C46A0, memory_glue_island_constraint_add, RET_VOID, memory_writes_island_constraint_add },
     { 0x000C4BE0u, "island_destroy", sub_000C4BE0, memory_glue_island_destroy, RET_VOID, memory_writes_island_destroy },
     { 0x000C5780u, "island_delete", sub_000C5780, memory_glue_island_delete, RET_INT, memory_writes_decline_island_delete },
+    { 0x000B8FE0u, "block_table_object_delete", sub_000B8FE0, memory_glue_block_table_object_delete, RET_INT, memory_writes_decline },
     { 0x000C7DE0u, "constraint_set_first_body", sub_000C7DE0, memory_glue_constraint_set_first_body, RET_VOID, memory_writes_constraint_set_first_body },
     { 0x000C7E30u, "constraint_set_second_body", sub_000C7E30, memory_glue_constraint_set_second_body, RET_VOID, memory_writes_constraint_set_second_body },
     { 0x000C7E90u, "constraint_construct", sub_000C7E90, memory_glue_constraint_construct, RET_VOID, memory_writes_constraint_construct },
@@ -6326,6 +6501,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00095DC0u, "vector_append_at", sub_00095DC0, memory_glue_vector_append_at, RET_INT, memory_writes_vector_append_at },
     { 0x0008DB30u, "group_member_add", sub_0008DB30, memory_glue_group_member_add, RET_VOID, objects_writes_decline },
     { 0x00095EE0u, "record_keeper_add", sub_00095EE0, memory_glue_record_keeper_add, RET_VOID, objects_writes_decline },
+    { 0x0009E360u, "message_vector_insert", sub_0009E360, memory_glue_message_vector_insert, RET_INT, memory_writes_decline },
     { 0x0002FDD0u, "vector_append_from", sub_0002FDD0, memory_glue_vector_append_from, RET_INT, memory_writes_vector_append_at },
     { 0x00038A20u, "vector_insert_at", sub_00038A20, memory_glue_vector_insert_at, RET_INT, memory_writes_vector_insert_at },
     { 0x0003A8C0u, "vector_append_by_insert", sub_0003A8C0, memory_glue_vector_append_by_insert, RET_INT, memory_writes_vector_append_at },
@@ -6418,6 +6594,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x00059480u, "class_229fb4_create", sub_00059480, classes_glue_class_229fb4_create, RET_INT, classes_writes_decline },
     { 0x0005DCA0u, "system_object_delete_from_third", sub_0005DCA0, classes_glue_system_object_delete_from_third, RET_INT, classes_writes_decline },
     { 0x000624B0u, "class_2350a4_delete", sub_000624B0, classes_glue_class_2350a4_delete, RET_INT, classes_writes_decline },
+    { 0x00101010u, "block_picture_item_delete", sub_00101010, classes_glue_block_picture_item_delete, RET_INT, classes_writes_decline },
+    { 0x0011A140u, "named_keeper_delete", sub_0011A140, classes_glue_named_keeper_delete, RET_INT, classes_writes_decline },
     { 0x0005C8F0u, "class_22a6b0_delete", sub_0005C8F0, classes_glue_class_22a6b0_delete, RET_INT, classes_writes_decline },
     { 0x0006DB80u, "class_22b848_delete", sub_0006DB80, classes_glue_class_22b848_delete, RET_INT, classes_writes_decline },
     { 0x001012C0u, "class_2354bc_delete", sub_001012C0, classes_glue_class_2354bc_delete, RET_INT, classes_writes_decline },
@@ -6436,6 +6614,11 @@ static const ReadableRoutine k_routines[] = {
     { 0x00066610u, "class_22ae78_copy", sub_00066610, classes_glue_class_22ae78_copy, RET_INT, classes_writes_class_22ae78_copy },
     { 0x00063970u, "class_vtables_sample", sub_00063970, classes_glue_class_vtables_sample, RET_VOID, classes_writes_decline },
     { 0x000838F0u, "owner_of_parts_delete", sub_000838F0, classes_glue_owner_of_parts_delete, RET_INT, classes_writes_decline },
+    { 0x0007B150u, "acting_part_delete", sub_0007B150, classes_glue_acting_part_delete, RET_INT, classes_writes_decline },
+    { 0x00092120u, "class_22eff0_delete", sub_00092120, classes_glue_class_22eff0_delete, RET_INT, classes_writes_decline },
+    { 0x0008DB10u, "character_group_delete", sub_0008DB10, classes_glue_character_group_delete, RET_INT, classes_writes_decline },
+    { 0x00089720u, "powerup_keeper_delete", sub_00089720, classes_glue_powerup_keeper_delete, RET_INT, classes_writes_decline },
+    { 0x000764C0u, "polled_set_delete", sub_000764C0, classes_glue_polled_set_delete, RET_INT, classes_writes_decline },
     { 0x00081490u, "listener_with_list_delete", sub_00081490, classes_glue_listener_with_list_delete, RET_INT, classes_writes_decline },
     { 0x0007BF60u, "class_22c738_delete", sub_0007BF60, classes_glue_class_22c738_delete, RET_INT, classes_writes_decline },
     { 0x0010D4A0u, "class_235ca8_delete", sub_0010D4A0, classes_glue_class_235ca8_delete, RET_INT, classes_writes_decline },
@@ -6447,6 +6630,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000FBFF0u, "list_move_to_tail", sub_000FBFF0, lists_glue_list_move_to_tail, RET_INT, lists_writes_list_move_to_tail },
     { 0x000F8160u, "bitstream_read_bytes", sub_000F8160, memory_glue_bitstream_read_bytes, RET_INT, memory_writes_bitstream_read_bytes },
     { 0x000F83D0u, "text_stored_bytes", sub_000F83D0, memory_glue_text_stored_bytes, RET_INT, memory_writes_text_stored_bytes },
+    { 0x001013E0u, "text_with_values", sub_001013E0, memory_glue_text_with_values, RET_INT, memory_writes_decline },
     { 0x000F8250u, "runs_unpack", sub_000F8250, memory_glue_runs_unpack, RET_INT, memory_writes_runs_unpack },
     { 0x000F84A0u, "text_get", sub_000F84A0, memory_glue_text_get, RET_INT, memory_writes_text_get },
     { 0x000F7FC0u, "particle_pool_construct", sub_000F7FC0, memory_glue_particle_pool_construct, RET_INT, memory_writes_decline },
@@ -6573,6 +6757,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000DB5E0u, "mode16_handlers", sub_000DB5E0, leaves_glue_mode16_handlers, RET_INT, leaves_writes_mode16_handlers },
     { 0x0011D740u, "reset_c4", sub_0011D740, classes_glue_reset_c4, RET_INT, classes_writes_ecx_c4_16 },
     { 0x0011D6D0u, "counted_object_finish", sub_0011D6D0, classes_glue_counted_object_finish, RET_VOID, classes_writes_decline },
+    { 0x0011D930u, "prop_event_do", sub_0011D930, classes_glue_prop_event_do, RET_VOID, classes_writes_decline },
+    { 0x0011DA00u, "prop_track_step", sub_0011DA00, classes_glue_prop_track_step, RET_VOID, classes_writes_decline },
     { 0x00188840u, "construct_23e03c", sub_00188840, nodes_glue_construct_23e03c, RET_INT, nodes_writes_construct_23e03c },
     { 0x000B9C20u, "string_starts_with", sub_000B9C20, memory_glue_string_starts_with, RET_INT, leaves_writes_arg0_byte },
     { 0x000D7870u, "copy_rows3x3", sub_000D7870, geometry_glue_copy_rows3x3, RET_INT, leaves_writes_ecx_2c },
@@ -6844,6 +7030,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x0004DAC0u, "camera_control_reset", sub_0004DAC0, camera_follow_glue_control_reset, RET_VOID, camera_follow_writes_control },
     { 0x0004EAB0u, "camera_state_follow", sub_0004EAB0, camera_follow_glue_state_follow, RET_VOID, camera_follow_writes_decline },
     { 0x0007B7C0u, "camera_start_pose", sub_0007B7C0, camera_follow_glue_start_pose, RET_VOID, camera_follow_writes_start_pose },
+    { 0x0007D0B0u, "machine_camera_construct", sub_0007D0B0, camera_follow_glue_machine_camera_construct, RET_INT, camera_follow_writes_decline },
+    { 0x0007B610u, "subject_camera_construct", sub_0007B610, camera_follow_glue_subject_camera_construct, RET_INT, camera_follow_writes_decline },
     { 0x000900F0u, "other_camera_start", sub_000900F0, camera_follow_glue_other_camera_start, RET_VOID, camera_follow_writes_decline },
     { 0x0004DCF0u, "camera_state_initial", sub_0004DCF0, camera_follow_glue_state_initial, RET_VOID, camera_follow_writes_restart },
     { 0x0007DDB0u, "player_heading", sub_0007DDB0, camera_follow_glue_player_heading, RET_ST0, camera_follow_writes_none },
@@ -7006,6 +7194,9 @@ static const ReadableRoutine k_routines[] = {
     { 0x00128A90u, "box_body_shape", sub_00128A90, contact_glue_box_body_shape, RET_INT, contact_writes_box_body_shape },
     { 0x00128DE0u, "phantom_body_touches", sub_00128DE0, contact_glue_phantom_body_touches, RET_AL, contact_writes_decline },
     { 0x00128E60u, "phantom_body_release", sub_00128E60, contact_glue_phantom_body_release, RET_VOID, contact_writes_decline },
+    { 0x00128F50u, "phantom_body_set_in_world", sub_00128F50, contact_glue_phantom_body_set_in_world, RET_VOID, contact_writes_decline },
+    { 0x0012A970u, "body_make_from_shape", sub_0012A970, contact_glue_body_make_from_shape, RET_VOID, contact_writes_decline },
+    { 0x0012A9A0u, "body_make_from_shape_with_classes", sub_0012A9A0, contact_glue_body_make_from_shape_with_classes, RET_VOID, contact_writes_decline },
     { 0x00129930u, "phantom_body_construct", sub_00129930, contact_glue_phantom_body_construct, RET_INT, contact_writes_phantom_body_construct },
     { 0x00128950u, "box_body_construct", sub_00128950, contact_glue_box_body_construct, RET_INT, contact_writes_box_body_construct },
     { 0x001289F0u, "box_body_construct_from", sub_001289F0, contact_glue_box_body_construct_from, RET_INT, contact_writes_box_body_construct },
@@ -7025,6 +7216,9 @@ static const ReadableRoutine k_routines[] = {
     { 0x0012C4E0u, "entity_body_mass", sub_0012C4E0, contact_glue_entity_body_mass, RET_ST0, contact_writes_none },
     { 0x000755B0u, "entity_wake_and_set_velocity", sub_000755B0, contact_glue_entity_wake_and_set_velocity, RET_VOID, contact_writes_decline },
     { 0x0012C6F0u, "limb_destroy", sub_0012C6F0, contact_glue_limb_destroy, RET_VOID, contact_writes_decline },
+    { 0x0012C790u, "limb_push", sub_0012C790, contact_glue_limb_push, RET_VOID, contact_writes_decline },
+    { 0x0012C9E0u, "limb_move_to", sub_0012C9E0, contact_glue_limb_move_to, RET_VOID, contact_writes_decline },
+    { 0x0012CC50u, "limb_turn_to", sub_0012CC50, contact_glue_limb_turn_to, RET_VOID, contact_writes_decline },
     { 0x0012CE60u, "limb_set_entity", sub_0012CE60, contact_glue_limb_set_entity, RET_VOID, contact_writes_decline },
     { 0x0012C340u, "limb_note_position", sub_0012C340, contact_glue_limb_note_position, RET_INT, contact_writes_limb_note_position },
     { 0x0012C480u, "limb_orientation", sub_0012C480, contact_glue_limb_orientation, RET_INT, contact_writes_limb_orientation },
@@ -7046,6 +7240,10 @@ static const ReadableRoutine k_routines[] = {
     { 0x00135670u, "one_body_set_owner", sub_00135670, contact_glue_one_body_set_owner, RET_VOID, contact_writes_decline },
     { 0x0012D3D0u, "limb_constraint_count", sub_0012D3D0, contact_glue_limb_constraint_count, RET_INT, contact_writes_none },
     { 0x0012E960u, "ragdoll_set_owner_layer", sub_0012E960, contact_glue_ragdoll_set_owner_layer, RET_VOID, contact_writes_decline },
+    { 0x0012EE90u, "plain_ragdoll_set_position", sub_0012EE90, ragdoll_glue_plain_set_position, RET_VOID, ragdoll_writes_decline },
+    { 0x0012EF10u, "plain_ragdoll_set_orientation", sub_0012EF10, ragdoll_glue_plain_set_orientation, RET_VOID, ragdoll_writes_decline },
+    { 0x0012F7D0u, "ragdoll_set_velocity", sub_0012F7D0, ragdoll_glue_set_velocity, RET_VOID, ragdoll_writes_decline },
+    { 0x0012F890u, "ragdoll_set_spin", sub_0012F890, ragdoll_glue_set_spin, RET_VOID, ragdoll_writes_decline },
     { 0x0012EE70u, "ragdoll_is_in_world", sub_0012EE70, contact_glue_ragdoll_is_in_world, RET_INT, contact_writes_none },
     { 0x0012EC20u, "ragdoll_set_filter_group", sub_0012EC20, contact_glue_ragdoll_set_filter_group, RET_VOID, contact_writes_decline },
     { 0x0012F950u, "ragdoll_set_entity_4c", sub_0012F950, ragdoll_glue_set_entity_4c, RET_VOID, ragdoll_writes_set_entity_4c },
@@ -7066,6 +7264,9 @@ static const ReadableRoutine k_routines[] = {
     { 0x00127B80u, "short_lived_pose_construct", sub_00127B80, ragdoll_glue_short_lived_pose_construct, RET_INT, ragdoll_writes_short_lived_pose_construct },
     { 0x00127BF0u, "short_lived_pose_destroy", sub_00127BF0, ragdoll_glue_short_lived_pose_destroy, RET_VOID, ragdoll_writes_short_lived_pose_destroy },
     { 0x00126190u, "ragdoll_put_owner_back", sub_00126190, ragdoll_glue_put_owner_back, RET_VOID, ragdoll_writes_decline },
+    { 0x001266A0u, "ragdoll_set_position", sub_001266A0, ragdoll_glue_set_position, RET_VOID, ragdoll_writes_decline },
+    { 0x00126720u, "ragdoll_set_orientation", sub_00126720, ragdoll_glue_set_orientation, RET_VOID, ragdoll_writes_decline },
+    { 0x00126C10u, "ragdoll_hear_contact", sub_00126C10, ragdoll_glue_hear_contact, RET_VOID, ragdoll_writes_decline },
     { 0x001261E0u, "ragdoll_limb_pose", sub_001261E0, ragdoll_glue_limb_pose, RET_VOID, ragdoll_writes_decline },
     { 0x001261F0u, "ragdoll_bones_to_limbs", sub_001261F0, ragdoll_glue_bones_to_limbs, RET_VOID, ragdoll_writes_decline },
     { 0x00126200u, "ragdoll_limbs_to_bones", sub_00126200, ragdoll_glue_limbs_to_bones, RET_VOID, ragdoll_writes_decline },
@@ -7078,6 +7279,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x00128040u, "ragdoll_make_maps", sub_00128040, ragdoll_glue_make_maps, RET_AL, ragdoll_writes_decline },
     { 0x00130650u, "limbed_ragdoll_construct", sub_00130650, ragdoll_glue_limbed_ragdoll_construct, RET_INT, ragdoll_writes_decline },
     { 0x0012D960u, "saved_simulation_read", sub_0012D960, ragdoll_glue_saved_simulation_read, RET_VOID, ragdoll_writes_decline },
+    { 0x00127260u, "ragdoll_construct", sub_00127260, ragdoll_glue_construct, RET_INT, ragdoll_writes_decline },
+    { 0x001287A0u, "ragdoll_set_owner", sub_001287A0, ragdoll_glue_set_owner, RET_VOID, ragdoll_writes_decline },
     { 0x001337D0u, "ragdoll_reset_pulls", sub_001337D0, ragdoll_glue_reset_pulls, RET_VOID, ragdoll_writes_reset_pulls },
     { 0x00133900u, "ragdoll_enter_state", sub_00133900, ragdoll_glue_enter_state, RET_AL, ragdoll_writes_reset_pulls },
     { 0x001339E0u, "ragdoll_leave_state", sub_001339E0, ragdoll_glue_leave_state, RET_AL, ragdoll_writes_reset_pulls },
@@ -7088,7 +7291,9 @@ static const ReadableRoutine k_routines[] = {
     { 0x0012E630u, "boned_ragdoll_follow", sub_0012E630, ragdoll_glue_boned_follow, RET_VOID, ragdoll_writes_decline },
     { 0x0012D7F0u, "ragdoll_is_made", sub_0012D7F0, ragdoll_glue_is_made, RET_INT, ragdoll_writes_none },
     { 0x0012FE80u, "ragdoll_has_entity", sub_0012FE80, ragdoll_glue_has_entity, RET_INT, ragdoll_writes_none },
+    { 0x00130D80u, "ragdoll_from_file", sub_00130D80, ragdoll_glue_from_file, RET_INT, ragdoll_writes_decline },
     { 0x00135520u, "one_body_follow", sub_00135520, ragdoll_glue_one_body_follow, RET_VOID, ragdoll_writes_decline },
+    { 0x00135BF0u, "one_body_from_file", sub_00135BF0, ragdoll_glue_one_body_from_file, RET_INT, ragdoll_writes_decline },
     { 0x00135690u, "one_body_is_made", sub_00135690, ragdoll_glue_one_body_is_made, RET_INT, ragdoll_writes_none },
     { 0x00135A90u, "one_body_construct", sub_00135A90, ragdoll_glue_one_body_construct, RET_INT, ragdoll_writes_decline },
     { 0x00131630u, "capsule_body_shape", sub_00131630, contact_glue_capsule_body_shape, RET_INT, contact_writes_capsule_body_shape },
@@ -7098,6 +7303,10 @@ static const ReadableRoutine k_routines[] = {
     { 0x00132150u, "ragdoll_keeper_make", sub_00132150, contact_glue_ragdoll_keeper_make, RET_INT, contact_writes_decline },
     { 0x001324F0u, "body_make_with_classes", sub_001324F0, contact_glue_body_make_with_classes, RET_VOID, contact_writes_decline },
     { 0x00132770u, "entity_body_place", sub_00132770, contact_glue_entity_body_place, RET_INT, contact_writes_entity_body_place },
+    { 0x00132E90u, "entity_body_put_at", sub_00132E90, contact_glue_entity_body_put_at, RET_VOID, contact_writes_decline },
+    { 0x00132F60u, "entity_body_move_to", sub_00132F60, contact_glue_entity_body_move_to, RET_VOID, contact_writes_decline },
+    { 0x00133100u, "entity_body_set_orientation", sub_00133100, contact_glue_entity_body_set_orientation, RET_VOID, contact_writes_decline },
+    { 0x00133180u, "entity_body_turn_to", sub_00133180, contact_glue_entity_body_turn_to, RET_VOID, contact_writes_decline },
     { 0x00132B00u, "shape_pair_make", sub_00132B00, contact_glue_shape_pair_make, RET_INT, contact_writes_shape_pair_make },
     { 0x00133270u, "entity_body_destroy", sub_00133270, contact_glue_entity_body_destroy, RET_VOID, contact_writes_decline },
     { 0x00133E50u, "contact_list_release", sub_00133E50, contact_glue_contact_list_release, RET_VOID, contact_writes_decline },
@@ -7156,6 +7365,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000C37B0u, "body_tell_removed", sub_000C37B0, contact_glue_body_tell_removed, RET_VOID, contact_writes_decline },
     { 0x00123EE0u, "swept_mover_fit_phantom", sub_00123EE0, contact_glue_swept_mover_fit_phantom, RET_VOID, contact_writes_decline },
     { 0x001242E0u, "mover_find_hit", sub_001242E0, contact_glue_mover_find_hit, RET_AL, contact_writes_decline },
+    { 0x00124460u, "swept_mover_make_phantom", sub_00124460, contact_glue_swept_mover_make_phantom, RET_VOID, contact_writes_decline },
     { 0x0012AC30u, "shape_hit_user_data", sub_0012AC30, contact_glue_shape_hit_user_data, RET_INT, contact_writes_none },
     { 0x0012BE00u, "body_touched", sub_0012BE00, contact_glue_body_touched, RET_VOID, contact_writes_body_touched },
     { 0x00157FA0u, "box_pair_construct", sub_00157FA0, contact_glue_box_pair_construct, RET_INT, contact_writes_box_pair_construct },
@@ -7322,6 +7532,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x000329F0u, "timed_state_update", sub_000329F0, classes_glue_timed_state_update, RET_VOID, classes_writes_decline },
     { 0x001363C0u, "construct_2380c0", sub_001363C0, classes_glue_construct_2380c0, RET_INT, classes_writes_construct_2380c0 },
     { 0x0010D410u, "attachment_make_solid", sub_0010D410, classes_glue_attachment_make_solid, RET_VOID, classes_writes_attachment_make_solid },
+    { 0x0010D020u, "solid_parts_construct", sub_0010D020, classes_glue_solid_parts_construct, RET_INT, classes_writes_decline },
+    { 0x0010D4D0u, "solid_parts_make", sub_0010D4D0, classes_glue_solid_parts_make, RET_VOID, classes_writes_decline },
     { 0x00094B20u, "inline_array24_insert", sub_00094B20, containers_glue_inline_array24_insert, RET_INT, containers_writes_inline_array24_insert },
     { 0x00094750u, "inline_array24_open_gap", sub_00094750, containers_glue_inline_array24_open_gap, RET_VOID, containers_writes_inline_array24_open_gap },
     { 0x00136E70u, "compound_add_part", sub_00136E70, containers_glue_compound_add_part, RET_INT, containers_writes_compound_add_part },
@@ -7466,6 +7678,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000CC060u, "track_entries_allocate", sub_000CC060, arrays_glue_track_entries_allocate, RET_VOID, arrays_writes_track_entries_allocate },
     { 0x000E7C90u, "indexed_entries_allocate", sub_000E7C90, arrays_glue_indexed_entries_allocate, RET_INT, arrays_writes_indexed_entries_allocate },
     { 0x00123CC0u, "object_123cc0_init", sub_00123CC0, classes_glue_object_123cc0_init, RET_INT, classes_writes_object_123cc0_init },
+    { 0x00123DC0u, "swept_mover_destroy", sub_00123DC0, contact_glue_swept_mover_destroy, RET_VOID, contact_writes_decline },
     { 0x0012A9E0u, "target_field_0c", sub_0012A9E0, small_glue_target_field_0c, RET_INT, small_writes_none },
     { 0x00038750u, "dword_array_clear", sub_00038750, arrays_glue_dword_array_clear, RET_INT, arrays_writes_dword_array_clear },
     { 0x001210B0u, "init_1210b0", sub_001210B0, classes_glue_init_1210b0, RET_INT, classes_writes_init_1210b0 },
@@ -7574,6 +7787,8 @@ static const ReadableRoutine k_routines[] = {
     { 0x0011AA00u, "part_group_move", sub_0011AA00, objects_glue_part_group_move, RET_VOID, objects_writes_decline },
     { 0x0011AC20u, "part_group_switch", sub_0011AC20, objects_glue_part_group_switch, RET_VOID, objects_writes_decline },
     { 0x0011B720u, "part_group_take_apart", sub_0011B720, objects_glue_part_group_take_apart, RET_VOID, objects_writes_decline },
+    { 0x0011B560u, "part_group_start_anew", sub_0011B560, objects_glue_part_group_start_anew, RET_VOID, objects_writes_decline },
+    { 0x0011BE30u, "effect_group_set", sub_0011BE30, objects_glue_effect_group_set, RET_VOID, objects_writes_decline },
     { 0x0011D2C0u, "part_base_destroy", sub_0011D2C0, objects_glue_part_base_destroy, RET_VOID, objects_writes_decline },
     { 0x0011BA80u, "resource_user_ask", sub_0011BA80, objects_glue_resource_user_ask, RET_VOID, objects_writes_decline },
     { 0x0011DD80u, "class_235f38_destroy", sub_0011DD80, objects_glue_class_235f38_destroy, RET_VOID, objects_writes_decline },
@@ -7590,10 +7805,13 @@ static const ReadableRoutine k_routines[] = {
     { 0x000ADEF0u, "stalks_push_from", sub_000ADEF0, geometry_glue_stalks_push_from, RET_INT, geometry_writes_stalks_push_from },
     { 0x000ABA40u, "insect_update", sub_000ABA40, geometry_glue_insect_update, RET_VOID, geometry_writes_insect_update },
     { 0x000ABDE0u, "swarm_update", sub_000ABDE0, geometry_glue_swarm_update, RET_VOID, objects_writes_decline },
+    { 0x000ADC80u, "stalk_patch_update", sub_000ADC80, geometry_glue_stalk_patch_update, RET_VOID, objects_writes_decline },
     { 0x000ADA70u, "stalk_step", sub_000ADA70, geometry_glue_stalk_step, RET_VOID, geometry_writes_stalk_step },
     { 0x0010BCB0u, "search_table_find", sub_0010BCB0, containers_glue_search_table_find, RET_INT, containers_writes_arg0_word },
     { 0x000740F0u, "state_range_find", sub_000740F0, containers_glue_state_range_find, RET_INT, small_writes_none },
     { 0x00074A00u, "state_machine_ask", sub_00074A00, containers_glue_state_machine_ask, RET_AL, objects_writes_decline },
+    { 0x00074530u, "waiting_states_step_at_once", sub_00074530, containers_glue_waiting_states_step_at_once, RET_VOID, containers_writes_waiting_state_step },
+    { 0x00074290u, "waiting_state_step", sub_00074290, containers_glue_waiting_state_step, RET_VOID, containers_writes_waiting_state_step },
     { 0x00012040u, "owner_of_sub_98_first_word", sub_00012040, small_glue_owner_of_sub_98_first_word, RET_INT, small_writes_none },
     { 0x00171F90u, "search_visible", sub_00171F90, hull_glue_search_visible, RET_INT, hull_writes_search_visible },
     { 0x001722F0u, "search_from_face", sub_001722F0, hull_glue_search_from_face, RET_INT, hull_writes_search_visible },
@@ -7607,6 +7825,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00110A70u, "listed_kind_flag_or_absent", sub_00110A70, lists_glue_listed_kind_flag_or_absent, RET_AL, small_writes_none },
     { 0x001109F0u, "listed_kind_finish", sub_001109F0, lists_glue_listed_kind_finish, RET_VOID, lod_writes_decline },
     { 0x000FFA70u, "record_mark_unlisted_slots", sub_000FFA70, records_glue_record_mark_unlisted_slots, RET_INT, records_writes_record_mark_unlisted_slots },
+    { 0x000FF090u, "control_pressed_or_repeats", sub_000FF090, records_glue_control_pressed_or_repeats, RET_AL, records_writes_decline },
     { 0x0008A7D0u, "sorted_key_lower_bound", sub_0008A7D0, containers_glue_sorted_key_lower_bound, RET_INT, containers_writes_sorted_key_lower_bound },
     { 0x00115D50u, "record_acquire_a", sub_00115D50, hash_glue_record_acquire_a, RET_INT, hash_writes_record_acquire_a },
     { 0x00115DB0u, "record_acquire_b", sub_00115DB0, hash_glue_record_acquire_b, RET_INT, hash_writes_record_acquire_b },
@@ -7666,6 +7885,20 @@ static const ReadableRoutine k_routines[] = {
     { 0x00068D10u, "kept_orders_step", sub_00068D10, memory_glue_kept_orders_step, RET_VOID, objects_writes_decline },
     { 0x00068DC0u, "kept_places_step", sub_00068DC0, memory_glue_kept_places_step, RET_VOID, objects_writes_decline },
     { 0x00068A20u, "class_22afa4_init", sub_00068A20, memory_glue_class_22afa4_init, RET_INT, memory_writes_class_22afa4_init },
+    { 0x0009D710u, "aim_update", sub_0009D710, hash_glue_aim_update, RET_VOID, hash_writes_decline },
+    { 0x000C9810u, "capsule_mass_properties", sub_000C9810, matrix_glue_capsule_mass_properties, RET_INT, objects_writes_decline },
+    { 0x000A77F0u, "target_in_sight", sub_000A77F0, hash_glue_target_in_sight, RET_AL, hash_writes_decline },
+    { 0x000CC410u, "channel_blend_make", sub_000CC410, animation_glue_channel_blend_make, RET_VOID, animation_writes_decline },
+    { 0x000C4F40u, "group_search_move", sub_000C4F40, memory_glue_group_search_move, RET_VOID, memory_writes_decline },
+    { 0x000C4430u, "group_step", sub_000C4430, memory_glue_group_step, RET_VOID, memory_writes_decline },
+    { 0x000BE910u, "world_groups_join", sub_000BE910, memory_glue_world_groups_join, RET_VOID, memory_writes_decline },
+    { 0x000BD480u, "world_search_leave", sub_000BD480, memory_glue_world_search_leave, RET_VOID, memory_writes_decline },
+    { 0x000BD2C0u, "world_search_enter", sub_000BD2C0, memory_glue_world_search_enter, RET_VOID, memory_writes_decline },
+    { 0x000BAB10u, "body_motion_kind_set", sub_000BAB10, memory_glue_body_motion_kind_set, RET_VOID, memory_writes_decline },
+    { 0x000BA750u, "body_construct_full", sub_000BA750, memory_glue_body_construct_full, RET_INT, memory_writes_decline },
+    { 0x000C70F0u, "phantom_destruct", sub_000C70F0, memory_glue_phantom_destruct, RET_VOID, memory_writes_decline },
+    { 0x000C6B60u, "three_list_object_destruct", sub_000C6B60, memory_glue_three_list_object_destruct, RET_VOID, memory_writes_decline },
+    { 0x000BB3F0u, "rigid_body_destruct", sub_000BB3F0, memory_glue_rigid_body_destruct, RET_VOID, memory_writes_decline },
     { 0x000FDF40u, "queue_push_message", sub_000FDF40, lists_glue_queue_push_message, RET_INT, lists_writes_queue_push_message },
     { 0x000DA360u, "construct_2339c0", sub_000DA360, classes_glue_construct_2339c0, RET_INT, classes_writes_construct_2339c0 },
     { 0x00121A70u, "init_121a70", sub_00121A70, classes_glue_init_121a70, RET_INT, classes_writes_init_121810 },
@@ -7701,6 +7934,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000FE810u, "script_screen_height", sub_000FE810, widgets_glue_script_screen_height, RET_INT, widgets_writes_one_push },
     { 0x000FE830u, "script_safe_area", sub_000FE830, widgets_glue_script_safe_area, RET_INT, widgets_writes_two_pushes },
     { 0x000FE860u, "script_safe_area_x", sub_000FE860, widgets_glue_script_safe_area_x, RET_INT, widgets_writes_one_push },
+    { 0x00100110u, "picture_place_from_script", sub_00100110, objects_glue_picture_place_from_script, RET_VOID, objects_writes_picture_place_from_script },
     { 0x0006DCB0u, "holder_set_property", sub_0006DCB0, objects_glue_holder_set_property, RET_INT, objects_writes_holder_set_property },
     { 0x0006E110u, "number_chooser_set_property", sub_0006E110, objects_glue_number_chooser_set_property, RET_INT, objects_writes_number_chooser_set_property },
     { 0x00111540u, "variant_set_pick", sub_00111540, objects_glue_variant_set_pick, RET_INT, objects_writes_variant_set_pick },
@@ -7715,6 +7949,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0001A730u, "channel_root_speed", sub_0001A730, animation_glue_channel_root_speed, RET_VOID, animation_writes_channel_root_speed },
     { 0x0001A920u, "channel_world_speed", sub_0001A920, animation_glue_channel_world_speed, RET_VOID, animation_writes_channel_world_speed },
     { 0x0010F680u, "driven_track_set_position", sub_0010F680, animation_glue_driven_track_set_position, RET_INT, animation_writes_driven_track_set_position },
+    { 0x0010F850u, "track_vector_step", sub_0010F850, animation_glue_track_vector_step, RET_VOID, animation_writes_decline },
     { 0x000221A0u, "live_target_ref", sub_000221A0, hash_glue_live_target_ref, RET_INT, hash_writes_none },
     { 0x001047C0u, "handle_place_object", sub_001047C0, objects_glue_handle_place_object, RET_INT, objects_writes_handle_place_object },
     { 0x000A9B10u, "watching_dozen_step", sub_000A9B10, objects_glue_watching_dozen_step, RET_VOID, objects_writes_decline },
@@ -7900,6 +8135,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0006B810u, "owner_field_bf8", sub_0006B810, small_glue_owner_field_bf8, RET_INT, small_writes_none },
     { 0x0007E2A0u, "set_field_338", sub_0007E2A0, small_glue_set_field_338, RET_INT, small_writes_set_field_338 },
     { 0x00093C10u, "tracked_object_init", sub_00093C10, lists_glue_tracked_object_init, RET_INT, lists_writes_tracked_object_init },
+    { 0x00093B30u, "tracked_objects_draw", sub_00093B30, lists_glue_tracked_objects_draw, RET_VOID, lists_writes_decline },
     { 0x000B9840u, "probe_table_remove_shifted", sub_000B9840, hash_glue_probe_table_remove_shifted, RET_INT, hash_writes_probe_table_remove_shifted },
     { 0x000B9900u, "probe_table_erase_key", sub_000B9900, hash_glue_probe_table_erase_key, RET_INT, hash_writes_probe_table_erase_key },
     { 0x001A9A60u, "probe_table_remove_masked", sub_001A9A60, hash_glue_probe_table_remove_masked, RET_INT, hash_writes_probe_table_remove_masked },

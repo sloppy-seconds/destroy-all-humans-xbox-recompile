@@ -971,6 +971,86 @@ int objects_writes_gui_script_vector(GuestRange *out, int max)
     return lua_number_slot_ranges(out, max, n, GUEST_U32(GUI_SCRIPT_STATE_VA), (int32_t)guest_arg(1), 3);
 }
 
+/* 0x00100110: a script gives a picture of the front end its place: x, y and, when it says, width and height.
+ * A size below 1 is a part of the picture's own size in pixels, and that whole size when it is not given:
+ *     right = x + width - 1        bottom = y + height - 1 */
+#define PICTURE_SIZE_VA          0x000E6340u /* registers: handle in cx, &width; (&height) */
+#define SCRIPT_NUMBER_OR_VA      0x000F8710u /* thiscall (index, number when there is none) -> ST0 */
+typedef struct { float left, top, right, bottom; } PictureArea;
+typedef struct {
+    uint8_t     unknown_0x000[0xC0];
+    PictureArea area;            /* +0xC0 */
+    uint8_t     unknown_0x0D0[0x2C];
+    PictureArea area_copy;       /* +0xFC  the same again, as the setters of its colours keep two */
+    uint8_t     unknown_0x10C[0x1C];
+    uint32_t    texture;         /* +0x128 */
+} PictureItem;
+_Static_assert(offsetof(PictureItem, area) == 0xC0, "PictureItem layout");
+_Static_assert(offsetof(PictureItem, area_copy) == 0xFC, "PictureItem layout");
+_Static_assert(offsetof(PictureItem, texture) == 0x128, "PictureItem layout");
+typedef struct { uint8_t unknown_0x00[0x6C]; uint16_t handle; } PictureTexture;                /* +0x6C */
+_Static_assert(offsetof(PictureTexture, handle) == 0x6C, "PictureTexture layout");
+typedef struct { int32_t width, height; float full_width, full_height; } PictureSizeFrame;
+
+static uint32_t shown_picture_bits(float value) { uint32_t bits; memcpy(&bits, &value, sizeof bits); return bits; }
+static float picture_number_or(uint32_t self, int32_t index, float otherwise)
+{
+    const uint32_t arguments[2] = { (uint32_t)index, shown_picture_bits(otherwise) };
+    guest_thiscall(SCRIPT_NUMBER_OR_VA, self, 2, arguments);
+    return (float)guest_pop_st0();
+}
+
+/* `width_slot` is the argument's place, which the width is kept in */
+static void picture_place_from_script(uint32_t self, int32_t index, float *width_slot, uint32_t frame_va)
+{
+    PictureItem *item = GUEST(PictureItem, self);
+    PictureSizeFrame *f = GUEST(PictureSizeFrame, frame_va);
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+
+    f->full_width = 0.0f;
+    f->full_height = 0.0f;
+    if (item->texture) {
+        const uint32_t height_va = frame_va + (uint32_t)offsetof(PictureSizeFrame, height);
+        /* only the low half of the handle's register is set: the address stays above it */
+        const uint32_t handle = (height_va & 0xFFFF0000u) | GUEST(const PictureTexture, item->texture)->handle;
+        f->width = 0;
+        f->height = 0;
+        guest_call(PICTURE_SIZE_VA, handle, frame_va, 1, &height_va);
+        f->full_width = (float)f->width;
+        f->full_height = (float)f->height;
+    }
+    item->area.left = picture_number_or(self, index, 0.0f);
+    item->area.top = picture_number_or(self, index + 1, 0.0f);
+    *width_slot = picture_number_or(self, index + 2, f->full_width);
+    float height = picture_number_or(self, index + 3, f->full_height), width = *width_slot;
+    if (one > width)
+        width *= f->full_width;
+    if (one > height)
+        height *= f->full_height;
+    item->area.right = item->area.left + width - one;
+    item->area.bottom = height + item->area.top - one;
+    item->area_copy = item->area;
+}
+
+/* thiscall (index of x), ret 4, sixteen bytes of locals and two saved registers; its caller sets the result */
+void objects_glue_picture_place_from_script(void)
+{
+    const uint32_t entry = g_esp;
+    const int32_t index = (int32_t)guest_arg(0);
+    g_esp = entry - 0x18u;
+    picture_place_from_script(g_ecx, index, GUEST(float, entry + 4u), entry - (uint32_t)sizeof(PictureSizeFrame));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the item, the argument's place, and the numbers on the script's stack that were strings */
+int objects_writes_picture_place_from_script(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(PictureItem));
+    n = add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+    return lua_number_slot_ranges(out, max, n, GUEST_U32(GUI_SCRIPT_STATE_VA), (int32_t)guest_arg(0), 4);
+}
+
 /* 0x0006DCB0: set a property from the script: the one name this class knows (0xEF56903C)
  * takes the number at `index` of the object's own script state; any other name is -1,
  * success 0. */
@@ -7719,6 +7799,50 @@ void objects_glue_object_do_b4_while_alive(void)
     guest_return(0);
 }
 
+/* 0x0008C1E0: slot +0xD0 of the same two classes: when its configuration says so, give the object a new controller of
+ * kind 2, unless the one it has is held by somebody, and start the effect B1598B2A on it. */
+#define OBJECT_MEMORY_VA         0x0006B6F0u     /* cdecl (bytes) -> the block, or 0 */
+#define CONTROLLER_CONSTRUCT_VA  0x001075E0u     /* thiscall on 0x18 bytes: (object, kind) -> it; not readable yet */
+#define CONTROLLER_PUT_VA        0x00106100u     /* thiscall on the object: (controller); not readable yet */
+#define EFFECT_WITH_CONTROLLER   0xB1598B2Au
+enum { CONTROLLER_BYTES = 0x18, CONTROLLER_KIND = 2 };
+typedef struct { uint8_t unknown_0x00[0x0C]; int32_t holders; } HeldController;          /* +0x0C */
+_Static_assert(offsetof(HeldController, holders) == 0x0C, "HeldController layout");
+typedef struct { uint8_t unknown_0x000[0x10C]; uint32_t controller; } ControlledObject;  /* +0x10C  or 0 */
+_Static_assert(offsetof(ControlledObject, controller) == 0x10C, "ControlledObject layout");
+typedef struct { uint8_t unknown_0x00[0x6C]; uint32_t start_effect; } ControlledVtable;  /* +0x6C  (effect, 0, 0, 0, 1, 0) */
+_Static_assert(offsetof(ControlledVtable, start_effect) == 0x6C, "ControlledVtable layout");
+
+static void object_controller_renew(uint32_t object)
+{
+    static const uint32_t bytes = CONTROLLER_BYTES;
+    const uint32_t memory = guest_call(OBJECT_MEMORY_VA, 0, 0, 1, &bytes);
+    const uint32_t construct[2] = { object, CONTROLLER_KIND };
+    const uint32_t made = memory ? guest_thiscall(CONTROLLER_CONSTRUCT_VA, memory, 2, construct) : 0;
+    guest_thiscall(CONTROLLER_PUT_VA, object, 1, &made);
+}
+
+static void object_effect_with_controller(uint32_t object)
+{
+    static const uint32_t effect[6] = { EFFECT_WITH_CONTROLLER, 0, 0, 0, 1, 0 };
+    if (!(GUEST(const ObjectConfig198, GUEST(const ConfiguredObject, object)->config)->flags & CONFIG_DOES_B4))
+        return;
+    const uint32_t controller = GUEST(const ControlledObject, object)->controller;
+    if (!controller || GUEST(const HeldController, controller)->holders <= 0)
+        object_controller_renew(object);
+    guest_thiscall(GUEST(const ControlledVtable, GUEST_U32(object))->start_effect, object, 6, effect);
+}
+
+/* thiscall, plain ret, one saved register; the slot's one caller (0x001066F0) reads no result; objects_writes_decline */
+void objects_glue_object_effect_with_controller(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    object_effect_with_controller(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
 /* 0x0003A3C0: give a set of behaviours its owner and start it with number 0. */
 #define BEHAVIOUR_START_VA 0x0003A340u   /* thiscall (set), (which); not readable yet */
 typedef struct { uint32_t unknown_0x00, owner; } BehaviourSet;                           /* +0x04 */
@@ -7823,6 +7947,65 @@ void objects_glue_probe_put_in_world(void)
     const uint32_t entry = g_esp;
     g_esp = entry - 4u;
     probe_put_in_world(GUEST(Probe, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x001119F0: ask a probe's shape what it touches, and keep the answer: the first of a frame, or one that
+ * comes out higher than the one kept. What is compared is the answer's float at +0x18, but what is kept to
+ * compare with is its word at +0x08 (kept). */
+#define PROBE_SHAPE_TOUCHES_VA 0x001242E0u   /* thiscall (out: Record38); al */
+#define PROBE_RECORD_COPY_VA   0x00047260u   /* thiscall (src): record38_copy */
+#define PROBE_WORLD_VA         0x00286768u
+typedef struct { uint32_t unknown_0x00[2], frame; } ProbeWorld;                              /* +0x08 */
+typedef struct {
+    uint32_t unknown_0x00[2], value_0x08, unknown_0x0C[3];
+    float    height;             /* +0x18 */
+    uint32_t zeros_0x1C[2];
+    uint16_t zero_0x24, unknown_0x26;
+    uint32_t zeros_0x28[4];
+} ProbeAnswer;
+_Static_assert(sizeof(ProbeAnswer) == sizeof(Record38), "ProbeAnswer size");
+_Static_assert(offsetof(ProbeAnswer, height) == 0x18, "ProbeAnswer layout");
+_Static_assert(offsetof(ProbeAnswer, zeros_0x28) == offsetof(Record38, words_28), "ProbeAnswer layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t shape;
+    float    kept_height;        /* +0x14 */
+    uint8_t  has_hit;            /* +0x18 */
+    uint8_t  unknown_0x19[3];
+    uint32_t frame;              /* +0x1C  when it was kept */
+    Record38 kept;               /* +0x20 */
+} KeepingProbe;
+_Static_assert(offsetof(KeepingProbe, has_hit) == offsetof(Probe, has_hit), "KeepingProbe layout");
+_Static_assert(offsetof(KeepingProbe, kept) == 0x20, "KeepingProbe layout");
+
+static void probe_ask(uint32_t probe_va, uint32_t answer_va)
+{
+    KeepingProbe *probe = GUEST(KeepingProbe, probe_va);
+    ProbeAnswer *answer = GUEST(ProbeAnswer, answer_va);
+    answer->height = 0.0f;
+    answer->zeros_0x1C[0] = answer->zeros_0x1C[1] = 0;
+    answer->zero_0x24 = 0;
+    memset(answer->zeros_0x28, 0, sizeof answer->zeros_0x28);
+    if (!(guest_thiscall(PROBE_SHAPE_TOUCHES_VA, probe->shape, 1, &answer_va) & 0xFFu))
+        return;
+    const uint32_t frame = GUEST(const ProbeWorld, GUEST_U32(PROBE_WORLD_VA))->frame;
+    if (probe->has_hit && frame == probe->frame && !(answer->height > probe->kept_height))
+        return;
+    probe->frame = frame;
+    memcpy(&probe->kept_height, &answer->value_0x08, sizeof probe->kept_height);
+    probe->has_hit = 1;
+    guest_thiscall(PROBE_RECORD_COPY_VA, probe_va + (uint32_t)offsetof(KeepingProbe, kept), 1, &answer_va);
+}
+
+/* thiscall, no arguments; plain ret; the answer at entry - 0x38 and two saved registers; no caller reads a
+ * result. The shape's own search is not bounded here: objects_writes_decline. */
+void objects_glue_probe_ask(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x40u;
+    probe_ask(g_ecx, entry - 0x38u);
     g_esp = entry;
     guest_return(0);
 }
@@ -8581,6 +8764,200 @@ void objects_glue_effect_parts_update(void)
     effect_parts_update(g_ecx);
     g_esp = entry;
     guest_return(0);
+}
+
+/* 0x0011CF30 (slot +0x10 of an effect's class): step an effect: start what was put off, move the places its
+ * particles come from, step its parts, and work out the sphere they are all in. Whether any part still has
+ * something to do. An effect that is left alone (EFFECT_LEFT_ALONE) uses each place for one step only. */
+#define EFFECT_PLACE_ADVANCE_VA  0x000D4B10u     /* registers: onto, what; (times): vec3_add_scaled */
+#define EFFECT_STREAM_STEP_VA    0x0011F4C0u     /* thiscall (seconds) */
+#define EFFECT_STREAM_OVER_VA    0x0011EFF0u     /* thiscall (); al */
+#define EFFECT_STREAM_SPHERE_VA  0x0011EFA0u     /* thiscall () -> centre and radius */
+#define EFFECT_SPHERE_GROW_VA    0x000D7330u     /* thiscall (sphere) */
+typedef struct { Vec3 velocity, position; float rest[4]; uint32_t next; } EffectPlace;       /* +0x28 */
+_Static_assert(offsetof(EffectPlace, position) == 0x0C, "EffectPlace layout");
+_Static_assert(offsetof(EffectPlace, next) == 0x28, "EffectPlace layout");
+typedef struct { uint32_t centre_and_radius[4]; } EffectSphere;
+typedef struct {
+    uint32_t     vtable, owner, kind;
+    EffectSphere sphere;         /* +0x0C */
+    uint32_t     parts, walking; /* +0x1C  as SteppedEffect */
+    uint32_t     unknown_0x24;
+    uint32_t     pushing;        /* +0x28  what pushes the places, or 0 */
+    uint32_t     places, place;  /* +0x2C  EffectPlace *: the first, and the one the walk is at */
+    uint32_t     unknown_0x34;
+    int32_t      places_wanted;  /* +0x38 */
+    int32_t      places_used;    /* +0x3C */
+    uint8_t      put_off;        /* +0x40 */
+} EffectWithPlaces;
+_Static_assert(offsetof(EffectWithPlaces, parts) == offsetof(SteppedEffect, parts), "EffectWithPlaces layout");
+_Static_assert(offsetof(EffectWithPlaces, pushing) == offsetof(SteppedEffect, unknown_0x28), "EffectWithPlaces layout");
+_Static_assert(offsetof(EffectWithPlaces, put_off) == offsetof(SteppedEffect, put_off), "EffectWithPlaces layout");
+typedef struct { uint32_t unknown_0x00[3], push; } EffectPlacePushClass;                     /* +0x0C */
+
+static bool effect_left_alone(const EffectWithPlaces *effect)
+{
+    return (GUEST(const EffectKind, effect->kind)->flags & EFFECT_LEFT_ALONE) != 0;
+}
+
+static void effect_places_step(EffectWithPlaces *effect, uint32_t seconds)
+{
+    effect->place = effect->places;
+    for (int32_t i = 0; effect->place && i < effect->places_used; i++) {
+        const uint32_t place = effect->place;
+        const uint32_t position = place + (uint32_t)offsetof(EffectPlace, position);
+        guest_call(EFFECT_PLACE_ADVANCE_VA, position, place, 1, &seconds);
+        if (effect->pushing && !effect_left_alone(effect)) {
+            const uint32_t args[4] = { seconds, place, position, place + (uint32_t)offsetof(EffectPlace, rest) };
+            guest_thiscall(GUEST(const EffectPlacePushClass, GUEST_U32(effect->pushing))->push, effect->pushing, 4, args);
+        }
+        effect->place = GUEST(const EffectPlace, effect->place)->next;
+    }
+}
+
+static bool effect_streams_step(EffectWithPlaces *effect, uint32_t effect_va, uint32_t seconds)
+{
+    const uint32_t sphere = effect_va + (uint32_t)offsetof(EffectWithPlaces, sphere);
+    bool all_over = true, first = true;
+    for (effect->walking = effect->parts; effect->walking; effect->walking = GUEST(const EffectPart, effect->walking)->next) {
+        const uint32_t stream = GUEST(const EffectPart, effect->walking)->object;
+        if (!stream)
+            continue;
+        guest_thiscall(EFFECT_STREAM_STEP_VA, stream, 1, &seconds);
+        if (guest_thiscall(EFFECT_STREAM_OVER_VA, stream, 0, NULL) & 0xFFu)
+            continue;
+        all_over = false;
+        const uint32_t its_sphere = guest_thiscall(EFFECT_STREAM_SPHERE_VA, stream, 0, NULL);
+        if (first)
+            effect->sphere = *GUEST(const EffectSphere, its_sphere);
+        else
+            guest_thiscall(EFFECT_SPHERE_GROW_VA, sphere, 1, &its_sphere);
+        first = false;
+    }
+    return !all_over;
+}
+
+static bool effect_step(uint32_t effect_va, uint32_t seconds)
+{
+    EffectWithPlaces *effect = GUEST(EffectWithPlaces, effect_va);
+    if (!effect_left_alone(effect) && effect->put_off) {
+        guest_thiscall(GUEST(const SteppedEffectClass, effect->vtable)->start_put_off, effect_va, 0, NULL);
+        effect->put_off = 0;
+    }
+    effect_places_step(effect, seconds);
+    const bool goes_on = effect_streams_step(effect, effect_va, seconds);
+    if (effect_left_alone(effect))
+        effect->places_used = 0;
+    return goes_on;
+}
+
+/* thiscall, (seconds); ret 4; two locals and up to four saved registers; the whole of eax is the answer. The
+ * streams make and move particles: objects_writes_decline. */
+void objects_glue_effect_step(void)
+{
+    const uint32_t entry = g_esp, effect = g_ecx, seconds = guest_arg(0);
+    g_esp = entry - 0x18u;
+    const bool goes_on = effect_step(effect, seconds);
+    g_esp = entry;
+    g_eax = goes_on ? 1u : 0u;
+    guest_return(4);
+}
+
+/* 0x0011D350: make a part of an effect from its kind: as many places as the kind has, all at the origin and at
+ * rest, a stream for each of the kind's resources, and what pushes them. It stops where a pool has no more. */
+#define EFFECT_POOLS_VA            0x002867E8u   /* -> what the pools of effects are in */
+#define EFFECT_PLACES_POOL_AT      0x290u        /* in it: the free places */
+#define EFFECT_LINKS_POOL_AT       0x2A8u        /* and the free links */
+#define EFFECT_PLACES_RELEASE_VA   0x0011A390u   /* thiscall () */
+#define EFFECT_PLACES_TAKE_VA      0x0011A540u   /* thiscall (pool, count); al */
+#define EFFECT_LINKS_RELEASE_VA    0x0011D100u   /* thiscall () */
+#define EFFECT_LINKS_TAKE_VA       0x0011D170u   /* thiscall (pool, count); al */
+#define EFFECT_STREAM_MAKE_VA      0x00117330u   /* registers: class name, effect; (resource) */
+#define EFFECT_PUSHING_MAKE_VA     0x001173B0u   /* registers: class name, its description */
+#define EFFECT_ORIGIN_VA           0x00278BECu   /* three floats the game sets up when it starts */
+#define EFFECT_AS_IT_IS_VA         0x002509CCu   /* the quaternion that turns nothing */
+typedef struct { uint8_t unknown_0x00[0xB4]; uint32_t class_name; } EffectStreamResource;    /* +0xB4 */
+typedef struct { uint32_t unknown_0x00, class_name; } EffectPushingResource;
+typedef struct { int32_t count; uint32_t resource[]; } EffectResources;
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t flags;              /* +0x0C  as EffectKind */
+    uint32_t resources;          /* +0x10  EffectResources * */
+    uint32_t pushing;            /* +0x14  EffectPushingResource *, or 0 */
+    uint8_t  unknown_0x18[0x34];
+    int32_t  places;             /* +0x4C */
+} EffectKindMade;
+_Static_assert(offsetof(EffectStreamResource, class_name) == 0xB4, "EffectStreamResource layout");
+_Static_assert(offsetof(EffectKindMade, flags) == offsetof(EffectKind, flags), "EffectKindMade layout");
+_Static_assert(offsetof(EffectKindMade, places) == 0x4C, "EffectKindMade layout");
+
+static bool effect_chain_take(uint32_t take_va, uint32_t chain_va, uint32_t pool_at, int32_t count)
+{
+    const uint32_t args[2] = { GUEST_U32(EFFECT_POOLS_VA) + pool_at, (uint32_t)count };
+    return (guest_thiscall(take_va, chain_va, 2, args) & 0xFFu) != 0;
+}
+
+static void effect_places_set(EffectWithPlaces *effect)
+{
+    effect->place = effect->places;
+    for (int32_t i = 0; i < effect->places_wanted; i++) {
+        EffectPlace *place = GUEST(EffectPlace, effect->place);
+        place->velocity = place->position = *GUEST(const Vec3, EFFECT_ORIGIN_VA);
+        memcpy(place->rest, GUEST(const float, EFFECT_AS_IT_IS_VA), sizeof place->rest);
+        effect->place = place->next;
+    }
+}
+
+static void effect_streams_make(EffectWithPlaces *effect, uint32_t effect_va, int32_t count)
+{
+    effect->walking = effect->parts;
+    for (int32_t i = 0; i < count; i++) {
+        const uint32_t part = effect->walking;
+        const uint32_t resource =
+            GUEST(const EffectResources, GUEST(const EffectKindMade, effect->kind)->resources)->resource[i];
+        const uint32_t stream = guest_call(EFFECT_STREAM_MAKE_VA, GUEST(const EffectStreamResource, resource)->class_name,
+                                           effect_va, 1, &resource);
+        GUEST(EffectPart, part)->object = stream;
+        effect->walking = GUEST(const EffectPart, effect->walking)->next;
+    }
+}
+
+/* `count_slot`: the first argument's own place, where the original keeps the number of resources (kept) */
+static void effect_make(uint32_t effect_va, uint32_t owner, uint32_t kind_va, uint32_t *count_slot)
+{
+    EffectWithPlaces *effect = GUEST(EffectWithPlaces, effect_va);
+    const uint32_t places = effect_va + (uint32_t)offsetof(EffectWithPlaces, places);
+    const uint32_t links = effect_va + (uint32_t)offsetof(EffectWithPlaces, parts);
+    effect->owner = owner;
+    effect->kind = kind_va;
+    guest_thiscall(EFFECT_PLACES_RELEASE_VA, places, 0, NULL);
+    effect->places_wanted = GUEST(const EffectKindMade, effect->kind)->places;
+    effect->places_used = effect_left_alone(effect) ? 0 : effect->places_wanted;
+    if (!effect_chain_take(EFFECT_PLACES_TAKE_VA, places, EFFECT_PLACES_POOL_AT, effect->places_wanted))
+        return;
+    effect_places_set(effect);
+
+    const int32_t count = GUEST(const EffectResources, GUEST(const EffectKindMade, effect->kind)->resources)->count;
+    *count_slot = (uint32_t)count;
+    guest_thiscall(EFFECT_LINKS_RELEASE_VA, links, 0, NULL);
+    if (!effect_chain_take(EFFECT_LINKS_TAKE_VA, links, EFFECT_LINKS_POOL_AT, count))
+        return;
+    effect_streams_make(effect, effect_va, count);
+    const uint32_t pushing = GUEST(const EffectKindMade, effect->kind)->pushing;
+    if (pushing)
+        effect->pushing = guest_call(EFFECT_PUSHING_MAKE_VA, GUEST(const EffectPushingResource, pushing)->class_name,
+                                     pushing, 0, NULL);
+}
+
+/* thiscall, (owner, kind); ret 8; 0x28 bytes of locals (a place) and three saved registers, four round the loop; its one caller reads
+ * no result. Pools hand out: objects_writes_decline. */
+void objects_glue_effect_make(void)
+{
+    const uint32_t entry = g_esp, owner = guest_arg(0), kind = guest_arg(1);
+    g_esp = entry - 0x38u;
+    effect_make(g_ecx, owner, kind, GUEST(uint32_t, entry + 4u));
+    g_esp = entry;
+    guest_return(8);
 }
 
 /* 0x0010C0F0: go through the effects attached to an object (AttachedNode, above) and have those that are
@@ -9527,6 +9904,27 @@ void objects_glue_weapon_effect_off(void)
     g_esp = entry - 4u;
     weapon_effect_switch(g_ecx, false);
     g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0009B7C0: show a weapon's model: from now on it is stepped (0x0009B7E0), and it hangs on the parts (+0x68) of the one
+ * that holds it. */
+#define WEAPON_HANG_VA         0x0009B6E0u    /* thiscall (parts); not readable yet */
+typedef struct { uint32_t unknown_0x00, holder; } HeldWeapon;                            /* +0x04, the same object as WeaponLooks */
+typedef struct { uint8_t unknown_0x00[0x68]; uint8_t parts[4]; } WeaponHolder;           /* +0x68  where they start */
+_Static_assert(offsetof(WeaponHolder, parts) == 0x68, "WeaponHolder layout");
+
+static void weapon_model_show(uint32_t weapon)
+{
+    const uint32_t parts = GUEST(const HeldWeapon, weapon)->holder + (uint32_t)offsetof(WeaponHolder, parts);
+    GUEST(WeaponLooks, weapon)->is_shown = 1;
+    guest_thiscall(WEAPON_HANG_VA, weapon, 1, &parts);
+}
+
+/* thiscall; plain ret; none of the four callers reads a result. Hanging and two clips: objects_writes_decline. */
+void objects_glue_weapon_model_show(void)
+{
+    weapon_model_show(g_ecx);
     guest_return(0);
 }
 
@@ -10820,6 +11218,477 @@ void objects_glue_body_follower_stop(void)
     guest_return(0);
 }
 
+/* ---- what else the game-object classes do by these methods: which follower, the sounds of a step, fire and water,
+ * how far an object reaches, and its end ---- */
+#define FOLLOWER_SET_VA       0x00106100u    /* thiscall on the object (follower): in place of the one it has */
+#define BODY_FOLLOWER_CONSTRUCT_VA 0x0010D690u /* thiscall (object, kind) -> the follower */
+#define HEAVY_FOLLOWER_VA     0x0011C6F0u    /* thiscall (object, float, kind) -> the follower: vtable 0x00236AB8 */
+#define FOLLOWER_ALLOC_VA     0x0006B6F0u    /* cdecl (bytes) */
+#define HEAVY_FOLLOWER_NUMBER 0x3DCCCCCDu    /* 0.1f */
+enum { FOLLOWER_KIND_PLAIN = 0, FOLLOWER_KIND_8 = 8 };
+typedef struct { BodyFollower base; uint32_t unknown_0x18; } HeavyFollower;
+_Static_assert(sizeof(HeavyFollower) == 0x1C, "HeavyFollower size");
+
+static uint32_t follower_make(uint32_t object_va, uint32_t kind)
+{
+    const uint32_t bytes = kind == FOLLOWER_KIND_8 ? (uint32_t)sizeof(HeavyFollower) : (uint32_t)sizeof(BodyFollower);
+    const uint32_t follower = guest_thiscall(FOLLOWER_ALLOC_VA, 0, 1, &bytes);
+    if (!follower)
+        return 0;
+    if (kind == FOLLOWER_KIND_8) {
+        const uint32_t heavy[3] = { object_va, HEAVY_FOLLOWER_NUMBER, kind };
+        return guest_thiscall(HEAVY_FOLLOWER_VA, follower, 3, heavy);
+    }
+    const uint32_t plain[2] = { object_va, kind };
+    return guest_thiscall(BODY_FOLLOWER_CONSTRUCT_VA, follower, 2, plain);
+}
+
+/* 0x001061D0: move an object by its body with a follower of this kind (0 or 8; any other kind makes none), made
+ * and set unless it has one of the kind. When the object has no body after that the follower goes again. */
+static void object_follow_body(uint32_t object_va, uint32_t kind)
+{
+    BodiedObject *object = GUEST(BodiedObject, object_va);
+    const uint32_t interface_va = object_va + (uint32_t)offsetof(BodiedObject, body_interface), frees = 1;
+    const bool has_it = object->follower && GUEST(const BodyFollower, object->follower)->unknown_0x14 == kind;
+
+    if (!has_it && (kind == FOLLOWER_KIND_PLAIN || kind == FOLLOWER_KIND_8)) {
+        const uint32_t follower = follower_make(object_va, kind);
+        guest_thiscall(FOLLOWER_SET_VA, object_va, 1, &follower);
+    }
+    if (interface_body(interface_va))
+        return;
+    guest_thiscall(body_methods(interface_va)->is_free, interface_va, 0, NULL);
+    if (object->follower)
+        guest_thiscall(GUEST(const BodyFollowerDeleteVtable, GUEST_U32(object->follower))->delete_it, object->follower, 1, &frees);
+    object->follower = 0;
+}
+
+/* thiscall (kind); ret 4; two saved registers; none of the eighteen callers reads a result */
+void objects_glue_object_follow_body(void)
+{
+    const uint32_t entry = g_esp, kind = guest_arg(0);
+    g_esp = entry - 8u;
+    object_follow_body(g_ecx, kind);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x001059B0 (slot +0xCC): the sounds of a step on what the object stands on. The step's kind says how loud; the
+ * quietest has sounds of its own ("_soft"). Three cues are played: the one named after the surface, and two that
+ * are the same everywhere; then the surface's event starts, and in the rain its "_wet" cue and event too. */
+#define STEP_SURFACE_NAMES_VA 0x00247950u    /* "Default", "Water", "Grass", ... */
+#define STEP_NAME_SEED        0x80C05543u    /* the hash of what all these names begin with */
+#define STEP_CUE_VA           0x00108960u    /* thiscall on the object's model (cue's name, level) */
+#define STEP_CRC_VA           0x000D54A0u    /* registers: string, starting value */
+#define STEP_RAIN_VA          0x0005A600u    /* () -> float: table_248090_next_float */
+#define STEP_SOFT_VA          0x002357F4u    /* "_soft" */
+#define STEP_WET_VA           0x002357ECu    /* "_wet" */
+#define STEP_CUE_2            0xE45BB042u
+#define STEP_CUE_3            0xE918969Bu
+#define STEP_KIND_QUIET       0x4E6211F1u
+#define STEP_KIND_SOFT        0x6F9C5AD8u
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t kind;               /* +0x10 */
+    uint8_t  unknown_0x14[8];
+    uint32_t silent;             /* +0x1C  anything here: no sounds */
+    uint8_t  unknown_0x20[0x10];
+    uint32_t event_argument;     /* +0x30 */
+} StepMessage;
+_Static_assert(offsetof(StepMessage, silent) == 0x1C, "StepMessage layout");
+_Static_assert(offsetof(StepMessage, event_argument) == 0x30, "StepMessage layout");
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t model; } SteppingObject;                 /* +0x28 */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t surface; } SteppingModel;                /* +0x10 */
+_Static_assert(offsetof(SteppingObject, model) == 0x28, "SteppingObject layout");
+
+static void step_cue(uint32_t object_va, uint32_t name, uint32_t level)
+{
+    const uint32_t cue[2] = { name, level };
+    guest_thiscall(STEP_CUE_VA, GUEST(const SteppingObject, object_va)->model, 2, cue);
+}
+static void step_event(uint32_t object_va, uint32_t name, const StepMessage *step)
+{
+    const uint32_t event[ENGAGE_EVENT_ARGUMENTS] = { name, step->event_argument, 0, 0, 1, 0 };
+    guest_thiscall(bodied_methods(object_va)->event, object_va, ENGAGE_EVENT_ARGUMENTS, event);
+}
+
+/* the level is kept in the argument's place */
+static void object_step_sounds(uint32_t object_va, uint32_t step_va, float *level_slot)
+{
+    const StepMessage *step = GUEST(const StepMessage, step_va);
+    if (step->silent)
+        return;
+    *level_slot = step->kind == STEP_KIND_SOFT ? 0.15f : step->kind == STEP_KIND_QUIET ? 0.3f : 1.0f;
+    const uint32_t level = shown_picture_bits(*level_slot);
+    const uint32_t surface = GUEST(const SteppingModel, GUEST(const SteppingObject, object_va)->model)->surface;
+
+    uint32_t name = guest_call(STEP_CRC_VA, GUEST(const uint32_t, STEP_SURFACE_NAMES_VA)[surface], STEP_NAME_SEED, 0, NULL);
+    if (step->kind == STEP_KIND_SOFT)
+        name = guest_call(STEP_CRC_VA, STEP_SOFT_VA, name, 0, NULL);
+    step_cue(object_va, name, level);
+    step_cue(object_va, STEP_CUE_2, level);
+    step_cue(object_va, STEP_CUE_3, level);
+    step_event(object_va, name, step);
+
+    guest_thiscall(STEP_RAIN_VA, 0, 0, NULL);
+    if (guest_pop_st0() > (double)*GUEST(const float, GAME_FLOAT_0_VA)) {
+        const uint32_t wet = guest_call(STEP_CRC_VA, STEP_WET_VA, name, 0, NULL);
+        step_cue(object_va, wet, level);
+        step_event(object_va, wet, step);
+    }
+}
+
+/* thiscall (message); ret 4; four saved registers; no caller reads a result */
+void objects_glue_object_step_sounds(void)
+{
+    const uint32_t entry = g_esp, step = guest_arg(0);
+    g_esp = entry - 0x10u;
+    object_step_sounds(g_ecx, step, GUEST(float, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x001066F0 (slot +0x80): an object's step.
+ *  - Its life runs down, and its follower moves it; one that is finished and not held is dropped.
+ *  - Below the water's level (-1000 where there is none) it goes under: once, it is told so and is wet for 4
+ *    seconds, and if it was engaged that ends. Later, when no longer wet or 2 below the surface, it is told
+ *    that too. "Engaged" looks like being on fire: water ends it, and so does the time below.
+ *  - What heats it in a step (HEATED) adds 0.4 to the same number that counts the time; past the class's limit
+ *    the object is engaged, until the number is back at 0 or its event is over.
+ *  - While it is not hidden or gone (the interface at +0xBC is asked) its emitters and the objects it made go on. */
+#define EVENT_PUT_OUT         0x4270C927u
+#define LIFE_TICK_VA          0x00109820u    /* thiscall (dt) */
+#define FOLLOWER_DROP_VA      0x00105BD0u    /* thiscall () */
+#define EMITTERS_STEP_VA      0x00094A90u    /* thiscall on the emitters (dt) */
+#define MADE_OBJECTS_STEP_VA  0x001065C0u    /* thiscall (dt) */
+#define HEAT_STEP_VA          0x002279D4u    /* 0.4f */
+#define UNDER_DEPTH_VA        0x00226194u    /* 2.0f */
+#define NO_WATER_LEVEL        (-1000.0f)
+#define WET_SECONDS           4.0f
+enum { WET_WENT_UNDER = 1, WET_DEEP = 2, WET_ENGAGED = 4, WET_HEATED = 8, WET_NEVER_BIT = 1u << 9 };
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x14];
+    uint32_t place;              /* +0x18  an interface: this is its vtable */
+    uint32_t object_class;       /* +0x1C  HeatedClass * */
+    uint8_t  unknown_0x20[0x9C];
+    uint32_t life_interface;     /* +0xBC  an interface: this is its vtable */
+    uint8_t  unknown_0xC0[8];
+    uint32_t flags;              /* +0xC8  WET_..., the same word as BodiedObject's */
+    float    heat;               /* +0xCC  heat, or the seconds it stays wet */
+    uint32_t more_flags;         /* +0xD0  WET_NEVER_BIT: never engages */
+    uint8_t  unknown_0xD4[0x10];
+    uint32_t emitters[7];        /* +0xE4 */
+} HeatedObject;
+_Static_assert(offsetof(HeatedObject, life_interface) == 0xBC, "HeatedObject layout");
+_Static_assert(offsetof(HeatedObject, flags) == 0xC8, "HeatedObject layout");
+_Static_assert(offsetof(HeatedObject, more_flags) == 0xD0, "HeatedObject layout");
+_Static_assert(offsetof(HeatedObject, emitters) == 0xE4, "HeatedObject layout");
+typedef struct { uint8_t unknown_0x000[0x178]; float engages_above; uint8_t unknown_0x17C[0x12]; uint8_t engages; } HeatedClass;
+_Static_assert(offsetof(HeatedClass, engages_above) == 0x178, "HeatedClass layout");
+_Static_assert(offsetof(HeatedClass, engages) == 0x18E, "HeatedClass layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x74];
+    uint32_t event_goes_on;      /* +0x74  (event, 1) -> al */
+    uint8_t  unknown_0x78[0x58];
+    uint32_t went_under;         /* +0xD0  () */
+    uint32_t is_deep;            /* +0xD4  () */
+} HeatedMethods;
+_Static_assert(offsetof(HeatedMethods, event_goes_on) == 0x74, "HeatedMethods layout");
+_Static_assert(offsetof(HeatedMethods, is_deep) == 0xD4, "HeatedMethods layout");
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t is_out; } LifeInterface;                 /* +0x48  () -> al */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t step; } FollowerStepVtable;               /* +0x14  (dt) */
+typedef struct { uint8_t unknown_0x0000[0x3050]; uint32_t level; } WateredWorld;                /* +0x3050 */
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t water; } WateredScreen;                   /* +0x30 */
+typedef struct { uint8_t unknown_0x00[0x34]; float level; } WaterSurface;                       /* +0x34 */
+_Static_assert(offsetof(WateredWorld, level) == 0x3050, "WateredWorld layout");
+
+static const HeatedMethods *heated_methods(uint32_t object) { return GUEST(const HeatedMethods, GUEST_U32(object)); }
+
+static float water_level(void)
+{
+    const uint32_t screen = GUEST(const WateredWorld, GUEST_U32(GAME_WORLD_PLACE_VA))->level;
+    const uint32_t water = GUEST(const WateredScreen, GUEST_U32(screen))->water;
+    return water ? GUEST(const WaterSurface, water)->level : NO_WATER_LEVEL;
+}
+static float heated_height(uint32_t object_va)
+{
+    const uint32_t place = object_va + (uint32_t)offsetof(HeatedObject, place);
+    return GUEST(const Vec3, guest_thiscall(GUEST_U32(GUEST_U32(place)), place, 0, NULL))->z;
+}
+static bool heated_is_out(uint32_t object_va)
+{
+    const uint32_t life = object_va + (uint32_t)offsetof(HeatedObject, life_interface);
+    return (guest_thiscall(GUEST(const LifeInterface, GUEST_U32(life))->is_out, life, 0, NULL) & 0xFFu) != 0;
+}
+static void heated_tell_engaged(uint32_t object_va, uint32_t engaged)
+{
+    guest_thiscall(bodied_methods(object_va)->engaged_changed, object_va, 1, &engaged);
+}
+static void heated_event(uint32_t object_va, uint32_t name)
+{
+    const uint32_t event[ENGAGE_EVENT_ARGUMENTS] = { name, 0, 0, 0, 1, 0 };
+    guest_thiscall(bodied_methods(object_va)->event, object_va, ENGAGE_EVENT_ARGUMENTS, event);
+}
+static void heated_engagement_ends(uint32_t object_va)
+{
+    GUEST(HeatedObject, object_va)->flags &= ~(uint32_t)WET_ENGAGED;
+    heated_tell_engaged(object_va, 0);
+    heated_event(object_va, EVENT_LET_OFF);
+}
+
+static void follower_step(uint32_t object_va, uint32_t dt)
+{
+    const BodiedObject *object = GUEST(const BodiedObject, object_va);
+    if (!object->follower)
+        return;
+    guest_thiscall(GUEST(const FollowerStepVtable, GUEST_U32(object->follower))->step, object->follower, 1, &dt);
+    const BodyFollower *follower = GUEST(const BodyFollower, object->follower);
+    if (follower->finished && follower->holds <= 0)
+        guest_thiscall(FOLLOWER_DROP_VA, object_va, 0, NULL);
+}
+
+static void object_water_step(uint32_t object_va)
+{
+    HeatedObject *object = GUEST(HeatedObject, object_va);
+    const float level = water_level();
+
+    if (!(heated_height(object_va) < level)) {
+        object->flags &= ~(uint32_t)(WET_WENT_UNDER | WET_DEEP);
+    } else if (!(object->flags & WET_WENT_UNDER)) {
+        object->flags |= WET_WENT_UNDER;
+        if (object->flags & WET_ENGAGED) {
+            heated_engagement_ends(object_va);
+            heated_event(object_va, EVENT_PUT_OUT);
+        }
+        guest_thiscall(heated_methods(object_va)->went_under, object_va, 0, NULL);
+        object->heat = WET_SECONDS;
+    } else {
+        const float still = water_level();
+        if (object->heat != *GUEST(const float, GAME_FLOAT_0_VA)
+            && !(x87_sub((double)still, (double)*GUEST(const float, UNDER_DEPTH_VA)) > (double)heated_height(object_va))) {
+            object->flags &= ~(uint32_t)WET_DEEP;
+            return;
+        }
+        object->flags |= WET_DEEP;
+        guest_thiscall(heated_methods(object_va)->is_deep, object_va, 0, NULL);
+    }
+}
+
+static void object_heat_step(uint32_t object_va)
+{
+    HeatedObject *object = GUEST(HeatedObject, object_va);
+    if (heated_is_out(object_va)) {
+        if ((object->flags & WET_ENGAGED) && object->heat <= *GUEST(const float, GAME_FLOAT_0_VA))
+            heated_engagement_ends(object_va);
+        return;
+    }
+    if ((object->flags & WET_ENGAGED) || !(object->flags & WET_HEATED))
+        return;
+    const HeatedClass *kind = GUEST(const HeatedClass, object->object_class);
+    const double heat = x87_add((double)object->heat, (double)*GUEST(const float, HEAT_STEP_VA));
+    object->heat = (float)heat;
+    if (heat > (double)kind->engages_above && !(object->more_flags & WET_NEVER_BIT) && kind->engages
+        && !(object->flags & WET_WENT_UNDER)) {
+        object->flags |= WET_ENGAGED;
+        heated_tell_engaged(object_va, 1);
+        heated_event(object_va, EVENT_ENGAGED);
+    }
+}
+
+static void object_step(uint32_t object_va, float dt)
+{
+    static const uint32_t engaged_event[2] = { EVENT_ENGAGED, 1 };
+    HeatedObject *object = GUEST(HeatedObject, object_va);
+    const uint32_t dt_bits = shown_picture_bits(dt);
+
+    guest_thiscall(LIFE_TICK_VA, object_va, 1, &dt_bits);
+    follower_step(object_va, dt_bits);
+    object_water_step(object_va);
+    if ((object->flags & WET_ENGAGED)
+        && !(guest_thiscall(heated_methods(object_va)->event_goes_on, object_va, 2, engaged_event) & 0xFFu)
+        && (object->flags & WET_ENGAGED))
+        heated_engagement_ends(object_va);
+    object_heat_step(object_va);
+
+    const double left = x87_sub((double)object->heat, (double)dt);
+    object->heat = (float)left;
+    if (left < (double)*GUEST(const float, GAME_FLOAT_0_VA))
+        object->heat = 0.0f;
+    object->flags &= ~(uint32_t)WET_HEATED;
+    if (heated_is_out(object_va))
+        return;
+    guest_thiscall(EMITTERS_STEP_VA, object_va + (uint32_t)offsetof(HeatedObject, emitters), 1, &dt_bits);
+    guest_thiscall(MADE_OBJECTS_STEP_VA, object_va, 1, &dt_bits);
+}
+
+/* thiscall (seconds); ret 4; a local and three saved registers; no caller reads a result */
+void objects_glue_object_step(void)
+{
+    const uint32_t entry = g_esp;
+    const float dt = *GUEST(const float, entry + 4u);
+    g_esp = entry - 0x10u;
+    object_step(g_ecx, dt);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00106E30 (slot +0x44): make an object's parts anew from its class (0x00106C30), or else find the bone or the
+ * body its class names; work out its middle (0x001064E0); and how far the furthest corner of its model's box is
+ * from there:
+ *     reach = sqrt(max over the corners of |corner - (middle - position)|^2) */
+#define MADE_REMOVE_VA        0x00106AE0u    /* all three: thiscall () */
+#define MADE_MAKE_VA          0x00106C30u    /* -> 0 */
+#define MIDDLE_UPDATE_VA      0x001064E0u
+#define SETUP_FIND_VA         0x00106040u    /* thiscall (name, &bone, &body) -> al */
+#define BOX_CORNERS_VA        0x000D6BC0u    /* thiscall on an oriented box (Vec3[8]) */
+#define REACH_SUBTRACT_VA     0x000D4820u    /* registers: out, a; (b): out = a - b */
+#define REACH_LENGTH_SQ_VA    0x000D4EA0u    /* register: Vec3 *; ST0 */
+#define REACH_SQRT_VA         0x000D4160u    /* stdcall (float); ST0 */
+enum { BOX_CORNERS = 8 };
+typedef struct {
+    uint8_t  unknown_0x000[0x18];
+    uint32_t place;              /* +0x18  an interface: this is its vtable */
+    uint32_t object_class;       /* +0x1C  ReachingClass * */
+    uint8_t  unknown_0x020[8];
+    uint32_t model;              /* +0x28 */
+    uint8_t  unknown_0x02C[0xE8];
+    uint32_t bone, body;         /* +0x114  what the class names, or 0 */
+    Vec3     middle;             /* +0x11C */
+    float    reach;              /* +0x128 */
+} ReachingObject;
+_Static_assert(offsetof(ReachingObject, model) == 0x28, "ReachingObject layout");
+_Static_assert(offsetof(ReachingObject, bone) == 0x114, "ReachingObject layout");
+_Static_assert(offsetof(ReachingObject, reach) == 0x128, "ReachingObject layout");
+typedef struct { uint8_t unknown_0x00[0xA4]; uint32_t middle_name; } ReachingClass;             /* +0xA4 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t drawn; } ReachingNode;                    /* +0x18 */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t mesh; } ReachingDrawn;                    /* +0x14 */
+typedef struct { uint8_t unknown_0x00[0x54]; uint32_t box[1]; } ReachingMesh;                   /* +0x54 */
+_Static_assert(offsetof(ReachingClass, middle_name) == 0xA4, "ReachingClass layout");
+typedef struct { float furthest; Vec3 middle, to_corner, corner[BOX_CORNERS]; } ReachFrame;     /* the locals */
+_Static_assert(sizeof(ReachFrame) == 0x7C, "ReachFrame size");
+
+static void object_parts_make(uint32_t object_va)
+{
+    ReachingObject *object = GUEST(ReachingObject, object_va);
+    guest_thiscall(MADE_REMOVE_VA, object_va, 0, NULL);
+    if (!guest_thiscall(MADE_MAKE_VA, object_va, 0, NULL)) {
+        const uint32_t find[3] = { GUEST(const ReachingClass, object->object_class)->middle_name,
+                                   object_va + (uint32_t)offsetof(ReachingObject, bone),
+                                   object_va + (uint32_t)offsetof(ReachingObject, body) };
+        guest_thiscall(SETUP_FIND_VA, object_va, 3, find);
+    } else {
+        object->bone = 0;
+        object->body = 0;
+    }
+}
+
+static void object_reach_update(uint32_t object_va, uint32_t frame_va)
+{
+    ReachingObject *object = GUEST(ReachingObject, object_va);
+    ReachFrame *f = GUEST(ReachFrame, frame_va);
+    const uint32_t place = object_va + (uint32_t)offsetof(ReachingObject, place);
+    const uint32_t middle_va = frame_va + (uint32_t)offsetof(ReachFrame, middle);
+    const uint32_t to_corner_va = frame_va + (uint32_t)offsetof(ReachFrame, to_corner);
+    const uint32_t corners_va = frame_va + (uint32_t)offsetof(ReachFrame, corner);
+
+    object_parts_make(object_va);
+    guest_thiscall(MIDDLE_UPDATE_VA, object_va, 0, NULL);
+    const uint32_t drawn = GUEST(const ReachingNode, GUEST_U32(object->model))->drawn;
+    const uint32_t box = GUEST(const ReachingDrawn, drawn)->mesh + (uint32_t)offsetof(ReachingMesh, box);
+    guest_thiscall(BOX_CORNERS_VA, box, 1, &corners_va);
+    const Vec3 *at = GUEST(const Vec3, guest_thiscall(GUEST_U32(GUEST_U32(place)), place, 0, NULL));
+    f->furthest = 0.0f;
+    f->middle.x = (float)x87_sub(object->middle.x, at->x);
+    f->middle.y = (float)x87_sub(object->middle.y, at->y);
+    f->middle.z = (float)x87_sub(object->middle.z, at->z);
+    for (uint32_t i = 0; i < BOX_CORNERS; i++) {
+        guest_call(REACH_SUBTRACT_VA, to_corner_va, corners_va + i * (uint32_t)sizeof(Vec3), 1, &middle_va);
+        guest_thiscall(REACH_LENGTH_SQ_VA, to_corner_va, 0, NULL);
+        const double distance_sq = guest_pop_st0();
+        if ((double)f->furthest < distance_sq)
+            f->furthest = (float)distance_sq;
+    }
+    const uint32_t furthest = shown_picture_bits(f->furthest);
+    guest_thiscall(REACH_SQRT_VA, 0, 1, &furthest);
+    object->reach = (float)guest_pop_st0();
+}
+
+/* thiscall, no arguments; plain ret; 0x7C bytes of locals and three saved registers; no caller reads a result */
+void objects_glue_object_reach_update(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(ReachFrame);
+    g_esp = frame - 12u;
+    object_reach_update(g_ecx, frame);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00107240 (slot +0xB4): an object is destroyed: its health is 0, and, the first time, scripts are told
+ * "<its class's name>Destroyed" with how ("destroyed" when nothing is said) and the class's other records are
+ * posted. Unless it is under water its heat is then a random number from 1 to 10. */
+#define DESTROYED_HEALTH_SET_VA  0x000122F0u /* thiscall on the health (float) */
+#define DESTROYED_FORMAT_VA      0x000D5410u /* cdecl (to, size, format, string) */
+#define DESTROYED_FORMAT_TEXT_VA 0x00235814u /* "%sDestroyed" */
+#define DESTROYED_HOW_VA         0x002359B4u /* "destroyed" */
+#define DESTROYED_EVENTS_VA      0x0025AB58u
+#define DESTROYED_TELL_VA        0x00030390u /* thiscall on the events (event's name, how, object) */
+#define DESTROYED_RECORDS_VA     0x00106D40u /* thiscall () */
+#define DESTROYED_RANDOM_VA      0x00278A58u
+#define DESTROYED_IN_RANGE_VA    0x000D4300u /* thiscall on the generator (float[2]); ST0 */
+enum { DESTROYED_NAME_SIZE = 100 };
+typedef struct { float heat_range[2]; char event[DESTROYED_NAME_SIZE]; } DestroyedFrame;        /* the locals */
+_Static_assert(sizeof(DestroyedFrame) == 0x6C, "DestroyedFrame size");
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0xC0];
+    uint8_t  destroyed;          /* +0xC4 */
+    uint8_t  unknown_0xC5[3];
+    uint32_t flags;              /* +0xC8  WET_... */
+    float    heat;               /* +0xCC */
+    uint8_t  unknown_0xD0[8];
+    uint32_t health[2];          /* +0xD8 */
+} DestroyedObject;
+_Static_assert(offsetof(DestroyedObject, destroyed) == 0xC4, "DestroyedObject layout");
+_Static_assert(offsetof(DestroyedObject, health) == 0xD8, "DestroyedObject layout");
+typedef struct { uint8_t unknown_0x00[0x94]; uint32_t class_name; } DestroyedMethods;           /* +0x94  () -> string */
+_Static_assert(offsetof(DestroyedMethods, class_name) == 0x94, "DestroyedMethods layout");
+
+static void object_destroyed(uint32_t object_va, uint32_t how, uint32_t frame_va)
+{
+    static const uint32_t no_health = 0;
+    DestroyedObject *object = GUEST(DestroyedObject, object_va);
+    const uint32_t event = frame_va + (uint32_t)offsetof(DestroyedFrame, event);
+
+    guest_thiscall(DESTROYED_HEALTH_SET_VA, object_va + (uint32_t)offsetof(DestroyedObject, health), 1, &no_health);
+    if (object->destroyed)
+        return;
+    object->destroyed = 1;
+    const uint32_t name = guest_thiscall(GUEST(const DestroyedMethods, object->vtable)->class_name, object_va, 0, NULL);
+    const uint32_t format[4] = { event, DESTROYED_NAME_SIZE, DESTROYED_FORMAT_TEXT_VA, name };
+    guest_thiscall(DESTROYED_FORMAT_VA, 0, 4, format);
+    const uint32_t tell[3] = { event, how ? how : DESTROYED_HOW_VA, object_va };
+    guest_thiscall(DESTROYED_TELL_VA, GUEST_U32(DESTROYED_EVENTS_VA), 3, tell);
+    guest_thiscall(DESTROYED_RECORDS_VA, object_va, 0, NULL);
+    if (object->flags & WET_WENT_UNDER)
+        return;
+    GUEST(DestroyedFrame, frame_va)->heat_range[0] = 1.0f;
+    GUEST(DestroyedFrame, frame_va)->heat_range[1] = 10.0f;
+    guest_thiscall(DESTROYED_IN_RANGE_VA, DESTROYED_RANDOM_VA, 1, &frame_va);
+    object->heat = (float)guest_pop_st0();
+}
+
+/* thiscall (string, one that is not read); ret 8; 0x6C bytes of locals and two saved registers; the callers read no
+ * result */
+void objects_glue_object_destroyed(void)
+{
+    const uint32_t entry = g_esp, how = guest_arg(0), frame = entry - (uint32_t)sizeof(DestroyedFrame);
+    g_esp = frame - 8u;
+    object_destroyed(g_ecx, how, frame);
+    g_esp = entry;
+    guest_return(8);
+}
+
 /* ---- a character's clip sequence (+0x230 of a character), and the interface before it (+0x228)
  * through which it asks the character's present behaviour ---- */
 typedef struct {
@@ -11737,6 +12606,42 @@ void objects_glue_sorted_names_add(void)
     sorted_names_add(g_ecx, entry - 4u, entry - 8u);
     g_esp = entry;
     guest_return(0);
+}
+
+/* 0x0007F070: put a name on a character's list of names; when it is the first, his setting becomes the mask of
+ * the three it starts with, and the eased value goes to 0.3 (character_name_remove takes it back to 1). */
+#define NAME_ADD_VA  0x0007EF90u             /* registers (list, name): sorted_names_add */
+
+static void character_name_add(uint32_t character_va, uint32_t name)
+{
+    const union { float f; uint32_t bits; } lowered = { 0.3f };
+    const uint32_t set[2] = { lowered.bits, 1 };
+    NamedCharacter *c = GUEST(NamedCharacter, character_va);
+    if (!c->name_count) {
+        c->setting = (uint32_t)name_bit(k_first_setting[0]) | name_bit(k_first_setting[1]) | name_bit(k_first_setting[2]);
+        guest_thiscall(EASED_VALUE_SET_VA, character_va + (uint32_t)offsetof(NamedCharacter, eased), 2, set);
+    }
+    guest_call(NAME_ADD_VA, character_va + (uint32_t)offsetof(NamedCharacter, name_count), name, 0, NULL);
+}
+
+/* thiscall (name), ret 4, two saved registers; no caller reads a result */
+void objects_glue_character_name_add(void)
+{
+    const uint32_t entry = g_esp, name = guest_arg(0);
+    g_esp = entry - 8u;
+    character_name_add(g_ecx, name);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the eased value and the mask, the count, and the list as far as it goes with one more */
+int objects_writes_character_name_add(GuestRange *out, int max)
+{
+    const int32_t count = GUEST(const NamedCharacter, g_ecx)->name_count;
+    const int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(NamedCharacter, eased),
+                                  (uint32_t)(offsetof(NamedCharacter, unknown_0x420) - offsetof(NamedCharacter, eased)));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(NamedCharacter, name_count),
+                           (uint32_t)(count + 2) * (uint32_t)sizeof(uint32_t));
 }
 
 /* the count, and the list as far as it goes with one more */
@@ -14366,6 +15271,164 @@ void objects_glue_reused_object_start(void)
     guest_return(4);
 }
 
+/* 0x000AFA60 and 0x000AF7B0: construct the keeper of the level's own effects (the object at *0x00270900, with the view
+ * they are all turned to), and take down what it keeps. The places are the level's, by name and number ("leaf1",
+ * "leaf2", ...); an effect is made for each, waiting, and is put to use when the view comes near (reused_object_start). */
+#define LEVEL_PLACE_NEXT_VA    0x000AF860u   /* registers (name, its counter's address) -> the place, or 0: numbered_resource_next */
+#define LEVEL_PLACE_SIZE_VA    0x000AF6C0u   /* registers (place, where the point goes); (size out, usual size): place_and_size */
+#define EFFECT_ALLOC_VA        0x0006B6F0u   /* cdecl (bytes) -> the block, or 0 */
+#define LEAVES_CONSTRUCT_VA    0x000ADF80u   /* these: thiscall (point, size) and for two of them a kind; not readable yet */
+#define PAPERS_CONSTRUCT_VA    0x000AE9C0u
+#define SWARM_CONSTRUCT_VA     0x000AB610u   /* construct_2303cc */
+#define STALKS_CONSTRUCT_VA    0x000AD3F0u   /* construct_230490 */
+#define DUST_CONSTRUCT_VA      0x000ABEA0u
+#define PLACE_NAME_LEAF_VA     0x00230630u
+#define PLACE_NAME_GROUND_VA   0x00230624u   /* "leaf_ground" */
+#define PLACE_NAME_PAPER_VA    0x0023061Cu
+#define PLACE_NAME_INSECT_VA   0x00230610u   /* "butterfly" */
+#define PLACE_NAME_FLOWER_VA   0x00230608u
+#define PLACE_NAME_FOG_VA      0x00230604u
+#define PLACE_NAME_DUST_VA     0x002305FCu
+enum { NO_EFFECT_KIND = -1, EFFECT_MATERIALS = 5 };
+/* take and let go of the materials of the paper, the leaves, the flowers, the butterflies and the dust: no arguments */
+static const uint32_t k_effect_material_take[EFFECT_MATERIALS] = { 0x000AE980u, 0x000ADF50u, 0x000AD3C0u, 0x000AB5E0u, 0x000ABE70u };
+static const uint32_t k_effect_material_drop[EFFECT_MATERIALS] = { 0x000AE990u, 0x000ADF60u, 0x000AD3D0u, 0x000AB5F0u, 0x000ABE80u };
+typedef struct { float x, y, z; } EffectVec3;
+typedef struct {
+    uint32_t   place_name, construct, bytes;
+    int32_t    kind;             /* NO_EFFECT_KIND: the constructor takes none */
+    EffectVec3 usual;            /* the size of a place whose own is the plain one */
+} LevelEffect;
+static const LevelEffect k_level_effect[] = {
+    { PLACE_NAME_LEAF_VA,   LEAVES_CONSTRUCT_VA, 0x0B8, 0,              { 5.0f, 5.0f, 4.0f } },
+    { PLACE_NAME_GROUND_VA, LEAVES_CONSTRUCT_VA, 0x0B8, 1,              { 2.5f, 2.5f, 1.0f } },
+    { PLACE_NAME_PAPER_VA,  PAPERS_CONSTRUCT_VA, 0x098, NO_EFFECT_KIND, { 4.0f, 4.0f, 3.0f } },
+    { PLACE_NAME_INSECT_VA, SWARM_CONSTRUCT_VA,  0x054, NO_EFFECT_KIND, { 4.0f, 4.0f, 1.5f } },
+    { PLACE_NAME_FLOWER_VA, STALKS_CONSTRUCT_VA, 0x0A0, NO_EFFECT_KIND, { 2.0f, 2.0f, 1.0f } },
+    { PLACE_NAME_FOG_VA,    DUST_CONSTRUCT_VA,   0x130, 0,              { 10.0f, 10.0f, 2.0f } },
+};
+static const LevelEffect k_level_dust = { PLACE_NAME_DUST_VA, DUST_CONSTRUCT_VA, 0x130, 2, { 10000.0f, 10000.0f, 10.0f } };
+typedef struct {
+    uint32_t   waiting, in_use;  /* +0x00, +0x04  the first ReusedObject of each */
+    EffectVec3 axes[2];          /* +0x08 */
+    EffectVec3 axis_z;           /* +0x20  0, 1, 0 */
+    EffectVec3 point_0x2C;       /* +0x2C  not set here (EffectsView's eye) */
+    int32_t    in_use_count;     /* +0x38 */
+    EffectVec3 vector_0x3C;      /* +0x3C */
+    EffectVec3 vector_0x48;      /* +0x48  0, 1, 0 (EffectsView's direction) */
+    uint32_t   unknown_0x54;     /* +0x54 */
+    uint8_t    unknown_0x58[0x28];
+    uint8_t    flag_0x80;        /* +0x80 */
+} LevelEffects;
+_Static_assert(offsetof(LevelEffects, axis_z) == 0x20 && offsetof(LevelEffects, in_use_count) == 0x38, "LevelEffects layout");
+_Static_assert(offsetof(LevelEffects, vector_0x48) == 0x48 && offsetof(LevelEffects, unknown_0x54) == 0x54, "LevelEffects layout");
+_Static_assert(offsetof(LevelEffects, flag_0x80) == 0x80, "LevelEffects layout");
+typedef struct {                 /* the original's locals */
+    uint32_t   number;
+    EffectVec3 size, at, usual;
+} LevelEffectFrame;
+_Static_assert(sizeof(LevelEffectFrame) == 0x28, "LevelEffectFrame size");
+typedef struct { uint32_t destroy, unknown_0x04, stop; } LevelEffectVtable;              /* +0x00 (1: free it), +0x08 () */
+
+static uint32_t level_place_next(const LevelEffect *effect, uint32_t frame_va)
+{
+    return guest_call(LEVEL_PLACE_NEXT_VA, effect->place_name, frame_va, 0, NULL);
+}
+
+/* a new effect at a place becomes the first of the waiting ones. With no memory address 0 is taken for it (kept). */
+static void level_effect_make(LevelEffects *keeper, const LevelEffect *effect, uint32_t place, uint32_t frame_va)
+{
+    const uint32_t size_va = frame_va + (uint32_t)offsetof(LevelEffectFrame, size);
+    const uint32_t at_va = frame_va + (uint32_t)offsetof(LevelEffectFrame, at);
+    const uint32_t measure[2] = { size_va, frame_va + (uint32_t)offsetof(LevelEffectFrame, usual) };
+    const uint32_t construct[3] = { at_va, size_va, (uint32_t)effect->kind };
+    GUEST(LevelEffectFrame, frame_va)->usual = effect->usual;
+    guest_call(LEVEL_PLACE_SIZE_VA, place, at_va, 2, measure);
+    const uint32_t memory = guest_call(EFFECT_ALLOC_VA, 0, 0, 1, &effect->bytes);
+    const uint32_t made = memory ? guest_thiscall(effect->construct, memory, effect->kind == NO_EFFECT_KIND ? 2 : 3, construct) : 0;
+    GUEST(ReusedObject, made)->next = keeper->waiting;
+    GUEST(ReusedObject, made)->prev = 0;
+    if (keeper->waiting)
+        GUEST(ReusedObject, keeper->waiting)->prev = made;
+    keeper->waiting = made;
+}
+
+static void level_effects_make_all(LevelEffects *keeper, const LevelEffect *effect, uint32_t frame_va)
+{
+    GUEST(LevelEffectFrame, frame_va)->number = 1;
+    for (uint32_t place = level_place_next(effect, frame_va); place; place = level_place_next(effect, frame_va))
+        level_effect_make(keeper, effect, place, frame_va);
+}
+
+static void level_effects_construct(LevelEffects *keeper, uint32_t frame_va)
+{
+    static const EffectVec3 origin = { 0.0f, 0.0f, 0.0f }, middle = { 0.0f, 1.0f, 0.0f };
+    keeper->flag_0x80 = 0;
+    keeper->unknown_0x54 = 0;
+    for (int i = 0; i < EFFECT_MATERIALS; i++)
+        guest_call(k_effect_material_take[i], 0, 0, 0, NULL);
+    keeper->waiting = keeper->in_use = 0;
+    keeper->in_use_count = 0;
+    keeper->axes[0] = keeper->axes[1] = keeper->vector_0x3C = origin;
+    keeper->axis_z = keeper->vector_0x48 = middle;
+    for (unsigned i = 0; i < sizeof k_level_effect / sizeof k_level_effect[0]; i++)
+        level_effects_make_all(keeper, &k_level_effect[i], frame_va);
+    GUEST(LevelEffectFrame, frame_va)->number = 1;
+    const uint32_t dust = level_place_next(&k_level_dust, frame_va);     /* one is enough */
+    if (dust)
+        level_effect_make(keeper, &k_level_dust, dust, frame_va);
+}
+
+/* thiscall; plain ret; 0x28 bytes of locals and three saved registers; the keeper is the result. Any number of effects is
+ * made: objects_writes_decline. */
+void objects_glue_level_effects_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 0x34u;
+    level_effects_construct(GUEST(LevelEffects, self), entry - 0x28u);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+/* the one after it is read when the effect has been told */
+static void level_effects_stop(uint32_t first)
+{
+    for (uint32_t at = first; at; at = GUEST(const ReusedObject, at)->next)
+        guest_thiscall(GUEST(const LevelEffectVtable, GUEST_U32(at))->stop, at, 0, NULL);
+}
+
+/* and here before */
+static void level_effects_delete(uint32_t first)
+{
+    static const uint32_t with_memory = 1;
+    for (uint32_t at = first, next; at; at = next) {
+        next = GUEST(const ReusedObject, at)->next;
+        guest_thiscall(GUEST(const LevelEffectVtable, GUEST_U32(at))->destroy, at, 1, &with_memory);
+    }
+}
+
+/* The lists keep their first ones' addresses (kept): the keeper itself is freed next. */
+static void level_effects_take_down(const LevelEffects *keeper)
+{
+    level_effects_stop(keeper->in_use);
+    level_effects_stop(keeper->waiting);
+    for (int i = 0; i < EFFECT_MATERIALS; i++)
+        guest_call(k_effect_material_drop[i], 0, 0, 0, NULL);
+    level_effects_delete(keeper->in_use);
+    level_effects_delete(keeper->waiting);
+}
+
+/* thiscall; plain ret; two saved registers; its one caller reads no result: objects_writes_decline */
+void objects_glue_level_effects_take_down(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    level_effects_take_down(GUEST(const LevelEffects, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
 /* 0x0009D000, 0x000A2570, 0x000A2C90, 0x000A4F60: construct four classes of abilities on top of the handle-registered
  * object (0x00097F40, given the same four arguments), as 0x00099040 does. The second and the last are aimed with
  * something of the player's; that is attached here when the character is of the kind that has it. */
@@ -15586,6 +16649,186 @@ void objects_glue_part_group_take_apart(void)
     guest_return(0);
 }
 
+/* 0x0011B560: take a group back to how it starts, before it goes back to where groups are kept: no
+ * description, nothing scaled, moved or tinted, and each part, and what is in its list, told to start anew. */
+#define PART_GROUP_DESCRIBE_VA  0x0011AEC0u  /* thiscall (description, which shape: -1 the largest) */
+#define PART_GROUP_ORIGIN_VA    0x00278BECu  /* three floats the game sets up when it starts */
+#define PART_GROUP_SHAPE_ANY    0xFFFFFFFFu
+typedef struct {
+    uint8_t  unknown_0x000[0x18];
+    float    value_0x18;
+    uint8_t  unknown_0x01C[0x44];
+    float    colour[4];          /* +0x060 */
+    uint8_t  unknown_0x070[0x64];
+    Vec3     vector_0xD4;
+    uint8_t  unknown_0x0E0[0x1C];
+    Vec3     vector_0xFC;
+    uint32_t value_0x108;
+    uint32_t switches;           /* +0x10C  as PartGroup */
+    uint32_t flags;
+} PartGroupLook;
+_Static_assert(offsetof(PartGroupLook, colour) == 0x60, "PartGroupLook layout");
+_Static_assert(offsetof(PartGroupLook, vector_0xD4) == 0xD4, "PartGroupLook layout");
+_Static_assert(offsetof(PartGroupLook, vector_0xFC) == 0xFC, "PartGroupLook layout");
+_Static_assert(offsetof(PartGroupLook, switches) == offsetof(PartGroup, switches), "PartGroupLook layout");
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t start_anew; } StartsAnewVtable;            /* +0x0C () */
+_Static_assert(offsetof(StartsAnewVtable, start_anew) == 0x0C, "StartsAnewVtable layout");
+
+static void object_start_anew(uint32_t object)
+{
+    guest_thiscall(GUEST(const StartsAnewVtable, GUEST_U32(object))->start_anew, object, 0, NULL);
+}
+
+static void part_group_start_anew(uint32_t group_va)
+{
+    static const uint32_t nothing[2] = { 0, PART_GROUP_SHAPE_ANY };
+    const PartGroup *group = GUEST(const PartGroup, group_va);
+    PartGroupLook *look = GUEST(PartGroupLook, group_va);
+    guest_thiscall(PART_GROUP_DESCRIBE_VA, group_va, 2, nothing);
+    look->vector_0xD4 = look->vector_0xFC = *GUEST(const Vec3, PART_GROUP_ORIGIN_VA);
+    for (int i = 0; i < 4; i++)
+        look->colour[i] = 1.0f;
+    look->value_0x18 = 1.0f;
+    look->value_0x108 = 0;
+    look->flags = GROUP_PLACED_FLAGS;
+    for (int32_t i = 0; i < group->part_count; i++) {
+        object_start_anew(part_group_part(group, i));
+        ObjectList *list = GUEST(ObjectList, part_group_part(group, i));
+        for (list->cursor = list->head; list->cursor; list->cursor = GUEST(const ObjectNode, list->cursor)->next) {
+            const uint32_t object = GUEST(const ObjectNode, list->cursor)->object;
+            if (object)
+                object_start_anew(object);
+        }
+    }
+}
+
+/* thiscall, no arguments; plain ret; two saved registers, a third once there are parts; no caller reads a
+ * result. The parts' own methods write what they write: objects_writes_decline, and for the next. */
+void objects_glue_part_group_start_anew(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    part_group_start_anew(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0011BE30: give an effect a group of parts (or take it away). A new group gets all the effect was told
+ * while it had none, and what it was told of a skip is used up; one that goes leaves its switches behind. */
+#define PART_GROUP_SHAPE_SET_VA 0x0011B010u  /* thiscall (description, shape) */
+#define PART_GROUP_SWITCH_VA    0x0011AC20u  /* thiscall (switches, on) */
+#define PART_GROUP_MOVE_VA      0x0011AA00u  /* thiscall (position) */
+#define PART_GROUP_SPHERE_VA    0x0011A9A0u  /* thiscall (centre and radius) */
+#define PART_GROUP_TINT_VA      0x0011AAA0u  /* thiscall (four floats) */
+#define PART_GROUP_SKIP_VA      0x0011AD80u  /* thiscall (two words) */
+#define PART_GROUP_RADIUS_VA    0x00236720u  /* 1.0f */
+#define GROUP_SWITCHES_LEFT     0x3FFFFFF8u  /* what the effect takes over from the group */
+enum { GROUP_SHAPE_GIVEN = -1, GROUP_SHAPE_LARGEST = -2, SWITCH_LOW_ONE = 1 };
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint8_t  shape[0x3C];        /* +0x1C  an oriented box, as the group keeps it */
+    float    tint[4];            /* +0x58 */
+    Vec3     position;           /* +0x68 */
+    Vec3     vector_0x74;
+    float    colour[4];          /* +0x80 */
+    Vec3     vector_0x90;
+    uint32_t description;        /* +0x9C */
+    uint32_t group;              /* +0xA0 */
+    uint8_t  unknown_0xA4[8];
+    uint32_t switches;           /* +0xAC */
+    uint32_t unknown_0xB0;
+    int32_t  which_shape;        /* +0xB4 */
+    int32_t  skip;               /* +0xB8 */
+    uint32_t skip_word;          /* +0xBC */
+} EffectWithGroup;
+_Static_assert(offsetof(EffectWithGroup, tint) == 0x58, "EffectWithGroup layout");
+_Static_assert(offsetof(EffectWithGroup, description) == offsetof(HeldObject, value_0x9C), "EffectWithGroup layout");
+_Static_assert(offsetof(EffectWithGroup, group) == offsetof(HeldObject, part_va), "EffectWithGroup layout");
+_Static_assert(offsetof(EffectWithGroup, switches) == 0xAC, "EffectWithGroup layout");
+_Static_assert(offsetof(EffectWithGroup, which_shape) == offsetof(HeldObject, value_0xB4), "EffectWithGroup layout");
+_Static_assert(offsetof(EffectWithGroup, skip_word) == 0xBC, "EffectWithGroup layout");
+typedef struct { Vec3 centre; float radius; } GroupSphere;
+
+static uint32_t switches_taken_over(uint32_t own, const PartGroup *group)
+{
+    return own ^ ((group->switches ^ own) & GROUP_SWITCHES_LEFT);
+}
+
+static void group_switch_call(uint32_t group_va, uint32_t switches, uint32_t on)
+{
+    const uint32_t args[2] = { switches, on };
+    guest_thiscall(PART_GROUP_SWITCH_VA, group_va, 2, args);
+}
+
+static void effect_group_shape(const EffectWithGroup *effect, uint32_t effect_va, uint32_t group_va)
+{
+    const uint32_t shape = effect_va + (uint32_t)offsetof(EffectWithGroup, shape);
+    uint32_t args[2] = { effect->description, 0 };
+    if (effect->which_shape == GROUP_SHAPE_GIVEN) {
+        args[1] = shape;
+        guest_thiscall(PART_GROUP_SHAPE_SET_VA, group_va, 2, args);
+    } else {
+        args[1] = effect->which_shape == GROUP_SHAPE_LARGEST ? PART_GROUP_SHAPE_ANY : (uint32_t)effect->which_shape;
+        guest_thiscall(PART_GROUP_DESCRIBE_VA, group_va, 2, args);
+    }
+}
+
+static void effect_group_given(uint32_t effect_va, uint32_t group_va, uint32_t sphere_va)
+{
+    EffectWithGroup *effect = GUEST(EffectWithGroup, effect_va);
+    PartGroupLook *look = GUEST(PartGroupLook, group_va);
+    const uint32_t position = effect_va + (uint32_t)offsetof(EffectWithGroup, position);
+    const uint32_t tint = effect_va + (uint32_t)offsetof(EffectWithGroup, tint);
+
+    group_switch_call(group_va, SWITCH_30, (effect->switches >> 30) & 1u);
+    group_switch_call(group_va, SWITCH_31, effect->switches >> 31);
+    group_switch_call(group_va, effect->switches & SWITCHES_LOW, 1);
+    effect_group_shape(effect, effect_va, group_va);
+    memcpy(look->colour, effect->colour, sizeof look->colour);
+    look->vector_0xFC = effect->vector_0x90;
+    guest_thiscall(PART_GROUP_MOVE_VA, group_va, 1, &position);
+    *GUEST(GroupSphere, sphere_va) =
+        (GroupSphere){ *GUEST(const Vec3, PART_GROUP_ORIGIN_VA), *GUEST(const float, PART_GROUP_RADIUS_VA) };
+    guest_thiscall(PART_GROUP_SPHERE_VA, group_va, 1, &sphere_va);
+    guest_thiscall(PART_GROUP_TINT_VA, group_va, 1, &tint);
+    look->vector_0xD4 = effect->vector_0x74;
+    effect->switches = switches_taken_over(effect->switches, GUEST(const PartGroup, group_va));
+    if (effect->skip > 0) {
+        const uint32_t args[2] = { (uint32_t)effect->skip, effect->skip_word };
+        guest_thiscall(PART_GROUP_SKIP_VA, group_va, 2, args);
+        effect->group = group_va;
+        effect->skip = 0;
+        effect->skip_word = 1;
+        return;
+    }
+    effect->group = group_va;
+}
+
+static void effect_group_set(uint32_t effect_va, uint32_t group_va, uint32_t sphere_va)
+{
+    EffectWithGroup *effect = GUEST(EffectWithGroup, effect_va);
+    if (group_va) {
+        effect_group_given(effect_va, group_va, sphere_va);
+        return;
+    }
+    if (effect->group) {
+        if ((effect->switches & SWITCHES_LOW) == SWITCH_LOW_ONE)
+            effect->switches |= SWITCH_31;
+        effect->switches = switches_taken_over(effect->switches, GUEST(const PartGroup, effect->group));
+    }
+    effect->group = 0;
+}
+
+/* thiscall, (group); ret 4; the sphere at entry - 0x10 and two saved registers; no caller reads a result */
+void objects_glue_effect_group_set(void)
+{
+    const uint32_t entry = g_esp, group = guest_arg(0);
+    g_esp = entry - 0x18u;
+    effect_group_set(g_ecx, group, entry - 0x10u);
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* 0x0011D2C0: destroy a part: its links go back to their pool, what it owns is deleted, the places of its
  * particles go back too, then the links once more, which finds none. */
 #define PART_BASE_CLASS_VA      0x00236B94u
@@ -15935,6 +17178,324 @@ void objects_glue_mode_keeper_forget_asked(void)     /* thiscall, a tail jump; n
 {
     mode_keeper_forget_asked(g_ecx);
     guest_return(0);
+}
+
+/* ---- Which music plays. The keeper has a row for each mode (Silent, Default, Stealth, Engaged; mode_name
+ * above) and one more mode, Overridden, for a cue a script asks for. */
+#define MUSIC_MANAGER_VA      0x0024B87Cu    /* -> the sound manager */
+#define MUSIC_FADE_VA         0x000CFE90u    /* thiscall on a voice: (target, seconds, flag): retarget */
+#define MUSIC_ALL_FADE_VA     0x000D3C30u    /* thiscall on the manager: (seconds) */
+#define MUSIC_START_VA        0x00113E60u    /* thiscall (cue, fade, seconds, start) */
+#define MUSIC_LONGER_FADE_VA  0x00113EC0u    /* thiscall on a row (another): ST0: max_4_8 */
+#define MUSIC_AUDIBLE_VA      0x00236220u    /* 1e-6f */
+#define MUSIC_HALF_VA         0x00225C3Cu    /* 0.5f */
+#define MUSIC_NO_SECONDS      0xBF800000u    /* -1.0f */
+enum { MUSIC_SILENT = 0, MUSIC_OVERRIDDEN = 4 };
+typedef struct {
+    uint32_t cue;
+    float    fade_in, fade_out;  /* +0x04 */
+    float    least;              /* +0x0C  seconds before the next change, as far as is known */
+    uint32_t seconds, start;     /* +0x10  handed on with the cue */
+} MusicRow;
+_Static_assert(sizeof(MusicRow) == 0x18, "MusicRow size");
+typedef struct {
+    uint32_t mode, before;
+    MusicRow rows[5];            /* +0x08  the last one's `least` goes with an overriding cue */
+    uint32_t asked_cue;          /* +0x80 */
+    float    asked_fade;         /* +0x84 */
+    uint8_t  unknown_0x88[0x10];
+    uint8_t  asked_byte;         /* +0x98 */
+    uint8_t  unknown_0x99[7];
+    float    least[2];           /* +0xA0 */
+    float    fade;               /* +0xA8  of the last start */
+} MusicKeeper;
+_Static_assert(offsetof(MusicKeeper, asked_cue) == offsetof(ModeKeeper, asked_mode), "MusicKeeper layout");
+_Static_assert(offsetof(MusicKeeper, rows[4].least) == 0x74, "MusicKeeper layout");
+_Static_assert(offsetof(MusicKeeper, asked_byte) == 0x98, "MusicKeeper layout");
+_Static_assert(offsetof(MusicKeeper, fade) == 0xA8, "MusicKeeper layout");
+typedef struct { uint32_t unknown_0x00, voice; } MusicPlace;
+typedef struct {
+    uint8_t    unknown_0x000[0x9E9];
+    uint8_t    current;          /* +0x9E9  its lowest bit says which of the two plays */
+    uint8_t    unknown_0x9EA[2];
+    MusicPlace places[2];        /* +0x9EC */
+} MusicManager;
+_Static_assert(offsetof(MusicManager, places) == 0x9EC, "MusicManager layout");
+typedef struct { uint8_t unknown_0x00[0x20]; float level; } MusicVoice;                      /* +0x20 */
+_Static_assert(offsetof(MusicVoice, level) == 0x20, "MusicVoice layout");
+
+static void music_start(uint32_t keeper_va, uint32_t cue, float fade, uint32_t seconds, uint32_t start)
+{
+    const uint32_t args[4] = { cue, shown_picture_bits(fade), seconds, start };
+    guest_thiscall(MUSIC_START_VA, keeper_va, 4, args);
+}
+
+/* 0x00114160: a cue takes the music over until it is let go. */
+static void music_override(uint32_t keeper_va, uint32_t cue, float fade, uint8_t byte)
+{
+    MusicKeeper *keeper = GUEST(MusicKeeper, keeper_va);
+    keeper->asked_fade = fade;
+    keeper->asked_cue = cue;
+    keeper->asked_byte = byte;
+    if (keeper->mode == MUSIC_OVERRIDDEN)
+        return;
+    keeper->before = keeper->mode;
+    keeper->mode = MUSIC_OVERRIDDEN;
+    music_start(keeper_va, cue, fade, MUSIC_NO_SECONDS, 0);
+    keeper->least[0] = keeper->least[1] = x87_float_copy(keeper->rows[MUSIC_OVERRIDDEN].least);
+}
+
+/* thiscall, (cue, fade, byte); ret 0xC; one saved register; no caller reads a result. A voice is started:
+ * objects_writes_decline, and for the next. */
+void objects_glue_music_override(void)
+{
+    const uint32_t entry = g_esp, cue = guest_arg(0);
+    const float fade = *GUEST(const float, entry + 8u);
+    const uint8_t byte = (uint8_t)guest_arg(2);
+    g_esp = entry - 4u;
+    music_override(g_ecx, cue, fade, byte);
+    g_esp = entry;
+    guest_return(12);
+}
+
+/* 0x00113FF0: change the music's mode. Going back to the mode before while its music still sounds only makes
+ * the fade that runs shorter by half, and the mode stays as it is: the next step asks again. The fade is the
+ * shorter of the old music's end and the new one's start, or the longer when the mode falls. */
+static bool music_turn_back(MusicKeeper *keeper, uint32_t mode, uint32_t *fade_slot)
+{
+    if (keeper->before != mode || mode == MUSIC_OVERRIDDEN)
+        return false;
+    const MusicManager *manager = GUEST(const MusicManager, GUEST_U32(MUSIC_MANAGER_VA));
+    const uint32_t voice = manager->places[manager->current & 1u].voice;
+    if (!voice || !(GUEST(const MusicVoice, voice)->level > *GUEST(const float, MUSIC_AUDIBLE_VA)))
+        return false;
+    const float half = *GUEST(const float, MUSIC_HALF_VA);
+    const float fade = (float)x87_mul(keeper->fade, half);
+    const uint32_t args[3] = { 0, shown_picture_bits(fade), 1 };
+    *fade_slot = args[1];
+    keeper->fade = fade;
+    guest_thiscall(MUSIC_FADE_VA, voice, 3, args);
+    keeper->least[1] = (float)x87_mul(keeper->fade, *GUEST(const float, MUSIC_HALF_VA));
+    return true;
+}
+
+/* `slots`: the two arguments' own places, where the original keeps its fades. The second is read for its byte
+ * after the first has been written over. */
+static void music_mode_set(uint32_t keeper_va, uint32_t mode, uint32_t *slots)
+{
+    MusicKeeper *keeper = GUEST(MusicKeeper, keeper_va);
+    const uint32_t old_mode = keeper->mode;
+    if (mode == old_mode || music_turn_back(keeper, mode, &slots[1]))
+        return;
+    const uint32_t rows_va = keeper_va + (uint32_t)offsetof(MusicKeeper, rows);
+    const uint32_t row_va = rows_va + mode * (uint32_t)sizeof(MusicRow);
+    const MusicRow *row = GUEST(const MusicRow, row_va);
+    const bool at_once = (slots[1] & 0xFFu) != 0;
+    keeper->before = old_mode;
+    keeper->mode = mode;
+    if (mode == MUSIC_OVERRIDDEN) {
+        const float fade = at_once ? 0.0f : keeper->asked_fade;
+        slots[1] = shown_picture_bits(fade);
+        music_start(keeper_va, keeper->asked_cue, fade, MUSIC_NO_SECONDS, 0);
+    } else if (mode == MUSIC_SILENT) {
+        const uint32_t seconds = shown_picture_bits(row->fade_out);
+        guest_thiscall(MUSIC_ALL_FADE_VA, GUEST_U32(MUSIC_MANAGER_VA), 1, &seconds);
+    } else {
+        const uint32_t old_row_va = rows_va + old_mode * (uint32_t)sizeof(MusicRow);
+        const float fade_out = GUEST(const MusicRow, old_row_va)->fade_out, fade_in = row->fade_in;
+        const uint32_t seconds = row->seconds, start = row->start;
+        float fade = fade_in > fade_out ? fade_out : fade_in;
+        slots[0] = shown_picture_bits(fade_in);
+        if ((int32_t)old_mode > (int32_t)mode) {
+            guest_thiscall(MUSIC_LONGER_FADE_VA, old_row_va, 1, &row_va);
+            fade = (float)guest_pop_st0();
+        }
+        if (at_once)
+            fade = 0.0f;
+        slots[1] = shown_picture_bits(fade);
+        music_start(keeper_va, row->cue, fade, seconds, start);
+    }
+    keeper->least[0] = keeper->least[1] = x87_float_copy(row->least);
+}
+
+/* thiscall, (mode, byte: at once); ret 8; two locals and three saved registers (two in the way back); its
+ * caller reads no result */
+void objects_glue_music_mode_set(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    music_mode_set(g_ecx, guest_arg(0), GUEST(uint32_t, entry + 4u));
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* ---- A script's timers: slot objects (0x00236A00, LuaReferenceHolder above) that hold a Lua function and
+ * are timed states too (timing.c). ---- */
+
+/* 0x0011C320: start the timer for a function. The timer it has already, or one that is done, or a new one;
+ * a new one is told so and put on the list, if it is not on it. Then it is given what goes with the
+ * function's call, armed when there is a time to wait, and told to start. */
+#define SCRIPT_TIMERS_VA            0x002867F0u  /* -> what has the list */
+#define SCRIPT_TIMER_FIND_VA        0x0011C2A0u  /* the function's index in ecx */
+#define SCRIPT_TIMER_KEEP_VA        0x00139530u  /* thiscall on the state: (index) -> reference */
+#define SCRIPT_TIMER_ALLOC_VA       0x0006B6F0u  /* cdecl (bytes) */
+#define SCRIPT_TIMER_BASE_VA        0x00111620u  /* thiscall () */
+#define SCRIPT_TIMER_SET_VA         0x0011C130u  /* thiscall (index) */
+#define SCRIPT_TIMER_MESSAGE_VA     0x00111440u  /* thiscall (kind) */
+#define SCRIPT_TIMER_MESSAGE_CLASS  0x00229C38u
+#define SCRIPT_TIMER_NOT_LONG_VA    0x00225C20u  /* 0.0f */
+#define SCRIPT_TIMER_ADDED          0x0657F7CAu
+#define SCRIPT_TIMER_START          0x6BFC080Fu
+enum { SCRIPT_TIMER_IDLE = 0, SCRIPT_TIMER_ARMED = 1, SCRIPT_TIMER_DONE = 2, SCRIPT_TIMER_NO_FUNCTION = -2 };
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x0C];
+    uint32_t state;              /* +0x10 */
+    int32_t  function;           /* +0x14  reference */
+    uint32_t elapsed;            /* +0x18  floats, as bits */
+    uint32_t previous;           /* +0x1C */
+    uint32_t duration;           /* +0x20 */
+    uint8_t  restart;            /* +0x24 */
+    uint8_t  unknown_0x25[3];
+    uint32_t values[4];          /* +0x28 */
+} ScriptTimer;
+_Static_assert(offsetof(ScriptTimer, function) == offsetof(LuaReferenceHolder, reference), "ScriptTimer layout");
+_Static_assert(offsetof(ScriptTimer, values) == 0x28, "ScriptTimer layout");
+_Static_assert(sizeof(ScriptTimer) == 0x38, "ScriptTimer size");
+typedef struct { uint8_t unknown_0x00[8]; uint32_t message; } ScriptTimerClass;                 /* +0x08 (message) */
+_Static_assert(offsetof(ScriptTimerClass, message) == 8, "ScriptTimerClass layout");
+typedef struct { uint32_t next, prev, timer; } ScriptTimerNode;
+typedef struct {
+    uint32_t next, prev, unknown_0x08;
+    int32_t  count;              /* +0x0C */
+    uint32_t unknown_0x10[4];
+    uint32_t spare;              /* +0x20  ScriptTimerNode * */
+    int32_t  taken;              /* +0x24 */
+} ScriptTimerList;
+_Static_assert(offsetof(ScriptTimerList, spare) == 0x20, "ScriptTimerList layout");
+typedef struct { uint8_t unknown_0x00[0x10]; ScriptTimerList list; } ScriptTimers;              /* +0x10 */
+typedef struct { uint32_t vtable, kind, value; } ScriptTimerMessage;                            /* the first has no value */
+
+static uint32_t script_timers_list_va(void)
+{
+    return GUEST_U32(SCRIPT_TIMERS_VA) + (uint32_t)offsetof(ScriptTimers, list);
+}
+
+static uint32_t script_timer_done(uint32_t list_va)
+{
+    for (uint32_t node = GUEST_U32(list_va); node != list_va; node = GUEST(const ScriptTimerNode, node)->next) {
+        const uint32_t timer = GUEST(const ScriptTimerNode, node)->timer;
+        if (GUEST(const ScriptTimer, timer)->state == SCRIPT_TIMER_DONE)
+            return timer;
+    }
+    return 0;
+}
+
+/* as 0x0011C130 does for a new one */
+static void script_timer_use_again(uint32_t timer_va, uint32_t index)
+{
+    ScriptTimer *timer = GUEST(ScriptTimer, timer_va);
+    const uint32_t lua = GUEST(const WorldWithLua, world_va())->lua, before = (uint32_t)timer->function;
+    guest_thiscall(LUA_UNREF_CHECKED_VA, lua, 1, &before);
+    timer->function = (int32_t)guest_thiscall(SCRIPT_TIMER_KEEP_VA, lua, 1, &index);
+    timer->state = SCRIPT_TIMER_IDLE;
+    timer->elapsed = 0;
+    memset(timer->values, 0, sizeof timer->values);
+    if (timer->function < 0)
+        timer->state = SCRIPT_TIMER_DONE;
+}
+
+/* the block is not tested before the message (kept) */
+static uint32_t script_timer_new(uint32_t index)
+{
+    static const uint32_t bytes = sizeof(ScriptTimer);
+    const uint32_t timer_va = guest_thiscall(SCRIPT_TIMER_ALLOC_VA, 0, 1, &bytes);
+    if (!timer_va)
+        return 0;
+    guest_thiscall(SCRIPT_TIMER_BASE_VA, timer_va, 0, NULL);
+    GUEST(ScriptTimer, timer_va)->vtable = CLASS_236A00_VA;
+    GUEST(ScriptTimer, timer_va)->function = SCRIPT_TIMER_NO_FUNCTION;
+    guest_thiscall(SCRIPT_TIMER_SET_VA, timer_va, 1, &index);
+    return timer_va;
+}
+
+static void script_timer_message_make(uint32_t message_va, uint32_t kind)
+{
+    guest_thiscall(SCRIPT_TIMER_MESSAGE_VA, message_va, 1, &kind);
+    GUEST(ScriptTimerMessage, message_va)->vtable = SCRIPT_TIMER_MESSAGE_CLASS;
+}
+
+static void script_timer_tell(uint32_t timer_va, uint32_t message_va)
+{
+    guest_thiscall(GUEST(const ScriptTimerClass, GUEST_U32(timer_va))->message, timer_va, 1, &message_va);
+}
+
+static void script_timer_enlist(uint32_t timer_va)
+{
+    const uint32_t list_va = script_timers_list_va();
+    ScriptTimerList *list = GUEST(ScriptTimerList, list_va);
+    for (uint32_t node = list->next; node != list_va; node = GUEST(const ScriptTimerNode, node)->next)
+        if (GUEST(const ScriptTimerNode, node)->timer == timer_va)
+            return;
+    const uint32_t node_va = list->spare, last = list->prev;
+    ScriptTimerNode *node = GUEST(ScriptTimerNode, node_va);
+    list->count++;
+    list->spare = node->next;
+    *node = (ScriptTimerNode){ list_va, last, timer_va };
+    list->prev = node_va;
+    GUEST(ScriptTimerNode, last)->next = node_va;
+    list->taken++;
+}
+
+static uint32_t script_timer_for(uint32_t index, uint32_t object, uint32_t message_va)
+{
+    const uint32_t list_va = script_timers_list_va();
+    /* the original has the object in edx, with dl cleared; the search does not read it */
+    uint32_t timer = guest_call(SCRIPT_TIMER_FIND_VA, index, object & ~0xFFu, 0, NULL);
+    if (timer)
+        return timer;
+    timer = script_timer_done(list_va);
+    if (timer) {
+        script_timer_use_again(timer, index);
+        return timer;
+    }
+    timer = script_timer_new(index);
+    script_timer_message_make(message_va, SCRIPT_TIMER_ADDED);
+    script_timer_tell(timer, message_va);
+    script_timer_enlist(timer);
+    return timer;
+}
+
+static void script_timer_start(uint32_t index, uint32_t object, float seconds, const uint32_t *values,
+                               uint32_t added_va, uint32_t start_va)
+{
+    const uint32_t timer_va = script_timer_for(index, object, added_va);
+    ScriptTimer *timer = GUEST(ScriptTimer, timer_va);
+    timer->values[0] = object;
+    memcpy(&timer->values[1], values, 3u * sizeof *values);
+    if (seconds > *GUEST(const float, SCRIPT_TIMER_NOT_LONG_VA)) {
+        timer->state = SCRIPT_TIMER_ARMED;
+        timer->previous = timer->elapsed;
+        timer->duration = shown_picture_bits(seconds);
+        timer->restart = 0;
+    }
+    script_timer_message_make(start_va, SCRIPT_TIMER_START);
+    GUEST(ScriptTimerMessage, start_va)->value = 0;
+    script_timer_tell(timer_va, start_va);
+}
+
+/* registers (index, object), (seconds, three values); ret 0x10; six locals and four saved registers; its
+ * caller, a native, sets eax itself. The timer may be new, and is told to start:
+ * objects_writes_decline. */
+void objects_glue_script_timer_start(void)
+{
+    const uint32_t entry = g_esp;
+    const float seconds = *GUEST(const float, entry + 4u);
+    const uint32_t values[3] = { guest_arg(1), guest_arg(2), guest_arg(3) };
+    g_esp = entry - 0x28u;
+    script_timer_start(g_ecx, g_edx, seconds, values, entry - 0x14u, entry - 0x0Cu);
+    g_esp = entry;
+    guest_return(16);
 }
 
 /* ---------------------------------------------------------------- */
@@ -18322,6 +19883,58 @@ void objects_glue_player_stagger(void)
     guest_return(4);
 }
 
+/* 0x00080F00: slot +0x12C of the same class: does this hit do nothing to him? Not the kind that makes no stagger;
+ * nor, while his mover is busy, one from the way he looks (0x00097EB0, from the point his abilities keep); nor any
+ * during some of his moves, or while the second mover is in use. In the two running and standing staggers what he
+ * holds has the say. */
+#define HIT_COMES_FROM_VA      0x00097EB0u   /* thiscall on the hit (a point by value); al */
+#define HELD_HAS_MARK_VA       0x00080E10u   /* thiscall on the character; al: held_record_byte_0x10 */
+enum { MOVE_UNTOUCHED_16 = 0x16, MOVE_UNTOUCHED_17 = 0x17, MOVE_UNTOUCHED_1F = 0x1F, MOVE_UNTOUCHED_20 = 0x20,
+       MOVE_UNTOUCHED_FB = 0xFB, MOVE_UNTOUCHED_FC = 0xFC };
+typedef struct { uint8_t unknown_0x000[0x144]; float point[3]; } AbilityPoint;            /* +0x144 */
+_Static_assert(offsetof(AbilityPoint, point) == 0x144, "AbilityPoint layout");
+
+static bool hit_comes_from_point(uint32_t hit, const float point[3])
+{
+    const float copied[3] = { x87_float_copy(point[0]), x87_float_copy(point[1]), point[2] };
+    uint32_t words[3];
+    memcpy(words, copied, sizeof words);
+    return (uint8_t)guest_thiscall(HIT_COMES_FROM_VA, hit, 3, words) != 0;
+}
+
+static bool player_is_untouched(uint32_t player_va, uint32_t hit)
+{
+    const PlayerCharacter *player = GUEST(const PlayerCharacter, player_va);
+    if (GUEST_U32(GUEST(const StaggerHit, hit)->source) == HIT_THAT_DOES_NOT_STAGGER)
+        return true;
+    const uint32_t move = GUEST(const PlayerMover, player->mover)->move;
+    if (*GUEST(const uint8_t, STAGGER_ASKS_FIRST_VA)
+        && (player_says(MOVER_BUSY_VA, player_va) || player_says(MOVER_CLIP_FLAG_VA, player_va)))
+        return hit_comes_from_point(hit, GUEST(const AbilityPoint, player->abilities)->point);
+    switch (move) {
+    case MOVE_STAGGER_RUN:
+    case MOVE_STAGGER_STAND:
+        return !player_says(HELD_HAS_MARK_VA, player_va);
+    case MOVE_UNTOUCHED_20: case MOVE_UNTOUCHED_1F: case MOVE_UNTOUCHED_17: case MOVE_UNTOUCHED_16:
+    case MOVE_UNTOUCHED_FB: case MOVE_UNTOUCHED_FC:
+        return true;
+    default:
+        return GUEST(const SecondMover, player->second_mover)->in_use != 0;
+    }
+}
+
+/* thiscall (hit); ret 4; three saved registers under a vec3; al (the slot's one caller, 0x0009ECF0, reads no more).
+ * The mover's part may be of several classes: objects_writes_decline. */
+void objects_glue_player_is_untouched(void)
+{
+    const uint32_t entry = g_esp, hit = guest_arg(0);
+    g_esp = entry - 0x18u;
+    const bool untouched = player_is_untouched(g_ecx, hit);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (untouched ? 1u : 0u);
+    guest_return(4);
+}
+
 /* 0x00080770: slot +0x1C0 of the same class: may he act on this object now (0x00081C40 has the last word)? Not
  * while the time at +0x358 runs, for two kinds of object; the time at +0x350 has the effect BFBB622 started, and
  * with it running an object with something at its +0x2C is refused, as it is to him disguised. His mover must
@@ -19292,6 +20905,124 @@ void objects_glue_saves_step(void)
     guest_return(0);
 }
 
+/* 0x00089C80 and 0x00089F00: slots +0x04 and +0x0C of the same class: see what is in each of the three places for a
+ * saved game, reading only its header; and read one of them whole. */
+#define FILE_SIZE_VA             0x000B1673u /* XDK: (file, 0) */
+#define SAVE_BLOCK_READ_VA       0x00089B80u /* thiscall (file, to, bytes): signed_block_read; al */
+#define TEXT_FORMAT_VA           0x000D5410u /* cdecl (to, room, format, ...) */
+#define SAVE_FILE_NAME_TEXT_VA   0x00265C50u /* where the file's name is made: char[0x40] */
+#define SAVE_FILE_FORMAT_VA      0x0022EB80u /* "%03d-%03d.bin" */
+#define FILE_READ_ACCESS         0x80000000u
+enum { SLOT_NO_GAME = 1, SLOT_GOOD_GAME = 2, SLOT_BAD_GAME = 3 };
+enum { FILE_OPEN_EXISTING = 3, SAVE_FILE_NAME_ROOM = 0x40, SAVE_FILE_FIRST_NUMBER = 4 };
+enum { SAVE_FILE_BYTES = SAVE_HEADER_BYTES + SIGNATURE_BYTES + SAVE_DATA_BYTES + SIGNATURE_BYTES };
+_Static_assert(SAVE_FILE_BYTES == 0x2264, "the saved game's file size");
+typedef struct { uint32_t path, header; } SaveReadRoom;    /* the original's locals: 0x100 bytes, three words */
+
+/* the game's directory on the disk, which goes in the path; false when there is none */
+static bool save_directory_find(uint32_t saves_va, uint32_t slot, uint32_t path_va)
+{
+    const uint32_t name = script_ask(SAVE_DIRECTORY_NAME_VA, saves_va, slot);
+    const uint32_t directory[6] = { SAVE_ROOT_VA, name, FILE_OPEN_EXISTING, 0, path_va, SAVE_PATH_BYTES };
+    return guest_call(SAVED_GAME_CREATE_VA, 0, 0, 6, directory) == 0;
+}
+
+/* NO_FILE when it cannot be opened */
+static uint32_t save_file_open(uint32_t slot, uint32_t path_va)
+{
+    const uint32_t name[5] = { SAVE_FILE_NAME_TEXT_VA, SAVE_FILE_NAME_ROOM, SAVE_FILE_FORMAT_VA, SAVE_FILE_FIRST_NUMBER, slot };
+    guest_call(TEXT_FORMAT_VA, 0, 0, 5, name);
+    guest_call(TEXT_APPEND_VA, path_va, SAVE_FILE_NAME_TEXT_VA, 0, NULL);
+    const uint32_t open[7] = { path_va, FILE_READ_ACCESS, 0, 0, FILE_OPEN_EXISTING, FILE_ATTRIBUTE_PLAIN, 0 };
+    return guest_call(FILE_CREATE_VA, 0, 0, 7, open);
+}
+
+static bool save_part_read(uint32_t saves_va, uint32_t file, uint32_t to, uint32_t bytes)
+{
+    const uint32_t arguments[3] = { file, to, bytes };
+    return (guest_thiscall(SAVE_BLOCK_READ_VA, saves_va, 3, arguments) & 0xFFu) != 0;
+}
+
+/* a file of the right size whose header carries its signature */
+static bool save_header_read(uint32_t saves_va, uint32_t file, uint32_t header_va)
+{
+    const uint32_t size[2] = { file, 0 };
+    if (guest_call(FILE_SIZE_VA, 0, 0, 2, size) != SAVE_FILE_BYTES)
+        return false;
+    memset(GUEST(uint8_t, header_va), 0, SAVE_HEADER_BYTES);
+    return save_part_read(saves_va, file, header_va, SAVE_HEADER_BYTES);
+}
+
+static void save_slot_read(uint32_t saves_va, uint32_t number, SaveSlot *slot, SaveReadRoom room)
+{
+    if (!save_directory_find(saves_va, number, room.path)) {
+        slot->state = SLOT_NO_GAME;
+        return;
+    }
+    slot->state = SLOT_BAD_GAME;
+    const uint32_t file = save_file_open(number, room.path);
+    if (file == NO_FILE)
+        return;
+    if (save_header_read(saves_va, file, room.header)) {
+        memcpy(slot->header, GUEST(const uint32_t, room.header), sizeof slot->header);
+        slot->state = SLOT_GOOD_GAME;
+    }
+    guest_call(FILE_CLOSE_VA, 0, 0, 1, &file);
+}
+
+static void save_slots_read(uint32_t saves_va, uint32_t slots_va, SaveReadRoom room)
+{
+    for (uint32_t i = 0; i < SAVE_SLOTS; i++)
+        save_slot_read(saves_va, i, &GUEST(SaveSlot, slots_va)[i], room);
+    GUEST(SavesObject, saves_va)->state = SAVE_STATE_4;
+}
+
+/* `block`: a SavedGameFile, its slot already in it. The header is given to it only when the rest is good too. */
+static SaveState save_game_read(uint32_t saves_va, uint32_t block, SaveReadRoom room)
+{
+    SavedGameFile *game = GUEST(SavedGameFile, block);
+    SaveState after = LOAD_SAY_FAILED;
+    if (!save_directory_find(saves_va, game->slot, room.path))
+        return after;
+    const uint32_t file = save_file_open(game->slot, room.path);
+    if (file == NO_FILE)
+        return after;
+    if (save_header_read(saves_va, file, room.header)
+        && save_part_read(saves_va, file, block + (uint32_t)offsetof(SavedGameFile, data), SAVE_DATA_BYTES)) {
+        memcpy(game->header, GUEST(const uint32_t, room.header), sizeof game->header);
+        after = LOAD_SAY_LOADED;
+    }
+    guest_call(FILE_CLOSE_VA, 0, 0, 1, &file);
+    return after;
+}
+
+static void save_block_read(uint32_t saves_va, uint32_t block, SaveReadRoom room)
+{
+    const SaveState after = save_game_read(saves_va, block, room);
+    GUEST(SavesObject, saves_va)->state = after;
+}
+
+/* thiscall (three SaveSlots); ret 4; a path, a header and a word, then four saved registers; the slot's one caller
+ * (0x00089890) reads no result. The XDK reads files: objects_writes_decline */
+void objects_glue_save_slots_read(void)
+{
+    const uint32_t entry = g_esp, slots = guest_arg(0);
+    g_esp = entry - 0x120u;
+    save_slots_read(g_ecx, slots, (SaveReadRoom){ entry - 0x100u, entry - 0x10Cu });
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* thiscall (the block); ret 4; the same without the word; its one caller is 0x000897E0, which reads no result */
+void objects_glue_save_block_read(void)
+{
+    const uint32_t entry = g_esp, block = guest_arg(0);
+    g_esp = entry - 0x11Cu;
+    save_block_read(g_ecx, block, (SaveReadRoom){ entry - 0x100u, entry - 0x10Cu });
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* 0x00085410: have the same object go over to its second character, who comes to a place: that of the
  * active spot when there is one, else the first character's own. Unless told to do it at once, and if the
  * first is in one of three states, it goes through the state 700549BE; otherwise he is put there now and
@@ -19619,6 +21350,29 @@ void objects_glue_effect_parts_set_flags(void)
     effect_parts_set_flags(GUEST(SteppedEffect, g_ecx), mask, on);
     g_esp = entry;
     guest_return(8);
+}
+
+/* 0x0011CEA0: hand one word to every part of an effect: 0 empties what the part holds. */
+#define EFFECT_PART_HAND_VA 0x0011F310u          /* thiscall (word) */
+
+static void effect_parts_hand(SteppedEffect *effect, uint32_t word)
+{
+    for (effect->walking = effect->parts; effect->walking; effect->walking = GUEST(const EffectPart, effect->walking)->next) {
+        const uint32_t object = GUEST(const EffectPart, effect->walking)->object;
+        if (object)
+            guest_thiscall(EFFECT_PART_HAND_VA, object, 1, &word);
+    }
+}
+
+/* thiscall (word), ret 4; two saved registers; its caller (0x0011B530) reads no result.
+ * objects_writes_decline, as for effect_parts_set_flags. */
+void objects_glue_effect_parts_hand(void)
+{
+    const uint32_t entry = g_esp, word = guest_arg(0);
+    g_esp = entry - 8u;
+    effect_parts_hand(GUEST(SteppedEffect, g_ecx), word);
+    g_esp = entry;
+    guest_return(4);
 }
 
 /* ---- characters: what their classes add to the common step ---- */

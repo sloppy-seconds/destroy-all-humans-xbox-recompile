@@ -15,6 +15,7 @@
  */
 #include "readable.h"
 #include "types/animation.h"
+#include "types/camera.h"
 #include "types/anim.h"   /* tick_time, SECONDS_PER_TICK_VA */
 
 #include <stdbool.h>
@@ -1845,6 +1846,33 @@ int animation_writes_driven_track_set_position(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(DrivenTrack, position), sizeof(float));
 }
 
+/* 0x0010F850: step every track of a list. */
+#define TRACK_STEP_VA 0x0010F6D0u            /* thiscall (seconds) */
+typedef struct {
+    uint8_t  unknown_0x00[0x28];
+    uint32_t flags;              /* +0x28  as DrivenTrack */
+    float    position;
+} SteppedTrack;
+_Static_assert(sizeof(SteppedTrack) == 0x30, "SteppedTrack size");
+typedef struct { int32_t count; uint32_t room, tracks; } TrackVector;                      /* +0x08  SteppedTrack * */
+
+static void track_vector_step(const TrackVector *vector, uint32_t seconds)
+{
+    for (int32_t i = 0; i < vector->count; i++)
+        guest_thiscall(TRACK_STEP_VA, vector->tracks + (uint32_t)i * (uint32_t)sizeof(SteppedTrack), 1, &seconds);
+}
+
+/* thiscall, (seconds); ret 4; four saved registers (two before the first test); its caller reads no result.
+ * A track that ends lets go of its clips: animation_writes_decline. */
+void animation_glue_track_vector_step(void)
+{
+    const uint32_t entry = g_esp, seconds = guest_arg(0);
+    g_esp = entry - 16u;
+    track_vector_step(GUEST(const TrackVector, g_ecx), seconds);
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* ---- 0x000CF670: a clip that starts out of the pose a body is in ----
  * Two keys for each kind of track: the pose now at time 0, and where the new clip will be when
  * the blend ends, so that the body can go from the one to the other while the clip runs. */
@@ -2263,4 +2291,533 @@ int animation_writes_channel_world_speed(GuestRange *out, int max)
     if (clip && GUEST(const RootedClip, clip)->root.count && !GUEST(const HeadedClip, clip)->keeps_heading)
         return -1;
     return add_write_range(out, max, 0, guest_arg(0), sizeof(SpeedCopy));
+}
+
+/* ---- 0x000CC410 (from 0x000CC780): make the clip that leads from what a channel shows now into a new one ----
+ *
+ * As much room as the new clip has tracks, then for each bone track and each named curve the skin knows a short track from
+ * the present value to the clip's (0x000CF670, 0x000CF0F0). Materials that are the body's own go back to what they are at
+ * rest at once. */
+#define BLEND_TRACKS_DELETE_VA   0x00011D50u /* thiscall (1: the block too, 2: an array); not readable yet */
+#define BLEND_TRACKS_ALLOCATE_VA 0x000CC060u /* thiscall (count): track_entries_allocate (arrays.c) */
+#define BLEND_TRACKS_MAKE_VA     0x000CF670u /* thiscall (pose, pose at rest, clip's track, time, seconds) */
+#define BLEND_CURVE_MAKE_VA      0x000CF0F0u /* the same for a curve */
+#define BLEND_SKIN_KIND_VA       0x000CE640u /* thiscall (key): the skin's kind, or -1 */
+#define BLEND_BONE_FIND_VA       0x000E17E0u /* thiscall (key): the bone's index in the low half, or -1 */
+#define BLEND_FRAME_SET_VA       0x000E5FF0u /* thiscall (0, handle) */
+#define BLEND_UV_BUILD_VA        0x000E5970u /* thiscall () */
+#define BLEND_HEAP_ALLOC_VA      0x0006B6F0u /* cdecl (bytes) */
+#define BLEND_HEAP_FREE_VA       0x0006B710u /* cdecl (block) */
+#define MATERIAL_IS_OWN          0x00200000u
+enum { DELETE_BLOCK = 1, DELETE_ARRAY = 2 };
+typedef struct { uint32_t key; KeyTrack track; } BlendCurveTrack;
+typedef struct { int32_t count; BlendCurveTrack curve[]; } BlendCurveBlock;        /* a list's address is that of curve[0] */
+typedef struct { float value, unknown_0x04; } BlendCurveTarget;
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t start;              /* +0x0C  seconds (float), handed on as it is */
+    uint8_t  unknown_0x10[0x0C];
+    uint32_t tracks;             /* +0x1C  TrackEntry[] */
+    int32_t  track_count;        /* +0x20 */
+    uint8_t  unknown_0x24[8];
+    uint32_t curves;             /* +0x2C  BlendCurveTrack[] */
+    int32_t  curve_count;        /* +0x30 */
+    uint8_t  unknown_0x34[0x14];
+    uint32_t seconds;            /* +0x48  how long the blend takes (float) */
+} BlendingChannel;
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t offset[2], scale[2], angle;             /* +0x08  of the texture; floats, all copied as they are */
+    uint8_t  unknown_0x1C[0x34];
+    uint32_t colours[7];         /* +0x50 */
+    uint32_t frame;              /* +0x6C  a texture's handle */
+    uint8_t  unknown_0x70[0x0C];
+    uint32_t flags;              /* +0x7C */
+} BlendMaterial;
+typedef struct { uint32_t unknown_0x00, key; } KeyedSkin;                                  /* +0x04 */
+typedef struct { uint8_t unknown_0x00[0x3004]; uint32_t rest[1]; } SkinsAtRest;            /* +0x3004  SkinTables *[], by kind */
+/* The original keeps its counters in the slots of its arguments. */
+typedef struct { uint32_t clip, channel, seconds; } BlendArguments;
+_Static_assert(sizeof(BlendCurveTrack) == 0x0C && offsetof(BlendCurveBlock, curve) == 4, "BlendCurveTrack layout");
+_Static_assert(offsetof(BlendingChannel, tracks) == 0x1C && offsetof(BlendingChannel, curves) == 0x2C, "BlendingChannel layout");
+_Static_assert(offsetof(BlendingChannel, seconds) == 0x48, "BlendingChannel layout");
+_Static_assert(offsetof(BlendMaterial, colours) == 0x50 && offsetof(BlendMaterial, frame) == 0x6C, "BlendMaterial layout");
+_Static_assert(offsetof(BlendMaterial, flags) == 0x7C, "BlendMaterial layout");
+_Static_assert(offsetof(SkinsAtRest, rest) == 0x3004, "SkinsAtRest layout");
+
+static void blend_tracks_room(uint32_t channel_va, uint32_t count)
+{
+    static const uint32_t k_all = DELETE_BLOCK | DELETE_ARRAY;
+    BlendingChannel *channel = GUEST(BlendingChannel, channel_va);
+    if ((int32_t)count == channel->track_count)
+        return;
+    if (channel->tracks)
+        guest_thiscall(BLEND_TRACKS_DELETE_VA, channel->tracks, 1, &k_all);
+    channel->tracks = 0;
+    channel->track_count = 0;
+    guest_thiscall(BLEND_TRACKS_ALLOCATE_VA, channel_va + (uint32_t)offsetof(BlendingChannel, tracks), 1, &count);
+}
+
+/* the curves' keys last to first, then the block they are in */
+static void blend_curves_free(uint32_t curves_va, BlendArguments *slots)
+{
+    const uint32_t block_va = curves_va - (uint32_t)offsetof(BlendCurveBlock, curve);
+    BlendCurveBlock *block = GUEST(BlendCurveBlock, block_va);
+    const int32_t count = block->count;
+    for (int32_t i = count - 1; i >= 0; i--) {
+        const uint32_t keys = block->curve[i].track.keys_va;
+        if (keys)
+            guest_call(BLEND_HEAP_FREE_VA, 0, 0, 1, &keys);
+        block->curve[i].track.keys_va = 0;
+        block->curve[i].track.count = 0;
+        slots->clip = (uint32_t)i;
+    }
+    slots->channel = block_va;
+    guest_call(BLEND_HEAP_FREE_VA, 0, 0, 1, &block_va);
+}
+
+static void blend_curves_room(BlendingChannel *channel, int32_t count, BlendArguments *slots)
+{
+    if (count == channel->curve_count)
+        return;
+    if (channel->curves)
+        blend_curves_free(channel->curves, slots);
+    const uint32_t bytes = (uint32_t)count * (uint32_t)sizeof(BlendCurveTrack) + (uint32_t)sizeof(BlendCurveBlock);
+    channel->curves = 0;
+    channel->curve_count = 0;
+    const uint32_t block_va = guest_call(BLEND_HEAP_ALLOC_VA, 0, 0, 1, &bytes);
+    if (block_va) {
+        BlendCurveBlock *block = GUEST(BlendCurveBlock, block_va);
+        block->count = count;
+        for (int32_t i = 0; i < count; i++)
+            block->curve[i].track = (KeyTrack){ 0, 0 };
+    }
+    channel->curves = block_va ? block_va + (uint32_t)offsetof(BlendCurveBlock, curve) : 0;
+    channel->curve_count = count;
+}
+
+static void blend_bone_make(const Animator *animator, const AnimClip *clip, const SkinTables *rest, const BlendingChannel *channel,
+                            int32_t i, uint32_t seconds)
+{
+    const uint32_t at = (uint32_t)i * (uint32_t)sizeof(TrackEntry), key = GUEST(const TrackEntry, clip->tracks + at)->bone_key;
+    const int32_t bone = (int16_t)guest_thiscall(BLEND_BONE_FIND_VA, animator->skin, 1, &key);
+    GUEST(TrackEntry, channel->tracks + at)->bone_key = GUEST(const TrackEntry, clip->tracks + at)->bone_key;
+    const SkinTables *skin = GUEST(const SkinTables, animator->skin);
+    if (bone < 0 || bone >= skin->bone_count)
+        return;
+    const uint32_t pose = (uint32_t)bone * (uint32_t)sizeof(BoneRecord);
+    const uint32_t make[5] = { skin->bones + pose, rest->bones + pose, clip->tracks + at, channel->start, seconds };
+    guest_thiscall(BLEND_TRACKS_MAKE_VA, channel->tracks + at, 5, make);
+}
+
+static void blend_curve_target_make(const Animator *animator, const AnimClip *clip, const SkinTables *rest,
+                                    const BlendingChannel *channel, int32_t i, uint32_t seconds)
+{
+    const uint32_t at = (uint32_t)i * (uint32_t)sizeof(BlendCurveTrack);
+    const uint32_t key = GUEST(const BlendCurveTrack, clip->curve_tracks + at)->key;
+    const int32_t target = (int16_t)guest_thiscall(CURVE_TARGET_INDEX_VA, animator->skin, 1, &key);
+    GUEST(BlendCurveTrack, channel->curves + at)->key = GUEST(const BlendCurveTrack, clip->curve_tracks + at)->key;
+    const SkinTables *skin = GUEST(const SkinTables, animator->skin);
+    if (target < 0 || target >= skin->curve_target_count)
+        return;
+    const uint32_t value = (uint32_t)target * (uint32_t)sizeof(BlendCurveTarget);
+    const uint32_t make[5] = { skin->curve_targets + value, rest->curve_targets + value, clip->curve_tracks + at, channel->start, seconds };
+    guest_thiscall(BLEND_CURVE_MAKE_VA, channel->curves + at, 5, make);
+}
+
+static void own_material_rest(uint32_t material_va, const BlendMaterial *rest)
+{
+    BlendMaterial *material = GUEST(BlendMaterial, material_va);
+    if (!(material->flags & MATERIAL_IS_OWN))
+        return;
+    memcpy(material->colours, rest->colours, sizeof material->colours);
+    const uint32_t frame[2] = { 0, rest->frame };
+    guest_thiscall(BLEND_FRAME_SET_VA, material_va, 2, frame);
+    memcpy(material->scale, rest->scale, sizeof material->scale);
+    memcpy(material->offset, rest->offset, sizeof material->offset);
+    material->angle = rest->angle;
+    guest_thiscall(BLEND_UV_BUILD_VA, material_va, 0, NULL);
+}
+
+static void channel_blend_make(const Animator *animator, uint32_t clip_va, uint32_t channel_va, uint32_t seconds, BlendArguments *slots)
+{
+    const AnimClip *clip = GUEST(const AnimClip, clip_va);
+    BlendingChannel *channel = GUEST(BlendingChannel, channel_va);
+    const uint32_t kind = guest_thiscall(BLEND_SKIN_KIND_VA, GUEST_U32(COLLECT_SINK_PTR_VA), 1, &GUEST(const KeyedSkin, animator->skin)->key);
+    const SkinTables *rest = GUEST(const SkinTables, GUEST(const SkinsAtRest, GUEST_U32(COLLECT_SINK_PTR_VA))->rest[(int32_t)kind]);
+
+    const int32_t tracks = clip->track_count;
+    blend_tracks_room(channel_va, (uint32_t)tracks);
+    for (int32_t i = 0; i < tracks; i++)
+        blend_bone_make(animator, clip, rest, channel, i, seconds);
+
+    const int32_t materials = GUEST(const SkinTables, animator->skin)->material_count;
+    slots->channel = (uint32_t)materials;
+    for (int32_t i = 0; i < materials; i++) {
+        const uint32_t acquire[2] = { (uint32_t)i, 0 };
+        const uint32_t material = guest_thiscall(MATERIAL_ACQUIRE_VA, animator->skin, 2, acquire);
+        own_material_rest(material, GUEST(const BlendMaterial, GUEST(const uint32_t, rest->materials)[i]));
+    }
+
+    const int32_t curves = clip->curve_track_count;
+    blend_curves_room(channel, curves, slots);
+    for (int32_t i = 0; i < curves; i++) {
+        blend_curve_target_make(animator, clip, rest, channel, i, seconds);
+        slots->clip = (uint32_t)(curves - 1 - i);
+    }
+    channel->seconds = seconds;
+}
+
+/* thiscall (clip, channel, seconds); ret 12; three words of locals and four saved registers; no result read. Any number of
+ * blocks: animation_writes_decline. */
+void animation_glue_channel_blend_make(void)
+{
+    const uint32_t entry = g_esp, clip = guest_arg(0), channel = guest_arg(1), seconds = guest_arg(2);
+    g_esp = entry - 0x1Cu;
+    channel_blend_make(GUEST(const Animator, g_ecx), clip, channel, seconds, GUEST(BlendArguments, entry + 4u));
+    g_esp = entry;
+    guest_return(12);
+}
+
+
+/* ---------------------------------------------------------------- the events in an object's clips */
+
+/* 0x00108B90: what the animator calls for an event of a clip that plays on an object (0x00108EA0 sets it as the
+ * callback, with the object). The event's kind says what it does:
+ *  - nodes of the object are shown or hidden: the one the event names, or all with a key;
+ *  - a message is put off for the object: the start or the end of an effect, a plain one, or a switch;
+ *  - a sound cue is played, or a voice taken and a cue played from it.
+ * Messages come from an arena; without room for the message itself an effect's is written at address 0 (kept). */
+#define CLIP_EVENT_NODE_SHOW     0x55B18329u  /* our names, but for Hide */
+#define CLIP_EVENT_NODE_HIDE     0x2769C38Au  /* "Hide" */
+#define CLIP_EVENT_KEY_SHOW      0x1AC01C35u
+#define CLIP_EVENT_KEY_HIDE      0x4851B47Fu
+#define CLIP_EVENT_EFFECT        0xCEE59BD2u
+#define CLIP_EVENT_EFFECT_ENDS   0x6273E4D4u
+#define CLIP_EVENT_EFFECT_OTHER  0x82A742DCu
+#define CLIP_EVENT_PLAIN         0x96AE7AC4u
+#define CLIP_EVENT_SWITCH        0xCC643636u
+#define CLIP_EVENT_VOICE_STOP    0xC7B09AFFu
+#define CLIP_EVENT_VOICE_CUE     0xE75AA71Fu
+#define CLIP_EVENT_CUE           0xD890A634u
+#define CLIP_NAME_END            0xB2C53B91u  /* "End" */
+#define CLIP_NAME_OFF            0x3C7B7E9Bu  /* "Off" */
+#define CLIP_NAME_DISABLE        0x80FFE965u  /* "Disable" */
+
+#define CLIP_WORLD_VA            0x00286768u
+#define CLIP_MESSAGE_ALLOC_VA    0x00111470u  /* both: bytes in ecx -> the block, or 0 */
+#define CLIP_REFERENCE_ALLOC_VA  0x001114D0u
+#define CLIP_REFERENCE_MAKE_VA   0x001114A0u  /* thiscall (for whom, message) -> this */
+#define CLIP_MESSAGE_POST_VA     0x000C7E80u  /* thiscall on the world (reference): does nothing in this build */
+#define CLIP_PLAIN_MAKE_VA       0x00107790u  /* thiscall (name) -> this */
+#define CLIP_SWITCH_MAKE_VA      0x001077B0u  /* thiscall (on, name) -> this */
+#define CLIP_MESSAGE_MAKE_VA     0x00111440u  /* thiscall (kind) -> this */
+#define CLIP_CUE_PLAY_VA         0x00108960u  /* thiscall on the object (cue, level) */
+#define CLIP_VOICE_CUE_VA        0x001089F0u  /* thiscall on the object (voice, cue) */
+#define CLIP_VOICE_STOP_VA       0x000CFCE0u  /* thiscall on the voice: flags_46_update */
+#define CLIP_EFFECT_VTABLE       0x00229C38u
+#define CLIP_LEVEL_FULL          0x3F800000u  /* 1.0f */
+enum { CLIP_NODE_HIDDEN = 0x20 };
+
+typedef struct {
+    uint32_t kind;               /* +0x00  CLIP_EVENT_... */
+    uint32_t name;               /* +0x04 */
+    uint32_t words[3];           /* +0x08 */
+    uint32_t word_0x14;
+    uint8_t  unknown_0x18[4];
+    uint32_t node;               /* +0x1C  ClipEventNode * */
+    uint8_t  unknown_0x20[4];
+    int16_t  half_0x24;
+    int16_t  half_0x26;          /* +0x26  anything here: no sound */
+    uint32_t word_0x28;
+} ClipEvent;
+_Static_assert(offsetof(ClipEvent, node) == 0x1C, "ClipEvent layout");
+_Static_assert(offsetof(ClipEvent, half_0x26) == 0x26, "ClipEvent layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t subject;            /* +0x0C  for whom its messages are */
+    uint8_t  unknown_0x10[8];
+    int32_t  nodes;              /* +0x18 */
+    uint32_t unknown_0x1C;
+    uint32_t node;               /* +0x20  ClipEventNode *[nodes] */
+} ClipEventObject;
+_Static_assert(offsetof(ClipEventObject, nodes) == 0x18, "ClipEventObject layout");
+_Static_assert(offsetof(ClipEventObject, node) == 0x20, "ClipEventObject layout");
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t drawn; uint8_t unknown_0x1C[0x10]; uint32_t flags; } ClipEventNode;
+_Static_assert(offsetof(ClipEventNode, flags) == 0x2C, "ClipEventNode layout");
+typedef struct { uint32_t unknown_0x00, key; } ClipEventDrawn;
+typedef struct {
+    uint32_t vtable;
+    uint32_t base_0x04;
+    uint32_t event;              /* +0x08  the event's kind */
+    int32_t  half_0x24;          /* +0x0C */
+    uint32_t name;               /* +0x10 */
+    uint32_t word_0x28, word_0x14;
+    int32_t  half_0x26;          /* +0x1C */
+    uint32_t words[3];           /* +0x20 */
+    uint32_t object;             /* +0x2C */
+    uint32_t node;               /* +0x30 */
+} ClipEffectMessage;
+_Static_assert(sizeof(ClipEffectMessage) == 0x34, "ClipEffectMessage size");
+typedef struct { uint8_t unknown_0x0000[0x3050]; uint32_t screen; } ClipWorld;                  /* +0x3050 */
+typedef struct { uint8_t unknown_0x00[0x6C]; uint32_t voice[1]; uint32_t voice_sound; } ClipScreen;    /* +0x6C, +0x70 */
+_Static_assert(offsetof(ClipWorld, screen) == 0x3050, "ClipWorld layout");
+_Static_assert(offsetof(ClipScreen, voice_sound) == 0x70, "ClipScreen layout");
+enum { CLIP_REFERENCE_BYTES = 0x0C, CLIP_PLAIN_BYTES = 0x0C, CLIP_SWITCH_BYTES = 0x10 };
+
+static uint32_t clip_event_alloc(uint32_t alloc_va, uint32_t bytes) { return guest_thiscall(alloc_va, bytes, 0, NULL); }
+
+static void clip_message_post(uint32_t subject, uint32_t message)
+{
+    const uint32_t make[2] = { subject, message };
+    uint32_t reference = clip_event_alloc(CLIP_REFERENCE_ALLOC_VA, CLIP_REFERENCE_BYTES);
+    if (reference)
+        reference = guest_thiscall(CLIP_REFERENCE_MAKE_VA, reference, 2, make);
+    guest_thiscall(CLIP_MESSAGE_POST_VA, GUEST_U32(CLIP_WORLD_VA), 1, &reference);
+}
+
+static void clip_event_nodes_switch(const ClipEvent *event, const ClipEventObject *object)
+{
+    const uint32_t key = event->name;
+    for (int32_t i = 0; i < object->nodes; i++) {
+        ClipEventNode *node = GUEST(ClipEventNode, GUEST(const uint32_t, object->node)[i]);
+        if (GUEST(const ClipEventDrawn, node->drawn)->key != key)
+            continue;
+        if (event->kind == CLIP_EVENT_KEY_SHOW)
+            node->flags &= ~(uint32_t)CLIP_NODE_HIDDEN;
+        else
+            node->flags |= CLIP_NODE_HIDDEN;
+    }
+}
+
+static void clip_event_effect(const ClipEvent *event, uint32_t object_va, uint32_t name)
+{
+    static const uint32_t kind = CLIP_EVENT_EFFECT;
+    const uint32_t subject = object_va ? GUEST(const ClipEventObject, object_va)->subject : 0;
+    if (!subject)
+        return;
+    const uint32_t message_va = clip_event_alloc(CLIP_MESSAGE_ALLOC_VA, sizeof(ClipEffectMessage));
+    ClipEffectMessage *message = GUEST(ClipEffectMessage, message_va);
+    if (message_va) {
+        guest_thiscall(CLIP_MESSAGE_MAKE_VA, message_va, 1, &kind);
+        message->vtable = CLIP_EFFECT_VTABLE;
+    }
+    message->event = event->kind;
+    message->half_0x24 = event->half_0x24;
+    message->name = name;
+    message->word_0x28 = event->word_0x28;
+    message->word_0x14 = event->word_0x14;
+    message->half_0x26 = event->half_0x26;
+    for (int i = 0; i < 3; i++)
+        message->words[i] = event->words[i];
+    message->object = object_va;
+    message->node = event->node;
+    clip_message_post(subject, message_va);
+}
+
+static void clip_event_plain(const ClipEvent *event, uint32_t object_va)
+{
+    const uint32_t subject = object_va ? GUEST(const ClipEventObject, object_va)->subject : 0, name = event->name;
+    if (!subject)
+        return;
+    uint32_t message = clip_event_alloc(CLIP_MESSAGE_ALLOC_VA, CLIP_PLAIN_BYTES);
+    if (message)
+        message = guest_thiscall(CLIP_PLAIN_MAKE_VA, message, 1, &name);
+    clip_message_post(subject, message);
+}
+
+/* `event_va` too: the yes or no is handed over as a word whose other bytes are the event's address (kept) */
+static void clip_event_switch(uint32_t event_va, uint32_t object_va)
+{
+    const ClipEvent *event = GUEST(const ClipEvent, event_va);
+    const uint32_t subject = object_va ? GUEST(const ClipEventObject, object_va)->subject : 0;
+    if (!subject)
+        return;
+    const bool on = event->name != CLIP_NAME_OFF && event->name != CLIP_NAME_DISABLE && event->name != 0;
+    const uint32_t make[2] = { (event_va & ~0xFFu) | (on ? 1u : 0u), event->words[0] };
+    uint32_t message = clip_event_alloc(CLIP_MESSAGE_ALLOC_VA, CLIP_SWITCH_BYTES);
+    if (message)
+        message = guest_thiscall(CLIP_SWITCH_MAKE_VA, message, 2, make);
+    clip_message_post(subject, message);
+}
+
+/* the one voice for what clips say: stopped, if it has a sound; returns it */
+static uint32_t clip_voice_stop(void)
+{
+    const uint32_t screen = GUEST(const ClipWorld, GUEST_U32(CLIP_WORLD_VA))->screen;
+    const uint32_t voice = screen + (uint32_t)offsetof(ClipScreen, voice);
+    if (GUEST(const ClipScreen, screen)->voice_sound)
+        guest_thiscall(CLIP_VOICE_STOP_VA, voice, 0, NULL);
+    return voice;
+}
+
+static void clip_event_sound(const ClipEvent *event, uint32_t object_va)
+{
+    if (event->half_0x26)
+        return;
+    if (event->kind == CLIP_EVENT_VOICE_CUE) {
+        const uint32_t from_voice[2] = { clip_voice_stop(), event->name };
+        guest_thiscall(CLIP_VOICE_CUE_VA, object_va, 2, from_voice);
+    } else {
+        const uint32_t cue[2] = { event->name, CLIP_LEVEL_FULL };
+        guest_thiscall(CLIP_CUE_PLAY_VA, object_va, 2, cue);
+    }
+}
+
+static void clip_event_do(uint32_t event_va, uint32_t object_va)
+{
+    const ClipEvent *event = GUEST(const ClipEvent, event_va);
+    switch (event->kind) {
+    case CLIP_EVENT_NODE_SHOW:    GUEST(ClipEventNode, event->node)->flags &= ~(uint32_t)CLIP_NODE_HIDDEN; break;
+    case CLIP_EVENT_NODE_HIDE:    GUEST(ClipEventNode, event->node)->flags |= CLIP_NODE_HIDDEN; break;
+    case CLIP_EVENT_KEY_SHOW:
+    case CLIP_EVENT_KEY_HIDE:     clip_event_nodes_switch(event, GUEST(const ClipEventObject, object_va)); break;
+    case CLIP_EVENT_EFFECT:
+        if (event->name != CLIP_NAME_END && event->name != 0)
+            clip_event_effect(event, object_va, event->name);
+        break;
+    case CLIP_EVENT_EFFECT_ENDS:  clip_event_effect(event, object_va, CLIP_NAME_END); break;
+    case CLIP_EVENT_EFFECT_OTHER: clip_event_effect(event, object_va, CLIP_EVENT_EFFECT_OTHER); break;
+    case CLIP_EVENT_PLAIN:        clip_event_plain(event, object_va); break;
+    case CLIP_EVENT_SWITCH:       clip_event_switch(event_va, object_va); break;
+    case CLIP_EVENT_VOICE_STOP:   clip_voice_stop(); break;
+    case CLIP_EVENT_VOICE_CUE:
+    case CLIP_EVENT_CUE:          clip_event_sound(event, object_va); break;
+    default: break;
+    }
+}
+
+/* registers: the event in ecx, the object in edx; plain ret; a local and four saved registers; the animator reads
+ * no result (the calls of the callback, clip_event_pass among them) */
+void animation_glue_clip_event_do(void)
+{
+    const uint32_t entry = g_esp, object = g_edx;
+    g_esp = entry - 0x14u;
+    clip_event_do(g_ecx, object);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ---- A scripted scene's step (0x00111CE0). It waits until the models it needs are there, then the script says
+ * when to play; while it plays, its camera tracks move their cameras and the events passed are given to the
+ * scene's own methods. ---- */
+#define SCENE_MODELS_READY_VA    0x00111C40u  /* thiscall (); al: every model is loaded, or asked for */
+#define SCENE_CAMERAS_VA         0x00286788u  /* -> the camera manager */
+#define SCENE_CAMERA_FIND_VA     0x001131D0u  /* thiscall (name) -> the camera */
+#define SCENE_CAMERA_TRACK_VA    0x0019E4D0u  /* thiscall (from, to, length, lens) */
+#define SCENE_NODE_UPDATE_VA     0x000F2850u  /* thiscall () */
+#define SCENE_VEC3_ADD_VA        0x000D47B0u  /* registers: onto, what */
+#define SCENE_KEYS_PASSED_VA     0x000CED40u  /* thiscall (from, to, length, out, count, from which) */
+#define SCENE_CAMERA_SIZE_SCALE  0.75f
+enum { SCENE_LOADING = 0, SCENE_LOADED = 1, SCENE_PLAYING = 2, SCENE_OVER = 3 };
+enum { SCENE_EVENTS_MOST = 32 };
+typedef struct { uint32_t camera, unknown_0x04[4]; } SceneCameraTrack;
+_Static_assert(sizeof(SceneCameraTrack) == 0x14, "SceneCameraTrack size");
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t node; } SceneCamera;                    /* +0x10  CameraNode * */
+_Static_assert(offsetof(SceneCamera, node) == 0x10, "SceneCamera layout");
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x44];
+    uint32_t tracks;             /* +0x48  SceneCameraTrack * */
+    int32_t  track_count;        /* +0x4C */
+    uint8_t  unknown_0x50[0x10];
+    uint32_t events;             /* +0x60  ClipKeyList * */
+    uint32_t unknown_0x64;
+    float    length;             /* +0x68  seconds */
+    float    time;               /* +0x6C */
+    uint32_t unknown_0x70;
+    uint32_t state;              /* +0x74  SCENE_... */
+} ScriptedScene;
+_Static_assert(offsetof(ScriptedScene, tracks) == 0x48, "ScriptedScene layout");
+_Static_assert(offsetof(ScriptedScene, events) == 0x60, "ScriptedScene layout");
+_Static_assert(offsetof(ScriptedScene, state) == 0x74, "ScriptedScene layout");
+typedef struct { uint32_t unknown_0x00[2], over, event; } ScriptedSceneClass;                 /* +0x08 (), +0x0C (event) */
+typedef struct { int32_t kind; uint32_t words[4], unknown_0x14[4]; uint16_t halves[2], unknown_0x28[2]; } SceneEvent;
+_Static_assert(sizeof(SceneEvent) == CLIP_COLLECT_ENTRY_SIZE, "SceneEvent size");
+_Static_assert(offsetof(SceneEvent, halves) == 0x24, "SceneEvent layout");
+/* the original's locals, from its lowest */
+typedef struct {
+    int32_t    event_count;
+    uint32_t   unknown_0x04, unknown_0x08;
+    ViewVec3   target;           /* +0x0C */
+    SceneEvent events[SCENE_EVENTS_MOST];                                                      /* +0x18 */
+} SceneLocals;
+_Static_assert(sizeof(SceneLocals) == 0x598, "SceneLocals size");
+
+/* A camera looks along its node's second axis. */
+static void scene_camera_step(uint32_t track_va, const ScriptedScene *scene, float from, uint32_t target_va)
+{
+    const uint32_t name = GUEST(const SceneCameraTrack, track_va)->camera;
+    const uint32_t camera = guest_thiscall(SCENE_CAMERA_FIND_VA, GUEST_U32(SCENE_CAMERAS_VA), 1, &name);
+    CameraLens *lens = GUEST(CameraLens, GUEST(const CameraNode, GUEST(const SceneCamera, camera)->node)->lens);
+    lens->size_scale = SCENE_CAMERA_SIZE_SCALE;
+    const uint32_t args[4] = { bitsf(from), bitsf(scene->time), bitsf(scene->length),
+                               GUEST(const CameraNode, GUEST(const SceneCamera, camera)->node)->lens };
+    guest_thiscall(SCENE_CAMERA_TRACK_VA, track_va, 4, args);
+    const uint32_t node_va = GUEST(const SceneCamera, camera)->node;
+    guest_thiscall(SCENE_NODE_UPDATE_VA, node_va, 0, NULL);
+    memcpy(GUEST(ViewVec3, target_va), GUEST(const CameraNode, node_va)->world.m[1], sizeof(ViewVec3));
+    guest_call(SCENE_VEC3_ADD_VA, target_va, node_va + (uint32_t)offsetof(CameraNode, world.m[3]), 0, NULL);
+    lens->target = *GUEST(const ViewVec3, target_va);
+}
+
+static void scene_events_pass(uint32_t scene_va, float from, uint32_t locals_va)
+{
+    const ScriptedScene *scene = GUEST(const ScriptedScene, scene_va);
+    SceneLocals *locals = GUEST(SceneLocals, locals_va);
+    const uint32_t events = locals_va + (uint32_t)offsetof(SceneLocals, events);
+    for (int i = 0; i < SCENE_EVENTS_MOST; i++) {
+        locals->events[i].kind = -1;
+        memset(locals->events[i].words, 0, sizeof locals->events[i].words);
+        memset(locals->events[i].halves, 0, sizeof locals->events[i].halves);
+    }
+    locals->event_count = 0;
+    const uint32_t args[6] = { bitsf(from), bitsf(scene->time), bitsf(scene->length), events, locals_va, 0 };
+    guest_thiscall(SCENE_KEYS_PASSED_VA, scene->events, 6, args);
+    for (int32_t i = 0; i < locals->event_count; i++) {
+        const uint32_t event = events + (uint32_t)i * (uint32_t)sizeof(SceneEvent);
+        guest_thiscall(GUEST(const ScriptedSceneClass, scene->vtable)->event, scene_va, 1, &event);
+    }
+}
+
+static bool scripted_scene_step(uint32_t scene_va, float seconds, uint32_t locals_va)
+{
+    ScriptedScene *scene = GUEST(ScriptedScene, scene_va);
+    if (scene->state == SCENE_LOADING) {
+        if (guest_thiscall(SCENE_MODELS_READY_VA, scene_va, 0, NULL) & 0xFFu)
+            scene->state = SCENE_LOADED;
+        return true;
+    }
+    if (scene->state == SCENE_OVER)
+        return false;
+    if (scene->state != SCENE_PLAYING) {
+        guest_thiscall(SCENE_MODELS_READY_VA, scene_va, 0, NULL);
+        return true;
+    }
+    const float from = scene->time;
+    const double now = x87_add(seconds, from);
+    scene->time = (float)now;
+    if (now > (double)scene->length)
+        scene->time = scene->length;
+    for (int32_t i = 0; i < scene->track_count; i++)
+        scene_camera_step(scene->tracks + (uint32_t)i * (uint32_t)sizeof(SceneCameraTrack), scene, from,
+                          locals_va + (uint32_t)offsetof(SceneLocals, target));
+    scene_events_pass(scene_va, from, locals_va);
+    if (scene->length != scene->time)
+        return true;
+    guest_thiscall(GUEST(const ScriptedSceneClass, scene->vtable)->over, scene_va, 0, NULL);
+    return false;
+}
+
+/* thiscall, (seconds); ret 4; 0x598 bytes of locals and two saved registers, two more while it plays; its caller
+ * reads al: false once the scene is over. Its methods run scripts and start clips: animation_writes_decline. */
+void animation_glue_scripted_scene_step(void)
+{
+    const uint32_t entry = g_esp;
+    const float seconds = *GUEST(const float, entry + 4u);
+    g_esp = entry - 0x5A8u;
+    const bool goes_on = scripted_scene_step(g_ecx, seconds, entry - 0x598u);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (goes_on ? 1u : 0u);
+    guest_return(4);
 }

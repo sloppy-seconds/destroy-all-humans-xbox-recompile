@@ -3014,3 +3014,133 @@ void camera_follow_glue_set_param(void)
     g_esp = entry;
     guest_return(8);
 }
+
+
+/* 0x0007B610: construct what the cameras on foot and of the ship (0x0004CC80, 0x00090290) are built on: at
+ * rest, with the scene's two directed nodes to be kept turned as they are now. */
+#define CAMERA_OWN_NODE_CONSTRUCT_VA    0x0004BFC0u  /* thiscall (): a camera on a node of its own; not readable yet */
+#define SUBJECT_CAMERA_VTABLE       0x0022C6A8u
+#define FOLLOW_IDENTITY_ROTATION_VA 0x002509CCu  /* a quaternion */
+typedef struct { uint8_t unknown_0x00[0x40]; float rotation[4]; } TurnedNode;            /* +0x40 */
+_Static_assert(offsetof(TurnedNode, rotation) == 0x40, "TurnedNode layout");
+
+static void turned_node_rotation(float rotation[4], int which)
+{
+    const uint32_t scene = GUEST(const SharedCamera, shared_camera_va())->scene;
+    memcpy(rotation, GUEST(const TurnedNode, GUEST(const FollowScene, scene)->turned[which])->rotation, 4 * sizeof rotation[0]);
+}
+
+static uint32_t subject_camera_construct(uint32_t camera_va, uint32_t subject)
+{
+    FollowCamera *camera = GUEST(FollowCamera, camera_va);
+    guest_thiscall(CAMERA_OWN_NODE_CONSTRUCT_VA, camera_va, 0, NULL);
+    camera->vtable = SUBJECT_CAMERA_VTABLE;
+    camera->subject = subject;
+    camera->eye_velocity = *GUEST(const ViewVec3, ZERO_VEC3_VA);
+    camera->last_eye = *GUEST(const ViewVec3, ZERO_VEC3_VA);
+    for (int i = 0; i < 2; i++)
+        memcpy(camera->scene_rotation[i], GUEST(const float, FOLLOW_IDENTITY_ROTATION_VA), sizeof camera->scene_rotation[i]);
+    camera->switched_off = 0;
+    turned_node_rotation(camera->scene_rotation[0], 1);
+    turned_node_rotation(camera->scene_rotation[1], 0);
+    return camera_va;
+}
+
+/* thiscall (what it follows), ret 4, one saved register; the camera. The base makes a node and goes on the
+ * manager's list: camera_follow_writes_decline. */
+void camera_follow_glue_subject_camera_construct(void)
+{
+    const uint32_t entry = g_esp, subject = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = subject_camera_construct(g_ecx, subject);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0007D0B0: construct the camera of the object 0x00083720 makes (0x278 bytes, vtable 0x0022C738): a machine of
+ * fourteen states, a curve all its tweens go by, ten tweens and six springs. */
+#define MACHINE_CAMERA_VTABLE      0x0022C738u
+#define MACHINE_CAMERA_STATES_VA   0x002493E0u   /* CameraState[14] */
+#define CURVE_SET_VA               0x000D7F40u   /* thiscall on a cubic: (four values, how long) */
+enum { MACHINE_CAMERA_STATES = 14, MACHINE_CAMERA_TWEENS = 8, MACHINE_CAMERA_SPRINGS = 6 };
+typedef struct {
+    uint32_t           vtable;
+    uint8_t            unknown_0x004[0x38];
+    CameraStateMachine states;       /* +0x03C */
+    uint32_t           subject;      /* +0x054 */
+    uint32_t           curve[6];     /* +0x058 */
+    uint8_t            unknown_0x070[0x38];
+    uint32_t           unknown_0x0A8;
+    CameraTween        tweens[MACHINE_CAMERA_TWEENS];    /* +0x0AC */
+    uint8_t            unknown_0x16C[0x20];
+    CameraTween        ninth;        /* +0x18C */
+    uint8_t            unknown_0x1A4[0x20];
+    CameraTween        tenth;        /* +0x1C4 */
+    CameraSpring       springs[MACHINE_CAMERA_SPRINGS];  /* +0x1DC */
+    ViewVec3           unknown_0x26C;
+} MachineCamera;
+_Static_assert(offsetof(MachineCamera, subject) == 0x054, "MachineCamera layout");
+_Static_assert(offsetof(MachineCamera, tweens) == 0x0AC, "MachineCamera layout");
+_Static_assert(offsetof(MachineCamera, ninth) == 0x18C, "MachineCamera layout");
+_Static_assert(offsetof(MachineCamera, tenth) == 0x1C4, "MachineCamera layout");
+_Static_assert(offsetof(MachineCamera, springs) == 0x1DC, "MachineCamera layout");
+_Static_assert(sizeof(MachineCamera) == 0x278, "MachineCamera size");
+
+static void machine_camera_states_begin(MachineCamera *camera, uint32_t states_va)
+{
+    static const uint32_t k_initial = CAMERA_STATE_INITIAL;
+    CameraStateMachine *states = &camera->states;
+    states->states = MACHINE_CAMERA_STATES_VA;
+    states->count = MACHINE_CAMERA_STATES;
+    states->previous = 0;
+    states->current = 0;
+    states->requested = MACHINE_CAMERA_STATES_VA;
+    states->hold_exit = 0;
+    guest_thiscall(PAIR_ARRAY_FIND_VA, states_va, 1, &k_initial);
+    states->current = states->requested;
+    states->hold_exit = 1;
+}
+
+/* a tween at 0 that then goes to 1 */
+static void machine_camera_tween_to_one(CameraTween *tween, uint32_t tween_va, uint32_t curve_va)
+{
+    static const float k_one = 1.0f;
+    uint32_t arguments[2] = { 0, 1 };
+    memcpy(&arguments[0], &k_one, sizeof k_one);
+    *tween = (CameraTween){ curve_va, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+    guest_thiscall(TWEEN_SET_VA, tween_va, 2, arguments);
+}
+
+static uint32_t machine_camera_construct(uint32_t camera_va, uint32_t subject)
+{
+    static const float k_curve[5] = { 0.0f, 0.25f, 0.75f, 1.0f, 1.0f };       /* four values, and how long */
+    MachineCamera *camera = GUEST(MachineCamera, camera_va);
+    const uint32_t curve_va = camera_va + (uint32_t)offsetof(MachineCamera, curve);
+    uint32_t curve[5];
+    guest_thiscall(CAMERA_OWN_NODE_CONSTRUCT_VA, camera_va, 0, NULL);
+    camera->vtable = MACHINE_CAMERA_VTABLE;
+    machine_camera_states_begin(camera, camera_va + (uint32_t)offsetof(MachineCamera, states));
+    camera->unknown_0x0A8 = 0;
+    camera->subject = subject;
+    for (int i = 0; i < MACHINE_CAMERA_TWEENS; i++)
+        camera->tweens[i] = (CameraTween){ curve_va, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+    machine_camera_tween_to_one(&camera->ninth, camera_va + (uint32_t)offsetof(MachineCamera, ninth), curve_va);
+    machine_camera_tween_to_one(&camera->tenth, camera_va + (uint32_t)offsetof(MachineCamera, tenth), curve_va);
+    for (int i = 0; i < MACHINE_CAMERA_SPRINGS; i++)
+        camera->springs[i] = (CameraSpring){ 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f };
+    camera->unknown_0x26C = *GUEST(const ViewVec3, ZERO_VEC3_VA);
+    memcpy(curve, k_curve, sizeof curve);
+    guest_thiscall(CURVE_SET_VA, curve_va, 5, curve);
+    return camera_va;
+}
+
+/* thiscall (what it follows), ret 4, four saved registers; the camera. As for the one above:
+ * camera_follow_writes_decline. */
+void camera_follow_glue_machine_camera_construct(void)
+{
+    const uint32_t entry = g_esp, subject = guest_arg(0);
+    g_esp = entry - 16u;
+    g_eax = machine_camera_construct(g_ecx, subject);
+    g_esp = entry;
+    guest_return(4);
+}

@@ -6804,6 +6804,81 @@ void containers_glue_owning_holder_construct(void)
     guest_return(0);
 }
 
+/* 0x001112C0: destroy the holder: delete what the list and the three arrays own and empty the tree and the
+ * base; then empty each container again, as its own destructor does, and free the arrays. */
+#define OWNING_NODES_ERASE_VA    0x00110AC0u  /* thiscall (first, last) */
+#define OWNING_SHORTS_ERASE_VA   0x00110C70u  /* thiscall (first, last) */
+#define HOLDER_TREE_ERASE_VA     0x00110CF0u  /* thiscall (where the next goes, first, end) */
+#define HOLDER_WORDS_ERASE_VA    0x00011C50u  /* thiscall (first, last) */
+#define HOLDER_BASE_DESTROY_VA   0x000CFB60u  /* thiscall () */
+#define HOLDER_LIST_RELEASE_VA   0x0002EB60u  /* thiscall (where the next goes, first, last) */
+typedef struct { uint32_t root, unknown_0x04[2], first, unknown_0x10[2], end; } HolderTree;  /* zero_0x1C */
+_Static_assert(offsetof(HolderTree, first) == 0x0C, "HolderTree layout");
+_Static_assert(offsetof(HolderTree, end) == 0x18, "HolderTree layout");
+
+static void holder_array_erase(uint32_t array_va, uint32_t erase_va)
+{
+    const OwningArray8 *array = GUEST(const OwningArray8, array_va);
+    const uint32_t all[2] = { array->data, array->data + (uint32_t)array->count * (uint32_t)sizeof(uint32_t) };
+    guest_thiscall(erase_va, array_va, 2, all);
+}
+
+static void holder_array_destroy(uint32_t array_va)
+{
+    holder_array_erase(array_va, HOLDER_WORDS_ERASE_VA);
+    table_block_free(GUEST(const OwningArray8, array_va)->data);
+}
+
+static void holder_tree_erase(uint32_t tree_va, uint32_t slot)
+{
+    const HolderTree *tree = GUEST(const HolderTree, tree_va);
+    const uint32_t end = tree_va + (uint32_t)offsetof(HolderTree, end);
+    const uint32_t first = tree->root ? tree->first : end;
+    const uint32_t args[3] = { slot, first, end };
+    GUEST_U32(slot) = first;
+    guest_thiscall(HOLDER_TREE_ERASE_VA, tree_va, 3, args);
+}
+
+/* `slots`: three words of the original's: a tree place; the list, or a place; the first array */
+static void owning_holder_destroy(uint32_t holder_va, uint32_t slots)
+{
+    const uint32_t list_va = holder_va + (uint32_t)offsetof(OwningHolder, list);
+    const uint32_t tree_va = holder_va + (uint32_t)offsetof(OwningHolder, zero_0x1C);
+    const uint32_t array_04 = holder_va + (uint32_t)offsetof(OwningHolder, array_0x04);
+    const uint32_t array_10 = holder_va + (uint32_t)offsetof(OwningHolder, array_0x10);
+    const uint32_t array_4c = holder_va + (uint32_t)offsetof(OwningHolder, array_0x4C);
+    const uint32_t slot_tree = slots, slot_place = slots + 4u, slot_array = slots + 8u;
+    const OwnedNodeList *list = GUEST(const OwnedNodeList, list_va);
+
+    const uint32_t owned[2] = { list->next, list_va };
+    GUEST_U32(slot_place) = list_va;
+    guest_thiscall(OWNING_NODES_ERASE_VA, list_va, 2, owned);
+    GUEST_U32(slot_array) = array_04;
+    holder_array_erase(array_04, OWNING_SHORTS_ERASE_VA);
+    holder_tree_erase(tree_va, slot_tree);
+    holder_array_erase(array_4c, HOLDER_WORDS_ERASE_VA);
+    holder_array_erase(array_10, OWNING_SHORTS_ERASE_VA);
+    guest_thiscall(HOLDER_BASE_DESTROY_VA, holder_va + (uint32_t)offsetof(OwningHolder, base), 0, NULL);
+
+    const uint32_t nodes[3] = { slot_place, list->next, list_va };
+    guest_thiscall(HOLDER_LIST_RELEASE_VA, list_va, 3, nodes);
+    holder_array_destroy(array_4c);
+    holder_tree_erase(tree_va, slot_place);
+    holder_array_destroy(array_10);
+    holder_array_destroy(array_04);
+}
+
+/* thiscall, no arguments; plain ret; three locals and four saved registers; the callers free the holder next
+ * and read no result. What the things owned do when deleted: small_writes_decline. */
+void containers_glue_owning_holder_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x1Cu;
+    owning_holder_destroy(g_ecx, entry - 12u);
+    g_esp = entry;
+    guest_return(0);
+}
+
 
 /* 0x00061FB0, 0x00061FE0, 0x00062020, 0x00062030, 0x00062240: ask the same kind of object for a state, by
  * what happened to it and the state it is in; what the numbers stand for is not known. 0x00061F30 hands
@@ -7403,6 +7478,205 @@ void containers_glue_state_machine_ask(void)
     g_eax = (g_eax & ~0xFFu) | (waits ? 1u : 0u);
     guest_return(12);
 }
+
+/* 0x00074290, 0x00074530: carry out the changes of state that wait in a machine: the first, and with it all that
+ * may be made at once. When the state asked for has the handler of the current one, that hears two messages (not
+ * reversed); else the current state's hears "exit" and the new one's "enter". Each may put another state in its
+ * answer, which is then the current one, though no other handler is asked. The machine keeps the state it left,
+ * and tells its owner of the change. */
+#define STATE_TELL_VA            0x00074130u   /* thiscall on the state's entry: (owner, message, answer, script function) */
+#define STATE_FUNCTION_FORGET_VA 0x00139270u   /* thiscall on the script state: (reference) */
+#define STATE_CHANGE_FREE_VA     0x0006B710u   /* cdecl (block) */
+#define STATE_WORLD_VA           0x00286768u
+#define STATE_MESSAGE_ENTER      0x9E7EDF34u   /* "enter" */
+#define STATE_MESSAGE_EXIT       0x37EC8C25u   /* "exit" */
+#define STATE_MESSAGE_F470790E   0xF470790Eu
+#define STATE_MESSAGE_52424274   0x52424274u
+#define STATE_FUNCTION_NONE      (-2)
+typedef struct {
+    StateChoice to;
+    uint8_t     at_once, unknown_0x09[3];
+    int32_t     function;        /* +0x0C  the script's, a reference; none when negative */
+} StateHeld;
+typedef struct { uint32_t next, prev; StateHeld change; } WaitingStateHeld;
+typedef struct {
+    StateRangeTable states;
+    StateHeld       previous, current;                                   /* +0x08, +0x18 */
+    uint32_t        waiting_first, waiting_last, waiting_count;          /* +0x28 */
+    uint32_t        changed_at;  /* +0x34  the world's clock, a float */
+    uint32_t        on_change;   /* +0x38  registers: owner, the id left; (the id now) */
+} RunningStates;
+_Static_assert(offsetof(RunningStates, current) == 0x18, "RunningStates layout");
+_Static_assert(offsetof(RunningStates, waiting_first) == 0x28, "RunningStates layout");
+_Static_assert(offsetof(RunningStates, on_change) == 0x38, "RunningStates layout");
+typedef struct {
+    uint8_t  unknown_0x0000[0x0C];
+    uint32_t now;                /* +0x0C */
+    uint8_t  unknown_0x0010[0x3038];
+    uint32_t script;             /* +0x3048 */
+} StateWorld;
+_Static_assert(offsetof(StateWorld, script) == 0x3048, "StateWorld layout");
+typedef struct { uint8_t accepted, at_once, unknown_0x02[2]; StateChoice to; } StateAnswer;
+typedef struct { uint32_t vtable, crc, word[4]; } StateNote;
+
+/* where a routine's own stack holds a message and the answer to it, from its lowest local on */
+typedef struct { uint32_t note, answer; } StateTalk;
+typedef struct { uint32_t frame; StateTalk again, again_second, exit, enter; } StateTalkFrame;
+static const StateTalkFrame k_state_talk_74290 = { 0x5Cu, { 0x20u, 0x14u }, { 0x20u, 0x14u }, { 0x44u, 0x14u }, { 0x44u, 0x20u } };
+static const StateTalkFrame k_state_talk_74530 = { 0xA0u, { 0x5Cu, 0x14u }, { 0x48u, 0x14u }, { 0x70u, 0x20u }, { 0x88u, 0x2Cu } };
+typedef struct { uint32_t machine, owner, frame_va; const StateTalkFrame *at; } StateStep;
+
+static StateAnswer *state_answer_begin(const StateStep *step, StateTalk at, StateChoice to)
+{
+    StateAnswer *answer = GUEST(StateAnswer, step->frame_va + at.answer);
+    answer->accepted = 0;
+    answer->at_once = 0;
+    answer->to = to;
+    return answer;
+}
+
+/* tell the current state's handler, and the script function `function` */
+static void state_step_tell(const StateStep *step, StateTalk at, uint32_t crc, const uint32_t *words, unsigned count, int32_t function)
+{
+    const uint32_t note_va = step->frame_va + at.note;
+    StateNote *note = GUEST(StateNote, note_va);
+    guest_thiscall(STATE_MESSAGE_INIT_VA, note_va, 1, &crc);
+    note->vtable = STATE_MESSAGE_VTABLE;
+    memcpy(note->word, words, count * sizeof words[0]);
+    const uint32_t arguments[4] = { step->owner, note_va, step->frame_va + at.answer, (uint32_t)function };
+    guest_thiscall(STATE_TELL_VA, GUEST(const RunningStates, step->machine)->current.to.range, 4, arguments);
+}
+
+static void state_function_forget(RunningStates *machine)
+{
+    const uint32_t reference = (uint32_t)machine->current.function;
+    if (machine->current.function < 0)
+        return;
+    guest_thiscall(STATE_FUNCTION_FORGET_VA, GUEST(const StateWorld, GUEST_U32(STATE_WORLD_VA))->script, 1, &reference);
+    machine->current.function = STATE_FUNCTION_NONE;
+}
+
+/* all but the three bytes beside the flag, which stay as they are */
+static void state_held_copy(StateHeld *to, const StateHeld *from)
+{
+    to->to = from->to;
+    to->at_once = from->at_once;
+    to->function = from->function;
+}
+
+/* the state asked for has the current one's handler: the answer after two messages */
+static StateChoice state_step_again(const StateStep *step, const StateHeld *change)
+{
+    const RunningStates *machine = GUEST(const RunningStates, step->machine);
+    const StateAnswer *answer = state_answer_begin(step, step->at->again, change->to);
+    const uint32_t first[3] = { machine->current.to.id, change->to.id, change->to.range };
+    state_step_tell(step, step->at->again, STATE_MESSAGE_F470790E, first, 3, machine->current.function);
+    const uint32_t second[3] = { machine->current.to.id, change->to.id, machine->current.to.range };
+    state_step_tell(step, step->at->again_second, STATE_MESSAGE_52424274, second, 3, change->function);
+    return answer->to;
+}
+
+static void state_step_change(const StateStep *step, StateHeld *change)
+{
+    RunningStates *machine = GUEST(RunningStates, step->machine);
+    if (machine->current.to.range) {
+        const StateAnswer *answer = state_answer_begin(step, step->at->exit, change->to);
+        const uint32_t leaving[4] = { machine->current.to.id, change->to.id, machine->current.to.range, change->to.range };
+        state_step_tell(step, step->at->exit, STATE_MESSAGE_EXIT, leaving, 4, machine->current.function);
+        change->to = answer->to;
+    }
+    state_function_forget(machine);
+    state_held_copy(&machine->previous, &machine->current);
+    state_held_copy(&machine->current, change);
+    const StateAnswer *answer = state_answer_begin(step, step->at->enter, change->to);
+    const uint32_t entering[4] = { machine->previous.to.id, machine->previous.to.range, change->to.id, change->to.range };
+    state_step_tell(step, step->at->enter, STATE_MESSAGE_ENTER, entering, 4, machine->current.function);
+    machine->current.to = answer->to;
+}
+
+/* take the first change off the list */
+static StateHeld waiting_change_take(RunningStates *machine)
+{
+    const uint32_t node_va = machine->waiting_first;
+    WaitingStateHeld *node = GUEST(WaitingStateHeld, node_va);
+    const StateHeld change = node->change;
+    const uint32_t next = node->next, prev = node->prev;
+    GUEST(WaitingStateHeld, prev)->next = next;
+    GUEST(WaitingStateHeld, next)->prev = prev;
+    node->next = 0;
+    node->prev = 0;
+    guest_thiscall(STATE_CHANGE_FREE_VA, 0, 1, &node_va);
+    machine->waiting_count--;
+    return change;
+}
+
+static void state_change_announce(const StateStep *step)
+{
+    RunningStates *machine = GUEST(RunningStates, step->machine);
+    const uint32_t now = machine->current.to.id;
+    guest_call(machine->on_change, step->owner, machine->previous.to.id, 1, &now);
+    machine->changed_at = GUEST(const StateWorld, GUEST_U32(STATE_WORLD_VA))->now;
+}
+
+/* 0x00074290: one change: the first that waits, or to the machine's first state when none does. When the
+ * handler stays the same the flag of the change is dropped and its script function never forgotten (kept). */
+static void waiting_state_step(const StateStep *step)
+{
+    RunningStates *machine = GUEST(RunningStates, step->machine);
+    const uint32_t first_state = machine->states.entries;
+    StateHeld change = { { GUEST(const StateRange, first_state)->first_id, first_state }, 0, { 0 }, STATE_FUNCTION_NONE };
+    if (machine->waiting_first != step->machine + (uint32_t)offsetof(RunningStates, waiting_first))
+        change = waiting_change_take(machine);
+    if (machine->current.to.range && machine->current.to.range == change.to.range) {
+        machine->current.to = state_step_again(step, &change);
+        state_function_forget(machine);
+        state_held_copy(&machine->previous, &machine->current);
+    } else {
+        state_step_change(step, &change);
+    }
+    state_change_announce(step);
+}
+
+/* 0x00074530: every change that waits, up to the first that is not to be made at once */
+static void waiting_states_step_at_once(const StateStep *step)
+{
+    RunningStates *machine = GUEST(RunningStates, step->machine);
+    const uint32_t end = step->machine + (uint32_t)offsetof(RunningStates, waiting_first);
+    while (machine->waiting_first != end && GUEST(const WaitingStateHeld, machine->waiting_first)->change.at_once) {
+        StateHeld change = waiting_change_take(machine);
+        if (machine->current.to.range && machine->current.to.range == change.to.range) {
+            change.to = state_step_again(step, &change);
+            state_function_forget(machine);
+            state_held_copy(&machine->current, &change);
+            state_held_copy(&machine->previous, &machine->current);
+        } else {
+            state_step_change(step, &change);
+        }
+        state_change_announce(step);
+    }
+}
+
+/* both: thiscall (owner), ret 4; four saved registers below the locals; no caller reads a result. The states'
+ * handlers and the scripts may do anything: containers_writes_waiting_state_step declines. */
+void containers_glue_waiting_state_step(void)
+{
+    const uint32_t entry = g_esp;
+    const StateStep step = { g_ecx, guest_arg(0), entry - k_state_talk_74290.frame, &k_state_talk_74290 };
+    g_esp = step.frame_va;
+    waiting_state_step(&step);
+    g_esp = entry;
+    guest_return(4);
+}
+void containers_glue_waiting_states_step_at_once(void)
+{
+    const uint32_t entry = g_esp;
+    const StateStep step = { g_ecx, guest_arg(0), entry - k_state_talk_74530.frame, &k_state_talk_74530 };
+    g_esp = step.frame_va;
+    waiting_states_step_at_once(&step);
+    g_esp = entry;
+    guest_return(4);
+}
+int containers_writes_waiting_state_step(GuestRange *out, int max) { (void)out; (void)max; return -1; }
 
 /* 0x00080A40, 0x00080BF0, 0x00080AE0, 0x00080C90, 0x00080D90: the character's values for a pair of names (a
  * lower and an upper part, it seems), looked up in the record of what he holds (0x000809D0). True when

@@ -4317,6 +4317,73 @@ void geometry_glue_swarm_update(void)
     guest_return(4);
 }
 
+/* 0x000ADC80 (slot +0x0C of the vtable 0x00230490): one frame of a patch of stalks, built as the swarm above: the slow
+ * swing goes on, sin(time) and cos(0.3 time) times 2 dt; a patch that is not full yet gets one more stalk out of the pool
+ * of a hundred, if there is one; each is moved on; and last the patch's own fading. */
+#define STALK_SIN_VA          0x000D44D0u    /* (angle) -> ST0 */
+#define STALK_COS_VA          0x000D4420u    /* the same */
+#define STALK_BEGINS_VA       0x000AD790u    /* thiscall (patch); not readable yet */
+#define STALK_UPDATE_VA       0x000ADA70u    /* thiscall (step, patch): stalk_step */
+#define STALK_SWING_VA        0x0024AFB8u    /* 2.0f, in writable data */
+#define STALK_SLOWER_VA       0x00225C40u    /* 0.3f */
+#define STALK_POOL_VA         0x0026A2A0u
+enum { PATCH_STALKS = 24, STALK_POOL_SIZE = 100 };
+typedef struct { uint32_t stalk[STALK_POOL_SIZE]; uint32_t count; } StalkPool;           /* those not in use */
+_Static_assert(offsetof(StalkPool, count) == 0x190, "StalkPool layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    uint32_t stalk[PATCH_STALKS];            /* +0x30  Stalk *[] */
+    int32_t  count;              /* +0x90 */
+    float    sway[2];            /* +0x94 */
+    float    time;               /* +0x9C */
+} StalkPatchState;               /* the same object as StalkPatch and StalkOwner */
+_Static_assert(offsetof(StalkPatchState, count) == offsetof(StalkPatch, count), "StalkPatchState layout");
+_Static_assert(offsetof(StalkPatchState, sway) == offsetof(StalkOwner, sway), "StalkPatchState layout");
+_Static_assert(offsetof(StalkPatchState, time) == 0x9C, "StalkPatchState layout");
+
+static float stalk_swing(uint32_t wave_va, float angle, float step)
+{
+    const uint32_t bits = angle_bits(angle);
+    guest_call(wave_va, 0, 0, 1, &bits);
+    return (float)x87_mul(x87_mul(guest_pop_st0(), *GUEST(const float, STALK_SWING_VA)), step);
+}
+
+static uint32_t stalk_pool_take(StalkPool *pool)
+{
+    return pool->count ? pool->stalk[--pool->count] : 0;
+}
+
+static void stalk_patch_update(uint32_t patch_va, float step)
+{
+    StalkPatchState *patch = GUEST(StalkPatchState, patch_va);
+    const uint32_t args[2] = { angle_bits(step), patch_va };
+    patch->time = (float)x87_add(step, patch->time);
+    patch->sway[0] = stalk_swing(STALK_SIN_VA, patch->time, step);
+    patch->sway[1] = stalk_swing(STALK_COS_VA, (float)x87_mul(patch->time, *GUEST(const float, STALK_SLOWER_VA)), step);
+    if (patch->count < PATCH_STALKS) {
+        const uint32_t stalk = stalk_pool_take(GUEST(StalkPool, STALK_POOL_VA));
+        patch->stalk[patch->count] = stalk;
+        if (stalk) {
+            guest_thiscall(STALK_BEGINS_VA, stalk, 1, &patch_va);
+            patch->count++;
+        }
+    }
+    for (int32_t i = 0; i < patch->count; i++)
+        guest_thiscall(STALK_UPDATE_VA, patch->stalk[i], 2, args);
+    guest_thiscall(SWARM_FADE_VA, patch_va, 1, args);
+}
+
+/* thiscall (step in seconds); ret 4; a local and three saved registers, a fourth round the loop; the slot's caller
+ * (0x000AF8C0) reads no result. Stalks that begin draw numbers by chance: objects_writes_decline. */
+void geometry_glue_stalk_patch_update(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    stalk_patch_update(g_ecx, *GUEST(const float, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* 0x000F4380: move a rippling surface (ripple_height above) on to now. The heights are a mix of three
  * of eight fixed layers, each coming in and going out in turn: with i = 0, 1, 2
  *     weight(i) = sin((2 - i + into_step) pi/3) ^ 2                               (x87)

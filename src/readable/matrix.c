@@ -4578,3 +4578,260 @@ void matrix_glue_attached_part_load(void)
 }
 
 int matrix_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+
+/* 0x000C9810 (from 0x000CAA20 and 0x00134DF0): the mass properties of a solid capsule between two points: a cylinder and two
+ * half spheres, each with its own placement along the axis, put together by solids_combine. A half sphere has half the
+ * inertia of a sphere, moved from the sphere's middle to its own centre of mass, 3/8 of the radius away. Returns whether it
+ * was refused: a radius or mass not above zero (a NaN goes through (kept)). */
+#define CAPSULE_ACOS_VA            0x000B8770u /* cdecl (float) -> float */
+#define CAPSULE_TURN_VA            0x000B8830u /* thiscall on the quaternion (axis, angle) */
+#define CAPSULE_TURN_ROWS_VA       0x000B8690u /* thiscall on the rows (quaternion) */
+#define CAPSULE_SOLID_RESET_VA     0x000C83B0u /* thiscall (): solid_properties_block_reset */
+#define CAPSULE_ROWS_SCALE_VA      0x000C8210u /* thiscall on the rows (vector whose x scales them) */
+#define CAPSULE_ROWS_APPLY_VA      0x000B8C70u /* thiscall on the result (rows, vector) */
+#define CAPSULE_SPHERE_VA          0x000C8400u /* cdecl (radius, mass, solid out): sphere_mass_properties */
+#define CAPSULE_POINT_REMOVE_VA    0x000C8540u /* cdecl (point, mass, rows): inertia_remove_point_mass */
+#define CAPSULE_SOLIDS_COMBINE_VA  0x000C8E20u /* cdecl (list, out): solids_combine */
+#define CAPSULE_LIST_GROW_VA       0x000B9FA0u /* cdecl (list, element bytes): vector_reserve_double */
+#define CAPSULE_MANAGER_VA         0x00270A80u
+#define CAPSULE_HANDLER_VA         0x001ABBBBu
+#define CAPSULE_ZERO_VA            0x00225C20u /* 0.0f */
+#define CAPSULE_ONE_VA             0x00225C28u /* 1.0f */
+#define CAPSULE_HALF_VA            0x00225C3Cu /* 0.5f */
+#define CAPSULE_PI_VA              0x00232950u
+#define CAPSULE_SPHERE_FACTOR_VA   0x00232954u /* 4 pi / 3 */
+#define CAPSULE_ACROSS_FACTOR_VA   0x00228ED8u /* a cylinder's inertia across its axis: this times r r, */
+#define CAPSULE_LENGTH_FACTOR_VA   0x00232958u /* and this times that times length length */
+#define CAPSULE_ALONG_UP_VA        0x0023297Cu /* a cosine this large: no turning */
+#define CAPSULE_UPPER_CENTRE_VA    0x00232978u /* a half sphere's centre of mass, in radii */
+#define CAPSULE_LOWER_CENTRE_VA    0x00232974u
+#define CAPSULE_LIST_TAG           0x12u
+#define CAPSULE_LIST_NOT_OWN       0x80000000u
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t release; } CapsuleManagerVtable;    /* +0x14  (block, bytes, tag) */
+_Static_assert(offsetof(CapsuleManagerVtable, release) == 0x14, "CapsuleManagerVtable layout");
+typedef struct {                 /* the original's locals from its frame's bottom on */
+    uint8_t              registers[0x1C];
+    SolidPartList        solids; /* +0x1C */
+    uint32_t             capacity;           /* +0x24  of that list */
+    uint8_t              unknown_0x28[8];
+    float                vector[4];          /* +0x30 */
+    uint8_t              unknown_0x40[0x10];
+    float                turn[4];            /* +0x50  a quaternion */
+    float                rows[3][4];         /* +0x60  turns the up axis (z) into the capsule's */
+    float                middle[4];          /* +0x90 */
+    float                turn_axis[4];       /* +0xA0 */
+    SolidPropertiesBlock cylinder;           /* +0xB0  then the whole sphere */
+    float                half[4];            /* +0x140  x: one half */
+    SolidPropertiesBlock half_sphere[2];     /* +0x150 */
+} CapsuleFrame;
+_Static_assert(offsetof(CapsuleFrame, vector) == 0x30 && offsetof(CapsuleFrame, rows) == 0x60, "CapsuleFrame layout");
+_Static_assert(offsetof(CapsuleFrame, cylinder) == 0xB0 && offsetof(CapsuleFrame, half) == 0x140, "CapsuleFrame layout");
+_Static_assert(offsetof(CapsuleFrame, half_sphere) == 0x150 && sizeof(CapsuleFrame) == 0x270, "CapsuleFrame layout");
+#define CAPSULE_LOCAL(frame_va, name) ((frame_va) + (uint32_t)offsetof(CapsuleFrame, name))
+typedef struct { uint32_t start, end; float radius, mass; } CapsuleBetween;
+typedef struct { float length, cylinder_volume, cylinder_mass, sphere_volume, sphere_mass; } CapsuleSizes;
+
+static float capsule_constant(uint32_t va) { return *GUEST(const float, va); }
+static uint32_t capsule_float_bits(float f) { uint32_t bits; memcpy(&bits, &f, sizeof bits); return bits; }
+
+/* one over the root, as the estimate and one Newton step give it */
+static float capsule_inverse_root(float s)
+{
+    const float r = sse_rsqrtss(s);
+    return (0.5f * r) * (3.0f - (s * r) * r);
+}
+
+static float squares_xyz(const float v[4]) { return v[2] * v[2] + (v[1] * v[1] + v[0] * v[0]); }
+
+static void capsule_rows_plain(float rows[3][4])
+{
+    memset(rows, 0, 3 * sizeof rows[0]);
+    rows[0][0] = rows[1][1] = rows[2][2] = 1.0f;
+}
+
+/* the turn that takes the up axis to `axis`; none for one of no length or nearly up or down */
+static void capsule_rows_make(const float axis[4], float length, uint32_t frame_va)
+{
+    static const float k_up[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+    CapsuleFrame *frame = GUEST(CapsuleFrame, frame_va);
+    float unit[4], across[4], dot[4];
+    if (!(length > capsule_constant(CAPSULE_ZERO_VA))) {
+        capsule_rows_plain(frame->rows);
+        return;
+    }
+    const float to_unit = capsule_inverse_root(squares_xyz(axis));
+    for (int lane = 0; lane < 4; lane++) {
+        unit[lane] = to_unit * axis[lane];
+        dot[lane] = unit[lane] * k_up[lane];
+    }
+    const float cosine = dot[2] + (dot[1] + dot[0]);
+    if (!(fabsf(cosine) < capsule_constant(CAPSULE_ALONG_UP_VA))) {
+        capsule_rows_plain(frame->rows);
+        return;
+    }
+    across[0] = k_up[1] * unit[2] - k_up[2] * unit[1];
+    across[1] = k_up[2] * unit[0] - k_up[0] * unit[2];
+    across[2] = k_up[0] * unit[1] - k_up[1] * unit[0];
+    across[3] = k_up[3] * unit[3] - k_up[3] * unit[3];
+    const float to_unit_across = capsule_inverse_root(squares_xyz(across));
+    for (int lane = 0; lane < 4; lane++)
+        frame->turn_axis[lane] = to_unit_across * across[lane];
+    const uint32_t cosine_bits = capsule_float_bits(cosine), turn = CAPSULE_LOCAL(frame_va, turn);
+    guest_call(CAPSULE_ACOS_VA, 0, 0, 1, &cosine_bits);
+    const uint32_t axis_angle[2] = { CAPSULE_LOCAL(frame_va, turn_axis), capsule_float_bits((float)guest_pop_st0()) };
+    guest_thiscall(CAPSULE_TURN_VA, turn, 2, axis_angle);
+    guest_thiscall(CAPSULE_TURN_ROWS_VA, CAPSULE_LOCAL(frame_va, rows), 1, &turn);
+}
+
+/* the mass is shared out by volume */
+static CapsuleSizes capsule_sizes(const CapsuleBetween *capsule, float length)
+{
+    const float radius = capsule->radius;
+    CapsuleSizes sizes = { .length = length };
+    sizes.sphere_volume = (float)x87_mul(x87_mul(x87_mul(radius, radius), radius), capsule_constant(CAPSULE_SPHERE_FACTOR_VA));
+    const double cylinder = x87_mul(x87_mul(x87_mul(length, radius), radius), capsule_constant(CAPSULE_PI_VA));
+    sizes.cylinder_volume = (float)cylinder;
+    const double per_volume = x87_div(capsule_constant(CAPSULE_ONE_VA), x87_add(cylinder, sizes.sphere_volume));
+    sizes.sphere_mass = (float)x87_mul(x87_mul(sizes.sphere_volume, per_volume), capsule->mass);
+    sizes.cylinder_mass = (float)x87_mul(x87_mul(per_volume, sizes.cylinder_volume), capsule->mass);
+    return sizes;
+}
+
+/* the two words a solid does not set are not copied */
+static void capsule_solid_add(uint32_t list_va, uint32_t *capacity, const SolidPropertiesBlock *solid)
+{
+    SolidPartList *list = GUEST(SolidPartList, list_va);
+    const uint32_t grow[2] = { list_va, (uint32_t)sizeof *solid };
+    if (list->count == (int32_t)(*capacity & ~CAPSULE_LIST_NOT_OWN))
+        guest_call(CAPSULE_LIST_GROW_VA, 0, 0, 2, grow);
+    SolidPropertiesBlock *entry = &GUEST(SolidPropertiesBlock, list->part)[list->count];
+    list->count++;
+    entry->solid.volume = solid->solid.volume;
+    entry->solid.mass = solid->solid.mass;
+    memcpy(entry->solid.centre_of_mass, solid->solid.centre_of_mass, sizeof entry->solid.centre_of_mass);
+    memcpy(entry->solid.inertia, solid->solid.inertia, sizeof entry->solid.inertia);
+    memcpy(entry->second_inertia, solid->second_inertia, sizeof entry->second_inertia);
+}
+
+/* the placement: the turn, then where */
+static void capsule_solid_place(SolidPropertiesBlock *solid, const CapsuleFrame *frame)
+{
+    memcpy(solid->second_inertia, frame->rows, sizeof frame->rows);
+    memcpy(solid->second_inertia[3], frame->middle, sizeof frame->middle);
+}
+
+static void capsule_cylinder_add(uint32_t frame_va, const CapsuleSizes *sizes, float radius)
+{
+    CapsuleFrame *frame = GUEST(CapsuleFrame, frame_va);
+    SolidPropertiesBlock *cylinder = &frame->cylinder;
+    const float radius_squared = (float)x87_mul(radius, radius), across_factor = capsule_constant(CAPSULE_ACROSS_FACTOR_VA);
+    guest_thiscall(CAPSULE_SOLID_RESET_VA, CAPSULE_LOCAL(frame_va, cylinder), 0, NULL);
+    const double by_length = x87_mul(x87_mul(x87_mul(sizes->length, sizes->length), across_factor), capsule_constant(CAPSULE_LENGTH_FACTOR_VA));
+    const float across = (float)x87_add(by_length, x87_mul(radius_squared, across_factor));
+    capsule_solid_place(cylinder, frame);
+    memset(cylinder->solid.inertia, 0, sizeof cylinder->solid.inertia);
+    cylinder->solid.inertia[0][0] = across;
+    cylinder->solid.inertia[1][1] = across;
+    cylinder->solid.inertia[2][2] = (float)x87_mul(radius_squared, capsule_constant(CAPSULE_HALF_VA));
+    memset(cylinder->solid.centre_of_mass, 0, sizeof cylinder->solid.centre_of_mass);
+    memset(frame->vector, 0, sizeof frame->vector);
+    frame->vector[0] = sizes->cylinder_mass;
+    const uint32_t scale = CAPSULE_LOCAL(frame_va, vector);
+    guest_thiscall(CAPSULE_ROWS_SCALE_VA, CAPSULE_LOCAL(frame_va, cylinder.solid.inertia), 1, &scale);
+    cylinder->solid.volume = sizes->cylinder_volume;
+    cylinder->solid.mass = sizes->cylinder_mass;
+    capsule_solid_add(CAPSULE_LOCAL(frame_va, solids), &frame->capacity, cylinder);
+}
+
+/* `along`: how far up the axis the flat side is; `centre`: from there to the centre of mass */
+static void capsule_half_sphere_add(uint32_t frame_va, const CapsuleSizes *sizes, float radius, int which, float along, uint32_t centre_va)
+{
+    CapsuleFrame *frame = GUEST(CapsuleFrame, frame_va);
+    const uint32_t solid_va = CAPSULE_LOCAL(frame_va, half_sphere) + (uint32_t)which * (uint32_t)sizeof(SolidPropertiesBlock);
+    const uint32_t inertia_va = solid_va + (uint32_t)offsetof(SolidPropertiesBlock, solid.inertia);
+    SolidPropertiesBlock *solid = GUEST(SolidPropertiesBlock, solid_va), *sphere = &frame->cylinder;
+    const uint32_t half = CAPSULE_LOCAL(frame_va, half);
+    guest_thiscall(CAPSULE_SOLID_RESET_VA, solid_va, 0, NULL);
+    capsule_solid_place(solid, frame);
+    memset(frame->vector, 0, sizeof frame->vector);
+    frame->vector[2] = along;
+    const uint32_t apply[2] = { CAPSULE_LOCAL(frame_va, rows), CAPSULE_LOCAL(frame_va, vector) };
+    guest_thiscall(CAPSULE_ROWS_APPLY_VA, CAPSULE_LOCAL(frame_va, vector), 2, apply);
+    for (int lane = 0; lane < 4; lane++) {
+        frame->vector[lane] = frame->vector[lane] + solid->second_inertia[3][lane];
+        solid->second_inertia[3][lane] = frame->vector[lane];
+    }
+    memset(solid->solid.centre_of_mass, 0, sizeof solid->solid.centre_of_mass);
+    solid->solid.centre_of_mass[2] = (float)x87_mul(radius, capsule_constant(centre_va));
+
+    const uint32_t whole[3] = { capsule_float_bits(radius), capsule_float_bits(sizes->sphere_mass), CAPSULE_LOCAL(frame_va, cylinder) };
+    memset(sphere->solid.inertia, 0, sizeof sphere->solid.inertia);
+    guest_call(CAPSULE_SPHERE_VA, 0, 0, 3, whole);
+    memcpy(solid->solid.inertia, sphere->solid.inertia, sizeof solid->solid.inertia);
+    memset(frame->half, 0, sizeof frame->half);
+    frame->half[0] = 0.5f;
+    guest_thiscall(CAPSULE_ROWS_SCALE_VA, inertia_va, 1, &half);
+    const float mass = (float)x87_mul(sizes->sphere_mass, capsule_constant(CAPSULE_HALF_VA));
+    const uint32_t point[3] = { solid_va + (uint32_t)offsetof(SolidPropertiesBlock, solid.centre_of_mass), capsule_float_bits(mass), inertia_va };
+    guest_call(CAPSULE_POINT_REMOVE_VA, 0, 0, 3, point);
+    solid->solid.volume = (float)x87_mul(sizes->sphere_volume, capsule_constant(CAPSULE_HALF_VA));
+    solid->solid.mass = mass;
+    capsule_solid_add(CAPSULE_LOCAL(frame_va, solids), &frame->capacity, solid);
+}
+
+static void capsule_solids_free(const CapsuleFrame *frame)
+{
+    const uint32_t manager = GUEST_U32(CAPSULE_MANAGER_VA);
+    if (frame->capacity & CAPSULE_LIST_NOT_OWN)
+        return;
+    const uint32_t release[3] = { frame->solids.part, frame->capacity * (uint32_t)sizeof(SolidPropertiesBlock), CAPSULE_LIST_TAG };
+    guest_thiscall(GUEST(const CapsuleManagerVtable, GUEST_U32(manager))->release, manager, 3, release);
+}
+
+static bool capsule_mass_properties(const CapsuleBetween *capsule, uint32_t out_va, uint32_t frame_va)
+{
+    CapsuleFrame *frame = GUEST(CapsuleFrame, frame_va);
+    const float *start = GUEST(const float, capsule->start), *end = GUEST(const float, capsule->end);
+    float axis[4];
+    if (capsule->mass <= capsule_constant(CAPSULE_ZERO_VA) || capsule->radius <= capsule_constant(CAPSULE_ZERO_VA))
+        return true;
+    for (int lane = 0; lane < 4; lane++)
+        axis[lane] = end[lane] - start[lane];
+    const float length = sqrtf(squares_xyz(axis));
+    capsule_rows_make(axis, length, frame_va);
+    for (int lane = 0; lane < 4; lane++)
+        frame->middle[lane] = 0.5f * (start[lane] + end[lane]);
+    frame->solids = (SolidPartList){ 0, 0 };
+    frame->capacity = CAPSULE_LIST_NOT_OWN;
+    const CapsuleSizes sizes = capsule_sizes(capsule, length);
+    const float half_length = (float)x87_mul(length, capsule_constant(CAPSULE_HALF_VA));
+    capsule_cylinder_add(frame_va, &sizes, capsule->radius);
+    capsule_half_sphere_add(frame_va, &sizes, capsule->radius, 0, half_length, CAPSULE_UPPER_CENTRE_VA);
+    capsule_half_sphere_add(frame_va, &sizes, capsule->radius, 1, -half_length, CAPSULE_LOWER_CENTRE_VA);
+    const uint32_t combine[2] = { CAPSULE_LOCAL(frame_va, solids), out_va };
+    guest_call(CAPSULE_SOLIDS_COMBINE_VA, 0, 0, 2, combine);     /* whether that failed is not looked at (kept) */
+    capsule_solids_free(frame);
+    return false;
+}
+
+/* cdecl (start, end, radius, mass, out); plain ret; a frame aligned to 16 with an exception record at its top; eax = 1 when
+ * refused, else 0. The list's blocks come from the memory manager: objects_writes_decline. */
+void matrix_glue_capsule_mass_properties(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(4), top = (entry - 4u) & ~0xFu, chain = GUEST_U32(g_fs_base);
+    const uint32_t radius_bits = guest_arg(2), mass_bits = guest_arg(3);
+    CapsuleBetween capsule = { .start = guest_arg(0), .end = guest_arg(1) };
+    memcpy(&capsule.radius, &radius_bits, sizeof capsule.radius);
+    memcpy(&capsule.mass, &mass_bits, sizeof capsule.mass);
+    GUEST_U32(entry - 0x04u) = g_ebp;
+    GUEST_U32(top - 0x04u) = 0;
+    GUEST_U32(top - 0x08u) = CAPSULE_HANDLER_VA;
+    GUEST_U32(top - 0x0Cu) = chain;
+    GUEST_U32(g_fs_base) = top - 0x0Cu;
+    g_esp = top - 0x280u;
+    g_eax = capsule_mass_properties(&capsule, out, top - 0x280u) ? 1u : 0u;
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    guest_return(0);
+}
