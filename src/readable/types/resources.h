@@ -59,12 +59,15 @@ _Static_assert(offsetof(ResourceSet, index_va) == 0x240, "ResourceSet.index_va")
  * blocks loaded now, -1 terminated. */
 #define RESOURCE_LOADED_BLOCKS 4
 typedef struct {
-    uint8_t  unknown_0x000[0xB9C];
+    uint8_t  unknown_0x000[0x4B4];
+    uint32_t cache_va;           /* +0x4B4 ResourceCache * (resources.c) */
+    uint8_t  unknown_0x4B8[0xB9C - 0x4B8];
     uint32_t sets_va[2];         /* +0xB9C ResourceSet * */
     uint32_t current_set;        /* +0xBA4 */
     uint8_t  unknown_0xBA8[0x40];
     uint32_t loaded_blocks[RESOURCE_LOADED_BLOCKS];   /* +0xBE8 */
 } ResourceDatabase;
+_Static_assert(offsetof(ResourceDatabase, cache_va) == 0x4B4, "ResourceDatabase.cache_va");
 _Static_assert(offsetof(ResourceDatabase, sets_va) == 0xB9C, "ResourceDatabase.sets_va");
 _Static_assert(offsetof(ResourceDatabase, current_set) == 0xBA4, "ResourceDatabase.current_set");
 _Static_assert(offsetof(ResourceDatabase, loaded_blocks) == 0xBE8, "ResourceDatabase.loaded_blocks");
@@ -94,6 +97,19 @@ typedef struct {
     uint32_t find;               /* +0x10 (type, name) -> resource address, 0x000DB500 */
 } ResourceManagerVtable;
 _Static_assert(offsetof(ResourceManagerVtable, find) == 0x10, "ResourceManagerVtable.find");
+
+/* What a loaded thing (a mesh, a texture) keeps to find its data: 0x0019FDD0 is told it is in
+ * use each time it is drawn. */
+typedef struct {
+    uint32_t type;               /* +0x00  a CRC, as in resource_find */
+    uint8_t  unknown_0x04[4];
+    uint32_t block;              /* +0x08  number in ResourceIndex.blocks_va */
+    uint32_t offset;             /* +0x0C  from the block's base */
+    uint8_t  unknown_0x10[4];
+    uint32_t waiter;             /* +0x14  told when the block's data is there, or 0 */
+} ResourceHandle;
+_Static_assert(offsetof(ResourceHandle, block) == 0x08, "ResourceHandle layout");
+_Static_assert(offsetof(ResourceHandle, waiter) == 0x14, "ResourceHandle layout");
 
 /* The object at 0x00250B6C points to; the manager hangs off it. */
 typedef struct {

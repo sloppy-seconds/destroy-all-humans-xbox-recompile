@@ -576,3 +576,1588 @@ void contact_glue_box_deepest_corner(void)
     memcpy(&g_eax, &feature->sign, sizeof g_eax);
     guest_return(8);
 }
+
+/* 0x0005D910: tell one side of a contact about it. Each body's owner is asked for (slot
+ * +0x48 of its vtable, 0x0007D3E0). The message carries the other side's owner and a copy of
+ * the contact; for the second body the copy is turned round (0x001347D0: bodies and ids
+ * swapped, normal negated) so each side reads it as its own. Nothing is sent when the other
+ * body has no owner; the receiver itself is not tested (kept). */
+#define CONTACT_MESSAGE_INIT_VA 0x00111440u      /* thiscall (message), (id) */
+#define CONTACT_MESSAGE_VTABLE  0x00229C38u
+#define CONTACT_COPY_VA         0x00047260u      /* thiscall (to), (from) */
+#define CONTACT_MIRROR_VA       0x001347D0u      /* thiscall (contact) */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t body[2];            /* +0x1C */
+    uint16_t unknown_0x24;       /* and two bytes no copy moves */
+    uint32_t unknown_0x28[2];
+    float    speed;              /* +0x30  of one body relative to the other, at the point */
+    float    normal_speed;       /* +0x34  its part along the normal, without a sign */
+} ContactEvent;
+_Static_assert(offsetof(ContactEvent, body) == 0x1C, "ContactEvent layout");
+_Static_assert(offsetof(ContactEvent, speed) == 0x30, "ContactEvent layout");
+_Static_assert(sizeof(ContactEvent) == 0x38, "ContactEvent layout");
+typedef struct {
+    uint32_t     vtable, id;     /* +0x00, +0x04 */
+    uint32_t     other;          /* +0x08  the other side's game object */
+    ContactEvent contact;        /* +0x0C */
+} ContactMessage;
+_Static_assert(offsetof(ContactMessage, contact) == 0x0C, "ContactMessage layout");
+
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t owner; } ContactBodyVtable;      /* +0x48  () */
+_Static_assert(offsetof(ContactBodyVtable, owner) == 0x48, "ContactBodyVtable layout");
+typedef struct { uint8_t unknown_0x00[8]; uint32_t message; } ContactOwnerVtable;      /* +0x08  (message) */
+_Static_assert(offsetof(ContactOwnerVtable, message) == 8, "ContactOwnerVtable layout");
+
+static uint32_t contact_body_owner(uint32_t body)
+{
+    if (!body)
+        return 0;
+    return guest_thiscall(GUEST(const ContactBodyVtable, *GUEST(const uint32_t, body))->owner, body, 0, NULL);
+}
+
+static void contact_tell_side(uint32_t id, uint32_t contact_va, bool second_side, uint32_t message_va)
+{
+    const ContactEvent *contact = GUEST(const ContactEvent, contact_va);
+    const uint32_t first = contact_body_owner(contact->body[0]);
+    const uint32_t second = contact_body_owner(contact->body[1]);
+    const uint32_t other = second_side ? first : second, receiver = second_side ? second : first;
+    const uint32_t copy_va = message_va + (uint32_t)offsetof(ContactMessage, contact);
+    ContactMessage *message = GUEST(ContactMessage, message_va);
+    if (!other)
+        return;
+    guest_thiscall(CONTACT_MESSAGE_INIT_VA, message_va, 1, &id);
+    message->vtable = CONTACT_MESSAGE_VTABLE;
+    message->other = other;
+    guest_thiscall(CONTACT_COPY_VA, copy_va, 1, &contact_va);
+    if (second_side)
+        guest_thiscall(CONTACT_MIRROR_VA, copy_va, 0, NULL);
+    guest_thiscall(GUEST(const ContactOwnerVtable, *GUEST(const uint32_t, receiver))->message, receiver, 1, &message_va);
+}
+
+/* Registers: id in ecx, contact in edx; one stack argument of which the low byte is tested;
+ * ret 4; no caller reads a result. The message is a local 0x14 bytes into the 0x58-byte frame.
+ * The original also clears seven fields of the copy before copying over all of them. */
+void contact_glue_tell_side(void)
+{
+    const uint32_t entry = g_esp, id = g_ecx, contact = g_edx;
+    const bool second_side = (guest_arg(0) & 0xFFu) != 0;
+    g_esp = entry - 0x58u;
+    contact_tell_side(id, contact, second_side, entry - 0x58u + 0x14u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* What the receiver does with the message is not bounded: always declined, checked against a
+ * recording instead (DAH_READABLE=trace). */
+int contact_writes_tell_side(GuestRange *out, int max)
+{
+    (void)out;
+    (void)max;
+    return -1;
+}
+
+/* 0x00134810: how fast two bodies meet at a contact point. v = velocity of a there - velocity
+ * of b there (a side which is no moving body counts as still); speed = sqrt((v.y^2 + v.x^2) + v.z^2)
+ * and normal_speed = |(v.y * n.y + v.x * n.x) + v.z * n.z|. */
+#define CONTACT_FLOAT_ABS_VA 0x000D41A0u         /* (float), result on the x87 */
+enum { CONTACT_SIDE_MOVES = 1 };
+
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t kind;               /* +0x18  CONTACT_SIDE_MOVES: `body` is a rigid body */
+    uint32_t unknown_0x1C;
+    uint32_t body;               /* +0x20  ContactRigidBody * */
+} ContactSide;
+_Static_assert(offsetof(ContactSide, body) == 0x20, "ContactSide layout");
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t motion; } ContactRigidBody;        /* +0x3C */
+_Static_assert(offsetof(ContactRigidBody, motion) == 0x3C, "ContactRigidBody layout");
+typedef struct { uint8_t unknown_0x00[0x58]; uint32_t point_velocity; } ContactMotionVtable;   /* +0x58  (point, out) */
+_Static_assert(offsetof(ContactMotionVtable, point_velocity) == 0x58, "ContactMotionVtable layout");
+typedef struct { float x, y, z, w; } ContactVec4;
+
+static void contact_side_velocity(const ContactSide *side, uint32_t point, uint32_t velocity_va)
+{
+    const uint32_t args[2] = { point, velocity_va };
+    *GUEST(ContactVec4, velocity_va) = (ContactVec4){ 0.0f, 0.0f, 0.0f, 0.0f };
+    if (side->kind != CONTACT_SIDE_MOVES)
+        return;
+    const uint32_t motion = GUEST(const ContactRigidBody, side->body)->motion;
+    guest_thiscall(GUEST(const ContactMotionVtable, *GUEST(const uint32_t, motion))->point_velocity, motion, 2, args);
+}
+
+/* `velocities`: room for the two, in the original's frame */
+static void contact_relative_speed(ContactEvent *contact, const ContactSide *a, const ContactSide *b,
+                                   uint32_t point, const ContactVec4 *normal, uint32_t velocities)
+{
+    const uint32_t velocity_b = velocities + (uint32_t)sizeof(ContactVec4);
+    contact_side_velocity(a, point, velocities);
+    contact_side_velocity(b, point, velocity_b);
+    const ContactVec4 *va = GUEST(const ContactVec4, velocities), *vb = GUEST(const ContactVec4, velocity_b);
+    const float x = va->x - vb->x, y = va->y - vb->y, z = va->z - vb->z;
+    contact->speed = sqrtf(z * z + (y * y + x * x));
+    const float along = z * normal->z + (y * normal->y + x * normal->x);
+    uint32_t bits;
+    memcpy(&bits, &along, sizeof bits);
+    guest_thiscall(CONTACT_FLOAT_ABS_VA, bits, 1, &bits);
+    contact->normal_speed = (float)guest_pop_st0();
+}
+
+/* thiscall (the contact), (a, b, point, normal); ret 0x10; neither caller reads a result. The
+ * 16-byte aligned frame is 0x40 bytes, the velocities 0x10 bytes into it. */
+void contact_glue_relative_speed(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x40u;
+    const uint32_t a = guest_arg(0), b = guest_arg(1), point = guest_arg(2), normal = guest_arg(3);
+    ContactEvent *contact = GUEST(ContactEvent, g_ecx);
+    g_esp = frame;
+    contact_relative_speed(contact, GUEST(const ContactSide, a), GUEST(const ContactSide, b), point,
+                           GUEST(const ContactVec4, normal), frame + 0x10u);
+    g_esp = entry;
+    guest_return(16);
+}
+
+/* every motion class has 0x000C0A60 for the velocity, which writes only the frame */
+int contact_writes_relative_speed(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ContactEvent, speed), 2 * sizeof(float));
+}
+
+/* 0x0007D660: open a gap in an array of contacts kept in place (a count, then the contacts):
+ * everything from `from` to the end moves up so that it starts at `to`, last one first, and
+ * the count grows by the size of the gap. The caller (0x0007D600) fills the gap. */
+typedef struct { int32_t count; ContactEvent contact[1]; } ContactArray;                 /* +0x04 */
+_Static_assert(offsetof(ContactArray, contact) == 4, "ContactArray layout");
+typedef struct { int32_t gap, constructed, assigned; } ContactMove;
+
+/* The original counts the contacts moved past the old end (made there) and those moved
+ * over old ones apart; a gap wider than the tail still moves a whole gap's worth (kept). Its test
+ * for a new place at address 0 is left out: a place inside the array is never there. */
+static ContactMove contact_move_sizes(const ContactArray *array, uint32_t array_va, uint32_t to, uint32_t from)
+{
+    const int32_t size = (int32_t)sizeof(ContactEvent), gap = (int32_t)(to - from) / size;
+    const uint32_t end = array_va + (uint32_t)offsetof(ContactArray, contact) + (uint32_t)array->count * (uint32_t)size;
+    const int32_t tail = (int32_t)(end - from) / size;
+    const int32_t assigned = tail > 0 ? tail - gap : 0;
+    return (ContactMove){ gap, tail > 0 ? tail - assigned : 0, assigned };
+}
+
+static void contact_array_open_gap(ContactArray *array, ContactMove move)
+{
+    const int32_t moved = move.constructed + (move.assigned > 0 ? move.assigned : 0);
+    ContactEvent *last = array->contact + (array->count - 1);
+    for (int32_t i = 0; i < moved; i++) {
+        const ContactEvent *old = last - i;
+        ContactEvent *new = last - i + move.gap;
+        memcpy(new, old, offsetof(ContactEvent, unknown_0x24) + sizeof old->unknown_0x24);
+        memcpy(new->unknown_0x28, old->unknown_0x28, sizeof *old - offsetof(ContactEvent, unknown_0x28));
+    }
+    array->count += move.gap;
+}
+
+/* how many contacts the unrolled copy loop (four a turn) does before its remainder loop */
+static int32_t contact_unrolled_count(int32_t count) { return count >= 4 ? count & ~3 : 0; }
+
+/* thiscall, (to, from); ret 8; the caller reads no result. The original keeps the number of
+ * contacts moved over old ones in the first argument's slot, and in the second's how many its
+ * last unrolled loop did (that of the assigned ones, else that of the made ones). It also tests
+ * the address of each contact it makes for 0, which an address inside the array never is. */
+void contact_glue_array_open_gap(void)
+{
+    ContactArray *array = GUEST(ContactArray, g_ecx);
+    const ContactMove move = contact_move_sizes(array, g_ecx, guest_arg(0), guest_arg(1));
+    contact_array_open_gap(array, move);
+    GUEST_U32(g_esp + 4u) = (uint32_t)move.assigned;
+    GUEST_U32(g_esp + 8u) = (uint32_t)contact_unrolled_count(move.assigned >= 4 ? move.assigned : move.constructed);
+    guest_return(8);
+}
+
+int contact_writes_array_open_gap(GuestRange *out, int max)
+{
+    const ContactArray *array = GUEST(const ContactArray, g_ecx);
+    const ContactMove move = contact_move_sizes(array, g_ecx, guest_arg(0), guest_arg(1));
+    const int32_t moved = move.constructed + (move.assigned > 0 ? move.assigned : 0);
+    const uint32_t size = (uint32_t)sizeof(ContactEvent);
+    const uint32_t first = g_ecx + (uint32_t)offsetof(ContactArray, contact)
+                           + (uint32_t)(array->count - moved + move.gap) * size;
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(int32_t));
+    n = add_write_range(out, max, n, g_esp + 4u, 2 * sizeof(uint32_t));
+    return moved > 0 ? add_write_range(out, max, n, first, (uint32_t)moved * size) : n;
+}
+
+/* ------------------------------------------------ sending a contact update */
+
+#define MEM_FILL_VA 0x000D51D0u          /* registers: to, byte; (bytes) */
+#define CONTACT_OPTION_LEVEL 0x1Fu       /* the low bits of ContactUpdate.options */
+#define CONTACT_LEVELS 11u
+
+/* Keeps the body it sends to and the level last sent. */
+typedef struct {
+    uint32_t body;               /* +0x00  Body *, whose model takes the update */
+    uint8_t  unknown_0x04[0x0C];
+    uint32_t level;              /* +0x10 */
+} ContactSender;
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t model; } BodyWithModel;       /* +0x18 */
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t apply_update; } ModelVtable;  /* +0x24: (ContactUpdate *) */
+_Static_assert(sizeof(ContactUpdate) == 0x24, "ContactUpdate size");
+_Static_assert(offsetof(ContactSender, level) == 0x10, "ContactSender layout");
+_Static_assert(offsetof(BodyWithModel, model) == 0x18, "BodyWithModel layout");
+_Static_assert(offsetof(ModelVtable, apply_update) == 0x24, "ModelVtable layout");
+
+/* 0x001088D0: send a contact update to the body: the two vectors and the options when it is an
+ * active one, else an update of zeroes. The body's model applies it. The options' level, read
+ * back from the message, is kept; from 11 up it counts as 0. `message_va` is room for the
+ * update. */
+static void contact_send(ContactSender *sender, uint32_t active, uint32_t first_va, uint32_t second_va,
+                         uint32_t options, uint32_t message_va)
+{
+    ContactUpdate *update = GUEST(ContactUpdate, message_va);
+    if (active) {
+        update->active = active;
+        memcpy(update->first, GUEST(const float, first_va), sizeof update->first);
+        memcpy(update->second, GUEST(const float, second_va), sizeof update->second);
+        update->options = options;
+    } else {
+        const uint32_t bytes = sizeof(ContactUpdate);
+        guest_call(MEM_FILL_VA, message_va, 0, 1, &bytes);
+    }
+    update->body = sender->body;
+    const uint32_t model = GUEST(const BodyWithModel, update->body)->model;
+    guest_thiscall(GUEST(const ModelVtable, GUEST_U32(model))->apply_update, model, 1, &message_va);
+    const uint32_t level = update->options & CONTACT_OPTION_LEVEL;
+    sender->level = level < CONTACT_LEVELS ? level : 0;
+}
+
+/* thiscall (active, first, second, options); ret 16; the frame is the message and one saved
+ * register; no result */
+void contact_glue_send(void)
+{
+    const uint32_t entry = g_esp, message = entry - (uint32_t)sizeof(ContactUpdate);
+    const uint32_t active = guest_arg(0), first = guest_arg(1), second = guest_arg(2), options = guest_arg(3);
+    g_esp = message - 4u;
+    contact_send(GUEST(ContactSender, g_ecx), active, first, second, options, message);
+    g_esp = entry;
+    guest_return(16);
+}
+
+/* How the model classes apply an update: not at all, 0x000F0940 (apply_update_record) and
+ * 0x000F3010 (contact_apply, above); the last two write the body's flags and its detail. */
+#define APPLY_NOTHING_VA 0x000C7E80u
+#define APPLY_RECORD_VA  0x000F0940u
+#define APPLY_CONTACT_VA 0x000F3010u
+
+int contact_writes_send(GuestRange *out, int max)
+{
+    const uint32_t body = GUEST(const ContactSender, g_ecx)->body;
+    const uint32_t apply = GUEST(const ModelVtable, GUEST_U32(GUEST(const BodyWithModel, body)->model))->apply_update;
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ContactSender, level), sizeof(uint32_t));
+    if (apply == APPLY_NOTHING_VA)
+        return n;
+    if (apply != APPLY_RECORD_VA && apply != APPLY_CONTACT_VA)
+        return -1;
+    n = add_write_range(out, max, n, body + (uint32_t)offsetof(Body, flags), sizeof(uint32_t));
+    if (guest_arg(0)) {
+        const uint32_t detail = GUEST(const Body, body)->detail;
+        n = add_write_range(out, max, n, detail + (uint32_t)offsetof(BodyDetail, first), sizeof(float) * 3);
+        n = add_write_range(out, max, n, detail + (uint32_t)offsetof(BodyDetail, second), sizeof(float) * 3);
+        n = add_write_range(out, max, n, detail + (uint32_t)offsetof(BodyDetail, distance), sizeof(float));
+    }
+    return n;
+}
+
+/* ------------------------------------------------ an object hit: the update its body gets */
+
+/* An object that can be hit, and the message of a hit. */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x24];
+    uint32_t sender;             /* +0x28  ContactSender * */
+} HitObject;
+typedef struct { uint8_t unknown_0x00[0x88]; uint32_t clear_update; } HitObjectVtable;     /* +0x88  () */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    float    point[3];           /* +0x0C */
+    uint8_t  unknown_0x18[8];
+    uint32_t source;             /* +0x20  HitSource *, 0 when nothing made it */
+    uint8_t  unknown_0x24[8];
+    uint32_t options;            /* +0x2C  as ContactUpdate.options */
+} HitMessage;
+typedef struct {
+    uint32_t vtable;
+    uint32_t unknown_0x04;
+    uint32_t kind;               /* +0x08 */
+} HitSource;
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t attribute; } HitSourceVtable;         /* +0x3C  (number) */
+_Static_assert(offsetof(HitObject, sender) == 0x28, "HitObject layout");
+_Static_assert(offsetof(HitObjectVtable, clear_update) == 0x88, "HitObjectVtable layout");
+_Static_assert(offsetof(HitMessage, source) == 0x20, "HitMessage layout");
+_Static_assert(offsetof(HitMessage, options) == 0x2C, "HitMessage layout");
+_Static_assert(offsetof(HitSource, kind) == 0x08, "HitSource layout");
+_Static_assert(offsetof(HitSourceVtable, attribute) == 0x3C, "HitSourceVtable layout");
+
+#define CONTACT_SEND_VA  0x001088D0u     /* thiscall (active, first, second, options) */
+#define VEC3_NOWHERE_VA  0x00278BECu     /* three floats the game sets up when it starts */
+#define HIT_CLEAR_VA     0x001098E0u
+enum { HIT_ATTRIBUTE = 7, HIT_SOURCE_WITH_OPTIONS = 5 };
+
+/* 0x001098E0 (slot +0x88 of 32 object classes): the object is no longer hit: its body gets the
+ * update of zeroes. */
+static void hit_object_clear(const HitObject *object)
+{
+    const uint32_t args[4] = { 0, VEC3_NOWHERE_VA, VEC3_NOWHERE_VA, 0 };
+    guest_thiscall(CONTACT_SEND_VA, object->sender, 4, args);
+}
+
+/* thiscall, no arguments; plain ret; nothing saved; no result */
+void contact_glue_hit_object_clear(void)
+{
+    hit_object_clear(GUEST(const HitObject, g_ecx));
+    guest_return(0);
+}
+
+static uint32_t hit_source_attribute(uint32_t source_va)
+{
+    const uint32_t vtable = GUEST(const HitSource, source_va)->vtable, number = HIT_ATTRIBUTE;
+    return guest_thiscall(GUEST(const HitSourceVtable, vtable)->attribute, source_va, 1, &number);
+}
+
+/* 0x00109870 (slot +0x84 of the same): the object is hit: its body gets the update with
+ * attribute 7 of what hit it, the direction given and the point of the message. Only a source of
+ * kind 5 passes its options on, but the level kept is always the message's. A hit without a
+ * source, or by one without the attribute, clears the update. */
+static void hit_object_take(uint32_t object_va, uint32_t message_va, uint32_t direction_va)
+{
+    const HitObject *object = GUEST(const HitObject, object_va);
+    const HitMessage *message = GUEST(const HitMessage, message_va);
+    const uint32_t source = message->source, sender = object->sender;
+
+    if (!source || !hit_source_attribute(source)) {
+        guest_thiscall(GUEST(const HitObjectVtable, object->vtable)->clear_update, object_va, 0, NULL);
+        return;
+    }
+    uint32_t args[4] = { hit_source_attribute(source), direction_va,
+                         message_va + (uint32_t)offsetof(HitMessage, point), 0 };
+    if (GUEST(const HitSource, source)->kind == HIT_SOURCE_WITH_OPTIONS)
+        args[3] = message->options;
+    guest_thiscall(CONTACT_SEND_VA, sender, 4, args);
+    GUEST(ContactSender, sender)->level = message->options & CONTACT_OPTION_LEVEL;
+}
+
+/* thiscall (message, direction); ret 8; four saved registers; no result */
+void contact_glue_hit_object_take(void)
+{
+    const uint32_t entry = g_esp, message = guest_arg(0), direction = guest_arg(1);
+    g_esp = entry - 0x10u;
+    hit_object_take(g_ecx, message, direction);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* What a send writes, an active one or not (contact_writes_send, for a sender named here). The
+ * attribute methods are taken to be getters that write nothing. */
+static int hit_send_ranges(GuestRange *out, int max, uint32_t sender_va, bool may_be_active)
+{
+    const uint32_t body_va = GUEST(const ContactSender, sender_va)->body;
+    const uint32_t model = GUEST(const BodyWithModel, body_va)->model;
+    const uint32_t apply = GUEST(const ModelVtable, GUEST_U32(model))->apply_update;
+    const uint32_t detail = GUEST(const Body, body_va)->detail;
+    int n = add_write_range(out, max, 0, sender_va + (uint32_t)offsetof(ContactSender, level), sizeof(uint32_t));
+    if (apply == APPLY_NOTHING_VA)
+        return n;
+    if (apply != APPLY_RECORD_VA && apply != APPLY_CONTACT_VA)
+        return -1;
+    n = add_write_range(out, max, n, body_va + (uint32_t)offsetof(Body, flags), sizeof(uint32_t));
+    if (!may_be_active || !detail)
+        return n;
+    n = add_write_range(out, max, n, detail + (uint32_t)offsetof(BodyDetail, first), sizeof(float) * 3);
+    n = add_write_range(out, max, n, detail + (uint32_t)offsetof(BodyDetail, second), sizeof(float) * 3);
+    return add_write_range(out, max, n, detail + (uint32_t)offsetof(BodyDetail, distance), sizeof(float));
+}
+
+int contact_writes_hit_object_clear(GuestRange *out, int max)
+{
+    return hit_send_ranges(out, max, GUEST(const HitObject, g_ecx)->sender, false);
+}
+
+int contact_writes_hit_object_take(GuestRange *out, int max)
+{
+    const HitObject *object = GUEST(const HitObject, g_ecx);
+    if (GUEST(const HitObjectVtable, object->vtable)->clear_update != HIT_CLEAR_VA)
+        return -1;
+    return hit_send_ranges(out, max, object->sender, GUEST(const HitMessage, guest_arg(0))->source != 0);
+}
+
+/* ------------------------------------------------ which part of a shape was hit */
+
+/* A shape as this lookup reads it: some kinds are made of parts, numbered by key, and some
+ * hold another shape. */
+typedef struct {
+    uint32_t vtable;             /* +0x00  CollisionShapeVtable * */
+    uint32_t unknown_0x04;
+    uint32_t user_data;          /* +0x08 */
+    uint32_t inner;              /* +0x0C  the shape it holds */
+} CollisionShape;
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t kind;               /* +0x14  () -> kind */
+    uint8_t  unknown_0x18[0x0C];
+    uint32_t cast_ray;           /* +0x24  (ray, collidable, collector) */
+    uint8_t  unknown_0x28[0x0C];
+    uint32_t part;               /* +0x34  (key, buffer) -> shape */
+} CollisionShapeVtable;
+typedef struct { uint32_t shape; } ShapeReference;
+_Static_assert(offsetof(CollisionShape, inner) == 0x0C, "CollisionShape layout");
+_Static_assert(offsetof(CollisionShapeVtable, kind) == 0x14, "CollisionShapeVtable layout");
+_Static_assert(offsetof(CollisionShapeVtable, cast_ray) == 0x24, "CollisionShapeVtable layout");
+_Static_assert(offsetof(CollisionShapeVtable, part) == 0x34, "CollisionShapeVtable layout");
+
+enum {                                   /* the kinds that lead to parts */
+    SHAPE_PARTS_A = 2, SHAPE_PARTS_B = 10,          /* made of parts */
+    SHAPE_HOLDS_PARTS_A = 3, SHAPE_HOLDS_PARTS_B = 19,  /* holds a shape made of parts */
+    SHAPE_HOLDS_HOLDER = 20,                        /* holds a shape that holds one */
+};
+#define SHAPE_KEY_WHOLE  0xFFFFFFFFu     /* the hit was on the shape itself */
+#define SHAPE_PART_BUFFER 0x100u         /* room a part may be built in */
+
+/* 0x0012AC30: the user data of the shape a hit landed on: of the part the key names when the
+ * shape has parts, else of the shape itself. */
+static uint32_t shape_hit_user_data(const ShapeReference *of, uint32_t key, uint32_t buffer_va)
+{
+    const uint32_t shape_va = of->shape;
+    const CollisionShape *shape = GUEST(const CollisionShape, shape_va);
+    const uint32_t args[2] = { key, buffer_va };
+    uint32_t parts_va;
+    if (key == SHAPE_KEY_WHOLE)
+        return shape->user_data;
+    switch (guest_thiscall(GUEST(const CollisionShapeVtable, shape->vtable)->kind, shape_va, 0, NULL)) {
+    case SHAPE_PARTS_A:
+    case SHAPE_PARTS_B:
+        parts_va = shape_va;
+        break;
+    case SHAPE_HOLDS_PARTS_A:
+    case SHAPE_HOLDS_PARTS_B:
+        parts_va = shape->inner;
+        break;
+    case SHAPE_HOLDS_HOLDER:
+        parts_va = GUEST(const CollisionShape, shape->inner)->inner;
+        break;
+    default:
+        return shape->user_data;
+    }
+    const uint32_t vtable = GUEST(const CollisionShape, parts_va)->vtable;
+    const uint32_t part = guest_thiscall(GUEST(const CollisionShapeVtable, vtable)->part, parts_va, 2, args);
+    return GUEST(const CollisionShape, part)->user_data;
+}
+
+/* The reference in ecx, the key in edx; plain ret; a frame aligned to 16 with the buffer at
+ * its top. Nothing outside the frame is written: the part methods (0x00138990, 0x001642E0,
+ * 0x00164CE0) build the part in the buffer. */
+void contact_glue_shape_hit_user_data(void)
+{
+    const uint32_t entry = g_esp, buffer = ((entry - 4u) & ~15u) - SHAPE_PART_BUFFER;
+    g_esp = buffer - 0x10u;
+    g_eax = shape_hit_user_data(GUEST(const ShapeReference, g_ecx), g_edx, buffer);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int contact_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
+
+/* ------------------------------------------------ phantoms: volumes that list what is in them */
+
+/* What two overlapping things are to the broad phase: a handle inside each world object. */
+#define OVERLAP_KIND_PHANTOM 2u
+typedef struct { uint32_t unknown_0x00[2]; uint32_t kind; } OverlapHandle;                    /* +0x08 */
+typedef struct { uint32_t handle[2]; } OverlapPair;                                           /* OverlapHandle * */
+typedef struct {
+    uint8_t       unknown_0x00[0x10];
+    OverlapHandle overlap;       /* +0x10 */
+    uint32_t      unknown_0x1C;
+    uint32_t      phantom;       /* +0x20  Phantom * */
+} WorldObject;
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t overlap_begun;      /* +0x1C  (world object, a dword whose low byte is 0) */
+    uint32_t overlap_ended;      /* +0x20  (world object) */
+} PhantomVtable;
+_Static_assert(offsetof(WorldObject, overlap) == 0x10, "WorldObject layout");
+_Static_assert(offsetof(WorldObject, phantom) == 0x20, "WorldObject layout");
+_Static_assert(offsetof(PhantomVtable, overlap_ended) == 0x20, "PhantomVtable layout");
+
+typedef enum { OVERLAP_BEGUN, OVERLAP_ENDED } OverlapChange;
+
+static uint32_t world_object_of(uint32_t handle_va)
+{
+    return handle_va ? handle_va - (uint32_t)offsetof(WorldObject, overlap) : 0;
+}
+
+/* If this side of the pair is a phantom, tell it what happened with the other side. Returns
+ * whether it did, with the other object in *other_va. */
+static bool overlap_tell(const OverlapPair *pair, int side, OverlapChange change, uint32_t *other_va)
+{
+    const uint32_t handle = pair->handle[side];
+    if (GUEST(const OverlapHandle, handle)->kind != OVERLAP_KIND_PHANTOM)
+        return false;
+    const uint32_t phantom = GUEST(const WorldObject, world_object_of(handle))->phantom;
+    const uint32_t other = world_object_of(pair->handle[1 - side]);
+    const PhantomVtable *methods = GUEST(const PhantomVtable, GUEST_U32(phantom));
+    /* a one-byte false, put in the low byte of a dword that held the phantom's address */
+    const uint32_t args[2] = { other, phantom & ~0xFFu };
+    *other_va = other;
+    if (change == OVERLAP_BEGUN)
+        guest_thiscall(methods->overlap_begun, phantom, 2, args);
+    else
+        guest_thiscall(methods->overlap_ended, phantom, 1, args);
+    return true;
+}
+
+/* 0x000C6160: the broad phase found two things overlapping: each of them that is a phantom
+ * hears of the other. */
+static void overlap_begun(const OverlapPair *pair)
+{
+    uint32_t other;
+    overlap_tell(pair, 0, OVERLAP_BEGUN, &other);
+    overlap_tell(pair, 1, OVERLAP_BEGUN, &other);
+}
+
+/* Slots +0x04 and +0x08 of the broad phase's listener (vtable 0x00231644); its own object in
+ * ecx is not read. One argument, the pair; ret 4; one saved register; no result. */
+void contact_glue_overlap_begun(void)
+{
+    const uint32_t entry = g_esp, pair = guest_arg(0);
+    g_esp = entry - 4u;
+    overlap_begun(GUEST(const OverlapPair, pair));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000C61E0: the same for two things that no longer overlap. The second message is a tail
+ * jump: it goes out from the caller's own frame, and the argument slot is left holding what
+ * was sent. */
+void contact_glue_overlap_ended(void)
+{
+    const uint32_t entry = g_esp, pair = guest_arg(0);
+    uint32_t other;
+    g_esp = entry - 4u;
+    overlap_tell(GUEST(const OverlapPair, pair), 0, OVERLAP_ENDED, &other);
+    g_esp = entry;
+    if (overlap_tell(GUEST(const OverlapPair, pair), 1, OVERLAP_ENDED, &other))
+        GUEST_U32(entry + 4u) = other;
+    guest_return(4);
+}
+
+/* The phantoms' methods and the routines below hand over to code of many classes: checked with
+ * DAH_READABLE=trace, never by running them twice. */
+int contact_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+typedef struct { float lane[4]; } PhantomVec4;
+typedef struct { PhantomVec4 low, high; } PhantomBounds;
+
+/* A box-shaped phantom: its box, and the things whose boxes touch it. */
+typedef struct {
+    uint32_t      unknown_0x00[2];
+    uint32_t      world;         /* +0x08  PhantomWorld * */
+    uint8_t       unknown_0x0C[0x54];
+    PhantomBounds bounds;        /* +0x60 */
+    uint32_t      inside;        /* +0x80  Collidable *[] */
+    int32_t       inside_count;  /* +0x84 */
+} BoxPhantom;
+typedef struct { uint8_t unknown_0x00[0xD0]; uint32_t filter; } PhantomWorld;                 /* +0xD0 */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t ray_part_filter; } CollisionFilter;     /* +0x10: an interface */
+typedef struct { uint32_t shape; uint32_t key; uint32_t motion; } Collidable;                 /* +0x08  CollidableMotion * */
+typedef struct { uint8_t unknown_0x00[0x20]; PhantomVec4 axis[3]; PhantomVec4 position; } CollidableMotion;   /* +0x20 */
+_Static_assert(offsetof(BoxPhantom, bounds) == 0x60, "BoxPhantom layout");
+_Static_assert(offsetof(BoxPhantom, inside) == 0x80, "BoxPhantom layout");
+_Static_assert(offsetof(PhantomWorld, filter) == 0xD0, "PhantomWorld layout");
+_Static_assert(offsetof(CollidableMotion, position) == 0x50, "CollidableMotion layout");
+
+/* A ray as the world is asked, and as a shape is asked (in the shape's own space). */
+typedef struct {
+    PhantomVec4 from, to;
+    uint8_t     filters_parts;   /* +0x20  ask the world's filter about the parts too */
+    uint8_t     unknown_0x21[3];
+    uint32_t    filter_info;     /* +0x24 */
+} WorldRay;
+typedef struct {
+    PhantomVec4 from, to;
+    uint32_t    filter_info;     /* +0x20 */
+    uint32_t    part_filter;     /* +0x24  0 for none */
+} ShapeRay;
+_Static_assert(offsetof(WorldRay, filter_info) == 0x24, "WorldRay layout");
+_Static_assert(sizeof(ShapeRay) == 0x28, "ShapeRay size");
+
+/* A world point in a body's space, d = point - position and lane i = (x axis's term + y's) + z's
+ * of axis i . d; the fourth lane repeats the third. */
+static PhantomVec4 point_in_body(const CollidableMotion *body, const PhantomVec4 *point)
+{
+    float d[3];
+    PhantomVec4 r;
+    for (int i = 0; i < 3; i++)
+        d[i] = point->lane[i] - body->position.lane[i];
+    for (int i = 0; i < 3; i++) {
+        const float *axis = body->axis[i].lane;
+        r.lane[i] = (axis[0] * d[0] + axis[1] * d[1]) + axis[2] * d[2];
+    }
+    r.lane[3] = r.lane[2];
+    return r;
+}
+
+/* 0x000C0350: cast a ray at everything inside a box phantom. Each thing with a shape is asked
+ * with the ray in its own space; hits go to the collector. The number of things is read once,
+ * the ray and each thing afresh. `local_va` is room for the shape's ray. */
+static void box_phantom_cast_ray(const BoxPhantom *phantom, const WorldRay *ray, uint32_t collector, uint32_t local_va)
+{
+    ShapeRay *local = GUEST(ShapeRay, local_va);
+    local->filter_info = ray->filter_info;
+    local->part_filter = 0;
+    if (ray->filters_parts) {
+        const uint32_t filter = GUEST(const PhantomWorld, phantom->world)->filter;
+        if (filter)
+            local->part_filter = filter + (uint32_t)offsetof(CollisionFilter, ray_part_filter);
+    }
+    const uint32_t *inside = GUEST(const uint32_t, phantom->inside);
+    const int32_t count = phantom->inside_count;
+    for (int32_t i = 0; i < count; i++) {
+        const Collidable *thing = GUEST(const Collidable, inside[i]);
+        const uint32_t shape = thing->shape;
+        if (!shape)
+            continue;
+        const CollidableMotion *body = GUEST(const CollidableMotion, thing->motion);
+        local->from = point_in_body(body, &ray->from);
+        local->to = point_in_body(body, &ray->to);
+        const uint32_t args[3] = { local_va, inside[i], collector };
+        const uint32_t vtable = GUEST(const CollisionShape, shape)->vtable;
+        guest_thiscall(GUEST(const CollisionShapeVtable, vtable)->cast_ray, shape, 3, args);
+    }
+}
+
+/* thiscall (ray, collector); ret 8; no result. The frame is aligned to 16: 0x30 bytes from the
+ * shape's ray to its top, and 0x10 with the counter and the saved registers below. */
+void contact_glue_box_phantom_cast_ray(void)
+{
+    const uint32_t entry = g_esp, local = ((entry - 4u) & ~15u) - 0x30u;
+    const uint32_t ray = guest_arg(0), collector = guest_arg(1);
+    g_esp = local - 0x10u;
+    box_phantom_cast_ray(GUEST(const BoxPhantom, g_ecx), GUEST(const WorldRay, ray), collector, local);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x000C0270: give a box phantom a new box and have the world take it over (0x000C71B0, not
+ * readable yet). */
+#define PHANTOM_BOUNDS_CHANGED_VA 0x000C71B0u   /* thiscall (PhantomBounds *) */
+
+static void box_phantom_set_bounds(uint32_t phantom_va, uint32_t bounds_va)
+{
+    PhantomBounds *own = &GUEST(BoxPhantom, phantom_va)->bounds;
+    const uint32_t own_va = phantom_va + (uint32_t)offsetof(BoxPhantom, bounds);
+    own->low = GUEST(const PhantomBounds, bounds_va)->low;
+    own->high = GUEST(const PhantomBounds, bounds_va)->high;
+    guest_call(PHANTOM_BOUNDS_CHANGED_VA, phantom_va, bounds_va, 1, &own_va);
+}
+
+/* thiscall (bounds); a tail jump whose target pops the argument (ret 4), left holding the
+ * address of the phantom's own box; no result */
+void contact_glue_box_phantom_set_bounds(void)
+{
+    const uint32_t entry = g_esp, phantom = g_ecx;
+    box_phantom_set_bounds(phantom, guest_arg(0));
+    GUEST_U32(entry + 4u) = phantom + (uint32_t)offsetof(BoxPhantom, bounds);
+    guest_return(4);
+}
+
+/* 0x000C0290, 0x000C02F0: tell a phantom's listeners, last one first, that an object entered it or
+ * left it. The number of listeners is read once and the list anew for each; an empty place in it
+ * is passed over. */
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t listeners;          /* +0x3C  PhantomListener *[] */
+    int32_t  listener_count;     /* +0x40 */
+} ListenedPhantom;
+typedef struct { uint32_t object_entered, object_left; } PhantomListenerVtable;             /* (event) */
+_Static_assert(offsetof(ListenedPhantom, listeners) == 0x3C, "ListenedPhantom layout");
+_Static_assert(offsetof(ListenedPhantom, listener_count) == 0x40, "ListenedPhantom layout");
+
+typedef struct {
+    uint32_t phantom, object;
+    uint8_t  was_inside;         /* +0x08  already in the phantom's list; the next three bytes are not set */
+    uint8_t  unknown_0x09[3];
+} PhantomLeaveEvent;
+typedef struct {
+    PhantomLeaveEvent what;
+    uint32_t          keep_out;  /* +0x0C  a listener may change it: not 0 keeps the object off the list */
+} PhantomEnterEvent;
+_Static_assert(offsetof(PhantomEnterEvent, keep_out) == 0x0C, "PhantomEnterEvent layout");
+
+static uint32_t phantom_listener_at(uint32_t phantom_va, int32_t index)
+{
+    return GUEST(const uint32_t, GUEST(const ListenedPhantom, phantom_va)->listeners)[index];
+}
+
+/* `event_va`: room for the event. Returns the answer, which starts as "already in the list". */
+static uint32_t phantom_tell_entered(uint32_t phantom_va, uint32_t object, bool was_inside, uint32_t event_va)
+{
+    PhantomEnterEvent *event = GUEST(PhantomEnterEvent, event_va);
+    event->what.phantom = phantom_va;
+    event->what.object = object;
+    event->keep_out = was_inside ? 1u : 0u;
+    for (int32_t i = GUEST(const ListenedPhantom, phantom_va)->listener_count - 1; i >= 0; i--) {
+        const uint32_t listener = phantom_listener_at(phantom_va, i);
+        if (listener)
+            guest_thiscall(GUEST(const PhantomListenerVtable, GUEST_U32(listener))->object_entered, listener, 1, &event_va);
+    }
+    return event->keep_out;
+}
+
+static void phantom_tell_left(uint32_t phantom_va, uint32_t object, uint32_t event_va)
+{
+    PhantomLeaveEvent *event = GUEST(PhantomLeaveEvent, event_va);
+    event->phantom = phantom_va;
+    event->object = object;
+    for (int32_t i = GUEST(const ListenedPhantom, phantom_va)->listener_count - 1; i >= 0; i--) {
+        const uint32_t listener = phantom_listener_at(phantom_va, i);
+        if (listener)
+            guest_thiscall(GUEST(const PhantomListenerVtable, GUEST_U32(listener))->object_left, listener, 1, &event_va);
+    }
+}
+
+/* Both: thiscall (object, a dword whose low byte counts); ret 8; the frame is the event and two
+ * saved registers. The byte goes into the event as it is, here. eax = the answer in the first;
+ * no caller reads a result of the second. */
+void contact_glue_phantom_tell_entered(void)
+{
+    const uint32_t entry = g_esp, event = entry - (uint32_t)sizeof(PhantomEnterEvent);
+    const uint32_t object = guest_arg(0);
+    const uint8_t was_inside = (uint8_t)guest_arg(1);
+    g_esp = event - 8u;
+    GUEST(PhantomEnterEvent, event)->what.was_inside = was_inside;
+    g_eax = phantom_tell_entered(g_ecx, object, was_inside != 0, event);
+    g_esp = entry;
+    guest_return(8);
+}
+
+void contact_glue_phantom_tell_left(void)
+{
+    const uint32_t entry = g_esp, event = entry - (uint32_t)sizeof(PhantomLeaveEvent);
+    const uint32_t object = guest_arg(0);
+    const uint8_t was_inside = (uint8_t)guest_arg(1);
+    g_esp = event - 8u;
+    GUEST(PhantomLeaveEvent, event)->was_inside = was_inside;
+    phantom_tell_left(g_ecx, object, event);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x00123EE0: give the phantom round a moving thing the box from where it is to where it goes,
+ *     low = min(to, from),  high = max(to, from)      per lane; `from` when either is a NaN
+ * and with a margin   high += m,  low -= -1 * m,  where m = (margin, margin, margin, 0).
+ * The low side is as written: it adds the margin, so that side moves in, not out (kept). */
+#define PHANTOM_SET_BOUNDS_VA 0x000C0270u    /* thiscall (PhantomBounds *) */
+typedef struct {
+    uint8_t     unknown_0x00[0x20];
+    uint32_t    phantom;         /* +0x20  BoxPhantom *, 0 when there is none */
+    uint8_t     unknown_0x24[0x1C];
+    PhantomVec4 from, to;        /* +0x40, +0x50 */
+    uint8_t     unknown_0x60[0x61];
+    uint8_t     has_margin;      /* +0xC1 */
+    uint8_t     unknown_0xC2[2];
+    float       margin;          /* +0xC4 */
+} SweptMover;
+_Static_assert(offsetof(SweptMover, from) == 0x40, "SweptMover layout");
+_Static_assert(offsetof(SweptMover, has_margin) == 0xC1, "SweptMover layout");
+_Static_assert(offsetof(SweptMover, margin) == 0xC4, "SweptMover layout");
+
+static void swept_mover_fit_phantom(const SweptMover *mover, uint32_t bounds_va)
+{
+    PhantomBounds *bounds = GUEST(PhantomBounds, bounds_va);
+    if (!mover->phantom)
+        return;
+    for (int i = 0; i < 4; i++) {
+        const float from = mover->from.lane[i], to = mover->to.lane[i];
+        bounds->low.lane[i] = to < from ? to : from;
+        bounds->high.lane[i] = to > from ? to : from;
+        if (mover->has_margin) {
+            const float margin = i < 3 ? mover->margin : 0.0f;
+            bounds->high.lane[i] = bounds->high.lane[i] + margin;
+            bounds->low.lane[i] = bounds->low.lane[i] - -1.0f * margin;
+        }
+    }
+    guest_thiscall(PHANTOM_SET_BOUNDS_VA, mover->phantom, 1, &bounds_va);
+}
+
+/* thiscall, no arguments; plain ret; neither caller reads a result. The 16-byte aligned frame is
+ * 0x30 bytes, the box 0x10 bytes into it. */
+void contact_glue_swept_mover_fit_phantom(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x30u;
+    g_esp = frame;
+    swept_mover_fit_phantom(GUEST(const SweptMover, g_ecx), frame + 0x10u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0012BE00: a listener of the simulation (slot +8 of the vtable 0x002376D8): something with an
+ * owner touched a body. A body whose velocity still holds the placeholder in x, y and z, with its
+ * byte at +0x40 clear, is passed over. When both have an owner, the contact goes into the list of
+ * this step's contacts; if the other thing is a rigid body with nothing at +0x58, the four floats
+ * at +0x20 of the result become 0 first. */
+#define VELOCITY_UNSET_VA       0x002305E0u          /* 0.0012345f */
+#define CONTACT_GAP_VA          0x00228DC4u          /* 0.05f */
+#define CONTACT_LIST_VA         0x00286888u          /* -> the list of this step's contacts */
+#define NODE_ATTRIBUTE_VA       0x0012D350u          /* thiscall () -> game object */
+#define TOUCHER_BODY_VA         0x00128B10u          /* thiscall () -> its rigid body */
+#define AS_RIGID_BODY_VA        0x00051010u          /* thiscall () -> itself or 0 */
+#define SHAPE_USER_DATA_VA      0x0012AC30u          /* registers: ShapeReference *, key */
+#define RELATIVE_SPEED_VA       0x00134810u          /* thiscall (a, b, point, normal) */
+#define CONTACT_LIST_APPEND_VA  0x00134620u          /* thiscall (ContactEvent *) */
+
+typedef struct { uint32_t unknown_0x00, object; } Toucher;                                  /* +0x04 */
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t owner; } OwnedVtable;                 /* +0x48  () */
+_Static_assert(offsetof(OwnedVtable, owner) == 0x48, "OwnedVtable layout");
+typedef struct {
+    float    position[4], normal[4];
+    uint8_t  unknown_0x20[0x14];
+    uint32_t body;               /* +0x34  TouchedBody * */
+    uint8_t  unknown_0x38[0x30];
+    uint32_t side;               /* +0x68  the touched ContactSide, whose first word is its shape */
+    uint32_t shape_key;          /* +0x6C */
+} TouchInfo;
+_Static_assert(offsetof(TouchInfo, body) == 0x34, "TouchInfo layout");
+_Static_assert(offsetof(TouchInfo, side) == 0x68, "TouchInfo layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t node;               /* +0x0C  the start of the node that knows its game object */
+    uint8_t  unknown_0x10[0x2C];
+    uint32_t motion;             /* +0x3C */
+    uint8_t  field_0x40;         /* +0x40 */
+} TouchedBody;
+_Static_assert(offsetof(TouchedBody, field_0x40) == 0x40, "TouchedBody layout");
+typedef struct { uint8_t unknown_0x00[0x20]; float velocity[4]; } TouchedMotion;            /* +0x20 */
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t side; } ToucherBody;                  /* +0x0C  a ContactSide */
+typedef struct { uint32_t unknown_0x00[2]; uint32_t user_data; } ShapeWithData;             /* +0x08 */
+typedef struct { uint8_t unknown_0x00[0x58]; uint32_t field_0x58; } RigidObject;            /* +0x58 */
+typedef struct { uint8_t unknown_0x00[0x20]; float field_0x20[4]; } TouchResult;            /* +0x20 */
+
+typedef struct { float position[3], normal[3], gap; } ContactPlace;       /* how a ContactEvent starts */
+_Static_assert(sizeof(ContactPlace) == offsetof(ContactEvent, body), "ContactPlace layout");
+typedef struct { uint8_t unknown_0x00[0x14]; ContactArray contacts; } HoldsContacts;        /* +0x14 */
+_Static_assert(offsetof(HoldsContacts, contacts) == 0x14, "HoldsContacts layout");
+#define CONTACT_LIST_CAPACITY 0x100u
+
+static uint32_t owner_of(uint32_t object_va)
+{
+    return guest_thiscall(GUEST(const OwnedVtable, GUEST_U32(object_va))->owner, object_va, 0, NULL);
+}
+
+static bool touched_body_has_no_velocity(const TouchedBody *body)
+{
+    const float unset = *GUEST(const float, VELOCITY_UNSET_VA);
+    const float *velocity = GUEST(const TouchedMotion, body->motion)->velocity;
+    return !body->field_0x40 && velocity[0] == unset && velocity[1] == unset && velocity[2] == unset;
+}
+
+/* `event_va`: room for the contact */
+static void touch_fill_event(const Toucher *toucher, uint32_t info_va, uint32_t result_va, uint32_t own,
+                             uint32_t other, uint32_t event_va)
+{
+    const TouchInfo *info = GUEST(const TouchInfo, info_va);
+    ContactEvent *event = GUEST(ContactEvent, event_va);
+    ContactPlace *place = GUEST(ContactPlace, event_va);
+    memset(event, 0, sizeof *event);
+    memcpy(place->position, info->position, sizeof place->position);
+    memcpy(place->normal, info->normal, sizeof place->normal);
+    place->gap = *GUEST(const float, CONTACT_GAP_VA);
+    event->body[0] = own;
+    event->body[1] = other;
+    const uint32_t body = guest_thiscall(TOUCHER_BODY_VA, toucher->object, 0, NULL);
+    const uint32_t own_side = body + (uint32_t)offsetof(ToucherBody, side), side = info->side;
+    const uint32_t rigid = guest_thiscall(AS_RIGID_BODY_VA, other, 0, NULL);
+    if (rigid && !GUEST(const RigidObject, rigid)->field_0x58)
+        memset(GUEST(TouchResult, result_va)->field_0x20, 0, sizeof(float) * 4);
+    event->unknown_0x28[0] = GUEST(const ShapeWithData, GUEST(const ToucherBody, body)->side)->user_data;
+    event->unknown_0x28[1] = guest_call(SHAPE_USER_DATA_VA, side, info->shape_key, 0, NULL);
+    const uint32_t args[4] = { own_side, side, info_va, info_va + (uint32_t)offsetof(TouchInfo, normal) };
+    guest_thiscall(RELATIVE_SPEED_VA, event_va, 4, args);
+}
+
+static void body_touched(const Toucher *toucher, uint32_t info_va, uint32_t result_va, uint32_t event_va)
+{
+    const uint32_t body_va = GUEST(const TouchInfo, info_va)->body;
+    if (touched_body_has_no_velocity(GUEST(const TouchedBody, body_va)))
+        return;
+    const uint32_t own = toucher->object;
+    const uint32_t other = guest_thiscall(NODE_ATTRIBUTE_VA, body_va + (uint32_t)offsetof(TouchedBody, node), 0, NULL);
+    if (!own || !other || !owner_of(own) || !owner_of(other))
+        return;
+    touch_fill_event(toucher, info_va, result_va, own, other, event_va);
+    guest_thiscall(CONTACT_LIST_APPEND_VA, GUEST_U32(CONTACT_LIST_VA), 1, &event_va);
+}
+
+/* cdecl (toucher, not used, info, result); plain ret; a callback whose result nothing here shows
+ * a use of. The 16-byte aligned frame is 0x64 bytes and three saved registers; the contact is
+ * 0x38 bytes into it. */
+void contact_glue_body_touched(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x70u;
+    const uint32_t toucher = guest_arg(0), info = guest_arg(2), result = guest_arg(3);
+    g_esp = frame;
+    body_touched(GUEST(const Toucher, toucher), info, result, frame + 0x38u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the result's four floats, and the list's count and next place unless it is full (0x00134620) */
+int contact_writes_body_touched(GuestRange *out, int max)
+{
+    const uint32_t result = guest_arg(3) + (uint32_t)offsetof(TouchResult, field_0x20);
+    const uint32_t array_va = GUEST_U32(CONTACT_LIST_VA) + (uint32_t)offsetof(HoldsContacts, contacts);
+    const uint32_t count = (uint32_t)GUEST(const ContactArray, array_va)->count;
+    int n = add_write_range(out, max, 0, result, sizeof(float) * 4);
+    if (count == CONTACT_LIST_CAPACITY)
+        return n;
+    n = add_write_range(out, max, n, array_va, sizeof(int32_t));
+    return add_write_range(out, max, n, array_va + (uint32_t)offsetof(ContactArray, contact)
+                                            + count * (uint32_t)sizeof(ContactEvent), sizeof(ContactEvent));
+}
+
+/* 0x000C44E0: may a group of bodies go to sleep? Two clocks run: each time the fast one passes its
+ * interval the fast test of every body is asked, else each time the slow one passes its the slow
+ * test. Every body is asked even when one has said no; one with nothing to ask says no. The fast
+ * test must pass six times to count (the counter is not reset when it fails: kept), the slow one
+ * once. */
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    float    fast_interval, slow_interval;   /* +0x30, +0x34  seconds */
+} SleepSettings;
+typedef struct {
+    uint8_t  unknown_0x00[0x20];
+    uint32_t settings;           /* +0x20  SleepSettings * */
+    uint8_t  unknown_0x24[8];
+    int8_t   passed;             /* +0x2C  fast tests passed */
+    uint8_t  unknown_0x2D[7];
+    float    fast_clock, slow_clock;         /* +0x34, +0x38 */
+    uint32_t bodies;             /* +0x3C  SleepyBody *[] */
+    int32_t  body_count;         /* +0x40 */
+} SleepGroup;
+typedef struct { uint8_t unknown_0x00[0x54]; uint32_t tester; } SleepyBody;                 /* +0x54 */
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t fast_test, slow_test;           /* +0x14, +0x18  (answer: a byte, body) -> answer */
+} SleepTesterVtable;
+_Static_assert(offsetof(SleepSettings, slow_interval) == 0x34, "SleepSettings layout");
+_Static_assert(offsetof(SleepGroup, passed) == 0x2C, "SleepGroup layout");
+_Static_assert(offsetof(SleepGroup, fast_clock) == 0x34, "SleepGroup layout");
+_Static_assert(offsetof(SleepGroup, body_count) == 0x40, "SleepGroup layout");
+_Static_assert(offsetof(SleepTesterVtable, fast_test) == 0x14, "SleepTesterVtable layout");
+enum { SLEEP_FAST_TESTS = 5 };
+
+/* `answer_va`: where each test puts its answer */
+static bool sleep_group_all_pass(const SleepGroup *group, bool fast, uint32_t answer_va)
+{
+    bool all = true;
+    for (int32_t i = 0; i < group->body_count; i++) {
+        const uint32_t body = GUEST(const uint32_t, group->bodies)[i];
+        const uint32_t tester = GUEST(const SleepyBody, body)->tester, args[2] = { answer_va, body };
+        if (!tester) {
+            all = false;
+            continue;
+        }
+        const SleepTesterVtable *methods = GUEST(const SleepTesterVtable, GUEST_U32(tester));
+        const uint32_t answer = guest_thiscall(fast ? methods->fast_test : methods->slow_test, tester, 2, args);
+        if (!*GUEST(const uint8_t, answer))
+            all = false;
+    }
+    return all;
+}
+
+static bool sleep_group_step(SleepGroup *group, float seconds, uint32_t answer_va)
+{
+    const SleepSettings *settings = GUEST(const SleepSettings, group->settings);
+    group->fast_clock = (float)x87_add(seconds, group->fast_clock);
+    group->slow_clock = (float)x87_add(group->slow_clock, seconds);
+    if (group->fast_clock > settings->fast_interval) {
+        group->fast_clock = (float)x87_sub(group->fast_clock, settings->fast_interval);
+        if (!sleep_group_all_pass(group, true, answer_va))
+            return false;
+        if (group->passed < SLEEP_FAST_TESTS) {
+            group->passed++;
+            return false;
+        }
+        group->passed = 0;
+        return true;
+    }
+    if (!(group->slow_clock > settings->slow_interval))
+        return false;
+    group->slow_clock = (float)x87_sub(group->slow_clock, settings->slow_interval);
+    return sleep_group_all_pass(group, false, answer_va);
+}
+
+/* thiscall (result: a byte, seconds *); ret 8; eax = where the result is; three saved registers.
+ * The second argument's slot is used for the slow clock and then for the tests' answers. */
+void contact_glue_sleep_group_step(void)
+{
+    const uint32_t entry = g_esp, result = guest_arg(0), slot = entry + 8u;
+    const float seconds = *GUEST(const float, guest_arg(1));
+    SleepGroup *group = GUEST(SleepGroup, g_ecx);
+    const float slow_clock = (float)x87_add(group->slow_clock, seconds);
+    memcpy(GUEST(uint8_t, slot), &slow_clock, sizeof slow_clock);
+    g_esp = entry - 0x0Cu;
+    *GUEST(uint8_t, result) = sleep_group_step(group, seconds, slot) ? 1 : 0;
+    g_esp = entry;
+    g_eax = result;
+    guest_return(8);
+}
+
+/* The tests there are: never (0x000C0BD0, vtable 0x00231B98), which writes its answer only, and
+ * the ones that compare with where the body was (0x000C1190, 0x000C1260, vtable 0x00231C58),
+ * which keep the new place and turn in the tester at +0x10 and at +0x30. */
+#define SLEEP_NEVER_VA     0x000C0BD0u
+#define SLEEP_FAST_TEST_VA 0x000C1190u
+#define SLEEP_SLOW_TEST_VA 0x000C1260u
+typedef struct { uint8_t unknown_0x00[0x10]; float fast_place[2][4], slow_place[2][4]; } PlaceTester;  /* +0x10, +0x30 */
+_Static_assert(offsetof(PlaceTester, slow_place) == 0x30, "PlaceTester layout");
+
+int contact_writes_sleep_group_step(GuestRange *out, int max)
+{
+    const SleepGroup *group = GUEST(const SleepGroup, g_ecx);
+    const uint32_t clocks = g_ecx + (uint32_t)offsetof(SleepGroup, fast_clock);
+    int n = add_write_range(out, max, 0, guest_arg(0), 1);
+    n = add_write_range(out, max, n, g_esp + 8u, sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SleepGroup, passed), 1);
+    n = add_write_range(out, max, n, clocks, 2 * sizeof(float));
+    for (int32_t i = 0; i < group->body_count && n >= 0; i++) {
+        const uint32_t tester = GUEST(const SleepyBody, GUEST(const uint32_t, group->bodies)[i])->tester;
+        if (!tester)
+            continue;
+        const SleepTesterVtable *methods = GUEST(const SleepTesterVtable, GUEST_U32(tester));
+        if (methods->fast_test == SLEEP_NEVER_VA && methods->slow_test == SLEEP_NEVER_VA)
+            continue;
+        if (methods->fast_test != SLEEP_FAST_TEST_VA || methods->slow_test != SLEEP_SLOW_TEST_VA)
+            return -1;
+        n = add_write_range(out, max, n, tester + (uint32_t)offsetof(PlaceTester, fast_place),
+                            (uint32_t)(sizeof(PlaceTester) - offsetof(PlaceTester, fast_place)));
+    }
+    return n;
+}
+
+/* ------------------------------------------------ the walking character's surfaces */
+
+#define WALK_FACES_UP_VA    0x00228B00u   /* 0.2f */
+#define RSQRT_THREE_VA      0x00226190u   /* 3.0f */
+#define WALK_EXTRA_PLANES   4             /* upright planes added in one call */
+
+enum {                                    /* WalkState.flags */
+    WALK_TOO_STEEP  = 0x01,               /* stands on something steeper than its limit */
+    WALK_ON_GROUND  = 0x02,               /* touches something that faces up */
+    WALK_IN_THE_AIR = 0x04,               /* touches nothing */
+    WALK_WATCHES    = 0x08,               /* this routine does anything at all */
+};
+
+/* The listener part (+0x14) of a character's proxy (vtable 0x002376E8). */
+typedef struct {
+    uint8_t unknown_0x00[0x8C];
+    float   slope_limit;         /* +0x8C  smallest upward part of a plane it can stand on */
+    uint8_t unknown_0x90[0x0F];
+    uint8_t flags;               /* +0x9F */
+    float   floor_height;        /* +0xA0  highest level floor touched */
+} WalkState;
+typedef struct { float position[4]; float normal[4]; uint8_t unknown_0x20[0x10]; } WalkContact;
+typedef struct { uint32_t contacts; int32_t count; } WalkContacts;       /* WalkContact * */
+/* A plane the movement solver keeps the character out of. */
+typedef struct {
+    float    plane[4];           /* +0x00 */
+    float    velocity[4];        /* +0x10 */
+    float    friction;           /* +0x20 */
+    float    friction_up;        /* +0x24 */
+    float    friction_down;      /* +0x28 */
+    float    friction_moving;    /* +0x2C */
+    uint32_t priority;           /* +0x30 */
+    uint8_t  unknown_0x34[0x0C];
+} WalkPlane;
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    float    up[4];              /* +0x30 */
+    uint8_t  unknown_0x40[8];
+    uint32_t planes;             /* +0x48  WalkPlane * */
+    int32_t  count;              /* +0x4C */
+} WalkSolver;
+_Static_assert(offsetof(WalkState, flags) == 0x9F, "WalkState layout");
+_Static_assert(offsetof(WalkState, floor_height) == 0xA0, "WalkState layout");
+_Static_assert(sizeof(WalkContact) == 0x30, "WalkContact size");
+_Static_assert(sizeof(WalkPlane) == 0x40, "WalkPlane size");
+_Static_assert(offsetof(WalkPlane, priority) == 0x30, "WalkPlane layout");
+_Static_assert(offsetof(WalkSolver, count) == 0x4C, "WalkSolver layout");
+
+/* the highest contact whose normal points straight up */
+static void walk_note_floor(WalkState *walk, const WalkContacts *contacts)
+{
+    for (int32_t i = 0; i < contacts->count; i++) {
+        const WalkContact *c = &GUEST(const WalkContact, contacts->contacts)[i];
+        if (c->position[2] > walk->floor_height && c->normal[2] == 1.0f)
+            walk->floor_height = c->position[2];
+    }
+}
+
+/* Add an upright copy of a plane that is too steep to stand on, behind the last one: its normal
+ * without the upward part, made one long with the reciprocal-square-root estimate and a Newton
+ * step (len2 = z^2 + (y^2 + x^2), r = rsqrt(len2), k = (0.5 r)(3 - (len2 r) r)). The steep
+ * plane's own friction is changed first, so the copy takes that over too. */
+static void walk_add_upright_plane(WalkSolver *solver, WalkPlane *steep, float upward)
+{
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA), three = *GUEST(const float, RSQRT_THREE_VA);
+    WalkPlane *added = &GUEST(WalkPlane, solver->planes)[solver->count];
+    const float down = 0.0f - upward;
+    float v[4];
+
+    steep->friction = 0.0f;
+    steep->friction_moving = 0.0f;
+    steep->friction_up = 1.0f;
+    steep->friction_down = 0.0f;
+    memcpy(added, steep, offsetof(WalkPlane, unknown_0x34));
+    memset(added->velocity, 0, sizeof added->velocity);
+    for (int i = 0; i < 4; i++)
+        v[i] = added->plane[i] + down * solver->up[i];
+    const float len2 = v[2] * v[2] + (v[1] * v[1] + v[0] * v[0]);
+    const float r = sse_rsqrtss(len2);
+    const float k = (half * r) * (three - (len2 * r) * r);
+    added->friction_moving = 1.0f;
+    added->friction = 0.0f;
+    for (int i = 0; i < 4; i++)
+        added->plane[i] = k * v[i];
+    solver->count++;
+}
+
+/* 0x0012BBB0: before a walking character's step is solved, look at what it touches: note the
+ * highest level floor (unless it stood on the ground last time) and whether it stands on
+ * anything, and give every plane too steep to stand on an upright copy, four at most, so that
+ * the character cannot climb it. A plane it can stand on gets full friction downhill. The number
+ * of planes is read again each turn, so the copies are looked at as well. */
+static void walk_look_at_surfaces(WalkState *walk, const WalkContacts *contacts, WalkSolver *solver)
+{
+    int added = 0;
+    if (!(walk->flags & WALK_WATCHES))
+        return;
+    if (!(walk->flags & WALK_ON_GROUND))
+        walk_note_floor(walk, contacts);
+    walk->flags &= (uint8_t)~(WALK_TOO_STEEP | WALK_ON_GROUND);
+    walk->flags = (uint8_t)((walk->flags & ~WALK_IN_THE_AIR) | (solver->count == 0 ? WALK_IN_THE_AIR : 0));
+    for (int32_t i = 0; i < solver->count && added < WALK_EXTRA_PLANES; i++) {
+        WalkPlane *p = &GUEST(WalkPlane, solver->planes)[i];
+        const float upward = p->plane[2] * solver->up[2]
+                           + (p->plane[1] * solver->up[1] + p->plane[0] * solver->up[0]);
+        if (!(upward > *GUEST(const float, WALK_FACES_UP_VA)))
+            continue;
+        const bool too_steep = walk->slope_limit > upward;
+        walk->flags |= WALK_ON_GROUND;
+        if (too_steep) {
+            walk->flags |= WALK_TOO_STEEP;
+            walk_add_upright_plane(solver, p, upward);
+            added++;
+        } else {
+            p->friction_down = 1.0f;
+        }
+    }
+}
+
+/* Slot 0 of the listener interface (vtable 0x002376D0). All three arguments, the object
+ * included, are on the stack, and the caller pops them: plain ret; no result. */
+void contact_glue_walk_look_at_surfaces(void)
+{
+    walk_look_at_surfaces(GUEST(WalkState, guest_arg(0)), GUEST(const WalkContacts, guest_arg(1)),
+                          GUEST(WalkSolver, guest_arg(2)));
+    guest_return(0);
+}
+
+/* The flags and the floor height; for each plane there is its frictions; and the planes that
+ * may be added, up to the priority. */
+int contact_writes_walk_look_at_surfaces(GuestRange *out, int max)
+{
+    const uint32_t walk = guest_arg(0), solver_va = guest_arg(2);
+    const WalkSolver *solver = GUEST(const WalkSolver, solver_va);
+    int n = add_write_range(out, max, 0, walk + (uint32_t)offsetof(WalkState, flags), 1);
+    if (!(GUEST(const WalkState, walk)->flags & WALK_WATCHES))
+        return n;
+    n = add_write_range(out, max, n, walk + (uint32_t)offsetof(WalkState, floor_height), sizeof(float));
+    if (solver->count <= 0)
+        return n;
+    n = add_write_range(out, max, n, solver_va + (uint32_t)offsetof(WalkSolver, count), sizeof(int32_t));
+    return add_write_range(out, max, n, solver->planes,
+                           (uint32_t)(solver->count + WALK_EXTRA_PLANES) * (uint32_t)sizeof(WalkPlane));
+}
+
+/* ------------------------------------------------ a listener's list of new contacts */
+
+/* A listener collects a step's contacts and deals with them all at once. */
+enum { LISTENER_CONTACTS = 256 };
+typedef struct {
+    uint32_t     vtable;         /* +0x0000 */
+    uint8_t      unknown_0x0004[0x10];
+    int32_t      count;          /* +0x0014 */
+    ContactEvent contact[LISTENER_CONTACTS];   /* +0x0018 */
+    int32_t      later_count;    /* +0x3818 */
+    int32_t      later[1];       /* +0x381C  places in `contact` */
+} ContactListener;
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t take; } ContactListenerVtable;   /* +0x1C: (contact) */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t hears_contacts;     /* +0x0C: () -> bool */
+} ContactBodyVtable0C;
+_Static_assert(offsetof(ContactListener, count) == 0x14, "ContactListener layout");
+_Static_assert(offsetof(ContactListener, contact) == 0x18, "ContactListener layout");
+_Static_assert(offsetof(ContactListener, later_count) == 0x3818, "ContactListener layout");
+_Static_assert(offsetof(ContactListenerVtable, take) == 0x1C, "ContactListenerVtable layout");
+_Static_assert(offsetof(ContactBodyVtable0C, hears_contacts) == 0x0C, "ContactBodyVtable0C layout");
+
+/* the game's scratch memory: a stack of blocks */
+#define SCRATCH_STACK_VA       0x00250AA4u
+#define SCRATCH_COPY_VA        0x000D83A0u   /* thiscall (stack), (from, to, bytes, 1) */
+#define SCRATCH_WAIT_VA        0x000E01D0u   /* thiscall (stack), (1, 1): does nothing */
+#define CONTACT_LIST_CLEAR_VA  0x001345F0u   /* thiscall (listener) */
+#define CONTACT_SCRATCH_BYTES  0x3810u       /* the count and the 256 contacts, rounded up */
+typedef struct { uint32_t base, unknown_0x04, top; } ScratchStack;                     /* +0x00, +0x08 */
+
+/* here neither body is ever 0 */
+static uint32_t contact_owner_of(uint32_t body)
+{
+    return guest_thiscall(GUEST(const ContactBodyVtable, GUEST_U32(body))->owner, body, 0, NULL);
+}
+
+static uint32_t listener_copy_to_scratch(uint32_t listener_va)
+{
+    ScratchStack *scratch = GUEST(ScratchStack, SCRATCH_STACK_VA);
+    const uint32_t top = scratch->top, wait[2] = { 1, 1 };
+    const uint32_t copy[4] = { listener_va + (uint32_t)offsetof(ContactListener, count), scratch->base + top,
+                               CONTACT_SCRATCH_BYTES, 1 };
+    scratch->top = top + CONTACT_SCRATCH_BYTES;
+    guest_thiscall(SCRATCH_COPY_VA, SCRATCH_STACK_VA, 4, copy);
+    guest_thiscall(SCRATCH_WAIT_VA, SCRATCH_STACK_VA, 2, wait);
+    return top;
+}
+
+static void listener_take_contacts(uint32_t listener_va)
+{
+    const ContactListener *listener = GUEST(const ContactListener, listener_va);
+    for (int32_t i = 0; i < listener->count; i++) {
+        const ContactEvent *contact = &listener->contact[i];
+        const uint32_t contact_va = listener_va + (uint32_t)offsetof(ContactListener, contact)
+                                    + (uint32_t)i * (uint32_t)sizeof(ContactEvent);
+        if (contact_owner_of(contact->body[0]) && contact_owner_of(contact->body[1]))
+            guest_thiscall(GUEST(const ContactListenerVtable, listener->vtable)->take, listener_va, 1, &contact_va);
+    }
+}
+
+/* 0x0005E060: deal with the contacts collected so far: every one whose two bodies both belong to
+ * something goes to the listener's own method, then the list is emptied. Slot +0x4C of the
+ * vtable 0x0022A7D4. The list is copied to scratch memory first, where nothing reads it (kept). */
+static void listener_flush(uint32_t listener_va)
+{
+    const uint32_t top = listener_copy_to_scratch(listener_va);
+    listener_take_contacts(listener_va);
+    guest_thiscall(CONTACT_LIST_CLEAR_VA, listener_va, 0, NULL);
+    GUEST(ScratchStack, SCRATCH_STACK_VA)->top = top;
+}
+
+/* thiscall, plain ret; a local and three saved registers, a fourth in the loop; no result */
+void contact_glue_listener_flush(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    listener_flush(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+static bool contact_body_hears(uint32_t body)
+{
+    return (uint8_t)guest_thiscall(GUEST(const ContactBodyVtable0C, GUEST_U32(body))->hears_contacts, body, 0, NULL) != 0;
+}
+
+/* Give one side of a contact the message contact_tell_side (above) sends, turned round for the
+ * second side. `message_va` is room for it. */
+#define CONTACT_BEGAN 0x34CAF8C9u
+static void contact_tell_owner(uint32_t receiver, uint32_t other, uint32_t contact_va, bool turned, uint32_t message_va)
+{
+    const uint32_t id = CONTACT_BEGAN, copy_va = message_va + (uint32_t)offsetof(ContactMessage, contact);
+    ContactMessage *message = GUEST(ContactMessage, message_va);
+    guest_thiscall(CONTACT_MESSAGE_INIT_VA, message_va, 1, &id);
+    message->vtable = CONTACT_MESSAGE_VTABLE;
+    message->other = other;
+    guest_thiscall(CONTACT_COPY_VA, copy_va, 1, &contact_va);
+    if (turned)
+        guest_thiscall(CONTACT_MIRROR_VA, copy_va, 0, NULL);
+    guest_thiscall(GUEST(const ContactOwnerVtable, GUEST_U32(receiver))->message, receiver, 1, &message_va);
+}
+
+/* 0x0005E430: tell both owners about each contact put off until now, if both bodies have one and
+ * as far as the body wants its contacts told; then empty that list. Slot +0x50 of the vtable
+ * 0x0022A7D4. The list's length is read again after every contact. */
+static void listener_tell_later(uint32_t listener_va, uint32_t first_message, uint32_t second_message)
+{
+    ContactListener *listener = GUEST(ContactListener, listener_va);
+    for (int32_t i = 0; i != listener->later_count; i++) {
+        const uint32_t contact_va = listener_va + (uint32_t)offsetof(ContactListener, contact)
+                                    + (uint32_t)listener->later[i] * (uint32_t)sizeof(ContactEvent);
+        const ContactEvent *contact = GUEST(const ContactEvent, contact_va);
+        const uint32_t first = contact_owner_of(contact->body[0]);
+        const uint32_t second = contact_owner_of(contact->body[1]);
+        if (!first || !second)
+            continue;
+        if (contact_body_hears(contact->body[0]))
+            contact_tell_owner(first, second, contact_va, false, first_message);
+        if (contact_body_hears(contact->body[1]))
+            contact_tell_owner(second, first, contact_va, true, second_message);
+    }
+    listener->later_count = 0;
+}
+
+/* thiscall, plain ret; 0x94 bytes of frame, which end in the two messages, and four saved
+ * registers; no result. The original clears seven fields of each copy before copying over them,
+ * and empties the list with the general "erase from here to there" loop, which has nothing to move. */
+void contact_glue_listener_tell_later(void)
+{
+    const uint32_t entry = g_esp, first = entry - (uint32_t)sizeof(ContactMessage);
+    g_esp = entry - 0xA4u;
+    listener_tell_later(g_ecx, first, first - (uint32_t)sizeof(ContactMessage));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ------------------------------------------------ the contact a prop shows */
+
+#define CONTACT_SEND_VA    0x001088D0u    /* thiscall (instance): contact_send, above */
+#define CONTACT_NOWHERE_VA 0x00278BECu    /* a vector of zeroes */
+enum { BODY_ATTRIBUTE_CONTACT = 7 };
+
+typedef struct { float point[3], normal[3]; } ContactEventPlace;                          /* how a ContactEvent starts */
+_Static_assert(offsetof(ContactEventPlace, normal) == 0x0C, "ContactEventPlace layout");
+typedef struct { uint32_t active, point, normal, options; } ContactSendArguments;
+typedef struct { uint32_t next, prev, unknown_0x08[2], attachment; } PropRingLink;     /* +0x10 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t prop; } PropAttachmentVtable;    /* +0x18: () -> prop, or 0 */
+typedef struct {
+    uint32_t vtable;             /* +0x000  ContactPropVtable * */
+    uint8_t  unknown_0x004[0x24];
+    uint32_t instance;           /* +0x028  ContactSender * */
+    uint8_t  unknown_0x02C[0x44];
+    uint32_t attached;           /* +0x070  a ring of PropRingLink; this is its head */
+    uint8_t  unknown_0x074[0x278];
+    uint32_t vehicle;            /* +0x2EC  the player's only */
+    uint8_t  unknown_0x2F0[0x0C];
+    uint32_t vehicle_state;      /* +0x2FC  the player's only; 0 for none */
+} ContactProp;
+typedef struct {
+    uint8_t  unknown_0x00[0x84];
+    uint32_t show_contact;       /* +0x84: (contact, point) */
+    uint32_t end_contact;        /* +0x88: () */
+} ContactPropVtable;
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t attribute;          /* +0x3C: (which) */
+    uint32_t unknown_0x40;
+    uint32_t attribute_2;        /* +0x44: () */
+} ContactBodyAttributes;
+_Static_assert(offsetof(PropRingLink, attachment) == 0x10, "PropRingLink layout");
+_Static_assert(offsetof(PropAttachmentVtable, prop) == 0x18, "PropAttachmentVtable layout");
+_Static_assert(offsetof(ContactProp, instance) == 0x28, "ContactProp layout");
+_Static_assert(offsetof(ContactProp, attached) == 0x70, "ContactProp layout");
+_Static_assert(offsetof(ContactProp, vehicle) == 0x2EC, "ContactProp layout");
+_Static_assert(offsetof(ContactProp, vehicle_state) == 0x2FC, "ContactProp layout");
+_Static_assert(offsetof(ContactPropVtable, show_contact) == 0x84, "ContactPropVtable layout");
+_Static_assert(offsetof(ContactBodyAttributes, attribute_2) == 0x44, "ContactBodyAttributes layout");
+
+static void contact_send_to(uint32_t instance, const ContactSendArguments *a)
+{
+    const uint32_t arguments[4] = { a->active, a->point, a->normal, a->options };
+    guest_thiscall(CONTACT_SEND_VA, instance, 4, arguments);
+}
+
+/* the same to every prop that hangs on this one */
+static void contact_send_to_attached(uint32_t prop_va, const ContactSendArguments *a)
+{
+    const uint32_t head = prop_va + (uint32_t)offsetof(ContactProp, attached);
+    for (uint32_t link = GUEST_U32(head); link != head; link = GUEST(const PropRingLink, link)->next) {
+        const uint32_t attachment = GUEST(const PropRingLink, link)->attachment;
+        const uint32_t prop = guest_thiscall(GUEST(const PropAttachmentVtable, GUEST_U32(attachment))->prop, attachment, 0, NULL);
+        if (prop)
+            contact_send_to(GUEST(const ContactProp, prop)->instance, a);
+    }
+}
+
+static ContactSendArguments contact_send_arguments(uint32_t contact_va, uint32_t point, uint32_t active)
+{
+    return (ContactSendArguments){ active, point, contact_va + (uint32_t)offsetof(ContactEventPlace, normal),
+                                   GUEST(const ContactEvent, contact_va)->unknown_0x28[1] };
+}
+
+static void prop_end_contact(uint32_t prop)
+{
+    guest_thiscall(GUEST(const ContactPropVtable, GUEST_U32(prop))->end_contact, prop, 0, NULL);
+}
+
+/* 0x00087770: show no contact any more: an update of nothing to the prop and all that hangs on
+ * it. Slot +0x88 of the vtable 0x0022E5E0. */
+static void prop_contact_ended(uint32_t prop)
+{
+    const ContactSendArguments nothing = { 0, CONTACT_NOWHERE_VA, CONTACT_NOWHERE_VA, 0 };
+    contact_send_to(GUEST(const ContactProp, prop)->instance, &nothing);
+    contact_send_to_attached(prop, &nothing);
+}
+
+/* thiscall, plain ret, two saved registers; no result */
+void contact_glue_prop_contact_ended(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    prop_contact_ended(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The two routines below ask the contact's second body whether it shows at all, and ask again
+ * for the answer they send. */
+static bool contact_second_shows(uint32_t contact_va, bool by_attribute_2)
+{
+    static const uint32_t which = BODY_ATTRIBUTE_CONTACT;
+    const uint32_t body = GUEST(const ContactEvent, contact_va)->body[1];
+    if (!body)
+        return false;
+    const ContactBodyAttributes *vtable = GUEST(const ContactBodyAttributes, GUEST_U32(body));
+    return by_attribute_2 ? guest_thiscall(vtable->attribute_2, body, 0, NULL) != 0
+                          : guest_thiscall(vtable->attribute, body, 1, &which) != 0;
+}
+
+/* 0x000876C0: show a contact on a prop and on all that hangs on it, if the second body has its
+ * attribute 2; otherwise the prop's contact has ended. Slot +0x84 of the vtable 0x0022E5E0. */
+static void prop_show_contact(uint32_t prop, uint32_t contact_va, uint32_t point)
+{
+    const uint32_t body = GUEST(const ContactEvent, contact_va)->body[1];
+    const uint32_t active = guest_thiscall(GUEST(const ContactBodyAttributes, GUEST_U32(body))->attribute_2, body, 0, NULL);
+    const ContactSendArguments a = contact_send_arguments(contact_va, point, active);
+    contact_send_to(GUEST(const ContactProp, prop)->instance, &a);
+    contact_send_to_attached(prop, &a);
+}
+
+/* thiscall (contact, point), ret 8; two locals, three saved registers and a fourth once the
+ * contact is to be shown; the original then keeps the normal's address in the first argument's
+ * slot; no result */
+void contact_glue_prop_show_contact(void)
+{
+    const uint32_t entry = g_esp, prop = g_ecx, contact = guest_arg(0), point = guest_arg(1);
+    g_esp = entry - 0x14u;
+    if (contact_second_shows(contact, true)) {
+        g_esp = entry - 0x18u;
+        GUEST_U32(entry + 4u) = contact + (uint32_t)offsetof(ContactEventPlace, normal);
+        prop_show_contact(prop, contact, point);
+    } else {
+        prop_end_contact(prop);
+    }
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x0007ECF0: the player's own: as above, but the second body answers with its attribute 7, and
+ * what the player rides or drives is told of the contact first. In two of the states of riding
+ * the player's model gets the update twice (kept). Slot +0x84 of the vtable 0x0022C9F8. */
+static uint32_t player_contact_active(uint32_t contact_va)
+{
+    static const uint32_t which = BODY_ATTRIBUTE_CONTACT;
+    const uint32_t body = GUEST(const ContactEvent, contact_va)->body[1];
+    return guest_thiscall(GUEST(const ContactBodyAttributes, GUEST_U32(body))->attribute, body, 1, &which);
+}
+
+static void player_show_contact(uint32_t player_va, uint32_t contact_va, uint32_t point, uint32_t active)
+{
+    const ContactProp *player = GUEST(const ContactProp, player_va);
+    const uint32_t vehicle = player->vehicle_state ? player->vehicle : 0, instance = player->instance;
+    const ContactSendArguments a = contact_send_arguments(contact_va, point, active);
+    if (vehicle) {
+        const uint32_t arguments[2] = { contact_va, point };
+        guest_thiscall(GUEST(const ContactPropVtable, GUEST_U32(vehicle))->show_contact, vehicle, 2, arguments);
+        if (player->vehicle_state == 1 || player->vehicle_state == 2)
+            contact_send_to(instance, &a);
+    }
+    contact_send_to(instance, &a);
+    contact_send_to_attached(player_va, &a);
+}
+
+/* thiscall (contact, point), ret 8; the frame as above; the original keeps the attribute in the
+ * first argument's slot; no result */
+void contact_glue_player_show_contact(void)
+{
+    const uint32_t entry = g_esp, player = g_ecx, contact = guest_arg(0), point = guest_arg(1);
+    g_esp = entry - 0x14u;
+    if (contact_second_shows(contact, false)) {
+        g_esp = entry - 0x18u;
+        const uint32_t active = player_contact_active(contact);
+        GUEST_U32(entry + 4u) = active;
+        player_show_contact(player, contact, point, active);
+    } else {
+        prop_end_contact(player);
+    }
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* ------------------------------------------------ things that react to being touched */
+
+/* 0x00063BF0: have every thing in a list that the sweep is meant for try whether the sweep
+ * touches it, and tell it which it was. A thing is prepared with the second argument first. */
+typedef struct { int32_t count; uint32_t thing[1]; } TouchList;                        /* +0x04 */
+typedef struct {
+    uint32_t unknown_0x00;
+    float    from[3];            /* +0x04 */
+    float    to[3];              /* +0x10 */
+    uint8_t  unknown_0x1C[8];
+    uint32_t mask, wanted;       /* +0x24, +0x28  of a thing's flags */
+} TouchSweep;
+typedef struct { uint32_t vtable, flags; } TouchThing;
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t is_touched;         /* +0x0C: (from, to, size) -> bool */
+    uint32_t unknown_0x10;
+    uint32_t prepare;            /* +0x14: (x) */
+    uint32_t unknown_0x18;
+    uint32_t touched;            /* +0x1C: (whether the size is not 0, 0, 0) */
+    uint32_t not_touched;        /* +0x20: () */
+} TouchThingVtable;
+_Static_assert(offsetof(TouchSweep, to) == 0x10, "TouchSweep layout");
+_Static_assert(offsetof(TouchSweep, mask) == 0x24, "TouchSweep layout");
+_Static_assert(offsetof(TouchThingVtable, is_touched) == 0x0C, "TouchThingVtable layout");
+_Static_assert(offsetof(TouchThingVtable, not_touched) == 0x20, "TouchThingVtable layout");
+
+static void touch_try(uint32_t sweep_va, uint32_t thing, uint32_t prepare, uint32_t size_bits, uint32_t has_size)
+{
+    const uint32_t test[3] = { sweep_va + (uint32_t)offsetof(TouchSweep, from),
+                               sweep_va + (uint32_t)offsetof(TouchSweep, to), size_bits };
+    const uint32_t touched[3] = { has_size, 0, 0 };
+    const TouchThing *t = GUEST(const TouchThing, thing);
+    guest_thiscall(GUEST(const TouchThingVtable, t->vtable)->prepare, thing, 1, &prepare);
+    if ((uint8_t)guest_thiscall(GUEST(const TouchThingVtable, t->vtable)->is_touched, thing, 3, test))
+        guest_thiscall(GUEST(const TouchThingVtable, t->vtable)->touched, thing, 3, touched);
+    else
+        guest_thiscall(GUEST(const TouchThingVtable, t->vtable)->not_touched, thing, 0, NULL);
+}
+
+static void touch_list_try(uint32_t sweep_va, const TouchList *list, uint32_t prepare, uint32_t size_bits, uint32_t has_size)
+{
+    const TouchSweep *sweep = GUEST(const TouchSweep, sweep_va);
+    for (int32_t i = 0; i < list->count; i++) {
+        const uint32_t thing = list->thing[i];
+        if ((GUEST(const TouchThing, thing)->flags & sweep->mask) == sweep->wanted)
+            touch_try(sweep_va, thing, prepare, size_bits, has_size);
+    }
+}
+
+/* thiscall (list, x, size), ret 0xC; a local and four saved registers. The local's low byte says
+ * whether the size is anything but 0 (a NaN is); its other three are left from the object's
+ * address, and the original hands the whole word on. No result. */
+void contact_glue_touch_list_try(void)
+{
+    const uint32_t entry = g_esp, sweep = g_ecx, list = guest_arg(0), prepare = guest_arg(1), size_bits = guest_arg(2);
+    const bool has_size = *GUEST(const float, entry + 12u) != 0.0f;
+    g_esp = entry - 0x14u;
+    if (list)
+        touch_list_try(sweep, GUEST(const TouchList, list), prepare, size_bits, (sweep & ~0xFFu) | (has_size ? 1u : 0u));
+    g_esp = entry;
+    guest_return(12);
+}

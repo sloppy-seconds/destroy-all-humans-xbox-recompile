@@ -1551,6 +1551,34 @@ static uint32_t field_40_24_or_4(const ValueOrObject *o)
 
 void leaves_glue_field_40_24_or_4(void) { g_eax = field_40_24_or_4(GUEST(ValueOrObject, g_ecx)); guest_return(0); }
 
+/* 0x00066850 (slot +0x38 of the drawable classes 0x0022AF08 and 0x00230340): the address of
+ * the drawable's position. One attached to an object asks the object's placement part
+ * (+0x18, its first method); a free one has its own at +0x10. */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    float    position[3];        /* +0x10 */
+    uint8_t  unknown_0x1C[0x24];
+    uint32_t object;             /* +0x40  PlacementOwner *, may be 0 */
+} FreeOrAttachedDrawable;
+_Static_assert(offsetof(FreeOrAttachedDrawable, object) == 0x40, "FreeOrAttachedDrawable layout");
+typedef struct { uint32_t position; } PlacementVtable;                 /* +0x00 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t placement; } PlacementOwner;   /* +0x18 */
+_Static_assert(offsetof(PlacementOwner, placement) == 0x18, "PlacementOwner layout");
+
+static uint32_t drawable_position(uint32_t drawable_va)
+{
+    const uint32_t object = GUEST(const FreeOrAttachedDrawable, drawable_va)->object;
+    if (!object)
+        return drawable_va + (uint32_t)offsetof(FreeOrAttachedDrawable, position);
+    const uint32_t vtable = GUEST(const PlacementOwner, object)->placement;
+    return guest_thiscall(GUEST(const PlacementVtable, vtable)->position,
+                          object + (uint32_t)offsetof(PlacementOwner, placement), 0, NULL);
+}
+
+/* The original jumps to the object's method; that one only returns an address, so a call
+ * with one more word on the stack is the same. */
+void leaves_glue_drawable_position(void) { g_eax = drawable_position(g_ecx); guest_return(0); }
+
 /* 0x00108000: set or clear bit 7 of the owner's flags. Setting is refused
  * when the attached object -- or, for a proxy (kind 7), the object it
  * stands for -- is locked. */

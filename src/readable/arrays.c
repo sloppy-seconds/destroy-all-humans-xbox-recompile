@@ -3950,3 +3950,48 @@ int arrays_writes_record72_insert(GuestRange *out, int max)
     n = add_write_range(out, max, n, place, end - place + bytes);
     return add_write_range(out, max, n, guest_arg(0), sizeof(uint32_t));
 }
+
+/* A vector of owned objects: erasing one destroys it. */
+typedef struct {
+    int32_t  count;              /* +0x00 */
+    int32_t  capacity;           /* +0x04 */
+    uint32_t data;               /* +0x08  uint32_t[]: objects, or 0 */
+} OwnedVector;
+_Static_assert(offsetof(OwnedVector, data) == 0x08, "OwnedVector layout");
+typedef struct { uint32_t destroy; } OwnedClass;             /* +0x00  (1: and free it) */
+
+static int32_t dwords_between(uint32_t from, uint32_t to) { return (int32_t)(to - from) >> 2; }
+
+/* 0x000E47D0: erase the elements from `first` up to `last` of a vector of owned objects:
+ * destroy each, then move the ones after them down. The vector is read again after the
+ * destroying, and its block at every step of the move. */
+static void owned_vector_erase(OwnedVector *v, uint32_t first, uint32_t last)
+{
+    const uint32_t destroy_and_free = 1;
+    int32_t erased, at, after;
+
+    for (uint32_t p = first; p != last; p += (uint32_t)sizeof(uint32_t)) {
+        const uint32_t object = GUEST_U32(p);
+        if (object)
+            guest_thiscall(GUEST(const OwnedClass, GUEST_U32(object))->destroy, object, 1, &destroy_and_free);
+    }
+    erased = dwords_between(first, last);
+    at = dwords_between(v->data, first);
+    after = dwords_between(last, v->data + (uint32_t)v->count * (uint32_t)sizeof(uint32_t));
+    for (int32_t i = 0; i < after; i++) {
+        uint32_t *data = GUEST(uint32_t, v->data);
+        data[at + i] = data[at + erased + i];
+    }
+    v->count -= erased;
+}
+
+/* thiscall (first, last); no caller reads a result. Destroying has no bound:
+ * lod_writes_decline. */
+void arrays_glue_owned_vector_erase(void)
+{
+    const uint32_t entry = g_esp, first = guest_arg(0), last = guest_arg(1);
+    g_esp = entry - 16u;
+    owned_vector_erase(GUEST(OwnedVector, g_ecx), first, last);
+    g_esp = entry;
+    guest_return(8);
+}

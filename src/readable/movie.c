@@ -55,6 +55,24 @@ int movie_writes_lua_push(GuestRange *out, int max)
     return add_write_range(out, max, n, top, 8);
 }
 
+/* 0x00122760: draw the frame of player 2's film, when that player is in use and playing. */
+#define P2_IS_PLAYING_VA 0x00122CF0u         /* () -> al */
+#define P2_DRAW_VA       0x00122E50u         /* () */
+enum { MOVIE_PLAYER_2 = 2 };
+
+static void movie_draw(void)
+{
+    if (MOVIE_MODE == MOVIE_PLAYER_2 && (guest_call(P2_IS_PLAYING_VA, 0, 0, 0, NULL) & 0xFFu))
+        guest_call(P2_DRAW_VA, 0, 0, 0, NULL);
+}
+
+/* No arguments; plain ret; the draw is a tail jump; its one caller reads no result. */
+void movie_glue_draw(void)
+{
+    movie_draw();
+    guest_return(0);
+}
+
 /* 0x00122910 movie.IsPlaying(): one result, true or nil. */
 void movie_glue_lua_is_playing(void)
 {

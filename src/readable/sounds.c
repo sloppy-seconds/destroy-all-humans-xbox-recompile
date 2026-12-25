@@ -500,3 +500,60 @@ int sounds_writes_volume_millibels(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
 }
+
+/* 0x000D2D50: does a streamed sound still go on (slot +0x18 of the vtable 0x0023352C)? It does
+ * as long as it is busy or marked to go on whatever the stream says. Otherwise the hardware
+ * stream is asked; one whose status has the bit 0x80000 is flushed and counts as over, when the
+ * sound asks for that. (The Xbox SDK should call that bit "envelope complete"; not checked.) */
+#define STREAM_STATUS_PLAYING 0x00010000u
+#define STREAM_STATUS_80000 0x00080000u
+enum { STREAM_GOES_ON = 0x02, STREAM_FLUSH_ON_80000 = 0x08 };
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t busy;               /* +0x04 */
+    uint32_t unknown_0x08;
+    uint32_t stream;             /* +0x0C  IDirectSoundStream * */
+    uint8_t  unknown_0x10[0x38];
+    uint8_t  flags;              /* +0x48 */
+} StreamedSound;
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t get_status;         /* +0x0C: stdcall (stream, out) */
+    uint8_t  unknown_0x10[8];
+    uint32_t flush;              /* +0x18: stdcall (stream) */
+} SoundStreamVtable;
+_Static_assert(offsetof(StreamedSound, stream) == 0x0C, "StreamedSound layout");
+_Static_assert(offsetof(StreamedSound, flags) == 0x48, "StreamedSound layout");
+_Static_assert(offsetof(SoundStreamVtable, get_status) == 0x0C, "SoundStreamVtable layout");
+_Static_assert(offsetof(SoundStreamVtable, flush) == 0x18, "SoundStreamVtable layout");
+
+static bool streamed_sound_goes_on(const StreamedSound *sound, uint32_t status_va)
+{
+    if (sound->busy || (sound->flags & STREAM_GOES_ON))
+        return true;
+    const uint32_t arguments[2] = { sound->stream, status_va }, vtable = GUEST_U32(sound->stream);
+    GUEST_U32(status_va) = 0;
+    guest_call(GUEST(const SoundStreamVtable, vtable)->get_status, vtable, status_va, 2, arguments);
+    const uint32_t status = GUEST_U32(status_va);
+    if ((sound->flags & STREAM_FLUSH_ON_80000) && (status & STREAM_STATUS_80000)) {
+        const uint32_t stream = sound->stream;
+        guest_call(GUEST(const SoundStreamVtable, GUEST_U32(stream))->flush, 0, 0, 1, &stream);
+        return false;
+    }
+    return (status & STREAM_STATUS_PLAYING) != 0;
+}
+
+/* thiscall, plain ret; the status is a local, one saved register below it; the answer is in al */
+void sounds_glue_streamed_sound_goes_on(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    const bool on = streamed_sound_goes_on(GUEST(const StreamedSound, g_ecx), entry - 4u);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (on ? 1u : 0u);
+    guest_return(0);
+}
+
+/* The stream's methods are the sound library's: checked with DAH_READABLE=trace, never by
+ * running them twice. */
+int sounds_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }

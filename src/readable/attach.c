@@ -353,3 +353,191 @@ int attach_writes_attachments_clear(GuestRange *out, int max)
     }
     return count ? memory_free_many_writes(out, max, n, links, count) : n;
 }
+
+/* ------------------------------------------------ the walks over the list */
+
+/* An attachment's methods that the two walks below use. */
+typedef struct {
+    uint32_t unknown_0x00[2];
+    uint32_t follow_look;        /* +0x08  (the parent instance's transform block's field) */
+    uint32_t follow_node;        /* +0x0C  (parent instance, node record) */
+    uint32_t options;            /* +0x10  () -> ATTACHMENT_OWN_LOOK */
+    uint32_t unknown_0x14;
+    uint32_t message_target;     /* +0x18  () -> the object that takes messages, or 0 */
+} AttachmentWalkVtable;
+_Static_assert(offsetof(AttachmentWalkVtable, options) == 0x10, "AttachmentWalkVtable layout");
+_Static_assert(offsetof(AttachmentWalkVtable, message_target) == 0x18, "AttachmentWalkVtable layout");
+#define ATTACHMENT_OWN_LOOK 4u   /* it does not take over the parent's */
+
+/* The list seen from the walks: the instance everything hangs from. */
+typedef struct {
+    uint8_t  unknown_0x00[0x08];
+    uint32_t first;              /* +0x08  AttachmentLink *: the ring's head */
+    uint8_t  unknown_0x0C[0x08];
+    uint32_t parent;             /* +0x14  ParentInstance * */
+} AttachmentWalkList;
+typedef struct { uint32_t root; } ParentInstance;                             /* a node, 0 before it is built */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t state; } ParentRoot;     /* +0x1C */
+typedef struct { uint8_t unknown_0x00[0x2C]; uint32_t look; } ParentState;     /* +0x2C */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t message; } MessageTargetVtable;   /* +0x08 */
+_Static_assert(offsetof(AttachmentWalkList, first) == offsetof(AttachmentList, first), "AttachmentWalkList layout");
+_Static_assert(offsetof(AttachmentWalkList, parent) == 0x14, "AttachmentWalkList layout");
+_Static_assert(offsetof(ParentRoot, state) == 0x1C, "ParentRoot layout");
+_Static_assert(offsetof(ParentState, look) == 0x2C, "ParentState layout");
+
+static const AttachmentWalkVtable *attachment_methods(uint32_t sub)
+{
+    return GUEST(const AttachmentWalkVtable, GUEST(const AttachmentSub, sub)->vtable);
+}
+
+/* 0x0010E0C0. Once a frame: bring everything that hangs on an object along with it. Nothing
+ * to do while the parent instance has no root node. An attachment that does not keep a look
+ * of its own is first given the parent's; then each follows its node. The parent, the
+ * attachment and the next link are read again after every call. */
+static void attachments_follow(uint32_t list_va)
+{
+    const AttachmentWalkList *list = GUEST(const AttachmentWalkList, list_va);
+    const uint32_t head = list_va + (uint32_t)offsetof(AttachmentWalkList, first);
+    if (GUEST(const ParentInstance, list->parent)->root == 0)
+        return;
+    for (uint32_t link_va = list->first; link_va != head;) {
+        const AttachmentLink *link = GUEST(const AttachmentLink, link_va);
+        const uint32_t asked = link->attachment;
+        if (!(guest_thiscall(attachment_methods(asked)->options, asked, 0, NULL) & ATTACHMENT_OWN_LOOK)) {
+            const uint32_t root = GUEST(const ParentInstance, list->parent)->root;
+            const uint32_t look = GUEST(const ParentState, GUEST(const ParentRoot, root)->state)->look;
+            const uint32_t sub = link->attachment;
+            guest_thiscall(attachment_methods(sub)->follow_look, sub, 1, &look);
+        }
+        const uint32_t sub = link->attachment;
+        const uint32_t where[2] = { list->parent, link->node[1] };
+        guest_thiscall(attachment_methods(sub)->follow_node, sub, 2, where);
+        link_va = link->next;
+    }
+}
+
+/* thiscall, plain ret, three saved registers; eax is residue and no caller reads it */
+void attach_glue_attachments_follow(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    attachments_follow(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0010E110. Pass a message on to everything that hangs on an object. An attachment names
+ * the object that takes its messages, or none. The next link is read before the message is
+ * delivered, so an attachment may leave the list on hearing it. */
+static void attachments_message(uint32_t list_va, uint32_t message)
+{
+    const uint32_t head = list_va + (uint32_t)offsetof(AttachmentWalkList, first);
+    for (uint32_t link_va = GUEST(const AttachmentWalkList, list_va)->first; link_va != head;) {
+        const AttachmentLink *link = GUEST(const AttachmentLink, link_va);
+        const uint32_t target = guest_thiscall(attachment_methods(link->attachment)->message_target,
+                                               link->attachment, 0, NULL);
+        link_va = link->next;
+        if (target)
+            guest_thiscall(GUEST(const MessageTargetVtable, GUEST(const AttachmentSub, target)->vtable)->message,
+                           target, 1, &message);
+    }
+}
+
+/* thiscall, one argument, ret 4, three saved registers; no result */
+void attach_glue_attachments_message(void)
+{
+    const uint32_t entry = g_esp, message = guest_arg(0);
+    g_esp = entry - 12u;
+    attachments_message(g_ecx, message);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* Both walks end in other objects' virtual functions, which write whatever they write:
+ * checked with DAH_READABLE=trace, never by running them twice. */
+int attach_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x000A2B70: an attachment follows its node (slot +0x0C of the vtable 0x0022FBF0): exactly the
+ * routine above, 0x001095C0, which other classes have in that slot. */
+#define ATTACHMENT_FOLLOW_NODE_VA 0x001095C0u   /* thiscall (sub-object), (parent, node) */
+
+static void attachment_follow_plainly(uint32_t sub_va, uint32_t parent, uint32_t node)
+{
+    const uint32_t where[2] = { parent, node };
+    guest_thiscall(ATTACHMENT_FOLLOW_NODE_VA, sub_va, 2, where);
+}
+
+/* thiscall, two arguments, ret 8: a tail jump, so the target sees the same arguments; no result.
+ * It writes what the target does (attach_writes_follow_node). */
+void attach_glue_follow_plainly(void)
+{
+    attachment_follow_plainly(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+/* 0x00086150: an attachment with a physics body of its own follows its node, then its body is
+ * put where the object now is: position first, orientation after it. Slot +0x0C of the vtable
+ * 0x0022DFBC. */
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t place_vtable;       /* +0x04  the object's placement part starts here */
+    uint8_t  unknown_0x08[0xA4];
+    uint32_t body_vtable;        /* +0xAC  the part that owns the body starts here */
+} AttachmentWithBody;
+typedef struct { uint32_t position, orientation; } AttachedPlaceVtable;                 /* +0x00, +0x04: () -> address */
+typedef struct {
+    uint8_t  unknown_0x00[0x48];
+    uint32_t set_position;       /* +0x48: (position, 0) */
+    uint32_t unknown_0x4C;
+    uint32_t set_orientation;    /* +0x50: (orientation, 0) */
+} AttachedBodyVtable;
+_Static_assert(offsetof(AttachmentWithBody, body_vtable) == 0xAC, "AttachmentWithBody layout");
+_Static_assert(offsetof(AttachedBodyVtable, set_position) == 0x48, "AttachedBodyVtable layout");
+_Static_assert(offsetof(AttachedBodyVtable, set_orientation) == 0x50, "AttachedBodyVtable layout");
+
+static void attachment_follow_with_body(uint32_t sub_va, uint32_t parent, uint32_t node)
+{
+    const AttachmentWithBody *sub = GUEST(const AttachmentWithBody, sub_va);
+    const uint32_t place = sub_va + (uint32_t)offsetof(AttachmentWithBody, place_vtable);
+    const uint32_t body = sub_va + (uint32_t)offsetof(AttachmentWithBody, body_vtable);
+    uint32_t to[2] = { 0, 0 };
+    attachment_follow_plainly(sub_va, parent, node);
+    to[0] = guest_thiscall(GUEST(const AttachedPlaceVtable, sub->place_vtable)->position, place, 0, NULL);
+    guest_thiscall(GUEST(const AttachedBodyVtable, sub->body_vtable)->set_position, body, 2, to);
+    to[0] = guest_thiscall(GUEST(const AttachedPlaceVtable, sub->place_vtable)->orientation, place, 0, NULL);
+    guest_thiscall(GUEST(const AttachedBodyVtable, sub->body_vtable)->set_orientation, body, 2, to);
+}
+
+/* thiscall, two arguments, ret 8, three saved registers; no result. The original reads the body's
+ * vtable before it asks for the place (a getter), and has pushed the second argument by then. */
+void attach_glue_follow_with_body(void)
+{
+    const uint32_t entry = g_esp, parent = guest_arg(0), node = guest_arg(1);
+    g_esp = entry - 12u;
+    attachment_follow_with_body(g_ecx, parent, node);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x00081760: show or hide an attachment. The wish is remembered; while something holds the
+ * attachment hidden, hiding is all that happens (0x00109CD0, not readable yet). */
+#define ATTACHMENT_SHOW_VA 0x00109CD0u   /* thiscall (whether) */
+typedef struct { uint8_t unknown_0x000[0x12F]; uint8_t held_hidden, wanted_shown; } ShownAttachment;   /* +0x12F, +0x130 */
+_Static_assert(offsetof(ShownAttachment, held_hidden) == 0x12F, "ShownAttachment layout");
+
+static void attachment_show(uint32_t attachment_va, uint32_t *argument)
+{
+    ShownAttachment *attachment = GUEST(ShownAttachment, attachment_va);
+    attachment->wanted_shown = (uint8_t)*argument;
+    if (attachment->held_hidden)
+        *argument = 0;
+    guest_thiscall(ATTACHMENT_SHOW_VA, attachment_va, 1, argument);
+}
+
+/* thiscall, one argument of which the low byte counts, ret 4: a tail jump on the reused argument
+ * slot; no result */
+void attach_glue_attachment_show(void)
+{
+    attachment_show(g_ecx, GUEST(uint32_t, g_esp + 4u));
+    guest_return(4);
+}

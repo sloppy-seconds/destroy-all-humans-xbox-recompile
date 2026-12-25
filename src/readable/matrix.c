@@ -2183,6 +2183,226 @@ int matrix_writes_rotated_body_accumulate(GuestRange *out, int max)
                            sizeof(((RotatedBody *)0)->accumulator));
 }
 
+/* ------------------------------------------------ a rigid body's motion through one step */
+
+/* 0x000C2DE0, 0x000C2FA0 (slots of the motion vtables 0x00231D1C and 0x00231D9C): before the
+ * contacts of a step are solved the motion takes its forces and gives the solver what it works
+ * on; afterwards it takes the solver's velocities and moves by them. Vectors are four floats and
+ * worked on as four; matrices are three rows of them. */
+#define QUAT_PRODUCT_VA        0x000C0BF0u   /* thiscall (a, b): this = a (x) b */
+#define QUAT_NORMALIZE_VA      0x000B87B0u   /* thiscall () */
+#define QUAT_TO_ROWS_VA        0x000B8690u   /* thiscall (quaternion) */
+#define ROWS_TRANSPOSE_VA      0x000C80F0u   /* thiscall (rows) */
+#define MOTION_TURN_IMPULSE_VA 0x000C2A70u   /* thiscall (vector): RotatedBody.accumulator += */
+#define MOTION_LANES 4
+
+typedef struct { float seconds; } MotionStep;
+typedef struct {
+    uint8_t unknown_0x00[0x0C];
+    float   reach;                       /* +0x0C  how far its shape goes from its centre */
+    uint8_t unknown_0x10[4];
+    float   damping, turn_damping;       /* +0x14, +0x18 */
+    uint8_t unknown_0x1C[4];
+    float   local_centre[MOTION_LANES];  /* +0x20  in the body's frame; its last lane: */
+} MotionHead;                            /*        +0x2C  one over the mass */
+typedef struct {
+    MotionHead head;
+    float   turn[MOTION_LANES];          /* +0x30  quaternion */
+    float   velocity[MOTION_LANES];      /* +0x40 */
+    float   turning[MOTION_LANES];       /* +0x50  angular velocity */
+    float   old_centre[MOTION_LANES];    /* +0x60  its last lane: how far the turn swept the shape */
+    float   centre[MOTION_LANES];        /* +0x70  of mass */
+    float   rows[3][MOTION_LANES];       /* +0x80  the turn as a matrix, */
+    float   position[MOTION_LANES];      /* +0xB0  and where the body's origin is */
+    float   step_velocity[MOTION_LANES]; /* +0xC0  what the last step moved by */
+    float   step_turning[MOTION_LANES];  /* +0xD0 */
+    float   inverse_inertia[MOTION_LANES]; /* +0xE0 */
+    float   force[MOTION_LANES];         /* +0xF0 */
+    float   torque[MOTION_LANES];        /* +0x100  its last lane: 0 when there is none */
+} StepMotion;
+_Static_assert(offsetof(MotionHead, damping) == 0x14, "MotionHead layout");
+_Static_assert(offsetof(StepMotion, turn) == 0x30, "StepMotion layout");
+_Static_assert(offsetof(StepMotion, rows) == 0x80, "StepMotion layout");
+_Static_assert(offsetof(StepMotion, force) == 0xF0, "StepMotion layout");
+_Static_assert(sizeof(StepMotion) == 0x110, "StepMotion layout");
+
+/* What the solver works on for one body, and the same 0x80 bytes when it is done. */
+typedef struct {
+    uint8_t kind;                        /* +0x00 */
+    uint8_t unknown_0x01[0x0B];
+    uint8_t field_0x0c;                  /* +0x0C */
+    uint8_t unknown_0x0D[3];
+    float   velocity[MOTION_LANES];      /* +0x10 */
+    float   turning[MOTION_LANES];       /* +0x20  in the body's frame */
+    float   inverse_inertia[MOTION_LANES]; /* +0x30 */
+    float   centre[MOTION_LANES];        /* +0x40 */
+    float   to_body[3][MOTION_LANES];    /* +0x50 */
+} SolverBody;
+typedef struct {
+    uint8_t unknown_0x00[0x10];
+    float   velocity[MOTION_LANES];      /* +0x10  to go on with */
+    float   turning[MOTION_LANES];       /* +0x20  in the body's frame */
+    uint8_t unknown_0x30[0x10];
+    float   velocity_sum[MOTION_LANES];  /* +0x40  of every round of the solver */
+    float   turning_sum[MOTION_LANES];   /* +0x50 */
+} SolvedBody;
+_Static_assert(sizeof(SolverBody) == 0x80, "SolverBody size");
+_Static_assert(offsetof(SolverBody, field_0x0c) == 0x0C, "SolverBody layout");
+_Static_assert(offsetof(SolvedBody, turning_sum) == 0x50, "SolvedBody layout");
+enum { SOLVER_BODY_MOVES = 2 };
+
+/* a += s * v, lane by lane */
+static void lanes_add_scaled(float *a, float s, const float *v)
+{
+    for (int i = 0; i < MOTION_LANES; i++)
+        a[i] = a[i] + s * v[i];
+}
+
+/* out = (row0 v.x + row1 v.y) + row2 v.z, all four lanes; `out` may be v */
+static void lanes_through_rows(float *out, float rows[3][MOTION_LANES], const float *v)
+{
+    const float x = v[0], y = v[1], z = v[2];
+    for (int i = 0; i < MOTION_LANES; i++)
+        out[i] = (rows[0][i] * x + rows[1][i] * y) + rows[2][i] * z;
+}
+
+/* v *= 1 - seconds * damping, or 0 when that is below it (a NaN is not) */
+static void lanes_damp(float *v, float seconds, float damping)
+{
+    double kept = x87_sub(1.0, x87_mul(seconds, damping));
+    if (kept < 0.0)
+        kept = 0.0;
+    for (int i = 0; i < MOTION_LANES; i++)
+        v[i] = (float)kept * v[i];
+}
+
+/* 0x000C2DE0:
+ *     velocity = (velocity + force * (seconds / mass) + gravity * seconds) damped
+ *     turning  = (turning + the effect of torque * seconds) damped
+ * The forces are used up. The solver gets the centre, the velocities, the inverse inertia and
+ * the matrix the other way round. `scratch` is room for a vector. */
+static void motion_before_solving(uint32_t motion_va, const MotionStep *step, const float *gravity,
+                                  uint32_t solver_va, uint32_t scratch)
+{
+    StepMotion *m = GUEST(StepMotion, motion_va);
+    SolverBody *body = GUEST(SolverBody, solver_va);
+    const uint32_t rows = motion_va + (uint32_t)offsetof(StepMotion, rows);
+    const float seconds = step->seconds;
+    float *impulse = GUEST(float, scratch);
+
+    lanes_add_scaled(m->velocity, (float)x87_mul(seconds, m->head.local_centre[3]), m->force);
+    lanes_add_scaled(m->velocity, seconds, gravity);
+    lanes_damp(m->velocity, seconds, m->head.damping);
+    memset(m->force, 0, sizeof m->force);
+    if (m->torque[3] != 0.0f) {
+        for (int i = 0; i < MOTION_LANES; i++)
+            impulse[i] = seconds * m->torque[i];
+        guest_thiscall(MOTION_TURN_IMPULSE_VA, motion_va, 1, &scratch);
+        memset(m->torque, 0, sizeof m->torque);
+    }
+    lanes_damp(m->turning, seconds, m->head.turn_damping);
+
+    guest_thiscall(ROWS_TRANSPOSE_VA, solver_va + (uint32_t)offsetof(SolverBody, to_body), 1, &rows);
+    body->kind = SOLVER_BODY_MOVES;
+    memcpy(body->inverse_inertia, m->inverse_inertia, sizeof body->inverse_inertia);
+    memcpy(body->velocity, m->velocity, sizeof body->velocity);
+    memcpy(body->centre, m->centre, sizeof body->centre);
+    lanes_through_rows(body->turning, body->to_body, m->turning);
+    body->field_0x0c = 0;
+}
+
+/* thiscall (step, gravity, solver body); ret 0xC; eax = the solver body after this one. The 16-byte
+ * aligned frame is 0x24 bytes and three saved registers, the vector 0x10 bytes into it. */
+void matrix_glue_motion_before_solving(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x30u;
+    const uint32_t step = guest_arg(0), gravity = guest_arg(1), solver = guest_arg(2);
+    g_esp = frame;
+    motion_before_solving(g_ecx, GUEST(const MotionStep, step), GUEST(const float, gravity), solver, frame + 0x10u);
+    g_esp = entry;
+    g_eax = solver + (uint32_t)sizeof(SolverBody);
+    guest_return(12);
+}
+
+int matrix_writes_motion_before_solving(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(StepMotion, velocity), 2 * sizeof(float) * MOTION_LANES);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(StepMotion, force), 2 * sizeof(float) * MOTION_LANES);
+    return add_write_range(out, max, n, guest_arg(2), sizeof(SolverBody));
+}
+
+/* The turn after `seconds` of turning, q = normalised (q + (turning / 2) (x) q * seconds), and its
+ * matrix. `half_va` and `change_va` are room for a vector and a quaternion. */
+static void motion_turn_on(uint32_t motion_va, const MotionStep *step, uint32_t half_va, uint32_t change_va)
+{
+    StepMotion *m = GUEST(StepMotion, motion_va);
+    const uint32_t turn = motion_va + (uint32_t)offsetof(StepMotion, turn);
+    const uint32_t args[2] = { half_va, turn };
+    float *half = GUEST(float, half_va);
+    for (int i = 0; i < 3; i++)
+        half[i] = 0.5f * m->turning[i];
+    half[3] = 0.0f;
+    guest_thiscall(QUAT_PRODUCT_VA, change_va, 2, args);
+    lanes_add_scaled(m->turn, step->seconds, GUEST(const float, change_va));
+    guest_thiscall(QUAT_NORMALIZE_VA, turn, 0, NULL);
+    guest_thiscall(QUAT_TO_ROWS_VA, motion_va + (uint32_t)offsetof(StepMotion, rows), 1, &turn);
+}
+
+/* 0x000C2FA0: move by the average of what the solver's rounds gave (sum * share, the turning out of
+ * the body's frame), then keep the velocities it ended with:
+ *     centre = centre + velocity * seconds,  swept = (reach * seconds) * |turning|
+ *     position = centre - matrix * local centre                                        */
+static void motion_after_solving(uint32_t motion_va, const MotionStep *step, float share, const SolvedBody *solved,
+                                 uint32_t half_va, uint32_t change_va)
+{
+    StepMotion *m = GUEST(StepMotion, motion_va);
+    float offset[MOTION_LANES];
+    lanes_through_rows(m->turning, m->rows, solved->turning_sum);
+    for (int i = 0; i < MOTION_LANES; i++) {
+        m->velocity[i] = share * solved->velocity_sum[i];
+        m->turning[i] = share * m->turning[i];
+    }
+    memcpy(m->step_velocity, m->velocity, sizeof m->step_velocity);
+    memcpy(m->step_turning, m->turning, sizeof m->step_turning);
+    memcpy(m->old_centre, m->centre, sizeof m->old_centre);
+    lanes_add_scaled(m->centre, step->seconds, m->velocity);
+
+    const float *w = m->turning;
+    const float speed = sqrtf(w[2] * w[2] + (w[1] * w[1] + w[0] * w[0]));
+    m->old_centre[3] = (float)x87_mul(x87_mul(m->head.reach, step->seconds), speed);
+    motion_turn_on(motion_va, step, half_va, change_va);
+
+    lanes_through_rows(offset, m->rows, m->head.local_centre);
+    for (int i = 0; i < MOTION_LANES; i++)
+        m->position[i] = m->centre[i] - offset[i];
+    m->centre[3] = 1.0f;
+    memcpy(m->velocity, solved->velocity, sizeof(float) * 3);
+    lanes_through_rows(m->turning, m->rows, solved->turning);
+    m->velocity[3] = m->turning[3] = 0.0f;
+}
+
+/* thiscall (step, share: a float, solved body); ret 0xC; eax = the solved body after this one. The
+ * frame is as above, with the quaternion 0x20 bytes into it. */
+void matrix_glue_motion_after_solving(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x30u;
+    const uint32_t step = guest_arg(0), solved = guest_arg(2);
+    const float share = *GUEST(const float, entry + 8u);
+    g_esp = frame;
+    motion_after_solving(g_ecx, GUEST(const MotionStep, step), share, GUEST(const SolvedBody, solved),
+                         frame + 0x10u, frame + 0x20u);
+    g_esp = entry;
+    g_eax = solved + (uint32_t)sizeof(SolverBody);
+    guest_return(12);
+}
+
+/* from the turn up to the inverse inertia */
+int matrix_writes_motion_after_solving(GuestRange *out, int max)
+{
+    const uint32_t first = (uint32_t)offsetof(StepMotion, turn);
+    return add_write_range(out, max, 0, g_ecx + first, (uint32_t)offsetof(StepMotion, inverse_inertia) - first);
+}
+
 /* 0x001720E0: the plane through three points A, B, C (aligned 4-vectors the object points to):
  *   a = A - B, b = B - C, n = a x b          (lane 3 is a3 b3 - a3 b3)
  *   s = n.z^2 + (n.y^2 + n.x^2), r = rsqrt(s), k = (0.5 r)(3 - (s r) r)    (estimate + Newton step)
@@ -3886,4 +4106,79 @@ void matrix_glue_oriented_object_231c88_construct(void)
     oriented_object_231c88_construct(self, guest_arg(0), guest_arg(1));
     g_eax = self;
     guest_return(8);
+}
+
+/* 0x000B76A0: the closest points of two lines, each a point and a direction: P + s dP and
+ * Q + t dQ. With w = Q - P and three-lane dot products summed z + (y + x):
+ *   det = (dP.dP)(dQ.dQ) - (dP.dQ)^2
+ *   s = ((dQ.dQ)(dP.w) - (dQ.w)(dP.dQ)) / det, or 0 for (nearly) parallel lines, that is
+ *       unless (|(dP.dP)(dQ.dQ)| + (dP.dQ)^2) * 2^-20 < |det| (a NaN gives 0)
+ *   t = ((dP.dQ) s - (dQ.w)) / (dQ.dQ)
+ * The dot products are SSE, the rest x87 in the order written, with det and the square kept as
+ * floats where the original stores them. Then the two points, all four lanes, and the square of
+ * the distance between them. s and t are stored, and read back, before the points are formed. */
+#define PARALLEL_EPSILON_VA 0x00230ED8u   /* 2^-20 */
+
+typedef struct { uint32_t distance_sq, s, t, point_p, point_q; } ClosestPoints;   /* where the results go */
+
+static float quat_dot3_zyx(const Quat *a, const Quat *b)
+{
+    return a->z * b->z + (a->y * b->y + a->x * b->x);
+}
+
+static float closest_line_fraction(float pp, float qq, float pq, float pw, float qw)
+{
+    const double product = x87_mul(qq, pp), square = x87_mul(pq, pq);
+    const double det = x87_sub(product, square);
+    const double limit = x87_mul(x87_add(fabs(product), (float)square), *GUEST(const float, PARALLEL_EPSILON_VA));
+    if ((x87_compare(limit, fabs(det)) & (X87_C0 | X87_C2)) != X87_C0)
+        return 0.0f;
+    return (float)x87_div(x87_sub(x87_mul(qq, pw), x87_mul(qw, pq)), (float)det);
+}
+
+static void quat_line_point(Quat *out, const Quat *start, const Quat *direction, float k)
+{
+    out->x = start->x + k * direction->x;
+    out->y = start->y + k * direction->y;
+    out->z = start->z + k * direction->z;
+    out->w = start->w + k * direction->w;
+}
+
+static void closest_points_of_lines(const Quat *P, const Quat *dP, const Quat *Q, const Quat *dQ,
+                                    const ClosestPoints *to)
+{
+    const Quat w = { Q->x - P->x, Q->y - P->y, Q->z - P->z, Q->w - P->w };
+    const float pq = quat_dot3_zyx(dP, dQ), pw = quat_dot3_zyx(dP, &w), qw = quat_dot3_zyx(dQ, &w);
+    const float pp = quat_dot3_zyx(dP, dP), qq = quat_dot3_zyx(dQ, dQ);
+    float *s = GUEST(float, to->s);
+    Quat p, q, d;
+
+    *s = closest_line_fraction(pp, qq, pq, pw, qw);
+    const float t = (float)x87_div(x87_sub(x87_mul(pq, *s), qw), qq);
+    *GUEST(float, to->t) = t;
+    quat_line_point(&p, P, dP, *s);
+    quat_line_point(&q, Q, dQ, t);
+    *GUEST(Quat, to->point_p) = p;
+    *GUEST(Quat, to->point_q) = q;
+    d = (Quat){ p.x - q.x, p.y - q.y, p.z - q.z, p.w - q.w };
+    *GUEST(float, to->distance_sq) = quat_dot3_zyx(&d, &d);
+}
+
+/* stdcall: P, dP, Q, dQ, then the five result addresses; ret 36. eax is left holding a stack
+ * address, which the one caller (0x000B7A60) does not read. */
+void matrix_glue_closest_points_of_lines(void)
+{
+    const ClosestPoints to = { guest_arg(4), guest_arg(5), guest_arg(6), guest_arg(7), guest_arg(8) };
+    closest_points_of_lines(GUEST(const Quat, guest_arg(0)), GUEST(const Quat, guest_arg(1)),
+                            GUEST(const Quat, guest_arg(2)), GUEST(const Quat, guest_arg(3)), &to);
+    guest_return(36);
+}
+
+int matrix_writes_closest_points_of_lines(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(4), sizeof(float));
+    n = add_write_range(out, max, n, guest_arg(5), sizeof(float));
+    n = add_write_range(out, max, n, guest_arg(6), sizeof(float));
+    n = add_write_range(out, max, n, guest_arg(7), sizeof(Quat));
+    return add_write_range(out, max, n, guest_arg(8), sizeof(Quat));
 }

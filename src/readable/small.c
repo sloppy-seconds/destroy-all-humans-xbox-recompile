@@ -857,6 +857,119 @@ static uint32_t parent_field_28(const HasParent4 *o)
 
 void small_glue_parent_4_field_28(void) { g_eax = parent_field_28(GUEST(HasParent4, g_ecx)); guest_return(0); }
 
+/* The physics body of a game object, as far as these three routines call its methods. */
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t position;           /* +0x1C  (out) */
+    uint8_t  unknown_0x20[0x3C - 0x20];
+    uint32_t attribute;          /* +0x3C  (index), 0x0012ADC0 in every class */
+    uint8_t  unknown_0x40[0x80 - 0x40];
+    uint32_t collision_filter;   /* +0x80  (), 0x0012AA40 in every class */
+} PhysicsBodyVtable;
+_Static_assert(offsetof(PhysicsBodyVtable, position) == 0x1C, "PhysicsBodyVtable layout");
+_Static_assert(offsetof(PhysicsBodyVtable, attribute) == 0x3C, "PhysicsBodyVtable layout");
+_Static_assert(offsetof(PhysicsBodyVtable, collision_filter) == 0x80, "PhysicsBodyVtable layout");
+typedef struct { uint32_t vtable; } PhysicsBodyHead;
+
+static const PhysicsBodyVtable *physics_body_vtable(uint32_t body_va)
+{
+    return GUEST(const PhysicsBodyVtable, GUEST(const PhysicsBodyHead, body_va)->vtable);
+}
+
+/* 0x0007D3E0 (slot +0x48 of the 15 physics-body vtables): the game object the body belongs
+ * to, kept as the body's attribute 1. The contact events ask it of both bodies. */
+enum { BODY_ATTRIBUTE_OWNER = 1 };
+
+static uint32_t body_owner_object(uint32_t body_va)
+{
+    const uint32_t index = BODY_ATTRIBUTE_OWNER;
+    return guest_thiscall(physics_body_vtable(body_va)->attribute, body_va, 1, &index);
+}
+
+void small_glue_body_owner_object(void) { g_eax = body_owner_object(g_ecx); guest_return(0); }
+
+/* 0x0012AA50 (slot +0x78 of the same vtables): the name (crc) of the body's collision layer:
+ * the low five bits of its filter word, looked up in the layer table. */
+#define LAYER_TABLE_VA      0x00132050u          /* () the table's address */
+#define LAYER_TABLE_NAME_VA 0x00136150u          /* thiscall (table), (layer) */
+enum { FILTER_LAYER_MASK = 0x1F };
+
+static uint32_t body_layer_name(uint32_t body_va)
+{
+    const uint32_t layer = guest_thiscall(physics_body_vtable(body_va)->collision_filter, body_va, 0, NULL)
+                           & FILTER_LAYER_MASK;
+    const uint32_t table = guest_thiscall(LAYER_TABLE_VA, body_va, 0, NULL);
+    return guest_thiscall(LAYER_TABLE_NAME_VA, table, 1, &layer);
+}
+
+void small_glue_body_layer_name(void) { g_eax = body_layer_name(g_ecx); guest_return(0); }
+
+/* 0x00135620: pass the call on to the object held at +0x18, its method +0x1C. In the
+ * character proxies (slot +0x4C of the vtables 0x002376E8 and 0x00237FA8) that object is the
+ * physics body and the method gives its position; 0x000117D0 uses the same code to run
+ * the current state of an actor's state machine, whose method takes no argument. */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t held; } Holder18;               /* +0x18 */
+_Static_assert(offsetof(Holder18, held) == 0x18, "Holder18 layout");
+
+static void forward_to_held(const Holder18 *holder)
+{
+    guest_tail_jump(physics_body_vtable(holder->held)->position, holder->held);
+}
+
+/* thiscall; the arguments and the return are the method's own. eax holds the method's vtable
+ * at the jump, which a method that does nothing leaves there. */
+void small_glue_forward_to_held(void)
+{
+    const Holder18 *holder = GUEST(const Holder18, g_ecx);
+    g_eax = GUEST(const PhysicsBodyHead, holder->held)->vtable;
+    forward_to_held(holder);
+}
+
+/* A body's position is three floats at the first argument. Two of the classes turn an offset
+ * by the body's orientation on the way, which refreshes the four floats the body keeps of it
+ * (0x00133220, 0x0012CE10). Every state class of the actors has the method that does nothing. */
+#define BODY_POSITION_PLAIN_VA    0x00128B80u
+#define BODY_POSITION_COPIED_VA   0x001239C0u
+#define BODY_POSITION_OFFSET_VA   0x001327F0u    /* orientation kept at +0x34 */
+#define BODY_POSITION_OFFSET_2_VA 0x0012C3E0u    /* orientation kept at +0x38 */
+#define STATE_METHOD_NOTHING_VA   0x00029B30u
+typedef struct { uint8_t unknown_0x00[0x34]; float orientation[4]; } OrientedBody34;
+typedef struct { uint8_t unknown_0x00[0x38]; float orientation[4]; } OrientedBody38;
+
+int small_writes_forward_to_held(GuestRange *out, int max)
+{
+    const uint32_t held = GUEST(const Holder18, g_ecx)->held;
+    const uint32_t method = physics_body_vtable(held)->position;
+    int n;
+    if (method == STATE_METHOD_NOTHING_VA)
+        return 0;
+    n = add_write_range(out, max, 0, guest_arg(0), sizeof(float) * 3);
+    switch (method) {
+    case BODY_POSITION_PLAIN_VA: case BODY_POSITION_COPIED_VA:
+        return n;
+    case BODY_POSITION_OFFSET_VA:
+        return add_write_range(out, max, n, held + (uint32_t)offsetof(OrientedBody34, orientation), sizeof(float) * 4);
+    case BODY_POSITION_OFFSET_2_VA:
+        return add_write_range(out, max, n, held + (uint32_t)offsetof(OrientedBody38, orientation), sizeof(float) * 4);
+    default:
+        return -1;
+    }
+}
+
+/* 0x000112D0: the word at +0x18 of the member an actor's method +0x114 gives the address of
+ * (the method only adds an offset). The callers read a name (crc) through it. */
+typedef struct { uint8_t unknown_0x000[0x114]; uint32_t member; } ActorVtable114;     /* +0x114 */
+_Static_assert(offsetof(ActorVtable114, member) == 0x114, "ActorVtable114 layout");
+
+static uint32_t actor_member_current(uint32_t actor_va)
+{
+    const uint32_t vtable = GUEST(const PhysicsBodyHead, actor_va)->vtable;
+    const uint32_t member = guest_thiscall(GUEST(const ActorVtable114, vtable)->member, actor_va, 0, NULL);
+    return GUEST(const Holder18, member)->held;
+}
+
+void small_glue_actor_member_current(void) { g_eax = actor_member_current(g_ecx); guest_return(0); }
+
 /* 0x0012ABF0: 1 unless the parent's (+0x04) mode (+0x24) is 1 and this
  * one's +0x08 is 8 -- written the other way round in the original: parent
  * mode != 1 gives 0. */
@@ -3225,6 +3338,145 @@ void small_glue_objects_interact_24_1c(void)
 {
     g_eax = objects_interact_24_1c(guest_arg(0), GUEST(Filter24, guest_arg(1)), GUEST(Filtered, guest_arg(2)));
     guest_return(12);
+}
+
+/* A shape made of parts knows the collision filter of each part by its key. */
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t kind;               /* +0x14  () the shape's type number, a constant */
+    uint8_t  unknown_0x18[0x38 - 0x18];
+    uint32_t part_filter;        /* +0x38  (key) */
+} ShapeVtable;
+_Static_assert(offsetof(ShapeVtable, kind) == 0x14, "ShapeVtable layout");
+_Static_assert(offsetof(ShapeVtable, part_filter) == 0x38, "ShapeVtable layout");
+
+typedef struct {
+    uint32_t vtable;             /* +0x00  ShapeVtable * */
+    uint8_t  unknown_0x04[8];
+    uint32_t inner;              /* +0x0C  CollisionShape *, in a shape that wraps another */
+} CollisionShape;
+_Static_assert(offsetof(CollisionShape, inner) == 0x0C, "CollisionShape layout");
+
+static uint32_t shape_part_filter(uint32_t shape_va, uint32_t key)
+{
+    const uint32_t vtable = GUEST(const CollisionShape, shape_va)->vtable;
+    return guest_thiscall(GUEST(const ShapeVtable, vtable)->part_filter, shape_va, 1, &key);
+}
+
+/* 0x00136080 (the first method of the filter's ray-cast interface, vtable 0x00238080 at
+ * +0x10 of the filter): may a ray hit the part `key` of a shape? The answer of
+ * filters_interact (0x00135EA0) for the ray's filter word (+0x20 of the cast) and the
+ * part's goes to *out; returns out. */
+#define FILTERS_INTERACT_VA 0x00135EA0u          /* (out, filter, filter) */
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t filter; } RayCastInput;        /* +0x20 */
+_Static_assert(offsetof(RayCastInput, filter) == 0x20, "RayCastInput layout");
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t ray_interface; } CollisionFilter;   /* +0x10 */
+_Static_assert(offsetof(CollisionFilter, ray_interface) == 0x10, "CollisionFilter layout");
+
+static uint32_t ray_may_hit_part(uint32_t filter_va, uint32_t out, const RayCastInput *input,
+                                 uint32_t shape_va, uint32_t key)
+{
+    const uint32_t part = shape_part_filter(shape_va, key);
+    const uint32_t args[3] = { out, input->filter, part };
+    guest_thiscall(FILTERS_INTERACT_VA, filter_va, 3, args);
+    return out;
+}
+
+/* thiscall (the interface), (out, input, shape, key); ret 0x10; two saved registers */
+void small_glue_ray_may_hit_part(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t filter = g_ecx - (uint32_t)offsetof(CollisionFilter, ray_interface);
+    const uint32_t out = guest_arg(0), input = guest_arg(1), shape = guest_arg(2), key = guest_arg(3);
+    g_esp = entry - 8u;
+    g_eax = ray_may_hit_part(filter, out, GUEST(const RayCastInput, input), shape, key);
+    g_esp = entry;
+    guest_return(0x10);
+}
+
+/* One side of a collision test. A part of a compound shape has a parent; the outermost
+ * one belongs to the body and has the body's filter word. */
+#define NO_PART_KEY 0xFFFFFFFFu
+typedef struct {
+    uint32_t shape;              /* +0x00  CollisionShape * */
+    uint32_t key;                /* +0x04  the part's key in its parent, or NO_PART_KEY */
+    uint32_t unknown_0x08;
+    uint32_t parent;             /* +0x0C  CollisionSide *, 0 for the outermost */
+    uint8_t  unknown_0x10[0x0C];
+    uint32_t filter;             /* +0x1C  meaningful in the outermost */
+} CollisionSide;
+_Static_assert(offsetof(CollisionSide, parent) == 0x0C, "CollisionSide layout");
+_Static_assert(offsetof(CollisionSide, filter) == 0x1C, "CollisionSide layout");
+
+static uint32_t outermost_filter(const CollisionSide *side)
+{
+    while (side->parent)
+        side = GUEST(const CollisionSide, side->parent);
+    return side->filter;
+}
+
+/* the traits of each shape type (what else the bits say: not yet known) */
+enum {
+    SHAPE_HAS_PART_FILTERS     = 1u << 2,
+    SHAPE_WRAPS_PART_FILTERS   = 1u << 3,
+    SHAPE_ENDS_PART_SEARCH     = 1u << 9
+};
+typedef struct { uint8_t unknown_0x000[0x10C]; uint32_t traits[1]; } ShapeDispatcher;   /* +0x10C, by type */
+_Static_assert(offsetof(ShapeDispatcher, traits) == 0x10C, "ShapeDispatcher layout");
+typedef struct { uint32_t dispatcher; } CollisionInput;
+
+/* The filter word of a part: that of the nearest enclosing shape which keeps one for each
+ * part, itself or in the shape it wraps. 0 when there is none; the caller then takes the body's. */
+static uint32_t enclosing_part_filter(const CollisionInput *input, const CollisionSide *side)
+{
+    if (side->key == NO_PART_KEY)
+        return outermost_filter(side);
+    uint32_t at = side->parent;
+    do {
+        const CollisionSide *around = GUEST(const CollisionSide, at);
+        const uint32_t vtable = GUEST(const CollisionShape, around->shape)->vtable;
+        const uint32_t kind = guest_thiscall(GUEST(const ShapeVtable, vtable)->kind, around->shape, 0, NULL);
+        const uint32_t traits = GUEST(const ShapeDispatcher, input->dispatcher)->traits[kind];
+        if (traits & SHAPE_HAS_PART_FILTERS)
+            return shape_part_filter(around->shape, side->key);
+        if (traits & SHAPE_WRAPS_PART_FILTERS)
+            return shape_part_filter(GUEST(const CollisionShape, around->shape)->inner, side->key);
+        if (traits & SHAPE_ENDS_PART_SEARCH)
+            return outermost_filter(side);
+        at = around->parent;
+    } while (at);
+    return 0;
+}
+
+/* 0x00135F30 (the first method of the filter's compound-shape interface, vtable 0x00238088):
+ * may side a touch the part `key` of the compound shape on side b? A filter word of 0 stands
+ * for the word of the body. Same test as filters_interact (written out again in the original).
+ * The answer goes to *out; returns out. */
+static uint32_t side_may_touch_part(uint32_t out, const CollisionInput *input, const CollisionSide *a,
+                                    const CollisionSide *b, uint32_t compound_va, uint32_t key)
+{
+    uint32_t filter_b = shape_part_filter(compound_va, key);
+    uint32_t filter_a = enclosing_part_filter(input, a);
+    if (filter_a == 0)
+        filter_a = outermost_filter(a);
+    if (filter_b == 0)
+        filter_b = outermost_filter(b);
+    *GUEST(uint8_t, out) = (uint8_t)filters_interact(filter_a, filter_b);
+    return out;
+}
+
+/* thiscall (the interface, unused), (out, input, a, b, compound, key); ret 0x18; four saved
+ * registers */
+void small_glue_side_may_touch_part(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t out = guest_arg(0), input = guest_arg(1), a = guest_arg(2), b = guest_arg(3);
+    const uint32_t compound = guest_arg(4), key = guest_arg(5);
+    g_esp = entry - 0x10u;
+    g_eax = side_may_touch_part(out, GUEST(const CollisionInput, input), GUEST(const CollisionSide, a),
+                                GUEST(const CollisionSide, b), compound, key);
+    g_esp = entry;
+    guest_return(0x18);
 }
 
 /* 0x0009C120: remember the byte argument at +0x116. The group this one holds (+0x10), if
@@ -5602,4 +5854,514 @@ void small_glue_tail_next_noop(void) { tail_next_noop(g_ecx); }
 int small_writes_tail_next_noop(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx + 0x138u, 4u);
+}
+
+/* 0x0012C5F0 / 0x0012C610: is a wrapped rigid body keyframed, is it fixed? Two neighbouring
+ * virtual methods (+0x0C, +0x10) of the seven classes that wrap a body (vtables 0x002375F8,
+ * 0x002377C8, 0x00237A10, 0x00237B20, 0x00237E38, 0x002380C0, 0x00238180). */
+#define MOTION_TYPE_FIXED 7u
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t body; } BodyWrapper;   /* +0x20  BodyWithMotion * */
+_Static_assert(offsetof(BodyWrapper, body) == 0x20, "BodyWrapper layout");
+
+static bool wrapped_body_motion_is(const BodyWrapper *wrapper, uint32_t motion_type)
+{
+    const uint32_t motion = GUEST(const BodyWithMotion, wrapper->body)->motion;
+    const uint32_t vtable = GUEST(const MotionObject, motion)->vtable;
+    return guest_thiscall(GUEST(const MotionVtable, vtable)->type, motion, 0, NULL) == motion_type;
+}
+
+static bool wrapped_body_is_keyframed(const BodyWrapper *w) { return wrapped_body_motion_is(w, MOTION_TYPE_KEYFRAMED); }
+static bool wrapped_body_is_fixed(const BodyWrapper *w) { return wrapped_body_motion_is(w, MOTION_TYPE_FIXED); }
+
+/* thiscall, plain ret, no frame; the whole of eax is 1 or 0. They write nothing, as
+ * body_saved_motion: the type method only returns a constant. */
+void small_glue_wrapped_body_is_keyframed(void)
+{
+    g_eax = wrapped_body_is_keyframed(GUEST(const BodyWrapper, g_ecx)) ? 1u : 0u;
+    guest_return(0);
+}
+void small_glue_wrapped_body_is_fixed(void)
+{
+    g_eax = wrapped_body_is_fixed(GUEST(const BodyWrapper, g_ecx)) ? 1u : 0u;
+    guest_return(0);
+}
+
+/* 0x0007D3D0 (slot +0x44 of the 15 physics-body vtables): the body's attribute 2; what is kept
+ * under it is not known. */
+enum { BODY_ATTRIBUTE_2 = 2 };
+
+static uint32_t body_attribute_2(uint32_t body_va)
+{
+    const uint32_t index = BODY_ATTRIBUTE_2;
+    return guest_thiscall(physics_body_vtable(body_va)->attribute, body_va, 1, &index);
+}
+
+void small_glue_body_attribute_2(void) { g_eax = body_attribute_2(g_ecx); guest_return(0); }
+
+/* 0x0012C3E0: a body's position (slot +0x1C of the vtable 0x002377C8): that of its physics
+ * object, less a fixed offset turned with the body when it has one. */
+#define VEC3_TURN_VA 0x000D5D30u   /* registers: out, vector; (quaternion) */
+#define VEC3_MINUS_VA 0x000D4820u  /* registers: out, a; (b): a - b */
+typedef struct { float x, y, z; } SmallVec3;
+typedef struct {
+    uint32_t  vtable;            /* +0x00  OffsetBodyVtable * */
+    uint8_t   unknown_0x04[0x0C];
+    uint8_t   has_offset;        /* +0x10 */
+    uint8_t   unknown_0x11[3];
+    SmallVec3 offset;            /* +0x14 */
+    uint32_t  physics;           /* +0x20  PhysicsObject * */
+    uint8_t   unknown_0x24[0x14];
+    float     orientation[4];    /* +0x38  what asking for the orientation fills in */
+} OffsetBody;
+typedef struct { uint8_t unknown_0x00[0x34]; uint32_t orientation; } OffsetBodyVtable;   /* +0x34: () -> quaternion */
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t motion; } PhysicsObject;           /* +0x3C */
+typedef struct { uint8_t unknown_0x00[0xB0]; SmallVec3 position; } PhysicsMotion;        /* +0xB0 */
+_Static_assert(offsetof(OffsetBody, has_offset) == 0x10, "OffsetBody layout");
+_Static_assert(offsetof(OffsetBody, offset) == 0x14, "OffsetBody layout");
+_Static_assert(offsetof(OffsetBody, physics) == 0x20, "OffsetBody layout");
+_Static_assert(offsetof(OffsetBody, orientation) == 0x38, "OffsetBody layout");
+_Static_assert(offsetof(OffsetBodyVtable, orientation) == 0x34, "OffsetBodyVtable layout");
+_Static_assert(offsetof(PhysicsObject, motion) == 0x3C, "PhysicsObject layout");
+_Static_assert(offsetof(PhysicsMotion, position) == 0xB0, "PhysicsMotion layout");
+
+static void offset_body_position(uint32_t body_va, uint32_t out_va, uint32_t turned_va)
+{
+    const OffsetBody *body = GUEST(const OffsetBody, body_va);
+    const uint32_t motion = GUEST(const PhysicsObject, body->physics)->motion;
+    *GUEST(SmallVec3, out_va) = GUEST(const PhysicsMotion, motion)->position;
+    if (!body->has_offset)
+        return;
+    const uint32_t orientation =
+        guest_thiscall(GUEST(const OffsetBodyVtable, body->vtable)->orientation, body_va, 0, NULL);
+    guest_call(VEC3_TURN_VA, turned_va, body_va + (uint32_t)offsetof(OffsetBody, offset), 1, &orientation);
+    guest_call(VEC3_MINUS_VA, out_va, out_va, 1, &turned_va);
+}
+
+/* thiscall (out), ret 4. The original's frame is 16-byte aligned: 0x18 bytes, two saved registers
+ * below, the turned offset 0x14 above the last. The callers use the out argument; what the
+ * original leaves in the result register is residue. */
+void small_glue_offset_body_position(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0);
+    const uint32_t frame = ((entry - 4u) & ~15u) - 0x18u - 8u;
+    g_esp = frame;
+    offset_body_position(g_ecx, out, frame + 0x14u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the position, and with an offset the orientation that asking for it (0x0012CE10) stores */
+int small_writes_offset_body_position(GuestRange *out, int max)
+{
+    const OffsetBody *body = GUEST(const OffsetBody, g_ecx);
+    const int n = add_write_range(out, max, 0, guest_arg(0), sizeof(SmallVec3));
+    return body->has_offset ? add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(OffsetBody, orientation),
+                                              sizeof body->orientation) : n;
+}
+
+/* ------------------------------------------------ physics bodies and what wraps them
+ *
+ * A wrapper holds the body it moves (+0x18) and may hold a second one that stands in for it
+ * (+0x1C). Its getters ask the body first and the second one, when there is one, after it: the
+ * second answer replaces the first. */
+#define BODY_ORIENTATION_PLAIN_VA   0x00132900u
+#define BODY_ORIENTATION_MATRIX_VA  0x00128CE0u
+#define BODY_ORIENTATION_AIMED_VA   0x001239F0u
+#define BODY_ORIENTATION_COPIED_VA  0x0012C480u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t is_keyframed;       /* +0x0C  () -> al */
+    uint8_t  unknown_0x10[0x0C];
+    uint32_t position;           /* +0x1C  (out: three floats) */
+    uint8_t  unknown_0x20[0x10];
+    uint32_t orientation;        /* +0x30  (out: a quaternion) */
+    uint32_t orientation_kept;   /* +0x34  () -> the quaternion the body keeps, brought up to date */
+    uint8_t  unknown_0x38[0x24];
+    uint32_t set_filter;         /* +0x5C  (filter word) */
+    uint8_t  unknown_0x60[0x20];
+    uint32_t filter;             /* +0x80  () -> filter word */
+} WrappedBodyVtable;
+_Static_assert(offsetof(WrappedBodyVtable, is_keyframed) == 0x0C, "WrappedBodyVtable layout");
+_Static_assert(offsetof(WrappedBodyVtable, position) == 0x1C, "WrappedBodyVtable layout");
+_Static_assert(offsetof(WrappedBodyVtable, orientation) == 0x30, "WrappedBodyVtable layout");
+_Static_assert(offsetof(WrappedBodyVtable, set_filter) == 0x5C, "WrappedBodyVtable layout");
+_Static_assert(offsetof(WrappedBodyVtable, filter) == 0x80, "WrappedBodyVtable layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t body;               /* +0x18 */
+    uint32_t second;             /* +0x1C  0 when there is none */
+} BodyPair;
+_Static_assert(offsetof(BodyPair, second) == 0x1C, "BodyPair layout");
+
+static const WrappedBodyVtable *wrapped_body_vtable(uint32_t body_va)
+{
+    return GUEST(const WrappedBodyVtable, GUEST(const PhysicsBodyHead, body_va)->vtable);
+}
+
+/* 0x00124980 (slot +0x4C of the vtables 0x00235CA8 and 0x002371E0): where the body is. */
+static void body_pair_position(const BodyPair *pair, uint32_t out)
+{
+    guest_thiscall(wrapped_body_vtable(pair->body)->position, pair->body, 1, &out);
+    if (pair->second)
+        guest_thiscall(wrapped_body_vtable(pair->second)->position, pair->second, 1, &out);
+}
+
+/* 0x001249E0 (slot +0x54 of the same): which way it is turned. */
+static void body_pair_orientation(const BodyPair *pair, uint32_t out)
+{
+    guest_thiscall(wrapped_body_vtable(pair->body)->orientation, pair->body, 1, &out);
+    if (pair->second)
+        guest_thiscall(wrapped_body_vtable(pair->second)->orientation, pair->second, 1, &out);
+}
+
+/* Both: thiscall (out); ret 4; two saved registers; no caller of the slot reads a result. */
+void small_glue_body_pair_position(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0);
+    g_esp = entry - 8u;
+    body_pair_position(GUEST(const BodyPair, g_ecx), out);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void small_glue_body_pair_orientation(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0);
+    g_esp = entry - 8u;
+    body_pair_orientation(GUEST(const BodyPair, g_ecx), out);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* what a body's position method writes besides the output: the orientation it keeps, in the two
+ * classes that turn an offset by it (see small_writes_forward_to_held) */
+static int body_position_kept_ranges(GuestRange *out, int max, int n, uint32_t body)
+{
+    switch (wrapped_body_vtable(body)->position) {
+    case BODY_POSITION_PLAIN_VA: case BODY_POSITION_COPIED_VA:
+        return n;
+    case BODY_POSITION_OFFSET_VA:
+        return add_write_range(out, max, n, body + (uint32_t)offsetof(OrientedBody34, orientation), sizeof(float) * 4);
+    case BODY_POSITION_OFFSET_2_VA:
+        return add_write_range(out, max, n, body + (uint32_t)offsetof(OrientedBody38, orientation), sizeof(float) * 4);
+    default:
+        return -1;
+    }
+}
+
+int small_writes_body_pair_position(GuestRange *out, int max)
+{
+    const BodyPair *pair = GUEST(const BodyPair, g_ecx);
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(float) * 3);
+    n = body_position_kept_ranges(out, max, n, pair->body);
+    return pair->second ? body_position_kept_ranges(out, max, n, pair->second) : n;
+}
+
+/* the four orientation methods there are write the quaternion and nothing else */
+static bool body_orientation_is_known(uint32_t body)
+{
+    const uint32_t method = wrapped_body_vtable(body)->orientation;
+    return method == BODY_ORIENTATION_PLAIN_VA || method == BODY_ORIENTATION_MATRIX_VA
+           || method == BODY_ORIENTATION_AIMED_VA || method == BODY_ORIENTATION_COPIED_VA;
+}
+
+int small_writes_body_pair_orientation(GuestRange *out, int max)
+{
+    const BodyPair *pair = GUEST(const BodyPair, g_ecx);
+    if (!body_orientation_is_known(pair->body) || (pair->second && !body_orientation_is_known(pair->second)))
+        return -1;
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(float) * 4);
+}
+
+/* 0x001327F0 (slot +0x1C of six of the body classes): the body's position: its motion's when it
+ * has a rigid body, else the one it keeps. A body set off from its shape takes the offset, turned
+ * by its orientation, away again: position - rotate(offset, orientation). */
+#define VEC3_ROTATE_BY_QUAT_1327F0_VA 0x000D5D30u    /* registers: out, v; (quaternion) */
+#define VEC3_SUB_1327F0_VA            0x000D4820u    /* registers: out, a; (b): out = a - b */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x0C];
+    uint8_t  has_offset;         /* +0x10 */
+    uint8_t  unknown_0x11[3];
+    float    offset[3];          /* +0x14 */
+    uint32_t rigid;              /* +0x20  BodyWithMotion *, 0 when it is not in the world */
+    uint32_t unknown_0x24;
+    float    position[3];        /* +0x28 */
+} KeptOffsetBody;
+_Static_assert(offsetof(KeptOffsetBody, offset) == 0x14, "KeptOffsetBody layout");
+_Static_assert(offsetof(KeptOffsetBody, rigid) == 0x20, "KeptOffsetBody layout");
+_Static_assert(offsetof(KeptOffsetBody, position) == 0x28, "KeptOffsetBody layout");
+typedef struct { uint8_t unknown_0x00[0xB0]; float position[4]; } MotionPlace;       /* +0xB0 */
+_Static_assert(offsetof(MotionPlace, position) == 0xB0, "MotionPlace layout");
+
+/* `turned_va`: room for the turned offset */
+static void kept_body_position(uint32_t body_va, uint32_t out, uint32_t turned_va)
+{
+    const KeptOffsetBody *body = GUEST(const KeptOffsetBody, body_va);
+    if (body->rigid) {
+        const uint32_t motion = GUEST(const BodyWithMotion, body->rigid)->motion;
+        memcpy(GUEST(float, out), GUEST(const MotionPlace, motion)->position, sizeof(float) * 3);
+    } else {
+        memcpy(GUEST(float, out), body->position, sizeof(float) * 3);
+    }
+    if (!body->has_offset)
+        return;
+    const uint32_t offset_va = body_va + (uint32_t)offsetof(KeptOffsetBody, offset);
+    const uint32_t turn = guest_thiscall(wrapped_body_vtable(body_va)->orientation_kept, body_va, 0, NULL);
+    guest_call(VEC3_ROTATE_BY_QUAT_1327F0_VA, turned_va, offset_va, 1, &turn);
+    guest_call(VEC3_SUB_1327F0_VA, out, out, 1, &turned_va);
+}
+
+/* thiscall (out); ret 4; no caller of the slot reads a result. The 16-byte aligned frame is 0x18
+ * bytes and two saved registers; the turned offset is 0x10 bytes into it. */
+void small_glue_kept_body_position(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x20u;
+    const uint32_t body = g_ecx, out = guest_arg(0);
+    g_esp = frame;
+    kept_body_position(body, out, frame + 0x10u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the position, and the orientation the classes with this method keep at +0x34 (0x00133220) */
+int small_writes_kept_body_position(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(float) * 3);
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(OrientedBody34, orientation), sizeof(float) * 4);
+}
+
+/* 0x0012AB50 (slot +0x60 of the 15 physics-body vtables): put the body in a collision group: the
+ * group's number goes above the low 11 bits of its filter word, which stay. */
+enum { FILTER_GROUP_SHIFT = 11, FILTER_BELOW_GROUP = (1 << FILTER_GROUP_SHIFT) - 1 };
+
+static void body_set_collision_group(uint32_t body, uint32_t group)
+{
+    const uint32_t old = guest_thiscall(wrapped_body_vtable(body)->filter, body, 0, NULL);
+    const uint32_t filter = (old & FILTER_BELOW_GROUP) | (group << FILTER_GROUP_SHIFT);
+    guest_thiscall(wrapped_body_vtable(body)->set_filter, body, 1, &filter);
+}
+
+/* thiscall (group); ret 4; one saved register; no caller of the slot reads a result */
+void small_glue_body_set_collision_group(void)
+{
+    const uint32_t entry = g_esp, group = guest_arg(0);
+    g_esp = entry - 4u;
+    body_set_collision_group(g_ecx, group);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The routines below, and the one above, change a body in the simulation: that wakes other bodies
+ * and calls listeners, which nothing here bounds. Always declined, checked with
+ * DAH_READABLE=trace instead. */
+int small_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x00135600, 0x00135630 (slots +0x48 and +0x50 of the character proxy vtable 0x00237FA8): place
+ * or turn the body the proxy holds, unless something at +0x34 is in charge of it. The second
+ * argument's low byte is passed on: it chooses between a jump and a move over time. */
+#define HELD_BODY_PLACE_VA 0x0012C9E0u
+#define HELD_BODY_TURN_VA  0x0012CC50u
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t body;               /* +0x18 */
+    uint8_t  unknown_0x1C[0x18];
+    uint32_t in_charge;          /* +0x34  not 0: what moves the body instead */
+} LedProxy;
+_Static_assert(offsetof(LedProxy, body) == 0x18, "LedProxy layout");
+_Static_assert(offsetof(LedProxy, in_charge) == 0x34, "LedProxy layout");
+
+static void led_proxy_pass_on(const LedProxy *proxy, uint32_t method, uint32_t value, uint32_t at_once)
+{
+    const uint32_t args[2] = { value, at_once };
+    if (!proxy->in_charge)
+        guest_thiscall(method, proxy->body, 2, args);
+}
+
+static void led_proxy_place(const LedProxy *p, uint32_t position, uint32_t at_once)
+{
+    led_proxy_pass_on(p, HELD_BODY_PLACE_VA, position, at_once);
+}
+
+static void led_proxy_turn(const LedProxy *p, uint32_t orientation, uint32_t at_once)
+{
+    led_proxy_pass_on(p, HELD_BODY_TURN_VA, orientation, at_once);
+}
+
+/* thiscall, two arguments; tail jumps whose targets pop them and store into neither: ret 8; no
+ * caller of the slots reads a result */
+void small_glue_led_proxy_place(void)
+{
+    led_proxy_place(GUEST(const LedProxy, g_ecx), guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+void small_glue_led_proxy_turn(void)
+{
+    led_proxy_turn(GUEST(const LedProxy, g_ecx), guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+/* 0x001250C0 (slot +0x98 of 0x00235CA8 and 0x002371E0): push the body with an impulse. A body that
+ * is not in the simulation (its word at +0x04 is 0) is left alone. */
+#define BODY_PUSH_VA 0x0012D0D0u                     /* thiscall (impulse: three floats) */
+typedef struct { uint32_t vtable, simulated; } SimulatedBody;                        /* +0x04 */
+
+static void body_pair_push(const BodyPair *pair, uint32_t impulse)
+{
+    if (GUEST(const SimulatedBody, pair->body)->simulated)
+        guest_thiscall(BODY_PUSH_VA, pair->body, 1, &impulse);
+}
+
+/* thiscall (impulse); a tail jump whose target pops the argument: ret 4; no result */
+void small_glue_body_pair_push(void)
+{
+    body_pair_push(GUEST(const BodyPair, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x001355F0 (slot +0x6C of 0x00237FA8) and 0x00124930 (the same slot of 0x00235CA8 and
+ * 0x002371E0): is the body moved by the simulation, rather than keyframed? The second says no for
+ * a body that is not in the simulation. */
+static bool held_body_is_free(uint32_t body)
+{
+    return (guest_thiscall(wrapped_body_vtable(body)->is_keyframed, body, 0, NULL) & 0xFFu) == 0;
+}
+
+static bool led_proxy_body_is_free(const LedProxy *proxy) { return held_body_is_free(proxy->body); }
+
+static bool body_pair_is_free(const BodyPair *pair)
+{
+    return GUEST(const SimulatedBody, pair->body)->simulated && held_body_is_free(pair->body);
+}
+
+/* Both: thiscall; plain ret. The whole of eax is 1 or 0 after the question; without it only al is
+ * cleared and the rest is still the body's address. They write nothing. */
+void small_glue_led_proxy_body_is_free(void)
+{
+    g_eax = led_proxy_body_is_free(GUEST(const LedProxy, g_ecx)) ? 1u : 0u;
+    guest_return(0);
+}
+
+void small_glue_body_pair_is_free(void)
+{
+    const uint32_t body = GUEST(const BodyPair, g_ecx)->body;
+    const uint32_t residue = GUEST(const SimulatedBody, body)->simulated ? 0u : body & ~0xFFu;
+    g_eax = residue | (body_pair_is_free(GUEST(const BodyPair, g_ecx)) ? 1u : 0u);
+    guest_return(0);
+}
+
+/* 0x0012BA20, 0x0012BA80: where a character stands: the point under its body, not the middle of
+ * it. The body's place is asked for and set through the body's own methods; its middle is `lift`
+ * + `half_height` above the feet, z being up. */
+#define NO_FLOOR_VA             0x00227D24u          /* -FLT_MAX */
+#define FRAME_SECONDS_VA        0x00132140u          /* () -> seconds of this frame, on the x87 */
+#define VEC3_SUBTRACT_VA        0x000D4820u          /* registers: out, a; (b): out = a - b */
+#define VEC3_TIMES_VA           0x000D4A10u          /* registers: out, v; (float) */
+typedef struct { float x, y, z; } StandPoint;
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x14];
+    uint32_t body;               /* +0x18  StandingBody * */
+    uint8_t  unknown_0x1C[0x50];
+    float    lift;               /* +0x6C */
+    uint8_t  unknown_0x70[0x44];
+    float    floor_height;       /* +0xB4  of the floor last seen, or -FLT_MAX */
+} CharacterProxy;
+_Static_assert(offsetof(CharacterProxy, body) == 0x18, "CharacterProxy layout");
+_Static_assert(offsetof(CharacterProxy, lift) == 0x6C, "CharacterProxy layout");
+_Static_assert(offsetof(CharacterProxy, floor_height) == 0xB4, "CharacterProxy layout");
+typedef struct { uint8_t unknown_0x00[0x5C]; float half_height; } StandingBody;            /* +0x5C */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t set_position, position; } StandingBodyVtable;  /* +0x18, +0x1C */
+typedef struct { uint8_t unknown_0x00[0x90]; uint32_t set_velocity; } CharacterProxyVtable;          /* +0x90 */
+_Static_assert(offsetof(StandingBody, half_height) == 0x5C, "StandingBody layout");
+_Static_assert(offsetof(StandingBodyVtable, position) == 0x1C, "StandingBodyVtable layout");
+_Static_assert(offsetof(CharacterProxyVtable, set_velocity) == 0x90, "CharacterProxyVtable layout");
+
+static float character_middle_above_feet(const CharacterProxy *proxy)
+{
+    return proxy->lift + GUEST(const StandingBody, proxy->body)->half_height;
+}
+
+/* The body's place with the height of the floor, when one was seen, else let down to the feet:
+ *     z = z - (lift + half_height) */
+static void character_feet(const CharacterProxy *proxy, uint32_t out)
+{
+    StandPoint *point = GUEST(StandPoint, out);
+    guest_thiscall(wrapped_body_vtable(proxy->body)->position, proxy->body, 1, &out);
+    if (proxy->floor_height == *GUEST(const float, NO_FLOOR_VA))
+        point->z = point->z - character_middle_above_feet(proxy);
+    else
+        memcpy(&point->z, &proxy->floor_height, sizeof point->z);
+}
+
+/* thiscall (out); ret 4; two saved registers; neither caller reads a result */
+void small_glue_character_feet(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0);
+    g_esp = entry - 8u;
+    character_feet(GUEST(const CharacterProxy, g_ecx), out);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int small_writes_character_feet(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, guest_arg(0), sizeof(StandPoint));
+    return body_position_kept_ranges(out, max, n, GUEST(const CharacterProxy, g_ecx)->body);
+}
+
+/* Put the feet at a point: at once, or by the velocity that takes the body there in one frame,
+ *     velocity = (point + up * (lift + half_height) - body's place) * (1 / frame seconds)
+ * `feet_va` is the caller's copy of the point, whose height is raised in place; `velocity_va` and
+ * `place_va` are room for two vectors and `rate_va` for a float. */
+static void character_put_feet(uint32_t proxy_va, uint32_t feet_va, bool at_once, uint32_t velocity_va,
+                               uint32_t place_va, uint32_t rate_va)
+{
+    const CharacterProxy *proxy = GUEST(const CharacterProxy, proxy_va);
+    StandPoint *feet = GUEST(StandPoint, feet_va);
+    const StandingBodyVtable *methods = GUEST(const StandingBodyVtable, GUEST_U32(proxy->body));
+    feet->z = character_middle_above_feet(proxy) + feet->z;
+    if (at_once) {
+        guest_thiscall(methods->set_position, proxy->body, 1, &feet_va);
+        return;
+    }
+    *GUEST(StandPoint, velocity_va) = *feet;
+    guest_thiscall(methods->position, proxy->body, 1, &place_va);
+    guest_call(VEC3_SUBTRACT_VA, velocity_va, velocity_va, 1, &place_va);
+    *GUEST(float, rate_va) = (float)x87_div(1.0, guest_call_float(FRAME_SECONDS_VA));
+    guest_call(VEC3_TIMES_VA, velocity_va, velocity_va, 1, GUEST(const uint32_t, rate_va));
+    guest_thiscall(GUEST(const CharacterProxyVtable, proxy->vtable)->set_velocity, proxy_va, 1, &velocity_va);
+}
+
+/* thiscall (x, y, z, a dword whose low byte says at once); ret 16; the frame is two vectors and one
+ * saved register, and the rate goes into the last argument's slot; no caller reads a result.
+ * Moving the body reaches the whole simulation: declined, checked with trace. */
+void small_glue_character_put_feet(void)
+{
+    const uint32_t entry = g_esp, vector = (uint32_t)sizeof(StandPoint);
+    const bool at_once = (guest_arg(3) & 0xFFu) != 0;
+    g_esp = entry - 2u * vector - 4u;
+    character_put_feet(g_ecx, entry + 4u, at_once, entry - 2u * vector, entry - vector, entry + 16u);
+    g_esp = entry;
+    guest_return(16);
+}
+
+/* 0x001198C0: a class's message handler that adds nothing of its own: the base class's
+ * (0x0010B4C0, not readable yet) takes the message. */
+#define BASE_TAKE_MESSAGE_VA 0x0010B4C0u     /* thiscall (message) */
+
+static void base_take_message(uint32_t self, uint32_t message)
+{
+    guest_thiscall(BASE_TAKE_MESSAGE_VA, self, 1, &message);
+}
+
+/* thiscall (message); ret 4, by the target of the tail jump. No caller found reads a result. What a
+ * message does is not bounded: declined, checked with trace. */
+void small_glue_base_take_message(void)
+{
+    base_take_message(g_ecx, guest_arg(0));
+    guest_return(4);
 }

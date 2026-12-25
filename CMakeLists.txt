@@ -178,7 +178,9 @@ set(GAME_SOURCES
     src/readable/weapons.c
     src/readable/damage.c
     src/readable/view.c
+    src/readable/draw.c
     src/readable/camera.c
+    src/readable/camera_follow.c
     src/readable/anim.c
     src/readable/animation.c
     src/readable/locomotion.c

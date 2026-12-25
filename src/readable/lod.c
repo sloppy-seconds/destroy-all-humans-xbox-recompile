@@ -5,6 +5,7 @@
  */
 #include "readable.h"
 #include "types/camera.h"
+#include "types/draw_queue.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -234,6 +235,37 @@ void lod_glue_model_level_ready(void)
     g_eax = model_level_ready(g_ecx, level, state);
     g_esp = entry;
     guest_return(8);
+}
+
+/* 0x000F6E40: the level a model is drawn at: the one the item asks for, or the next coarser one
+ * whose texture and mesh are in memory (left in the item). False when there is none. */
+static bool model_level_choose(uint32_t model_va, RenderItem *item, uint32_t *state)
+{
+    const LevelModel *model = GUEST(const LevelModel, model_va);
+    const uint32_t owner = guest_thiscall(RESOURCE_OWNER_VA, model_va, 0, NULL);
+
+    *state = item->model_state;              /* the original keeps it in its own argument */
+    while (item->level < model->levels) {
+        const uint32_t texture = GUEST(const uint32_t, model_va + (uint32_t)offsetof(LevelModel, textures))[item->level];
+        const uint32_t current = guest_thiscall(RESOURCE_CURRENT_VA, owner, 0, NULL);
+        const uint32_t arguments[3] = { (uint32_t)item->level, GUEST(const LoadedNow, current)->loaded, texture };
+        if (guest_thiscall(LEVEL_READY_VA, *state, 3, arguments) & 0xFFu)
+            return true;
+        item->level++;
+    }
+    return item->level < model->levels;
+}
+
+/* thiscall (item); al */
+void lod_glue_model_level_choose(void)
+{
+    const uint32_t entry = g_esp, model = g_ecx, item = guest_arg(0);
+    bool found;
+    g_esp = entry - 16u;
+    found = model_level_choose(model, GUEST(RenderItem, item), GUEST(uint32_t, entry + 4u));
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (found ? 1u : 0u);
+    guest_return(4);
 }
 
 /* 0x000F30E0: ask for a model's level to be read, with a priority. Returns the texture's answer. */
@@ -586,4 +618,463 @@ int lod_writes_fade_plane(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, guest_arg(1), sizeof(FadeVec4));
     n = add_write_range(out, max, n, node + (uint32_t)offsetof(CameraNode, flags), sizeof(uint32_t));
     return add_write_range(out, max, n, node + (uint32_t)offsetof(CameraNode, inverse_world), sizeof(ViewMat4));
+}
+
+/* 0x000F32E0 (slot +0x10 of the vtable 0x00234E6C, a mesh with detail levels): pass the
+ * bounds update on to the mesh of every level, a mesh which serves several levels in a row
+ * only once. Nothing happens without a first mesh. */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t update_bounds; } LevelMeshVtable;   /* +0x10  (argument) */
+_Static_assert(offsetof(LevelMeshVtable, update_bounds) == 0x10, "LevelMeshVtable layout");
+
+static uint32_t mesh_update_method(uint32_t mesh)
+{
+    return GUEST(const LevelMeshVtable, *GUEST(const uint32_t, mesh))->update_bounds;
+}
+
+static void level_meshes_update_bounds(const LevelState *state, uint32_t argument)
+{
+    if (state->mesh_count == 0 || !state->meshes[0])
+        return;
+    guest_thiscall(mesh_update_method(state->meshes[0]), state->meshes[0], 1, &argument);
+    for (int32_t i = 1; i < state->mesh_count; i++)
+        if (state->meshes[i] != state->meshes[i - 1])
+            guest_thiscall(mesh_update_method(state->meshes[i]), state->meshes[i], 1, &argument);
+}
+
+/* thiscall, one argument passed on; ret 4; no result. The calls are made below the four saved
+ * registers (the original saves the fourth after the first call). */
+void lod_glue_level_meshes_update_bounds(void)
+{
+    const uint32_t entry = g_esp, argument = guest_arg(0);
+    const LevelState *state = GUEST(const LevelState, g_ecx);
+    g_esp = entry - 0x10u;
+    level_meshes_update_bounds(state, argument);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The mesh classes' updates: 0x000E7BD0 stores the bounding sphere and the matrix after it,
+ * 0x000C7E80 nothing. The count word is read only; it is declared so that every path has a
+ * range to compare. */
+#define MESH_UPDATE_BOUNDED_VA 0x000E7BD0u
+#define MESH_UPDATE_NOTHING_VA 0x000C7E80u
+typedef struct { uint8_t unknown_0x00[0x44]; float sphere[4]; float matrix[15]; } BoundedMesh;   /* +0x44 */
+_Static_assert(offsetof(BoundedMesh, sphere) == 0x44, "BoundedMesh layout");
+_Static_assert(sizeof(BoundedMesh) == 0x90, "BoundedMesh layout");
+
+int lod_writes_level_meshes_update_bounds(GuestRange *out, int max)
+{
+    const LevelState *state = GUEST(const LevelState, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(LevelState, mesh_count), sizeof(int16_t));
+    if (state->mesh_count == 0 || !state->meshes[0])
+        return n;
+    for (int32_t i = 0; i == 0 || i < state->mesh_count; i++) {
+        const uint32_t mesh = state->meshes[i];
+        if (i && mesh == state->meshes[i - 1])
+            continue;
+        const uint32_t method = mesh_update_method(mesh);
+        if (method == MESH_UPDATE_BOUNDED_VA)
+            n = add_write_range(out, max, n, mesh + (uint32_t)offsetof(BoundedMesh, sphere),
+                                (uint32_t)(sizeof(BoundedMesh) - offsetof(BoundedMesh, sphere)));
+        else if (method != MESH_UPDATE_NOTHING_VA)
+            return -1;
+    }
+    return n;
+}
+
+/* 0x000E23A0: take a drawn node apart: its own detail state is destroyed and freed, and the
+ * object is left as its base class. (0x000E2300 builds one.) */
+#define DRAWN_NODE_VTABLE      0x00234308u
+#define DRAWN_NODE_BASE_VTABLE 0x0023407Cu
+#define DESTROY_AND_FREE       1u
+typedef struct { uint32_t destroy; } DetailStateVtable;   /* +0x00: (DESTROY_AND_FREE) */
+
+static void drawn_node_destroy(CameraNode *node)
+{
+    const uint32_t state = node->model_state, free_it = DESTROY_AND_FREE;
+    node->vtable = DRAWN_NODE_VTABLE;
+    if (state)
+        guest_thiscall(GUEST(const DetailStateVtable, GUEST_U32(state))->destroy, state, 1, &free_it);
+    node->vtable = DRAWN_NODE_BASE_VTABLE;
+}
+
+/* thiscall, plain ret, one saved register; no result. The state classes' destructors free what
+ * they own, more than one block for some: lod_writes_decline. */
+void lod_glue_drawn_node_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    drawn_node_destroy(GUEST(CameraNode, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ------------------------------------------------- drawing a model with detail levels */
+
+#define LOD_BLEND_VA          0x000F6ED0u    /* thiscall (item), result on the x87 */
+#define MODEL_LEVEL_CHOOSE_VA 0x000F6E40u    /* thiscall (item); al */
+#define LOD_BLEND_LEAST_VA    0x00235018u    /* 1e-6 */
+
+/* What LevelModel.textures holds are models of their own, one a level: these are the methods
+ * the drawing uses. */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t draw;                   /* +0x10  (item) */
+    uint8_t  unknown_0x14[0x14];
+    uint32_t is_ready;               /* +0x28  (LevelRequest *, what is loaded); al */
+} LevelDrawClass;
+_Static_assert(offsetof(LevelDrawClass, draw) == 0x10, "LevelDrawClass layout");
+_Static_assert(offsetof(LevelDrawClass, is_ready) == 0x28, "LevelDrawClass layout");
+
+/* More of a LevelModel. */
+enum { MODEL_BLENDS_LEVELS = 0x40 };
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint8_t  flags;                  /* +0x18  MODEL_... */
+    uint8_t  unknown_0x19[0x2B];
+    float    blend_rate;             /* +0x44  how fast the finer level gives way */
+} BlendingModel;
+_Static_assert(offsetof(BlendingModel, blend_rate) == 0x44, "BlendingModel layout");
+
+/* The mirror a drawn thing is seen in a second time (0x000F2680 works out the mirrored matrix
+ * from it): every level's own state needs it. */
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    ViewVec3 point;                  /* +0x14 */
+    uint8_t  unknown_0x20[0x10];
+    ViewVec3 normal;                 /* +0x30 */
+} MirrorState;
+_Static_assert(offsetof(MirrorState, point) == 0x14, "MirrorState layout");
+_Static_assert(offsetof(MirrorState, normal) == 0x30, "MirrorState layout");
+
+/* the model of the level the item now names */
+static uint32_t item_level_model(uint32_t model_va, const RenderItem *item)
+{
+    return GUEST(const uint32_t, model_va + (uint32_t)offsetof(LevelModel, textures))[item->level];
+}
+
+static uint32_t item_level_mesh(uint32_t state_va, const RenderItem *item)
+{
+    return GUEST(const uint32_t, state_va + (uint32_t)offsetof(LevelState, meshes))[item->level];
+}
+
+static void item_level_draw(uint32_t model_va, uint32_t item_va)
+{
+    const uint32_t level = item_level_model(model_va, GUEST(const RenderItem, item_va));
+    guest_thiscall(GUEST(const LevelDrawClass, GUEST_U32(level))->draw, level, 1, &item_va);
+}
+
+/* The finer level laid over the one just drawn, as strong as is left of its blend:
+ * opacity x (1 - blend_rate x blend), the product held in 0 to 1. Nothing when it would hardly
+ * show or is not in memory. The third word of the request is not set here (kept). */
+static void item_finer_level_draw(uint32_t model_va, uint32_t item_va, uint32_t state_va, float blend,
+                                  uint32_t request_va)
+{
+    RenderItem *item = GUEST(RenderItem, item_va);
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    LevelRequest *request = GUEST(LevelRequest, request_va);
+    float gone, left;
+    uint32_t owner, current, level, arguments[2];
+
+    if (item->level <= 0)
+        return;
+    item->level--;
+    gone = GUEST(const BlendingModel, model_va)->blend_rate * blend;
+    if (!(gone > 0.0f))
+        gone = 0.0f;
+    else if (gone > one)
+        gone = one;
+    left = one - gone;
+    if (!(left > *GUEST(const float, LOD_BLEND_LEAST_VA)))
+        return;
+    item->opacity = item->opacity * left;
+    item->model_state = item_level_mesh(state_va, item);
+    request->mesh = item->model_state;
+    request->unknown_0x04 = 0;
+    owner = guest_thiscall(RESOURCE_OWNER_VA, 0, 0, NULL);
+    current = guest_thiscall(RESOURCE_CURRENT_VA, owner, 0, NULL);
+    arguments[0] = request_va;
+    arguments[1] = GUEST(const LoadedNow, current)->loaded;
+    level = item_level_model(model_va, item);
+    if (guest_thiscall(GUEST(const LevelDrawClass, GUEST_U32(level))->is_ready, level, 2, arguments) & 0xFFu)
+        item_level_draw(model_va, item_va);
+}
+
+/* 0x000F6F70 (slot +0x10 of the vtable 0x00234C8C): draw a model at the detail level its
+ * distance calls for, or the nearest one in memory; a model that blends its levels is drawn a
+ * second time, one level finer and partly transparent. The level comes from the item's view
+ * space, so two views a little apart can choose differently. The item keeps the last level
+ * drawn, its state and its opacity (kept). */
+static void level_model_draw(uint32_t model_va, uint32_t item_va, float *blend, uint32_t request_va)
+{
+    RenderItem *item = GUEST(RenderItem, item_va);
+    uint32_t state_va, mesh_va;
+
+    guest_thiscall(LOD_BLEND_VA, model_va, 1, &item_va);
+    *blend = (float)guest_pop_st0();         /* the original keeps it in its own argument */
+    if (!(guest_thiscall(MODEL_LEVEL_CHOOSE_VA, model_va, 1, &item_va) & 0xFFu))
+        return;
+    state_va = item->model_state;
+    mesh_va = item_level_mesh(state_va, item);
+    item->model_state = mesh_va;
+    if (GUEST(const RenderNode, item->node)->flags & RENDER_NODE_SECOND_COPY) {
+        const MirrorState mirror = *GUEST(const MirrorState, state_va);
+        GUEST(MirrorState, mesh_va)->point = mirror.point;
+        GUEST(MirrorState, mesh_va)->normal = mirror.normal;
+    }
+    item_level_draw(model_va, item_va);
+    if (GUEST(const BlendingModel, model_va)->flags & MODEL_BLENDS_LEVELS)
+        item_finer_level_draw(model_va, item_va, state_va, *blend, request_va);
+}
+
+/* thiscall (item); the request is a local under the return address, three registers below it.
+ * The draws add to the queue: lod_writes_decline. */
+void lod_glue_level_model_draw(void)
+{
+    const uint32_t entry = g_esp, request = entry - (uint32_t)sizeof(LevelRequest), item = guest_arg(0);
+    g_esp = request - 12u;
+    level_model_draw(g_ecx, item, GUEST(float, entry + 4u), request);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* ------------------------------------------------- a plane of fog that leans with the camera */
+
+/* the original's locals, at its own addresses */
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    ViewVec3 normal;                 /* +0x14 */
+    ViewVec3 axis;                   /* +0x20 */
+    float    length;                 /* +0x2C */
+    ViewMat4 range;                  /* +0x30  start..end to 0..1, in the camera's axes */
+    FadeVec4 turn;                   /* +0x70 */
+    ViewMat4 in_object;              /* +0x80 */
+    ViewMat4 in_world;               /* +0xC0 */
+} CameraPlaneFrame;
+_Static_assert(offsetof(CameraPlaneFrame, axis) == 0x20, "CameraPlaneFrame layout");
+_Static_assert(offsetof(CameraPlaneFrame, turn) == 0x70, "CameraPlaneFrame layout");
+_Static_assert(sizeof(CameraPlaneFrame) == 0x100, "CameraPlaneFrame layout");
+
+#define QUARTER_TURN_VA       0x0023439Cu    /* 90.0f */
+#define DEGREES_TO_RADIANS_VA 0x00225C1Cu
+#define MAT4_ROW_TRANSFORM_VA 0x000D6830u    /* registers: out, v; (matrix): direction */
+
+/* as fade_range_matrix, turned the way the caller says and starting at `start` along y */
+static void camera_plane_range(uint32_t frame_va, float start, float end, float quarter_turns)
+{
+    const uint32_t angle = lod_float_bits((quarter_turns * *GUEST(const float, QUARTER_TURN_VA))
+                                          * *GUEST(const float, DEGREES_TO_RADIANS_VA));
+    const uint32_t turn_va = frame_va + (uint32_t)offsetof(CameraPlaneFrame, turn);
+    CameraPlaneFrame *f = GUEST(CameraPlaneFrame, frame_va);
+
+    f->axis = (ViewVec3){ *GUEST(const float, GAME_FLOAT_1_VA), 0.0f, 0.0f };
+    guest_call(QUAT_FROM_AXIS_ANGLE_VA, turn_va, frame_va + (uint32_t)offsetof(CameraPlaneFrame, axis), 1, &angle);
+    f->length = end - start;
+    guest_call(QUAT_TO_MAT4_VA, frame_va + (uint32_t)offsetof(CameraPlaneFrame, range), turn_va, 0, NULL);
+    for (int i = 0; i < 3; i++)
+        f->range.m[2][i] = f->range.m[2][i] * f->length;
+    f->range.m[3][0] = 0.0f;
+    f->range.m[3][1] = start;
+    f->range.m[3][2] = 0.0f;
+}
+
+/* 0x000F3CD0: a plane (normal, offset) in a node's own space that is 0 at `start` and 1 at
+ * `end` along a line of the camera's node: its y axis turned about x by a number of quarter
+ * turns. 0x000ECD20 and 0x000F4980 ask for two each, a quarter turn either way.
+ *   normal = z / |z|^2, z the range's third row in the node's space;  offset = -(origin . normal) */
+static void camera_plane_in_node(uint32_t node_va, float plane[4], uint32_t frame_va)
+{
+    const uint32_t normal_va = frame_va + (uint32_t)offsetof(CameraPlaneFrame, normal);
+    const uint32_t in_world_va = frame_va + (uint32_t)offsetof(CameraPlaneFrame, in_world);
+    const uint32_t in_object_va = frame_va + (uint32_t)offsetof(CameraPlaneFrame, in_object);
+    const uint32_t inverse_va = node_va + (uint32_t)offsetof(CameraNode, inverse_world);
+    const uint32_t camera_va = GUEST(const SharedCamera, shared_camera_va())->node + (uint32_t)offsetof(CameraNode, world);
+    CameraPlaneFrame *f = GUEST(CameraPlaneFrame, frame_va);
+    CameraNode *node = GUEST(CameraNode, node_va);
+    uint32_t argument;
+
+    guest_call(MAT4_MULTIPLY_VA, in_world_va, frame_va + (uint32_t)offsetof(CameraPlaneFrame, range), 1, &camera_va);
+    if (node->flags & CAMERA_NODE_INVERSE_STALE) {
+        guest_call(MAT4_INVERSE_RIGID_VA, inverse_va, node_va + (uint32_t)offsetof(CameraNode, world), 0, NULL);
+        node->flags &= ~(uint32_t)CAMERA_NODE_INVERSE_STALE;
+    }
+    guest_call(MAT4_MULTIPLY_VA, in_object_va, in_world_va, 1, &inverse_va);
+
+    f->axis = (ViewVec3){ 0.0f, 0.0f, *GUEST(const float, GAME_FLOAT_1_VA) };
+    guest_call(MAT4_ROW_TRANSFORM_VA, normal_va, frame_va + (uint32_t)offsetof(CameraPlaneFrame, axis), 1, &in_object_va);
+    guest_thiscall(VEC3_LENGTH_SQ_VA, normal_va, 0, NULL);
+    argument = lod_float_bits((float)x87_div(*GUEST(const float, GAME_FLOAT_1_VA), guest_pop_st0()));
+    guest_call(VEC3_SCALE_VA, normal_va, normal_va, 1, &argument);
+    plane[0] = f->normal.x;
+    plane[1] = f->normal.y;
+    plane[2] = f->normal.z;
+    guest_call(VEC3_DOT_VA, in_object_va + (uint32_t)offsetof(ViewMat4, m[3]), normal_va, 0, NULL);
+    plane[3] = (float)-guest_pop_st0();
+}
+
+/* registers: node, plane; (start, end, quarter turns); no result. The original aligns its frame
+ * to 16. */
+void lod_glue_camera_plane_in_node(void)
+{
+    const uint32_t entry = g_esp, node = g_ecx, plane = g_edx;
+    const uint32_t frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(CameraPlaneFrame);
+    const float start = *GUEST(const float, entry + 4u), end = *GUEST(const float, entry + 8u);
+    const float quarter_turns = *GUEST(const float, entry + 12u);
+    g_esp = frame;
+    camera_plane_range(frame, start, end, quarter_turns);
+    camera_plane_in_node(node, GUEST(float, plane), frame);
+    g_esp = entry;
+    guest_return(12);
+}
+
+int lod_writes_camera_plane_in_node(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_edx, sizeof(FadeVec4));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(CameraNode, flags), sizeof(uint32_t));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(CameraNode, inverse_world), sizeof(ViewMat4));
+}
+
+/* ------------------------------------------------- things that come and go with distance */
+
+/* A thing placed on the map: it has an object in the world only while someone is near enough.
+ * (The same object as Measured above.) */
+enum {
+    PLACED_ALWAYS     = 0x1000,      /* there whatever the distance */
+    PLACED_KINDS      = 0x000C,      /* one bit of each has to be allowed now */
+    PLACED_CONDITIONS = 0x01F0,
+};
+typedef struct {
+    uint32_t vtable;                 /* +0x00  PlacedThingVtable * */
+    uint32_t unknown_0x04;
+    uint32_t flags;                  /* +0x08  PLACED_... */
+    uint8_t  unknown_0x0C[0x34];
+    uint32_t object;                 /* +0x40  while it is in the world, or 0 */
+    uint8_t  unknown_0x44[0x10];
+    float    kept_amount;            /* +0x54  what the object is given back when it returns */
+    int32_t  kept_number;            /* +0x58  -1: nothing kept */
+} PlacedThing;
+_Static_assert(offsetof(PlacedThing, flags) == 0x08, "PlacedThing layout");
+_Static_assert(offsetof(PlacedThing, object) == 0x40, "PlacedThing layout");
+_Static_assert(offsetof(PlacedThing, kept_amount) == 0x54, "PlacedThing layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x2C];
+    uint32_t present;                /* +0x2C  (); al: it has an object */
+    uint8_t  unknown_0x30[8];
+    uint32_t position;               /* +0x38  (); the address of its position */
+} PlacedThingVtable;
+_Static_assert(offsetof(PlacedThingVtable, present) == 0x2C, "PlacedThingVtable layout");
+_Static_assert(offsetof(PlacedThingVtable, position) == 0x38, "PlacedThingVtable layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    int32_t  shut_out;               /* +0x1C  more than 0: nothing new comes in */
+    uint8_t  unknown_0x20[0x2C];
+    uint32_t allowed;                /* +0x4C  the PLACED_KINDS and PLACED_CONDITIONS of now */
+} PlacementManager;
+_Static_assert(offsetof(PlacementManager, shut_out) == 0x1C, "PlacementManager layout");
+_Static_assert(offsetof(PlacementManager, allowed) == 0x4C, "PlacementManager layout");
+
+#define PLACEMENT_MANAGER_GLOBAL_VA 0x0025B164u
+#define LOD_MEASURE_SQUARED_VA      0x000AADB0u  /* thiscall (two unused), result on the x87 */
+#define VEC3_DISTANCE_SQ_VA         0x000D4F40u  /* registers: a, b; result on the x87 */
+#define PLACED_REMOVE_VA            0x000AAC70u  /* thiscall: take its object out of the world */
+#define PLACED_AMOUNT_LEAST_VA      0x00230334u  /* 1e-6 */
+
+/* The original's three arguments; it keeps two results in the first two. */
+typedef struct {
+    union { uint32_t from; float distance_sq; };
+    union { uint32_t unused; float measure_sq; };
+    float inner;                     /* the part of the measure within which nothing new appears */
+} PlacedRangeSlots;
+
+/* 0x000AB360 (slot +0x0C of the vtable 0x00230340): should a placed thing be in the world, seen
+ * from a point? Always, when flagged so; else its kind and condition have to be allowed now, it
+ * has to be nearer than its level-of-detail measure, and, when it is not there yet, new things
+ * have to be let in and it has to be farther than `inner` of that, so that it does not appear
+ * close by:   distance^2 < measure^2   and   measure^2 x inner < distance^2 */
+static bool placed_wanted(uint32_t thing_va, PlacedRangeSlots *slots)
+{
+    const PlacedThing *thing = GUEST(const PlacedThing, thing_va);
+    const uint32_t allowed = thing->flags & GUEST(const PlacementManager, GUEST_U32(PLACEMENT_MANAGER_GLOBAL_VA))->allowed;
+    const uint32_t from = slots->from, arguments[2] = { slots->from, slots->unused };
+    uint32_t position;
+    double distance_sq;
+
+    if (thing->flags & PLACED_ALWAYS)
+        return true;
+    if (!(allowed & PLACED_KINDS) || !(allowed & PLACED_CONDITIONS))
+        return false;
+    guest_thiscall(LOD_MEASURE_SQUARED_VA, thing_va, 2, arguments);
+    slots->measure_sq = (float)guest_pop_st0();
+    position = guest_thiscall(GUEST(const PlacedThingVtable, thing->vtable)->position, thing_va, 0, NULL);
+    guest_call(VEC3_DISTANCE_SQ_VA, from, position, 0, NULL);
+    distance_sq = guest_pop_st0();
+    slots->distance_sq = (float)distance_sq;
+    if (!(distance_sq < (double)slots->measure_sq))
+        return false;
+    if (guest_thiscall(GUEST(const PlacedThingVtable, thing->vtable)->present, thing_va, 0, NULL) & 0xFFu)
+        return true;
+    if (GUEST(const PlacementManager, GUEST_U32(PLACEMENT_MANAGER_GLOBAL_VA))->shut_out > 0)
+        return false;
+    return x87_mul(slots->measure_sq, slots->inner) < (double)slots->distance_sq;
+}
+
+/* thiscall (point, unused, inner: a float); al. Called below the two registers it saves. */
+void lod_glue_placed_wanted(void)
+{
+    const uint32_t entry = g_esp;
+    bool wanted;
+    g_esp = entry - 8u;
+    wanted = placed_wanted(g_ecx, GUEST(PlacedRangeSlots, entry + 4u));
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (wanted ? 1u : 0u);
+    guest_return(12);
+}
+
+/* its own first two arguments; the methods it calls only answer (0x00066820, 0x00066850) */
+int lod_writes_placed_wanted(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, 2u * sizeof(float));
+}
+
+typedef struct {
+    uint8_t  unknown_0x00[0x50];
+    uint32_t amount;                 /* +0x50  (); a float on the x87 */
+    uint32_t number;                 /* +0x54  () */
+} KeptStateClass;
+_Static_assert(offsetof(KeptStateClass, number) == 0x54, "KeptStateClass layout");
+
+/* 0x000AB240 (slot +0x20 of the vtable 0x00230340): a placed thing is no longer wanted: note
+ * what its object has left (a number and an amount: not yet known which), so that it comes back
+ * the same, and take the object out of the world. Once the amount kept is 0 there is nothing
+ * more to note. */
+static void placed_put_away(uint32_t thing_va)
+{
+    PlacedThing *thing = GUEST(PlacedThing, thing_va);
+    uint32_t amount;
+
+    if (!thing->object)
+        return;
+    amount = lod_float_bits(thing->kept_amount);
+    guest_thiscall(SCALAR_ABS_VA, amount, 1, &amount);
+    if (guest_pop_st0() > (double)*GUEST(const float, PLACED_AMOUNT_LEAST_VA)
+        || thing->kept_amount != thing->kept_amount) {
+        guest_thiscall(GUEST(const KeptStateClass, GUEST_U32(thing->object))->amount, thing->object, 0, NULL);
+        thing->kept_amount = (float)guest_pop_st0();
+        thing->kept_number = (int32_t)guest_thiscall(GUEST(const KeptStateClass, GUEST_U32(thing->object))->number,
+                                                     thing->object, 0, NULL);
+    } else {
+        thing->kept_amount = 0.0f;
+        thing->kept_number = -1;
+    }
+    guest_thiscall(PLACED_REMOVE_VA, thing_va, 0, NULL);
+}
+
+/* thiscall, no arguments; the original jumps to the last call, with nothing left of its own on
+ * the stack. Taking an object out of the world has no bound: lod_writes_decline. */
+void lod_glue_placed_put_away(void)
+{
+    placed_put_away(g_ecx);
+    guest_return(0);
 }

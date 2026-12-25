@@ -185,6 +185,85 @@ int vertex_writes_format_take_over(GuestRange *out, int max)
     return n;
 }
 
+/* 0x000AA7B0 (slot +0x14 of the drawable classes 0x0022AF08 and 0x00230340): a drawable's
+ * step of dt. Its timer runs down; one of the kinds 0x1E00000 with flag 0x400 whose format
+ * has not been taken over yet takes it over (0x000AA590) once the timer is below -120, and the
+ * timer restarts at 0. While flag 0x10000 is set, the object it is attached to fades in: its
+ * opacity (method +0x48) goes up by dt, 1.0 at most, and the flag is dropped at 1.0. */
+#define FORMAT_TAKE_OVER_VA    0x000AA590u
+#define FORMAT_TAKE_AT_VA      0x00230328u       /* -120.0f */
+#define DRAWABLE_KINDS_TAKING  0x01E00000u
+#define DRAWABLE_MAY_TAKE      0x00000400u
+#define DRAWABLE_FADING_IN     0x00010000u
+
+typedef struct {
+    uint8_t  unknown_0x00[0x08];
+    uint32_t flags;              /* +0x08 */
+    uint8_t  unknown_0x0C[0x2C];
+    float    timer;              /* +0x38 */
+    uint32_t unknown_0x3C;
+    uint32_t object;             /* +0x40  FadedObject *, may be 0 */
+} SteppedDrawable;
+_Static_assert(offsetof(SteppedDrawable, timer) == 0x38, "SteppedDrawable layout");
+_Static_assert(offsetof(SteppedDrawable, object) == 0x40, "SteppedDrawable layout");
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0x10]; uint32_t looks_vtable; } FadedObject;   /* +0x14 */
+_Static_assert(offsetof(FadedObject, looks_vtable) == 0x14, "FadedObject layout");
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t opacity; } FadedObjectVtable;      /* +0x48  () on the x87 */
+_Static_assert(offsetof(FadedObjectVtable, opacity) == 0x48, "FadedObjectVtable layout");
+typedef struct { uint8_t unknown_0x00[8]; uint32_t set_opacity; } LooksVtable;           /* +0x08  (opacity) */
+_Static_assert(offsetof(LooksVtable, set_opacity) == 8, "LooksVtable layout");
+
+static void drawable_fade_in(SteppedDrawable *d, float *opacity)
+{
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    const float dt = *opacity;
+    guest_thiscall(GUEST(const FadedObjectVtable, GUEST(const FadedObject, d->object)->vtable)->opacity,
+                   d->object, 0, NULL);
+    const double raised = x87_add(guest_pop_st0(), dt);
+    *opacity = one > raised ? (float)raised : 1.0f;
+
+    const uint32_t looks = d->object + (uint32_t)offsetof(FadedObject, looks_vtable);
+    uint32_t bits;
+    memcpy(&bits, opacity, sizeof bits);
+    guest_thiscall(GUEST(const LooksVtable, GUEST(const FadedObject, d->object)->looks_vtable)->set_opacity,
+                   looks, 1, &bits);
+    if (*opacity == one)
+        d->flags &= ~DRAWABLE_FADING_IN;
+}
+
+/* `dt` is the argument's own slot: the raised opacity is left there */
+static void drawable_step(SteppedDrawable *d, uint32_t self, float *dt)
+{
+    d->timer = (float)x87_sub(d->timer, *dt);
+    if (!(d->flags & OBJECT_FORMAT_TAKEN) && (d->flags & DRAWABLE_KINDS_TAKING) && (d->flags & DRAWABLE_MAY_TAKE)
+        && d->timer < *GUEST(const float, FORMAT_TAKE_AT_VA)) {
+        guest_thiscall(FORMAT_TAKE_OVER_VA, self, 0, NULL);
+        d->timer = 0.0f;
+    }
+    if (d->object && (d->flags & DRAWABLE_FADING_IN))
+        drawable_fade_in(d, dt);
+}
+
+/* thiscall, (dt); ret 4; what eax holds is no result (the object, the flags or a status word,
+ * by the path). A local and one saved register lie below the return address. */
+void vertex_glue_drawable_step(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 8u;
+    drawable_step(GUEST(SteppedDrawable, self), self, GUEST(float, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* What the object's classes do with an opacity (0x0010A060, 0x00016E30, 0x0007E2A0) is not
+ * bounded: always declined, checked against a recording instead (DAH_READABLE=trace). */
+int vertex_writes_drawable_step(GuestRange *out, int max)
+{
+    (void)out;
+    (void)max;
+    return -1;
+}
+
 /* 0x0010DB30: the end of the first two parts of a vertex (base + their sizes), or 0
  * unless the format has part 2. */
 static uint32_t vertex_part2_end(const VertexFormat *f)

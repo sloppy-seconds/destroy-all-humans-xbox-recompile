@@ -170,6 +170,35 @@ int handles_writes_owner_list_set_ready_value(GuestRange *out, int max)
     return n;
 }
 
+/* 0x000F0660 (a method of the vtable at 0x0023420C): the question above, for something that may
+ * not have anything to draw yet (+0x38 is 0): then it is not ready, and nothing is asked. */
+typedef struct {
+    OwnerList list;
+    uint8_t   unknown_0x34[4];
+    uint32_t  content;           /* +0x38 */
+} OptionalOwnerList;
+_Static_assert(offsetof(OptionalOwnerList, content) == 0x38, "OptionalOwnerList layout");
+#define OWNER_LIST_SET_READY_VA 0x000F0580u
+
+static bool optional_owner_list_set_ready_value(uint32_t self, const uint32_t arguments[2])
+{
+    return GUEST(const OptionalOwnerList, self)->content != 0
+        && (guest_thiscall(OWNER_LIST_SET_READY_VA, self, 2, arguments) & 0xFFu) != 0;
+}
+
+/* thiscall (unused, value); all of eax is the answer */
+void handles_glue_optional_owner_list_set_ready_value(void)
+{
+    const uint32_t arguments[2] = { guest_arg(0), guest_arg(1) };
+    g_eax = optional_owner_list_set_ready_value(g_ecx, arguments) ? 1u : 0u;
+    guest_return(8);
+}
+
+int handles_writes_optional_owner_list_set_ready_value(GuestRange *out, int max)
+{
+    return GUEST(const OptionalOwnerList, g_ecx)->content ? handles_writes_owner_list_set_ready_value(out, max) : 0;
+}
+
 /* 0x000F0D10: the owners are those of the 0x8E-byte blocks in every part of a mesh: each
  * block names its owner by index into the table of the object the first argument points
  * to. No parts at all answers no; parts without blocks answer yes. The original keeps the
@@ -791,6 +820,22 @@ static int handle_release_use_ranges(GuestRange *out, int max, int32_t s)
         }
     }
     return n;
+}
+
+/* The parts of 0x000E5FF0's writes for a caller that does not know yet which handle it will set:
+ * the use taken from the old one with the slot itself, and the use given to one of the new ones. */
+int handles_replace_ranges(GuestRange *out, int max, uint32_t slot_at)
+{
+    const int n = handle_release_use_ranges(out, max, (int16_t)*GUEST(const uint16_t, slot_at));
+    return n < 0 ? -1 : add_write_range(out, max, n, slot_at, sizeof(uint32_t));
+}
+
+int handles_add_use_ranges(GuestRange *out, int max, int n, int16_t handle)
+{
+    const uint32_t entry = (uint32_t)((int32_t)handle & ~0x4000);
+    if (handle < 0)
+        return n;
+    return add_write_range(out, max, n, HANDLE_TABLE_VA + entry * (uint32_t)sizeof(HandleEntry), sizeof(uint32_t));
 }
 
 int handles_writes_handle_release_use(GuestRange *out, int max)

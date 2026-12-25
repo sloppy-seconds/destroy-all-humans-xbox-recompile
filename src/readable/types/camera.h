@@ -43,7 +43,7 @@ typedef struct {
     float    filter_colour[4];       /* +0x0DC */
     uint32_t node;                   /* +0x0EC  CameraNode *: the current camera's */
     uint32_t scene;                  /* +0x0F0  Scene * */
-    uint32_t unknown_0x0F4;
+    uint32_t sun;                    /* +0x0F4  SunLight *: each pass (0x000F6420) sets it from the scene */
     float    pixel_aspect;           /* +0x0F8  height x frame_aspect / width */
     float    pixels_per_unit;        /* +0x0FC  at depth 1: width / (2 tan(fov / 2)) */
     float    half_width;             /* +0x100  of the view at depth 1 */
@@ -103,6 +103,16 @@ _Static_assert(offsetof(SharedCamera, draw_hooks) == 0x278, "SharedCamera layout
 _Static_assert(offsetof(SharedCamera, size_scale) == 0x280, "SharedCamera layout");
 _Static_assert(offsetof(SharedCamera, size_bias_raw) == 0x28C, "SharedCamera layout");
 
+/* The sun, or whatever lights a scene from one side. */
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    ViewVec3 colour;             /* +0x1C */
+    ViewVec3 direction;          /* +0x28  world space */
+    ViewVec3 ambient;            /* +0x34 */
+} SunLight;
+_Static_assert(offsetof(SunLight, direction) == 0x28, "SunLight layout");
+_Static_assert(offsetof(SunLight, ambient) == 0x34, "SunLight layout");
+
 /* What a camera node looks through (its +0x18). */
 typedef struct {
     uint8_t  unknown_0x00[0x1C];
@@ -110,7 +120,8 @@ typedef struct {
     float    field_of_view;          /* +0x28  radians, across a 4:3 picture */
     float    near_z;                 /* +0x2C */
     float    far_z;                  /* +0x30 */
-    uint8_t  unknown_0x34[8];
+    uint32_t unknown_0x34;
+    float    unknown_0x38;           /* +0x38  the on-foot camera sets it from its tuning */
     float    size_scale;             /* +0x3C  level of detail */
     float    size_bias;              /* +0x40 */
 } CameraLens;
@@ -125,7 +136,8 @@ enum { CAMERA_NODE_MOVED = 0x02, CAMERA_NODE_VISITED = 0x08, CAMERA_NODE_INVERSE
 typedef struct {
     uint32_t vtable;                 /* +0x00 */
     uint32_t name;                   /* +0x04  checksum of its name */
-    uint8_t  unknown_0x08[0x10];
+    uint32_t parent;                 /* +0x08  the node it hangs from, 0 at the root */
+    uint8_t  unknown_0x0C[0x0C];
     uint32_t lens;                   /* +0x18  CameraLens *; on a drawn node, its model */
     uint32_t model_state;            /* +0x1C  on a drawn node, this instance's detail state */
     ViewVec3 position;               /* +0x20  in the parent's space */
@@ -136,6 +148,7 @@ typedef struct {
     float    camera_distance;        /* +0xD0  at the last level-of-detail pass */
 } CameraNode;
 _Static_assert(offsetof(CameraNode, name) == 0x04, "CameraNode layout");
+_Static_assert(offsetof(CameraNode, parent) == 0x08, "CameraNode layout");
 _Static_assert(offsetof(CameraNode, lens) == 0x18, "CameraNode layout");
 _Static_assert(offsetof(CameraNode, position) == 0x20, "CameraNode layout");
 _Static_assert(offsetof(CameraNode, flags) == 0x2C, "CameraNode layout");

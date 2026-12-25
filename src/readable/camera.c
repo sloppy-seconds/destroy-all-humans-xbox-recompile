@@ -459,3 +459,116 @@ void camera_glue_manager_message(void)
     g_esp = entry;
     guest_return(4);
 }
+
+/* ------------------------------------------------- a lens that looks at a node */
+
+#define SCALAR_COS_VA           0x000D4420u   /* (float), result on the x87 */
+#define SCALAR_SIN_VA           0x000D44D0u
+#define VEC3_SUB_VA             0x000D4820u   /* registers: out, a; (b): out = a - b */
+#define MAT4_LOOK_ALONG_VA      0x000D6370u   /* registers: out, direction */
+#define NODE_UPDATE_WORLD_VA    0x000F2850u   /* thiscall */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    ViewVec3 target;                 /* +0x1C  the world point looked at (CameraLens) */
+    uint8_t  unknown_0x28[0x0C];
+    float    roll;                   /* +0x34  radians */
+    uint8_t  unknown_0x38[0x0C];
+    uint32_t target_node;            /* +0x44  CameraNode * to keep looking at, or 0 */
+} AimedLens;
+_Static_assert(offsetof(AimedLens, target) == offsetof(CameraLens, target), "AimedLens layout");
+_Static_assert(offsetof(AimedLens, roll) == 0x34, "AimedLens layout");
+_Static_assert(offsetof(AimedLens, target_node) == 0x44, "AimedLens layout");
+
+/* the original's locals, at its own addresses */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    ViewVec3 position;               /* +0x18 */
+    ViewVec3 direction;              /* +0x24 */
+    ViewMat4 roll;                   /* +0x30 */
+    ViewMat4 aim;                    /* +0x70 */
+} AimFrame;
+_Static_assert(offsetof(AimFrame, roll) == 0x30, "AimFrame layout");
+_Static_assert(offsetof(AimFrame, aim) == 0x70, "AimFrame layout");
+_Static_assert(sizeof(AimFrame) == 0xB0, "AimFrame layout");
+
+typedef struct { uint8_t unknown_0x00[0x34]; float world_scale[2]; } NodeScale;     /* +0x34  with its inverse */
+_Static_assert(offsetof(NodeScale, world_scale) == 0x34, "NodeScale layout");
+
+static float angle_part(uint32_t function_va, float angle)
+{
+    const uint32_t bits = float_bits(angle);
+    guest_thiscall(function_va, bits, 1, &bits);
+    return (float)guest_pop_st0();
+}
+
+static ViewVec3 node_place(uint32_t node_va)
+{
+    const float *at = GUEST(const CameraNode, node_va)->world.m[3];
+    return (ViewVec3){ at[0], at[1], at[2] };
+}
+
+/* the point looked at: the target node's place now, when there is one */
+static void lens_target_refresh(uint32_t lens_va)
+{
+    AimedLens *lens = GUEST(AimedLens, lens_va);
+    if (!lens->target_node)
+        return;
+    if (GUEST(const CameraNode, lens->target_node)->flags & CAMERA_NODE_MOVED)
+        guest_thiscall(NODE_UPDATE_WORLD_VA, lens->target_node, 0, NULL);
+    lens->target = node_place(lens->target_node);
+}
+
+/* 0x000F5790 (a method of the vtable at 0x00234F6C, called when the lens's node has been
+ * placed): turn the node's world matrix so that it looks from where it is at the target:
+ *   world = roll about the view's y axis x look_along(node - target), at the node's place
+ * The one place where a camera's world matrix is made from a point to look at: an eye moved
+ * sideways before this would be turned in towards the target. */
+static uint32_t lens_aim_node(uint32_t lens_va, uint32_t node_va, uint32_t frame_va)
+{
+    const uint32_t direction_va = frame_va + (uint32_t)offsetof(AimFrame, direction);
+    const uint32_t roll_va = frame_va + (uint32_t)offsetof(AimFrame, roll);
+    const uint32_t aim_va = frame_va + (uint32_t)offsetof(AimFrame, aim);
+    const uint32_t target_va = lens_va + (uint32_t)offsetof(AimedLens, target);
+    const float angle = GUEST(const AimedLens, lens_va)->roll;
+    AimFrame *f = GUEST(AimFrame, frame_va);
+
+    guest_call(MAT4_IDENTITY_VA, roll_va, 0, 0, NULL);
+    f->roll.m[0][0] = angle_part(SCALAR_COS_VA, angle);
+    f->roll.m[2][0] = -angle_part(SCALAR_SIN_VA, angle);
+    f->roll.m[0][2] = angle_part(SCALAR_SIN_VA, angle);
+    f->roll.m[2][2] = angle_part(SCALAR_COS_VA, angle);
+    f->position = node_place(node_va);
+    lens_target_refresh(lens_va);
+    guest_call(VEC3_SUB_VA, direction_va, frame_va + (uint32_t)offsetof(AimFrame, position), 1, &target_va);
+    guest_call(VEC3_NORMALIZE_VA, direction_va, 0, 0, NULL);
+    guest_call(MAT4_LOOK_ALONG_VA, aim_va, direction_va, 0, NULL);
+    f->aim.m[3][0] = f->position.x;
+    f->aim.m[3][1] = f->position.y;
+    f->aim.m[3][2] = f->position.z;
+    guest_call(MAT4_MULTIPLY_BY_VA, roll_va, aim_va, 0, NULL);
+    return guest_call(MAT4_COPY_VA, node_va + (uint32_t)offsetof(CameraNode, world), roll_va, 0, NULL);
+}
+
+/* thiscall (node); the original aligns its frame to 16 */
+void camera_glue_lens_aim_node(void)
+{
+    const uint32_t entry = g_esp, node = guest_arg(0);
+    const uint32_t frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(AimFrame);
+    g_esp = frame;
+    g_eax = lens_aim_node(g_ecx, node, frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The target node's scale and world matrix are what 0x000F2850 writes in it. */
+int camera_writes_lens_aim_node(GuestRange *out, int max)
+{
+    const uint32_t target = GUEST(const AimedLens, g_ecx)->target_node;
+    int n = add_write_range(out, max, 0, guest_arg(0) + (uint32_t)offsetof(CameraNode, world), sizeof(ViewMat4));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(AimedLens, target), sizeof(ViewVec3));
+    if (!target || !(GUEST(const CameraNode, target)->flags & CAMERA_NODE_MOVED))
+        return n;
+    n = add_write_range(out, max, n, target + (uint32_t)offsetof(NodeScale, world_scale), 2u * sizeof(float));
+    return add_write_range(out, max, n, target + (uint32_t)offsetof(CameraNode, world), sizeof(ViewMat4));
+}

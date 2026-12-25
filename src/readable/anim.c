@@ -289,6 +289,194 @@ int anim_writes_texture_anim_player_update(GuestRange *out, int max)
 }
 
 
+/* 0x000CEB80: texture_anim_eval without memory: the texture animation at time t onto a material,
+ * every search from the first key, and what has no track taken from another material (all but the
+ * value at +0x68, which stays). The texture frame is set even when it comes from there; the texture
+ * transform is rebuilt last. */
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t offset_u, offset_v;         /* +0x08  floats, carried as words */
+    uint32_t scale_u, scale_v;           /* +0x10 */
+    uint32_t angle;                      /* +0x18 */
+    uint8_t  unknown_0x1C[0x34];
+    uint32_t colour_a[3], colour_b[3];   /* +0x50, +0x5C */
+    uint32_t value_68;                   /* +0x68 */
+    uint32_t frame;                      /* +0x6C  a texture handle */
+} AnimatedMaterial;
+_Static_assert(offsetof(AnimatedMaterial, colour_a) == 0x50, "AnimatedMaterial layout");
+_Static_assert(offsetof(AnimatedMaterial, frame) == 0x6C, "AnimatedMaterial layout");
+
+typedef struct { uint32_t anim, time, target, defaults; } MaterialAnimPass;
+
+/* Room the pass uses: a vector, and a word each for the numbers and the frame. */
+typedef struct { uint32_t vector, number, frame; } MaterialAnimRoom;
+
+/* Sample the track at this place in the animation; false when it has no keys. */
+static bool pass_sample(const MaterialAnimPass *pass, uint32_t routine, size_t track_at, uint32_t out)
+{
+    const uint32_t track = pass->anim + (uint32_t)track_at, args[3] = { pass->time, out, 1 };
+    if (!GUEST(const KeyTrack, track)->count)
+        return false;
+    guest_thiscall(routine, track, 3, args);
+    return true;
+}
+
+static void pass_colour(const MaterialAnimPass *pass, size_t track_at, size_t field_at, uint32_t vector)
+{
+    const bool sampled = pass_sample(pass, VEC3_TRACK_SAMPLE_VA, track_at, vector);
+    const uint32_t from = sampled ? vector : pass->defaults + (uint32_t)field_at;
+    memcpy(GUEST(uint8_t, pass->target + (uint32_t)field_at), GUEST(const uint8_t, from), 3 * sizeof(float));
+}
+
+/* a number sampled right into the material */
+static void pass_number(const MaterialAnimPass *pass, size_t track_at, size_t field_at)
+{
+    const uint32_t field = pass->target + (uint32_t)field_at;
+    if (!pass_sample(pass, CURVE_TRACK_SAMPLE_VA, track_at, field))
+        *GUEST(uint32_t, field) = *GUEST(const uint32_t, pass->defaults + (uint32_t)field_at);
+}
+
+static void material_anim_apply(const MaterialAnimPass *pass, const MaterialAnimRoom *room)
+{
+    AnimatedMaterial *target = GUEST(AnimatedMaterial, pass->target);
+    const AnimatedMaterial *defaults = GUEST(const AnimatedMaterial, pass->defaults);
+
+    pass_colour(pass, offsetof(TextureAnim, colour_a), offsetof(AnimatedMaterial, colour_a), room->vector);
+    pass_colour(pass, offsetof(TextureAnim, colour_b), offsetof(AnimatedMaterial, colour_b), room->vector);
+    if (pass_sample(pass, CURVE_TRACK_SAMPLE_VA, offsetof(TextureAnim, value_68), room->number))
+        target->value_68 = *GUEST(const uint32_t, room->number);
+    pass_number(pass, offsetof(TextureAnim, offset_u), offsetof(AnimatedMaterial, offset_u));
+    pass_number(pass, offsetof(TextureAnim, offset_v), offsetof(AnimatedMaterial, offset_v));
+    if (pass_sample(pass, CURVE_TRACK_SAMPLE_VA, offsetof(TextureAnim, angle), room->number))
+        target->angle = *GUEST(const uint32_t, room->number);
+    else
+        target->angle = defaults->angle;
+    pass_number(pass, offsetof(TextureAnim, scale_u), offsetof(AnimatedMaterial, scale_u));
+    pass_number(pass, offsetof(TextureAnim, scale_v), offsetof(AnimatedMaterial, scale_v));
+
+    uint32_t set_frame[2] = { 0, 0 };                /* the material's first texture */
+    if (pass_sample(pass, STEP_TRACK_SAMPLE_VA, offsetof(TextureAnim, frame), room->frame))
+        set_frame[1] = *GUEST(const uint32_t, room->frame);
+    else
+        set_frame[1] = defaults->frame;
+    guest_thiscall(SET_TEXTURE_FRAME_VA, pass->target, 2, set_frame);
+    guest_thiscall(UV_TRANSFORM_BUILD_VA, pass->target, 0, NULL);
+}
+
+/* thiscall (t, target, defaults); ret 0xC; its one caller reads no result. The frame is the vector
+ * and four saved registers; the number goes through the target's argument slot and the frame
+ * through the defaults'. */
+void anim_glue_material_anim_apply(void)
+{
+    const uint32_t entry = g_esp;
+    const MaterialAnimPass pass = { g_ecx, guest_arg(0), guest_arg(1), guest_arg(2) };
+    const MaterialAnimRoom room = { entry - 0x0Cu, entry + 8u, entry + 0x0Cu };
+    g_esp = entry - 0x1Cu;
+    material_anim_apply(&pass, &room);
+    g_esp = entry;
+    guest_return(12);
+}
+
+int handles_replace_ranges(GuestRange *out, int max, uint32_t slot_at);              /* handles.c */
+int handles_add_use_ranges(GuestRange *out, int max, int n, int16_t handle);
+
+/* Setting the texture frame of a material, whichever key of the track it comes from. */
+static int texture_frame_ranges(GuestRange *out, int max, const KeyTrack *frame, uint32_t target)
+{
+    const StepKey *key = GUEST(const StepKey, frame->keys_va);
+    int n = handles_replace_ranges(out, max, target + (uint32_t)offsetof(AnimatedMaterial, frame));
+    for (int32_t i = 0; i < frame->count && n >= 0; i++)
+        n = handles_add_use_ranges(out, max, n, (int16_t)key[i].value);
+    return n;
+}
+
+/* the material from the offsets up to its texture, and the texture's use count */
+static int material_ranges(GuestRange *out, int max, int n, uint32_t target)
+{
+    const uint32_t first = (uint32_t)offsetof(AnimatedMaterial, offset_u);
+    return n < 0 ? -1 : add_write_range(out, max, n, target + first,
+                                        (uint32_t)offsetof(AnimatedMaterial, frame) - first);
+}
+
+int anim_writes_material_anim_apply(GuestRange *out, int max)
+{
+    const KeyTrack *frame = &GUEST(const TextureAnim, g_ecx)->frame;
+    int n = texture_frame_ranges(out, max, frame, guest_arg(1));
+    if (n >= 0 && !frame->count)
+        n = handles_add_use_ranges(out, max, n, (int16_t)GUEST(const AnimatedMaterial, guest_arg(2))->frame);
+    n = material_ranges(out, max, n, guest_arg(1));
+    return n < 0 ? -1 : add_write_range(out, max, n, g_esp + 8u, 2 * sizeof(uint32_t));
+}
+
+/* 0x0011DAC0: play a texture animation on: move the time by dt and put the animation at the new
+ * time on the material. Past the end a looping one starts its searches again and takes whole
+ * lengths off the time; any other stops there, showing its end once more. Returns whether it was
+ * playing. */
+enum { MATERIAL_ANIM_LOOPS = 1, MATERIAL_ANIM_PLAYS = 2 };
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t target;             /* +0x10  AnimatedMaterial * */
+    float    length;             /* +0x14  seconds */
+    uint32_t anim;               /* +0x18  TextureAnim * */
+    uint16_t cursors[CURSORS];   /* +0x1C */
+    uint16_t unknown_0x2E;
+    float    time;               /* +0x30 */
+    uint32_t flags;              /* +0x34 */
+} MaterialAnimPlayer;
+_Static_assert(offsetof(MaterialAnimPlayer, cursors) == 0x1C, "MaterialAnimPlayer layout");
+_Static_assert(offsetof(MaterialAnimPlayer, flags) == 0x34, "MaterialAnimPlayer layout");
+
+static bool material_anim_play(uint32_t player_va, float dt)
+{
+    MaterialAnimPlayer *p = GUEST(MaterialAnimPlayer, player_va);
+    uint32_t args[5];
+    if (!(p->flags & MATERIAL_ANIM_PLAYS))
+        return false;
+    memcpy(&args[0], &p->time, sizeof args[0]);
+    p->time = (float)x87_add(dt, p->time);
+    if (p->time > p->length) {
+        if (p->flags & MATERIAL_ANIM_LOOPS) {
+            for (int i = 0; i < CURSORS; i++)
+                p->cursors[i] = 1;
+            while (p->time > p->length)
+                p->time = (float)x87_sub(p->time, p->length);
+        } else {
+            p->flags &= ~(uint32_t)MATERIAL_ANIM_PLAYS;
+            p->time = p->length;
+        }
+    }
+    memcpy(&args[1], &p->time, sizeof args[1]);
+    memcpy(&args[2], &p->length, sizeof args[2]);
+    args[3] = player_va + (uint32_t)offsetof(MaterialAnimPlayer, cursors);
+    args[4] = p->target;
+    guest_thiscall(TEXTURE_ANIM_EVAL_VA, p->anim, 5, args);
+    return true;
+}
+
+/* thiscall (dt); ret 4; the result is al; a local and one saved register */
+void anim_glue_material_anim_play(void)
+{
+    const uint32_t entry = g_esp;
+    const float dt = *GUEST(const float, entry + 4u);
+    g_esp = entry - 8u;
+    const bool playing = material_anim_play(g_ecx, dt);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (playing ? 1u : 0u);
+    guest_return(4);
+}
+
+int anim_writes_material_anim_play(GuestRange *out, int max)
+{
+    const MaterialAnimPlayer *p = GUEST(const MaterialAnimPlayer, g_ecx);
+    const uint32_t first = (uint32_t)offsetof(MaterialAnimPlayer, cursors);
+    if (!(p->flags & MATERIAL_ANIM_PLAYS))
+        return 0;
+    const KeyTrack *frame = &GUEST(const TextureAnim, p->anim)->frame;
+    int n = frame->count ? texture_frame_ranges(out, max, frame, p->target) : 0;
+    n = material_ranges(out, max, n, p->target);
+    return n < 0 ? -1 : add_write_range(out, max, n, g_ecx + first, (uint32_t)sizeof *p - first);
+}
+
 /* 0x000CF0B0: the next value of a curve. With samples, bump the out-pointer argument
  * slot by 4, set the start slot to 1, and tail-jump curve_track_sample with the track at
  * self + 4; the callee's ret 0xC pops the three argument slots. Without any (+0x08 is 0),

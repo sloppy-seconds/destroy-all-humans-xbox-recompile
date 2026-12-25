@@ -689,3 +689,246 @@ int powers_writes_state_request(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx + 0x10u, 4);
 }
 int powers_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* ---- does an ability have something to act on? ---- */
+
+/* 0x000A1320: the handle of the creature the mind scan could read, given what is under the
+ * lock, or none. Slot +0x94 of the scan ability (vtable 0x0022F9E0). *found is only cleared.
+ * The scan must be idle or active and the game's table must hold the entry 0xF6E16489; the
+ * candidate's object must be a creature, not barred by its target interface, and readable both
+ * by itself and by its type. */
+#define SCAN_ALLOWED_KEY   0xF6E16489u   /* the scan's entry in that table; what the word is, is not known */
+#define ALLOWED_TABLE_VA   0x00089840u   /* () -> the table */
+#define TABLE_FIND_VA      0x0008AD10u   /* thiscall (key) -> the entry, or 0 */
+
+typedef struct { uint8_t unknown_0x00[0xA4]; uint32_t state_name; } AbilityStateVtable;        /* +0xA4: () -> crc */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t object; } CandidateVtable;               /* +0x10: () -> object */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t is_kind; } CreatureVtable;               /* +0x1C: (id) -> bool */
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t barred; } CreatureTargetVtable;          /* +0x48: () -> bool */
+typedef struct { uint8_t unknown_0x00[0x518]; uint8_t readable; } CreatureType;                /* +0x518 */
+typedef struct {
+    uint32_t vtable;             /* +0x000 */
+    uint8_t  unknown_0x004[0x18];
+    uint32_t type;               /* +0x01C CreatureType * */
+    uint32_t unknown_0x020;
+    uint32_t handle;             /* +0x024 */
+    uint8_t  unknown_0x028[0x94];
+    uint32_t target_vtable;      /* +0x0BC the target interface starts here */
+    uint8_t  unknown_0x0C0[0x310];
+    uint8_t  readable;           /* +0x3D0 */
+} ScannedCreature;
+_Static_assert(offsetof(ScannedCreature, handle) == 0x24, "ScannedCreature layout");
+_Static_assert(offsetof(ScannedCreature, target_vtable) == 0xBC, "ScannedCreature layout");
+_Static_assert(offsetof(ScannedCreature, readable) == 0x3D0, "ScannedCreature layout");
+_Static_assert(offsetof(AbilityStateVtable, state_name) == 0xA4, "AbilityStateVtable layout");
+_Static_assert(offsetof(CreatureType, readable) == 0x518, "CreatureType layout");
+
+static bool scan_is_allowed(uint32_t scan)
+{
+    const uint32_t key = SCAN_ALLOWED_KEY;
+    const uint32_t state = guest_thiscall(GUEST(const AbilityStateVtable, GUEST_U32(scan))->state_name, scan, 0, NULL);
+    if (state != ST_IDLE && state != ST_ACTIVE)
+        return false;
+    /* the key is already waiting for the search when the table is asked for */
+    const uint32_t table = guest_call(ALLOWED_TABLE_VA, 0, 0, 1, &key);
+    return guest_thiscall(TABLE_FIND_VA, table, 1, &key) != 0;
+}
+
+static uint32_t scan_creature_handle(uint32_t candidate)
+{
+    const uint32_t kind = KIND_CREATURE;
+    const uint32_t creature = guest_thiscall(GUEST(const CandidateVtable, GUEST_U32(candidate))->object, candidate, 0, NULL);
+    const ScannedCreature *c = GUEST(const ScannedCreature, creature);
+    if (!creature || !(uint8_t)guest_thiscall(GUEST(const CreatureVtable, c->vtable)->is_kind, creature, 1, &kind))
+        return NO_HANDLE;
+    const uint32_t target = creature + (uint32_t)offsetof(ScannedCreature, target_vtable);
+    if ((uint8_t)guest_thiscall(GUEST(const CreatureTargetVtable, c->target_vtable)->barred, target, 0, NULL))
+        return NO_HANDLE;
+    if (!c->readable || !GUEST(const CreatureType, c->type)->readable)
+        return NO_HANDLE;
+    return c->handle;
+}
+
+/* thiscall (candidate, out); ret 8; eax = the handle or -1. The original saves its one
+ * register only after the first half. */
+void powers_glue_scan_target_handle(void)
+{
+    const uint32_t entry = g_esp, scan = g_ecx, candidate = guest_arg(0);
+    GUEST_U32(guest_arg(1)) = 0;
+    uint32_t handle = NO_HANDLE;
+    if (scan_is_allowed(scan)) {
+        g_esp = entry - 4u;
+        handle = scan_creature_handle(candidate);
+        g_esp = entry;
+    }
+    g_eax = handle;
+    guest_return(8);
+}
+
+/* only *found: everything it calls just reads (the table search uses its own argument slot,
+ * below this routine's frame) */
+int powers_writes_scan_target_handle(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(1), sizeof(uint32_t));
+}
+
+/* 0x0009A420: does any of the abilities the lock offers have something to act on in the
+ * candidate? Slot +0x78 of the lock ability (vtable 0x0022F478). Empty slots are passed over;
+ * the first ability with a target ends the search. `found_va` is where each ability's second
+ * answer goes; it is not used. */
+typedef struct { uint8_t unknown_0x00[0x94]; uint32_t target_handle; } SlotAbilityVtable;     /* +0x94: (candidate, out) */
+_Static_assert(offsetof(SlotAbilityVtable, target_handle) == 0x94, "SlotAbilityVtable layout");
+
+static bool lock_any_ability_has_target(const LockAbility *lock, uint32_t candidate, uint32_t found_va)
+{
+    const uint32_t args[2] = { candidate, found_va };
+    for (int i = 0; i < LOCK_SLOTS; i++) {
+        const uint32_t ability = lock->slots[i].ability;
+        if (ability && guest_thiscall(GUEST(const SlotAbilityVtable, GUEST_U32(ability))->target_handle,
+                                      ability, 2, args) != NO_HANDLE)
+            return true;
+    }
+    return false;
+}
+
+/* thiscall (candidate); ret 4; the answer is in al; three saved registers. The argument's own
+ * slot is the out variable handed to each ability. */
+void powers_glue_lock_any_ability_has_target(void)
+{
+    const uint32_t entry = g_esp, candidate = guest_arg(0);
+    g_esp = entry - 12u;
+    const bool any = lock_any_ability_has_target(GUEST(const LockAbility, g_ecx), candidate, entry + 4u);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (any ? 1u : 0u);
+    guest_return(4);
+}
+
+/* The argument slot. The four methods that can stand in the abilities' slot (0x00099190,
+ * 0x0009C380, 0x000A1320, 0x000A3750) clear it and otherwise only read. */
+int powers_writes_lock_any_ability_has_target(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}
+
+/* Two more abilities with the same question in slot +0x94. The key the game's table must hold
+ * for each, as SCAN_ALLOWED_KEY for the scan. */
+#define CREATURE_ABILITY_KEY 0x6A1D032Du
+#define PK_ABILITY_KEY       0xEA462482u
+#define KIND_HOLDER          0x5126D0FCu   /* an object that stands for the one it holds */
+#define KIND_PK_MOVES        0x883240FCu
+#define OBJECT_MAY_BE_MOVED_VA 0x00105C20u   /* thiscall () -> bool: two flags, only read */
+
+static bool table_has_entry(uint32_t key)
+{
+    /* the key is already waiting for the search when the table is asked for */
+    const uint32_t table = guest_call(ALLOWED_TABLE_VA, 0, 0, 1, &key);
+    return guest_thiscall(TABLE_FIND_VA, table, 1, &key) != 0;
+}
+
+static uint32_t candidate_object(uint32_t candidate)
+{
+    return guest_thiscall(GUEST(const CandidateVtable, GUEST_U32(candidate))->object, candidate, 0, NULL);
+}
+
+/* a creature as the first of the two looks at it (ScannedCreature above is the scan's view) */
+typedef struct { uint8_t unknown_0x00[0xDC]; uint32_t is_held_back; } HeldBackVtable;    /* +0xDC: () -> bool */
+typedef struct { uint8_t unknown_0x00[0x519]; uint8_t takes_ability; } CreatureType519;  /* +0x519 */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t busy_with; } CreatureAnimator;     /* +0x14 */
+typedef struct {
+    uint8_t  unknown_0x000[0x10C];
+    uint32_t animator;           /* +0x10C CreatureAnimator * */
+    uint8_t  unknown_0x110[0x2C1];
+    uint8_t  takes_ability;      /* +0x3D1 */
+} AbilityCreature;
+_Static_assert(offsetof(HeldBackVtable, is_held_back) == 0xDC, "HeldBackVtable layout");
+_Static_assert(offsetof(CreatureType519, takes_ability) == 0x519, "CreatureType519 layout");
+_Static_assert(offsetof(CreatureAnimator, busy_with) == 0x14, "CreatureAnimator layout");
+_Static_assert(offsetof(AbilityCreature, animator) == 0x10C, "AbilityCreature layout");
+_Static_assert(offsetof(AbilityCreature, takes_ability) == 0x3D1, "AbilityCreature layout");
+
+static bool creature_takes_ability(uint32_t creature)
+{
+    const ScannedCreature *c = GUEST(const ScannedCreature, creature);
+    const AbilityCreature *a = GUEST(const AbilityCreature, creature);
+    const uint32_t target = creature + (uint32_t)offsetof(ScannedCreature, target_vtable);
+    if ((uint8_t)guest_thiscall(GUEST(const CreatureTargetVtable, c->target_vtable)->barred, target, 0, NULL))
+        return false;
+    if (!a->takes_ability || !GUEST(const CreatureType519, c->type)->takes_ability)
+        return false;
+    return !(uint8_t)guest_thiscall(GUEST(const HeldBackVtable, c->vtable)->is_held_back, creature, 0, NULL)
+        || !GUEST(const CreatureAnimator, a->animator)->busy_with;
+}
+
+/* 0x000A3750: the handle of the creature an ability (vtable 0x0022FE00) could act on, given what
+ * is under the lock, or none. *found is only cleared. The ability must be idle or active and
+ * allowed; the creature must be alive, open to it both by itself and by its type, and if it is
+ * held back, not already busy. */
+static bool creature_ability_is_allowed(uint32_t ability, uint32_t *found)
+{
+    *found = 0;
+    const uint32_t state = guest_thiscall(GUEST(const AbilityStateVtable, GUEST_U32(ability))->state_name, ability, 0, NULL);
+    return (state == ST_IDLE || state == ST_ACTIVE) && table_has_entry(CREATURE_ABILITY_KEY);
+}
+
+static uint32_t creature_ability_handle(uint32_t candidate)
+{
+    const uint32_t creature = candidate_object(candidate);
+    if (!creature || !target_is_kind(creature, KIND_CREATURE) || !creature_takes_ability(creature))
+        return NO_HANDLE;
+    return GUEST(const ScannedCreature, creature)->handle;
+}
+
+/* thiscall (candidate, found), ret 8; one saved register once the ability is found allowed */
+void powers_glue_creature_ability_target(void)
+{
+    const uint32_t entry = g_esp, candidate = guest_arg(0);
+    uint32_t handle = NO_HANDLE;
+    if (creature_ability_is_allowed(g_ecx, GUEST(uint32_t, guest_arg(1)))) {
+        g_esp = entry - 4u;
+        handle = creature_ability_handle(candidate);
+    }
+    g_esp = entry;
+    g_eax = handle;
+    guest_return(8);
+}
+
+/* *found; the methods asked are getters and the table is only searched */
+int powers_writes_ability_target_found(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(1), sizeof(uint32_t));
+}
+
+/* 0x000A5800: the same question for psychokinesis (vtable 0x0022FF50): the handle of the
+ * object under the lock that it could take. A holder stands for the object it holds, which needs
+ * no further leave: then *through_holder is 1. It is not written when the ability is not allowed
+ * at all (kept). */
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t held; } HolderObject;              /* +0x3C */
+_Static_assert(offsetof(HolderObject, held) == 0x3C, "HolderObject layout");
+
+static uint32_t pk_ability_handle(uint32_t candidate, uint32_t *through_holder)
+{
+    uint32_t object = candidate_object(candidate);
+    const bool through = object && target_is_kind(object, KIND_HOLDER);
+    if (through)
+        object = GUEST(const HolderObject, object)->held;
+    else if (object && !target_is_kind(object, KIND_PK_MOVES))
+        object = 0;
+    *through_holder = through ? 1u : 0u;
+    if (!object || (!through && !(uint8_t)guest_thiscall(OBJECT_MAY_BE_MOVED_VA, object, 0, NULL)))
+        return NO_HANDLE;
+    return GUEST(const ScannedCreature, object)->handle;
+}
+
+/* thiscall (candidate, through_holder), ret 8; two saved registers once it is allowed */
+void powers_glue_pk_ability_target(void)
+{
+    const uint32_t entry = g_esp, candidate = guest_arg(0), through_holder = guest_arg(1);
+    uint32_t handle = NO_HANDLE;
+    if (table_has_entry(PK_ABILITY_KEY)) {
+        g_esp = entry - 8u;
+        handle = pk_ability_handle(candidate, GUEST(uint32_t, through_holder));
+    }
+    g_esp = entry;
+    g_eax = handle;
+    guest_return(8);
+}

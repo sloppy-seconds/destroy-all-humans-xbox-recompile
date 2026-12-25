@@ -1844,3 +1844,195 @@ int animation_writes_driven_track_set_position(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(DrivenTrack, position), sizeof(float));
 }
+
+/* ---- 0x000CF670: a clip that starts out of the pose a body is in ----
+ * Two keys for each kind of track: the pose now at time 0, and where the new clip will be when
+ * the blend ends, so that the body can go from the one to the other while the clip runs. */
+#define BLEND_KEYS_VEC3_ALLOCATE_VA  0x000CF2F0u  /* thiscall (count) */
+#define BLEND_KEYS_QUAT_ALLOCATE_VA  0x000CF340u
+#define BLEND_KEYS_CURVE_ALLOCATE_VA 0x000CF000u
+#define VEC3_TRACK_SAMPLE_VA         0x000CD0B0u  /* thiscall (time, out, cursor) */
+#define QUAT_TRACK_SAMPLE_VA         0x000CDDA0u
+#define CURVE_TRACK_SAMPLE_VA        0x000CDF40u
+#define VEC3_KEY_VALUE_VA            0x000CCE70u  /* thiscall (out) */
+#define VEC3_KEY_TANGENT_VA          0x000CCEC0u  /* thiscall (out) */
+#define VEC3_KEY_PACK_VA             0x000CCDC0u  /* thiscall (value, tangent in, tangent out) */
+#define QUAT_KEY_PACK_VA             0x000CCF10u  /* thiscall (value) */
+#define BLEND_VEC3_SUB_VA            0x000D4820u  /* registers: out, a; (b): out = a - b */
+#define BLEND_VEC3_SCALE_BY_VA       0x000D4A90u  /* thiscall in place; (float) */
+#define BLEND_FLOOR_VA               0x000D41E0u  /* (float), on the x87 */
+#define BLEND_TO_INTEGER_VA          0x00139AF0u  /* argument on the x87 */
+#define VEC3_ZERO_VA                 0x00278BECu
+#define TICKS_PER_SECOND_VA          0x002329CCu  /* 60.0f */
+
+typedef struct { int16_t tick; uint16_t packed[9]; } BlendVec3Key;
+typedef struct { int16_t tick; uint16_t packed[3]; } BlendQuatKey;
+typedef struct { int16_t tick; uint16_t unset; float value, tangent_in, tangent_out; } BlendCurveKey;
+_Static_assert(sizeof(BlendVec3Key) == 0x14, "BlendVec3Key size");
+_Static_assert(sizeof(BlendQuatKey) == 0x08, "BlendQuatKey size");
+_Static_assert(sizeof(BlendCurveKey) == 0x10, "BlendCurveKey size");
+
+/* The original's locals, at its own addresses. The keys are built here and copied: the two bytes
+ * a curve key does not set are what an earlier key left in the same place, and get copied too. */
+typedef struct {
+    uint8_t unknown_0x00[0x10];
+    union { float place[3]; BlendQuatKey quat_a; BlendCurveKey curve_b; };        /* +0x10 */
+    union { float change[3]; BlendQuatKey quat_b; BlendCurveKey curve_a; };       /* +0x20 */
+    union { BlendVec3Key vec3_a; float turn[4]; };                                /* +0x30 */
+    BlendVec3Key vec3_b;                                                          /* +0x44 */
+} BlendFrame;
+_Static_assert(offsetof(BlendFrame, change) == 0x20, "BlendFrame layout");
+_Static_assert(offsetof(BlendFrame, vec3_a) == 0x30, "BlendFrame layout");
+_Static_assert(offsetof(BlendFrame, vec3_b) == 0x44, "BlendFrame layout");
+_Static_assert(sizeof(BlendFrame) == 0x58, "BlendFrame layout");
+#define BLEND_LOCAL(frame_va, name) ((frame_va) + (uint32_t)offsetof(BlendFrame, name))
+#define POSE_VEC3(pose_va)          ((pose_va) + (uint32_t)offsetof(TrackEntryOutput, vec3))
+#define POSE_QUAT(pose_va)          ((pose_va) + (uint32_t)offsetof(TrackEntryOutput, quat))
+
+/* The original's arguments; it works in the first three. */
+typedef struct {
+    union { uint32_t from; float from_curve; };      /* TrackEntryOutput *: the pose now */
+    union { uint32_t to; float reached; };           /* the pose for a track the clip has not got */
+    union { uint32_t clip; float tangent; };         /* TrackEntry * of the clip */
+    uint32_t time;               /* where in the clip the blend ends, seconds (float) */
+    float    length;             /* of the blend, seconds */
+} BlendSlots;
+typedef struct { uint32_t from, to, clip, time, end; } Blend;   /* end: in ticks and a half (float), not rounded yet */
+#define BLEND_START 0x3F000000u   /* tick 0 the same way: 0.5f */
+
+static int16_t blend_tick(uint32_t ticks)
+{
+    guest_thiscall(BLEND_FLOOR_VA, 0, 1, &ticks);            /* its result stays on the x87 */
+    return (int16_t)guest_thiscall(BLEND_TO_INTEGER_VA, 0, 0, NULL);
+}
+
+static void vec3_key_make(uint32_t key_va, uint32_t ticks, uint32_t value_va, uint32_t in_va, uint32_t out_va)
+{
+    const uint32_t arguments[3] = { value_va, in_va, out_va };
+    GUEST(BlendVec3Key, key_va)->tick = blend_tick(ticks);
+    guest_thiscall(VEC3_KEY_PACK_VA, key_va, 3, arguments);
+}
+
+static void quat_key_make(uint32_t key_va, uint32_t ticks, uint32_t value_va)
+{
+    GUEST(BlendQuatKey, key_va)->tick = blend_tick(ticks);
+    guest_thiscall(QUAT_KEY_PACK_VA, key_va, 1, &value_va);
+}
+
+static void track_sample(uint32_t sample_va, uint32_t track_va, uint32_t time, uint32_t out_va)
+{
+    const uint32_t arguments[3] = { time, out_va, 1 };
+    guest_thiscall(sample_va, track_va, 3, arguments);
+}
+
+/* A key leaves towards the clip's first place, and arrives against the clip's first tangent:
+ *   (now, 0, first - now)  and  (clip at `time`, -first tangent, 0) */
+static void blend_vec3(KeyTrack *track, const Blend *b, uint32_t frame_va)
+{
+    const uint32_t clip_track = b->clip + (uint32_t)offsetof(TrackEntry, vec3), now = POSE_VEC3(b->from);
+    const uint32_t place = BLEND_LOCAL(frame_va, place), change = BLEND_LOCAL(frame_va, change);
+    const uint32_t key_a = BLEND_LOCAL(frame_va, vec3_a), key_b = BLEND_LOCAL(frame_va, vec3_b);
+    const uint32_t minus_one = bitsf(-1.0f);
+
+    if (!GUEST(const TrackEntry, b->clip)->vec3.count) {
+        vec3_key_make(key_b, BLEND_START, now, VEC3_ZERO_VA, VEC3_ZERO_VA);
+        GUEST(BlendVec3Key, track->keys_va)[0] = *GUEST(const BlendVec3Key, key_b);
+        vec3_key_make(key_a, b->end, POSE_VEC3(b->to), VEC3_ZERO_VA, VEC3_ZERO_VA);
+        GUEST(BlendVec3Key, track->keys_va)[1] = *GUEST(const BlendVec3Key, key_a);
+        return;
+    }
+    guest_thiscall(VEC3_KEY_VALUE_VA, GUEST(const KeyTrack, clip_track)->keys_va, 1, &place);
+    guest_call(BLEND_VEC3_SUB_VA, change, place, 1, &now);
+    vec3_key_make(key_a, BLEND_START, now, VEC3_ZERO_VA, change);
+    GUEST(BlendVec3Key, track->keys_va)[0] = *GUEST(const BlendVec3Key, key_a);
+    track_sample(VEC3_TRACK_SAMPLE_VA, clip_track, b->time, place);
+    guest_thiscall(VEC3_KEY_TANGENT_VA, GUEST(const KeyTrack, clip_track)->keys_va, 1, &change);
+    guest_thiscall(BLEND_VEC3_SCALE_BY_VA, change, 1, &minus_one);
+    vec3_key_make(key_b, b->end, place, change, VEC3_ZERO_VA);
+    GUEST(BlendVec3Key, track->keys_va)[1] = *GUEST(const BlendVec3Key, key_b);
+}
+
+static void blend_quat(KeyTrack *track, const Blend *b, uint32_t frame_va)
+{
+    const uint32_t key_a = BLEND_LOCAL(frame_va, quat_a), key_b = BLEND_LOCAL(frame_va, quat_b);
+    const uint32_t turn = BLEND_LOCAL(frame_va, turn);
+    const bool animated = GUEST(const TrackEntry, b->clip)->quat.count != 0;
+    const uint32_t first = animated ? key_a : key_b, second = animated ? key_b : key_a;   /* (kept) */
+
+    quat_key_make(first, BLEND_START, POSE_QUAT(b->from));
+    GUEST(BlendQuatKey, track->keys_va)[0] = *GUEST(const BlendQuatKey, first);
+    if (animated)
+        track_sample(QUAT_TRACK_SAMPLE_VA, b->clip + (uint32_t)offsetof(TrackEntry, quat), b->time, turn);
+    quat_key_make(second, b->end, animated ? turn : POSE_QUAT(b->to));
+    GUEST(BlendQuatKey, track->keys_va)[1] = *GUEST(const BlendQuatKey, second);
+}
+
+static void curve_key_make(uint32_t key_va, uint32_t ticks, float value, float in, float out)
+{
+    BlendCurveKey *key = GUEST(BlendCurveKey, key_va);
+    key->tick = blend_tick(ticks);
+    key->value = value;
+    key->tangent_in = in;
+    key->tangent_out = out;
+}
+
+/* As the place, with one number. */
+static void blend_curve(KeyTrack *track, const Blend *b, BlendSlots *slots, uint32_t reached_va, uint32_t frame_va)
+{
+    const uint32_t clip_track = b->clip + (uint32_t)offsetof(TrackEntry, curve);
+    const uint32_t key_a = BLEND_LOCAL(frame_va, curve_a), key_b = BLEND_LOCAL(frame_va, curve_b);
+    const uint32_t clip_keys = GUEST(const KeyTrack, clip_track)->keys_va;
+    const float now = GUEST(const TrackEntryOutput, b->from)->curve;
+
+    slots->from_curve = now;
+    if (!GUEST(const KeyTrack, clip_track)->count) {
+        curve_key_make(key_a, BLEND_START, now, 0.0f, 0.0f);
+        GUEST(BlendCurveKey, track->keys_va)[0] = *GUEST(const BlendCurveKey, key_a);
+        slots->tangent = GUEST(const TrackEntryOutput, b->to)->curve;
+        curve_key_make(key_a, b->end, slots->tangent, 0.0f, 0.0f);
+        GUEST(BlendCurveKey, track->keys_va)[1] = *GUEST(const BlendCurveKey, key_a);
+        return;
+    }
+    slots->reached = GUEST(const BlendCurveKey, clip_keys)->value;
+    curve_key_make(key_a, BLEND_START, now, 0.0f, slots->reached - now);
+    track_sample(CURVE_TRACK_SAMPLE_VA, clip_track, b->time, reached_va);
+    slots->tangent = GUEST(const BlendCurveKey, clip_keys)->tangent_in * *GUEST(const float, GAME_FLOAT_MINUS_1_VA);
+    curve_key_make(key_b, b->end, slots->reached, slots->tangent, 0.0f);
+    GUEST(BlendCurveKey, track->keys_va)[0] = *GUEST(const BlendCurveKey, key_a);
+    GUEST(BlendCurveKey, track->keys_va)[1] = *GUEST(const BlendCurveKey, key_b);
+}
+
+static void blend_keys_allocate(uint32_t track_va, uint32_t allocate_va)
+{
+    const uint32_t two = 2;
+    if (!GUEST(const KeyTrack, track_va)->count)
+        guest_thiscall(allocate_va, track_va, 1, &two);
+}
+
+/* `entry` is one bone's tracks in the clip made for the blend (0x000CC410 makes it). */
+static void blend_tracks_make(uint32_t entry_va, BlendSlots *slots, uint32_t reached_va, uint32_t frame_va)
+{
+    TrackEntry *entry = GUEST(TrackEntry, entry_va);
+    const float ticks = (float)x87_add(x87_mul(slots->length, *GUEST(const float, TICKS_PER_SECOND_VA)),
+                                       *GUEST(const float, GAME_FLOAT_HALF_VA));
+    const Blend blend = { slots->from, slots->to, slots->clip, slots->time, bitsf(ticks) };
+
+    blend_keys_allocate(entry_va + (uint32_t)offsetof(TrackEntry, vec3), BLEND_KEYS_VEC3_ALLOCATE_VA);
+    blend_keys_allocate(entry_va + (uint32_t)offsetof(TrackEntry, quat), BLEND_KEYS_QUAT_ALLOCATE_VA);
+    blend_keys_allocate(entry_va + (uint32_t)offsetof(TrackEntry, curve), BLEND_KEYS_CURVE_ALLOCATE_VA);
+    blend_vec3(&entry->vec3, &blend, frame_va);
+    blend_quat(&entry->quat, &blend, frame_va);
+    blend_curve(&entry->curve, &blend, slots, reached_va, frame_va);
+}
+
+/* thiscall (pose now, pose without the clip, clip's tracks, time, length); no caller reads a
+ * result. A track without keys gets them from the heap, which has no bound here:
+ * lod_writes_decline. */
+void animation_glue_blend_tracks_make(void)
+{
+    const uint32_t entry = g_esp, slots = entry + 4u, frame = entry - (uint32_t)sizeof(BlendFrame);
+    g_esp = frame;
+    blend_tracks_make(g_ecx, GUEST(BlendSlots, slots), slots + (uint32_t)offsetof(BlendSlots, reached), frame);
+    g_esp = entry;
+    guest_return(0x14);
+}

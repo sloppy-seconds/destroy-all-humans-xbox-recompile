@@ -2549,6 +2549,24 @@ int memory_writes_vector_ensure_capacity(GuestRange *out, int max)
     return memory_ensure_capacity_writes(out, max, g_ecx, guest_arg(0));
 }
 
+/* 0x000E46F0: the same routine again, for the vectors of owned objects (0x000E47D0 erases from
+ * them): room for `add` more. */
+static uint32_t owned_vector_ensure_capacity(uint32_t vec, uint32_t add) { return vector_ensure_capacity(vec, add); }
+
+void memory_glue_owned_vector_ensure_capacity(void)
+{
+    const uint32_t vec = g_ecx, add = guest_arg(0), entry = g_esp;
+    g_esp = entry - 0x20u;
+    g_eax = owned_vector_ensure_capacity(vec, add);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int memory_writes_owned_vector_ensure_capacity(GuestRange *out, int max)
+{
+    return memory_ensure_capacity_writes(out, max, g_ecx, guest_arg(0));
+}
+
 /* 0x0005C370. Make room inside the dword vector at `vec` for the n elements
  * between `src_begin` and `src_end` (n = their byte distance over four,
  * the shift distance too): ask the ensure step for capacity for n, then
@@ -3758,22 +3776,22 @@ static void named_object_destroy(NamedObject *object)
     object->vtable = NAMED_OBJECT_BASE_VTABLE;
 }
 
-extern __thread uint32_t g_fs_base;   /* the guest's exception-handler chain (recomp runtime) */
+extern __thread uint32_t g_fs_base;   /* the guest thread's block; its first word, fs:[0], is the exception-handler chain */
 
 /* thiscall; plain ret; no caller reads a result. The original registers an exception
  * handler around the work: its record, the saved object and one register lie below the
  * return address, and the chain is as it was on return. */
 void memory_glue_named_object_destroy(void)
 {
-    const uint32_t entry = g_esp, self = g_ecx, chain = g_fs_base;
+    const uint32_t entry = g_esp, self = g_ecx, chain = GUEST_U32(g_fs_base);
     GUEST_U32(entry - 0x04u) = 0;                     /* the state: inside the body */
     GUEST_U32(entry - 0x08u) = NAMED_OBJECT_HANDLER_VA;
     GUEST_U32(entry - 0x0Cu) = chain;
     GUEST_U32(entry - 0x10u) = self;
-    g_fs_base = entry - 0x0Cu;
+    GUEST_U32(g_fs_base) = entry - 0x0Cu;
     g_esp = entry - 0x14u;
     named_object_destroy(GUEST(NamedObject, self));
-    g_fs_base = chain;
+    GUEST_U32(g_fs_base) = chain;
     g_esp = entry;
     guest_return(0);
 }
@@ -4191,6 +4209,56 @@ int memory_writes_third_list_append(GuestRange *out, int max)
     return word_vector_append_ranges(out, max, g_ecx + (uint32_t)offsetof(FourListOwner, list_0x88));
 }
 
+/* 0x000BBB70: close up the list at +0x88: the places taken out of it (0) are left out, the rest
+ * keep their order. The list is grown first when the entries do not fit, which entries that were
+ * in it always do (as written: kept). */
+#define VECTOR_RESERVE_VA 0x000B9F30u        /* cdecl (vector, capacity, element bytes) */
+
+static void third_list_close_up(uint32_t self_va)
+{
+    const uint32_t list_va = self_va + (uint32_t)offsetof(FourListOwner, list_0x88);
+    WordVector *list = GUEST(WordVector, list_va);
+    const int32_t count = (int32_t)list->count;
+    int32_t kept = 0;
+    while (kept < count && GUEST(const uint32_t, list->block)[kept])
+        kept++;
+    for (int32_t i = kept + 1; i < count; i++) {
+        const uint32_t entry = GUEST(const uint32_t, list->block)[i];
+        if (entry)
+            GUEST(uint32_t, list->block)[kept++] = entry;
+    }
+    const int32_t capacity = (int32_t)(list->capacity & VECTOR_CAPACITY_MASK);
+    if (capacity < kept) {
+        const int32_t twice = (int32_t)(2u * (uint32_t)capacity);
+        const uint32_t args[3] = { list_va, (uint32_t)(kept >= twice ? kept : twice), sizeof(uint32_t) };
+        guest_call(VECTOR_RESERVE_VA, args[1], list_va, 3, args);
+    }
+    list->count = (uint32_t)kept;
+}
+
+/* thiscall; three saved registers; plain ret; neither caller reads a result */
+void memory_glue_third_list_close_up(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x0Cu;
+    third_list_close_up(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The entries and the count. A list whose count is over its capacity would be grown here after
+ * it is closed up; that is a broken list, and declined. */
+int memory_writes_third_list_close_up(GuestRange *out, int max)
+{
+    const WordVector *list = &GUEST(const FourListOwner, g_ecx)->list_0x88;
+    const int32_t count = (int32_t)list->count;
+    const uint32_t count_at = g_ecx + (uint32_t)(offsetof(FourListOwner, list_0x88) + offsetof(WordVector, count));
+    const int n = add_write_range(out, max, 0, count_at, sizeof(uint32_t));
+    if (count > (int32_t)(list->capacity & VECTOR_CAPACITY_MASK))
+        return -1;
+    return count > 0 ? add_write_range(out, max, n, list->block, (uint32_t)count * (uint32_t)sizeof(uint32_t)) : n;
+}
+
 /* 0x000BB160: append to the list at +0x94. */
 static void fourth_list_append(uint32_t self_va, uint32_t value)
 {
@@ -4229,4 +4297,693 @@ void memory_glue_one_list_append(void)
 int memory_writes_one_list_append(GuestRange *out, int max)
 {
     return word_vector_append_ranges(out, max, g_ecx + (uint32_t)offsetof(OneListOwner, list_0x3C));
+}
+
+/* 0x000BCA80, 0x000BCB10. A local array of 8-byte elements, for code that needs the room only
+ * until it returns: the constructor takes it off the memory manager's scratch stack, the
+ * destructor puts it back. The array proper is a {data, count, capacity} vector whose
+ * capacity word has the top bit set while the room is not its own; if it was outgrown in
+ * between, the destructor frees the block it moved to. */
+#define SCRATCH_HANDLER_VA       0x001AB2C8u
+#define SCRATCH_TAKE_CHUNK_VA    0x000B8D40u     /* the only manager's slots +0x24, +0x28 */
+#define SCRATCH_DROP_CHUNK_VA    0x000B8DB0u
+#define SCRATCH_BORROWED         0x80000000u
+enum { SCRATCH_ELEMENT_BYTES = 8, SCRATCH_CHUNK_LEAST = 0x1000, SCRATCH_CHUNK_HEADER = 0x10 };
+
+typedef struct {
+    uint32_t data;               /* +0x00 */
+    uint32_t count;              /* +0x04 */
+    uint32_t capacity;           /* +0x08  SCRATCH_BORROWED: not to be freed */
+    uint32_t block;              /* +0x0C  what was taken off the scratch stack */
+    uint32_t block_count;        /* +0x10  elements it has room for */
+} ScratchArray;
+_Static_assert(sizeof(ScratchArray) == 0x14, "ScratchArray layout");
+
+/* The manager's scratch stack: a chunk used from the bottom up. A new chunk's header keeps
+ * the four words from `cursor` on as they were. */
+typedef struct {
+    uint32_t vtable;             /* +0x00  ScratchManagerVtable * */
+    uint32_t unknown_0x04;
+    uint32_t cursor;             /* +0x08 */
+    uint32_t left;               /* +0x0C  bytes */
+    uint32_t chunk;              /* +0x10 */
+    uint32_t start;              /* +0x14  the first byte handed out from this chunk */
+} ScratchManager;
+_Static_assert(offsetof(ScratchManager, start) == 0x14, "ScratchManager layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t allocate;           /* +0x10  (size, tag) */
+    uint32_t release;            /* +0x14  (block, size, tag) */
+    uint8_t  unknown_0x18[0x24 - 0x18];
+    uint32_t take_chunk;         /* +0x24  (size) */
+    uint32_t drop_chunk;         /* +0x28  (block, size) */
+} ScratchManagerVtable;
+_Static_assert(offsetof(ScratchManagerVtable, release) == 0x14, "ScratchManagerVtable layout");
+_Static_assert(offsetof(ScratchManagerVtable, take_chunk) == 0x24, "ScratchManagerVtable layout");
+_Static_assert(offsetof(ScratchManagerVtable, drop_chunk) == 0x28, "ScratchManagerVtable layout");
+
+static uint32_t scratch_bytes(uint32_t count)
+{
+    return (count * SCRATCH_ELEMENT_BYTES + 15u) & ~15u;
+}
+
+/* room for `bytes`: off the current chunk, or from a new one when it does not fit */
+static uint32_t scratch_take(uint32_t bytes)
+{
+    const uint32_t manager_va = GUEST_U32(VECTOR_MGR_VA);
+    ScratchManager *manager = GUEST(ScratchManager, manager_va);
+    const uint32_t block = manager->cursor;
+    if ((int32_t)bytes > (int32_t)manager->left)
+        return guest_call(GUEST(const ScratchManagerVtable, manager->vtable)->take_chunk, manager_va,
+                          manager->vtable, 1, &bytes);
+    manager->cursor = block + bytes;
+    manager->left -= bytes;
+    return block;
+}
+
+static void scratch_array_construct(ScratchArray *array, uint32_t count)
+{
+    array->data = 0;
+    array->count = 0;
+    array->capacity = SCRATCH_BORROWED;
+    array->data = scratch_take(scratch_bytes(count));
+    array->block = array->data;
+    array->capacity = count | SCRATCH_BORROWED;
+    array->block_count = count;
+}
+
+/* The block goes back by moving the cursor down; when it was the first of its chunk the
+ * whole chunk is dropped. */
+static void scratch_give_back(uint32_t block, uint32_t bytes)
+{
+    const uint32_t manager_va = GUEST_U32(VECTOR_MGR_VA);
+    ScratchManager *manager = GUEST(ScratchManager, manager_va);
+    const uint32_t args[2] = { block, bytes };
+    if (bytes != 0 && (block == manager->start || manager->start == 0)) {
+        guest_call(GUEST(const ScratchManagerVtable, manager->vtable)->drop_chunk, manager_va, block, 2, args);
+        return;
+    }
+    manager->cursor -= bytes;
+    manager->left += bytes;
+}
+
+static void scratch_array_destroy(const ScratchArray *array)
+{
+    scratch_give_back(array->block, scratch_bytes(array->block_count));
+    const uint32_t capacity = array->capacity;
+    if ((int32_t)capacity < 0)
+        return;
+    const uint32_t manager_va = GUEST_U32(VECTOR_MGR_VA);
+    const uint32_t vtable = GUEST(const ScratchManager, manager_va)->vtable;
+    const uint32_t args[3] = { array->data, (capacity & ~SCRATCH_BORROWED) * SCRATCH_ELEMENT_BYTES, VECTOR_TAG };
+    guest_call(GUEST(const ScratchManagerVtable, vtable)->release, manager_va, vtable, 3, args);
+}
+
+/* The exception record both keep around their work: state (0: inside), handler, the chain
+ * word and the object, at the original's places. The chain itself is the word at the start
+ * of the guest's thread block (fs:[0]). Two saved registers lie below; returns that word as
+ * it was. */
+static uint32_t glue_scratch_frame_enter(uint32_t entry, uint32_t self)
+{
+    const uint32_t chain = GUEST_U32(g_fs_base);
+    GUEST_U32(entry - 0x04u) = 0;
+    GUEST_U32(entry - 0x08u) = SCRATCH_HANDLER_VA;
+    GUEST_U32(entry - 0x0Cu) = chain;
+    GUEST_U32(entry - 0x10u) = self;
+    GUEST_U32(g_fs_base) = entry - 0x0Cu;
+    g_esp = entry - 0x18u;
+    return chain;
+}
+
+/* thiscall, (count); ret 4; eax = the array */
+void memory_glue_scratch_array_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, count = guest_arg(0);
+    const uint32_t chain = glue_scratch_frame_enter(entry, self);
+    scratch_array_construct(GUEST(ScratchArray, self), count);
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* thiscall; a destructor, no caller reads a result */
+void memory_glue_scratch_array_destroy(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const uint32_t chain = glue_scratch_frame_enter(entry, self);
+    scratch_array_destroy(GUEST(const ScratchArray, self));
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the manager's four scratch words, which a chunk change saves or restores together */
+static int scratch_manager_ranges(GuestRange *out, int max, int n, uint32_t manager_va)
+{
+    return add_write_range(out, max, n, manager_va + (uint32_t)offsetof(ScratchManager, cursor),
+                           (uint32_t)(sizeof(ScratchManager) - offsetof(ScratchManager, cursor)));
+}
+
+/* A new chunk (0x000B8D40) is one allocation of at least 0x1000 bytes and its header, asked
+ * for through slot +0x10, which adds 0x10 more. */
+int memory_writes_scratch_array_construct(GuestRange *out, int max)
+{
+    const uint32_t manager_va = GUEST_U32(VECTOR_MGR_VA), bytes = scratch_bytes(guest_arg(0));
+    const ScratchManager *manager = GUEST(const ScratchManager, manager_va);
+    const ScratchManagerVtable *vtable = GUEST(const ScratchManagerVtable, manager->vtable);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(ScratchArray));
+    n = scratch_manager_ranges(out, max, n, manager_va);
+    if ((int32_t)bytes <= (int32_t)manager->left)
+        return n;
+    if (vtable->take_chunk != SCRATCH_TAKE_CHUNK_VA || vtable->allocate != VECTOR_ALLOC_VA)
+        return -1;
+    const uint32_t chunk = (int32_t)bytes > SCRATCH_CHUNK_LEAST ? bytes : SCRATCH_CHUNK_LEAST;
+    return memory_alloc_16_object_writes(out, max, n, chunk + SCRATCH_CHUNK_HEADER + VECTOR_BLOCK_EXTRA);
+}
+
+/* At most two frees: the chunk (0x000B8DB0, from its header on), then the block the array
+ * moved to. */
+int memory_writes_scratch_array_destroy(GuestRange *out, int max)
+{
+    const ScratchArray *array = GUEST(const ScratchArray, g_ecx);
+    const uint32_t manager_va = GUEST_U32(VECTOR_MGR_VA);
+    const ScratchManager *manager = GUEST(const ScratchManager, manager_va);
+    const ScratchManagerVtable *vtable = GUEST(const ScratchManagerVtable, manager->vtable);
+    const int n = scratch_manager_ranges(out, max, 0, manager_va);
+    const bool drops = scratch_bytes(array->block_count) != 0
+                       && (array->block == manager->start || manager->start == 0);
+    const uint32_t outgrown = (int32_t)array->capacity >= 0 ? array->data : 0;
+    if (!drops && !outgrown)
+        return n;
+    if (vtable->release != VECTOR_FREE_VA || (drops && vtable->drop_chunk != SCRATCH_DROP_CHUNK_VA)
+        || (drops && manager->start == 0))
+        return -1;
+    const uint32_t chunk = manager->start - SCRATCH_CHUNK_HEADER;
+    if (drops && outgrown)
+        return memory_free_two_writes(out, max, n, chunk, outgrown);
+    return memory_free_writes(out, max, n, drops ? chunk : outgrown);
+}
+
+/* 0x000C49E0, 0x000C4A80: the same local array (scratch_array_construct, above) for elements of 48
+ * bytes. */
+#define SCRATCH48_HANDLER_VA 0x001AB888u
+typedef struct { uint8_t unknown_0x00[0x30]; } ScratchElement48;
+
+static uint32_t scratch48_bytes(uint32_t count)
+{
+    return (count * (uint32_t)sizeof(ScratchElement48) + 15u) & ~15u;
+}
+
+static void scratch48_array_construct(ScratchArray *array, uint32_t count)
+{
+    array->data = 0;
+    array->count = 0;
+    array->capacity = SCRATCH_BORROWED;
+    array->data = scratch_take(scratch48_bytes(count));
+    array->block = array->data;
+    array->capacity = count | SCRATCH_BORROWED;
+    array->block_count = count;
+}
+
+static void scratch48_array_destroy(const ScratchArray *array)
+{
+    scratch_give_back(array->block, scratch48_bytes(array->block_count));
+    const uint32_t capacity = array->capacity;
+    if ((int32_t)capacity < 0)
+        return;
+    const uint32_t manager_va = GUEST_U32(VECTOR_MGR_VA);
+    const uint32_t vtable = GUEST(const ScratchManager, manager_va)->vtable;
+    const uint32_t bytes = (capacity & ~SCRATCH_BORROWED) * (uint32_t)sizeof(ScratchElement48);
+    const uint32_t args[3] = { array->data, bytes, VECTOR_TAG };
+    guest_call(GUEST(const ScratchManagerVtable, vtable)->release, manager_va, vtable, 3, args);
+}
+
+/* The frame is that of the 8-byte pair but for the handler's address. thiscall, (count); ret 4;
+ * eax = the array */
+void memory_glue_scratch48_array_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, count = guest_arg(0);
+    const uint32_t chain = glue_scratch_frame_enter(entry, self);
+    GUEST_U32(entry - 0x08u) = SCRATCH48_HANDLER_VA;
+    scratch48_array_construct(GUEST(ScratchArray, self), count);
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* thiscall; a destructor, no caller reads a result */
+void memory_glue_scratch48_array_destroy(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const uint32_t chain = glue_scratch_frame_enter(entry, self);
+    GUEST_U32(entry - 0x08u) = SCRATCH48_HANDLER_VA;
+    scratch48_array_destroy(GUEST(const ScratchArray, self));
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* as memory_writes_scratch_array_construct, for the larger elements */
+int memory_writes_scratch48_array_construct(GuestRange *out, int max)
+{
+    const uint32_t manager_va = GUEST_U32(VECTOR_MGR_VA), bytes = scratch48_bytes(guest_arg(0));
+    const ScratchManager *manager = GUEST(const ScratchManager, manager_va);
+    const ScratchManagerVtable *vtable = GUEST(const ScratchManagerVtable, manager->vtable);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(ScratchArray));
+    n = scratch_manager_ranges(out, max, n, manager_va);
+    if ((int32_t)bytes <= (int32_t)manager->left)
+        return n;
+    if (vtable->take_chunk != SCRATCH_TAKE_CHUNK_VA || vtable->allocate != VECTOR_ALLOC_VA)
+        return -1;
+    const uint32_t chunk = (int32_t)bytes > SCRATCH_CHUNK_LEAST ? bytes : SCRATCH_CHUNK_LEAST;
+    return memory_alloc_16_object_writes(out, max, n, chunk + SCRATCH_CHUNK_HEADER + VECTOR_BLOCK_EXTRA);
+}
+
+/* as memory_writes_scratch_array_destroy: at most two frees, the chunk and then the block the
+ * array moved to */
+int memory_writes_scratch48_array_destroy(GuestRange *out, int max)
+{
+    const ScratchArray *array = GUEST(const ScratchArray, g_ecx);
+    const uint32_t manager_va = GUEST_U32(VECTOR_MGR_VA);
+    const ScratchManager *manager = GUEST(const ScratchManager, manager_va);
+    const ScratchManagerVtable *vtable = GUEST(const ScratchManagerVtable, manager->vtable);
+    const int n = scratch_manager_ranges(out, max, 0, manager_va);
+    const bool drops = scratch48_bytes(array->block_count) != 0
+                       && (array->block == manager->start || manager->start == 0);
+    const uint32_t outgrown = (int32_t)array->capacity >= 0 ? array->data : 0;
+    if (!drops && !outgrown)
+        return n;
+    if (vtable->release != VECTOR_FREE_VA || (drops && vtable->drop_chunk != SCRATCH_DROP_CHUNK_VA)
+        || (drops && manager->start == 0))
+        return -1;
+    const uint32_t chunk = manager->start - SCRATCH_CHUNK_HEADER;
+    if (drops && outgrown)
+        return memory_free_two_writes(out, max, n, chunk, outgrown);
+    return memory_free_writes(out, max, n, drops ? chunk : outgrown);
+}
+
+/* 0x000CB8E0, 0x000CB970: room for `add` more elements in a {count, capacity, block} vector of
+ * 8-byte or 18-byte elements, as vector_ensure_capacity (0x00097600) does for words: five times
+ * the capacity or what is needed, a new block, the elements copied, the old block freed. A failed
+ * allocation gives block 0, whose first element is then passed over (as written: kept). */
+typedef struct {
+    int32_t  count;              /* +0x00 */
+    int32_t  capacity;           /* +0x04 */
+    uint32_t block;              /* +0x08 */
+} CountedVector;
+_Static_assert(offsetof(CountedVector, block) == 0x08, "CountedVector layout");
+typedef struct { uint32_t word[2]; } VectorElement8;
+typedef struct { uint16_t half[9]; } VectorElement18;
+_Static_assert(sizeof(VectorElement18) == 18, "VectorElement18 size");
+
+static bool counted_vector_grow(CountedVector *v, uint32_t add, uint32_t element)
+{
+    const uint32_t need = (uint32_t)v->count + add;
+    if (v->capacity >= (int32_t)need)
+        return false;
+    const uint32_t capacity = vector_grown_capacity((uint32_t)v->capacity, need), bytes = capacity * element;
+    const uint32_t block = guest_call(VECTOR_GROW_ALLOC_VA, need, bytes, 1, &bytes);
+    for (int32_t i = 0; i < v->count; i++) {
+        const uint32_t at = (uint32_t)i * element;
+        if (block + at)
+            memcpy(GUEST(uint8_t, block + at), GUEST(const uint8_t, v->block + at), element);
+    }
+    const uint32_t old = v->block;
+    guest_call(VECTOR_GROW_FREE_VA, 0, 0, 1, &old);   /* cdecl: ecx is not an input */
+    v->capacity = (int32_t)capacity;
+    v->block = block;
+    return true;
+}
+
+/* thiscall (add); ret 4; three saved registers; its caller reads no result */
+void memory_glue_vector8_ensure_capacity(void)
+{
+    const uint32_t entry = g_esp, add = guest_arg(0);
+    g_esp = entry - 0x0Cu;
+    counted_vector_grow(GUEST(CountedVector, g_ecx), add, (uint32_t)sizeof(VectorElement8));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The same with a local besides. The original counts the elements it copies in the argument's own
+ * slot, which is left holding how many there were. */
+void memory_glue_vector18_ensure_capacity(void)
+{
+    const uint32_t entry = g_esp, add = guest_arg(0);
+    const CountedVector *v = GUEST(const CountedVector, g_ecx);
+    g_esp = entry - 0x10u;
+    const bool grew = counted_vector_grow(GUEST(CountedVector, g_ecx), add, (uint32_t)sizeof(VectorElement18));
+    g_esp = entry;
+    if (grew)
+        GUEST_U32(entry + 4u) = v->count > 0 ? (uint32_t)v->count : 0u;
+    guest_return(4);
+}
+
+/* The capacity and block words on every path; to grow, the free of the old block, the new one's
+ * allocation and the elements copied into it, as memory_ensure_capacity_writes has them for
+ * words, and -1 where that has it. */
+static int counted_vector_grow_ranges(GuestRange *out, int max, uint32_t vector_va, uint32_t add, uint32_t element)
+{
+    const CountedVector *v = GUEST(const CountedVector, vector_va);
+    const uint32_t need = (uint32_t)v->count + add;
+    uint32_t user = 0;
+    int n = add_write_range(out, max, 0, vector_va + (uint32_t)offsetof(CountedVector, capacity), 2 * sizeof(uint32_t));
+    if (v->capacity >= (int32_t)need)
+        return n;
+    const uint32_t heap = context_stack()->current;
+    if (!heap || heap_alloc_target() != HEAP_ALLOC_GROW_VA || heap_dealloc_target() != HEAP_FREE_VA)
+        return -1;
+    const Heap *h = GUEST(const Heap, heap);
+    const uint32_t bytes = vector_grown_capacity((uint32_t)v->capacity, need) * element;
+    n = memory_heap_free_writes_at(out, max, n, v->block);
+    if (n < 0)
+        return -1;
+    n = memory_alloc_or_grow_writes(out, max, n, heap, bytes, 0x10u);
+    if (n < 0)
+        return -1;
+    if (heap_alloc_user_ptr(h, bytes, 0x10u, &user))
+        return v->count > 0 ? add_write_range(out, max, n, user, (uint32_t)v->count * element) : n;
+    if (h->first_block)
+        return -1;                       /* a second region: the block has no name yet */
+    const Span8 *span = GUEST(const Span8, context_owner() + (uint32_t)offsetof(ContextStack, span_start));
+    if (h->grow_span_0x98 == 0 || h->grow_span_0x98 > span->hi - span->lo)
+        return -1;                       /* refused: the copy would go to the bottom of memory */
+    return n;                            /* the first region is declared whole and holds the block */
+}
+
+int memory_writes_vector8_ensure_capacity(GuestRange *out, int max)
+{
+    return counted_vector_grow_ranges(out, max, g_ecx, guest_arg(0), (uint32_t)sizeof(VectorElement8));
+}
+
+int memory_writes_vector18_ensure_capacity(GuestRange *out, int max)
+{
+    const int n = counted_vector_grow_ranges(out, max, g_ecx, guest_arg(0), (uint32_t)sizeof(VectorElement18));
+    return n < 0 ? -1 : add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+}
+
+/* 0x001298F0: destroy a collector of hits (vtable 0x00237538): give its array back to the
+ * memory manager, unless the capacity's top bit says that the array is not its own, and leave
+ * the object as its base class. */
+#define HIT_COLLECTOR_VTABLE      0x00237538u
+#define HIT_COLLECTOR_BASE_VTABLE 0x002370A0u
+#define HIT_ARRAY_TAG             0x12u
+#define HIT_CAPACITY_MASK         0x7FFFFFFFu
+typedef struct { uint8_t unknown_0x00[0x30]; } CollectedHit;
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint8_t  unknown_0x04[0x0C];
+    uint32_t hits;               /* +0x10  CollectedHit * */
+    int32_t  count;              /* +0x14 */
+    int32_t  capacity;           /* +0x18  negative: the array is not freed */
+} HitCollector;
+_Static_assert(sizeof(CollectedHit) == 0x30, "CollectedHit size");
+_Static_assert(offsetof(HitCollector, hits) == 0x10, "HitCollector layout");
+_Static_assert(offsetof(HitCollector, capacity) == 0x18, "HitCollector layout");
+
+static void hit_collector_destroy(HitCollector *c)
+{
+    c->vtable = HIT_COLLECTOR_VTABLE;
+    if (c->capacity >= 0) {
+        const uint32_t manager = GUEST_U32(VECTOR_MGR_VA), vtable = GUEST_U32(manager);
+        const uint32_t bytes = ((uint32_t)c->capacity & HIT_CAPACITY_MASK) * (uint32_t)sizeof(CollectedHit);
+        const uint32_t args[3] = { c->hits, bytes, HIT_ARRAY_TAG };
+        guest_call(GUEST(const MemoryManagerVtable, vtable)->release, manager, vtable, 3, args);
+    }
+    c->vtable = HIT_COLLECTOR_BASE_VTABLE;
+}
+
+/* thiscall; one saved register; plain ret; no result (eax is residue no caller reads) */
+void memory_glue_hit_collector_destroy(void)
+{
+    uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    hit_collector_destroy(GUEST(HitCollector, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The class word, and the free of the array when it is made (the manager's method is the
+ * game's free, as memory_writes_shared_string_free says). */
+int memory_writes_hit_collector_destroy(GuestRange *out, int max)
+{
+    const HitCollector *c = GUEST(const HitCollector, g_ecx);
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+    if (c->capacity < 0)
+        return n;
+    if (GUEST(const MemoryManagerVtable, GUEST_U32(GUEST_U32(VECTOR_MGR_VA)))->release != VECTOR_FREE_VA)
+        return -1;
+    return memory_free_writes(out, max, n, c->hits);
+}
+
+/* 0x000B4863: join a free block of the system's heap (the Xbox library's, not the game's own
+ * above) with the free blocks just before and after it, when the two together stay within the
+ * largest size. Sizes are in units of 16 bytes. Each block taken in leaves its free list, whose
+ * bit in the heap's map of small sizes goes out when the list is empty, and its size comes off
+ * the heap's free total: the caller lists the whole again. `size` has the block's size on entry
+ * and the whole's on return; `listed` says that the block itself is on a list too.
+ *
+ * A block marked as filled also has its filling looked through in the original, by the kernel's
+ * RtlCompareMemoryUlong, and the answer is dropped: a read without effect, left out here. */
+enum { SYSTEM_BLOCK_UNIT = 16, SYSTEM_SMALL_SIZES = 0x80, SYSTEM_SIZE_MOST = 0xFF00, SYSTEM_SEGMENTS = 64 };
+enum { SYSTEM_BLOCK_BUSY = 0x01, SYSTEM_BLOCK_LAST = 0x10 };
+
+typedef struct {
+    uint32_t next, previous;     /* guest addresses of links */
+} SystemFreeLink;
+typedef struct {
+    uint16_t       size;         /* +0x00 */
+    uint16_t       previous_size;  /* +0x02  of the block before it; 0 for the first */
+    uint8_t        segment;      /* +0x04 */
+    uint8_t        flags;        /* +0x05 */
+    uint8_t        unknown_0x06[2];
+    SystemFreeLink link;         /* +0x08 */
+} SystemHeapBlock;
+_Static_assert(sizeof(SystemHeapBlock) == SYSTEM_BLOCK_UNIT, "SystemHeapBlock size");
+typedef struct { uint8_t unknown_0x00[0x40]; uint32_t last; } SystemHeapSegment;           /* +0x40  its last block */
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    uint32_t free_units;         /* +0x30 */
+    uint8_t  unknown_0x34[0x2C];
+    uint32_t segments[SYSTEM_SEGMENTS];          /* +0x60  SystemHeapSegment * */
+    uint8_t  listed_sizes[SYSTEM_SMALL_SIZES / 8];  /* +0x160  a bit for each size with a list in use */
+} SystemHeap;
+_Static_assert(offsetof(SystemHeapSegment, last) == 0x40, "SystemHeapSegment layout");
+_Static_assert(offsetof(SystemHeap, segments) == 0x60, "SystemHeap layout");
+_Static_assert(offsetof(SystemHeap, listed_sizes) == 0x160, "SystemHeap layout");
+
+static uint32_t system_block_before(uint32_t block_va)
+{
+    return block_va - (uint32_t)GUEST(const SystemHeapBlock, block_va)->previous_size * SYSTEM_BLOCK_UNIT;
+}
+
+/* Is there a free block at `other_va` that fits onto one of `size`? */
+static bool system_block_joins(uint32_t other_va, uint32_t size)
+{
+    const SystemHeapBlock *other = GUEST(const SystemHeapBlock, other_va);
+    return !(other->flags & SYSTEM_BLOCK_BUSY) && other->size + size <= SYSTEM_SIZE_MOST;
+}
+
+static void system_block_unlist(SystemHeap *heap, const SystemHeapBlock *block)
+{
+    const uint32_t next = block->link.next, previous = block->link.previous;
+    GUEST(SystemFreeLink, previous)->next = next;
+    GUEST(SystemFreeLink, next)->previous = previous;
+    if (next == previous && block->size < SYSTEM_SMALL_SIZES)
+        heap->listed_sizes[block->size / 8] ^= (uint8_t)(1u << (block->size % 8));
+}
+
+/* `first` now ends where the block after it did: the segment's last block, or not. */
+static void system_block_take_end(SystemHeap *heap, uint32_t first_va, uint8_t flags)
+{
+    SystemHeapBlock *first = GUEST(SystemHeapBlock, first_va);
+    first->flags = flags & SYSTEM_BLOCK_LAST;
+    if (first->flags)
+        GUEST(SystemHeapSegment, heap->segments[first->segment])->last = first_va;
+}
+
+static void system_block_set_size(uint32_t block_va, uint32_t size)
+{
+    SystemHeapBlock *block = GUEST(SystemHeapBlock, block_va);
+    block->size = (uint16_t)size;
+    if (!(block->flags & SYSTEM_BLOCK_LAST))
+        GUEST(SystemHeapBlock, block_va + size * SYSTEM_BLOCK_UNIT)->previous_size = (uint16_t)size;
+}
+
+static uint32_t system_heap_join(SystemHeap *heap, uint32_t block_va, uint32_t *size, bool listed)
+{
+    const uint32_t before_va = system_block_before(block_va);
+    const SystemHeapBlock *block = GUEST(const SystemHeapBlock, block_va);
+    if (before_va != block_va && system_block_joins(before_va, *size)) {
+        const SystemHeapBlock *before = GUEST(const SystemHeapBlock, before_va);
+        if (listed) {
+            system_block_unlist(heap, block);
+            heap->free_units -= block->size;
+        }
+        listed = false;
+        system_block_unlist(heap, before);
+        system_block_take_end(heap, before_va, block->flags);
+        *size += before->size;
+        heap->free_units -= before->size;
+        system_block_set_size(before_va, *size);
+        block_va = before_va;
+        block = before;
+    }
+    const uint32_t after_va = block_va + *size * SYSTEM_BLOCK_UNIT;
+    if ((block->flags & SYSTEM_BLOCK_LAST) || !system_block_joins(after_va, *size))
+        return block_va;
+    const SystemHeapBlock *after = GUEST(const SystemHeapBlock, after_va);
+    if (listed) {
+        system_block_unlist(heap, block);
+        heap->free_units -= block->size;
+    }
+    system_block_take_end(heap, block_va, after->flags);
+    system_block_unlist(heap, after);
+    *size += after->size;
+    heap->free_units -= after->size;
+    system_block_set_size(block_va, *size);
+    return block_va;
+}
+
+/* stdcall (heap, block, size *, listed: a byte); ret 0x10; eax = the block that has it all. The
+ * original clears the last argument's byte once the block is off its list for the one before. */
+void memory_glue_system_heap_join(void)
+{
+    const uint32_t block = guest_arg(1);
+    uint8_t *listed = GUEST(uint8_t, g_esp + 16u);
+    const bool was_listed = *listed != 0;
+    g_eax = system_heap_join(GUEST(SystemHeap, guest_arg(0)), block, GUEST(uint32_t, guest_arg(2)), was_listed);
+    if (g_eax != block)
+        *listed = 0;
+    guest_return(16);
+}
+
+/* taking a block off its list: its two neighbours' links and the byte with its size's bit */
+static int system_unlist_ranges(GuestRange *out, int max, int n, uint32_t heap_va, uint32_t block_va)
+{
+    const SystemHeapBlock *block = GUEST(const SystemHeapBlock, block_va);
+    n = add_write_range(out, max, n, block->link.previous + (uint32_t)offsetof(SystemFreeLink, next), sizeof(uint32_t));
+    n = add_write_range(out, max, n, block->link.next + (uint32_t)offsetof(SystemFreeLink, previous), sizeof(uint32_t));
+    if (block->size >= SYSTEM_SMALL_SIZES)
+        return n;
+    return add_write_range(out, max, n, heap_va + (uint32_t)offsetof(SystemHeap, listed_sizes) + block->size / 8u, 1);
+}
+
+/* the joined block's own header, and the end: the block after it or its segment's last block */
+static int system_joined_ranges(GuestRange *out, int max, int n, const SystemHeap *heap, uint32_t first_va,
+                                uint32_t size, uint8_t end_flags)
+{
+    const uint32_t links = (uint32_t)offsetof(SystemHeapBlock, link);
+    const uint32_t segment = heap->segments[GUEST(const SystemHeapBlock, first_va)->segment];
+    n = add_write_range(out, max, n, first_va, links);
+    if (end_flags & SYSTEM_BLOCK_LAST)
+        return add_write_range(out, max, n, segment + (uint32_t)offsetof(SystemHeapSegment, last), sizeof(uint32_t));
+    return add_write_range(out, max, n, first_va + size * SYSTEM_BLOCK_UNIT, links);
+}
+
+/* Which blocks join is told from the state on entry, as the routine does. Taking one off a list
+ * can make a neighbour of the next one's neighbour, but only among those named here. */
+int memory_writes_system_heap_join(GuestRange *out, int max)
+{
+    const uint32_t heap_va = guest_arg(0), before_va = system_block_before(guest_arg(1));
+    const SystemHeap *heap = GUEST(const SystemHeap, heap_va);
+    uint32_t block_va = guest_arg(1), size = GUEST_U32(guest_arg(2));
+    const uint8_t flags = GUEST(const SystemHeapBlock, block_va)->flags;
+    int n = add_write_range(out, max, 0, guest_arg(2), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_esp + 16u, 1);
+    n = add_write_range(out, max, n, heap_va + (uint32_t)offsetof(SystemHeap, free_units), sizeof(uint32_t));
+    if (*GUEST(const uint8_t, g_esp + 16u))
+        n = system_unlist_ranges(out, max, n, heap_va, block_va);
+    if (before_va != block_va && system_block_joins(before_va, size)) {
+        n = system_unlist_ranges(out, max, n, heap_va, before_va);
+        size += GUEST(const SystemHeapBlock, before_va)->size;
+        n = system_joined_ranges(out, max, n, heap, before_va, size, flags);
+        block_va = before_va;
+    }
+    const uint32_t after_va = block_va + size * SYSTEM_BLOCK_UNIT;
+    if ((flags & SYSTEM_BLOCK_LAST) || !system_block_joins(after_va, size))
+        return n;
+    const SystemHeapBlock *after = GUEST(const SystemHeapBlock, after_va);
+    n = system_unlist_ranges(out, max, n, heap_va, after_va);
+    return system_joined_ranges(out, max, n, heap, block_va, size + after->size, after->flags);
+}
+
+/* 0x00063B40: make room for `add` more elements in a vector of 12-byte elements, as
+ * vector_ensure_capacity (above) does for words: the same growth, the same element by element
+ * copy that skips the stores when the allocation failed, and the old block freed at the end.
+ * `moved` is left with the number of elements copied when the vector grows (kept). */
+typedef struct { uint32_t word[3]; } VectorTriple;
+typedef struct { int32_t count, capacity; uint32_t block; } TripleVector;               /* VectorTriple[] */
+_Static_assert(sizeof(VectorTriple) == 12, "VectorTriple size");
+_Static_assert(offsetof(TripleVector, block) == 8, "TripleVector layout");
+
+static void triple_vector_copy(const TripleVector *v, uint32_t to, int32_t *moved)
+{
+    *moved = 0;
+    for (uint32_t at = to; *moved < v->count; at += (uint32_t)sizeof(VectorTriple)) {
+        if (at)
+            *GUEST(VectorTriple, at) = GUEST(const VectorTriple, v->block)[*moved];
+        ++*moved;
+    }
+}
+
+static void triple_vector_ensure_capacity(TripleVector *v, uint32_t add, int32_t *moved)
+{
+    const uint32_t need = (uint32_t)v->count + add;
+    if (v->capacity >= (int32_t)need)
+        return;
+    const uint32_t capacity = vector_grown_capacity((uint32_t)v->capacity, need);
+    const uint32_t bytes = capacity * (uint32_t)sizeof(VectorTriple);
+    const uint32_t block = guest_call(VECTOR_GROW_ALLOC_VA, need, bytes, 1, &bytes);
+    triple_vector_copy(v, block, moved);
+    const uint32_t old = v->block;
+    guest_call(VECTOR_GROW_FREE_VA, old, (uint32_t)*moved * (uint32_t)sizeof(VectorTriple), 1, &old);
+    v->capacity = (int32_t)capacity;
+    v->block = block;
+}
+
+/* thiscall, one argument, ret 4; a local and three saved registers; the argument's slot counts the
+ * elements copied; the one caller (0x00064270) reads no result */
+void memory_glue_triple_vector_ensure_capacity(void)
+{
+    const uint32_t entry = g_esp, add = guest_arg(0);
+    g_esp = entry - 0x10u;
+    triple_vector_ensure_capacity(GUEST(TripleVector, g_ecx), add, GUEST(int32_t, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* As memory_ensure_capacity_writes for 12-byte elements: the vector and the argument's slot on
+ * every path; for a vector that grows the free of the old block, the allocation and the elements
+ * copied into it. -1 when the allocator is not the known one, when the block cannot be named
+ * from here, or when the heap could not grow (the copy would land at the bottom of memory). */
+int memory_writes_triple_vector_ensure_capacity(GuestRange *out, int max)
+{
+    const TripleVector *v = GUEST(const TripleVector, g_ecx);
+    const uint32_t need = (uint32_t)v->count + guest_arg(0), heap = context_stack()->current;
+    if (v->capacity >= (int32_t)need) {
+        const int n = add_write_range(out, max, 0, g_ecx, sizeof(TripleVector));
+        return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+    }
+    if (heap_alloc_target() != HEAP_ALLOC_GROW_VA || heap_dealloc_target() != HEAP_FREE_VA || heap == 0)
+        return -1;
+    const Heap *h = GUEST(const Heap, heap);
+    const uint32_t bytes = vector_grown_capacity((uint32_t)v->capacity, need) * (uint32_t)sizeof(VectorTriple);
+    uint32_t user;
+    int n = memory_heap_free_writes(out, max, v->block);
+    n = n < 0 ? -1 : memory_alloc_or_grow_writes(out, max, n, heap, bytes, 0x10u);
+    if (n < 0)
+        return -1;
+    if (heap_alloc_user_ptr(h, bytes, 0x10u, &user)) {
+        if (v->count > 0)
+            n = add_write_range(out, max, n, user, (uint32_t)v->count * (uint32_t)sizeof(VectorTriple));
+    } else {
+        const Span8 *left = GUEST(const Span8, context_owner() + (uint32_t)offsetof(ContextStack, span_start));
+        if (h->first_block || h->grow_span_0x98 == 0 || h->grow_span_0x98 > left->hi - left->lo)
+            return -1;
+    }
+    n = add_write_range(out, max, n, g_ecx, sizeof(TripleVector));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
 }

@@ -1326,6 +1326,68 @@ void vecmath_glue_vec3_track_sample(void)
 
 int vecmath_writes_arg1_vec3(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(1), sizeof(Vec3)); }
 
+/* 0x000CD850: vec3_track_sample for keys of plain floats: the same search, curve and results, with
+ * u left in the time argument's slot. One case is different: a start index equal to the count
+ * gives the last key's value without a look at the time (the search would end there too). */
+typedef struct {
+    int16_t  tick;               /* +0x00 time in 1/60 s */
+    uint16_t unknown_0x02;
+    Vec3     value;              /* +0x04 */
+    Vec3     slope_in;           /* +0x10 */
+    Vec3     slope_out;          /* +0x1C */
+} FloatVec3Key;
+_Static_assert(sizeof(FloatVec3Key) == 40, "FloatVec3Key size");
+_Static_assert(offsetof(FloatVec3Key, slope_out) == 0x1C, "FloatVec3Key layout");
+
+static int32_t float_vec3_track_sample(const KeyTrack *track, float *t_slot, Vec3 *out, int32_t start)
+{
+    const FloatVec3Key *k = GUEST(const FloatVec3Key, track->keys_va);
+    const float t = *t_slot;
+    int32_t i;
+    for (i = start; i < track->count; i++)
+        if (t >= tick_time(k[i - 1].tick) && tick_time(k[i].tick) > t)
+            break;
+    if (i == track->count) {
+        *out = k[track->count - 1].value;
+        return i;
+    }
+    const Vec3 p0 = k[i - 1].value, m0 = k[i - 1].slope_out, p1 = k[i].value, m1 = k[i].slope_in;
+    Vec3 c3, c2;
+    vec3_add(&c3, &m0, &m1);
+    vec3_add_scaled(&c3, &p1, -2.0f);
+    vec3_add_scaled(&c3, &p0, 2.0f);
+    vec3_scale(&c2, &m1, -1.0f);
+    vec3_add_scaled(&c2, &m0, -2.0f);
+    vec3_add_scaled(&c2, &p1, 3.0f);
+    vec3_add_scaled(&c2, &p0, -3.0f);
+
+    const float t0 = tick_time(k[i - 1].tick);
+    const float u = (t - t0) / (tick_time(k[i].tick) - t0);
+    *t_slot = u;
+    vec3_scale(out, &c3, u);
+    vec3_add(out, out, &c2);
+    vec3_scale_by(out, u);
+    vec3_add_to(out, &m0);
+    vec3_scale_by(out, u);
+    vec3_add_to(out, &p0);
+    return i;
+}
+
+/* thiscall (t, out, start index); ret 0xC; eax = the index found */
+void vecmath_glue_float_vec3_track_sample(void)
+{
+    g_eax = (uint32_t)float_vec3_track_sample(GUEST(const KeyTrack, g_ecx), GUEST(float, g_esp + 4u),
+                                              GUEST(Vec3, guest_arg(1)), (int32_t)guest_arg(2));
+    guest_return(12);
+}
+
+/* the value, and the time's slot (only when the time is within the keys) */
+int vecmath_writes_float_vec3_track_sample(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, guest_arg(1), sizeof(Vec3));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
+}
+
 /* 0x000CCDC0: the inverse of vec3_key_unpack. The three vec3s (arguments 0-2)
  * become the key's value, slope in and slope out, each component multiplied by
  * 1000 (the float at 0x00230330; the key unit is 0.001) as a single-precision
@@ -2193,6 +2255,53 @@ void vecmath_glue_vec2_track_value(void)
     vec2_track_value(g_ecx, out, STACK_FLOAT(1));
     g_eax = out;
     guest_return(8);
+}
+
+/* 0x00060C10: play a 2-vector track forwards and back. The phase moves by dt * rate; past
+ * either end of [0, 1] it stops at the end and the rate turns round, or becomes 0 when one
+ * bounce was left; a count of 0 bounces for ever. The value at the new phase goes to *out
+ * (0x00060740). Returns false, writing nothing, when the rate is 0. */
+#define VEC2_TRACK_VALUE_VA 0x00060740u          /* thiscall (track), (out, t) */
+typedef struct {
+    uint32_t track;              /* +0x00  VectorKeyTrack * */
+    float    rate;               /* +0x04  phase a second */
+    float    phase;              /* +0x08 */
+    int32_t  bounces;            /* +0x0C  left before it stops; 0: no limit */
+} BouncingTrack;
+_Static_assert(offsetof(BouncingTrack, bounces) == 0x0C, "BouncingTrack layout");
+
+static bool bouncing_track_step(BouncingTrack *player, uint32_t out, float dt)
+{
+    const float zero = *GUEST(const float, GAME_FLOAT_0_VA), one = *GUEST(const float, GAME_FLOAT_1_VA);
+    if (player->rate == zero)
+        return false;
+    const double phase = x87_add(x87_mul(dt, player->rate), player->phase);
+    const bool past_end = phase > one, before_start = phase < zero;
+    player->phase = past_end ? 1.0f : before_start ? 0.0f : (float)phase;
+    if (past_end || before_start) {
+        player->rate = player->bounces == 1 ? zero : -player->rate;
+        if (player->bounces)
+            player->bounces--;
+    }
+    uint32_t args[2] = { out, 0 };
+    memcpy(&args[1], &player->phase, sizeof player->phase);
+    guest_call(VEC2_TRACK_VALUE_VA, player->track, out, 2, args);
+    return true;
+}
+
+/* thiscall, (out, dt); ret 8; the answer is al only */
+void vecmath_glue_bouncing_track_step(void)
+{
+    const bool moved = bouncing_track_step(GUEST(BouncingTrack, g_ecx), guest_arg(0), STACK_FLOAT(1));
+    g_eax = (g_eax & ~0xFFu) | (uint32_t)moved;
+    guest_return(8);
+}
+
+int vecmath_writes_bouncing_track_step(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(BouncingTrack, rate),
+                            (uint32_t)(sizeof(BouncingTrack) - offsetof(BouncingTrack, rate)));
+    return add_write_range(out, max, n, guest_arg(0), sizeof(Vec2));
 }
 
 /* ---------------------------------------------------------------- appending a timed key */
@@ -3360,4 +3469,143 @@ void vecmath_glue_float_to_integer(void)
     g_eax = (uint32_t)result;
     g_edx = (uint32_t)(result >> 32);
     guest_return(0);
+}
+
+/* 0x000FA3D0: advance a track that runs forwards and backwards, and give its value. The place
+ * on the track (0 to 1) moves by dt * rate. On passing an end it stops there and turns round;
+ * a turn is taken off the count, the last one stops it (rate 0), and a count of 0 turns for
+ * ever. A track that stands still gives nothing (false); a NaN rate goes on. */
+#define VEC4_TRACK_VALUE_VA 0x000FA330u
+typedef struct {
+    uint32_t track;             /* +0x00  VectorKeyTrack * */
+    float    rate;              /* +0x04  per second; negative on the way back */
+    float    place;             /* +0x08 */
+    uint32_t turns;             /* +0x0C */
+} TurningTrack;
+_Static_assert(offsetof(TurningTrack, turns) == 0x0C, "TurningTrack layout");
+
+static bool turning_track_advance(TurningTrack *t, uint32_t out, float dt)
+{
+    const float end = *GUEST(const float, GAME_FLOAT_1_VA);
+    if (t->rate == 0.0f)
+        return false;
+    const float place = dt * t->rate + t->place;
+    const bool past_end = place > end, past_start = 0.0f > place;
+    t->place = past_end ? end : past_start ? 0.0f : place;
+    if (past_end || past_start) {
+        t->rate = t->turns == 1 ? 0.0f : 0.0f - t->rate;
+        if (t->turns)
+            t->turns--;
+    }
+    uint32_t args[2] = { out, 0 };
+    memcpy(&args[1], &t->place, sizeof(float));
+    guest_thiscall(VEC4_TRACK_VALUE_VA, t->track, 2, args);
+    return true;
+}
+
+/* thiscall (out, dt); ret 8; the answer is in al */
+void vecmath_glue_turning_track_advance(void)
+{
+    const uint32_t out = guest_arg(0), dt_bits = guest_arg(1);
+    float dt;
+    memcpy(&dt, &dt_bits, sizeof dt);
+    const bool moved = turning_track_advance(GUEST(TurningTrack, g_ecx), out, dt);
+    g_eax = (g_eax & ~0xFFu) | (moved ? 1u : 0u);
+    guest_return(8);
+}
+
+/* the rate, the place and the count, and the value (all that 0x000FA330 writes) */
+int vecmath_writes_turning_track_advance(GuestRange *out, int max)
+{
+    const uint32_t from = (uint32_t)offsetof(TurningTrack, rate);
+    const int n = add_write_range(out, max, 0, g_ecx + from, (uint32_t)sizeof(TurningTrack) - from);
+    return add_write_range(out, max, n, guest_arg(0), sizeof(Vec4));
+}
+
+/* 0x0010F100: what a set of tracks gives at time t: an offset, a colour and its fourth part, each
+ * from its own track or, without one, from a fixed value. With flag 8 the time asked for is not t
+ * but a fixed fraction of each track. */
+#define SCALAR_TRACK_SAMPLE_VA 0x000CE130u   /* thiscall (track), (t, out, start) */
+enum { TRACKS_AT_FRACTION = 8 };
+typedef struct { int16_t tick, unknown_0x02; float value; } ScalarKey;
+_Static_assert(sizeof(ScalarKey) == 8, "ScalarKey size");
+typedef struct {
+    float    colour[4];          /* +0x00  without a colour track */
+    Vec3     offset;             /* +0x10  without an offset track */
+    uint32_t colour_track;       /* +0x1C  KeyTrack * of PointKey, or 0: the first three parts */
+    uint32_t offset_track;       /* +0x20  KeyTrack * of PointKey, or 0 */
+    uint32_t alpha_track;        /* +0x24  KeyTrack * of ScalarKey, or 0: the fourth part */
+    uint32_t flags;              /* +0x28 */
+    float    when;               /* +0x2C  the start time, or the fraction with flag 8 */
+} LookTracks;
+_Static_assert(sizeof(LookTracks) == 0x30, "LookTracks size");
+_Static_assert(offsetof(LookTracks, colour_track) == 0x1C, "LookTracks layout");
+
+typedef struct { float time; int32_t last_tick; } LookScratch;
+
+/* sample one track. `last_key` is its last key, whose first half word is the tick; the tick is
+ * left in the scratch when it is used (kept) */
+static void look_track_sample(const LookTracks *t, uint32_t track, uint32_t last_key, uint32_t sample_va,
+                              uint32_t out, LookScratch *scratch)
+{
+    uint32_t arguments[3] = { 0, out, 1 };
+    float time = scratch->time;
+    if (t->flags & TRACKS_AT_FRACTION) {
+        scratch->last_tick = *GUEST(const int16_t, last_key);
+        time = (float)x87_mul(x87_mul(scratch->last_tick, *GUEST(const float, SECONDS_PER_TICK_VA)), t->when);
+    }
+    memcpy(&arguments[0], &time, sizeof time);
+    guest_thiscall(sample_va, track, 3, arguments);
+}
+
+static void look_point_sample(const LookTracks *t, uint32_t track_va, uint32_t out, LookScratch *scratch)
+{
+    const KeyTrack *track = GUEST(const KeyTrack, track_va);
+    look_track_sample(t, track_va, track->keys_va + ((uint32_t)track->count - 1u) * (uint32_t)sizeof(PointKey),
+                      POINT_TRACK_SAMPLE_VA, out, scratch);
+}
+
+static void look_tracks_sample(const LookTracks *t, uint32_t offset_va, uint32_t colour_va, uint32_t point_va,
+                               LookScratch *scratch)
+{
+    Vec4 *colour = GUEST(Vec4, colour_va);
+    if (t->offset_track)
+        look_point_sample(t, t->offset_track, offset_va, scratch);
+    else
+        *GUEST(Vec3, offset_va) = t->offset;
+    if (t->colour_track) {
+        look_point_sample(t, t->colour_track, point_va, scratch);
+        const Vec3 *point = GUEST(const Vec3, point_va);
+        *colour = (Vec4){ x87_float_copy(point->x), point->y, point->z, 1.0f };
+    } else {
+        memcpy(colour, t->colour, sizeof *colour);
+    }
+    if (t->alpha_track) {
+        const KeyTrack *track = GUEST(const KeyTrack, t->alpha_track);
+        look_track_sample(t, t->alpha_track, track->keys_va + ((uint32_t)track->count - 1u) * (uint32_t)sizeof(ScalarKey),
+                          SCALAR_TRACK_SAMPLE_VA, colour_va + (uint32_t)offsetof(Vec4, w), scratch);
+    }
+}
+
+/* thiscall (t, offset out, colour out), ret 0xC; no result. A sampled point is a local at the top
+ * of the 0x0C-byte frame, two saved registers below. The first two argument slots are reused: the
+ * time since the start, and the tick of the last key. */
+void vecmath_glue_look_tracks_sample(void)
+{
+    const uint32_t entry = g_esp, offset = guest_arg(1), colour = guest_arg(2);
+    const LookTracks *t = GUEST(const LookTracks, g_ecx);
+    LookScratch *scratch = GUEST(LookScratch, entry + 4u);
+    scratch->time = (float)x87_sub(scratch->time, t->when);
+    g_esp = entry - 0x14u;
+    look_tracks_sample(t, offset, colour, entry - 0x0Cu, scratch);
+    g_esp = entry;
+    guest_return(12);
+}
+
+/* the two results and the two argument slots; the samplers otherwise write their own arguments */
+int vecmath_writes_look_tracks_sample(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, guest_arg(1), sizeof(Vec3));
+    n = add_write_range(out, max, n, guest_arg(2), sizeof(Vec4));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(LookScratch));
 }

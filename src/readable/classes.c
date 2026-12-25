@@ -4415,3 +4415,141 @@ int classes_writes_named_list_object_construct(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(NamedListObject));
 }
+
+/* 0x000329F0: run the method of the state a timed object is in: one virtual method for each of
+ * the seven states, +0x48 .. +0x60. Any other state (the number is unsigned) does nothing. */
+#define TIMED_STATES 7u
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t state_method[TIMED_STATES]; } TimedStateVtable;   /* +0x48: () */
+_Static_assert(offsetof(TimedStateVtable, state_method) == 0x48, "TimedStateVtable layout");
+
+static void timed_state_update(const TimedStateObject *o, uint32_t self)
+{
+    if (o->state < TIMED_STATES)
+        guest_thiscall(GUEST(const TimedStateVtable, o->vtable)->state_method[o->state], self, 0, NULL);
+}
+
+/* thiscall, a tail jump, no arguments, plain ret; no result */
+void classes_glue_timed_state_update(void)
+{
+    timed_state_update(GUEST(const TimedStateObject, g_ecx), g_ecx);
+    guest_return(0);
+}
+
+/* The state methods move bodies and characters: checked with DAH_READABLE=trace, never by
+ * running them twice. */
+int classes_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x00035380: the moving object's look at itself before a step (slot +0x14 of the vtable
+ * 0x00228980, a timed-state class): has it left the place it started from while close to the
+ * place it is going to, and does it move otherwise than intended? Distances are in the ground
+ * plane, x87: d = sqrt(dy dy + dx dx), the sum stored as a float for the game's square root;
+ * each is held against 0.01. When it does, and its owner is still in the mode it wants, the
+ * heading becomes the angle of the velocity. */
+#define STEER_CLOSE_VA       0x00246B50u   /* 0.01f */
+#define SQRT_VA              0x000D4160u   /* (float) -> st0 */
+#define ABS_VA               0x000D41A0u   /* (float) -> st0 */
+#define ANGLE_VA             0x000D4680u   /* (x, y) -> st0 */
+#define OWNER_MODE_VA        0x0001A840u   /* thiscall () -> the mode */
+#define KIND_MOVING_BODY     0x6F07E025u
+enum { STEER_OFF_COURSE = 0x08, STEER_ARRIVING = 0x10 };       /* SteeringObject.flags */
+
+typedef struct { float x, y; } GroundPoint;
+typedef struct {
+    uint8_t     unknown_0x00[0x14];
+    uint32_t    flags;           /* +0x14 */
+    uint8_t     unknown_0x18[0x10];
+    float       heading;         /* +0x28 */
+    uint8_t     unknown_0x2C[0x44];
+    uint32_t    owner;           /* +0x70  SteeredOwner * */
+    uint32_t    unknown_0x74;
+    uint32_t    wanted_mode;     /* +0x78 */
+    uint32_t    unknown_0x7C;
+    GroundPoint start;           /* +0x80 */
+    uint32_t    unknown_0x88;
+    GroundPoint wanted_velocity; /* +0x8C */
+    uint32_t    unknown_0x94;
+    GroundPoint goal;            /* +0x98 */
+} SteeringObject;
+typedef struct {
+    uint8_t  unknown_0x000[0xC0];
+    uint32_t body_owner;         /* +0x0C0  an interface; its vtable +0x08: () -> body */
+    uint8_t  unknown_0x0C4[0x16C];
+    uint32_t mode_holder;        /* +0x230  starts here */
+} SteeredOwner;
+typedef struct { uint8_t unknown_0x00[0x08]; uint32_t body; } SteeredBodyOwnerVtable;
+typedef struct {
+    uint32_t is_kind;            /* +0x00  (id) -> bool */
+    uint8_t  unknown_0x04[0x48];
+    uint32_t position;           /* +0x4C  (out vec3) */
+    uint8_t  unknown_0x50[0x3C];
+    uint32_t velocity;           /* +0x8C  (out vec3) */
+} SteeredBodyVtable;
+_Static_assert(offsetof(SteeringObject, heading) == 0x28, "SteeringObject layout");
+_Static_assert(offsetof(SteeringObject, wanted_mode) == 0x78, "SteeringObject layout");
+_Static_assert(offsetof(SteeringObject, wanted_velocity) == 0x8C, "SteeringObject layout");
+_Static_assert(offsetof(SteeringObject, goal) == 0x98, "SteeringObject layout");
+_Static_assert(offsetof(SteeredOwner, mode_holder) == 0x230, "SteeredOwner layout");
+_Static_assert(offsetof(SteeredBodyVtable, position) == 0x4C, "SteeredBodyVtable layout");
+_Static_assert(offsetof(SteeredBodyVtable, velocity) == 0x8C, "SteeredBodyVtable layout");
+
+static double steer_float_call(uint32_t va, float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    guest_call(va, 0, 0, 1, &bits);
+    return guest_pop_st0();
+}
+
+static double ground_distance(const GroundPoint *a, const GroundPoint *b)
+{
+    const double dx = x87_sub(a->x, b->x), dy = x87_sub(a->y, b->y);
+    return steer_float_call(SQRT_VA, (float)x87_add(x87_mul(dy, dy), x87_mul(dx, dx)));
+}
+
+/* the owner's body, if it is one that moves by itself */
+static uint32_t steered_body(const SteeredOwner *owner, uint32_t owner_va)
+{
+    const uint32_t interface_va = owner_va + (uint32_t)offsetof(SteeredOwner, body_owner), kind = KIND_MOVING_BODY;
+    const uint32_t body = guest_thiscall(GUEST(const SteeredBodyOwnerVtable, owner->body_owner)->body, interface_va, 0, NULL);
+    if (body && (uint8_t)guest_thiscall(GUEST(const SteeredBodyVtable, GUEST_U32(body))->is_kind, body, 1, &kind))
+        return body;
+    return 0;
+}
+
+static void steering_take_stock(SteeringObject *s, uint32_t position_va, uint32_t velocity_va)
+{
+    const float close = *GUEST(const float, STEER_CLOSE_VA);
+    const GroundPoint *position = GUEST(const GroundPoint, position_va), *velocity = GUEST(const GroundPoint, velocity_va);
+    const uint32_t owner_va = s->owner;
+    s->flags &= ~(uint32_t)(STEER_OFF_COURSE | STEER_ARRIVING);
+
+    /* without such a body the original goes on with address 0, and so does this */
+    const uint32_t body = steered_body(GUEST(const SteeredOwner, owner_va), owner_va);
+    guest_thiscall(GUEST(const SteeredBodyVtable, GUEST_U32(body))->velocity, body, 1, &velocity_va);
+    guest_thiscall(GUEST(const SteeredBodyVtable, GUEST_U32(body))->position, body, 1, &position_va);
+
+    if (ground_distance(position, &s->start) > close
+        && steer_float_call(ABS_VA, (float)ground_distance(&s->goal, position)) < close)
+        s->flags |= STEER_ARRIVING;
+    if (!(steer_float_call(ABS_VA, (float)ground_distance(&s->wanted_velocity, velocity)) > close))
+        return;
+    s->flags |= STEER_OFF_COURSE;
+    const uint32_t mode_holder = s->owner + (uint32_t)offsetof(SteeredOwner, mode_holder);
+    if (guest_thiscall(OWNER_MODE_VA, mode_holder, 0, NULL) == s->wanted_mode) {
+        uint32_t direction[2];
+        memcpy(direction, velocity, sizeof direction);
+        guest_call(ANGLE_VA, 0, 0, 2, direction);
+        s->heading = (float)guest_pop_st0();
+    }
+}
+
+/* thiscall, plain ret; no result. The frame holds the velocity (its last 12 bytes), the
+ * position (the 12 before) and one more float, below which are two saved registers. */
+void classes_glue_steering_take_stock(void)
+{
+    const uint32_t entry = g_esp, velocity = entry - 12u, position = entry - 24u;
+    g_esp = entry - 0x24u;
+    steering_take_stock(GUEST(SteeringObject, g_ecx), position, velocity);
+    g_esp = entry;
+    guest_return(0);
+}

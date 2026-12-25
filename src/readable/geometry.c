@@ -1404,6 +1404,75 @@ int geometry_writes_oriented_box_set(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, sizeof(OrientedBox));
 }
 
+/* 0x000D6DA0: an oriented box carried through a matrix that turns, scales and moves it: with
+ * s = the length of the matrix's first row (its scale, taken to be the same on every axis),
+ *   axes'  = axes x matrix / s,    centre' = centre x matrix,    half extents' = half extents x s
+ * Each sum of three products is added up in the original's order, which is not the same for all
+ * of them. */
+#define VEC3_LENGTH_OP_VA  0x000D4E40u        /* registers: v; its length on the x87 */
+#define VEC3_SCALE_OP_VA   0x000D4A10u        /* registers: out, v; (factor) */
+
+typedef struct { float m[4][4]; } BoxMatrix;
+
+/* which product comes first, second and last: [axis][column]; the last row is the centre's */
+static const uint8_t k_box_sum_order[4][3][3] = {
+    { { 2, 0, 1 }, { 2, 1, 0 }, { 1, 0, 2 } },
+    { { 2, 1, 0 }, { 0, 2, 1 }, { 0, 2, 1 } },
+    { { 2, 1, 0 }, { 0, 2, 1 }, { 0, 2, 1 } },
+    { { 2, 1, 0 }, { 0, 2, 1 }, { 0, 2, 1 } },
+};
+
+static float box_sum(const float v[3], const BoxMatrix *by, int column, const uint8_t order[3])
+{
+    return (v[order[0]] * by->m[order[0]][column] + v[order[1]] * by->m[order[1]][column])
+           + v[order[2]] * by->m[order[2]][column];
+}
+
+/* The centre's components are written as they are worked out (kept: with the box itself as the
+ * output the second and third are worked out from the new ones). */
+static void oriented_box_move_centre(OrientedBox *out, const OrientedBox *box, const BoxMatrix *by)
+{
+    for (int c = 0; c < 3; c++) {
+        float centre[3], moved;
+        for (int i = 0; i < 3; i++)
+            memcpy(&centre[i], &box->row[i].centre, sizeof centre[i]);
+        moved = box_sum(centre, by, c, k_box_sum_order[3][c]) + by->m[3][c];
+        memcpy(&out->row[c].centre, &moved, sizeof moved);
+    }
+}
+
+static void oriented_box_transform(uint32_t out_va, uint32_t box_va, uint32_t matrix_va, float *scale, uint32_t row_va)
+{
+    const uint32_t extent = (uint32_t)offsetof(OrientedBox, half_extent);
+    const OrientedBox *box = GUEST(const OrientedBox, box_va);
+    const BoxMatrix *by = GUEST(const BoxMatrix, matrix_va);
+    OrientedBox *out = GUEST(OrientedBox, out_va);
+    uint32_t scale_bits;
+    float inverse;
+
+    memcpy(GUEST(float, row_va), by->m[0], 3 * sizeof(float));
+    guest_thiscall(VEC3_LENGTH_OP_VA, row_va, 0, NULL);
+    *scale = (float)guest_pop_st0();         /* the original keeps it in its own argument */
+    inverse = *GUEST(const float, GAME_FLOAT_1_VA) / *scale;
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            out->row[r].rotation[c] = box_sum(box->row[r].rotation, by, c, k_box_sum_order[r][c]) * inverse;
+    memcpy(&scale_bits, scale, sizeof scale_bits);
+    oriented_box_move_centre(out, box, by);
+    guest_call(VEC3_SCALE_OP_VA, out_va + extent, box_va + extent, 1, &scale_bits);
+}
+
+/* registers: out, box; one stack argument, the matrix. The copied row is the original's local,
+ * three saved registers above its stack. */
+void geometry_glue_oriented_box_transform(void)
+{
+    const uint32_t entry = g_esp, row = entry - 12u, matrix = guest_arg(0);
+    g_esp = row - 12u;
+    oriented_box_transform(g_ecx, g_edx, matrix, GUEST(float, entry + 4u), row);
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* 0x0011CDD0: place every item of a list at a point: the holder keeps the point
  * (a float4: position and scale) at +0x0C, and walks its list (head +0x1C, the
  * walk's cursor kept at +0x20 as the original does, re-read after each item, so an
@@ -3383,4 +3452,281 @@ int geometry_writes_placement_group_move(GuestRange *out, int max)
     for (int32_t i = 0; i < g->holder_count && n >= 0; i++)
         n = placement_holder_ranges(out, max, n, GUEST(const uint32_t, g->holders)[i]);
     return n;
+}
+
+/* 0x000ADEF0 (a method of the vtable at 0x002304A8): something passes by: push every stalk of
+ * the patch that is within 1 of a point half a unit above it. Returns the number of stalks. */
+#define STALK_PUSH_FROM_VA 0x000AD970u   /* thiscall (point, radius) */
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    uint32_t stalks[24];         /* +0x30  Stalk * */
+    int32_t  count;              /* +0x90 */
+} StalkPatch;
+_Static_assert(offsetof(StalkPatch, count) == 0x90, "StalkPatch layout");
+
+static int32_t stalks_push_from(const StalkPatch *patch, const float at[3], uint32_t point_va)
+{
+    const uint32_t arguments[2] = { point_va, angle_bits(1.0f) };
+    float *point = GUEST(float, point_va);
+
+    point[0] = at[0];
+    point[1] = at[1];
+    point[2] = (float)x87_add(at[2], *GUEST(const float, GAME_FLOAT_HALF_VA));
+    for (int32_t i = 0; i < patch->count; i++)
+        guest_thiscall(STALK_PUSH_FROM_VA, patch->stalks[i], 2, arguments);
+    return patch->count;
+}
+
+/* thiscall (point, two unused); the raised point is a local just under the return address */
+void geometry_glue_stalks_push_from(void)
+{
+    const uint32_t entry = g_esp, at = guest_arg(0), point = entry - 3u * (uint32_t)sizeof(float);
+    g_esp = point - 12u;
+    g_eax = (uint32_t)stalks_push_from(GUEST(const StalkPatch, g_ecx), GUEST(const float, at), point);
+    g_esp = entry;
+    guest_return(12);
+}
+
+int geometry_writes_stalks_push_from(GuestRange *out, int max)
+{
+    const StalkPatch *patch = GUEST(const StalkPatch, g_ecx);
+    int n = 0;
+    for (int32_t i = 0; i < patch->count && n >= 0; i++) {
+        n = add_write_range(out, max, n, patch->stalks[i] + (uint32_t)offsetof(Stalk, velocity), 2u * sizeof(float));
+        n = add_write_range(out, max, n, patch->stalks[i] + (uint32_t)offsetof(Stalk, direction), 3u * sizeof(float));
+    }
+    return n;
+}
+
+/* ---- a swarm of insects ----
+ * Up to a few at a time, flying round the place their swarm hovers at; each does one thing until
+ * its timer runs out. Drawn by 0x000AB6E0 as two flapping quads; "insect" is a guess from that. */
+enum {
+    INSECT_WANDERS = 0,          /* to random points about the swarm's place */
+    INSECT_FOLLOWS = 1,          /* another insect that wanders */
+    INSECT_CIRCLES = 2,          /* what the swarm is drawn to */
+    INSECT_COMES   = 3,          /* at the eye the effects are drawn for */
+    INSECT_LANDS   = 4,          /* there: it stays on it */
+};
+typedef struct {
+    float    position[3];        /* +0x00 */
+    float    heading[3];         /* +0x0C  unit length */
+    float    target[3];          /* +0x18 */
+    float    timer;              /* +0x24  seconds until it picks something else to do */
+    float    speed;              /* +0x28  up to 1; 0 again at every new target */
+    uint8_t  unknown_0x2C[0x0C];
+    float    grown;              /* +0x38  0 to 1, for its first two seconds */
+    uint32_t followed;           /* +0x3C  Insect *, or 0 */
+    uint32_t state;              /* +0x40  INSECT_... */
+} Insect;
+_Static_assert(offsetof(Insect, timer) == 0x24, "Insect layout");
+_Static_assert(offsetof(Insect, grown) == 0x38, "Insect layout");
+_Static_assert(sizeof(Insect) == 0x44, "Insect layout");
+
+typedef struct {
+    uint32_t unknown_0x00;
+    float    place[3];           /* +0x04  the middle of the swarm (with a spread after it) */
+    uint8_t  unknown_0x10[0x34];
+    float    lure[3];            /* +0x44 */
+    uint8_t  leave_the_eye;      /* +0x50  not 0: none may come at the eye */
+} Swarm;
+_Static_assert(offsetof(Swarm, lure) == 0x44, "Swarm layout");
+_Static_assert(offsetof(Swarm, leave_the_eye) == 0x50, "Swarm layout");
+
+#define EFFECTS_VIEW_PTR_VA     0x00270900u
+typedef struct { uint8_t unknown_0x00[0x2C]; float eye[3]; } EffectsEye;            /* +0x2C */
+_Static_assert(offsetof(EffectsEye, eye) == 0x2C, "EffectsEye layout");
+
+#define INSECT_RNG_VA           0x00278A58u
+#define INSECT_RNG_UNIT_VA      0x000D42C0u   /* thiscall; 0 to 1 on the x87 */
+#define INSECT_RNG_BELOW_VA     0x000D4290u   /* thiscall (bound) */
+#define INSECT_NEW_TARGET_VA    0x000AB910u   /* thiscall (swarm): a random target, speed 0 */
+#define INSECT_PICK_OTHER_VA    0x000AB690u   /* thiscall on the swarm (this one) */
+#define INSECT_LERP_VA          0x000B0D20u   /* (a, b, t), on the x87 */
+#define INSECT_LERP3_VA         0x000B0D40u   /* registers: out, a; (b, t); returns out */
+#define INSECT_UNIT2_VA         0x000D4FD0u   /* ecx = v, x and y, in place */
+#define INSECT_WANDER_SHARE_VA  0x00226300u   /* 0.6 */
+#define INSECT_LURE_SQ_VA       0x00230400u   /* 49: 7 units */
+#define INSECT_LANDED_SQ_VA     0x002303FCu   /* 0.0025 */
+#define INSECT_NEAR_SQ_VA       0x00228ED8u   /* 0.25, also the speed it circles at */
+#define INSECT_CIRCLE_VA        0x002289F8u   /* 6 */
+#define INSECT_STEP_VA          0x002262F8u   /* 0.1 */
+#define INSECT_SHAKE_VA         0x0024AEFCu   /* 0.05, in writable data */
+#define INSECT_SHAKE_UP_VA      0x0024AEF8u   /* 0.1, the same */
+#define INSECT_TURN             0.01f
+#define INSECT_CLIMB            0.001f
+
+/* the original's locals, at its own addresses */
+typedef struct { uint8_t unknown_0x00[0x10]; float scratch[3]; float gap[3]; } InsectFrame;
+_Static_assert(sizeof(InsectFrame) == 0x28, "InsectFrame layout");
+#define INSECT_SCRATCH(frame_va) ((frame_va) + (uint32_t)offsetof(InsectFrame, scratch))
+#define INSECT_GAP(frame_va)     ((frame_va) + (uint32_t)offsetof(InsectFrame, gap))
+
+static float insect_tuning(uint32_t va) { return *GUEST(const float, va); }
+static double insect_random(void) { return geometry_call_st0(INSECT_RNG_UNIT_VA, INSECT_RNG_VA, 0, NULL); }
+
+/* a - b in the scratch vector at `out`, and its length squared */
+static double insect_gap_sq(uint32_t out, const float a[3], uint32_t b_va)
+{
+    memcpy(GUEST(float, out), a, 3u * sizeof(float));
+    guest_call(STALK_SUB_VA, out, out, 1, &b_va);
+    return geometry_call_st0(STALK_LENGTH_SQ_VA, out, 0, NULL);
+}
+
+/* What to do next: wander, six times in ten; else any of the four, or only the first two while
+ * what the swarm is drawn to is 7 or more from its place. */
+static uint32_t insect_choose(uint32_t swarm_va, uint32_t frame_va)
+{
+    const Swarm *swarm = GUEST(const Swarm, swarm_va);
+    uint32_t choices;
+
+    if (insect_random() < insect_tuning(INSECT_WANDER_SHARE_VA))
+        return INSECT_WANDERS;
+    choices = insect_gap_sq(INSECT_SCRATCH(frame_va), swarm->place, swarm_va + (uint32_t)offsetof(Swarm, lure))
+        < insect_tuning(INSECT_LURE_SQ_VA) ? 4 : 2;
+    return guest_thiscall(INSECT_RNG_BELOW_VA, INSECT_RNG_VA, 1, &choices);
+}
+
+/* Start on it, for a random time: 3 to 4 seconds wandering, 5 to 7 following or circling, 6 to 8
+ * coming. With nobody to follow it wanders, but keeps the timer that ran out (kept): it chooses
+ * again next frame. */
+static void insect_begin(uint32_t insect_va, uint32_t swarm_va, uint32_t frame_va)
+{
+    Insect *insect = GUEST(Insect, insect_va);
+    double unit;
+
+    insect->state = insect_choose(swarm_va, frame_va);
+    insect->speed = 0.0f;
+    if (insect->state == INSECT_WANDERS) {
+        guest_thiscall(INSECT_NEW_TARGET_VA, insect_va, 1, &swarm_va);
+        insect->timer = (float)x87_add(insect_random(), 3.0);
+        return;
+    }
+    if (insect->state == INSECT_FOLLOWS) {
+        insect->followed = guest_thiscall(INSECT_PICK_OTHER_VA, swarm_va, 1, &insect_va);
+        if (!insect->followed || GUEST(const Insect, insect->followed)->state != INSECT_WANDERS) {
+            insect->state = INSECT_WANDERS;
+            return;
+        }
+    }
+    if (insect->state > INSECT_COMES)
+        return;
+    unit = insect_random();
+    insect->timer = (float)x87_add(x87_add(unit, unit), insect->state == INSECT_COMES ? 6.0 : 5.0);
+}
+
+/* A wandering insect that gets there takes a new target. One that comes at the eye goes on doing
+ * so within 7 of it and while the swarm allows it. */
+static void insect_reconsider(uint32_t insect_va, uint32_t swarm_va, float gap_sq)
+{
+    Insect *insect = GUEST(Insect, insect_va);
+
+    if (insect->state == INSECT_WANDERS && gap_sq < insect_tuning(INSECT_NEAR_SQ_VA))
+        guest_thiscall(INSECT_NEW_TARGET_VA, insect_va, 1, &swarm_va);
+    if (insect->state != INSECT_COMES && insect->state != INSECT_LANDS)
+        return;
+    if (!GUEST(const Swarm, swarm_va)->leave_the_eye && !(gap_sq > insect_tuning(INSECT_LURE_SQ_VA))) {
+        memcpy(insect->target, GUEST(const EffectsEye, GUEST_U32(EFFECTS_VIEW_PTR_VA))->eye, sizeof insect->target);
+    } else {
+        insect->state = INSECT_WANDERS;
+        insect->timer = 2.0f;
+        guest_thiscall(INSECT_NEW_TARGET_VA, insect_va, 1, &swarm_va);
+    }
+}
+
+/* Where the followed insect is, or for a circling one, 6 to the side of the lure as seen from the
+ * insect, at a quarter of the speed: (dx, dy) being the unit vector towards it,
+ *     target = lure + (dy, -dx) x 6 */
+static void insect_aim(Insect *insect, const Swarm *swarm, uint32_t frame_va)
+{
+    const uint32_t towards_va = INSECT_SCRATCH(frame_va);
+    const float radius = insect_tuning(INSECT_CIRCLE_VA), most = insect_tuning(INSECT_NEAR_SQ_VA);
+    float *towards = GUEST(float, towards_va);
+
+    if (insect->state == INSECT_FOLLOWS)
+        memcpy(insect->target, GUEST(const Insect, insect->followed)->position, sizeof insect->target);
+    if (insect->state != INSECT_CIRCLES)
+        return;
+    memcpy(insect->target, swarm->lure, sizeof insect->target);
+    towards[0] = (float)x87_sub(insect->target[0], insect->position[0]);
+    towards[1] = (float)x87_sub(insect->target[1], insect->position[1]);
+    guest_thiscall(INSECT_UNIT2_VA, towards_va, 0, NULL);
+    insect->target[0] = (float)x87_add(x87_mul(towards[1], radius), insect->target[0]);
+    insect->target[1] = (float)x87_sub(insect->target[1], x87_mul(towards[0], radius));
+    if (insect->speed > most)
+        insect->speed = most;
+}
+
+/* A step of speed x 0.1 of the way to the target (whatever the frame's length: kept), then a
+ * random shake, unless it is coming and nearly there. The heading turns slowly after it. */
+static void insect_move(uint32_t insect_va, uint32_t frame_va, float gap_sq)
+{
+    Insect *insect = GUEST(Insect, insect_va);
+    const uint32_t step[2] = { insect_va + (uint32_t)offsetof(Insect, target),
+                               angle_bits((float)x87_mul(insect->speed, insect_tuning(INSECT_STEP_VA))) };
+    const uint32_t moved = guest_call(INSECT_LERP3_VA, INSECT_SCRATCH(frame_va), insect_va, 2, step);
+
+    memcpy(insect->position, GUEST(const float, moved), sizeof insect->position);
+    if (insect->state != INSECT_COMES || gap_sq > insect_tuning(INSECT_NEAR_SQ_VA))
+        for (int i = 0; i < 3; i++) {
+            const double shake = x87_sub(insect_random(), insect_tuning(GAME_FLOAT_HALF_VA));
+            insect->position[i] = (float)x87_add(
+                x87_mul(shake, insect_tuning(i == 2 ? INSECT_SHAKE_UP_VA : INSECT_SHAKE_VA)), insect->position[i]);
+        }
+    for (int i = 0; i < 2; i++) {
+        const uint32_t turn[3] = { angle_bits(insect->heading[i]),
+                                   angle_bits((float)x87_sub(insect->target[i], insect->position[i])),
+                                   angle_bits(INSECT_TURN) };
+        insect->heading[i] = (float)geometry_call_st0(INSECT_LERP_VA, 0, 3, turn);
+    }
+    insect->heading[2] = INSECT_CLIMB;
+    guest_thiscall(STALK_UNIT_VA, insect_va + (uint32_t)offsetof(Insect, heading), 0, NULL);
+}
+
+/* 0x000ABA40: one frame of an insect. An insect that has landed just stays at its target, which
+ * is the eye; the place it comes to is a single point, so with two eyes it has to be one that
+ * both agree on. */
+static void insect_update(uint32_t insect_va, float *step_slot, uint32_t swarm_va, uint32_t frame_va)
+{
+    Insect *insect = GUEST(Insect, insect_va);
+    const float step = *step_slot, one = insect_tuning(GAME_FLOAT_1_VA);
+    const double grown = x87_add(x87_mul(step, insect_tuning(GAME_FLOAT_HALF_VA)), insect->grown);
+    double left, speed;
+    float gap_sq;
+
+    insect->grown = grown > one ? one : (float)grown;
+    speed = x87_add(step, insect->speed);
+    insect->speed = speed > one ? one : (float)speed;
+    left = x87_sub(insect->timer, step);
+    insect->timer = (float)left;
+    if (left < 0.0)
+        insect_begin(insect_va, swarm_va, frame_va);
+
+    gap_sq = (float)insect_gap_sq(INSECT_GAP(frame_va), insect->position, insect_va + (uint32_t)offsetof(Insect, target));
+    *step_slot = gap_sq;                     /* the original keeps it in its own argument */
+    insect_reconsider(insect_va, swarm_va, gap_sq);
+    if (insect->state == INSECT_COMES && gap_sq < insect_tuning(INSECT_LANDED_SQ_VA))
+        insect->state = INSECT_LANDS;
+    insect_aim(insect, GUEST(const Swarm, swarm_va), frame_va);
+    if (insect->state == INSECT_LANDS)
+        memcpy(insect->position, insect->target, sizeof insect->position);
+    else
+        insect_move(insect_va, frame_va, gap_sq);
+}
+
+/* thiscall (step in seconds, swarm); no result */
+void geometry_glue_insect_update(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(InsectFrame), swarm = guest_arg(1);
+    g_esp = frame;
+    insect_update(g_ecx, GUEST(float, entry + 4u), swarm, frame);
+    g_esp = entry;
+    guest_return(8);
+}
+
+int geometry_writes_insect_update(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(Insect));
+    n = add_write_range(out, max, n, INSECT_RNG_VA, sizeof(uint32_t));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
 }

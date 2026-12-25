@@ -116,6 +116,208 @@ int view_writes_frustum_sphere_test(GuestRange *out, int max)
     return add_write_range(out, max, n, guest_arg(3), 4);
 }
 
+/* ------------------------------------------------- is a box in view? */
+
+#define VEC3_LENGTH_OF_VA     0x000D4E40u   /* registers: v; result on the x87 */
+#define VEC3_SCALE_TO_VA      0x000D4A10u   /* registers: out, v; (float) */
+#define VEC3_ADD_TO_VA        0x000D47B0u   /* registers: out, v: out += v */
+#define VEC3_SUB_TO_VA        0x000D4820u   /* registers: out, a; (b): out = a - b */
+#define BOX_TO_VIEW_VA        0x000D7490u   /* thiscall (out, matrix) */
+
+/* A box in view space: which way each of its edges runs, half its length along each, and its
+ * centre, kept one coordinate beside each edge (x with the first, y with the second ...). */
+typedef struct { ViewVec3 along; float centre; } BoxEdge;
+typedef struct { BoxEdge edges[3]; float half[3]; } ViewBox;
+_Static_assert(sizeof(ViewBox) == 0x3C, "ViewBox layout");
+
+/* the original's locals, at its own addresses */
+typedef struct {
+    uint8_t  unknown_0x000[0x14];
+    ViewVec3 normal;             /* +0x014 */
+    float    far_x, far_y, far_z;    /* +0x020  a corner of the far rectangle */
+    ViewVec3 to_far;             /* +0x02C */
+    ViewVec3 face;               /* +0x038 */
+    ViewVec3 row;                /* +0x044 */
+    uint8_t  unknown_0x050[0x0C];
+    ViewBox  box;                /* +0x05C */
+    uint8_t  unknown_0x098[0x0C];
+    ViewVec3 far_middle;         /* +0x0A4 */
+    ViewVec3 centre;             /* +0x0B0 */
+    uint8_t  unknown_0x0BC[0x50];
+    float    distances[4];       /* +0x10C */
+} BoxTestFrame;
+_Static_assert(offsetof(BoxTestFrame, box) == 0x05C, "BoxTestFrame layout");
+_Static_assert(offsetof(BoxTestFrame, far_middle) == 0x0A4, "BoxTestFrame layout");
+_Static_assert(offsetof(BoxTestFrame, distances) == 0x10C, "BoxTestFrame layout");
+_Static_assert(sizeof(BoxTestFrame) == 0x11C, "BoxTestFrame layout");
+
+static uint32_t view_float_bits(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    return bits;
+}
+
+static float view_abs(float v) { return v >= 0.0f ? v : 0.0f - v; }
+
+/* One coordinate c of the centre in view space: ((m1c y + m2c z) + x m0c) + m3c, on the x87. */
+static float sphere_centre_across(const Sphere *s, const ViewMat4 *m, int column)
+{
+    const double yz = x87_add(x87_mul(m->m[1][column], s->y), x87_mul(m->m[2][column], s->z));
+    return (float)x87_add(x87_add(yz, x87_mul(s->x, m->m[0][column])), m->m[3][column]);
+}
+
+/* The object's bounding sphere against the frustum: false when it is wholly outside, else
+ * `flags` says whether it crosses the near distance, and a side plane or the far distance. */
+static bool box_sphere_test(uint32_t view_va, const Sphere *sphere, const ViewMat4 *m, uint32_t *flags,
+                            uint32_t frame_va)
+{
+    static const uint32_t rows[2] = { offsetof(ViewFrustum, planes_y), offsetof(ViewFrustum, planes_z) };
+    const uint32_t distances_va = frame_va + (uint32_t)offsetof(BoxTestFrame, distances);
+    const ViewFrustum *v = GUEST(const ViewFrustum, view_va);
+    BoxTestFrame *f = GUEST(BoxTestFrame, frame_va);
+    float z, radius, to_near, to_far;
+    uint32_t centre[3];
+
+    f->row = (ViewVec3){ m->m[0][0], m->m[0][1], m->m[0][2] };
+    guest_thiscall(VEC3_LENGTH_OF_VA, frame_va + (uint32_t)offsetof(BoxTestFrame, row), 0, NULL);
+    z = ((m->m[1][2] * sphere->y + m->m[2][2] * sphere->z) + sphere->x * m->m[0][2]) + m->m[3][2];
+    radius = sphere->radius * (float)guest_pop_st0();
+    to_near = v->near_z - z;
+    to_far = v->far_z - z;
+    if (to_near > radius || 0.0f - radius > to_far)
+        return false;
+
+    centre[0] = view_float_bits(sphere_centre_across(sphere, m, 0));
+    centre[1] = view_float_bits(sphere_centre_across(sphere, m, 1));
+    centre[2] = view_float_bits(z);
+    guest_call(VEC4_SCALE_VA, distances_va, view_va + (uint32_t)offsetof(ViewFrustum, planes_x), 1, &centre[0]);
+    guest_call(VEC4_ADD_SCALED_VA, distances_va, view_va + rows[0], 1, &centre[1]);
+    guest_call(VEC4_ADD_SCALED_VA, distances_va, view_va + rows[1], 1, &centre[2]);
+    for (int i = 0; i < 4; i++)
+        if (0.0f - radius > f->distances[i])
+            return false;
+    *flags = 0;
+    for (int i = 0; i < 4; i++)
+        if (radius > f->distances[i])
+            *flags = SPHERE_PARTLY_OUT;
+    if (to_near > 0.0f - radius)
+        *flags |= SPHERE_CROSSES_NEAR;
+    if (radius > to_far)
+        *flags |= SPHERE_PARTLY_OUT;
+    return true;
+}
+
+/* How far a box reaches from its centre along a direction, from the three edges' (absolute)
+ * lengths along it. */
+static float box_reach(const ViewBox *box, const float along[3])
+{
+    return (view_abs(along[2]) * box->half[2] + view_abs(along[1]) * box->half[1]) + view_abs(along[0]) * box->half[0];
+}
+
+/* Whether a box is wholly on the outside of a side plane whose normal has a depth part and one
+ * other part, for axis 0 (left and right) or 1 (top and bottom). */
+static bool box_outside_plane(const ViewBox *box, int axis, float across, float depth)
+{
+    const float centre = across * box->edges[axis].centre + depth * box->edges[2].centre;
+    float along[3];
+    for (int i = 0; i < 3; i++) {
+        const ViewVec3 *edge = &box->edges[i].along;
+        along[i] = across * (axis == 0 ? edge->x : edge->y) + depth * edge->z;
+    }
+    return centre > box_reach(box, along);
+}
+
+/* The frustum is the same on both sides, so two of its planes give all four. The nearest depth
+ * asked for is the eye's, not the near distance (kept). */
+static bool box_outside_planes(const ViewBox *box, const ViewFrustum *v)
+{
+    const float x = 0.0f - v->planes_x[0], x_depth = 0.0f - v->planes_z[0];
+    const float y = 0.0f - v->planes_y[1], y_depth = 0.0f - v->planes_z[1];
+    const float depths[3] = { box->edges[0].along.z, box->edges[1].along.z, box->edges[2].along.z };
+    const float reach = box_reach(box, depths), centre = box->edges[2].centre;
+
+    return box_outside_plane(box, 1, y, y_depth) || box_outside_plane(box, 0, x, x_depth)
+        || box_outside_plane(box, 1, 0.0f - y, y_depth) || box_outside_plane(box, 0, 0.0f - x, x_depth)
+        || 0.0f - reach > centre || centre > reach + v->far_z;
+}
+
+/* Whether the whole frustum is in front of one face of the box, whose outward normal is n:
+ *   n . (far_middle - middle of the face) > max(|n.x| far_x + |n.y| far_y, max(n.z, 0) far_z)
+ * the right side being how far the far corners, or the eye, reach back from far_middle. */
+static bool frustum_beyond_face(uint32_t frame_va, ViewVec3 n, float half)
+{
+    const uint32_t face_va = frame_va + (uint32_t)offsetof(BoxTestFrame, face);
+    const uint32_t to_far_va = frame_va + (uint32_t)offsetof(BoxTestFrame, to_far);
+    const uint32_t half_bits = view_float_bits(half);
+    BoxTestFrame *f = GUEST(BoxTestFrame, frame_va);
+    float corner, eye;
+
+    f->normal = n;
+    guest_call(VEC3_SCALE_TO_VA, face_va, frame_va + (uint32_t)offsetof(BoxTestFrame, normal), 1, &half_bits);
+    guest_call(VEC3_ADD_TO_VA, face_va, frame_va + (uint32_t)offsetof(BoxTestFrame, centre), 0, NULL);
+    corner = view_abs(n.y) * f->far_y + view_abs(n.x) * f->far_x;
+    eye = f->far_z * (0.0f > n.z ? 0.0f : n.z);
+    guest_call(VEC3_SUB_TO_VA, to_far_va, frame_va + (uint32_t)offsetof(BoxTestFrame, far_middle), 1, &face_va);
+    return (f->to_far.z * n.z + f->to_far.y * n.y) + f->to_far.x * n.x > (eye > corner ? eye : corner);
+}
+
+static bool frustum_beyond_box(uint32_t frame_va, const ViewFrustum *v)
+{
+    BoxTestFrame *f = GUEST(BoxTestFrame, frame_va);
+    const ViewBox box = f->box;
+
+    f->centre = (ViewVec3){ box.edges[0].centre, box.edges[1].centre, box.edges[2].centre };
+    f->far_middle = (ViewVec3){ 0.0f, 0.0f, v->far_z };
+    f->far_x = ((0.0f - v->planes_z[0]) * v->far_z) / (0.0f - v->planes_x[0]);
+    f->far_y = ((0.0f - v->planes_z[1]) * v->far_z) / (0.0f - v->planes_y[1]);
+    f->far_z = v->far_z;
+    for (int i = 0; i < 3; i++) {
+        const ViewVec3 n = box.edges[i].along;
+        if (frustum_beyond_face(frame_va, n, box.half[i])
+            || frustum_beyond_face(frame_va, (ViewVec3){ 0.0f - n.x, 0.0f - n.y, 0.0f - n.z }, box.half[i]))
+            return true;
+    }
+    return false;
+}
+
+/* 0x000DF0E0: is a drawn thing in view? Its bounding sphere is tried first; only when that
+ * straddles the edge of the picture is its oriented box tried against the frustum, by looking
+ * for a plane between the two: the frustum's sides, then the box's faces. `flags` is left alone
+ * when the sphere alone says no. The frustum has to be symmetrical left to right and top to
+ * bottom: a view with an off-centre projection would be cut wrongly. */
+static bool frustum_box_test(uint32_t view_va, uint32_t box_va, uint32_t sphere_va, uint32_t matrix_va,
+                             uint32_t *flags, uint32_t frame_va)
+{
+    const uint32_t arguments[2] = { frame_va + (uint32_t)offsetof(BoxTestFrame, box), matrix_va };
+    const ViewFrustum *v = GUEST(const ViewFrustum, view_va);
+
+    if (!box_sphere_test(view_va, GUEST(const Sphere, sphere_va), GUEST(const ViewMat4, matrix_va), flags, frame_va))
+        return false;
+    if (*flags == 0)
+        return true;
+    guest_thiscall(BOX_TO_VIEW_VA, box_va, 2, arguments);
+    return !box_outside_planes(&GUEST(const BoxTestFrame, frame_va)->box, v) && !frustum_beyond_box(frame_va, v);
+}
+
+/* thiscall (box, sphere, matrix, flags out); al. */
+void view_glue_frustum_box_test(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(BoxTestFrame);
+    const uint32_t box = guest_arg(0), sphere = guest_arg(1), matrix = guest_arg(2), flags = guest_arg(3);
+    bool in_view;
+    g_esp = frame;
+    in_view = frustum_box_test(g_ecx, box, sphere, matrix, GUEST(uint32_t, flags), frame);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (in_view ? 1u : 0u);
+    guest_return(16);
+}
+
+int view_writes_frustum_box_test(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(3), sizeof(uint32_t));
+}
+
 /* 0x001A7480: append one 0x18-byte record, kind 0x11801, to a draw list.
  * The record holds the list's previous head, two values taken from a pair
  * (`pair`), and two caller values. The list's head is pointed at the new
@@ -1008,4 +1210,343 @@ int view_writes_window_view_end(GuestRange *out, int max)
         n = add_write_range(out, max, n, queue->entries + queue->entry_count * DRAW_ENTRY_SIZE, DRAW_ENTRY_SIZE);
     return add_write_range(out, max, n, camera + (uint32_t)offsetof(SharedCamera, projection),
                            3u * sizeof(ViewMat4));
+}
+
+/* ------------------------------------------- the draw order of a nested model */
+
+#define NESTED_ORDER_SCALE_VA   0x00226304u   /* 1.5f */
+#define NESTED_ORDER_MIN_VA     0x00235024u   /* -64.0f */
+#define NESTED_ORDER_MAX_VA     0x00234D34u   /* 64.0f */
+
+/* The item being drawn, as this step uses it. */
+typedef struct {
+    uint8_t  unread_0x00[0x84];
+    uint32_t state;              /* +0x84: NestedState *, the level being drawn */
+    uint8_t  unread_0x88[0x6C];
+    float    order;              /* +0xF4: moves the item in the depth order */
+} NestedDrawItem;
+typedef struct {
+    uint8_t  unread_0x00[0x40];
+    uint32_t inner;              /* +0x40: NestedState * of what it contains */
+    uint8_t  unread_0x44[0x1C];
+    float    distance;           /* +0x60: from the camera */
+} NestedState;
+typedef struct { uint8_t unread_0x00[0x84]; float half_size[3]; } NestedExtents;   /* +0x84 */
+typedef struct {
+    uint8_t  unread_0x00[0x14];
+    uint32_t extents;            /* +0x14: NestedExtents * */
+    uint8_t  unread_0x18[0x34];
+    uint32_t inner;              /* +0x4C: the drawable it contains */
+} NestedDrawable;
+typedef struct { uint8_t unread_0x00[0x14]; uint32_t draw; } DrawableVtable;       /* +0x14: (item) */
+_Static_assert(offsetof(NestedDrawItem, state) == 0x84, "NestedDrawItem layout");
+_Static_assert(offsetof(NestedDrawItem, order) == 0xF4, "NestedDrawItem layout");
+_Static_assert(offsetof(NestedState, inner) == 0x40, "NestedState layout");
+_Static_assert(offsetof(NestedState, distance) == 0x60, "NestedState layout");
+_Static_assert(offsetof(NestedDrawable, inner) == 0x4C, "NestedDrawable layout");
+
+/* 0x000F70D0: draw what a drawable contains, from the contained state. The item's order comes
+ * from the container's distance and its largest half size r, all in single precision:
+ *   order = (0 - distance - r - r) / z * 1.5, held within -64 .. 64 (a NaN gives -64)
+ * where z is the height part of the sun's direction (kept: a lens has its far distance at the
+ * same offset, +0x30, which is probably what was meant). */
+static void nested_draw(const NestedDrawable *self, uint32_t item_va)
+{
+    NestedDrawItem *item = GUEST(NestedDrawItem, item_va);
+    const NestedState *state = GUEST(const NestedState, item->state);
+    const float lowest = *GUEST(const float, NESTED_ORDER_MIN_VA);
+    const float highest = *GUEST(const float, NESTED_ORDER_MAX_VA);
+
+    item->state = state->inner;
+    const float *half = GUEST(const NestedExtents, self->extents)->half_size;
+    float r = half[2] > half[1] ? half[2] : half[1];
+    r = r > half[0] ? r : half[0];
+    const SunLight *sun = GUEST(const SunLight, GUEST(const SharedCamera, shared_camera_va())->sun);
+    float order = ((0.0f - state->distance) - r) - r;
+    order = (order / sun->direction.z) * *GUEST(const float, NESTED_ORDER_SCALE_VA);
+    if (!(order > lowest))
+        order = lowest;
+    else if (order > highest)
+        order = highest;
+    item->order = order;
+    guest_thiscall(GUEST(const DrawableVtable, GUEST_U32(self->inner))->draw, self->inner, 1, &item_va);
+}
+
+/* thiscall, one argument, a tail jump whose target pops it (ret 4); no result */
+void view_glue_nested_draw(void)
+{
+    nested_draw(GUEST(const NestedDrawable, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* ------------------------------------------- a rectangle on the screen */
+
+#define SCREEN_WIDTH_VA    0x00285D50u
+#define SCREEN_HEIGHT_VA   0x00285D54u
+#define SCREEN_QUAD_CORNERS 4u
+
+/* A textured rectangle in pixels, with one colour along its top edge and one along its bottom. */
+typedef struct {
+    float x, y, width, height;   /* +0x00 */
+    float u_left, v_top, u_right, v_bottom;   /* +0x10 */
+    float top[3];                /* +0x20 */
+    float bottom[3];             /* +0x2C */
+    float alpha;                 /* +0x38 */
+} GradientRect;
+typedef struct { float x, y, u, v, colour[3], alpha; } ScreenCorner;
+typedef struct { uint8_t unread_0x00[0x34]; uint32_t draw_corners; } CameraDrawVtable;   /* +0x34: (corners, count, material) */
+_Static_assert(offsetof(GradientRect, alpha) == 0x38, "GradientRect layout");
+_Static_assert(sizeof(ScreenCorner) == 0x20, "ScreenCorner size");
+
+/* 0x000F89A0: draw a rectangle unless it lies wholly off the screen (a NaN in the test counts
+ * as off). `corners_va` is room for the four corners: top left, top right, bottom left, bottom
+ * right. */
+static void screen_rect_draw(const GradientRect *rect, uint32_t material, uint32_t corners_va)
+{
+    const float screen_width = *GUEST(const float, SCREEN_WIDTH_VA);
+    const float screen_height = *GUEST(const float, SCREEN_HEIGHT_VA);
+    ScreenCorner *corner = GUEST(ScreenCorner, corners_va);
+
+    if (!(rect->x + rect->width >= 0.0f) || !(screen_width > rect->x)
+        || !(rect->height + rect->y >= 0.0f) || !(screen_height > rect->y))
+        return;
+    for (unsigned i = 0; i < SCREEN_QUAD_CORNERS; i++) {
+        const bool right = i & 1u, low = i & 2u;
+        corner[i].x = right ? rect->x + rect->width : rect->x;
+        corner[i].y = low ? rect->height + rect->y : rect->y;
+        corner[i].u = right ? rect->u_right : rect->u_left;
+        corner[i].v = low ? rect->v_bottom : rect->v_top;
+        memcpy(corner[i].colour, low ? rect->bottom : rect->top, sizeof corner[i].colour);
+        corner[i].alpha = rect->alpha;
+    }
+    const uint32_t camera = shared_camera_va();
+    const uint32_t arguments[3] = { corners_va, SCREEN_QUAD_CORNERS, material };
+    guest_thiscall(GUEST(const CameraDrawVtable, GUEST_U32(camera))->draw_corners, camera, 3, arguments);
+}
+
+/* two arguments (ecx is not read), ret 8; the frame is the four corners; no result */
+void view_glue_screen_rect_draw(void)
+{
+    const uint32_t entry = g_esp, corners = entry - SCREEN_QUAD_CORNERS * (uint32_t)sizeof(ScreenCorner);
+    const uint32_t rect = guest_arg(0), material = guest_arg(1);
+    g_esp = corners;
+    screen_rect_draw(GUEST(const GradientRect, rect), material, corners);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* Both end in a drawing method, which fills the push buffer: checked with DAH_READABLE=trace,
+ * never by running them twice. */
+int view_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* ------------------------------------------- the loose quads, and an overlay */
+
+/* 0x000B0F90: draw the quads gathered in the buffer at 0x00270904 (filled by 0x000B0DD0), if
+ * there are any, with one material. */
+#define LOOSE_QUADS_VA 0x00270904u
+typedef struct { uint32_t vertices, unknown_0x04; int32_t count; } LooseQuads;          /* +0x00, +0x08 */
+typedef struct { uint8_t unread_0x00[0x30]; uint32_t draw_quads; } CameraQuadsVtable;   /* +0x30: (vertices, count, material, 0) */
+_Static_assert(offsetof(LooseQuads, count) == 0x08, "LooseQuads layout");
+_Static_assert(offsetof(CameraQuadsVtable, draw_quads) == 0x30, "CameraQuadsVtable layout");
+
+static void loose_quads_draw(uint32_t material)
+{
+    const LooseQuads *quads = GUEST(const LooseQuads, LOOSE_QUADS_VA);
+    if (quads->count <= 0)
+        return;
+    const uint32_t camera = shared_camera_va();
+    const uint32_t arguments[4] = { quads->vertices, (uint32_t)quads->count, material, 0 };
+    guest_thiscall(GUEST(const CameraQuadsVtable, GUEST_U32(camera))->draw_quads, camera, 4, arguments);
+}
+
+/* the material comes in ecx; plain ret, one saved register; no result */
+void view_glue_loose_quads_draw(void)
+{
+    const uint32_t entry = g_esp, material = g_ecx;
+    g_esp = entry - 4u;
+    loose_quads_draw(material);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0005FF00: draw an overlay while it is switched on (slot +0x18 of the vtable 0x0022A8D8;
+ * the drawing, 0x0005FBD0, is not readable yet). */
+#define OVERLAY_DRAW_VA 0x0005FBD0u   /* thiscall () */
+typedef struct { uint8_t unread_0x000[0x534]; uint8_t is_on; } Overlay;                 /* +0x534 */
+_Static_assert(offsetof(Overlay, is_on) == 0x534, "Overlay layout");
+
+static void overlay_draw_if_on(uint32_t overlay)
+{
+    if (GUEST(const Overlay, overlay)->is_on)
+        guest_thiscall(OVERLAY_DRAW_VA, overlay, 0, NULL);
+}
+
+void view_glue_overlay_draw_if_on(void)   /* thiscall, a tail jump, plain ret; no result */
+{
+    overlay_draw_if_on(g_ecx);
+    guest_return(0);
+}
+
+/* ------------------------------------------- a mark on the round map */
+
+#define ROUND_MAP_ZERO_VEC2_VA 0x00278BE4u   /* two 0.0 floats */
+#define VIEW_VEC3_SUB_VA       0x000D4820u   /* registers: out, a; (b): a - b */
+#define VIEW_VEC3_SCALE_VA     0x000D4A10u   /* registers: out, v; (s) */
+#define VIEW_TURN_VA           0x000D6830u   /* registers: out, v; (matrix): the direction only */
+#define VIEW_VEC2_LENGTH_VA    0x000D4E10u   /* register: v; the result is on the x87 stack */
+#define VIEW_VEC2_NORMALIZE_VA 0x000D4FD0u   /* thiscall (v) */
+#define VIEW_VEC2_SCALE_VA     0x000D49E0u   /* registers: out, v; (s) */
+#define MARK_PICTURE_VA        0x000FD1D0u   /* thiscall (map), (name) -> GradientRect *, or 0 */
+#define MARK_PICTURE_COPY_VA   0x000606D0u   /* thiscall (to), (from) */
+#define MARK_DRAW_VA           0x000F89A0u   /* thiscall, unread; (rect, material): screen_rect_draw */
+
+/* The map as it lies this frame. */
+typedef struct {
+    ViewMat4 turn;               /* +0x00  from the world to the map */
+    ViewVec3 centre;             /* +0x40  in the world */
+    float    screen_x, screen_y; /* +0x4C */
+    float    scale;              /* +0x54  pixels per unit of the world */
+    float    edge;               /* +0x58  the radius marks past the edge are put at */
+    float    per_radius;         /* +0x5C  1 / the radius: a distance of 1 is the edge */
+    float    fade;               /* +0x60  how fast marks fade in from the edge */
+} RoundMapFrame;
+typedef struct {
+    uint32_t name;               /* +0x00  of its picture */
+    float    reach;              /* +0x04  not drawn farther out than this; 1 is the edge */
+    uint8_t  is_current;         /* +0x08  the one the game points to: one more scale at the edge */
+} RoundMapMark;
+typedef struct { float x, y; } MapScale;
+typedef struct {
+    uint8_t  unread_0x00[0x78];
+    float    left, top;          /* +0x78 */
+    uint8_t  unread_0x80[0x40];
+    uint32_t material;           /* +0xC0 */
+    uint8_t  unread_0xC4[8];
+    float    fade_from;          /* +0xCC  marks start to fade out here */
+    MapScale edge_scale;         /* +0xD0  a mark's size when it sticks to the edge */
+    uint32_t unread_0xD8;
+    MapScale current_scale;      /* +0xDC  and once more for the current one */
+} RoundMap;
+_Static_assert(offsetof(RoundMapFrame, centre) == 0x40, "RoundMapFrame layout");
+_Static_assert(offsetof(RoundMapFrame, fade) == 0x60, "RoundMapFrame layout");
+_Static_assert(offsetof(RoundMapMark, is_current) == 0x08, "RoundMapMark layout");
+_Static_assert(offsetof(RoundMap, left) == 0x78, "RoundMap layout");
+_Static_assert(offsetof(RoundMap, material) == 0xC0, "RoundMap layout");
+_Static_assert(offsetof(RoundMap, edge_scale) == 0xD0, "RoundMap layout");
+_Static_assert(offsetof(RoundMap, current_scale) == 0xDC, "RoundMap layout");
+
+/* the original's stack: the callees are handed pointers into it */
+typedef struct {
+    ViewVec2     on_map;         /* +0x00  pixels from the map's middle */
+    ViewVec3     turned;         /* +0x08 */
+    ViewVec3     away;           /* +0x14  from the map's centre, in the world */
+    GradientRect rect;           /* +0x20 */
+} MarkFrame;
+_Static_assert(offsetof(MarkFrame, turned) == 0x08, "MarkFrame layout");
+_Static_assert(offsetof(MarkFrame, away) == 0x14, "MarkFrame layout");
+_Static_assert(offsetof(MarkFrame, rect) == 0x20, "MarkFrame layout");
+_Static_assert(sizeof(MarkFrame) == 0x5C, "MarkFrame size");
+#define MARK_AT(frame, field) ((frame) + (uint32_t)offsetof(MarkFrame, field))
+
+static uint32_t mark_float_bits(float f) { uint32_t u; memcpy(&u, &f, sizeof u); return u; }
+
+/* where on the map the position is; returns its distance from the middle, the edge being 1 */
+static float mark_place(uint32_t map_frame_va, uint32_t position, uint32_t frame)
+{
+    const RoundMapFrame *map = GUEST(const RoundMapFrame, map_frame_va);
+    MarkFrame *f = GUEST(MarkFrame, frame);
+    const uint32_t centre = map_frame_va + (uint32_t)offsetof(RoundMapFrame, centre);
+    const uint32_t scale = mark_float_bits(map->scale);
+    guest_call(VIEW_VEC3_SUB_VA, MARK_AT(frame, away), position, 1, &centre);
+    guest_call(VIEW_TURN_VA, MARK_AT(frame, turned), MARK_AT(frame, away), 1, &map_frame_va);
+    guest_call(VIEW_VEC3_SCALE_VA, MARK_AT(frame, turned), MARK_AT(frame, turned), 1, &scale);
+    f->on_map = (ViewVec2){ f->turned.x, f->turned.y };
+    guest_thiscall(VIEW_VEC2_LENGTH_VA, MARK_AT(frame, on_map), 0, NULL);
+    return (float)x87_mul(guest_pop_st0(), map->per_radius);
+}
+
+/* the mark's picture, or a plain grey one when there is none of that name */
+static void mark_picture(uint32_t map_va, uint32_t name, uint32_t rect_va)
+{
+    const ViewVec2 zero = *GUEST(const ViewVec2, ROUND_MAP_ZERO_VEC2_VA);
+    *GUEST(GradientRect, rect_va) = (GradientRect){
+        zero.x, zero.y, zero.x, zero.y, zero.x, zero.y, zero.x, zero.y,
+        { 0.5f, 0.5f, 0.5f }, { 0.5f, 0.5f, 0.5f }, 1.0f,
+    };
+    const uint32_t picture = guest_thiscall(MARK_PICTURE_VA, map_va, 1, &name);
+    if (picture)
+        guest_thiscall(MARK_PICTURE_COPY_VA, rect_va, 1, &picture);
+}
+
+static void mark_rescale(GradientRect *rect, const MapScale *scale)
+{
+    rect->width = (float)x87_mul(rect->width, scale->x);
+    rect->height = (float)x87_mul(rect->height, scale->y);
+}
+
+/* past the edge a mark has another size; near it, one that is not kept there fades */
+static void mark_adjust(const RoundMap *map, const RoundMapFrame *lies, const RoundMapMark *mark,
+                        float distance, GradientRect *rect)
+{
+    if (distance > *GUEST(const float, GAME_FLOAT_1_VA)) {
+        mark_rescale(rect, &map->edge_scale);
+        if (mark->is_current)
+            mark_rescale(rect, &map->current_scale);
+    } else if (mark->reach <= *GUEST(const float, GAME_FLOAT_1_VA) && distance > map->fade_from) {
+        const double inside = x87_sub(*GUEST(const float, GAME_FLOAT_1_VA), distance);
+        rect->alpha = (float)x87_mul(x87_mul(inside, lies->fade), rect->alpha);
+    }
+}
+
+/* the left or top edge of a mark of this size, from the middle of the map and the mark's place on it */
+static float mark_edge(float size, float middle, float map_origin, float on_map)
+{
+    const double half = x87_mul(size, *GUEST(const float, GAME_FLOAT_HALF_VA));
+    return (float)x87_add(x87_add(x87_sub(middle, half), map_origin), on_map);
+}
+
+static void mark_draw(uint32_t map_va, uint32_t map_frame_va, uint32_t frame)
+{
+    const RoundMap *map = GUEST(const RoundMap, map_va);
+    const RoundMapFrame *lies = GUEST(const RoundMapFrame, map_frame_va);
+    MarkFrame *f = GUEST(MarkFrame, frame);
+    const uint32_t arguments[2] = { MARK_AT(frame, rect), map->material };
+    f->rect.x = mark_edge(f->rect.width, lies->screen_x, map->left, f->on_map.x);
+    f->rect.y = mark_edge(f->rect.height, lies->screen_y, map->top, f->on_map.y);
+    guest_thiscall(MARK_DRAW_VA, map_va, 2, arguments);
+}
+
+/* 0x00060890: draw one thing's mark on the round map: its place is turned and scaled to the map;
+ * out of its reach nothing is drawn, past the map's edge it is put on the edge. The distance is
+ * left in `kept`. */
+static void round_map_mark(uint32_t map_va, uint32_t map_frame_va, uint32_t position, uint32_t mark_va,
+                           float *kept, uint32_t frame)
+{
+    const RoundMapMark *mark = GUEST(const RoundMapMark, mark_va);
+    const RoundMapFrame *lies = GUEST(const RoundMapFrame, map_frame_va);
+    const uint32_t on_map = MARK_AT(frame, on_map);
+    const float distance = mark_place(map_frame_va, position, frame);
+    *kept = distance;
+    if (!(distance <= mark->reach))
+        return;
+    if (distance > *GUEST(const float, GAME_FLOAT_1_VA)) {
+        const uint32_t edge = mark_float_bits(lies->edge);
+        guest_thiscall(VIEW_VEC2_NORMALIZE_VA, on_map, 0, NULL);
+        guest_call(VIEW_VEC2_SCALE_VA, on_map, on_map, 1, &edge);
+    }
+    mark_picture(map_va, mark->name, MARK_AT(frame, rect));
+    mark_adjust(GUEST(const RoundMap, map_va), lies, mark, distance, &GUEST(MarkFrame, frame)->rect);
+    mark_draw(map_va, map_frame_va, frame);
+}
+
+/* thiscall (map as it lies, position, mark), ret 0xC; the frame and three saved registers below
+ * it; the first argument's slot is reused for the distance; no result */
+void view_glue_round_map_mark(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(MarkFrame);
+    const uint32_t map_frame = guest_arg(0), position = guest_arg(1), mark = guest_arg(2);
+    g_esp = frame - 12u;
+    round_map_mark(g_ecx, map_frame, position, mark, GUEST(float, entry + 4u), frame);
+    g_esp = entry;
+    guest_return(12);
 }

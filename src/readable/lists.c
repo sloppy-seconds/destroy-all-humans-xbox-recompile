@@ -1604,6 +1604,196 @@ void lists_glue_link_pool_release_chain(void)
     guest_return(4);
 }
 
+/* A map of square cells: the pool above with a bucket for each cell, row by row. */
+typedef struct {
+    LinkPool pool;               /* +0x00  the unknown words at +0x08 are columns and rows */
+    uint8_t  unknown_0x14[4];
+    float    cells_per_unit;     /* +0x18 */
+    float    origin_x, origin_y; /* +0x1C */
+} CellMap;
+typedef struct { uint8_t unknown_0x00[8]; int32_t columns, rows; } CellMapSize;
+_Static_assert(offsetof(CellMap, cells_per_unit) == 0x18, "CellMap layout");
+_Static_assert(offsetof(CellMap, origin_x) == 0x1C, "CellMap layout");
+_Static_assert(offsetof(CellMapSize, columns) == 0x08, "CellMapSize layout");
+
+typedef struct { float x, y, z, radius; } PlacedSphere;
+
+/* what an object keeps of its place in a map: its chain of links and the cells they cover */
+typedef struct {
+    uint16_t first;              /* +0x00  LINK_NONE when it is in no cell */
+    uint8_t  low_column, low_row;    /* +0x02 */
+    uint8_t  end_column, end_row;    /* +0x04  one past the last */
+} CellSpan;
+_Static_assert(sizeof(CellSpan) == 6, "CellSpan layout");
+
+typedef struct { int32_t low_column, low_row, end_column, end_row; } CellRect;
+
+#define LINK_POOL_RELEASE_VA 0x000F29B0u /* thiscall (head of a chain) */
+#define CELL_FLOOR_VA      0x000D41E0u
+#define CELL_CEIL_VA       0x000D41C0u
+#define CELL_TO_INTEGER_VA 0x00139AF0u   /* argument on the x87 */
+
+/* how many cells in from the map's edge a coordinate is */
+static int32_t cell_line(float cells, uint32_t rounding_va)
+{
+    uint32_t bits;
+    memcpy(&bits, &cells, sizeof bits);
+    guest_thiscall(rounding_va, 0, 1, &bits);                /* its result stays on the x87 */
+    return (int32_t)guest_thiscall(CELL_TO_INTEGER_VA, 0, 0, NULL);
+}
+
+static int32_t cell_clamp(int32_t line, int32_t most)
+{
+    const int32_t at_least_0 = line <= 0 ? 0 : line;
+    return at_least_0 > most ? most : at_least_0;
+}
+
+static CellRect cell_rect_clamp(const CellRect *r, const CellMapSize *size)
+{
+    return (CellRect){ cell_clamp(r->low_column, size->columns), cell_clamp(r->low_row, size->rows),
+                       cell_clamp(r->end_column, size->columns), cell_clamp(r->end_row, size->rows) };
+}
+
+static bool cell_span_is(const CellSpan *span, const CellRect *r)
+{
+    return span->first != LINK_NONE && span->low_column == r->low_column && span->end_column == r->end_column
+        && span->low_row == r->low_row && span->end_row == r->end_row;
+}
+
+/* a cell's bucket number: 16 bits, signed (kept) */
+static int16_t cell_bucket(const CellMapSize *size, int32_t column, int32_t row)
+{
+    return (int16_t)(uint16_t)((uint32_t)size->columns * (uint32_t)row + (uint32_t)column);
+}
+
+/* Take a free link, put the object in it and the link at the end of a cell's list. The free
+ * list is not checked for being empty (kept). Returns the link's number. */
+static uint16_t cell_link_add(LinkPool *pool, int16_t bucket, uint32_t object, uint16_t chain)
+{
+    LinkEntry *links = GUEST(LinkEntry, pool->links);
+    uint16_t *tails = GUEST(uint16_t, pool->bucket_tails);
+    const uint16_t number = pool->free_head, last = tails[bucket];
+    LinkEntry *link = &links[number];
+
+    pool->free_head = link->chain;
+    link->bucket = bucket;
+    link->chain = chain;
+    link->prev = last;
+    link->next = LINK_NONE;
+    link->unknown_0x08 = object;
+    tails[bucket] = number;
+    if (last != LINK_NONE)
+        links[last].next = number;
+    return number;
+}
+
+/* 0x000F2CE0: put an object in every cell of a map that its bounding sphere's square touches,
+ * or move it there: nothing to do when the cells are the ones it is already in. The scene's
+ * nodes and lamps are kept in two such maps, and the drawing pass looks only at the cells the
+ * camera can see (0x000F2C30).
+ *   low = floor((centre - radius - origin) x cells_per_unit),  end = ceil((centre + radius - ...)) */
+static int32_t cell_map_place(uint32_t map_va, const PlacedSphere *s, uint32_t object, uint32_t span_va)
+{
+    CellMap *map = GUEST(CellMap, map_va);
+    const CellMapSize *size = GUEST(const CellMapSize, map_va);
+    CellSpan *span = GUEST(CellSpan, span_va);
+    uint16_t chain = LINK_NONE;
+    CellRect r;
+
+    r.low_column = cell_line(((s->x - s->radius) - map->origin_x) * map->cells_per_unit, CELL_FLOOR_VA);
+    r.low_row = cell_line(((s->y - s->radius) - map->origin_y) * map->cells_per_unit, CELL_FLOOR_VA);
+    r.end_column = cell_line(((s->x + s->radius) - map->origin_x) * map->cells_per_unit, CELL_CEIL_VA);
+    r.end_row = cell_line(((s->radius + s->y) - map->origin_y) * map->cells_per_unit, CELL_CEIL_VA);
+    r = cell_rect_clamp(&r, size);
+    if (cell_span_is(span, &r))
+        return r.end_column;
+
+    guest_thiscall(LINK_POOL_RELEASE_VA, map_va, 1, &span_va);
+    for (int32_t row = r.low_row; row < r.end_row; row++)
+        for (int32_t column = r.low_column; column < r.end_column; column++)
+            chain = cell_link_add(&map->pool, cell_bucket(size, column, row), object, chain);
+    *span = (CellSpan){ chain, (uint8_t)r.low_column, (uint8_t)r.low_row, (uint8_t)r.end_column, (uint8_t)r.end_row };
+    return r.end_column;
+}
+
+/* thiscall (sphere, object, span); no result. The original keeps the end column in its first
+ * argument (kept). */
+void lists_glue_cell_map_place(void)
+{
+    const uint32_t entry = g_esp, sphere = guest_arg(0), object = guest_arg(1), span = guest_arg(2);
+    int32_t end_column;
+    g_esp = entry - 0x24u;
+    end_column = cell_map_place(g_ecx, GUEST(const PlacedSphere, sphere), object, span);
+    g_esp = entry;
+    GUEST_U32(entry + 4u) = (uint32_t)end_column;
+    guest_return(12);
+}
+
+/* the runtime's float to integer: the low half of a 64-bit answer */
+static int32_t cell_integer(double line)
+{
+    return fabs(line) < 9.0e18 ? (int32_t)(uint32_t)(uint64_t)(int64_t)line : 0;
+}
+
+/* What is written besides the span: the links of the old chain with their neighbours and
+ * buckets, then as many free links as there are new cells (the old chain's come first, the old
+ * free list after them), the cells' buckets, and the last link of each. An old last link that
+ * is itself released gives its place to its neighbour, which is already declared. */
+static int cell_map_place_ranges(GuestRange *out, int max, int n, const CellMap *map, const CellMapSize *size,
+                                 uint16_t old_chain, const CellRect *r)
+{
+    const LinkEntry *links = GUEST(const LinkEntry, map->pool.links);
+    const uint16_t *tails = GUEST(const uint16_t, map->pool.bucket_tails);
+    const uint32_t tails_va = map->pool.bucket_tails, links_va = map->pool.links, size_of_link = sizeof(LinkEntry);
+    int32_t needed = (r->end_row > r->low_row && r->end_column > r->low_column)
+        ? (r->end_row - r->low_row) * (r->end_column - r->low_column) : 0;
+
+    for (uint16_t i = old_chain; i != LINK_NONE && n >= 0; i = links[i].chain, needed--) {
+        n = add_write_range(out, max, n, links_va + i * size_of_link, size_of_link);
+        n = add_write_range(out, max, n, tails_va + (uint32_t)(links[i].bucket * 2), 2);
+        if (links[i].prev != LINK_NONE)
+            n = add_write_range(out, max, n, links_va + links[i].prev * size_of_link, size_of_link);
+        if (links[i].next != LINK_NONE)
+            n = add_write_range(out, max, n, links_va + links[i].next * size_of_link, size_of_link);
+    }
+    for (uint16_t i = map->pool.free_head; needed > 0 && n >= 0; i = links[i].chain, needed--) {
+        if (i == LINK_NONE)
+            return -1;                  /* out of links: the original writes past the pool */
+        n = add_write_range(out, max, n, links_va + i * size_of_link, size_of_link);
+    }
+    for (int32_t row = r->low_row; row < r->end_row && n >= 0; row++)
+        for (int32_t column = r->low_column; column < r->end_column && n >= 0; column++) {
+            const int16_t bucket = cell_bucket(size, column, row);
+            n = add_write_range(out, max, n, tails_va + (uint32_t)(bucket * 2), 2);
+            if (tails[bucket] != LINK_NONE)
+                n = add_write_range(out, max, n, links_va + tails[bucket] * size_of_link, size_of_link);
+        }
+    return n;
+}
+
+int lists_writes_cell_map_place(GuestRange *out, int max)
+{
+    const CellMap *map = GUEST(const CellMap, g_ecx);
+    const CellMapSize *size = GUEST(const CellMapSize, g_ecx);
+    const PlacedSphere *s = GUEST(const PlacedSphere, guest_arg(0));
+    const CellSpan *span = GUEST(const CellSpan, guest_arg(2));
+    const float scale = map->cells_per_unit;
+    CellRect r = {
+        cell_integer(floor((double)(((s->x - s->radius) - map->origin_x) * scale))),
+        cell_integer(floor((double)(((s->y - s->radius) - map->origin_y) * scale))),
+        cell_integer(ceil((double)(((s->x + s->radius) - map->origin_x) * scale))),
+        cell_integer(ceil((double)(((s->radius + s->y) - map->origin_y) * scale))),
+    };
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));      /* its first argument */
+
+    r = cell_rect_clamp(&r, size);
+    if (cell_span_is(span, &r))
+        return n;
+    n = add_write_range(out, max, n, guest_arg(2), sizeof(CellSpan));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(CellMap, pool.free_head), 2);
+    return cell_map_place_ranges(out, max, n, map, size, span->first, &r);
+}
+
 /* 0x00121CF0: sort a circular list of entries by the float at +0xB0 of each
  * entry's object, ascending (an insertion sort: the smallest of the rest is
  * moved in front of the first unsorted node). Strictly smaller wins, so ties
@@ -3630,4 +3820,115 @@ int lists_writes_set_release_links_of_kind(GuestRange *out, int max)
         member_va = m->next;
     }
     return n;
+}
+
+/* 0x000F3540: pass something on to every member of a circular list of listeners (their second
+ * method), or to none when the caller asks to skip them. The next listener is read after the
+ * call. */
+typedef struct {
+    uint32_t next;               /* +0x00  ListenerNode *; the list itself ends the walk */
+    uint32_t unknown_0x04;
+    uint32_t listener;           /* +0x08 */
+} ListenerNode;
+typedef struct { uint32_t unknown_0x00, tell; } ListenerClass;                     /* +0x04 */
+_Static_assert(offsetof(ListenerNode, listener) == 0x08, "ListenerNode layout");
+
+static void listeners_tell(uint32_t list_va, uint32_t what, bool skip)
+{
+    if (skip)
+        return;
+    for (uint32_t at = GUEST(const ListenerNode, list_va)->next; at != list_va; at = GUEST(const ListenerNode, at)->next) {
+        const uint32_t listener = GUEST(const ListenerNode, at)->listener;
+        guest_thiscall(GUEST(const ListenerClass, GUEST_U32(listener))->tell, listener, 1, &what);
+    }
+}
+
+/* thiscall (what, skip: a byte); no caller reads a result. The listeners' methods have no bound
+ * here: lod_writes_decline. */
+void lists_glue_listeners_tell(void)
+{
+    const uint32_t entry = g_esp, what = guest_arg(0);
+    const bool skip = (guest_arg(1) & 0xFFu) != 0;
+    g_esp = entry - 12u;
+    listeners_tell(g_ecx, what, skip);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x000FAE50: the record a manager keeps for a key: the one in its list, or a new one appended to
+ * it. The list says where in a record its link is. With no memory the links are set all the same
+ * and the count goes up (kept): the last node's next is then what lies at that offset from 0. */
+#define KEYED_RECORD_INIT_VA 0x000FA450u   /* thiscall (record), (key): 0x70 bytes, the key at +0x0C */
+enum { KEYED_RECORD_BYTES = 0x70 };
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t key; } KeyedRecord;               /* +0x0C */
+typedef struct { uint32_t next, prev, record; } KeyedRecordLink;
+typedef struct {
+    uint32_t next, prev;         /* +0x00, +0x04  the first and the last link, or the list itself */
+    uint32_t unknown_0x08;
+    uint32_t link_offset;        /* +0x0C */
+    int32_t  count;              /* +0x10 */
+} KeyedRecordList;
+typedef struct { uint8_t unknown_0x000[0x3A0]; KeyedRecordList records; } KeyedRecordManager;   /* +0x3A0 */
+_Static_assert(offsetof(KeyedRecord, key) == 0x0C, "KeyedRecord layout");
+_Static_assert(offsetof(KeyedRecordList, count) == 0x10, "KeyedRecordList layout");
+_Static_assert(offsetof(KeyedRecordManager, records) == 0x3A0, "KeyedRecordManager layout");
+
+static uint32_t keyed_record_find(uint32_t list_va, uint32_t key)
+{
+    for (uint32_t link = GUEST(const KeyedRecordList, list_va)->next; link != list_va;
+         link = GUEST(const KeyedRecordLink, link)->next) {
+        const uint32_t record = GUEST(const KeyedRecordLink, link)->record;
+        if (GUEST(const KeyedRecord, record)->key == key)
+            return record;
+    }
+    return 0;
+}
+
+static void keyed_record_append(uint32_t list_va, uint32_t record)
+{
+    KeyedRecordList *list = GUEST(KeyedRecordList, list_va);
+    const uint32_t link = list->link_offset + record, last = list->prev;
+    if (link)
+        *GUEST(KeyedRecordLink, link) = (KeyedRecordLink){ list_va, last, record };
+    list->prev = link;
+    GUEST(KeyedRecordLink, last)->next = link;
+    list->count++;
+}
+
+static uint32_t keyed_record_get(uint32_t manager_va, uint32_t key)
+{
+    const uint32_t list_va = manager_va + (uint32_t)offsetof(KeyedRecordManager, records), bytes = KEYED_RECORD_BYTES;
+    const uint32_t found = keyed_record_find(list_va, key);
+    if (found)
+        return found;
+    uint32_t record = guest_thiscall(HEAP_ALLOC_16_VA, manager_va, 1, &bytes);
+    if (record)
+        record = guest_thiscall(KEYED_RECORD_INIT_VA, record, 1, &key);
+    keyed_record_append(list_va, record);
+    return GUEST(const KeyedRecordLink, GUEST(const KeyedRecordList, list_va)->prev)->record;
+}
+
+/* thiscall, one argument, ret 4, three saved registers; the result is the record */
+void lists_glue_keyed_record_get(void)
+{
+    const uint32_t entry = g_esp, key = guest_arg(0);
+    g_esp = entry - 12u;
+    g_eax = keyed_record_get(g_ecx, key);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* Nothing for a key that is there. Otherwise the list, the last link's next, and a new object of
+ * the record's size, which covers its link: -1 when the link would not lie inside it. */
+int lists_writes_keyed_record_get(GuestRange *out, int max)
+{
+    const uint32_t list_va = g_ecx + (uint32_t)offsetof(KeyedRecordManager, records);
+    const KeyedRecordList *list = GUEST(const KeyedRecordList, list_va);
+    if (keyed_record_find(list_va, guest_arg(0)))
+        return 0;
+    if (list->link_offset > KEYED_RECORD_BYTES - (uint32_t)sizeof(KeyedRecordLink))
+        return -1;
+    int n = add_write_range(out, max, 0, list_va, sizeof(KeyedRecordList));
+    n = add_write_range(out, max, n, list->prev, sizeof(uint32_t));
+    return memory_alloc_16_object_writes(out, max, n, KEYED_RECORD_BYTES);
 }

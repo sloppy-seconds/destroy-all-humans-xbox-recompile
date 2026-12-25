@@ -1449,3 +1449,63 @@ void movement_glue_owner_slow_or_recent(void)
     g_esp = entry;
     guest_return(0);
 }
+
+/* 0x00082250: how fast the character a mover belongs to is moving: its physical body's
+ * velocity. Slot +0x1C of three mover classes (vtables 0x00229C48, 0x0022D5E8, 0x0022EE38).
+ * The body comes from the character's body-owner interface at +0xC0. */
+typedef struct { uint8_t unknown_0x00[0x08]; uint32_t character; } CharacterMover;             /* +0x08 */
+typedef struct { uint8_t unknown_0x00[0xC0]; uint32_t body_owner; } MovedCharacter;            /* +0xC0: an interface */
+typedef struct { uint8_t unknown_0x00[0x08]; uint32_t body; } BodyOwnerVtable;                 /* +0x08: () -> body */
+typedef struct { uint8_t unknown_0x00[0x8C]; uint32_t velocity; } MovedBodyVtable;             /* +0x8C: (out vec3) */
+_Static_assert(offsetof(MovedCharacter, body_owner) == 0xC0, "MovedCharacter layout");
+_Static_assert(offsetof(MovedBodyVtable, velocity) == 0x8C, "MovedBodyVtable layout");
+
+static void mover_velocity(const CharacterMover *mover, uint32_t out)
+{
+    const uint32_t owner = mover->character + (uint32_t)offsetof(MovedCharacter, body_owner);
+    const uint32_t body = guest_thiscall(GUEST(const BodyOwnerVtable, GUEST_U32(owner))->body, owner, 0, NULL);
+    guest_thiscall(GUEST(const MovedBodyVtable, GUEST_U32(body))->velocity, body, 1, &out);
+}
+
+/* thiscall, one argument (where the velocity goes), popped by the target of the original's
+ * tail jump: ret 4; the caller reads only the vector */
+void movement_glue_mover_velocity(void)
+{
+    mover_velocity(GUEST(const CharacterMover, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* The two methods that give the body, each one field of the interface's object. */
+#define BODY_AT_50_VA       0x000120F0u
+#define BODY_AT_48_VA       0x00043460u
+/* The four velocity methods: the first three write only the vector, the last (the character
+ * proxy's, vtable 0x002376E8) also keeps it in the body, as small_writes_anchor_cache_get says. */
+#define VELOCITY_A_VA       0x00124FA0u
+#define VELOCITY_B_VA       0x0012F770u
+#define VELOCITY_C_VA       0x00135A10u
+#define VELOCITY_KEPT_VA    0x0012B470u
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t body_0x48; uint32_t unknown_0x4C; uint32_t body_0x50; } BodyOwner;
+typedef struct { uint8_t unknown_0x00[0x84]; float velocity[3]; } BodyKeepingVelocity;
+_Static_assert(offsetof(BodyOwner, body_0x50) == 0x50, "BodyOwner layout");
+_Static_assert(offsetof(BodyKeepingVelocity, velocity) == 0x84, "BodyKeepingVelocity layout");
+
+/* The vector, and the kept copy. A class outside these lists is not declared (-1); none was
+ * found among the vtables of the image. */
+int movement_writes_mover_velocity(GuestRange *out, int max)
+{
+    const uint32_t owner = GUEST(const CharacterMover, g_ecx)->character + (uint32_t)offsetof(MovedCharacter, body_owner);
+    const uint32_t body_method = GUEST(const BodyOwnerVtable, GUEST_U32(owner))->body;
+    uint32_t body, velocity;
+    int n = add_write_range(out, max, 0, guest_arg(0), 3u * (uint32_t)sizeof(float));
+    if (body_method == BODY_AT_50_VA)
+        body = GUEST(const BodyOwner, owner)->body_0x50;
+    else if (body_method == BODY_AT_48_VA)
+        body = GUEST(const BodyOwner, owner)->body_0x48;
+    else
+        return -1;
+    velocity = GUEST(const MovedBodyVtable, GUEST_U32(body))->velocity;
+    if (velocity == VELOCITY_KEPT_VA)
+        return add_write_range(out, max, n, body + (uint32_t)offsetof(BodyKeepingVelocity, velocity),
+                               3u * (uint32_t)sizeof(float));
+    return velocity == VELOCITY_A_VA || velocity == VELOCITY_B_VA || velocity == VELOCITY_C_VA ? n : -1;
+}

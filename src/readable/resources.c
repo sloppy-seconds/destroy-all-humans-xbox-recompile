@@ -4,6 +4,7 @@
  */
 #include "types/resources.h"
 #include "types/objects.h"
+#include "types/lists.h"
 
 /* 0x000DC6B0. Finds the resource (type, name) in the database's current set:
  * the set's probe table maps type ^ name to an entry, and the entry names its
@@ -265,3 +266,196 @@ int resources_writes_numbered_resource_next(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_edx, sizeof(uint32_t));
 }
+
+/* ------------------------------------------------- blocks in use
+ *
+ * Data that is not in memory for good comes in blocks, read from disc when something asks for
+ * them. The cache keeps each block on the list of its state, the most recently used first. */
+#define RESOURCE_OWNER_VA       0x000DAAF0u  /* () -> the resource manager */
+#define RESOURCE_CACHE_VA       0x000DB270u  /* registers: manager -> its cache, or 0 */
+#define HANDLE_BLOCK_VA         0x000DB8C0u  /* thiscall (handle) -> its BlockState */
+#define BLOCK_DATABASE_VA       0x000DB1F0u  /* thiscall (block) -> the database it is in */
+#define LEVEL_HAS_BLOCK_VA      0x000DB160u  /* thiscall (block number); al */
+#define BLOCK_REQUEST_VA        0x000DE520u  /* thiscall (block): queue it to be read */
+#define RESOURCE_TOUCH_VA       0x000DE840u
+
+/* The block table starts with its count; a ResourceBlock counts that word as its own. */
+typedef struct {
+    uint8_t  unknown_0x00[0x12];
+    uint16_t state;              /* +0x12  BLOCK_... */
+    uint32_t base_va;            /* +0x14 */
+    uint32_t used_at;            /* +0x18  the cache's clock */
+    uint8_t  unknown_0x1C[0x0C];
+} BlockState;
+_Static_assert(offsetof(BlockState, state) == 0x12, "BlockState layout");
+_Static_assert(offsetof(BlockState, used_at) == 0x18, "BlockState layout");
+_Static_assert(sizeof(BlockState) == 0x28, "BlockState layout");
+typedef struct { uint32_t count; BlockState blocks[1]; } BlockTable;
+
+enum {
+    BLOCK_LOADED     = 0x01,
+    BLOCK_LIST       = 0x3E,                 /* which list it is on */
+    BLOCK_ON_RECENT  = 0x02,
+    BLOCK_ON_LEVEL   = 0x0E,
+    BLOCK_LIST_CLEARED = 0x30,               /* what is cleared before BLOCK_ON_LEVEL is set */
+};
+
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t manager;            /* +0x1C  ResourceManager * */
+    uint8_t  unknown_0x20[8];
+    uint32_t clock;              /* +0x28 */
+    uint32_t waiters_told;       /* +0x2C */
+    uint8_t  unknown_0x30[0x14];
+    IntrusiveList recent;        /* +0x44  loaded, may be thrown out: last used first */
+    IntrusiveList wanted;        /* +0x58  to be read */
+    uint8_t  unknown_0x6C[0xA8 - 0x6C];
+    IntrusiveList level;         /* +0xA8  loaded, and part of the current level */
+} ResourceCache;
+_Static_assert(offsetof(ResourceCache, clock) == 0x28, "ResourceCache layout");
+_Static_assert(offsetof(ResourceCache, recent) == 0x44, "ResourceCache layout");
+_Static_assert(offsetof(ResourceCache, wanted) == 0x58, "ResourceCache layout");
+_Static_assert(offsetof(ResourceCache, level) == 0xA8, "ResourceCache layout");
+_Static_assert(sizeof(ResourceCache) == 0xBC, "ResourceCache layout");
+
+typedef struct { uint32_t vtable; } ResourceWaiter;
+typedef struct { uint32_t data_ready; } ResourceWaiterClass;     /* thiscall (address) */
+
+static uint32_t block_table_va(const ResourceDatabase *database)
+{
+    const ResourceSet *set = GUEST(const ResourceSet, database->sets_va[database->current_set]);
+    return GUEST(const ResourceIndex, set->index_va)->blocks_va;
+}
+
+/* Whether a block is one of those loaded with the level. */
+static bool block_of_level(uint32_t manager_va, uint32_t block_va)
+{
+    const uint32_t database = guest_thiscall(BLOCK_DATABASE_VA, manager_va, 1, &block_va);
+    const uint32_t first = block_table_va(GUEST(const ResourceDatabase, database)) + (uint32_t)offsetof(BlockTable, blocks);
+    const uint32_t number = (uint32_t)((int32_t)(block_va - first) / (int32_t)sizeof(BlockState));
+    return (guest_thiscall(LEVEL_HAS_BLOCK_VA, manager_va, 1, &number) & 0xFFu) != 0;
+}
+
+/* Move to the front of the list of recently used blocks. */
+static void recent_move_first(uint32_t list_va, uint32_t block_va)
+{
+    const uint32_t link = GUEST(const IntrusiveList, list_va)->link_offset + block_va;
+    if (GUEST(const IntrusiveLink, link)->item && link != list_va)
+        intrusive_unlink(list_va, block_va);
+    intrusive_prepend(list_va, block_va);
+}
+
+/* A block in use: one of the level's goes on the level's list the first time; another is
+ * stamped with the time, and becomes the most recently used. */
+static void block_mark_used(ResourceCache *cache, uint32_t cache_va, uint32_t block_va)
+{
+    BlockState *block = GUEST(BlockState, block_va);
+    if (!block_of_level(cache->manager, block_va)) {
+        block->used_at = cache->clock;
+        if ((block->state & BLOCK_LIST) == BLOCK_ON_RECENT)
+            recent_move_first(cache_va + (uint32_t)offsetof(ResourceCache, recent), block_va);
+    } else if ((block->state & BLOCK_LIST) != BLOCK_ON_LEVEL) {
+        intrusive_prepend(cache_va + (uint32_t)offsetof(ResourceCache, level), block_va);
+        block->state = (uint16_t)((block->state & ~BLOCK_LIST_CLEARED) | BLOCK_ON_LEVEL);
+    }
+}
+
+/* 0x000DE840: something is about to use the data a handle names. Returns its address, or 0 when
+ * its block has to be read first. A waiter given for the first time to a handle whose block is
+ * already there is told the address at once, unless the block is one of the level's. */
+static uint32_t resource_touch(uint32_t cache_va, uint32_t handle_va, uint32_t waiter_va)
+{
+    ResourceCache *cache = GUEST(ResourceCache, cache_va);
+    ResourceHandle *handle = GUEST(ResourceHandle, handle_va);
+    const uint32_t block_va = guest_thiscall(HANDLE_BLOCK_VA, cache->manager, 1, &handle_va);
+    const BlockState *block = GUEST(const BlockState, block_va);
+
+    if (waiter_va) {
+        const bool tell = !handle->waiter && (block->state & BLOCK_LOADED);
+        handle->waiter = waiter_va;
+        if (tell && !block_of_level(cache->manager, block_va)) {
+            const uint32_t data = block->base_va + handle->offset, waiter = handle->waiter;
+            const uint32_t class_va = GUEST(const ResourceWaiter, waiter)->vtable;
+            guest_thiscall(GUEST(const ResourceWaiterClass, class_va)->data_ready, waiter, 1, &data);
+            cache->waiters_told++;
+        }
+    }
+    if (!(block->state & BLOCK_LOADED)) {
+        guest_thiscall(BLOCK_REQUEST_VA, cache_va, 1, &block_va);
+        return 0;
+    }
+    block_mark_used(cache, cache_va, block_va);
+    return block->base_va + handle->offset;
+}
+
+/* thiscall (handle, waiter or 0) */
+void resources_glue_touch(void)
+{
+    const uint32_t entry = g_esp, cache = g_ecx, handle = guest_arg(0), waiter = guest_arg(1);
+    g_esp = entry - 12u;
+    g_eax = resource_touch(cache, handle, waiter);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* A waiter's virtual function may write anything: checked with DAH_READABLE=trace. */
+int resources_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x0019FDD0: the same for a handle alone, with the current cache and no waiter. */
+static void resource_touch_current(uint32_t handle_va)
+{
+    const uint32_t manager = guest_thiscall(RESOURCE_OWNER_VA, handle_va, 0, NULL);
+    const uint32_t cache = guest_thiscall(RESOURCE_CACHE_VA, manager, 0, NULL);
+    const uint32_t arguments[2] = { handle_va, 0 };
+    guest_thiscall(RESOURCE_TOUCH_VA, cache, 2, arguments);
+}
+
+/* the handle in ecx; plain ret */
+void resources_glue_touch_current(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    resource_touch_current(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* One list a block may join or move in: the list's own words, the links at both its ends, and
+ * the block's link with its neighbours. */
+static int block_list_ranges(GuestRange *out, int max, int n, uint32_t list_va, uint32_t block_va)
+{
+    const IntrusiveList *list = GUEST(const IntrusiveList, list_va);
+    const uint32_t link_va = list->link_offset + block_va;
+    const IntrusiveLink *link = GUEST(const IntrusiveLink, link_va);
+    const uint32_t before_first = GUEST(const IntrusiveLink, list->next)->prev;
+
+    n = add_write_range(out, max, n, list_va, sizeof(IntrusiveList));
+    n = add_write_range(out, max, n, link_va, sizeof(IntrusiveLink));
+    n = add_write_range(out, max, n, list->next, sizeof(IntrusiveLink));
+    n = add_write_range(out, max, n, list->prev, sizeof(IntrusiveLink));
+    n = add_write_range(out, max, n, before_first, sizeof(IntrusiveLink));
+    if (!link->item)
+        return n;
+    n = add_write_range(out, max, n, link->next, sizeof(IntrusiveLink));
+    return add_write_range(out, max, n, link->prev, sizeof(IntrusiveLink));
+}
+
+/* What 0x0019FDD0 writes for a handle: its block's state and time, and the lists its state can
+ * lead to. The drawables in draw.c call it, so they add these to their own. */
+int resources_touch_ranges(GuestRange *out, int max, int n, uint32_t handle_va)
+{
+    const ResourceManager *manager = GUEST(const ResourceManager, resource_manager_va());
+    const ResourceHandle *handle = GUEST(const ResourceHandle, handle_va);
+    const uint32_t cache_va = GUEST(const ResourceDatabase, manager->level_va)->cache_va;
+    const uint32_t table = block_table_va(resource_manager_database(manager, handle->type));
+    const uint32_t block_va = table + (uint32_t)offsetof(BlockTable, blocks) + handle->block * (uint32_t)sizeof(BlockState);
+
+    n = add_write_range(out, max, n, block_va + (uint32_t)offsetof(BlockState, state),
+                        (uint32_t)(offsetof(BlockState, unknown_0x1C) - offsetof(BlockState, state)));
+    if (!(GUEST(const BlockState, block_va)->state & BLOCK_LOADED))
+        return block_list_ranges(out, max, n, cache_va + (uint32_t)offsetof(ResourceCache, wanted), block_va);
+    n = block_list_ranges(out, max, n, cache_va + (uint32_t)offsetof(ResourceCache, recent), block_va);
+    return block_list_ranges(out, max, n, cache_va + (uint32_t)offsetof(ResourceCache, level), block_va);
+}
+
+int resources_writes_touch_current(GuestRange *out, int max) { return resources_touch_ranges(out, max, 0, g_ecx); }

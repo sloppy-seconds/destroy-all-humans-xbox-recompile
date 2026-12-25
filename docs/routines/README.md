@@ -410,6 +410,15 @@ DAH_READABLE_TRACE_FRAME=0x40 DAH_READABLE_TRACE_DUMP=0xD8,0xE4,0x10C ...
   slips, a direct C call where the original went through the guest (not replayable), an
   argument slot the original reuses as a local, a wrong float literal and three
   strictness errors. Every one had passed `shadow` or `on`.
+- Before you blame the C for a mismatch, or trust a clean run (2026-12-24):
+  - **A list that leaves the watched ranges** replays wrongly or never ends: watch every node the walk reads.
+  - **"in the argument area"** usually means that a callee writes its own argument slots: give a `TRACE_FRAME`.
+  - **More depth-1 calls than `TRACE_MAX_CALLS`**, or a frame over the byte limit, needs a test build with both raised.
+  - **The control flips byte 0x10 of the packed ranges.** If a range before it can drop out (a null pointer), some
+    calls are not flagged: make the first range at least 0x11 bytes.
+  - **A tail jump is not seen** unless the test build sends it through `RECOMP_ABI_CALL`.
+  - **A path the route never takes is not checked**, however many calls passed. The jetpack states used a field's
+    value as an address and still traced clean on 2026-12-16. `-Wfloat-conversion` found it: compile new C with it.
 
 ## Compiled, not ported: the lifted C in wasm
 

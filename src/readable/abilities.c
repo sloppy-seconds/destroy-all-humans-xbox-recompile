@@ -293,3 +293,60 @@ void abilities_glue_controller_query(void)
     g_eax = controller_query(GUEST(const HasHolder130, g_ecx));
     guest_return(0);
 }
+
+/* 0x00051010: a checked cast like those above, to a rigid body: the object itself if its first
+ * virtual method, asked with the id the rigid body classes accept, says yes; else 0. */
+#define KIND_RIGID_BODY 0x7E1FE4E4u
+typedef struct { uint32_t is_kind; } KindCheckVtable;   /* +0x00: (id) -> bool */
+
+static uint32_t as_rigid_body(uint32_t object)
+{
+    const uint32_t kind = KIND_RIGID_BODY;
+    if (!object)
+        return 0;
+    return (uint8_t)guest_thiscall(GUEST(const KindCheckVtable, GUEST_U32(object))->is_kind, object, 1, &kind) ? object : 0;
+}
+
+/* thiscall, plain ret, one saved register */
+void abilities_glue_as_rigid_body(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = as_rigid_body(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00081A30, 0x00081A50: is there an object, and is it of this kind? The checked casts above,
+ * asked as questions. */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t is_kind; } KindCheckVtable1C;     /* +0x1C: (id) -> bool */
+_Static_assert(offsetof(KindCheckVtable1C, is_kind) == 0x1C, "KindCheckVtable1C layout");
+
+static uint32_t object_is_of_kind(uint32_t object, uint32_t id)
+{
+    if (!object)
+        return 0;
+    const uint32_t yes = guest_thiscall(GUEST(const KindCheckVtable1C, GUEST_U32(object))->is_kind, object, 1, &id);
+    return (uint8_t)yes != 0;
+}
+static uint32_t is_of_kind_684ceb37(uint32_t object) { return object_is_of_kind(object, 0x684CEB37u); }
+static uint32_t is_of_kind_00679937(uint32_t object) { return object_is_of_kind(object, 0x00679937u); }
+
+/* thiscall, plain ret, one saved register; the whole result word is 0 or 1 */
+void abilities_glue_is_of_kind_684ceb37(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = is_of_kind_684ceb37(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void abilities_glue_is_of_kind_00679937(void)   /* the same */
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = is_of_kind_00679937(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}

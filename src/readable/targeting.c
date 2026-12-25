@@ -263,3 +263,47 @@ int targeting_writes_candidates_sort(GuestRange *out, int max)
         k = add_write_range(out, max, k, n, 8);
     return k;
 }
+
+/* ---- is a target within range of a point? ---- */
+
+#define VEC3_DISTANCE_VA 0x000D4EF0u     /* registers: a, b -> st0 */
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t position;           /* +0x1C  () -> vec * */
+    uint8_t  unknown_0x20[0x08];
+    uint32_t radius;             /* +0x28  () -> st0 */
+} TargetShapeVtable;
+_Static_assert(offsetof(TargetShapeVtable, position) == 0x1C, "TargetShapeVtable layout");
+_Static_assert(offsetof(TargetShapeVtable, radius) == 0x28, "TargetShapeVtable layout");
+
+/* 0x001101D0: is any part of the target closer to the point than `range`? The distance
+ * between the point and the target's place, stored as a float, less the target's radius
+ * (one x87 subtraction), is taken as 0 when it is not above 0 (a NaN included):
+ *   max(0, |point - position| - radius) < range
+ * A NaN range gives no. */
+static bool target_within_range(uint32_t target, uint32_t point, float range)
+{
+    const uint32_t position = guest_thiscall(GUEST(const TargetShapeVtable, GUEST_U32(target))->position, target, 0, NULL);
+    guest_call(VEC3_DISTANCE_VA, point, position, 0, NULL);
+    const float distance = (float)guest_pop_st0();
+    guest_thiscall(GUEST(const TargetShapeVtable, GUEST_U32(target))->radius, target, 0, NULL);
+    double gap = x87_sub(distance, guest_pop_st0());
+    if (!((double)F(F_ZERO_VA) < gap))
+        gap = F(F_ZERO_VA);
+    return gap < (double)range;
+}
+
+/* The target's interface in ecx, the point in edx, the range on the stack; ret 4; the whole
+ * of eax is 1 or 0. Three words of frame when it calls out. It writes nothing: both methods
+ * only read in every class with this interface (object +0xBC). */
+void targeting_glue_target_within_range(void)
+{
+    const uint32_t entry = g_esp;
+    const float range = u2f(guest_arg(0));
+    g_esp = entry - 12u;
+    g_eax = target_within_range(g_ecx, g_edx, range) ? 1u : 0u;
+    g_esp = entry;
+    guest_return(4);
+}
+
+int targeting_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
